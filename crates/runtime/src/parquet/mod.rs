@@ -29,7 +29,7 @@ use crate::{
     sample,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
-    storage::{End, InMemory, Storage, USUAL_FOOTER, WithEnd},
+    storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER, WithEnd},
     union::SideSink,
 };
 use answers::Questions;
@@ -41,7 +41,7 @@ pub(crate) use converted::ADVICE;
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
 use parts::{Opening, Part, Sharing, Work};
 use lists::{ListBuffers, ListReader, Values};
-use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Piece, Presence, RowGroup, TAIL, footer_len};
+use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, Page, Physical, Piece, Presence, RowGroup, Schemas, TAIL, footer_len};
 use futures_util::{FutureExt, StreamExt, future, stream::{self, Stream}};
 use present::{PresentBuffers, PresentReader, PresentValues};
 pub use runs::bits_at;
@@ -50,10 +50,11 @@ use search::Searches;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
-    ops::Range,
+    ops::{Index, Range},
+    path::Path,
     ptr::null,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
@@ -161,13 +162,45 @@ pub struct ParquetTable {
     rows_of_part: usize,
     /// The name of the file that says what the columns are.
     first: Arc<str>,
+    /// Only once somebody asks for them.
+    facts: OnceLock<Facts>,
 }
 
 struct TableColumn {
     name: String,
     ty: Type,
-    /// What's different in each file.
-    files: Vec<InFile>,
+    files: InFiles,
+}
+
+/// What a column is like in each file.
+#[derive(Default)]
+struct InFiles {
+    /// One for each schema. Nearly always, that's a single one.
+    kinds: Vec<InFile>,
+    /// Which one a file has.
+    of_file: Arc<[u32]>,
+}
+
+impl Index<usize> for InFiles {
+    type Output = InFile;
+
+    fn index(&self, file: usize) -> &InFile {
+        &self.kinds[self.of_file[file] as usize]
+    }
+}
+
+/// One file for each different schema, and which one each of them has.
+fn schemas(files: &[ParquetFile]) -> (Vec<ParquetFile>, Arc<[u32]>) {
+    let mut different: Vec<ParquetFile> = vec![];
+    let of_file = files.iter().map(|file| {
+        let known = different.iter().position(|other| other.metadata.schema.is_same(&file.metadata.schema));
+        known.unwrap_or_else(|| {
+            different.push(file.clone());
+            different.len() - 1
+        }) as u32
+    });
+    let of_file = of_file.collect();
+    (different, of_file)
 }
 
 enum InFile {
@@ -329,7 +362,7 @@ fn in_all_files(name: &str, files: &[Option<&FileColumn>], outside: usize, zone:
                 if leaf.ty == *ty && always_fits(from, to) { Some(own) } else { can_convert(from, to).then(|| InFile::Converted { own: Box::new(own), from, to }) }
             };
             let files = contents.iter().map(leaf).collect::<Option<_>>().ok_or(DIFFERENT)?;
-            columns.push(TableColumn { name: name.into(), ty: ty.with_other_zone(zone), files });
+            columns.push(TableColumn { name: name.into(), ty: ty.with_other_zone(zone), files: InFiles { kinds: files, ..InFiles::default() } });
             Ok((0..outside).fold(to, |ty, _| values_of(ty).expect("it's in as many lists")))
         }
         ColumnContent::Struct { is_there: Presence { lists, .. }, fields } => {
@@ -341,7 +374,7 @@ fn in_all_files(name: &str, files: &[Option<&FileColumn>], outside: usize, zone:
             let structs: Vec<(&Presence, &Vec<FileColumn>)> = structs.collect::<Option<_>>().ok_or(DIFFERENT)?;
             let before = columns.len();
             let in_lists = |ty: Type, count: usize| (0..count).fold(ty, |ty, _| Type::list(ty));
-            columns.push(TableColumn { name: name.into(), ty: in_lists(Type::Boolean, depth), files: structs.iter().map(|(is_there, _)| InFile::Presence((*is_there).clone())).collect() });
+            columns.push(TableColumn { name: name.into(), ty: in_lists(Type::Boolean, depth), files: InFiles { kinds: structs.iter().map(|(is_there, _)| InFile::Presence((*is_there).clone())).collect(), ..InFiles::default() } });
             let mut all = StructFields { fields: vec![], unsupported: vec![] };
             for field in fields {
                 let in_files: Vec<Option<&FileColumn>> = structs.iter().map(|(_, fields)| fields.iter().find(|other| other.name == field.name)).collect();
@@ -410,42 +443,71 @@ impl ParquetFile {
     pub fn name(&self) -> String {
         self.storage.name()
     }
+}
+
+/// Opens the files of a table.
+pub(crate) struct Opener {
+    /// How many bytes of small files can still be kept in memory.
+    left: AtomicUsize,
+    schemas: Schemas,
+}
+
+impl Opener {
+    pub fn new(memory: usize) -> Arc<Self> {
+        Arc::new(Opener { left: AtomicUsize::new(memory), schemas: Schemas::default() })
+    }
 
     /// Reads the footer. If that takes the whole file, it's kept in memory, as long as there's some left.
-    pub async fn open(mut storage: Arc<dyn Storage>, memory: Arc<AtomicUsize>) -> Result<Self> {
+    pub async fn open(self: Arc<Self>, mut storage: Arc<dyn Storage>) -> Result<ParquetFile> {
         let error = |source| Error::Io { name: storage.name(), source };
-        let first = storage.first_read().max(TAIL);
-        let keep = memory.try_update(Relaxed, Relaxed, |left| left.checked_sub(first)).is_ok();
-        let first = if keep { first } else { first.min(USUAL_FOOTER) };
+        let first = storage.first_read();
+        let keep = first > 0 && self.left.try_update(Relaxed, Relaxed, |left| left.checked_sub(first)).is_ok();
+        let first = if keep { first } else { USUAL_FOOTER };
         let mut end = storage.read_end(first).await.map_err(error)?;
-        let footer_len = footer_len(&end.bytes[end.bytes.len().saturating_sub(TAIL)..])?;
+        let footer_len = footer_len(&end.bytes)?;
         if end.bytes.len() < footer_len + TAIL {
             end = storage.read_end(footer_len + TAIL).await.map_err(error)?;
         }
         let End { size, bytes } = end;
-        let metadata = reading(
-            || storage.name(),
-            || {
-                require(bytes.len() >= footer_len + TAIL, "the footer is longer than the file");
-                Ok(Metadata::parse(&bytes[bytes.len() - footer_len - TAIL..bytes.len() - TAIL], size))
-            },
-        )?;
+        let metadata = self.parse(&storage.name(), size, &bytes, footer_len)?;
         if keep && bytes.len() as u64 == size {
             storage = Arc::new(InMemory::new(storage.name(), bytes, PADDING));
             return Ok(ParquetFile { metadata: Arc::new(metadata), storage });
         }
         if keep {
-            memory.fetch_add(first, Relaxed);
+            self.left.fetch_add(first, Relaxed);
         }
         // On S3, an index that was read together with the footer saves another request later.
         let (start, index) = (size - bytes.len() as u64, metadata.indexes());
         if storage.is_remote() && index.start >= start && !index.is_empty() {
             let end = bytes[(index.start - start) as usize..].to_vec();
-            if memory.try_update(Relaxed, Relaxed, |left| left.checked_sub(end.len())).is_ok() {
+            if self.left.try_update(Relaxed, Relaxed, |left| left.checked_sub(end.len())).is_ok() {
                 storage = Arc::new(WithEnd { storage, start: index.start, end: Arc::new(end) });
             }
         }
         Ok(ParquetFile { metadata: Arc::new(metadata), storage })
+    }
+
+    /// The same for a local file, but it may wait for the disk.
+    pub fn open_local(&self, path: &Path, buffer: &mut Vec<u8>) -> Result<ParquetFile> {
+        let file = LocalFile::open(path)?;
+        let mut size = file.end(USUAL_FOOTER, buffer)?;
+        let footer_len = footer_len(buffer)?;
+        if buffer.len() < footer_len + TAIL {
+            size = file.end(footer_len + TAIL, buffer)?;
+        }
+        let metadata = self.parse(&file.name(), size, buffer, footer_len)?;
+        Ok(ParquetFile { metadata: Arc::new(metadata), storage: Arc::new(file) })
+    }
+
+    fn parse(&self, name: &str, size: u64, bytes: &[u8], footer_len: usize) -> Result<Metadata> {
+        reading(
+            || name.into(),
+            || {
+                require(bytes.len() >= footer_len + TAIL, "the footer is longer than the file");
+                Ok(Metadata::parse(&bytes[bytes.len() - footer_len - TAIL..bytes.len() - TAIL], size, &self.schemas))
+            },
+        )
     }
 }
 
@@ -457,14 +519,14 @@ impl ParquetTable {
     /// Opens files while others are still being searched for. Small files may take the given number of
     /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names. Its moments are shown in this zone.
     pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, folders: Option<Folders>, memory: usize, zone: Zone, rows_of_part: usize) -> Result<Self> {
-        let left = Arc::new(AtomicUsize::new(memory));
+        let opener = Opener::new(memory);
         // Dropping this stops opening the others, if one fails.
         let mut opening = JoinSet::new();
         let mut files: Vec<(usize, ParquetFile)> = vec![];
         let mut count = 0;
         while let Some(file) = found.recv().await {
-            let (number, left) = (count, left.clone());
-            opening.spawn(async move { ParquetFile::open(file, left).await.map(|file| (number, file)) });
+            let (number, opened) = (count, opener.clone().open(file));
+            opening.spawn(async move { opened.await.map(|file| (number, file)) });
             count += 1;
             while let Some(file) = opening.try_join_next() {
                 files.push(file.expect("opening doesn't panic")?);
@@ -481,25 +543,31 @@ impl ParquetTable {
         } else {
             files.sort_unstable_by_key(|(number, _)| *number);
         }
-        let files: Vec<ParquetFile> = files.into_iter().map(|(_, file)| file).collect();
+        let in_memory = memory - opener.left.load(Relaxed);
+        Self::of_files(files.into_iter().map(|(_, file)| file).collect(), folders, in_memory, zone, rows_of_part)
+    }
+
+    /// The same with files that are open already, which take this much memory. There has to be at least one.
+    pub(crate) fn of_files(files: Vec<ParquetFile>, folders: Option<Folders>, in_memory: usize, zone: Zone, rows_of_part: usize) -> Result<Self> {
         let (mut columns, mut names, mut composite, mut unsupported) = (vec![], vec![], BTreeMap::new(), vec![]);
-        for column in &files[0].metadata.columns {
-            let in_files: Vec<Option<&FileColumn>> = files.iter().map(|file| file.metadata.columns.iter().find(|other| other.name == column.name)).collect();
+        let (different, of_file) = schemas(&files);
+        for (place, column) in files[0].metadata.schema.columns.iter().enumerate() {
+            let in_files: Vec<Option<&FileColumn>> = different.iter().map(|file| file.metadata.schema.column(place, &column.name)).collect();
             match in_all_files(&column.name, &in_files, 0, zone, &mut columns) {
                 Ok(ty) => {
                     composite.extend(ty.is_composite().then_some((names.len(), ty)));
                     names.push(column.name.clone());
                 }
-                Err(DIFFERENT) => unsupported.push(UnsupportedColumn { name: column.name.clone(), reason: difference(&column.name, &files, &in_files, zone) }),
+                Err(DIFFERENT) => unsupported.push(UnsupportedColumn { name: column.name.clone(), reason: difference(&column.name, &different, &in_files, zone) }),
                 Err(reason) => unsupported.push(UnsupportedColumn { name: column.name.clone(), reason: reason.into() }),
             }
         }
+        columns.iter_mut().for_each(|column: &mut TableColumn| column.files.of_file = of_file.clone());
         let of_files: Vec<String> = files.iter().map(|file| file.storage.name()).collect();
         let file_columns = FileColumns::new(columns.len(), names.iter().map(|name| &name[..]), &unsupported, folders, &of_files);
-        let in_memory = memory - left.load(Relaxed);
         let row_groups: Vec<usize> = files.iter().flat_map(|file| &file.metadata.row_groups).map(|group| group.rows).collect();
         let rows_of_part = parts::rows_of_part(&row_groups, rows_of_part);
-        Ok(ParquetTable { first: of_files[0].as_str().into(), files: Arc::new(files), columns: Arc::new(columns), names, composite, unsupported, file_columns, known: Default::default(), in_memory, rows_of_part })
+        Ok(ParquetTable { first: of_files[0].as_str().into(), files: Arc::new(files), columns: Arc::new(columns), names, composite, unsupported, file_columns, known: Default::default(), in_memory, rows_of_part, facts: OnceLock::new() })
     }
 
     pub(crate) fn folders(&self) -> Folders {
@@ -513,7 +581,7 @@ impl ParquetTable {
     pub(crate) fn with_folders(&self, folders: Folders) -> ParquetTable {
         let files: Vec<String> = self.files.iter().map(|file| file.storage.name()).collect();
         let file_columns = FileColumns::new(self.columns.len(), self.names.iter().map(|name| &name[..]), &self.unsupported, Some(folders), &files);
-        ParquetTable { file_columns, ..self.clone() }
+        ParquetTable { file_columns, facts: OnceLock::new(), ..self.clone() }
     }
 
     /// Whether a column has the [numbers of the rows](file_columns::first_number).
@@ -525,20 +593,22 @@ impl ParquetTable {
     pub(crate) fn with_files(&self, files: Vec<ParquetFile>, reads: &BTreeSet<usize>, zone: Zone) -> Result<ParquetTable> {
         // The first one says what they should be like.
         let all: Vec<ParquetFile> = self.files[..1].iter().chain(&files).cloned().collect();
+        let (all, of_file) = schemas(&all);
+        let of_file: Arc<[u32]> = of_file[1..].into();
         let mut columns: Vec<TableColumn> = vec![];
-        for column in &self.files[0].metadata.columns {
+        for (place, column) in self.files[0].metadata.schema.columns.iter().enumerate() {
             let start = columns.len();
             if in_all_files(&column.name, &[Some(column)], 0, zone, &mut columns).is_err() {
                 continue;
             }
             let of_first = columns.split_off(start);
-            let in_files: Vec<Option<&FileColumn>> = all.iter().map(|file| file.metadata.columns.iter().find(|other| other.name == column.name)).collect();
+            let in_files: Vec<Option<&FileColumn>> = all.iter().map(|file| file.metadata.schema.column(place, &column.name)).collect();
             _ = in_all_files(&column.name, &in_files, 0, zone, &mut columns);
             // Fields of structs can be missing.
             let mut found = columns.split_off(start).into_iter().peekable();
             for own in of_first {
-                let files = match found.next_if(|found| found.name == own.name) {
-                    Some(found) => found.files.into_iter().skip(1).collect(),
+                let kinds = match found.next_if(|found| found.name == own.name) {
+                    Some(found) => found.files.kinds,
                     None if reads.contains(&columns.len()) => {
                         let reason = if own.name == column.name { difference(&column.name, &all, &in_files, zone) } else { format!("{DIFFERENT}. {ADVICE}") };
                         return Err(compiler::Error::Unsupported(format!("column `{}`, {reason}", own.name)).into());
@@ -546,11 +616,11 @@ impl ParquetTable {
                     // Nobody looks at it, but the others have to keep their numbers.
                     None => vec![],
                 };
-                columns.push(TableColumn { files, ..own });
+                columns.push(TableColumn { files: InFiles { kinds, of_file: of_file.clone() }, ..own });
             }
         }
         let names: Vec<String> = files.iter().map(|file| file.storage.name()).collect();
-        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), file_columns: self.file_columns.of_files(&names), known: Default::default(), in_memory: 0, ..self.clone() })
+        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), file_columns: self.file_columns.of_files(&names), known: Default::default(), in_memory: 0, facts: OnceLock::new(), ..self.clone() })
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -572,18 +642,34 @@ impl ParquetTable {
     }
 
     pub(crate) fn facts(&self) -> Facts {
-        let groups = || self.files.iter().enumerate().flat_map(|(i, file)| file.metadata.row_groups.iter().map(move |group| (i, group)));
-        let column = |c: &TableColumn| {
-            let ranges = groups().filter_map(|(i, group)| c.files[i].values(group, c.ty));
+        self.facts.get_or_init(|| self.known_facts()).clone()
+    }
+
+    fn known_facts(&self) -> Facts {
+        // For each column: its smallest and largest value, and whether there can be nulls.
+        let mut known: Vec<(Option<(i64, i64)>, bool)> = vec![(None, false); self.columns.len()];
+        // What's in memory next to each other comes one after the other, because there can be hundreds of thousands of these.
+        for (i, file) in self.files.iter().enumerate() {
+            let in_file: Vec<(&InFile, Type)> = self.columns.iter().map(|column| (&column.files[i], column.ty)).collect();
+            for group in &file.metadata.row_groups {
+                for ((in_file, ty), (bounds, nullable)) in in_file.iter().zip(&mut known) {
+                    if let Some((min, max)) = in_file.values(group, *ty) {
+                        let (least, most) = bounds.unwrap_or((min, max));
+                        *bounds = Some((min.min(least), max.max(most)));
+                    }
+                    // Most writers declare all columns as optional, so the footer often knows better.
+                    *nullable |= in_file.can_have_nulls(group);
+                }
+            }
+        }
+        let column = |(column, (bounds, nullable)): (&TableColumn, (Option<(i64, i64)>, bool))| {
             // Without any values, all bounds are right.
-            let (min, max) = ranges.reduce(|(min, max), (a, b)| (min.min(a), max.max(b))).unwrap_or((0, 0));
-            // Most writers declare all columns as optional, so the footer often knows better.
-            let nullable = groups().any(|(i, group)| c.files[i].can_have_nulls(group));
-            Column::new(c.ty, Bounds { min, max, nullable })
+            let (min, max) = bounds.unwrap_or((0, 0));
+            Column::new(column.ty, Bounds { min, max, nullable })
         };
         let in_last = self.files.last().map_or(0, |file| file.metadata.row_groups.iter().map(|group| group.rows).sum());
         let of_files = self.file_columns.facts().chain([file_columns::row_numbers(self.files.len(), in_last)]);
-        Facts::exact(groups().map(|(_, group)| group.rows).sum(), self.columns.iter().map(column).chain(of_files).collect())
+        Facts::exact(self.row_groups().map(|group| group.rows).sum(), self.columns.iter().zip(known).map(column).chain(of_files).collect())
     }
 
     pub(crate) fn type_of(&self, column: usize) -> Type {
@@ -592,8 +678,8 @@ impl ParquetTable {
 
     /// Whether the footers have the smallest and largest value of a column, at least for some row groups.
     pub(crate) fn has_extremes(&self, column: usize) -> bool {
-        let of_file = |(file, in_file): (&ParquetFile, &InFile)| file.metadata.row_groups.iter().any(|group| in_file.extremes(group).is_some());
-        self.columns.get(column).map_or_else(|| !self.file_columns.type_of(column).is_text(), |column| self.files.iter().zip(&column.files).any(of_file))
+        let of_file = |column: &TableColumn, file: usize| self.files[file].metadata.row_groups.iter().any(|group| column.files[file].extremes(group).is_some());
+        self.columns.get(column).map_or_else(|| !self.file_columns.type_of(column).is_text(), |column| (0..self.files.len()).any(|file| of_file(column, file)))
     }
 
     /// What the footers say about some columns, for each row group where these conditions are true for all rows. Then how many rows that are, and
@@ -705,8 +791,8 @@ impl ParquetTable {
             searches.count_filter(!can_pass);
         }
         // If it's in memory, skipping pages while it's processed is faster.
-        let is_in_memory = fetch.ranges.first().is_none_or(|range| file.cached(range.clone(), PADDING).is_some());
-        if can_pass && !is_in_memory && skipping.fetches_less {
+        let is_in_memory = || fetch.ranges.first().is_none_or(|range| file.cached(range.clone(), PADDING).is_some());
+        if can_pass && skipping.fetches_less && (skipping.pages.is_some() || morsel.places.is_some()) && !is_in_memory() {
             can_pass = self.fetch_less(&mut morsel, &mut fetch, group, &stored, &skipping, &stop).await;
         }
         if can_pass { (morsel, fetch) } else { (Morsel { is_ruled_out: true, ..morsel }, Fetch { ranges: vec![], ..fetch }) }

@@ -10,7 +10,7 @@
 //! If the file is in memory already, the reader just skips these pages. Otherwise, only the others are [fetched](OfColumn).
 
 use super::{
-    InFile, ParquetTable, ends_by,
+    InFile, ParquetFile, ParquetTable, ends_by,
     metadata::{PageBounds, PageIndex, Piece, RowGroup},
     search::{LEAST_REMOTE, LEAST_SAVED, Success},
     thrift::{Field, Reader},
@@ -193,7 +193,14 @@ impl PageFilter {
     /// `None` if there's nothing to find out.
     pub fn new(table: &ParquetTable, scan: &Scan) -> Option<Self> {
         // The others are the same for a whole file, and lists don't have any bounds.
-        let is_known = |column: usize| table.columns.get(column).is_some_and(|column| column.files.iter().any(|file| matches!(file, InFile::Values { nesting: None, .. })));
+        let is_known = |column: usize| table.columns.get(column).is_some_and(|column| {
+            let has_index = |(number, file): (usize, &ParquetFile)| {
+                let InFile::Values { leaf, nesting: None, .. } = &column.files[number] else { return false };
+                // A file has it for all row groups, or for none.
+                file.metadata.row_groups.first().and_then(|group| group.index(*leaf)).is_some_and(PageIndex::has_several_pages)
+            };
+            table.files.iter().enumerate().any(has_index)
+        });
         let numbers: Vec<Condition> = scan.conditions.iter().filter(|condition| is_known(condition.column)).copied().collect();
         let keys: Vec<KeyCondition> = scan.key_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
         let texts: Vec<TextCondition> = scan.text_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();

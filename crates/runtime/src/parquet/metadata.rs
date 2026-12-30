@@ -8,14 +8,66 @@ use crate::{
     zstd::Around,
 };
 use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, SmallInt, TextCondition, TextKeyCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}};
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 /// What the footer says about a file.
 pub struct Metadata {
-    pub columns: Vec<FileColumn>,
+    pub schema: Arc<FileSchema>,
     pub row_groups: Vec<RowGroup>,
     /// All of it, for the bounds of texts. Those of decimals with more than 18 digits come after it.
     footer: Vec<u8>,
+}
+
+/// The columns of a file. Most files of a table have the same ones, and then they share this.
+pub struct FileSchema {
+    pub columns: Vec<FileColumn>,
+    /// How many of them have values.
+    leaves: usize,
+    /// As it's written.
+    bytes: Vec<u8>,
+}
+
+/// All schemas of the files of a table.
+#[derive(Default)]
+pub struct Schemas(Mutex<Vec<Arc<FileSchema>>>);
+
+impl Schemas {
+    /// Usually, there's only one.
+    fn of(&self, bytes: &[u8]) -> Arc<FileSchema> {
+        let find = |all: &[Arc<FileSchema>]| all.iter().find(|schema| schema.bytes == bytes).cloned();
+        if let Some(schema) = find(&self.0.lock().unwrap()) {
+            return schema;
+        }
+        let schema = Arc::new(FileSchema::parse(bytes));
+        let mut all = self.0.lock().unwrap();
+        find(&all).unwrap_or_else(|| {
+            all.push(schema.clone());
+            schema
+        })
+    }
+}
+
+impl FileSchema {
+    fn parse(bytes: &[u8]) -> Self {
+        let elements = Reader::new(bytes).list(SchemaElement::parse);
+        require(elements.iter().all(|element| element.children < elements.len()), "the schema has fewer columns than it says");
+        let (mut at, mut leaves) = (1, 0);
+        let columns = (0..elements.first().map_or(0, |root| root.children)).map(|_| FileColumn::next(&elements, &mut at, &mut leaves, &Nesting::default(), 0)).collect();
+        FileSchema { columns, leaves, bytes: bytes.into() }
+    }
+
+    pub fn is_same(&self, other: &FileSchema) -> bool {
+        std::ptr::eq(self, other) || self.bytes == other.bytes
+    }
+
+    /// The column with this name. Usually, all files of a table have it in the same place.
+    pub fn column(&self, place: usize, name: &str) -> Option<&FileColumn> {
+        let is_it = |column: &&FileColumn| column.name == name;
+        self.columns.get(place).filter(is_it).or_else(|| self.columns.iter().find(is_it))
+    }
 }
 
 /// A column, or a field of a struct.
@@ -136,6 +188,13 @@ pub struct PageIndex {
     pub bounds: Option<Range<u64>>,
     /// The places of the pages, and how many rows come before each of them.
     pub places: Range<u64>,
+}
+
+impl PageIndex {
+    /// If there's only one, the footer says the same about it. Its place takes at most 18 bytes, together with what's around it: two numbers with up to 5 bytes, its first row, and 7 more.
+    pub fn has_several_pages(&self) -> bool {
+        self.bounds.is_some() && self.places.end - self.places.start > 18
+    }
 }
 
 /// The smallest and largest value of each page of a column.
@@ -325,9 +384,9 @@ impl PageBounds {
 pub const TAIL: usize = 8;
 
 /// The length of the footer, given the last bytes of the file.
-pub fn footer_len(tail: &[u8]) -> Result<usize> {
-    match tail {
-        [a, b, c, d, b'P', b'A', b'R', b'1'] => Ok(u32::from_le_bytes([*a, *b, *c, *d]) as usize),
+pub fn footer_len(end: &[u8]) -> Result<usize> {
+    match end {
+        [.., a, b, c, d, b'P', b'A', b'R', b'1'] => Ok(u32::from_le_bytes([*a, *b, *c, *d]) as usize),
         _ => Err(Error::File("not a Parquet file".into())),
     }
 }
@@ -337,13 +396,18 @@ const MOST_ROWS: usize = 1 << 48;
 
 impl Metadata {
     /// `size` is the size of the file.
-    pub fn parse(footer: &[u8], size: u64) -> Self {
+    pub fn parse(footer: &[u8], size: u64, schemas: &Schemas) -> Self {
         let mut r = Reader::new(footer);
-        let (mut elements, mut row_groups) = (vec![], vec![]);
+        // The number of items in an empty list.
+        let (mut schema, mut row_groups) = (&[0][..], vec![]);
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
-                2 => elements = r.list(SchemaElement::parse),
+                2 => {
+                    let start = r.pos;
+                    r.skip(field.kind);
+                    schema = &footer[start..r.pos];
+                }
                 4 => row_groups = r.list(RowGroup::parse),
                 _ => r.skip(field.kind),
             }
@@ -360,11 +424,8 @@ impl Metadata {
             chunk.index = chunk.index.take().filter(|index| is_inside(&index.places) && index.bounds.as_ref().is_none_or(is_inside));
         }
 
-        require(elements.iter().all(|element| element.children < elements.len()), "the schema has fewer columns than it says");
-        let mut footer = footer.to_vec();
-        let (mut at, mut leaf) = (1, 0);
-        let columns: Vec<FileColumn> = (0..elements.first().map_or(0, |root| root.children)).map(|_| FileColumn::next(&elements, &mut at, &mut leaf, &Nesting::default(), 0)).collect();
-        for leaf in columns.iter().flat_map(FileColumn::leaves) {
+        let (schema, mut footer) = (schemas.of(schema), footer.to_vec());
+        for leaf in schema.columns.iter().flat_map(FileColumn::leaves) {
             if leaf.nesting.is_some() {
                 // They are about the values, and not about the lists.
                 row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf.number).statistics = Statistics::default());
@@ -374,8 +435,8 @@ impl Metadata {
             let has_more_nulls = |group: &mut RowGroup| group.chunk_mut(leaf.number).statistics.nulls.is_some_and(|nulls| nulls > group.rows);
             require(!row_groups.iter_mut().any(has_more_nulls), "a column has more nulls than rows");
         }
-        require(row_groups.iter().all(|group| group.chunks.len() >= leaf), "a row group doesn't have all columns");
-        Metadata { columns, row_groups, footer }
+        require(row_groups.iter().all(|group| group.chunks.len() >= schema.leaves), "a row group doesn't have all columns");
+        Metadata { schema, row_groups, footer }
     }
 
     /// The part of the file with everything that it says about single pages. Writers put all of it together, right before the footer.

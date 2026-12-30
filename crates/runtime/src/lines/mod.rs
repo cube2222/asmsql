@@ -32,7 +32,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
     sink::Sink,
-    storage::Storage,
+    storage::{LocalFile, Storage},
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
@@ -48,6 +48,7 @@ use std::{
     collections::HashMap,
     fmt,
     ops::{Deref, Range},
+    path::Path,
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
 };
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
@@ -379,6 +380,13 @@ impl LineFile {
         let size = storage.size().await.map_err(|source| Error::Io { name: storage.name(), source })?;
         Ok(LineFile { storage, size })
     }
+
+    /// The same for a local file, but it may wait for the disk.
+    pub fn open_local(path: &Path, buffer: &mut Vec<u8>) -> Result<Self> {
+        let file = LocalFile::open(path)?;
+        let size = file.end(0, buffer)?;
+        Ok(LineFile { storage: Arc::new(file), size })
+    }
 }
 
 /// One or more files with the same columns.
@@ -464,7 +472,11 @@ impl LineTable {
         } else {
             files.sort_unstable_by_key(|(number, _)| *number);
         }
-        let mut files: Vec<LineFile> = files.into_iter().map(|(_, file)| file).collect();
+        Self::of_files(files.into_iter().map(|(_, file)| file).collect(), folders, format, options, zone).await
+    }
+
+    /// The same with files that are open already. There has to be at least one.
+    pub(crate) async fn of_files(mut files: Vec<LineFile>, folders: Option<Folders>, format: LineFormat, options: &LineOptions, zone: Zone) -> Result<Self> {
         let is_remote = files.iter().any(|file| file.storage.is_remote());
         let is_compressed = files.iter().any(|file| decompress::is_compressed(&file.storage.name()));
         let mut sample = sample::read(&mut files, options.sample, is_compressed, format == LineFormat::Json).await?;

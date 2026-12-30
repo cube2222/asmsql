@@ -48,6 +48,35 @@ Our guess is that copying takes memory bandwidth that the query needs as well, w
 - **What didn't help:** opening the file again for each piece, so that Linux sees each one as a separate reader.
 - **For measuring,** read files from start to end before. [Our benchmark](../../crates/cli/benches/engines.rs) does that.
 
+## Opening many local files
+
+Until 2026-12-30, opening 100 files of ClickBench took 15 to 18 ms, for only about 8 ms of CPU time. Each has 105 columns, 3 row groups, and a footer of 34 KB. Most of that was waiting, and not for the disk:
+
+**On Linux, a process with several threads waits for all cores when its table of open files gets too small.** That's at 64, 128, 256 and 512 files, and it's a few milliseconds each time. Opening `/etc/passwd` 1,000 times, on the Graviton5 with 8 cores:
+
+| | |
+|---|---|
+| One thread | 0.7 ms |
+| Next to 8 others that do nothing | 24.6 ms, with four waits of 2 to 12 ms |
+| The same, if there was room for more files before these started | 0.7 ms |
+
+So `sqlasm` makes room for 16,384 files at its start, which takes 8 µs. Connections to S3 count as open files, too.
+
+**The rest was many small steps.** Best times of `EXPLAIN` in ms, for whole processes in turns, with nothing else on the 8 cores:
+
+| Files | 1 | 10 | 100 | 1,000 |
+|---|---|---|---|---|
+| Before, `89c9abde` | 1.9 | 2.4 | 11.5 | 98 |
+| Now | 1.8 | 2.0 | 3.2 | 14 |
+
+- **All threads open, read and parse files,** each of them one after the other. Before, every step of every file went to another thread and back, and only two threads parsed.
+- **The last 64 KB are read at once,** instead of first the length of the footer, and then the footer.
+- **Files with the same schema share it.** It's only parsed once, and only compared as bytes for all others. Finding 105 columns by name in 100 files took 1 ms, and now 0.04.
+- **A file is only mapped once something reads its data,** so not for `EXPLAIN`, or if the footer rules it out.
+- **Listing a folder is enough** if only the last part of a path has wildcards. In general, there's a question to the system for each file.
+
+Source: the first table comes from a small C program that wasn't kept
+
 ## Snappy
 
 ### Why it's slow

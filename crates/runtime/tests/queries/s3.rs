@@ -8,7 +8,7 @@ use crate::{
 use runtime::{Cancel, Engine, Error, Options, S3Options};
 use std::{
     ops::Range,
-    sync::{LazyLock, atomic::Ordering::SeqCst},
+    sync::{Arc, LazyLock, Mutex, atomic::Ordering::SeqCst},
     time::{Duration, Instant},
 };
 
@@ -504,6 +504,28 @@ fn compressed_files() {
         let (_, ranges) = read(&format!("SELECT sum(n) FROM 's3://bucket/{name}'"));
         assert!(ranges.iter().sum::<usize>() <= size + (1 << 20) + 1, "{ranges:?} of {size} bytes in {name}");
     }
+}
+
+/// The listing says how large files are. If they are too large to be read at once, all of them are opened at the same time, also if there are more to be found. So the first one isn't opened alone.
+#[test]
+fn large_files_are_opened_together() {
+    let large = &DATA.iter().find(|(name, _)| name == "large.parquet").unwrap().1;
+    let server = Server::start((0..7).map(|i| (format!("large/{i}.parquet"), large.clone())), 4);
+    let engine = engine_of(&server, 3);
+    let (started, wait) = (Arc::new(Mutex::new(vec![])), Duration::from_millis(100));
+    let starts = started.clone();
+    server.answer_ranges(move |_, range| {
+        if !range.is_empty() {
+            starts.lock().unwrap().push(Instant::now());
+        }
+        Answer::After(wait)
+    });
+    let result = engine.query("SELECT count(*), max(v % 7), max(a % 5) FROM 's3://bucket/large/*.parquet'").unwrap();
+    assert_eq!(rows(&result)[0][0], Some(7 * 600_000));
+    // The first page has four of them.
+    let started = started.lock().unwrap();
+    let between = started[3] - started[0];
+    assert!(between < wait / 2, "the first files were opened one after the other: {between:?}");
 }
 
 /// How long queries over 10,000 small files take if each request takes 30 ms, or over as many as `FILES` says. `queries s3::speed_of_many_files --ignored --nocapture`

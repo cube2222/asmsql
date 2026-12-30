@@ -22,7 +22,7 @@ use crate::{
     find::{File, Files, Wanted},
     limit::{QueryMemory, ReadMemory},
     lines::{self, Failure, LineFile, OwnOr, Streams},
-    parquet::{self, ADVICE, Casts, DIFFERENT, ParquetFile, Reading, Skipping, parts::Sharing},
+    parquet::{self, ADVICE, Casts, DIFFERENT, Opener, ParquetFile, Reading, Skipping, parts::Sharing},
     schedule::{self, Budget, Fetched, Helpers, Stop},
     sink::Sink,
 };
@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 use crossbeam_channel::Sender;
-use futures_util::{StreamExt, stream::{self, poll_fn}};
+use futures_util::{StreamExt, future::try_join_all, stream::{self, poll_fn}};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
@@ -61,8 +61,12 @@ const MANY_ROWS: u128 = MOST_ROWS as u128 / 2;
 /// If only a part of the files was found, there are probably this many times as many.
 const UNKNOWN_FILES: usize = 100;
 
-/// If a query probably doesn't need all files, it asks for this many times as many as before once it's done with those, and at first for as many as in the first table.
+/// If a query probably doesn't need all files, it asks for more of them once it's done with those before. How many goes by the rows that were found so far. If nobody knows that, it's this many
+/// times as many as before, and at first as many as in the first table.
 const GROWTH: usize = 4;
+
+/// It asks for at least so many, because reading several files at the same time doesn't take longer than a single one.
+const LEAST_FILES: usize = 16;
 
 /// How long to wait before looking again whether anything else is needed.
 const LOOK_AGAIN: Duration = Duration::from_millis(5);
@@ -194,12 +198,25 @@ struct Incoming<'a> {
     at_once: usize,
     memory: Arc<Semaphore>,
     most: usize,
+    opener: Arc<Opener>,
 }
 
 impl Incoming<'_> {
+    /// Decides how many files to ask for, given how many rows are wanted, how many were found, and how many files these are from. Without any, it's probably one that's rare, and then all
+    /// files are asked for right away.
+    fn expect(&mut self, [wanted, found]: [usize; 2], files: usize) {
+        if self.at_once != usize::MAX {
+            let more = (files as u128 * wanted.saturating_sub(found) as u128 * 5 / 4).checked_div(found as u128);
+            self.at_once = more.map_or(usize::MAX, |more| (more as usize).max(LEAST_FILES));
+        }
+    }
+
     /// `None` after the last ones.
     async fn next(&mut self) -> Result<Option<Opened>> {
         let state = &mut *self.table.files.state.lock().await;
+        if self.at_once == usize::MAX {
+            state.hurry();
+        }
         loop {
             // Listing the files takes much less time than reading that many rows.
             if state.has_all() && !self.can_end_early && usual_rows(&self.table.first, state.files.len()) > MANY_ROWS {
@@ -219,10 +236,7 @@ impl Incoming<'_> {
             if let FileFormat::Lines(_) = self.table.files.format {
                 if !self.waiting.is_empty() {
                     let count = self.waiting.len().min(self.at_once);
-                    let mut files = vec![];
-                    for file in self.waiting.drain(..count) {
-                        files.push(LineFile::open(file.open()?).await?);
-                    }
+                    let files = try_join_all(self.waiting.drain(..count).map(File::open_lines)).await?;
                     self.at_once = self.at_once.saturating_mul(GROWTH);
                     state.look_ahead();
                     return Ok(Some(Opened::Lines(files)));
@@ -235,11 +249,11 @@ impl Incoming<'_> {
             while self.opening.len() < self.at_once
                 && let Some(file) = self.waiting.pop_front()
             {
-                let (file, memory, most) = (file.open()?, self.memory.clone(), self.most);
+                let (memory, most, opener) = (self.memory.clone(), self.most, self.opener.clone());
                 self.opening.spawn(async move {
                     let size = file.first_read().max(UNIT).div_ceil(UNIT).min(most);
                     let permit = memory.acquire_many_owned(size as u32).await.expect("it's never closed");
-                    let file = ParquetFile::open(file, Arc::new(AtomicUsize::new(usize::MAX))).await?;
+                    let file = file.open_parquet(opener).await?;
                     Ok((file, permit))
                 });
             }
@@ -339,7 +353,7 @@ impl Engine {
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
         let first = table.first.names_of_files().into_iter().collect();
         let at_once = if scan.can_end_early { table.first.count_files() } else { usize::MAX };
-        let mut incoming = Incoming { table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units };
+        let mut incoming = Incoming { table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, opener: Opener::new(usize::MAX) };
         let given = &AtomicUsize::new(0);
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), Morsel(number, morsel), helpers: &Helpers| {
             let chunk = chunks.lock().unwrap()[&number].clone();
@@ -379,8 +393,11 @@ impl Engine {
                         None => {
                             let next = async {
                                 // These may have had enough rows. If one of them fails, nobody reads what comes after it, so they are never done.
-                                while scan.can_end_early && stop.needs(morsels) && !chunks.lock().unwrap().is_empty() {
+                                while incoming.at_once != usize::MAX && stop.needs(morsels) && !chunks.lock().unwrap().is_empty() {
                                     _ = timeout(LOOK_AGAIN, is_done.notified()).await;
+                                }
+                                if let Some(progress) = stop.progress() {
+                                    incoming.expect(progress, files);
                                 }
                                 if stop.needs(morsels) { incoming.next().await } else { Ok(None) }
                             };

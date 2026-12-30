@@ -13,14 +13,15 @@ use crate::{
     growing::GrowingTable,
     lines::{FIRST_FILES, LineFile},
     s3::search::Search,
-    storage::{self, Storage},
+    parquet::{Opener, ParquetFile},
+    storage::{Storage, in_background, open_all},
 };
 use compiler::{Command, Expr, Facts, Known, Schema, Statement, filters_of_files, grouped};
 use futures_util::future::try_join_all;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::{Mutex, mpsc::unbounded_channel};
@@ -61,12 +62,29 @@ impl File {
         }
     }
 
-    pub fn open(&self) -> Result<Arc<dyn Storage>> {
+    /// See [`Storage::first_read`].
+    pub fn first_read(&self) -> usize {
+        if let File::Remote(file) = self { file.first_read() } else { 0 }
+    }
+
+    pub(crate) async fn open_parquet(self, opener: Arc<Opener>) -> Result<ParquetFile> {
         match self {
-            File::Local(path) => Ok(storage::local_files(&[path])?.remove(0)),
-            File::Remote(file) => Ok(file.clone()),
+            File::Local(path) => in_background(move || opener.open_local(&path, &mut vec![])).await,
+            File::Remote(file) => opener.open(file).await,
         }
     }
+
+    pub async fn open_lines(self) -> Result<LineFile> {
+        match self {
+            File::Local(path) => in_background(move || LineFile::open_local(&path, &mut vec![])).await,
+            File::Remote(file) => LineFile::open(file).await,
+        }
+    }
+}
+
+/// If all of them are local.
+fn local_paths(files: &[File]) -> Option<Vec<PathBuf>> {
+    files.iter().map(|file| if let File::Local(path) = file { Some(path.clone()) } else { None }).collect()
 }
 
 /// The files that a path matches, as far as they were found.
@@ -118,6 +136,17 @@ impl Wanted {
     pub fn has(&self, name: &str) -> bool {
         self.is_all() || !self.folders.can_be_in(name) || self.uses.iter().any(|filters| file_columns::is_needed(&self.folders, self.first, name, filters))
     }
+}
+
+/// All local files that a path matches, in any order. `None` if it can't be one.
+fn local_files(path: &str) -> Option<Vec<PathBuf>> {
+    // Without wildcards in the folder, listing it is enough. In general, there's a question to the system about each file.
+    let is_plain = |folder: &str| !has_wildcard(folder) && !folder.is_empty() && Path::new(folder).components().collect::<PathBuf>().as_os_str() == folder && !folder.starts_with('.');
+    let listed = path.rsplit_once('/').filter(|(folder, name)| is_plain(folder) && has_wildcard(name) && !name.contains("**"));
+    let Some((folder, name)) = listed else { return Some(glob::glob(path).ok()?.flatten().collect()) };
+    let (pattern, entries) = (glob::Pattern::new(name).ok()?, std::fs::read_dir(folder).ok()?);
+    let names = entries.flatten().map(|entry| entry.file_name());
+    Some(names.filter(|name| name.to_str().is_some_and(|name| pattern.matches(name))).map(|name| Path::new(folder).join(name)).collect())
 }
 
 /// Whether a path can stand for several files.
@@ -234,11 +263,15 @@ impl Files {
             let open = ParquetTable::open(found, true, folders, engine.memory_for_files(), engine.options.time_zone, engine.options.parts.rows);
             // The others are done once this has dropped the sender.
             let search = async move {
-                while let Some(found) = state.more().await? {
+                // Some may have been found before.
+                let mut found = Some(0..state.files.len());
+                while let Some(more) = found {
+                    let remote = state.files[more].iter().filter_map(|file| if let File::Remote(file) = file { Some(file.clone()) } else { None });
                     // Nobody needs the others if opening one of them failed.
-                    if state.files[found].iter().try_for_each(|file| sender.send(file.open()?).map_err(|_| Error::NoFiles)).is_err() {
+                    if remote.map(|file| sender.send(file)).any(|sent| sent.is_err()) {
                         break;
                     }
+                    found = state.more().await?;
                 }
                 Ok(())
             };
@@ -270,8 +303,8 @@ impl Files {
             if let Table::Lines(first) = &**first {
                 let known: HashMap<String, &LineFile> = first.line_files().map(|file| (file.name(), file)).collect();
                 let open = |file: &File| {
-                    let (known, file) = (known.get(&file.name()).copied(), file.open());
-                    async move { if let Some(known) = known { Ok(known.clone()) } else { LineFile::open(file?).await } }
+                    let (known, file) = (known.get(&file.name()).copied(), file.clone());
+                    async move { if let Some(known) = known { Ok(known.clone()) } else { file.open_lines().await } }
                 };
                 let opened = try_join_all(files.iter().map(open)).await?;
                 return Ok(Arc::new(first.with_files(opened, Some(folders)).into()));
@@ -420,16 +453,26 @@ impl Engine {
         let Found::Files(files) = self.find(name, opened, cancel)? else { return Ok(None) };
         self.wait_for(
             async {
+                let may_leave_out = self.may_leave_out(statement, &[Found::Files(files.clone())]);
                 let is_worth_it = {
-                    let state = files.state.lock().await;
-                    // Opening a few local files is fast, and then more is known about them.
-                    !state.has_all() || ends_early && state.files.len() > FIRST_FILES
+                    let state = &mut *files.state.lock().await;
+                    // Opening large files doesn't take long compared to reading them, and then more is known about all of them. If the first one was opened alone, that would take longer.
+                    if let FileFormat::Parquet = files.format && !ends_early && !may_leave_out && !state.has_all() {
+                        state.hurry();
+                        if state.files.is_empty() {
+                            state.more().await?;
+                        }
+                        state.files.first().is_none_or(|file| matches!(file, File::Remote(file) if file.is_read_at_once()))
+                    } else {
+                        // The same goes for a few local files.
+                        !state.has_all() || ends_early && state.files.len() > FIRST_FILES
+                    }
                 };
                 if !is_worth_it {
                     return Ok(None);
                 }
                 let (mut wanted, mut had_name) = (Wanted::all(), false);
-                if self.may_leave_out(statement, &[Found::Files(files.clone())]) {
+                if may_leave_out {
                     let first = [files.first(self, None, !ends_early).await?];
                     wanted = self.wanted(statement, &first, 0);
                     had_name = !first[0].schema().hidden.is_empty();
@@ -477,7 +520,7 @@ impl Engine {
         let (search, files) = if name.starts_with("s3://") {
             (Some(self.wait_for(self.s3.search(name), cancel)?), vec![])
         } else {
-            let mut files: Vec<File> = glob::glob(name).map_err(|_| unknown())?.flatten().map(File::Local).collect();
+            let mut files: Vec<File> = local_files(name).ok_or_else(unknown)?.into_iter().map(File::Local).collect();
             if files.is_empty() {
                 return Err(unknown());
             }
@@ -491,11 +534,47 @@ impl Engine {
 
     /// Opens files as a table, with their rows in this order.
     async fn open_files(&self, format: FileFormat, files: &[File], folders: Folders) -> Result<Table> {
-        let files = found(files.iter().map(File::open).collect::<Result<_>>()?);
-        let (zone, lines) = (self.options.time_zone, &self.options.lines);
+        let (zone, lines, threads) = (self.options.time_zone, &self.options.lines, self.options.threads);
+        if let Some(paths) = local_paths(files) {
+            return Ok(match format {
+                FileFormat::Parquet => {
+                    let opener = Opener::new(0);
+                    let files = open_all(paths, threads, move |path, buffer| opener.open_local(path, buffer)).await?;
+                    ParquetTable::of_files(files, Some(folders), 0, zone, self.options.parts.rows)?.into()
+                }
+                FileFormat::Lines(format) => LineTable::of_files(open_all(paths, threads, LineFile::open_local).await?, Some(folders), format, lines, zone).await?.into(),
+            });
+        }
+        let files = found(files.iter().filter_map(|file| if let File::Remote(file) = file { Some(file.clone()) } else { None }).collect());
         Ok(match format {
             FileFormat::Parquet => ParquetTable::open(files, false, Some(folders), self.memory_for_files(), zone, self.options.parts.rows).await?.into(),
             FileFormat::Lines(format) => LineTable::open(files, false, Some(folders), format, lines, zone).await?.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Listing a folder finds the same files as asking for each of them.
+    #[test]
+    fn local_files_as_with_glob() {
+        let root = std::env::temp_dir().join(format!("find-test-{}", std::process::id()));
+        for name in ["a/1.csv", "a/2.csv", "a/.hidden.csv", "a/10.csv", "a/x[1].csv", "a/ż.csv", "a/2.parquet", "a/sub/3.csv", "b.csv/4.csv", "b.csv/5.txt"] {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let root_name = root.display().to_string();
+        for (pattern, count) in [("a/*.csv", 6), ("a/?.csv", 3), ("a/[12].csv", 2), ("a/[!1].csv", 2), ("a/x[[]1].csv", 1), ("a/1*", 2), ("*.csv", 1), ("a/*", 8), ("*/*.csv", 7), ("a/**/3.csv", 1), ("a/1.csv", 1), ("a//*.csv", 6), ("a/../a/*.csv", 6), ("c/*.csv", 0), ("a/*.json", 0)] {
+            let path = format!("{root_name}/{pattern}");
+            let mut found = local_files(&path).unwrap_or_default();
+            let mut expected: Vec<PathBuf> = glob::glob(&path).unwrap().flatten().collect();
+            found.sort();
+            expected.sort();
+            assert_eq!((found.len(), &found), (count, &expected), "{pattern}");
+        }
+        assert!(local_files(&format!("{root_name}/a/[.csv")).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -81,7 +81,7 @@ pub fn give_memory_back() {
 
 /// Allows this process to have as many open files and connections as the system lets it. By default,
 /// that's often only 256 or 1024, which is too few for tables that consist of many files. This is also
-/// for programs to call when they start.
+/// for programs to call when they start, before they have other threads.
 pub fn allow_many_files() {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
@@ -92,4 +92,14 @@ pub fn allow_many_files() {
             break;
         }
     }
+    // Linux makes room for 64 files at first, and doubles that whenever it's not enough. With several threads, each time takes several milliseconds, because it waits for all cores.
+    unsafe {
+        let last = libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, USUAL_FILES - 1);
+        if last >= 0 {
+            libc::close(last);
+        }
+    }
 }
+
+/// Room for so many files takes 128 KB, and a few microseconds.
+const USUAL_FILES: i32 = 1 << 14;

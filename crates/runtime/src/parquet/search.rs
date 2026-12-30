@@ -160,7 +160,7 @@ impl Search {
         // The others are the same for a whole file, and that's known already.
         let of_table = table.columns.get(column)?;
         let mut forms: Vec<(Physical, Option<Conversion>, Arc<Values>)> = vec![];
-        for in_file in &of_table.files {
+        for in_file in &of_table.files.kinds {
             let InFile::Values { physical, conversion, nesting: None, .. } = in_file else { continue };
             if !forms.iter().any(|(known, other, _)| (known, other) == (physical, conversion)) {
                 forms.extend(values(of_table.ty, *physical, *conversion).map(|values| (*physical, *conversion, Arc::new(values))));

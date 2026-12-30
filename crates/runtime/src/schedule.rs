@@ -108,6 +108,8 @@ pub struct Stop {
     /// far.
     first: Arc<AtomicUsize>,
     started: Arc<AtomicUsize>,
+    /// If the first rows are enough: how many of them, and how many were found so far, also after others that aren't there yet.
+    wanted: Arc<[AtomicUsize; 2]>,
 }
 
 impl Stop {
@@ -118,7 +120,7 @@ impl Stop {
     /// For rows that can be among the best ones by any of several keys, see [`BestFirst`](compiler::BestFirst).
     pub fn with_keys(cancel: &Cancel, keys: usize) -> Self {
         let (end, bounds) = (Arc::new(AtomicUsize::new(usize::MAX)), (0..keys).map(|_| SharedBound::new()).collect());
-        Stop { cancel: cancel.clone(), enough: Cancel::new(), bounds, end, first: Arc::default(), started: Arc::default() }
+        Stop { cancel: cancel.clone(), enough: Cancel::new(), bounds, end, first: Arc::default(), started: Arc::default(), wanted: Arc::default() }
     }
 
     /// See [`Cancel::note`].
@@ -142,6 +144,22 @@ impl Stop {
     /// Whether some rows may still be good enough, given the smallest start that they can have by each key. Without any, nothing is known about them.
     pub fn is_needed(&self, least: &[Start]) -> bool {
         least.is_empty() || least.iter().zip(&*self.bounds).any(|(least, bound)| bound.admits(least))
+    }
+
+    /// So many rows are enough.
+    pub fn want(&self, rows: usize) {
+        self.wanted[0].store(rows, Relaxed);
+    }
+
+    /// Some of these were found.
+    pub fn found(&self, rows: usize) {
+        self.wanted[1].fetch_add(rows, Relaxed);
+    }
+
+    /// How many rows are wanted, and how many of them were found so far. `None` if nobody knows that.
+    pub fn progress(&self) -> Option<[usize; 2]> {
+        let [wanted, found] = [0, 1].map(|number| self.wanted[number].load(Relaxed));
+        (wanted > 0).then_some([wanted, found])
     }
 
     /// The morsels from here on are from the next table, and are numbered from 0 again. All of those before are done.

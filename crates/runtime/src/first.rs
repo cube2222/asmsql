@@ -53,6 +53,7 @@ impl<'a> FirstRows<'a> {
     pub fn new(needed: usize, stop: &'a Stop, only_if_few: Option<usize>) -> Self {
         let progress = Progress { morsels: vec![], done: 0, before: 0, end: usize::MAX, failed: None };
         let few = only_if_few.map(|all| Few { all, seen: AtomicUsize::new(0), left: AtomicUsize::new(0), are_too_many: AtomicBool::new(false) });
+        stop.want(needed);
         FirstRows { needed, stop, progress: Mutex::new(progress), few }
     }
 
@@ -75,6 +76,7 @@ impl<'a> FirstRows<'a> {
 
     /// Adds the next rows of a morsel.
     pub fn add(&self, morsel: usize, rows: usize) {
+        self.stop.found(rows);
         self.update(morsel, |progress| progress.morsels[morsel].rows += rows);
     }
 

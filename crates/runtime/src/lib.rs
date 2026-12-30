@@ -88,14 +88,15 @@ use futures_util::stream;
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
 use lines::{Failure, OwnOr, Streams};
-use parquet::{Casts, Reading, Skipping, parts::Sharing};
+use parquet::{Casts, Opener, Reading, Skipping, parts::Sharing};
+use storage::open_all;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
 use s3::S3;
 use schedule::{Budget, BufferPool, Fetched, Helpers, Stop};
 use sink::Sink;
-use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -449,7 +450,10 @@ impl Engine {
 
     /// Opens local Parquet files as a single table, with their rows in this order.
     pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<ParquetTable> {
-        self.open_storage(storage::local_files(paths)?)
+        let paths: Vec<PathBuf> = paths.iter().map(|path| path.as_ref().into()).collect();
+        let opener = Opener::new(0);
+        let files = self.io.block_on(open_all(paths, self.options.threads, move |path, buffer| opener.open_local(path, buffer)))?;
+        if files.is_empty() { Err(Error::NoFiles) } else { ParquetTable::of_files(files, self.folders(), 0, self.options.time_zone, self.options.parts.rows) }
     }
 
     pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {

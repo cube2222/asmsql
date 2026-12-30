@@ -9,11 +9,15 @@ use std::{
     io,
     ops::{Deref, Range},
     os::{fd::AsRawFd, unix::fs::{FileExt, MetadataExt}},
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
     ptr::null_mut,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
+use tokio::task::JoinSet;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -42,6 +46,11 @@ pub trait Storage: Send + Sync {
     /// takes a while, it's worth reading more than necessary.
     fn first_read(&self) -> usize {
         0
+    }
+
+    /// Whether that's certainly the whole file.
+    fn is_read_at_once(&self) -> bool {
+        false
     }
 
     /// How long the file is.
@@ -250,17 +259,31 @@ fn page_size() -> usize {
 pub struct LocalFile {
     name: String,
     file: Arc<File>,
-    /// `None` for empty files, which can't be mapped.
-    map: Option<Arc<Map>>,
+    /// Only once somebody needs its data. `None` for empty files, which can't be mapped.
+    map: OnceLock<Option<Arc<Map>>>,
 }
 
 impl LocalFile {
-    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref();
-        let file = File::open(path)?;
-        let map = Map::new(&file).ok().map(Arc::new);
-        Ok(LocalFile { name: path.display().to_string(), file: Arc::new(file), map })
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let name = path.as_ref().display().to_string();
+        match File::open(path) {
+            Ok(file) => Ok(LocalFile { name, file: Arc::new(file), map: OnceLock::new() }),
+            Err(source) => Err(Error::Io { name, source }),
+        }
     }
+
+    /// Reads the last bytes into the buffer, as [`Storage::read_end`] does, and returns the size of the file. It may have to wait for the disk.
+    pub fn end(&self, len: usize, bytes: &mut Vec<u8>) -> Result<u64> {
+        end_of(&self.file, len, bytes).map_err(|source| Error::Io { name: self.name.clone(), source })
+    }
+}
+
+fn end_of(file: &File, len: usize, bytes: &mut Vec<u8>) -> io::Result<u64> {
+    let size = file.metadata()?.len();
+    let len = size.min(len as u64);
+    bytes.resize(len as usize, 0);
+    file.read_exact_at(bytes, size - len)?;
+    Ok(size)
 }
 
 impl Storage for LocalFile {
@@ -275,11 +298,8 @@ impl Storage for LocalFile {
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let file = self.file.clone();
         in_background(move || {
-            let size = file.metadata()?.len();
-            let len = size.min(len as u64);
-            let mut bytes = vec![0; len as usize];
-            file.read_exact_at(&mut bytes, size - len)?;
-            Ok(End { size, bytes })
+            let mut bytes = vec![];
+            Ok(End { size: end_of(&file, len, &mut bytes)?, bytes })
         })
     }
 
@@ -296,7 +316,7 @@ impl Storage for LocalFile {
     }
 
     fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
-        let map = self.map.as_ref()?;
+        let map = self.map.get_or_init(|| Map::new(&self.file).ok().map(Arc::new)).as_ref()?;
         let range = range.start as usize..range.end as usize;
         // The rest of the last page is readable, and full of zeros.
         let fits = range.end + padding <= map.len.next_multiple_of(page_size());
@@ -304,16 +324,39 @@ impl Storage for LocalFile {
     }
 }
 
-/// Local files as storage.
-pub fn local_files(paths: &[impl AsRef<Path>]) -> Result<Vec<Arc<dyn Storage>>> {
-    let open = |path: &Path| -> io::Result<Arc<dyn Storage>> { Ok(Arc::new(LocalFile::open(path)?)) };
-    let error = |path: &Path, source| Error::Io { name: path.display().to_string(), source };
-    paths.iter().map(|path| open(path.as_ref()).map_err(|source| error(path.as_ref(), source))).collect()
+/// Runs a function that may have to wait for the disk.
+pub fn in_background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> BoxFuture<T> {
+    Box::pin(async { tokio::task::spawn_blocking(f).await.expect("reading doesn't panic") })
 }
 
-/// Runs a function that may have to wait for the disk.
-fn in_background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> BoxFuture<T> {
-    Box::pin(async { tokio::task::spawn_blocking(f).await.expect("reading doesn't panic") })
+/// Opens many local files at the same time, with the results in their order. Each thread opens one after the other, because handing each of them over would take longer than that.
+/// They have a buffer that they can use for all of them.
+pub async fn open_all<T: Send + 'static>(paths: Vec<PathBuf>, threads: usize, open: impl Fn(&Path, &mut Vec<u8>) -> Result<T> + Clone + Send + 'static) -> Result<Vec<T>> {
+    let (threads, next) = (threads.min(paths.len()), OpenNext(Arc::new((paths, AtomicUsize::new(0)))));
+    let mut opening = JoinSet::new();
+    for _ in 0..threads {
+        let (next, open) = (next.0.clone(), open.clone());
+        opening.spawn_blocking(move || {
+            let ((paths, next), mut buffer) = (&*next, vec![]);
+            let numbers = std::iter::from_fn(|| Some(next.fetch_add(1, Relaxed)));
+            numbers.map_while(|number| Some((number, paths.get(number)?))).map(|(number, path)| Ok((number, open(path, &mut buffer)?))).collect::<Result<Vec<_>>>()
+        });
+    }
+    let mut files = vec![];
+    while let Some(opened) = opening.join_next().await {
+        files.extend(opened.expect("opening doesn't panic")?);
+    }
+    files.sort_unstable_by_key(|(number, _)| *number);
+    Ok(files.into_iter().map(|(_, file)| file).collect())
+}
+
+/// If nobody waits for the files anymore, no thread opens another one.
+struct OpenNext(Arc<(Vec<PathBuf>, AtomicUsize)>);
+
+impl Drop for OpenNext {
+    fn drop(&mut self) {
+        self.0.1.store(self.0.0.len(), Relaxed);
+    }
 }
 
 #[cfg(test)]

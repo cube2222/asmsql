@@ -122,6 +122,10 @@ impl Storage for S3File {
         true
     }
 
+    fn is_read_at_once(&self) -> bool {
+        self.0.size.is_some_and(|size| size as usize <= SMALL)
+    }
+
     fn first_read(&self) -> usize {
         match self.0.size.map(|size| size as usize) {
             Some(size) if size <= SMALL => size,

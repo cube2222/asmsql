@@ -741,6 +741,8 @@ impl Expr {
             ExprKind::And(parts) => return parts.iter().map(change).reduce(Expr::and).expect("there are at least two"),
             ExprKind::Or(parts) => return parts.iter().map(change).reduce(Expr::or).expect("there are at least two"),
             ExprKind::Hash(values) => return Expr::hash(values.iter().map(change).collect()),
+            // It can be a constant now.
+            ExprKind::OfText { function, value } => return Expr { ty: self.ty, ..Expr::of_text(function.clone(), change(value)) },
             ExprKind::Composite(parts) => return Expr { ty: self.ty, kind: ExprKind::Composite(parts.iter().map(change).collect()) },
             ExprKind::Extreme { largest, left, right } => return Expr::extreme(*largest, change(left), change(right)),
             ExprKind::Reduced { list, others, reduce } => return Expr::reduced(change(list), others.iter().map(change).collect(), (**reduce).clone()),
@@ -750,7 +752,7 @@ impl Expr {
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::LargeConstant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
-            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Composite(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => unreachable!("they are handled above"),
+            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::OfText { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Composite(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -770,7 +772,6 @@ impl Expr {
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
             ExprKind::InForm { value, form } => ExprKind::InForm { value: change(value), form: *form },
             ExprKind::Parsed { value, error } => ExprKind::Parsed { value: change(value), error: change(error) },
-            ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
             ExprKind::Not(value) => ExprKind::Not(change(value)),
             ExprKind::IsNull(value) => ExprKind::IsNull(change(value)),
@@ -995,7 +996,8 @@ impl Expr {
             _ => {}
         }
         // These may have other parts by now.
-        let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. });
+        let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. })
+            || matches!(self.kind, ExprKind::OfText { .. }) && !matches!(expr.kind, ExprKind::OfText { .. });
         let bounds = if has_changed { expr.bounds(input) } else { expr.bounds_over(&parts, input) };
         if bounds.min == bounds.max && !bounds.nullable && !expr.can_fail(input) { constant(bounds.min) } else { (expr, bounds) }
     }

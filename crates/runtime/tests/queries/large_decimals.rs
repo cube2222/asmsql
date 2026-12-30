@@ -553,6 +553,22 @@ fn casts_and_constants() {
     }
 }
 
+/// Two constants are only compared once all numbers have become large ones, and `string_agg` asked for that as if there were a column. So it crashed while planning.
+#[test]
+fn comparisons_of_constants() {
+    let most = "9".repeat(38);
+    let [least, most] = [format!("CAST('-{most}' AS DECIMAL(38, 0))"), format!("CAST('{most}' AS DECIMAL(38, 0))")];
+    for engine in [engine(), with_large_decimals()] {
+        for (query, expected) in [
+            (format!("SELECT string_agg(CASE WHEN {least} = {most} THEN 'a' ELSE 'b' END, '' ORDER BY i) FROM generate_series(1, 3) AS t(i)"), "bbb"),
+            (format!("SELECT string_agg(CASE WHEN {least} < {most} THEN 'a' ELSE 'b' END, '' ORDER BY i DESC) FROM generate_series(1, 3) AS t(i)"), "aaa"),
+            (format!("SELECT string_agg(CASE WHEN c THEN '1' ELSE '0' END, '' ORDER BY i) FROM (VALUES (0, {least} = {most}), (1, {least} = {least}), (2, false)) AS t(i, c)"), "010"),
+        ] {
+            assert_eq!(rows(&engine, &query).unwrap().1, [expected], "{query}");
+        }
+    }
+}
+
 /// What isn't possible yet is an error, and never a wrong result. Whole numbers stay at 64 bits.
 #[test]
 fn errors() {

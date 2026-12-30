@@ -3,7 +3,7 @@
 use super::account::Account;
 use crate::{
     storage::End,
-    web::{Answer, Failure, Retries, Traffic, connections::Connections, messages::Length, pace::Limit, permanent, requests::Part},
+    web::{Answer, Failure, SMALL_BODY, Retries, Traffic, connections::Connections, messages::Length, pace::Limit, permanent, requests::Part},
 };
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode, Uri};
@@ -15,6 +15,12 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Semaphore;
+
+/// How often to believe that a bucket is somewhere else. Once is usual.
+const MOST_REGIONS: usize = 5;
+
+/// More than a page of a listing can have: a thousand keys with a thousand characters, each of them escaped.
+const LARGEST_PAGE: usize = 32 << 20;
 
 /// What has to be escaped in the query of a URL, and in its path.
 const IN_QUERY: AsciiSet = NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
@@ -77,23 +83,26 @@ impl Bucket {
     /// identifies this version of it.
     pub async fn read_end(&self, key: &str, etag: Option<&str>, len: usize) -> io::Result<(End, String)> {
         let _permit = self.traffic.permit(len).await;
-        let range = format!("bytes=-{len}");
         let mut retries = Retries::default();
         loop {
-            match self.try_read_end(key, etag, &range).await {
+            match self.try_read_end(key, etag, len).await {
                 Ok(end) => return Ok(end),
                 Err(failure) => retries.after(failure).await?,
             }
         }
     }
 
-    async fn try_read_end(&self, key: &str, etag: Option<&str>, range: &str) -> Result<(End, String), Failure> {
-        let mut answer = self.get(&escape_path(key), &[("range", Some(range)), ("if-match", etag)]).await?;
+    async fn try_read_end(&self, key: &str, etag: Option<&str>, len: usize) -> Result<(End, String), Failure> {
+        let mut answer = self.get(&escape_path(key), &[("range", Some(&format!("bytes=-{len}"))), ("if-match", etag)]).await?;
         // Such as "bytes 100-199/200".
         let size = answer.header("content-range").and_then(|range| range.rsplit('/').next()?.parse().ok());
-        let size = size.ok_or_else(|| permanent("the server doesn't support reading parts of a file"))?;
+        let size: u64 = size.ok_or_else(|| permanent("the server doesn't support reading parts of a file"))?;
+        if *answer.response.body() != Length::Known(size.min(len as u64) as usize) {
+            // Probably an error that somebody on the way has made of it.
+            return Err(Failure { error: io::Error::other("the server returned something else than the end of the file"), temporary: true, overloaded: true });
+        }
         let etag = answer.header("etag").unwrap_or_default().to_string();
-        let bytes = answer.body().await;
+        let bytes = answer.body(len).await;
         Ok((End { size, bytes: self.traffic.finish(answer, bytes)? }, etag))
     }
 
@@ -141,7 +150,7 @@ impl Bucket {
 
     async fn try_list(&self, target: &str) -> Result<Vec<u8>, Failure> {
         let mut answer = self.get(target, &[]).await?;
-        let page = answer.body().await;
+        let page = answer.body(LARGEST_PAGE).await;
         self.traffic.finish(answer, page)
     }
 
@@ -163,7 +172,7 @@ impl Bucket {
 
     async fn try_change(&self, target: &str, change: &Change<'_>) -> Result<(HeaderMap, Vec<u8>), Failure> {
         let mut answer = self.send(&change.method, target, &[], &change.body).await?;
-        let body = answer.body().await;
+        let body = answer.body(SMALL_BODY).await;
         let headers = answer.response.headers().clone();
         let body = self.traffic.finish(answer, body)?;
         let text = String::from_utf8_lossy(&body);
@@ -184,7 +193,7 @@ impl Bucket {
     }
 
     async fn send(&self, method: &Method, target: &str, headers: &[(&str, Option<&str>)], body: &Bytes) -> Result<Answer, Failure> {
-        loop {
+        for _ in 0..MOST_REGIONS {
             let site = self.site();
             let mut request = Request::builder().method(method).uri(format!("{}{target}", site.url));
             for (name, value) in headers {
@@ -205,13 +214,14 @@ impl Bucket {
                 continue;
             }
             let status = answer.response.status();
-            let mut refused = refused(status, &String::from_utf8_lossy(&answer.body().await?));
+            let mut refused = refused(status, &String::from_utf8_lossy(&answer.body(SMALL_BODY).await?));
             if status == StatusCode::FORBIDDEN && !signed {
                 refused.message += " (the request wasn't signed, because no credentials were found)";
             }
             let temporary = status.is_server_error() || [StatusCode::TOO_MANY_REQUESTS, StatusCode::REQUEST_TIMEOUT].contains(&status);
             return Err(Failure { error: io::Error::other(refused), temporary, overloaded: true });
         }
+        Err(permanent("the server says again and again that the bucket is in another region"))
     }
 }
 

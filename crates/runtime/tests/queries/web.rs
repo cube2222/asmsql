@@ -104,6 +104,7 @@ fn mistakes() {
         ("SELECT * FROM '~/secret/small.csv'", "HTTP status 403 Forbidden"),
         ("SELECT * FROM '~/confused/small.csv'", "the server only sends parts of the file that nobody asked for"),
         ("SELECT * FROM '~/confused/small.parquet'", "the server only sends parts of the file that nobody asked for"),
+        ("SELECT * FROM '~/huge/small.csv'", "the server says that the file has 18446744073709551615 bytes"),
         ("SELECT * FROM '~/loop/small.csv'", "again and again that the file is somewhere else"),
         ("SELECT max(s) FROM '~/replaced/large.parquet'", "the file was replaced while reading it"),
         ("SELECT * FROM '~/good/*.parquet'", "wildcards don't work here"),

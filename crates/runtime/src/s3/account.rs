@@ -5,7 +5,7 @@
 //! containers and EC2 instances. It does its requests with our HTTP client.
 
 use super::S3Options;
-use crate::web::connections::Connections;
+use crate::web::{SMALL_BODY, connections::Connections};
 use aws_lc_rs::{digest, hmac};
 use bytes::Bytes;
 use http::{Request, Response, request::Parts};
@@ -123,7 +123,7 @@ impl HttpSend for System {
             let connections = Connections::new(request.uri(), TIMEOUT).ok_or(io::ErrorKind::InvalidInput)?;
             let (mut connection, response) = connections.send(&request).await?;
             let (head, length) = response.into_parts();
-            Ok::<_, io::Error>(Response::from_parts(head, connection.body(length).await?.into()))
+            Ok::<_, io::Error>(Response::from_parts(head, connection.body(length, SMALL_BODY).await?.into()))
         };
         send.await.map_err(|error| Error::unexpected(format!("{host}: {error}")))
     }

@@ -118,6 +118,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`SUMMARIZE` is approximate for large tables,** as in DuckDB: the number of different values, with a usual error of 0.81%, and the quantiles, which come from a random sample. So these can change a bit from run to run.
 - **`approx_quantile` without groups comes from a random sample from 134M rows on.** You had seen that it's always exact. That's still about as fast, but all values take 1 GB by then.
 - **`USING SAMPLE 10%` takes each row with a chance of 10%.** DuckDB takes or leaves 2,048 rows at once, so from a small table, you get all rows or none.
+- **`s NOT LIKE ANY ('a%', 'b%')` is true if one of the patterns doesn't match,** as in PostgreSQL. `NOT LIKE ALL` is for texts that match none of them.
+- **`HUGEINT` is another name for `DECIMAL(38, 0)`,** so the largest ones, with 39 digits, are an error.
+- **`try(...)` only works for casts, `strptime` and sums of whole numbers.** For everything else that can fail, it's an error that says so.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
 - **Rows of many files on S3 come in the order in which the files arrive,** so without an `ORDER BY`, it can change from run to run. Before, it was the order of the names, but that was never promised.
 - **If the first file has a `SMALLINT` and a later one an `INTEGER`,** the column is a `SMALLINT`, and larger values are an error, as in DuckDB. Before, it became an `INTEGER`.

@@ -65,3 +65,79 @@ SELECT count(*) AS n, count(DISTINCT id) AS different FROM (SELECT * FROM logs U
 SELECT count(*) AS n FROM orders o JOIN users u ON u.id = o.user_id USING SAMPLE 100%
 -- n
 -- 9
+;
+-- As in PostgreSQL
+SELECT id, event FROM events WHERE url LIKE ANY (ARRAY['%/checkout%', '%/cart%']) OR event LIKE ANY (ARRAY['pur%', 'sign%']) ORDER BY id
+-- id | event
+-- 2 | cart
+-- 3 | purchase
+-- 6 | cart
+-- 9 | purchase
+-- 12 | cart
+-- 13 | purchase
+;
+-- As in PostgreSQL
+SELECT path, count(*) AS n FROM pageviews WHERE path NOT LIKE ALL (ARRAY['/blog%', '/robots%', '/missing']) GROUP BY path ORDER BY n DESC, path
+-- path | n
+-- / | 3
+-- /products | 1
+-- /products/7 | 1
+-- /products/8 | 1
+-- /products/8/ | 1
+;
+-- As in PostgreSQL
+SELECT id, email FROM contacts WHERE email ILIKE ANY (ARRAY['%@example.%', '%.org']) ORDER BY id
+-- id | email
+-- 1 | ANN@example.com
+-- 2 | ann@example.com
+-- 3 | bob@example.com
+-- 4 | bob@example.com
+;
+-- As in PostgreSQL
+SELECT name, salary FROM employees ORDER BY salary DESC FETCH FIRST 3 ROWS WITH TIES
+-- name | salary
+-- Zoe | 300000
+-- Xia | 180000
+-- Yan | 150000
+;
+-- As in PostgreSQL
+SELECT string_agg(country, ', ' ORDER BY country) AS most_users FROM (SELECT country FROM users GROUP BY country ORDER BY count(*) DESC FETCH FIRST 1 ROW WITH TIES) AS t
+-- most_users
+-- DE, PL, US
+;
+-- As in DuckDB
+SELECT id, left(line, 40) AS line FROM logs WHERE line GLOB '*[EW][A-Z]*[0-9]' OR line GLOB '????-*' ORDER BY id LIMIT 4
+-- id | line
+-- 1 | 10.0.0.1 - - [01/Mar/2024:10:00:01 +0000
+-- 3 | 10.0.0.1 - - [01/Mar/2024:10:01:00 +0000
+-- 5 | 2024-03-01T12:00:00Z ERROR db: connectio
+-- 6 | 2024-03-01T12:00:05Z INFO web: started
+;
+-- As in DuckDB
+SELECT count(*) AS n FROM pageviews WHERE path GLOB '/products/[0-9]'
+-- n
+-- 2
+;
+-- As in DuckDB
+SELECT cust_no, try(replace(replace(balance, '.', ''), ',', '.')::DECIMAL(10, 2)) AS balance, try(strptime(created, '%d.%m.%Y')::DATE) AS created FROM legacy ORDER BY cust_no
+-- cust_no | balance | created
+-- 000123 | 1234.50 | 2019-12-31
+-- 000124 | -17.00 | 2020-02-01
+-- 000125 | 0.00 | 2021-06-15
+-- 000127 | 12.50 | NULL
+-- A00126 | NULL | 2020-02-29
+;
+-- As in DuckDB
+SELECT a.symbol, a.day, a.close, b.close AS other FROM (SELECT * FROM prices WHERE symbol = 'ACME' ORDER BY day) a POSITIONAL JOIN (SELECT * FROM prices WHERE symbol = 'BOLT' ORDER BY day) b
+-- symbol | day | close | other
+-- ACME | 2024-01-02 | 104.00 | 20.50
+-- ACME | 2024-01-03 | 101.00 | 18.25
+-- ACME | 2024-01-04 | 109.50 | 19.00
+-- ACME | 2024-01-05 | 103.00 | 21.75
+-- ACME | 2024-01-08 | 107.25 | NULL
+-- ACME | 2024-01-09 | 107.25 | NULL
+;
+-- As in DuckDB
+SELECT sum(volume::HUGEINT * 1000000000000000) AS total FROM prices
+-- total
+-- 35000000000000000000

@@ -17,7 +17,9 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | A subquery in `FROM` with `ORDER BY` | Keeps it | Keeps it | Ignores it | Keeps it |
 | `ORDER BY -1` | Error | Error | Ignored | Error |
 | `ORDER BY ALL` | Error | Works | Error | Works |
-| `LIMIT 1.7`, `LIMIT '1'` | Works | Works | Error | Error |
+| `LIMIT 1.7`, `LIMIT '1'` | Works | Works | Error | Works |
+| `ORDER BY x FETCH FIRST 3 ROWS WITH TIES` | Works | Error | Error | Like PostgreSQL |
+| `FETCH FIRST 10 PERCENT ROWS ONLY` | Error | Error | Error | Error |
 | `SELECT DISTINCT a ... ORDER BY b` | Error | Picks one of the rows | Error | Error |
 | `SELECT x FROM (SELECT 1 AS x, 2 AS x)` | Error | The first one | Error | The first one |
 | Two columns with the same name in a result | Works | Works | Error | Works |
@@ -108,6 +110,8 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `approx_quantile` | - | Approximate | Approximate, with another name | Exact with groups, or below 134M rows. Otherwise, it's from a random sample of at least 64,000 values |
 | `approx_count_distinct` | - | Approximate | Approximate, with another name | Exact with groups, or below 8M rows. Otherwise, the usual error is 0.81% |
 | `0x1F`, `0b101` | 31, 5 | 0, with the names `x1F` and `b101` | `1f`, 0 | 31, 5 |
+| `5::HUGEINT` | Error | A whole number with 128 bits | Error | `DECIMAL(38, 0)`, so the largest ones don't fit. `//` works, also for other decimals without digits after the point |
+| `try(x::INTEGER)`, `try(x + 1)` | Error | Null instead of an error, for nearly all functions | Error | Like DuckDB, but only for casts, `strptime` and sums of whole numbers |
 | `max(x, 3)`, `min(x, 3)`, `arg_max(a, x, 3)` and `arg_min(a, x, 3)` | Error | A list of the best values | Error | Like DuckDB |
 | `array_agg(x ORDER BY y LIMIT 3)`, from BigQuery | Error | Error | Error | The first three |
 | `true = 1` | Error | Works | Error | Error |
@@ -181,6 +185,10 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `'a\' LIKE 'a\'`, a pattern that ends with a backslash | Error | True | True | True |
 | The same with the character from `ESCAPE` | Error, if the text matches up to there | The same | No `ESCAPE` | Error |
 | `'ab' ~ 'a' \|\| 'b'` | **`trueb`** | True | True | True |
+| `s LIKE ANY (ARRAY['a%', '%b'])`, `s NOT LIKE ALL (...)` | Works | Error | Error | Works, also with `SOME` |
+| `s LIKE ANY ('a%', '%b')`, from Snowflake and BigQuery | Error | Error | Error | Works |
+| `s NOT LIKE ANY (...)` | True if one of them doesn't match | Error | Error | Like PostgreSQL |
+| `s GLOB '*.cs[vV]'` | Error | Works | Error | Works for constants |
 | `s LIKE 'a%' = true` | Works | Works | Error | Works |
 | `'İ' ILIKE 'i'` | True | True | False | True |
 | `'ς' ILIKE 'Σ'`, `'ſ' ILIKE 's'` | False | False | True | False |
@@ -876,7 +884,7 @@ Functions of Oracle, SQL Server, MySQL, Snowflake, BigQuery and Spark that mean 
 
 - **Units don't need quotes,** so `datediff(day, a, b)`, `dateadd(month, 3, a)` and `date_trunc(month, a)` work, as in SQL Server and Snowflake. `yy`, `qq`, `mm`, `wk`, `dd`, `hh`, `mi` and `ss` are units there, too.
 - **`string_agg` and `listagg` can have their order in `WITHIN GROUP (ORDER BY ...)`.**
-- **`SELECT TOP 10`** from SQL Server and **`LIMIT 5, 10`** from MySQL work. The latter leaves out 5 rows first. `TOP` with `PERCENT` or `WITH TIES` doesn't.
+- **`SELECT TOP 10`** from SQL Server and **`LIMIT 5, 10`** from MySQL work. The latter leaves out 5 rows first. `TOP` with `PERCENT` doesn't.
 - **Left out:** `(+)` for outer joins, `FROM dual`, `CONNECT BY`, `MERGE`, `months_between`, and `to_number`, because PostgreSQL, Oracle and Snowflake disagree about what it does with texts that don't fit the format.
 
 ## They all agree

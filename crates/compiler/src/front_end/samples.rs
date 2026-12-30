@@ -193,6 +193,21 @@ pub fn samples_as_subqueries(query: &mut ast::Query, new_place: &mut dyn FnMut()
     samples.result
 }
 
+/// How a table is called, for a subquery that takes its place. If it has an alias with names for its columns, that stays as well.
+pub fn own_name(table: &TableFactor) -> Option<TableAlias> {
+    let alias = match table {
+        TableFactor::Table { name, alias, .. } => alias.clone().or_else(|| {
+            let name = name.0.last().and_then(|part| part.as_ident()).map(|name| &name.value[..]).unwrap_or_default();
+            // The same as for the table itself.
+            let file = name.rsplit('/').next().and_then(|file| file.split('.').next()).unwrap_or(name);
+            Some(TableAlias { explicit: true, name: Ident::with_quote('"', file), columns: vec![], at: None })
+        }),
+        TableFactor::Derived { alias, .. } | TableFactor::TableFunction { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::UNNEST { alias, .. } | TableFactor::NestedJoin { alias, .. } => alias.clone(),
+        _ => None,
+    };
+    alias.map(|alias| TableAlias { columns: vec![], ..alias })
+}
+
 /// As in PostgreSQL, a number after `BERNOULLI` or `SYSTEM` is a percentage. Without one of them, it's a number of rows, as in DuckDB. Both of them look at each row on its own.
 fn as_subquery(table: &mut TableFactor, sample: &ast::TableSample, place: Location) -> Result<()> {
     let ast::TableSample { modifier: ast::TableSampleModifier::TableSample, name, quantity: Some(ast::TableSampleQuantity { value, unit, .. }), seed, bucket: None, offset: None } = sample else {
@@ -227,17 +242,7 @@ fn as_subquery(table: &mut TableFactor, sample: &ast::TableSample, place: Locati
     };
     let SetExpr::Select(select) = &mut *subquery.body else { unreachable!("it's a `SELECT`") };
     select.select_token.0.span.start = place;
-    let own_name = |name: &ast::ObjectName| {
-        let name = name.0.last().and_then(|part| part.as_ident()).map(|name| &name.value[..]).unwrap_or_default();
-        // The same as for the table itself.
-        let file = name.rsplit('/').next().and_then(|file| file.split('.').next()).unwrap_or(name);
-        TableAlias { explicit: true, name: Ident::with_quote('"', file), columns: vec![], at: None }
-    };
-    let alias = match table {
-        TableFactor::Table { name, alias, .. } => Some(alias.take().unwrap_or_else(|| own_name(name))),
-        TableFactor::Derived { alias, .. } => alias.take(),
-        _ => None,
-    };
+    let alias = own_name(table);
     std::mem::swap(&mut select.from[0].relation, table);
     *table = TableFactor::Derived { lateral: false, subquery, alias, sample: None };
     Ok(())

@@ -56,6 +56,7 @@ mod pairs;
 mod parquet;
 mod parquet_writer;
 mod parts;
+mod patterns;
 mod periods;
 mod pivots;
 mod quantiles;

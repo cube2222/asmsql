@@ -121,6 +121,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`s NOT LIKE ANY ('a%', 'b%')` is true if one of the patterns doesn't match,** as in PostgreSQL. `NOT LIKE ALL` is for texts that match none of them.
 - **`HUGEINT` is another name for `DECIMAL(38, 0)`,** so the largest ones, with 39 digits, are an error.
 - **`try(...)` only works for casts, `strptime` and sums of whole numbers.** For everything else that can fail, it's an error that says so.
+- **There are only `TEMP` tables.** `CREATE TABLE` without that word is an error that says why, because the table would be gone after the call. All of them count towards the memory limit of each later statement, also if it doesn't use them.
 - **`format` is the one of DuckDB if there are any `{}`, and the one of PostgreSQL otherwise.** Both only take a constant that says what it looks like, and so does `printf`.
 - **`ARRAY[1, NULL] @> ARRAY[NULL]` is false,** as in PostgreSQL and DataFusion, but not in DuckDB.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.

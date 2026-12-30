@@ -39,7 +39,7 @@ fn several_statements() {
     // Mistakes in the syntax are found before.
     check("SELECT 1 AS a; SELECT FROM WHERE", &[], Some("Expected"));
     check("SELECT 1 AS a; INSERT INTO t VALUES (1)", &[], Some("a statement that starts with `INSERT`"));
-    check("CREATE TABLE x (a INTEGER)", &[], Some("`CREATE` of anything but views"));
+    check("CREATE TABLE x (a INTEGER)", &[], Some("`CREATE TEMP TABLE ... AS SELECT` makes a table"));
 }
 
 #[test]
@@ -107,6 +107,75 @@ fn views() {
         ("CREATE VIEW v AS SELECT 1", "exactly one query"),
         ("SELECT 1; SELECT 2", "exactly one query"),
     ]);
+}
+
+#[test]
+fn temporary_tables() {
+    let mut engine = engine();
+    engine.add("nested", MemoryTable::new(vec![("a".into(), MemoryColumn::int32(&(0..300_000).collect::<Vec<_>>()))]));
+    for (sql, expected) in [
+        ("CREATE TEMP TABLE x AS SELECT a + 1 AS b, s FROM t; SELECT * FROM x WHERE b > 2 ORDER BY b", "3 NULL, 4 y"),
+        ("CREATE TEMPORARY TABLE \"My Table\" (n) AS SELECT a, s FROM t; SELECT max(n), max(s) FROM \"my table\"", "3 y"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a, 2 AS a, 3; SELECT a, a_1, x.* FROM x", "1 2 1 2 3"),
+        // Everything that a query does only happens once, and stays the same.
+        ("CREATE TEMP TABLE x AS SELECT random() AS r FROM t; SELECT count(*) FROM x AS a JOIN x AS b USING (r)", "3"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE OR REPLACE TEMP TABLE x AS SELECT a + 1 AS a FROM x; CREATE TEMP TABLE IF NOT EXISTS x AS SELECT 7 AS a; SELECT * FROM x", "2"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; DROP TABLE x; DROP TABLE IF EXISTS x; CREATE TEMP TABLE x AS SELECT 3 AS a; FROM x", "3"),
+        // It hides another table with this name until it's dropped.
+        ("CREATE TEMP TABLE t AS SELECT max(a) AS a FROM t; SELECT * FROM t", "3"),
+        ("CREATE TEMP TABLE t AS SELECT max(a) AS a FROM t; DROP TABLE t; SELECT count(*) FROM t", "3"),
+        // Together with views.
+        ("CREATE VIEW v AS SELECT a FROM t WHERE a > 1; CREATE TEMP TABLE x AS SELECT * FROM v; CREATE VIEW w AS SELECT a * 10 AS b FROM x; SELECT w.b, u.a FROM w JOIN u ON u.b = w.b ORDER BY 1", "20 2, 30 3"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE VIEW v AS SELECT * FROM x; CREATE OR REPLACE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM v", "2"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; WITH x AS (SELECT 5 AS a) SELECT * FROM x", "5"),
+        // Types that are several columns, and those that are smaller.
+        ("CREATE TEMP TABLE x AS SELECT {'a': a, 'l': [a, 7]} AS r, map {'k': s} AS m, a::SMALLINT AS n, a::DECIMAL(38, 2) * 100000000000000000000 AS d, ['x', s] AS l FROM t; SELECT r.l[1], m['k'], n, d, l, r FROM x WHERE n = 3",
+            "3 y 3 300000000000000000000.00 [x, y] {'a': 3, 'l': [3, 7]}"),
+        ("CREATE TEMP TABLE x AS SELECT * FROM t LIMIT 0; SELECT count(*), max(a), max(s) FROM x", "0 NULL NULL"),
+        ("CREATE TEMP TABLE x AS SELECT {'a': a} AS r FROM t WHERE a > 5; SELECT count(*), max(r.a) FROM x", "0 NULL"),
+        // Many rows, in the order of the query.
+        ("CREATE TEMP TABLE x AS SELECT a, 'number ' || a || ' of many' AS s FROM nested ORDER BY a DESC; SELECT * FROM x LIMIT 2", "299999 number 299999 of many, 299998 number 299998 of many"),
+        ("CREATE TEMP TABLE x AS SELECT a % 1000 AS k, count(*) AS n FROM nested GROUP BY k; CREATE TEMP TABLE y AS SELECT * FROM x WHERE k < 10; SELECT (SELECT sum(n) FROM x), (SELECT sum(n) FROM y)", "300000 3000"),
+    ] {
+        match rows(&engine, sql) {
+            Ok((_, rows)) => assert_eq!(rows.join(", "), expected, "{sql}"),
+            Err(error) => panic!("{sql}: {error}"),
+        }
+    }
+    let (_, types) = rows(&engine, "CREATE TEMP TABLE x AS SELECT {'a': 1} AS r, 5::SMALLINT AS n, now() AS t, 1.5 AS d, [1] AS l; DESCRIBE x").unwrap();
+    assert_eq!(types.join(", "), "r STRUCT(a INTEGER), n SMALLINT, t TIMESTAMP WITH TIME ZONE, d DECIMAL(2,1), l INTEGER[]");
+    // They are gone after the script.
+    assert!(rows(&engine, "SELECT * FROM x").unwrap_err().to_string().contains("there is no table `x`"));
+    check_errors_of(&engine, &[
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a second table called `x`. `CREATE OR REPLACE TEMP TABLE` replaces the first one"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; DROP TABLE x; SELECT * FROM x", "there is no table `x`"),
+        ("DROP TABLE t; SELECT 1", "there is no temporary table `t`"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE VIEW x AS SELECT 2 AS a; SELECT * FROM x", "a view and a table that are both called `x`"),
+        ("CREATE VIEW x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a view and a table that are both called `x`"),
+        ("CREATE TEMP TABLE x (a INTEGER, b TEXT); SELECT 1", "Its rows and types come from a query"),
+        ("CREATE TEMP TABLE x (a, b) AS SELECT 1; SELECT 1", "2 names for its columns, but the query only returns 1"),
+        ("CREATE TABLE x AS SELECT 1; SELECT 1", "nothing is stored after the last statement"),
+        ("CREATE TEMP TABLE x AS SELECT nothing FROM t; SELECT 1", "there is no column `nothing`"),
+        ("CREATE TEMP TABLE x AS SELECT 1", "exactly one query"),
+    ]);
+}
+
+/// They count for all statements after them, also for those that don't use them.
+#[test]
+fn memory_of_temporary_tables() {
+    let engine = Engine::new(Options { threads: 2, query_memory: 100 << 20, ..Default::default() });
+    let table = |name: &str| format!("CREATE OR REPLACE TEMP TABLE {name} AS SELECT x, x + 1 AS y FROM generate_series(1, 1500000) AS s (x)");
+    let run = |statements: &[String]| results(&engine, &statements.join("; "));
+    let last = "SELECT count(*) FROM generate_series(1, 5)".to_string();
+    // Each of them takes 24 MB, and three times as much while it's made.
+    assert_eq!(run(&[table("a"), last.clone()]), (vec!["count(*): 5".to_string()], None));
+    // Those that were replaced or dropped don't count anymore.
+    let many: Vec<String> = (0..6).map(|_| table("a")).chain([last.clone()]).collect();
+    assert_eq!(run(&many).1, None);
+    let dropped: Vec<String> = (0..6).flat_map(|_| [table("a"), "DROP TABLE a".to_string()]).chain([last.clone()]).collect();
+    assert_eq!(run(&dropped).1, None);
+    let (found, error) = run(&[table("a"), table("b"), table("c"), table("d"), last]);
+    assert!(found.is_empty() && error.as_ref().is_some_and(|error| error.contains("memory")), "{error:?}");
 }
 
 #[test]

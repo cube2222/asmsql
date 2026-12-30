@@ -698,6 +698,13 @@ PostgreSQL has none. DataFusion can parse them, but not run them. We return the 
 | A view that uses a table or column that isn't there | An error right away | An error right away | An error right away | An error right away |
 | `CREATE OR REPLACE VIEW v` after a view that uses `v` | That one uses the new `v` | The new one | The old one | The new one |
 | `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error |
+| `CREATE TEMP TABLE x AS SELECT ...` | Works | Works | Error | Works. The table is in memory until the last statement is done |
+| `CREATE TABLE x AS SELECT ...` | Works | Works | Works | Error, because it would be gone after the last statement |
+| `CREATE OR REPLACE TEMP TABLE x AS SELECT ... FROM x` | Error | Works | - | Like DuckDB |
+| `CREATE TEMP TABLE x AS SELECT 1 AS a, 2 AS a` | Error | The second one is `a_1` | - | Like DuckDB |
+| `CREATE TEMP TABLE x (p) AS SELECT 1 AS a, 2 AS b` | Columns `p` and `b` | The same | - | The same |
+| `DROP TABLE` with a view that uses it | Error | Works. The view fails later | - | Like DuckDB |
+| A temporary table with the name of a view | Works, unless the view is temporary as well | Works, and hides the view | - | Error |
 | Folders such as `year=2024/` are columns | - | Yes, see [below](#folders) | Yes | Like DuckDB |
 | `typeof(NULL)` | `pg_typeof` says `unknown` | `"NULL"`, with the quotes | `arrow_typeof` says `Null` | Like DuckDB |
 | `DESCRIBE` | - | Six columns, such as `null`, `key` and `default` | Three columns | `column_name` and `column_type` |

@@ -1,4 +1,4 @@
-//! Several statements, separated by semicolons: any number of queries, with views in between.
+//! Several statements, separated by semicolons: any number of queries, with views and temporary tables in between.
 //!
 //! ```text
 //! CREATE VIEW a AS SELECT ...; SELECT ... FROM a        →  WITH a AS (SELECT ...) SELECT ... FROM a
@@ -6,6 +6,8 @@
 //!
 //! A view only exists within the script, so it's the same as a name from `WITH` in every query that uses it. That also goes for views that use others. All statements are
 //! parsed before the first one runs. So a mistake in a later one doesn't waste any time.
+//!
+//! A temporary table is stored in memory until the script ends. In a query, it's a table like any other.
 
 use super::{
     copy::{self, CopyTo},
@@ -26,6 +28,10 @@ pub enum Command {
     /// `CREATE VIEW`. Nothing is returned, but it's an error if there's a mistake in the view. The statement is a query for all of its columns, so it also finds
     /// mistakes in the views that this one uses. `place` is what the error says about where it is.
     View { place: String, statement: Statement },
+    /// `CREATE TEMP TABLE`, with the rows of a query. The name is in lowercase, and the first columns can get other names.
+    Table { name: String, columns: Vec<String>, statement: Statement },
+    /// `DROP TABLE`. The name is in lowercase.
+    DropTable(String),
     /// `DESCRIBE`, about the columns of the result.
     Describe(Statement),
     /// `EXPLAIN`, or with `runs`, `EXPLAIN ANALYZE`. The statement can be a query or `COPY`.
@@ -35,14 +41,15 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn statement(&self) -> &Statement {
+    pub fn statement(&self) -> Option<&Statement> {
         match self {
-            Command::Query(statement) | Command::View { statement, .. } | Command::Describe(statement) | Command::Explain { statement, .. } | Command::Copy { statement, .. } => statement,
+            Command::Query(statement) | Command::View { statement, .. } | Command::Table { statement, .. } | Command::Describe(statement) | Command::Explain { statement, .. } | Command::Copy { statement, .. } => Some(statement),
+            Command::DropTable(_) => None,
         }
     }
 
     pub fn returns_rows(&self) -> bool {
-        !matches!(self, Command::View { .. }) && !matches!(self, Command::Copy { to, .. } if to.is_output())
+        !matches!(self, Command::View { .. } | Command::Table { .. } | Command::DropTable(_)) && !matches!(self, Command::Copy { to, .. } if to.is_output())
     }
 }
 
@@ -74,7 +81,7 @@ fn parsed_commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
     let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
     // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
     depth::while_parsing(nodes, || {
-        let mut script = Script { views: HashMap::new(), unchecked: vec![], commands: vec![], zone, seed: Cell::new(random::any_seed()) };
+        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), unchecked: vec![], commands: vec![], zone, seed: Cell::new(random::any_seed()) };
         statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)))?;
         script.check_views()?;
         Ok(script.commands)
@@ -84,6 +91,8 @@ fn parsed_commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
 struct Script {
     /// By their names, in lowercase.
     views: HashMap<String, View>,
+    /// The names of the temporary tables that are there after the last command, in lowercase.
+    tables: HashSet<String>,
     /// The names of the views since the last command. If one of them uses another one, a single command is enough for both. With hundreds of views where each one uses the
     /// one before, their statements would be very large otherwise.
     unchecked: Vec<String>,
@@ -122,7 +131,7 @@ impl Script {
             Command::Query(self.statement(first.to_vec())?)
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();
-            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
+            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
         };
         self.commands.push(command);
         Ok(())
@@ -152,19 +161,39 @@ impl Script {
     /// Everything after `CREATE`.
     fn create(&mut self, mut tokens: Tokens) -> Result<()> {
         let replaces = tokens.take("or") && tokens.expect("replace")?;
-        // All of them are gone after the script.
-        let _ = tokens.take("temporary") || tokens.take("temp");
-        if !tokens.take("view") {
-            return unsupported("`CREATE` of anything but views, because nothing is stored");
+        let is_temporary = tokens.take("temporary") || tokens.take("temp");
+        let is_table = tokens.take("table");
+        if is_table && !is_temporary {
+            return unsupported("`CREATE TABLE`, because nothing is stored after the last statement. `CREATE TEMP TABLE ... AS SELECT` makes a table that's there until then");
+        }
+        // Views are gone after the script in any case.
+        if !is_table && !tokens.take("view") {
+            return unsupported("`CREATE` of anything but views and temporary tables, because nothing is stored after the last statement");
         }
         let unless_there = tokens.take("if") && tokens.expect("not")? && tokens.expect("exists")?;
         let name = tokens.name()?;
-        let columns = if tokens.peek().is_some_and(|token| token.token == Token::LParen) { tokens.names()? } else { vec![] };
+        let has_columns = tokens.peek().is_some_and(|token| token.token == Token::LParen);
+        let columns = match if has_columns { tokens.names() } else { Ok(vec![]) } {
+            Err(_) if is_table => return unsupported(format!("`CREATE TEMP TABLE {name}` with types. Its rows and types come from a query, as in `CREATE TEMP TABLE {name} AS SELECT ...`")),
+            columns => columns?,
+        };
         tokens.expect("as")?;
         let key = name.value.to_lowercase();
-        let is_there = self.views.contains_key(&key);
+        let (is_there, kind) = if is_table { (self.tables.contains(&key), "TEMP TABLE") } else { (self.views.contains_key(&key), "VIEW") };
+        if if is_table { self.views.contains_key(&key) } else { self.tables.contains(&key) } {
+            return unsupported(format!("a view and a table that are both called `{name}`"));
+        }
         if is_there && !replaces {
-            return if unless_there { Ok(()) } else { unsupported(format!("a second view called `{name}`. `CREATE OR REPLACE VIEW` replaces the first one")) };
+            let what = if is_table { "table" } else { "view" };
+            return if unless_there { Ok(()) } else { unsupported(format!("a second {what} called `{name}`. `CREATE OR REPLACE {kind}` replaces the first one")) };
+        }
+        if is_table {
+            // Those before are about what was there before.
+            self.check_views()?;
+            let statement = self.statement(tokens.0.to_vec())?;
+            self.commands.push(Command::Table { name: key.clone(), columns: columns.into_iter().map(|name| name.value).collect(), statement });
+            self.tables.insert(key);
+            return Ok(());
         }
         let (has_filters, query) = (has_filters(tokens.0), with_syntax(tokens.0.to_vec())?);
         // The others are about what had this name before.
@@ -179,8 +208,9 @@ impl Script {
 
     /// Everything after `DROP`.
     fn drop(&mut self, mut tokens: Tokens) -> Result<()> {
-        if !tokens.take("view") {
-            return unsupported("`DROP` of anything but views");
+        let is_table = tokens.take("table");
+        if !is_table && !tokens.take("view") {
+            return unsupported("`DROP` of anything but views and temporary tables");
         }
         let if_there = tokens.take("if") && tokens.expect("exists")?;
         let name = tokens.name()?;
@@ -188,8 +218,12 @@ impl Script {
             return tokens.unexpected("the end of the statement");
         }
         self.check_views()?;
-        if self.views.remove(&name.value.to_lowercase()).is_none() && !if_there {
-            return Err(Error::UnknownView(name.value));
+        let key = name.value.to_lowercase();
+        match if is_table { self.tables.remove(&key) } else { self.views.remove(&key).is_some() } {
+            true if is_table => self.commands.push(Command::DropTable(key)),
+            true => {}
+            false if if_there => {}
+            false => return Err(if is_table { Error::UnknownTemporary(name.value) } else { Error::UnknownView(name.value) }),
         }
         Ok(())
     }

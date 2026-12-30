@@ -552,11 +552,16 @@ impl Engine {
         let mut opened = Opened::default();
         let mut commands = VecDeque::from(commands);
         while let Some(command) = commands.pop_front() {
-            opened.later = commands.iter().flat_map(|command| command.statement().tables()).cloned().collect();
-            let result = with_levels(command.statement().levels(), || match command {
+            opened.later = commands.iter().filter_map(Command::statement).flat_map(|statement| statement.tables()).cloned().collect();
+            let result = with_levels(command.statement().map_or(0, Statement::levels), || match command {
                 Command::Query(statement) => self.run_statement(statement, None, self.usual_notes(), &mut opened, cancel).map(Some),
                 Command::Copy { statement, to } => self.run_statement(statement, Some(&to), self.usual_notes(), &mut opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
                 Command::View { place, statement } => self.check_view(place, &statement, &commands, &mut opened, cancel).map(|()| None),
+                Command::Table { name, columns, statement } => self.store_table(name, &columns, statement, &mut opened, cancel).map(|()| None),
+                Command::DropTable(name) => {
+                    opened.temporary.remove(&name);
+                    Ok(None)
+                }
                 Command::Describe(statement) => self.describe(&statement, &mut opened, cancel).map(Some),
                 Command::Explain { statement, to, runs } => self.explain(statement, to.as_ref(), runs, &mut opened, cancel).map(Some),
             })?;
@@ -592,7 +597,7 @@ impl Engine {
         } else {
             tables = self.tables_of(&statement, opened, cancel)?;
         }
-        let _held = memory.reserve(tables.iter().map(|table| table.held()).sum())?;
+        let _held = memory.reserve(tables.iter().map(|table| table.held()).sum::<usize>() + opened.stored_bytes())?;
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
         let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
         self.keep_memory(memory.most());
@@ -605,6 +610,23 @@ impl Engine {
         // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
         self.io.spawn_blocking(move || drop(tables));
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
+    }
+
+    /// Runs a query, and stores its rows as a table for the statements after it.
+    fn store_table(&self, name: String, columns: &[String], statement: Statement, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
+        let QueryResult { names, rows, .. } = self.run_statement(statement, None, Notes::None, opened, cancel)?;
+        if columns.len() > names.len() {
+            return Err(compiler::Error::TooManyNames(columns.len(), names.len()).into());
+        }
+        let names: Vec<String> = columns.iter().chain(&names[columns.len()..]).cloned().collect();
+        let memory = QueryMemory::new(self.options.query_memory);
+        // While they become a table, they are there twice.
+        let all: Vec<Type> = rows.types().iter().flat_map(|ty| ty.stored_types()).collect();
+        let _held = memory.reserve(opened.stored_bytes() + rows.bytes() + rows.len() * MemoryTable::width_of(&(0..all.len()).collect::<Vec<_>>(), &all))?;
+        let table = MemoryTable::of_statement(rows, compiler::different_names(&names), self.options.threads);
+        let bytes = table.bytes();
+        opened.temporary.insert(name, (Arc::new(table.into()), bytes));
+        Ok(())
     }
 
     /// See [`Options::kept_memory`]. This query has needed so much.

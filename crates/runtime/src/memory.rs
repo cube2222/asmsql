@@ -9,7 +9,7 @@ use crate::{
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, ColumnType, Expr, OutputColumn, PipelineColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
-use std::{any::Any, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
+use std::{any::Any, collections::BTreeMap, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 /// How many rows a thread takes at once. Columns have chunks of this size, so all values of a morsel are next to each other.
 pub const MORSEL: usize = 128 * 1024;
@@ -283,6 +283,8 @@ impl StoredValues {
 
 pub struct MemoryTable {
     names: Vec<String>,
+    /// See [`Schema::composite`].
+    composite: BTreeMap<usize, Type>,
     /// `None` for those that nobody needs.
     columns: Vec<Option<MemoryColumn>>,
     /// These are known for the others as well.
@@ -305,11 +307,21 @@ impl MemoryTable {
         table
     }
 
+    /// The result of a statement, as a table for others.
+    pub(crate) fn of_statement(rows: Rows, names: Vec<String>, threads: usize) -> Self {
+        let types: Vec<Type> = rows.types().iter().flat_map(|ty| ty.stored_types()).collect();
+        let composite = rows.types().iter().enumerate().filter(|(_, ty)| ty.is_composite()).map(|(number, ty)| (number, *ty)).collect();
+        let outputs: Vec<usize> = (0..types.len()).collect();
+        let is_empty = rows.columns().is_empty();
+        let table = if is_empty { MemoryTable::without_rows(&outputs, &types) } else { MemoryTable::of_result(rows, &outputs, &types, threads) };
+        MemoryTable { names, composite, numbers_rows: true, ..table }
+    }
+
     /// For the results of queries that have some of these columns.
     pub(crate) fn without_rows(outputs: &[usize], all: &[Type]) -> Self {
         let mut columns = vec![None; all.len()];
         outputs.iter().for_each(|number| columns[*number] = Some(MemoryColumn::new(all[*number], 0, std::iter::empty(), std::iter::empty())));
-        MemoryTable { names: vec![], columns, types: all.to_vec(), rows: 0, bytes: 0, numbers_rows: false }
+        MemoryTable { names: vec![], composite: BTreeMap::new(), columns, types: all.to_vec(), rows: 0, bytes: 0, numbers_rows: false }
     }
 
     /// Keeps the strings of rows for as long as the table. They take this many bytes, if they aren't counted elsewhere.
@@ -470,7 +482,7 @@ impl MemoryTable {
         let types = columns.iter().map(|(_, column)| column.ty).collect();
         let (names, columns): (Vec<String>, Vec<Option<MemoryColumn>>) = columns.into_iter().map(|(name, column)| (name, Some(column))).unzip();
         let bytes = columns.iter().flatten().flat_map(|column| &column.chunks).map(Chunk::bytes).sum();
-        MemoryTable { names, columns, types, rows, bytes, numbers_rows: true }
+        MemoryTable { names, composite: BTreeMap::new(), columns, types, rows, bytes, numbers_rows: true }
     }
 
     /// The values as constants, if there's just one row. Not if one is NaN, because comparing a column with that constant could skip a part of a
@@ -485,7 +497,7 @@ impl MemoryTable {
     }
 
     pub fn schema(&self) -> Schema {
-        Schema { numbers_rows: self.numbers_rows, ..Schema::new(&self.names, self.facts()) }
+        Schema { numbers_rows: self.numbers_rows, composite: self.composite.clone(), ..Schema::new(&self.names, self.facts()) }
     }
 
     pub(crate) fn facts(&self) -> Facts {

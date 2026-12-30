@@ -46,7 +46,7 @@ pub use chance::random_bits;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use math::Trigonometric;
-pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, can_convert, common_in_files, commands, moment_format, type_named, without_query, with_levels};
+pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, can_convert, common_in_files, commands, different_names, moment_format, type_named, without_query, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NOT_FULL, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PartitionRoom, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
@@ -93,6 +93,10 @@ pub enum Error {
     Unsupported(String),
     #[error("there is no view `{0}`")]
     UnknownView(String),
+    #[error("there is no temporary table `{0}`")]
+    UnknownTemporary(String),
+    #[error("the table has {0} names for its columns, but the query only returns {1}")]
+    TooManyNames(usize, usize),
     #[error("there is no column `{0}`")]
     UnknownColumn(String),
     #[error("the name `{0}` is ambiguous, because several tables or columns have it")]

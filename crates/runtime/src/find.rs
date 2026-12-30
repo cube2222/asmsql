@@ -33,14 +33,21 @@ use tokio::sync::{Mutex, mpsc::unbounded_channel};
 pub struct Opened {
     /// By the names of the tables.
     tables: HashMap<String, Found>,
+    /// Temporary tables by their names in lowercase, and how much memory each one takes.
+    pub temporary: HashMap<String, (Arc<Table>, usize)>,
     /// The tables that later statements need.
     pub later: HashSet<String>,
 }
 
 impl Opened {
-    /// They may have changed.
+    /// Files may have changed.
     pub fn clear(&mut self) {
         self.tables.clear();
+    }
+
+    /// How much memory all temporary tables take. It counts for each statement, whether it uses them or not.
+    pub fn stored_bytes(&self) -> usize {
+        self.temporary.values().map(|(_, bytes)| bytes).sum()
     }
 }
 
@@ -520,8 +527,9 @@ impl Engine {
 
     /// The same as [`Self::tables_of`] for a view that's only checked. If no statement after it needs all files of a table, the first ones are enough to know the columns.
     pub(crate) fn tables_of_view(&self, statement: &Statement, later: &VecDeque<Command>, opened: &mut Opened, cancel: &Cancel) -> Result<Vec<Arc<Table>>> {
-        let needs_all = |command: &&Command| command.returns_rows() && !command.statement().has_filters() && !command.statement().may_end_early();
-        let needed: HashSet<&String> = later.iter().filter(needs_all).flat_map(|command| command.statement().tables()).collect();
+        let reads_all = |command: &&Command| command.returns_rows() || matches!(command, Command::Table { .. });
+        let statements = later.iter().filter(reads_all).filter_map(Command::statement);
+        let needed: HashSet<&String> = statements.filter(|statement| !statement.has_filters() && !statement.may_end_early()).flat_map(|statement| statement.tables()).collect();
         let mut open = |name: &String| match self.find(name, opened, cancel)? {
             Found::Table(table) => Ok(table),
             Found::Files(files) if files.are_by_name() => self.table(name, opened, cancel),
@@ -601,7 +609,8 @@ impl Engine {
     }
 
     fn find(&self, name: &str, opened: &mut Opened, cancel: &Cancel) -> Result<Found> {
-        if let Some(table) = self.added(name) {
+        let temporary = opened.temporary.get(&name.to_lowercase()).map(|(table, _)| table);
+        if let Some(table) = temporary.or_else(|| self.added(name)) {
             return Ok(Found::Table(table.clone()));
         }
         if let Some(found) = opened.tables.get(name) {

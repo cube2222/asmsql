@@ -67,7 +67,7 @@ mod zones;
 use crate::{Comparison, Error, Expr, ExprKind, FirstOfEach, FirstOfKeys, JoinTree, Origin, Plan, Query, Result, SortKey, Type, UnsupportedColumn, WindowFunction, WindowValue};
 use expression::{AliasScope, GroupScope, NoColumns, Scope, exact, expression, integer, passes, with_results};
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
-pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
+pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, different_names};
 pub use depth::{DEEPEST, with_levels};
 pub use file_options::{ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, moment_format, type_named, without_query};
 pub use files::{can_convert, common_in_files};

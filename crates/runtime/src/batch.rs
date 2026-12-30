@@ -1138,12 +1138,12 @@ impl<'a> Batch<'a> {
                 (&mut *values, 2)
             }
             MadeOf::Function(function) => {
-                arguments.resize(BATCH * function.width() + TEXT_SLACK / 8, 0);
+                arguments.resize(arguments.len().max(count * function.width() + TEXT_SLACK / 8), 0);
                 (&mut *arguments, function.width())
             }
             MadeOf::Values(_) | MadeOf::Reduced(_) => {
                 let width = made.how.width();
-                arguments.resize(BATCH * width + TEXT_SLACK / 8, 0);
+                arguments.resize(arguments.len().max(count * width + TEXT_SLACK / 8), 0);
                 (&mut *arguments, width)
             }
         };

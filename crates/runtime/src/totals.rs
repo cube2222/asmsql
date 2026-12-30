@@ -22,7 +22,7 @@ use std::{cmp::Ordering, collections::{BTreeMap, btree_map::Entry}};
 /// The code of a query, which all threads share.
 pub struct Kernels<'a> {
     aggregates: Vec<TableKernel<'a>>,
-    texts: Option<TableKernel<'a>>,
+    texts: Vec<TableKernel<'a>>,
     sketches: Vec<TableKernel<'a>>,
     samples: Vec<TableKernel<'a>>,
 }
@@ -30,7 +30,7 @@ pub struct Kernels<'a> {
 impl<'a> Kernels<'a> {
     pub fn new(query: &'a Totals) -> Self {
         let all = |tables: &'a [OverTable]| tables.iter().map(TableKernel::new).collect();
-        Kernels { aggregates: all(&query.aggregates), texts: query.texts.as_ref().map(TableKernel::new), sketches: all(&query.sketches), samples: query.samples.iter().map(|sample| TableKernel::new(&sample.values)).collect() }
+        Kernels { aggregates: all(&query.aggregates), texts: all(&query.texts), sketches: all(&query.sketches), samples: query.samples.iter().map(|sample| TableKernel::new(&sample.values)).collect() }
     }
 }
 
@@ -70,7 +70,7 @@ impl<'a> Worker<'a> {
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
         let buffer = |is_needed: bool| if is_needed { vec![0; BATCH + 8] } else { vec![] };
-        let (numbers, hashes) = (buffer(kernels.texts.is_some() || !kernels.sketches.is_empty() || !kernels.samples.is_empty()), buffer(!kernels.sketches.is_empty()));
+        let (numbers, hashes) = (buffer(!kernels.texts.is_empty() || !kernels.sketches.is_empty() || !kernels.samples.is_empty()), buffer(!kernels.sketches.is_empty()));
         let mut sketches: Vec<(usize, Box<Sketch>)> = (0..fields).filter(|field| layout.fields[*field].merge == Merge::Sketch).map(|field| (field, Sketch::new())).collect();
         let samples: Vec<Sample> = kernels.samples.iter().map(|_| Sample::new(threads)).collect();
         let reservation = memory.reserve(sketches.len() * size_of::<Sketch>() + samples.len() * (Sample::most(threads) + BATCH) * size_of::<i64>())?;
@@ -202,7 +202,7 @@ impl Sink for Worker<'_> {
             } else {
                 unsafe { self.aggregate_first(columns)? };
             }
-            if let Some(kernel) = &self.kernels.texts {
+            for kernel in &self.kernels.texts {
                 let mut state = GroupState { slots: self.state.as_mut_ptr().cast(), rows: self.numbers.as_mut_ptr(), ..NO_STATE };
                 self.texts.start(&mut state, None);
                 unsafe {

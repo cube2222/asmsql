@@ -286,3 +286,81 @@ fn many_keys_that_can_be_null() {
         check(query, engine.query(query), &expected);
     }
 }
+
+/// A cell of a table with very many columns, and what its column is about.
+fn cell(is_mixed: bool, column: usize, row: usize) -> String {
+    let number = row * (column + 3) % 97;
+    match if is_mixed { column % 7 } else { 0 } {
+        // Every tenth one is missing.
+        _ if (row + column) % 10 == 9 => String::new(),
+        0 => format!("text {number} of {column}"),
+        1 => number.to_string(),
+        2 => format!("{number}.{:02}", number % 100),
+        3 => format!("2024-{:02}-{:02}", 1 + number % 12, 1 + number % 28),
+        4 => format!("2024-01-{:02} {:02}:10:00", 1 + number % 28, number % 24),
+        5 => (number % 2 == 0).to_string(),
+        _ => format!("{number}5000000000.5"),
+    }
+}
+
+/// Files with very many columns are common. Every step has to work for them, and not only reading them.
+#[test]
+fn thousands_of_columns() {
+    let directory = Directory::new("many-columns");
+    let engine = engine();
+    for (columns, is_mixed, rows) in [(33, false, 300), (100, true, 100), (150, false, 5000), (300, true, 100), (2000, false, 40), (2000, true, 40)] {
+        let file = directory.0.join(format!("{columns}-{is_mixed}.csv"));
+        let line = |cells: &dyn Fn(usize) -> String| (0..columns).map(cells).collect::<Vec<_>>().join(",") + "\n";
+        std::fs::write(&file, (0..rows).fold(line(&|column| format!("c{column}")), |all, row| all + &line(&|column| cell(is_mixed, column, row)))).unwrap();
+        let table = format!("'{}'", file.display());
+        let query = |sql: &str| {
+            let result = engine.query(sql).unwrap_or_else(|error| panic!("{error}: {columns} columns, mixed: {is_mixed}, {sql:.200}"));
+            result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect()).collect::<Vec<Vec<String>>>()
+        };
+        // A row for each column.
+        let summary = query(&format!("SUMMARIZE {table}"));
+        assert_eq!(summary.len(), columns);
+        for column in [0, 1, 6, columns / 2, columns - 1] {
+            assert_eq!([summary[column].clone()], query(&format!("SUMMARIZE SELECT c{column} FROM {table}"))[..], "column {column} of {columns}");
+        }
+        // A row for each value.
+        let cells: Vec<(usize, usize, String)> = (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column, cell(is_mixed, column, row)))).collect();
+        let there: Vec<&(usize, usize, String)> = cells.iter().filter(|(_, _, value)| !value.is_empty()).collect();
+        let as_texts = |suffix: &str| (0..columns).map(|column| format!("c{column}::VARCHAR{suffix}")).collect::<Vec<_>>().join(", ");
+        let values = as_texts("");
+        let of_columns = format!("(SELECT {} FROM read_csv({table}, all_varchar = true))", (0..columns).map(|column| format!("c{column}")).collect::<Vec<_>>().join(", "));
+        let unpivoted = query(&format!("SELECT count(*), sum(length(value)), count(DISTINCT name) FROM (UNPIVOT {of_columns} ON COLUMNS(*) INTO NAME name VALUE value)"));
+        let expected = [there.len(), there.iter().map(|(_, _, value)| value.len()).sum(), there.iter().map(|(_, column, _)| column).collect::<std::collections::BTreeSet<_>>().len()];
+        assert_eq!(unpivoted, [expected.map(|number| number.to_string())]);
+        let last = query(&format!("SELECT name, value FROM (UNPIVOT {of_columns} ON COLUMNS(*) INTO NAME name VALUE value) WHERE value = '{}'", there.last().unwrap().2));
+        assert!(last.contains(&vec![format!("c{}", there.last().unwrap().1), there.last().unwrap().2.clone()]), "{last:?}");
+        let listed = query(&format!("SELECT count(*), count(value), sum(length(value)) FROM (SELECT unnest([{values}]) AS value FROM {of_columns})"));
+        assert_eq!(listed, [[cells.len(), there.len(), expected[1]].map(|number| number.to_string())]);
+        let calculated = query(&format!("SELECT count(value), sum(length(value)) FROM (SELECT unnest([{}]) AS value FROM {of_columns})", as_texts(" || '100'")));
+        assert_eq!(calculated, [[there.len(), expected[1] + 3 * there.len()].map(|number| number.to_string())]);
+        if columns != 100 {
+            continue;
+        }
+        // All rows are different, and each of these needs every column.
+        let out = |ending: &str| directory.0.join(format!("out.{ending}")).display().to_string();
+        for sql in [
+            format!("SELECT count(*) FROM (SELECT DISTINCT * FROM {table})"),
+            format!("SELECT sum(n) FROM (SELECT *, count(*) AS n FROM {table} GROUP BY ALL)"),
+            format!("SELECT count(*) FROM (SELECT * FROM {table} UNION SELECT * FROM {table})"),
+            format!("SELECT count(*) FROM (SELECT * FROM {table} EXCEPT SELECT * FROM {table} WHERE false)"),
+            format!("SELECT count(*) FROM {table} a JOIN {table} b USING (c0, c1, c2) WHERE a.c99 IS NOT DISTINCT FROM b.c99"),
+            format!("SELECT count(DISTINCT to_json(t)) FROM {table} t"),
+            format!("SELECT count(*) FROM (SELECT *, row_number() OVER (PARTITION BY c0 ORDER BY c1, c2) FROM {table} ORDER BY ALL)"),
+            format!("COPY {table} TO '{0}'; SELECT count(*) FROM (SELECT DISTINCT * FROM '{0}')", out("parquet")),
+            format!("COPY (SELECT * FROM {table} ORDER BY c0) TO '{0}'; SELECT count(*) FROM (SELECT * FROM '{0}' UNION SELECT * FROM {table})", out("csv")),
+            format!("COPY {table} TO '{0}'; SELECT count(c0) FROM (SELECT DISTINCT * FROM '{0}')", out("json")),
+        ] {
+            let without_nulls = |columns: usize| (0..rows).filter(|row| (0..columns).all(|column| !cell(is_mixed, column, *row).is_empty())).count();
+            let expected = if sql.contains("count(c0)") { without_nulls(1) } else if sql.contains("USING") { without_nulls(3) } else { rows };
+            // `COPY` returns how many rows it wrote.
+            let results: Vec<_> = sql.split("; ").map(query).collect();
+            assert_eq!(results.last().unwrap(), &[[expected.to_string()]], "{sql:.200}");
+            assert!(results.len() == 1 || results[0] == [[rows.to_string()]], "{sql:.200}");
+        }
+    }
+}

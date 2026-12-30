@@ -7,6 +7,9 @@ use std::mem::offset_of;
 
 const WORD: usize = 8;
 
+/// Up to how many texts have code of their own in [`kernel`].
+const FEW: usize = 8;
+
 /// The two numbers of a list that was written to `strings`, given how many bytes it has. If they are all that's needed of it, the next one takes its place.
 pub fn finish(f: &mut Builder, header: Val<X>, len: Val<X>, strings: Var<P>) -> [Val<X>; 2] {
     let (first, rest) = (f.add_x_lsl(len, header, 32), f.ldur_x(strings, START));
@@ -23,7 +26,7 @@ pub fn header(f: &mut Builder, count: Val<X>, has_nulls: Val<X>) -> Val<X> {
 
 /// The kernel for `ARRAY[...]`, see [`RowFn`](crate::RowFn). Each row has the values, and then a number for each of them, which is 0 if it's null.
 ///
-/// How many values there are is known, so only the bytes of texts take a different time for each row.
+/// How many values there are is known, so only the bytes of texts take a different time for each row. A few of these have code of their own each. For more, that would be too much.
 pub fn kernel(of: Type, count: usize) -> Function {
     let mut builder = Builder::new();
     let f = &mut builder;
@@ -61,13 +64,32 @@ pub fn kernel(of: Type, count: usize) -> Function {
         let new = NewString::new(f, strings);
         new.skip(f, len);
         let header = f.variable(header);
-        for number in 0..count {
-            let place = f.add_bytes(values, number * 2 * WORD);
+        let append = |f: &mut Builder, place: Val<P>| {
             let (first, rest) = f.ldp_x(place, 0);
             let text = TextVars { first: f.variable(first), rest: f.variable(rest), place: f.variable(place) };
             new.append_text(f, text);
-            let end = f.distance(new.end, strings);
-            f.str_w(end, strings, START + number * width);
+            f.distance(new.end, strings)
+        };
+        if count <= FEW {
+            for number in 0..count {
+                let place = f.add_bytes(values, number * 2 * WORD);
+                let end = append(f, place);
+                f.str_w(end, strings, START + number * width);
+            }
+        } else {
+            let (first, entries, all) = (f.get(values), f.add_p_imm(strings, START), f.constant::<X>(count as u64));
+            let (value, entry, left) = (f.variable(first), f.variable(entries), f.variable(all));
+            let next = f.place_here();
+            let place = f.get(value);
+            let end = append(f, place);
+            f.str_w(end, entry, 0);
+            for (pointer, by) in [(value, 2 * WORD), (entry, END_WIDTH)] {
+                let after = f.add_p_imm(pointer, by);
+                f.set(pointer, after);
+            }
+            let fewer = f.sub_x_imm(left, 1);
+            f.set(left, fewer);
+            f.branch_not_zero(left, next);
         }
         let len = f.distance(new.end, strings);
         finish(f, header.fixed(), len, strings)

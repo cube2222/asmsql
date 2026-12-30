@@ -349,8 +349,8 @@ pub struct Sample {
 pub struct Totals {
     /// Each one calculates some of the fields.
     pub aggregates: Vec<OverTable>,
-    /// Finds the largest and smallest texts, if there are any. It gets the state as the only slot of a table.
-    pub texts: Option<OverTable>,
+    /// Each one finds some of the largest and smallest texts. It gets the state as the only slot of a table.
+    pub texts: Vec<OverTable>,
     /// The same for each [`Sketch`](crate::Sketch).
     pub sketches: Vec<OverTable>,
     pub samples: Vec<Sample>,

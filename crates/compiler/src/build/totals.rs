@@ -8,6 +8,9 @@ use crate::{Aggregate, Arithmetic, Bounds, Expr, ExtremeOfColumn, Facts, Input, 
 /// and a single loop that keeps them in memory is up to 30% slower.
 const PER_LOOP: usize = 16;
 
+/// The same for texts. Each one takes much more code, so with all of them in a single loop, a few dozen columns would be too many.
+const TEXTS_PER_LOOP: usize = 8;
+
 pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let facts = table.facts();
     let stored = Stored::total(query, &facts, table.has_filter());
@@ -24,7 +27,7 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
         loops.last_mut().unwrap().push(kept);
     }
     let aggregates: Vec<OverTable> = loops.iter().map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
-    let texts = (!texts.is_empty()).then(|| extreme_texts(table, &stored.layout, &texts));
+    let texts: Vec<OverTable> = texts.chunks(TEXTS_PER_LOOP).map(|texts| extreme_texts(table, &stored.layout, texts)).collect();
     let sketches: Vec<OverTable> = sketches.into_iter().map(|kept| sketch(table, &stored.layout, kept)).collect();
     let samples: Vec<Sample> = samples.into_iter().map(|kept| sample(table, kept)).collect();
     let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);

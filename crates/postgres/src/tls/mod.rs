@@ -186,9 +186,16 @@ impl ServerCertVerifier for Checker {
         let checked = parsed.as_ref().map_err(Clone::clone).and_then(|parsed| verify_server_cert_signed_by_trust_anchor(parsed, roots, between, now, self.algorithms.all));
         match checked {
             Ok(()) => {}
-            // Somebody has made a certificate for only this server, and it's in the file. It's also its own authority then, which isn't how it should be, but nobody is trusted who isn't in there. It would be
-            // another error if it had expired.
-            Err(rustls::Error::InvalidCertificate(CertificateError::Other(_))) if self.trusted.contains(server) => {}
+            // Somebody has made a certificate for only this server, and it's in the file. It's also its own authority then, or of version 1, which isn't how it should be. But nobody is trusted who isn't
+            // in there, and only the dates are left to check.
+            Err(rustls::Error::InvalidCertificate(CertificateError::Other(_))) if self.trusted.contains(server) => {
+                let [start, end] = Certificate::new(server).and_then(Certificate::dates).ok_or(CertificateError::BadEncoding)?;
+                match now.as_secs() as i64 {
+                    now if now < start => return Err(CertificateError::NotValidYet.into()),
+                    now if now > end => return Err(CertificateError::Expired.into()),
+                    _ => {}
+                }
+            }
             Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
                 return Err(other(format!("the certificate of the server isn't from anybody in {from}")));
             }

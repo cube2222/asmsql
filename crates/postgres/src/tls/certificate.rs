@@ -54,6 +54,8 @@ pub struct Certificate<'a> {
     all: &'a [u8],
     /// How the authority has signed it.
     algorithm: Values<'a>,
+    /// Two of them.
+    dates: Values<'a>,
     subject: Values<'a>,
     /// Its public key, as another tree.
     pub whole_key: &'a [u8],
@@ -69,12 +71,18 @@ impl<'a> Certificate<'a> {
         if fields.0.first() == Some(&0xa0) {
             fields.next();
         }
-        // The number, the algorithm again, who has made it, and how long it's good for.
-        fields.by_ref().take(4).for_each(drop);
+        // The number, the algorithm again, and who has made it.
+        fields.by_ref().take(3).for_each(drop);
+        let dates = Values(fields.expect(SEQUENCE)?.content);
         let subject = Values(fields.expect(SEQUENCE)?.content);
         let whole_key = fields.expect(SEQUENCE)?.whole;
         let extensions = fields.find(|field| field.kind == 0xa3).and_then(|field| Values(field.content).expect(SEQUENCE));
-        Some(Certificate { all, algorithm, subject, whole_key, extensions: Values(extensions.map_or(&[], |extensions| extensions.content)) })
+        Some(Certificate { all, algorithm, dates, subject, whole_key, extensions: Values(extensions.map_or(&[], |extensions| extensions.content)) })
+    }
+
+    /// When it starts and ends, in seconds since 1970.
+    pub fn dates(mut self) -> Option<[i64; 2]> {
+        Some([seconds(self.dates.next()?)?, seconds(self.dates.next()?)?])
     }
 
     /// For which algorithm its key is, and the key itself.
@@ -144,6 +152,29 @@ fn sha_2(number: u8) -> Option<&'static Algorithm> {
     }
 }
 
+/// Such as `261230205602Z`, or with four digits for the year. With two, they are from 1950 to 2049.
+fn seconds(time: Value) -> Option<i64> {
+    let digits = time.content.strip_suffix(b"Z")?;
+    let year_digits = match (time.kind, digits.len()) {
+        (0x17, 12) => 2,
+        (0x18, 14) => 4,
+        _ => return None,
+    };
+    let number = |digits: &[u8]| digits.iter().try_fold(0, |number, digit| digit.is_ascii_digit().then(|| 10 * number + (digit - b'0') as i64));
+    let (year, rest) = digits.split_at(year_digits);
+    let year = match number(year)? {
+        year if year_digits == 4 => year,
+        year @ 0..50 => 2000 + year,
+        year => 1900 + year,
+    };
+    let [month, day, hour, minute, second] = [0, 2, 4, 6, 8].map(|at| number(&rest[at..at + 2]));
+    let (month @ 1..=12, day @ 1..=31) = (month?, day?) else { return None };
+    // Years start in March here, so that the day that's sometimes there comes last.
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * year + year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400) + (153 * month + 2) / 5 + day - 719_469;
+    Some(((days * 24 + hour?) * 60 + minute?) * 60 + second?)
+}
+
 /// `*.example.com` is for `db.example.com`, but neither for `example.com` nor for `a.db.example.com`.
 fn fits(name: &str, host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
@@ -183,6 +214,9 @@ mod tests {
         // From `sha384sum` and `sha512sum`.
         assert!(list_hash.starts_with(&[0xe0, 0x4c, 0x0d, 0xe7]) && list_hash.len() == 48);
         assert!(subject_hash.starts_with(&[0xb2, 0xe5, 0x58, 0x25]) && subject_hash.len() == 64);
+        let [list_dates, subject_dates] = [&list, &subject].map(|all| Certificate::new(all).unwrap().dates().unwrap());
+        // From `date -u -d '2026-12-30 20:56:02' +%s`, 30 days later, and 2036-01-01.
+        assert_eq!((list_dates, subject_dates), ([1798664162, 1801256162], [1798664162, 2082758400]));
         // If there's a list, that's for `rustls`, and the subject doesn't count.
         for (all, host, is_address, expected) in [
             (&list, "db.test", false, false),
@@ -197,6 +231,18 @@ mod tests {
             (&subject, "10.0.0.1", true, false),
         ] {
             assert_eq!(Certificate::new(all).unwrap().is_for(host, is_address), expected, "{host}");
+        }
+    }
+
+    #[test]
+    fn dates() {
+        let of = |kind, text: &str| seconds(Value { kind, content: text.as_bytes(), whole: &[] });
+        for (text, expected) in [("19700101000000Z", 0), ("20000229235959Z", 951868799), ("20000301000000Z", 951868800), ("21000301000000Z", 4107542400), ("99991231235959Z", 253402300799), ("19500101000000Z", -631152000)] {
+            assert_eq!(of(0x18, text), Some(expected), "{text}");
+        }
+        assert_eq!((of(0x17, "491231235959Z"), of(0x17, "500101000000Z")), (Some(2524607999), Some(-631152000)));
+        for (kind, text) in [(0x17, "19700101000000Z"), (0x18, "700101000000Z"), (0x18, "19701301000000Z"), (0x18, "19700100000000Z"), (0x18, "1970010100000xZ"), (0x18, "19700101000000"), (0x18, ""), (2, "700101000000Z")] {
+            assert_eq!(of(kind, text), None, "{text}");
         }
     }
 
@@ -219,6 +265,7 @@ mod tests {
                 certificate.is_for("a.test", false);
                 certificate.is_for("10.0.0.1", true);
                 certificate.hash();
+                Certificate::new(&all).and_then(Certificate::dates);
             }
         }
     }

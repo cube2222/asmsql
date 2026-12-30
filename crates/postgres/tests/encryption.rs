@@ -18,7 +18,7 @@ fn openssl(folder: &Path, arguments: &str) {
 }
 
 /// How a certificate is made: its key, for which name, and what else `openssl x509` or `openssl req -x509` should do.
-const CERTIFICATES: [(&str, &str, &str, &str); 14] = [
+const CERTIFICATES: [(&str, &str, &str, &str); 16] = [
     ("usual", "ec -pkeyopt ec_paramgen_curve:P-256", "/CN=other", "-extfile names -sha256"),
     ("rsa", "rsa:2048", "/CN=other", "-extfile names -sha512"),
     ("p-384", "ec -pkeyopt ec_paramgen_curve:P-384", "/CN=other", "-extfile names -sha384"),
@@ -33,6 +33,8 @@ const CERTIFICATES: [(&str, &str, &str, &str); 14] = [
     ("alone-expired", "ec -pkeyopt ec_paramgen_curve:P-256", "/CN=db.test", "-x509 -not_before 20200101000000Z -not_after 20210101000000Z"),
     ("pss", "rsa:2048", "/CN=db.test", "-x509 -sigopt rsa_padding_mode:pss -sha384"),
     ("first-version", "rsa:2048", "/CN=db.test", "-x509v1 -config nothing"),
+    ("first-expired", "rsa:2048", "/CN=db.test", "-x509v1 -config nothing -not_before 20200101000000Z -not_after 20210101000000Z"),
+    ("first-later", "rsa:2048", "/CN=db.test", "-x509v1 -config nothing -not_before 21000101000000Z -not_after 21010101000000Z"),
     ("between", "ec -pkeyopt ec_paramgen_curve:P-256", "/CN=other", "-extfile names"),
 ];
 
@@ -201,6 +203,8 @@ async fn certificates() {
         ("pss", own("pss"), "db.test", [Ok(()), Ok(())]),
         ("first-version", root.clone(), "db.test", [Err("one of version 1"), Err("one of version 1")]),
         ("first-version", own("first-version"), "db.test", [Ok(()), Ok(())]),
+        ("first-expired", own("first-expired"), "db.test", [Err("has expired"), Err("has expired")]),
+        ("first-later", own("first-later"), "db.test", [Err("isn't good yet"), Err("isn't good yet")]),
         ("ed25519", root.clone(), "db.test", [Ok(()), Ok(())]),
     ];
     let mut current = "";

@@ -70,6 +70,15 @@ const NAMES: &[(&str, &str)] = &[
     ("format_date(a, b)", "strftime(b, a)"),
     ("unix_timestamp(a)", "floor(extract(epoch FROM a::TIMESTAMPTZ))::BIGINT"),
     ("from_unixtime(a)", "to_timestamp(a)::TIMESTAMP"),
+    // Lists
+    ("array_union(a, b)", "CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN list_concat(list_distinct(list_concat(a, b)), CASE WHEN list_count(a) + list_count(b) < len(a) + len(b) THEN [a[0]] END) END"),
+    ("array_except(a, b)", "CASE WHEN b IS NOT NULL THEN list_concat(list_filter(list_distinct(a), lambda x: NOT list_contains(b, x)), CASE WHEN list_count(a) < len(a) AND list_count(b) = len(b) THEN [a[0]] END) END"),
+    ("list_where(a, b)", "list_filter(a, lambda x, i: b[i])"),
+    ("array_where(a, b)", "list_filter(a, lambda x, i: b[i])"),
+    // Floats
+    ("isnan(a)", "a = 'nan'::DOUBLE"),
+    ("isinf(a)", "abs(a) = 'inf'::DOUBLE"),
+    ("isfinite(a)", "abs(a) < 'inf'::DOUBLE"),
     // Aggregates
     ("max(a, b)", "array_agg(a ORDER BY a DESC LIMIT b) FILTER (WHERE a IS NOT NULL)"),
     ("min(a, b)", "array_agg(a ORDER BY a LIMIT b) FILTER (WHERE a IS NOT NULL)"),

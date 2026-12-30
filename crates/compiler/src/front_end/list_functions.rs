@@ -3,7 +3,7 @@
 
 use super::{
     expression::{Scope, constant_text, exact, is_null, whole_number},
-    intervals,
+    intervals, json,
     lists::{self, values_of},
     structs,
     types::{self, calculation, either, long, unless},
@@ -209,6 +209,31 @@ pub fn flat(expr: &ast::Expr, list: Expr) -> Result<Expr> {
         return unsupported(format!("`{expr}` of {}", list.ty));
     }
     Ok(of_list(ListKind::Flat, list))
+}
+
+/// `a && b`: whether two lists have a value in common.
+pub fn overlap(expr: &ast::Expr, left: &ast::Expr, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let [left, right] = [exact(left, scope)?, exact(right, scope)?];
+    if let Some(other) = [&left, &right].into_iter().find(|side| !types::is_null(side) && values_of(side.ty).is_none()) {
+        return unsupported(format!("`{expr}`, because it's about {} and not a list", other.ty));
+    }
+    if [&left, &right].into_iter().any(types::is_null) { Ok(Expr::null(Type::Boolean)) } else { common(expr, "has_any", left, right) }
+}
+
+/// `a @> b`: whether a list has all values of another one. As in PostgreSQL and DataFusion, it never has a null. For anything else, it's about JSON.
+pub fn contains(expr: &ast::Expr, list: &ast::Expr, wanted: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let [first, second] = [exact(list, scope), exact(wanted, scope)];
+    let (Ok(first), Ok(second)) = (first, second) else { return json::contains_at_top(expr, list, wanted, scope) };
+    let is_list = |side: &Expr| values_of(side.ty).is_some();
+    if !(is_list(&first) && (is_list(&second) || types::is_null(&second)) || is_list(&second) && types::is_null(&first)) {
+        return json::contains_at_top(expr, list, wanted, scope);
+    }
+    if [&first, &second].into_iter().any(types::is_null) {
+        return Ok(Expr::null(Type::Boolean));
+    }
+    let has_nulls = of_list(ListKind::HasNulls, if second.is_composite() { packed(second.clone())? } else { second.clone().without_small() });
+    let has_all = common(expr, "has_all", first.clone(), second)?;
+    Ok(Expr::case(has_nulls.and(first.is_present()), Expr::constant(0, Type::Boolean), has_all))
 }
 
 fn common(expr: &ast::Expr, name: &str, first: Expr, second: Expr) -> Result<Expr> {

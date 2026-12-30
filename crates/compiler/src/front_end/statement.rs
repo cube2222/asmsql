@@ -204,7 +204,7 @@ impl Dialect for QueryDialect {
             Token::Mul | Token::Div | Token::DuckIntDiv | Token::Mod => Some(Ok(of_sign - 1)),
             Token::Ampersand | Token::Pipe | Token::Sharp | Token::ShiftLeft | Token::ShiftRight => Some(Ok(self.of_bits())),
             // The others from PostgreSQL about JSON, such as `@>`, are next to `||`.
-            Token::StringConcat | Token::CaretAt | Token::HashMinus | Token::AtQuestion | Token::AtAt | Token::AtArrow | Token::ArrowAt | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.of_bits() - 1)),
+            Token::StringConcat | Token::CaretAt | Token::HashMinus | Token::AtQuestion | Token::AtAt | Token::AtArrow | Token::ArrowAt | Token::Overlap | Token::Question | Token::QuestionPipe | Token::QuestionAnd => Some(Ok(self.of_bits() - 1)),
             // It's only between a key and a value, as in `json_object('a': 1)`.
             Token::Colon => Some(Ok(self.prec_unknown())),
             Token::Tilde | Token::TildeAsterisk | Token::ExclamationMarkTilde | Token::ExclamationMarkTildeAsterisk
@@ -222,12 +222,12 @@ impl Dialect for QueryDialect {
         is_flipped.then(|| Ok(ast::Expr::UnaryOp { op: ast::UnaryOperator::BitwiseNot, expr: Box::new(parser.parse_subexpr(self.of_bits())?) }))
     }
 
-    /// The parser only knows `#` and `^@` in PostgreSQL, and `GLOB` nowhere.
+    /// The parser only knows `#`, `^@` and `&&` in PostgreSQL, and `GLOB` nowhere.
     fn parse_infix(&self, parser: &mut Parser, left: &ast::Expr, precedence: u8) -> Option<std::result::Result<ast::Expr, ParserError>> {
         if let Some(glob) = patterns::parse_glob(parser, left, precedence) {
             return Some(glob);
         }
-        let operators = [(Token::Sharp, ast::BinaryOperator::PGBitwiseXor), (Token::CaretAt, ast::BinaryOperator::PGStartsWith)];
+        let operators = [(Token::Sharp, ast::BinaryOperator::PGBitwiseXor), (Token::CaretAt, ast::BinaryOperator::PGStartsWith), (Token::Overlap, ast::BinaryOperator::PGOverlap)];
         let (_, op) = operators.into_iter().find(|(token, _)| parser.consume_token(token))?;
         Some(parser.parse_subexpr(precedence).map(|right| ast::Expr::BinaryOp { left: Box::new(left.clone()), op, right: Box::new(right) }))
     }

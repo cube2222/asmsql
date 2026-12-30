@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, printed, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, template::filled, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Precision, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -488,8 +488,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::HashMinus => return changing_json::without_path(expr, left, right, scope),
         BinaryOperator::AtQuestion => return json::exists(expr, left, right, scope),
         BinaryOperator::AtAt => return json::matches(expr, left, right, scope),
-        BinaryOperator::AtArrow => return json::contains_at_top(expr, left, right, scope),
-        BinaryOperator::ArrowAt => return json::contains_at_top(expr, right, left, scope),
+        BinaryOperator::PGOverlap => return list_functions::overlap(expr, left, right, scope),
+        BinaryOperator::AtArrow => return list_functions::contains(expr, left, right, scope),
+        BinaryOperator::ArrowAt => return list_functions::contains(expr, right, left, scope),
         BinaryOperator::Question | BinaryOperator::QuestionPipe => return json::has_keys(expr, left, right, false, scope),
         BinaryOperator::QuestionAnd => return json::has_keys(expr, left, right, true, scope),
         BinaryOperator::DuckIntegerDivide => return arithmetic(Arithmetic::Divide),
@@ -593,6 +594,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
     let arguments: Vec<ast::Expr> = match &name[..] {
         _ if is_only_name => vec![],
         "json_object" if let Some(arguments) = making_json::with_keys(function) => arguments,
+        "make_interval" => intervals::arguments_by_name(expr, function)?,
         _ if let Some(value) = structs::with_names(expr, &name, function, scope) => return value,
         _ => unnamed_arguments(expr, function)?.into_iter().cloned().collect(),
     };
@@ -606,6 +608,10 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             Ok(Expr::text(if types::is_null(&value) && !types::is_typed_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
         }
         ("setseed", [value]) => random::set_seed(expr, value),
+        ("make_interval", [years, months, weeks, days, hours, minutes, seconds]) => {
+            let values = [("a", years), ("b", months), ("c", weeks), ("d", days), ("e", hours), ("f", minutes), ("g", seconds)];
+            expression(&filled("to_years(a) + to_months(b) + to_days(7 * c + d) + to_hours(e) + to_minutes(f) + to_seconds(g)", &values), scope)
+        }
         ("try", [value]) => tries::value(expr, value, scope),
         (name, _) if random::is_internal(name) => random::value(name, &arguments, scope),
         ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
@@ -679,6 +685,8 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("length" | "len" | "char_length" | "character_length", [text]) => of_text(expr, TextFunction::Characters, text, scope),
         ("upper" | "ucase", [text]) => of_text(expr, TextFunction::Case(Case::Upper), text, scope),
         ("lower" | "lcase", [text]) => of_text(expr, TextFunction::Case(Case::Lower), text, scope),
+        ("strip_accents", [text]) => of_text(expr, TextFunction::Case(Case::WithoutAccents), text, scope),
+        ("format" | "printf", _) => printed::value(expr, &name, &arguments, scope),
         ("coalesce" | "ifnull", [_, ..]) => {
             // Null makes no difference.
             let values: Vec<Option<&ast::Expr>> = arguments.iter().filter(|value| !is_null(value)).map(Some).collect();
@@ -741,7 +749,12 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         _ if let Some(result) = structs::function(expr, &name, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(exact(value, scope)?),
         ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, exact(left, scope)?, exact(right, scope)?),
-        ("to_hex" | "hex", [value]) => integers::as_digits(expression(value, scope)?, 4),
+        ("to_hex", [value]) => integers::as_digits(expression(value, scope)?, 4),
+        // As in DuckDB, MySQL and Spark, it also takes texts, and has large letters. PostgreSQL and DataFusion only have the other one.
+        ("hex", [value]) => {
+            let is_text = expression(value, scope)?.ty == Type::Text;
+            expression(&filled(if is_text { "upper(encode(v, 'hex'))" } else { "upper(to_hex(v))" }, &[("v", value)]), scope)
+        }
         ("to_binary" | "to_bin" | "bin", [value]) => integers::as_digits(expression(value, scope)?, 1),
         ("bit_count", [value]) => integers::count_bits(exact(value, scope)?),
         ("round", [value]) => types::rounded(expression(value, scope)?, 0),

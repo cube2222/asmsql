@@ -29,6 +29,7 @@ mod regex;
 mod reverse;
 mod row;
 mod search;
+mod sha1;
 mod sha256;
 mod sha512;
 mod substring;

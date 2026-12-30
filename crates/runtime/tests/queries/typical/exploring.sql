@@ -141,3 +141,62 @@ SELECT a.symbol, a.day, a.close, b.close AS other FROM (SELECT * FROM prices WHE
 SELECT sum(volume::HUGEINT * 1000000000000000) AS total FROM prices
 -- total
 -- 35000000000000000000
+;
+-- As in PostgreSQL and DuckDB
+SELECT id, name FROM products WHERE string_to_array(tags, ',') && ARRAY['gift', 'desk'] ORDER BY id
+-- id | name
+-- 7 | Red Mug
+-- 8 | Desk Lamp
+-- 11 | Old Clock
+;
+-- As in PostgreSQL, DuckDB and DataFusion
+SELECT id, title FROM articles WHERE string_to_array(topics, ',') @> ARRAY['cleaning'] ORDER BY id
+-- id | title
+-- 1 | How to clean a mug
+-- 3 | Clean code, clean desk
+;
+-- As in PostgreSQL
+SELECT format('%s paid %s', u.name, coalesce(o.amount::text, 'nothing')) AS line FROM orders o JOIN users u ON u.id = o.user_id WHERE o.status = 'paid' ORDER BY o.id
+-- line
+-- Ann Lee paid 25.00
+-- Ann Lee paid 99.90
+-- Bob Stone paid 250.00
+-- Cid paid 12.25
+-- Ann Lee paid 45.10
+-- Dora Mae Fox paid 45.10
+;
+-- As in DuckDB
+SELECT printf('%-10s|%8d', department, sum(salary)::BIGINT) AS line FROM employees GROUP BY department ORDER BY department
+-- line
+-- board     |  300000
+-- sales     |  330000
+-- tech      |  535000
+;
+-- As in DuckDB
+SELECT format('{:,} rows, {:.1f} on average', count(*), avg(duration_ms)) AS summary FROM pageviews
+-- summary
+-- 10 rows, 256.5 on average
+;
+-- As in DuckDB
+SELECT cust_no, strip_accents(cust_name) AS name FROM legacy ORDER BY cust_no
+-- cust_no | name
+-- 000123 | MULLER, Hans
+-- 000124 | smith, john
+-- 000125 | O'NEIL, Pat
+-- 000127 | NULL
+-- A00126 | kowalska, ewa
+;
+-- As in PostgreSQL
+SELECT user_id, started, started + make_interval(months => 3) AS next_invoice FROM subscriptions ORDER BY user_id, started LIMIT 4
+-- user_id | started | next_invoice
+-- 1 | 2024-01-01 | 2024-04-01
+-- 1 | 2024-03-01 | 2024-06-01
+-- 2 | 2024-01-15 | 2024-04-15
+-- 2 | 2024-02-05 | 2024-05-05
+;
+-- As in DuckDB
+SELECT id, left(sha1(email), 10) AS anonymous FROM users ORDER BY id LIMIT 3
+-- id | anonymous
+-- 1 | 85e20fa15f
+-- 2 | d5f689ff22
+-- 3 | 46c90f593b

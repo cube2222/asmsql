@@ -14,18 +14,17 @@ use super::{
     expression::{Scope, constant_text, expression, like, not},
     lists,
     statement::parsed_expr,
+    template::filled,
     types,
     unsupported,
-    walk::walk_mut,
 };
 use crate::{Expr, Regex, Result, TextFunction, Type};
 use sqlparser::{
-    ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, VisitorMut},
+    ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments},
     keywords::Keyword,
     parser::{Parser, ParserError},
     tokenizer::Token,
 };
-use std::ops::ControlFlow;
 
 // ---- `ANY` and `ALL` ----
 
@@ -101,29 +100,7 @@ fn of_list(expr: &ast::Expr, list: &ast::Expr, all: bool) -> Result<ast::Expr> {
     } else {
         "CASE WHEN len(list_filter(patterns, lambda \"a pattern\": (each))) > 0 THEN true WHEN len(list_filter(patterns, lambda \"a pattern\": (each) IS NULL)) > 0 THEN NULL WHEN patterns IS NOT NULL THEN false END"
     };
-    struct Put<'a> {
-        list: &'a ast::Expr,
-        each: &'a ast::Expr,
-    }
-    impl VisitorMut for Put<'_> {
-        type Break = ();
-
-        fn post_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
-            if let ast::Expr::Identifier(name) = expr
-                && name.quote_style.is_none()
-            {
-                match &name.value[..] {
-                    "patterns" => *expr = self.list.clone(),
-                    "each" => *expr = self.each.clone(),
-                    _ => {}
-                }
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let mut result = parsed_expr(template);
-    _ = walk_mut(&mut result, &mut Put { list, each: &each });
-    Ok(result)
+    Ok(filled(template, &[("patterns", list), ("each", &each)]))
 }
 
 // ---- `GLOB` ----

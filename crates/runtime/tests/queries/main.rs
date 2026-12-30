@@ -68,6 +68,7 @@ mod random_snappy;
 mod random_structs;
 mod random_zstd;
 mod real_files;
+mod rare_functions;
 mod reader_memory;
 mod record;
 mod recursion;

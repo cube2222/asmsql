@@ -19,6 +19,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         // In bytes.
         ("strlen" | "octet_length", [value]) => of(TextFunction::Length, value, scope),
         ("md5", [value]) => of(TextFunction::Digest(DigestKind::Md5), value, scope),
+        ("sha1", [value]) => of(TextFunction::Digest(DigestKind::Sha1), value, scope),
         ("sha224", [value]) => of(TextFunction::Digest(DigestKind::Sha224), value, scope),
         ("sha256", [value]) => of(TextFunction::Digest(DigestKind::Sha256), value, scope),
         ("sha384", [value]) => of(TextFunction::Digest(DigestKind::Sha384), value, scope),

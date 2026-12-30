@@ -12,6 +12,7 @@ use super::{
     changing_json,
     dates::{self, DAYS_PER_MONTH, SECONDS_PER_DAY},
     days, expression::{Scope, exact, expression, integer, numbers_without_quotes, unnamed_arguments}, json, lists,
+    statement::parsed_expr,
     subqueries::Context,
     types::{self, float, with_constant},
     unsupported,
@@ -639,4 +640,23 @@ fn of_literal(interval: &ast::Interval, scope: &mut dyn Scope) -> Result<Interva
         None => constant(text),
         Some(_) => dates::Interval::new(text, unit.as_ref()).map_or_else(|| unsupported(format!("`{interval}`")), |interval| Ok(interval.into())),
     }
+}
+
+/// The seven arguments of `make_interval`, as in PostgreSQL: `make_interval(1, 2)` is a year and two months, and so is `make_interval(months => 2, years => 1)`. The others are 0.
+pub fn arguments_by_name(expr: &ast::Expr, function: &ast::Function) -> Result<Vec<ast::Expr>> {
+    const NAMES: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
+    let ast::FunctionArguments::List(list) = &function.args else { return unsupported(expr) };
+    let mut arguments: Vec<Option<ast::Expr>> = vec![None; NAMES.len()];
+    for (number, argument) in list.args.iter().enumerate() {
+        let (place, value) = match argument {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)) => (number, value),
+            ast::FunctionArg::ExprNamed { name: ast::Expr::Identifier(name), arg: ast::FunctionArgExpr::Expr(value), .. } if let Some(place) = NAMES.iter().position(|other| name.value.eq_ignore_ascii_case(other)) => (place, value),
+            _ => return unsupported(format!("`{expr}`, because its arguments are called {}", NAMES.join(", "))),
+        };
+        match arguments.get_mut(place) {
+            Some(argument @ None) => *argument = Some(value.clone()),
+            _ => return unsupported(format!("`{expr}`, because it has too many arguments")),
+        }
+    }
+    Ok(arguments.into_iter().map(|argument| argument.unwrap_or_else(|| parsed_expr("0"))).collect())
 }

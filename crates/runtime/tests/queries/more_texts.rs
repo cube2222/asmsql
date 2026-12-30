@@ -72,7 +72,7 @@ fn digests() {
     assert_eq!(column("left(sha256(s), 12)"), "987a4acf961d|NULL|e3b0c44298fc|44c0a465bb51|7e18f737311b|701e36ec144c|4d42873b8481");
     assert_eq!(run("SELECT sha256('abc'), sha256(NULL)").unwrap().concat(), ["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "NULL"]);
     assert_eq!(column("left(sha512(s), 12)"), "9a2dfe68ba7c|NULL|cf83e1357eef|1a8dac6d4bfa|377f7c6560b2|8d608f200294|64953f9df850");
-    assert_eq!(run("SELECT length(md5('a')), length(sha224('a')), length(sha256('a')), length(sha384('a')), length(sha512('a'))").unwrap().concat(), ["32", "56", "64", "96", "128"]);
+    assert_eq!(run("SELECT length(md5('a')), length(sha1('a')), length(sha224('a')), length(sha256('a')), length(sha384('a')), length(sha512('a'))").unwrap().concat(), ["32", "40", "56", "64", "96", "128"]);
     // In PostgreSQL, that's how to get the digits.
     assert_eq!(run("SELECT encode(sha256('abc'), 'hex') = sha256('abc'), encode(sha256('abc'), 'base64')").unwrap().concat(), ["true", "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="]);
 }

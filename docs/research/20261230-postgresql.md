@@ -1,0 +1,166 @@
+# Reading from PostgreSQL
+
+What we measured and read before designing [our extension for PostgreSQL](../workdocs/postgresql.md). How others let people add sources is in the [notes on extensions](20261230-extensions.md).
+
+**How it was measured,** on 2026-12-30: PostgreSQL 18.7 and a small client in Rust on the same Graviton5 with 8 cores, over a socket. The table is `lineitem` of TPC-H at scale factor 1, with 6M rows and 840 MB, all of it in memory. `shared_buffers` had its default of 128 MB. CPU times are from runs next to other jobs, and so are elapsed times unless it says "alone". Each number is the best of three runs. Nothing here says anything about a real network or a slow disk.
+
+## Where the time goes
+
+**Nearly all of it is in PostgreSQL.** For five columns (three whole numbers or dates, two decimals), one connection took 1.23 s alone. In CPU time:
+
+| | Seconds | Share |
+|---|---|---|
+| PostgreSQL | 1.16 | 83% |
+| The kernel, for the socket on its side | 0.06 | 4% |
+| The kernel, on our side | 0.11 | 8% |
+| Reading the values, with a parser for exactly these columns | 0.07 | 5% |
+
+**Within PostgreSQL,** for a single decimal: going through the rows takes 0.19 s (`count(*)`), finding the column 0.07 more, and turning the values into bytes and messages 0.24. Sending them is the rest of 0.65. (`EXPLAIN (ANALYZE, SERIALIZE BINARY)` tells these apart.)
+
+**ConnectorX found the opposite:** over 85% of the time was in the client. But that was about Pandas, where each value becomes a Python object. ([Wang et al. 2022](https://www.vldb.org/pvldb/vol15/p2994-wang.pdf), section 3.1)
+
+## Which way of asking is the cheapest
+
+CPU seconds of PostgreSQL's process for all 6M rows, without the kernel, and how much it sends:
+
+| | 1 decimal | 5 columns | All 16 |
+|---|---|---|---|
+| A query with binary results | 0.65 s, 148 MB | 1.17 s, 424 MB | 3.0 s, 1,194 MB |
+| `COPY (...) TO STDOUT (FORMAT binary)` | 0.79 s, 148 MB | 1.41 s, 424 MB | 3.3 s, 1,194 MB |
+| A query with text results | 0.61 s, 113 MB | 1.33 s, 372 MB | 2.8 s, 1,102 MB |
+| `COPY` as text | 0.77 s, 83 MB | 1.61 s, 270 MB | 3.4 s, 802 MB |
+
+- **A normal query beats `COPY`** by 9 to 18%. DuckDB and others use `COPY`, and so did our first idea. A query can also have parameters, and can stop after some rows.
+- **Text needs 33 to 44% fewer bytes with `COPY`.** With 1 Gbit/s, that would be faster, because one connection already sends 170 to 370 MB/s here.
+- **Whole columns in one value didn't pay off.** `string_agg(int8send(x), NULL)` returns all numbers without anything between them. That took 86 ms instead of 112 for 20,000 pages, and decimals took longer than normal, because they have to be converted first.
+
+## Several connections
+
+Each connection reads ranges of 1,000 pages, as in `WHERE ctid >= '(5000,0)' AND ctid < '(6000,0)'`, and all of them share a snapshot. Measured alone:
+
+| Connections | 5 columns | All 16 |
+|---|---|---|
+| 1 | 1,231 ms | 3,276 ms |
+| 2 | 625 | 1,570 |
+| 4 | 348 | 830 |
+| 6 | 292 | 674 |
+| 8 | 269 | 648 |
+
+PostgreSQL and we share the 8 cores, so more than 4 can't help much here. ConnectorX measured 156 s for one connection, 49 for 4 and 30 for 8, between two machines with 16 virtual cores each and ten times the data. (Table 2 there)
+
+**Ranges of `ctid` need PostgreSQL 14,** a normal table and no view. In a partitioned table, the condition goes to each partition.
+
+## How we read the values
+
+CPU seconds of our own process for 6M rows, without the kernel:
+
+| | 1 decimal | 5 columns | All 16 |
+|---|---|---|---|
+| Going by the type of each value | 0.13 | 0.19 | 0.52 |
+| Made for exactly these columns | 0.03 | 0.07 | 0.29 |
+| `tokio-postgres` 0.7 with a query, only splitting messages and rows | 0.65 | 0.69 | 0.92 |
+| `tokio-postgres` with `COPY`, only splitting messages | 0.39 | 0.45 | 0.59 |
+
+- **Made for the columns is 2 to 4 times as fast.** But it hardly shows in the elapsed time: with 8 connections, 301 ms against 308 with `COPY`, and 269 against 278 with a query.
+- **`tokio-postgres` makes an object for each row,** which costs more than reading all of its values.
+- **It would add 0.8 MB** to a small program with the runtime and the TLS library that we have, and 50 more crates. Our tool has 41 MB. (Both without debug information)
+- **Encryption** costs little: AES-128-GCM runs at 5.6 GB/s for each core here, so 1.2 GB take 0.2 s on each side. (`openssl speed`)
+
+## Conditions, and when an index is better
+
+Five columns. "Pages" means 4 connections that go through all pages, each with the condition:
+
+| Condition | Rows | One query | CPU | Pages | CPU |
+|---|---|---|---|---|---|
+| `l_shipdate = '1995-06-17'` | 2,534 | 3 ms | 0.00 s | 145 ms | 0.32 s |
+| One month | 74,981 | 91 | 0.08 | 148 | 0.37 |
+| Three months | 230,066 | 155 | 0.10 | 156 | 0.41 |
+| 15 months | 1.1M | 573 | 0.56 | 219 | 0.56 |
+| Half of the table | 3.0M | 812 | 0.79 | 353 | 0.90 |
+| `l_comment LIKE '%regular%'` | 688,156 | 758 | 0.75 | 281 | 0.82 |
+| `l_orderkey BETWEEN 1000000 AND 1100000`, in the order of the table | 99,905 | 24 | 0.02 | 133 | 0.28 |
+
+**DuckDB always goes through the pages.** Its [scanner](https://github.com/duckdb/duckdb-postgres/blob/main/src/postgres_scanner.cpp) adds conditions to the ranges. Somebody measured [10.5 s instead of 0.25](https://github.com/duckdb/duckdb-postgres/issues/369) because of that, for 2 rows out of 10M, and the issue is still open. (Both read by an agent)
+
+**`EXPLAIN` knows it before,** and took 0.05 to 3 ms. For the first condition, it expected 2,362 rows.
+
+## Asking for the keys of a join
+
+Three columns, with 4 connections. Reading the whole table takes 383 to 430 ms and 0.95 s of CPU time.
+
+**The keys are orders,** whose rows are next to each other, and there's an index:
+
+| Keys | Rows | All keys at once, split by connection | 1,000 keys for each query |
+|---|---|---|---|
+| 500 | 1,630 | 2 ms | |
+| 5,000 | 17,325 | 7 | |
+| 50,000 | 174,596 | 446 | 91 ms |
+| 200,000 | 700,482 | 638 | 146 |
+| 400,000 | 1.4M | | 208 |
+| 1,000,000 | 3.5M | 879 | |
+
+- **With too many keys in one query, PostgreSQL gives up its index** and goes through the whole table. Here, that happened between 5,000 and 10,000 keys: 200,000 keys took 146 ms in pieces of 5,000, and 1,773 in pieces of 10,000.
+- **With 1,000 keys each, even a quarter of all orders is faster** than reading everything.
+
+**The keys are parts,** whose rows are all over the table:
+
+| Keys | Rows | 1,000 keys for each query | Pages, with all keys as a condition | Everything |
+|---|---|---|---|---|
+| 500 | 14,886 | 14 ms | 211 ms | 383 ms |
+| 5,000 | 150,099 | 189, in one piece for each connection | 256 | |
+| 10,000 | 300,540 | 415 | | |
+| 20,000 | 601,048 | 693 | | |
+| 50,000 | 1.5M | 2,047 | 533 | |
+| **All 16 columns:** 500 | 14,886 | 26 | 225 | 1,202 |
+| 5,000 | 150,099 | 305 | 285 | |
+| 20,000 | 601,048 | 941 | 473 | |
+| 50,000 | 1.5M | 2,075 | 902 | |
+
+- **What matters is how many rows there are,** and not how many keys. A row by its key takes about 1 µs of CPU time, and 0.16 in a scan with three columns. So up to about 5% of the rows, it's faster with random rows.
+- **Without an index, keys still help,** because fewer rows are sent. PostgreSQL makes a hash table of the keys for each query, so with 200,000 keys, that took 4 s of CPU time in ranges of 1,000 pages.
+- **On a slow disk,** random rows would be much more expensive.
+
+**Trino does that as well:** its connector [waits up to 20 s](https://trino.io/docs/current/connector/postgresql.html) for the keys of a join, and passes on up to 256 of them. With more, it's only their range, from the smallest to the largest. (Read by an agent)
+
+## What the catalog knows
+
+**One query returns everything** about a table and its columns: types, sizes, indexes and statistics. It took 5 ms.
+
+| | Is it certain? |
+|---|---|
+| Types, primary keys, unique indexes without a condition | Yes |
+| `NOT NULL` | Only if the constraint was checked. In PostgreSQL 18, `NOT NULL ... NOT VALID` also sets `attnotnull`, and then there can be nulls. We tried it. `pg_constraint.convalidated` tells |
+| The number of pages, from `pg_relation_size` | Yes, if it's asked after the snapshot. A page of 8 KB has at most 291 rows |
+| The number of rows, `reltuples` | No |
+| How many different values, `n_distinct` | No. For `l_orderkey`, it says 406,029, and there are 1.5M |
+| The smallest and largest value, from `histogram_bounds` | No. For `l_shipdate`, it says 1992-01-03, and the first one is a day earlier |
+
+## What means the same
+
+We compared all pairs of values at the limits of each type with `=`, `<`, `<=` and `<>` in PostgreSQL and ours. There was no difference for whole numbers, decimals, floats with `NaN`, -0 and infinity, booleans, dates, timestamps with and without a zone, times, intervals and text. The database had the language settings `C.UTF-8`. Everywhere else, `<` for text depends on these.
+
+- **Text with `=`** compares bytes, unless the column has a collation that isn't "deterministic", which the catalog says.
+- **`name COLLATE "C" < 'x'`** compares bytes as well, whatever the settings are. An index only helps if it was made with `COLLATE "C"`.
+- **`char(5)`** ignores spaces at the end: `'ab'::char(5) = 'ab '` is true. As text, it's `ab` without them.
+- **`uuid`** ignores how it's written: `'a0ee...'` and `'A0EE...'` are the same.
+- **Enums** are in the order in which they were made, and comparing one with something that it doesn't have is an error.
+- **`ORDER BY x DESC NULLS LAST`** doesn't use an index, and `ORDER BY x DESC` does. For the 10 last dates, `EXPLAIN` says a cost of 187,577 for the first, and 1.3 for the second. If a column has no nulls, both mean the same.
+- **Dates and timestamps can be infinite,** such as `valid_to = 'infinity'`. Ours has no such values: from a Parquet file, they look like dates in the year 5881580, and `'infinity'::DATE` is an error. DuckDB has them.
+- **`numeric` can be `NaN`,** also with a scale, which ours can't.
+
+**`postgres_fdw`** only passes on built-in functions that always return the same, and [asks for `REPEATABLE READ`](https://www.postgresql.org/docs/18/postgres-fdw.html), so that several scans see the same data. **Trino** passes on `=` and `IN` for text, but not `<`.
+
+## Connections, snapshots and servers
+
+- **Connecting** took 4 ms, and four at once 9. Starting a transaction and exporting its snapshot took 0.4 ms. Over a network with TLS, connecting needs about 6 round trips: one for TCP, two for TLS, and three for the password.
+- **A snapshot** can be used by others for as long as the transaction that exported it is open. ([Functions](https://www.postgresql.org/docs/18/functions-admin.html)) That also works on a replica, [since version 10](https://www.postgresql.org/message-id/174791480466.798.17122832105389395178%40wrigleys.postgresql.org). (From a search)
+- **PgBouncer** with a pool for transactions keeps the same connection within a transaction. `SET` outside of one, and parameters that it doesn't know when a connection starts, don't work. ([Features](https://www.pgbouncer.org/features.html))
+- **On a replica,** a query that's in the way of new data is stopped after a while. ([Hot standby](https://www.postgresql.org/docs/18/hot-standby.html))
+- **`COPY` can't be stopped** without closing the connection or asking a second one to cancel it. ([Protocol](https://www.postgresql.org/docs/18/protocol-flow.html))
+- **A query that only asks for some rows at a time** never uses several processes. ([Parallel queries](https://www.postgresql.org/docs/18/when-can-parallel-query-be-used.html))
+- **A server doesn't notice that a client is gone** until it sends something, unless [`client_connection_check_interval`](https://www.postgresql.org/docs/18/runtime-config-connection.html) is set. It's off by default.
+
+## Not measured
+
+- **DuckDB's extension:** it isn't installed here. What's above about DuckDB comes from its source and documentation. Its way of reading, `COPY` and going by the type of each value, took 308 ms in our own client with 8 connections, against 269 for the best one.
+- A network, TLS, a password, PgBouncer, a replica, and a table that's larger than memory.

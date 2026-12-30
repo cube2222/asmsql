@@ -154,6 +154,13 @@ Papers, articles and documentation that we read and that influenced our thinking
 - Vortex's [file format](https://docs.vortex.dev/specs/file-format), and [DuckDB's extension for it](https://duckdb.org/2026/01/23/duckdb-vortex-extension) (2026), from a search. Which files stay readable, and how it compares with Parquet.
 - PostgreSQL on [extensions and its JIT](https://www.postgresql.org/docs/18/jit-extensibility.html), from a search. Functions come with bitcode that can be inlined.
 
+- [ConnectorX: Accelerating Data Loading From Databases to Dataframes](https://www.vldb.org/pvldb/vol15/p2994-wang.pdf) (Wang et al. 2022, all of it). For Pandas, over 85% of the time goes into the client, and several connections help a lot. With a fast client, it's the other way around in our [measurements](research/20261230-postgresql.md).
+- PostgreSQL 18's documentation on [connecting](https://www.postgresql.org/docs/18/libpq-connect.html), [service files](https://www.postgresql.org/docs/18/libpq-pgservice.html) and the [password file](https://www.postgresql.org/docs/18/libpq-pgpass.html), [`COPY`](https://www.postgresql.org/docs/18/sql-copy.html), the [protocol](https://www.postgresql.org/docs/18/protocol-flow.html), [parallel queries](https://www.postgresql.org/docs/18/when-can-parallel-query-be-used.html), [replicas](https://www.postgresql.org/docs/18/hot-standby.html) and [`postgres_fdw`](https://www.postgresql.org/docs/18/postgres-fdw.html), parts of each, read by an agent. For the [design](workdocs/postgresql.md) of our own client.
+- DuckDB's extension for PostgreSQL: its [settings](https://duckdb.org/docs/2.0/core_extensions/postgres/settings), [overview](https://duckdb.org/docs/2.0/core_extensions/postgres/overview), [scanner](https://github.com/duckdb/duckdb-postgres/blob/main/src/postgres_scanner.cpp) and an [issue about indexes](https://github.com/duckdb/duckdb-postgres/issues/369), read by an agent. It always goes through all pages, also if an index could find the rows.
+- Trino's [connector for PostgreSQL](https://trino.io/docs/current/connector/postgresql.html), read by an agent. It passes on the keys of a join, up to 256.
+- PgBouncer's [features](https://www.pgbouncer.org/features.html), read by an agent. What a client can't do if connections are shared.
+- `tokio-postgres` 0.7 and its [settings](https://docs.rs/tokio-postgres/latest/tokio_postgres/config/struct.Config.html), read by an agent, and measured.
+
 ## Memory and safety
 
 - [mimalloc's options](https://github.com/microsoft/mimalloc/blob/v3.7.3/src/util/options.c) (version 3.7.3, parts). What it can be told about keeping memory and large pages. None of it made our first queries faster.

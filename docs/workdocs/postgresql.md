@@ -1,0 +1,180 @@
+# Reading from PostgreSQL
+
+The first extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md), so nothing can be built before that. What we measured, and where all numbers come from, is in the [notes](../research/20261230-postgresql.md).
+
+**Goal:** `FROM shop.public.orders` works like a file. It's as fast as the server allows, asks it for as little as possible, and always returns what the same query would return over a copy of the table.
+
+## What the measurements say
+
+1. **PostgreSQL is the bottleneck.** 83% of the CPU time is there, and 5% is our parser. So a faster parser hardly helps, and everything that saves the server work or bytes does.
+2. **A normal query is cheaper for the server than `COPY`,** by 9 to 18%. The interface document still says `COPY`.
+3. **Four connections are 3.5 times as fast as one.** Eight add little if the server has 8 cores.
+4. **If few rows are wanted, an index takes 3 ms instead of 145.** DuckDB always goes through all pages.
+5. **Keys from a join are worth it up to about 5% of the rows,** if 1,000 are asked for at a time. If they are all in one query, PostgreSQL gives up its index.
+
+## Where we go further than others
+
+- **Each piece of a table is a query of its own, with everything that's known by then.** We read 1,000 pages at a time. Once a join has its keys, or the 10 best rows so far are known, the next piece already has that as a condition. Nobody else does this, as far as we know.
+- **Keys in small groups.** Trino passes on up to 256 keys, and only their range if there are more. DuckDB's documentation doesn't mention any. With an index, 200,000 keys of orders took us 146 ms, and reading everything about 400.
+- **An index or all pages** is a choice for each query, and PostgreSQL itself says what it would do.
+- **What's passed on is checked by our comparison of engines,** which asks PostgreSQL and us the same 51,000 questions.
+
+## Connecting
+
+**Our own code for the protocol, and no crate.** `tokio-postgres` would work, but:
+
+| | `tokio-postgres` | Our own |
+|---|---|---|
+| CPU time for 6M rows with 5 columns, without the kernel | 0.69 s, before any value is read | 0.07 s, with all values |
+| Size | 0.8 MB more, and 50 crates. That's 2% of our tool | Little, because TLS, HMAC and PBKDF2 are there already |
+| A kernel that reads right from the buffer | No, each row is an object | Yes |
+| Effort | Little | About 1,200 lines, by our estimate. Most of it is logging in |
+
+**Where the settings come from** is the same as for `psql`, in this order: the URL, the service from `pg_service.conf`, `PGHOST` and the others, and then the defaults. The password comes from the URL, `PGPASSWORD`, or `~/.pgpass`. If others can read that file, it's ignored, and the error says so.
+
+**Logging in:** SCRAM, also bound to the TLS connection, and MD5 for old servers. A password is only sent as it is if the connection is encrypted or local. Not at first: Kerberos, certificates of the client, and OAuth.
+
+**TLS** with `rustls`. `sslmode` means the same as in `psql`, so without one, it's used if the server has it.
+
+**Attaching doesn't connect.** The first query that needs a table does, and sends all of this at once, so that it only waits once:
+
+```sql
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL ...;                      -- UTC, and to notice if we're gone
+SELECT pg_export_snapshot();
+SELECT ... FROM pg_class ...;       -- everything about all tables of the query
+```
+
+**Round trips matter more than anything else over a long distance.** Logging in takes about 6 of them, so with 20 ms each, the first row comes after about 160 ms. More connections are opened at the same time, as soon as a table turns out to be large.
+
+## Planning
+
+### What's certain, and what's an estimate
+
+- **Certain:** types, primary keys, valid unique indexes without a condition, and `NOT NULL` if the constraint was checked. The number of pages is certain too, if we ask after taking the snapshot. So there are at most 291 rows for each page.
+- **Estimates:** how many rows there are, how many different values, their range, and how many are null. These may only decide what's faster.
+
+**What's missing in ours:** `Facts` has an estimate for the number of rows, but not for a column. The order of joins could use both the range and the number of different values.
+
+### Which conditions are passed on
+
+Each condition is asked for on its own. PostgreSQL gets those that mean exactly the same there, and we check the rest.
+
+| Type | Passed on | Not passed on |
+|---|---|---|
+| Whole numbers, decimals, floats, booleans, dates, times, timestamps | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, `IS NULL`, and `AND`, `OR` and `NOT` of these | Calculations at first, because they can fail for rows that another condition removes |
+| Text | `=`, `<>`, `IN`, and `LIKE`. `<` and `>` with `COLLATE "C"` | Regular expressions, `ILIKE`, `lower(x)`, and everything for a collation that isn't deterministic |
+| `char(n)` | The same as text, if the constant has no spaces at the end | |
+| `uuid`, enums | `=` and `IN`. If a constant isn't one of the values, the condition is false, and isn't passed on | `<`, because the order is another one |
+| `jsonb`, arrays and everything that we read as text | `IS NULL` | Everything else, for now |
+
+Constants are parameters of the query, never a part of its text. So nothing has to be escaped.
+
+### An index, or all pages
+
+1. **Small tables,** up to 1,000 pages: one query with all conditions.
+2. **Without a condition that's passed on:** ranges of pages.
+3. **Otherwise, ask `EXPLAIN`.** That takes one round trip, for all tables together. If PostgreSQL would use an index and expects at most 5% of the rows, it's one query, and otherwise ranges with the conditions.
+
+In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server.
+
+**Views, foreign tables and servers before version 14** have no ranges of pages, so it's always one query. Partitioned tables are read partition by partition.
+
+### Keys from a join
+
+Once a filtered table is finished, its keys are known, and so is about how many rows they stand for: `keys × rows / different values`.
+
+| | What we do |
+|---|---|
+| There's an index, and at most 5% of the rows are expected | 1,000 keys for each query, on all connections |
+| At most 10,000 keys, and at most a quarter of the rows | Ranges of pages, with the keys as a condition |
+| Everything else | Ranges of pages, and our own lookup |
+
+- **If the rows of a key are next to each other,** an index is worth it for up to a quarter of the rows. `pg_stats.correlation` says how much that's the case, as an estimate.
+- **It corrects itself.** After the first groups of keys, we know how long a row takes and how many there are for each key. If it's slower than expected, the rest is read in ranges, without the keys that are done already.
+- **These limits come from a table in memory.** On a slow disk, random rows are more expensive. PostgreSQL's own costs (`random_page_cost`) say something about that, so a server that sets it high gets a lower limit.
+
+## Reading
+
+**A part is a buffer of about 256 KB with whole rows.** One task for each connection reads from the socket, and passes on such buffers. Any thread can then read the values. So one slow connection keeps several threads busy, and a single large result never has to fit into memory.
+
+**The kernel** is made for exactly these columns. It goes through all rows of a buffer, checks each length against the end of the buffer, and writes columns, like the kernels for CSV. A server isn't trusted more than a file.
+
+**Ranges start small and grow,** from 100 pages to about 100 ms of work each. So a `LIMIT` stops early, and new conditions are used soon.
+
+**A `LIMIT`** is passed on if all conditions are. Otherwise, the query asks for some rows at a time, which PostgreSQL's protocol can do for normal queries, but not for `COPY`.
+
+**`count(*)`** runs in PostgreSQL, also with conditions that are all passed on.
+
+### Types
+
+| PostgreSQL | Ours |
+|---|---|
+| `smallint`, `integer`, `bigint`, `real`, `double precision`, `boolean`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `text`, `varchar`, `json` | The same |
+| `numeric(p, s)` with up to 38 digits | A decimal |
+| `numeric` without a scale | [Open](#choices-for-kuba) |
+| `char(n)` | Text, without spaces at the end |
+| `jsonb` | JSON |
+| Enums, `uuid`, `name` | Text |
+| Arrays with one dimension | Lists. A value with more dimensions is an error. The type doesn't say how many there are, so we only notice while reading |
+| Domains | Whatever they are made from |
+| `inet`, ranges, `money`, `xml`, `timetz`, `bytea`, PostGIS and all others | The text that PostgreSQL shows for them, by `x::text` |
+
+## The same data for all of a query
+
+- **One snapshot for everything:** all connections take over the one of the first, so all tables of a query are from the same moment, and can be read again.
+- **Several statements** in one call each have a snapshot of their own, as in PostgreSQL. A temporary table is the way to keep one.
+- **The transaction ends as soon as the last row was read,** and not when we're done. As long as it's open, PostgreSQL can't clean up old rows.
+- **With PgBouncer,** a transaction keeps its connection, so this works. We only use `SET LOCAL`, within the transaction. If a second connection ends up on another server and doesn't know the snapshot, everything goes over the first one.
+- **On a replica,** a long query can be stopped by new data. That's an error which says so, because we may have used some of the rows already.
+
+## Being a good guest
+
+- **At most 4 connections,** or fewer if the table is small. If the server refuses one, we go on with the others. `ATTACH ... (CONNECTIONS 8)` changes the limit.
+- **Always `READ ONLY`,** also for `postgres_query`.
+- **Cancelling** a query cancels it there as well, for each connection. If our process is killed, `client_connection_check_interval` lets the server notice within 10 seconds, from version 14 on.
+- **`application_name` is `asmsql`,** so that whoever looks at the server knows who that is.
+- **The limits of the server stay as they are,** such as `statement_timeout`. If one stops us, the error says which one.
+
+## What runs there later
+
+In this order, each only if everything about it means the same:
+
+1. **`ORDER BY` with a `LIMIT`:** with an index, that's 10 rows instead of all. `NULLS LAST` is only written if the column can have nulls, because PostgreSQL doesn't use the index otherwise.
+2. **Groups and totals for each range of pages,** which we merge like those of our own threads. That saves nearly all of the bytes, and works on several connections.
+3. **Joins between two of its tables,** if few rows come out.
+4. **Conditions for `jsonb`,** which can have an index.
+5. **Text in place of binary numbers** over slow networks, because `COPY` as text has a third fewer bytes.
+
+## Does it fit into the interface?
+
+`Source`, `Table` and `TableScan` are enough for the main path. Seven things don't fit yet, the most important ones first:
+
+1. **A part can bring its data along.** In the interface, a part says what has to be fetched. Here, nobody knows how much comes next, so the connection's task makes parts out of what has arrived. It needs a way to ask for memory from the engine's budget, and to wait until there is some.
+2. **`takes` has to say how much it costs.** Yes or no isn't enough to choose between 5,000 keys and all pages. And whoever wants to know that has to ask the server, so it's a second, asynchronous function: `async fn estimate(&self, taken: &Taken) -> Estimate`, with rows and work. `takes` stays quick, and is only about meaning.
+3. **Several tables share something for one query:** the connections and the snapshot. `Services` needs a place where a source can keep that, and it has to be told when the last table was read.
+4. **New conditions while a scan runs.** `parts` should be able to look at what's known by now, such as the bound of the 10 best rows. We have that for Parquet, inside the engine.
+5. **A scan that ends early has to clean up,** such as to cancel a query. That's asynchronous, so dropping it isn't enough. A source needs to be able to start a task for that.
+6. **Conditions as a small type of their own:** a column, an operator and constants, with `AND`, `OR` and `NOT`. Extensions shouldn't have to go through our expressions.
+7. **Rows instead of columns.** `Columns` reads one column at a time, only when it's needed. Here, all of them are read at once, so a finished batch should be fine as well.
+
+For groups and joins, a source would have to take over a part of a plan, and return a `Table` for it. That can come later without changing the rest.
+
+## Steps
+
+1. **The protocol:** connecting, logging in, TLS, queries and errors. Tests run against a server that's started for them, and against recorded answers, also broken ones.
+2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
+3. **Conditions, `LIMIT` and `count(*)`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.
+4. **Keys from joins.**
+5. **Cancelling, replicas, PgBouncer and `postgres_query`.**
+6. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
+
+## Choices for Kuba
+
+1. **`numeric` without a scale,** which is common. DuckDB makes it a `DOUBLE`, which loses digits without saying so. We'd rather look at PostgreSQL's statistics, take the most digits after the point that they have, and make it a `DECIMAL(38, s)`. If a value has more digits, that's an error that says how to cast it.
+2. **Infinite dates,** as in `valid_to = 'infinity'`. We'd add them to our own dates and timestamps, as in PostgreSQL and DuckDB. Ours shows them as the year 5881580 today, also from Parquet files.
+3. **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
+4. **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
+5. **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.
+6. **Enums are ordered by their text,** not in the order in which they were made.
+7. **`bytea` is shown as PostgreSQL does it,** as in `\x00ff`. In Parquet files, we read bytes as text.

@@ -519,7 +519,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
                 let text = Text::new(value);
                 to[..8].copy_from_slice(&text.first.to_le_bytes());
                 to[8..].copy_from_slice(&text.rest.to_le_bytes());
-            } else if let Some(number) = parse_value(value, ty) {
+            } else if let Some(number) = parse_value(value, ty).filter(|_| !self.scan.table.is_exact || ty != Type::Int64 || !value.iter().any(|byte| matches!(byte, b'.' | b'e' | b'E'))) {
                 to.copy_from_slice(&number.to_le_bytes()[..width]);
             } else if let Some(misfits) = &mut misfits {
                 misfits.push(row as u32);

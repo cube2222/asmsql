@@ -85,6 +85,7 @@ mod syntax;
 mod text;
 mod tpcds;
 mod typical;
+mod union_by_name;
 mod windows;
 mod zones;
 

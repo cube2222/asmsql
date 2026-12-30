@@ -1,5 +1,5 @@
-//! Files where a column has another type than in the first one. When such a file is read, there's a cast between its columns and everything else, which only knows the types of the
-//! table. It's generated once for all files with the same types, and works like a [side of a union](crate::union).
+//! Files where a column has another type than in the table, or isn't there. When such a file is read, there's a cast between its columns and everything else, which only knows the types of
+//! the table. It's generated once for all files with the same types, and works like a [side of a union](crate::union).
 
 use super::{InFile, ParquetTable, is_large};
 use crate::{
@@ -11,8 +11,8 @@ use crate::{
 use compiler::{Column, Facts, Scan, Side, SideScan, Type};
 use std::sync::{Arc, Mutex};
 
-/// The number of a column, with its types in the file and in the table.
-type Other = (usize, Type, Type);
+/// The number of a column, with its types in the file, if it's there, and in the table.
+type Other = (usize, Option<Type>, Type);
 
 /// The casts that a scan needs.
 pub(crate) struct Casts<'a> {
@@ -41,10 +41,13 @@ impl<'a> Casts<'a> {
         let mut others: Vec<Other> = vec![];
         for column in &self.scan.columns {
             if let Some(of_table) = table.columns.get(column.number)
-                && let InFile::Converted { from, to, .. } = &of_table.files[file]
                 && !others.iter().any(|(number, ..)| *number == column.number)
             {
-                others.push((column.number, *from, *to));
+                match &of_table.files[file] {
+                    InFile::Converted { from, to, .. } => others.push((column.number, Some(*from), *to)),
+                    InFile::Missing => others.push((column.number, None, of_table.ty)),
+                    _ => {}
+                }
             }
         }
         if others.is_empty() {
@@ -75,7 +78,7 @@ impl Cast<'_> {
     pub fn explained(&self, scan: &Scan, table: &ParquetTable, file: usize, column: usize, error: Error) -> Error {
         let number = scan.columns[column].number;
         match (self.others.iter().find(|(other, ..)| *other == number), error) {
-            (Some((_, from, to)), Error::Compiler(error)) if error.is_about_row() => {
+            (Some((_, Some(from), to)), Error::Compiler(error)) if error.is_about_row() => {
                 let (name, file) = (&table.columns[number].name, table.files[file].name());
                 let what = match error {
                     compiler::Error::NotConverted(what) => format!("converting {what} isn't possible"),
@@ -89,4 +92,5 @@ impl Cast<'_> {
     }
 }
 
-pub const ADVICE: &str = "A filter about `filename` can leave out files like that";
+pub const ADVICE: &str = "The option `union_by_name` allows that, and a filter about `filename` can leave out files like that";
+pub const ADVICE_FOR_NAMES: &str = "A filter about `filename` can leave out files like that";

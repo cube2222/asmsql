@@ -31,6 +31,8 @@ pub struct FileSource {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileOptions {
+    /// Whether all files say together what the columns are, instead of the first one.
+    pub by_name: Option<bool>,
     /// Whether folders such as `year=2024` are columns.
     pub folders: Option<bool>,
     /// What the column with the name of the file is called, if it's a part of `*`.
@@ -318,8 +320,7 @@ impl FileOptions {
             ("filename", Bool(is_shown)) => self.file_name = is_shown.then(|| "filename".into()),
             ("filename", Text(name)) => self.file_name = Some(name),
             ("hive_partitioning", Bool(folders)) => self.folders = Some(folders),
-            ("union_by_name", Bool(false)) => {}
-            ("union_by_name", Bool(true)) => return Err("It isn't supported yet. The first files say what the columns are"),
+            ("union_by_name", Bool(by_name)) => self.by_name = Some(by_name),
             (_, Bool(_) | Number(_) | List(_) | Named(_)) if ["delim", "quote", "escape"].contains(&option) => return Err(TEXT),
             ("names", _) => return Err("It's a list of names"),
             _ => return Err(YES_OR_NO),

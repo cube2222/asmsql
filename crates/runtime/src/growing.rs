@@ -88,6 +88,10 @@ impl GrowingTable {
         GrowingTable { files, wanted, first, folders, facts }
     }
 
+    pub fn are_by_name(&self) -> bool {
+        self.files.are_by_name()
+    }
+
     pub fn first(&self) -> &Table {
         &self.first
     }
@@ -134,6 +138,9 @@ impl GrowingTable {
     /// An error if the folders of a file aren't like those of the first ones.
     fn check_folders(&self, file: &str) -> Result<()> {
         let Some((name, difference)) = self.folders.difference(file) else { return Ok(()) };
+        if self.are_by_name() {
+            return Err(Error::NeedsAllFiles);
+        }
         let first = self.first.names_of_files().swap_remove(0);
         let ty = self.folders.type_of(name);
         Err(compiler::Error::Unsupported(format!("column `{name}`, {DIFFERENT}: it's {ty} in {first}, and {difference}. {ADVICE}")).into())
@@ -142,7 +149,7 @@ impl GrowingTable {
     /// Makes a table of some files, of which a scan only needs these columns.
     fn chunk(&self, files: Opened, reads: &BTreeSet<usize>, engine: &Engine) -> Result<Chunk> {
         match (&*self.first, files) {
-            (Table::Lines(first), Opened::Lines(files)) => Ok(Chunk::Lines(first.with_files(files, None))),
+            (Table::Lines(first), Opened::Lines(files)) => Ok(Chunk::Lines(self.of_lines(first, files))),
             (Table::Parquet(first), Opened::Parquet(files)) => {
                 let (files, memory) = files.into_iter().unzip();
                 let table = first.with_files(files, reads, engine.options.time_zone)?;
@@ -152,13 +159,18 @@ impl GrowingTable {
         }
     }
 
+    fn of_lines(&self, first: &LineTable, files: Vec<LineFile>) -> LineTable {
+        let table = first.with_files(files, None);
+        if self.are_by_name() { table.of_first_files() } else { table }
+    }
+
     /// The first files, if they are needed.
     fn first_chunk(&self) -> Option<Chunk> {
         match &*self.first {
             Table::Parquet(table) => self.wanted.has(&table.files().next()?.name()).then(|| Chunk::Parquet(table.clone(), vec![])),
             Table::Lines(table) => {
                 let files: Vec<LineFile> = table.line_files().filter(|file| self.wanted.has(&file.name())).cloned().collect();
-                (!files.is_empty()).then(|| Chunk::Lines(table.with_files(files, None)))
+                (!files.is_empty()).then(|| Chunk::Lines(self.of_lines(table, files)))
             }
             _ => unreachable!("these don't have files"),
         }

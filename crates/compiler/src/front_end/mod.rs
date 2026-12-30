@@ -61,7 +61,7 @@ use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
 pub use depth::{DEEPEST, with_levels};
 pub use file_options::{ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, moment_format, type_named};
-pub use files::can_convert;
+pub use files::{can_convert, common_in_files};
 pub use script::{Command, commands};
 pub use statement::Statement;
 use std::ops::ControlFlow;

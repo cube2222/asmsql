@@ -124,7 +124,7 @@ fn values_that_do_not_fit() {
     let directory = Directory::new("other-types-too-large");
     let root = directory.0.display().to_string();
     let cases = [
-        ("INTEGER", "5", "BIGINT", "5000000000", "column `a` is INTEGER in A, and BIGINT in B, but not all of its values fit. A filter about `filename` can leave out files like that"),
+        ("INTEGER", "5", "BIGINT", "5000000000", "column `a` is INTEGER in A, and BIGINT in B, but not all of its values fit. The option `union_by_name` allows that, and a filter about `filename` can leave out files like that"),
         ("SMALLINT", "5", "INTEGER", "70000", "column `a` is SMALLINT in A, and INTEGER in B, but a number doesn't fit in SMALLINT"),
         ("UTINYINT", "5", "SMALLINT", "-1", "column `a` is UTINYINT in A, and SMALLINT in B, but a number doesn't fit in UTINYINT"),
         ("INTEGER", "5", "VARCHAR", "'x'", "column `a` is INTEGER in A, and VARCHAR in B, but converting 'x' to INTEGER isn't possible"),

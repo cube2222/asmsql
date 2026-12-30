@@ -12,12 +12,14 @@ pub struct Reading {
     pub stored: Type,
     /// What the query makes of that, unless it's the same.
     pub read_as: Option<ReadAs>,
+    /// Whether the sample has any value, or the query says what the type is. Otherwise, it could just as well be another one.
+    pub is_certain: bool,
 }
 
 impl Reading {
     /// As it is.
     pub fn plain(stored: Type) -> Reading {
-        Reading { stored, read_as: None }
+        Reading { stored, read_as: None, is_certain: true }
     }
 
     /// The type that the format can read if the column should have this one. `None` if it's only the text.
@@ -50,7 +52,7 @@ impl Reading {
             return Ok(Reading::plain(stored));
         }
         read_as.value(Expr::column(0, stored))?;
-        Ok(Reading { stored, read_as: Some(read_as) })
+        Ok(Reading { stored, read_as: Some(read_as), is_certain: true })
     }
 }
 

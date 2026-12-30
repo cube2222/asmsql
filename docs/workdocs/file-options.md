@@ -1,15 +1,6 @@
-# Files with different columns, and files from `https://`
+# UUIDs, and files from `https://`
 
-What's left of step 12 of the [action plan](../current_status.md#action-plan). The options of `read_csv`, `read_json` and `read_parquet` are done, and how they work is in [reading files](../architecture/reading-files.md#how-json-and-csv-files-are-read).
-
-## `union_by_name`
-
-`read_parquet('x/*.parquet', union_by_name = true)`, also for CSV and JSON, and as a flag of the command-line tool. Until then, it's an error that says so. Columns are matched by name, a missing one is null, and types get larger where they differ. Columns come in the order in which they first appear.
-
-- **Parquet:** the type of a column is the one that a `UNION` of the files would have. Files with another type already get a cast (`parquet/converted.rs`), so what's new is only a column that isn't there, as `InFile::Missing`, which becomes a null constant.
-- **CSV and JSON:** all files are sampled, and not only 32. Columns that a file doesn't have are null already.
-- **Going further than DuckDB,** which opens all files before it starts, even with a `LIMIT`: a query that names its columns can start with the first files. If a later one has a larger type for one of them, it starts again with all files (`Error::NeedsAllFiles`). That's fine here, because the user has asked for files that differ. `SELECT *` needs all of them first.
-- **The errors about files that differ** should then suggest the option (`ADVICE` in `parquet/converted.rs`).
+What's left of step 12 of the [action plan](../current_status.md#action-plan). The options of `read_csv`, `read_json` and `read_parquet` are done, and how they work is in [reading files](../architecture/reading-files.md#how-json-and-csv-files-are-read). So is `union_by_name`, apart from two rare cases: lists and structs next to JSON or to a single value, and decimals with more than 18 digits next to other numbers. These are errors.
 
 ## `https://`
 

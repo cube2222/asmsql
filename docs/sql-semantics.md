@@ -700,9 +700,21 @@ Tried on 2026-12-29 with DuckDB 2.0.1 and DataFusion 56:
 | Parquet, a column is missing | Error if it's needed | Null | Null | Error if it's needed |
 
 - **The first file says what the columns are,** as in DuckDB. Values of another type are cast to that, and only one that can't be is an error. The error names both files. That way, a change in the files gets noticed. (Kuba)
+- **Capital letters in names don't matter,** as in DuckDB. For DataFusion, `ID` and `id` are two columns.
 - **Some types are too different,** and then the column can't be used at all: JSON and anything but text, a list and a single value, structs and maps next to other types, intervals, and decimals with more than 18 digits next to others. DuckDB converts some of these as well.
 - **With a `LIMIT` that the first files satisfy,** nobody looks at the others, so there's no error. DuckDB does that, too.
 - **Folders:** if we start before all files are known, a later one with `k=x` is an error where all before had numbers, but only if the query needs `k`. If all of them are known, `k` is text.
+
+With `union_by_name = true`, or `--union-by-name` for all files, all of them say together what the columns are. Tried on 2026-12-30:
+
+- **Columns are matched by their names,** where capital letters don't matter. They come in the order in which they first appear, and missing ones are null. The same goes for the fields of a struct.
+- **Types get as large as they have to be,** as in DuckDB: `INTEGER` and `BIGINT` become `BIGINT`, a number next to true and false a number, and anything next to a text becomes text.
+- **What has nothing in common becomes text as well,** such as a number and a date. DuckDB picks one of the two types, and then fails at the first value that doesn't fit.
+- **`BIGINT` and `DECIMAL(10, 2)`** become `DECIMAL(18, 2)`, so an integer with more than 16 digits is an error. In DuckDB, it's `DECIMAL(21, 2)`.
+- **Timestamps with a time zone next to ones with nanoseconds** keep both. DuckDB drops the zone.
+- **Lists and structs next to a single value or JSON** are still an error, and so are decimals with more than 18 digits next to others.
+- **In CSV and JSON files,** each file is looked at, but fewer rows of each if there are many: 1,000 for up to 100 files, and at least 20. A later value that doesn't fit is an error, as always.
+- **A query that names its columns doesn't wait for all files,** if they're Parquet or it has a `LIMIT`. If one of them changes the result, for example because a type gets larger, it starts again with all of them. With a `LIMIT` that the first files satisfy, that never happens, so then types can be smaller.
 
 ### Options of files
 

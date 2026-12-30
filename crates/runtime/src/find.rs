@@ -13,7 +13,7 @@ use crate::{
     growing::GrowingTable,
     lines::{FIRST_FILES, LineFile},
     s3::search::Search,
-    parquet::{Opener, ParquetFile},
+    parquet::{ColumnsOf, Opener, ParquetFile},
     storage::{Storage, in_background, open_all},
 };
 use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped};
@@ -253,6 +253,15 @@ impl Files {
         nothing(&self.source)
     }
 
+    /// Whether all files say together what the columns are.
+    pub(crate) fn are_by_name(&self) -> bool {
+        self.source.options.by_name == Some(true)
+    }
+
+    fn columns_of(&self) -> ColumnsOf {
+        if self.are_by_name() { ColumnsOf::All } else { ColumnsOf::First }
+    }
+
     fn can_be_several(&self) -> bool {
         self.source.paths.len() > 1 || has_wildcard(&self.source.paths[0])
     }
@@ -334,7 +343,7 @@ impl Files {
         {
             let (sender, found) = unbounded_channel();
             let folders = (!self.has_folders).then(Folders::default);
-            let open = ParquetTable::open(found, true, folders, engine.memory_for_files(), engine.options.time_zone, engine.options.parts.rows);
+            let open = ParquetTable::open(found, true, self.columns_of(), folders, engine.memory_for_files(), engine.options.time_zone, engine.options.parts.rows);
             // The others are done once this has dropped the sender.
             let search = async move {
                 // Some may have been found before.
@@ -375,7 +384,8 @@ impl Files {
             if first.count_files() == files.len() && first.folders() == folders && first.names_of_files().iter().eq(files.iter().map(File::name).collect::<Vec<_>>().iter()) {
                 return Ok(first.clone());
             }
-            if let Table::Lines(first) = &**first {
+            // By their names, the others can also change what the columns are.
+            if let Table::Lines(first) = &**first && !self.are_by_name() {
                 let known: HashMap<String, &LineFile> = first.line_files().map(|file| (file.name(), file)).collect();
                 let others = files.iter().filter(|file| !known.contains_key(&file.name())).cloned().collect();
                 let mut others = self.open_lines(engine, others).await?.into_iter();
@@ -463,8 +473,9 @@ impl Engine {
             drop(state);
             if needed < all {
                 cancel.note(|| format!("only {} of {} files of {} are needed, going by their names. The others aren't opened", grouped(needed), grouped(all), names[number]));
-                // Without the others, a column of the files can have that name.
-                if had_name && tables[number].schema().hidden.is_empty() {
+                // Without the others, a column of the files can have that name. And if it's about a column that these don't have, one of the others can have it.
+                let names = tables[number].schema();
+                if had_name && names.hidden.is_empty() || files.are_by_name() && !statement.only_uses(&names.stored_names()) {
                     tables[number] = files.all(self, &mut Wanted::all(), |_| vec![vec![]]).await?;
                 }
             }
@@ -511,6 +522,7 @@ impl Engine {
         let needed: HashSet<&String> = later.iter().filter(needs_all).flat_map(|command| command.statement().tables()).collect();
         let mut open = |name: &String| match self.find(name, opened, cancel)? {
             Found::Table(table) => Ok(table),
+            Found::Files(files) if files.are_by_name() => self.table(name, opened, cancel),
             Found::Files(files) => self.wait_for(files.first(self, Some(&Wanted::all()), needed.contains(name)), cancel),
         };
         statement.tables().iter().map(&mut open).collect()
@@ -524,6 +536,11 @@ impl Engine {
             return Ok(None);
         }
         let Found::Files(files) = self.find(name, opened, cancel)? else { return Ok(None) };
+        // Footers say what the types are. In other files, they can depend on values that the query doesn't need, so that nobody would notice if they are different.
+        let is_uncertain = matches!(files.format, FileFormat::Lines(_)) && !ends_early;
+        if files.are_by_name() && (statement.uses_all_columns() || is_uncertain) {
+            return Ok(None);
+        }
         self.wait_for(
             async {
                 let may_leave_out = self.may_leave_out(statement, &[Found::Files(files.clone())]);
@@ -554,7 +571,7 @@ impl Engine {
                 opened.tables.remove(name);
                 let first = files.first(self, Some(&wanted), !ends_early).await?;
                 // Then a column of the files has that name, but only without those that the filter leaves out.
-                if had_name && first.schema().hidden.is_empty() {
+                if had_name && first.schema().hidden.is_empty() || files.are_by_name() && !statement.only_uses(&first.certain_names()) {
                     return Ok(None);
                 }
                 Ok(Some(GrowingTable::new(files.clone(), first, wanted).await))
@@ -588,7 +605,7 @@ impl Engine {
         if let Some(found) = opened.tables.get(name) {
             return Ok(found.clone());
         }
-        let source = match FileSource::of(name) {
+        let mut source = match FileSource::of(name) {
             Some(source) => source,
             // The name of a pipe says nothing about what's in there.
             None => match self.pipe(name)? {
@@ -613,6 +630,7 @@ impl Engine {
         };
         let state = State::new(source.paths.iter().map(search).collect::<Result<Vec<_>>>()?);
         let has_folders = source.options.folders.unwrap_or(self.options.folders);
+        source.options.by_name.get_or_insert(self.options.by_name);
         let found = Found::Files(Arc::new(Files { format: FileFormat::of(&source), source, has_folders, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
@@ -628,16 +646,16 @@ impl Engine {
         if let Some(paths) = local_paths(files) {
             let opener = Opener::new(0);
             let files = open_all(paths, self.options.threads, move |path, buffer| opener.open_local(path, buffer)).await?;
-            return Ok(ParquetTable::of_files(files, Some(folders), 0, zone, self.options.parts.rows)?.into());
+            return Ok(ParquetTable::of_files(files, of.columns_of(), Some(folders), 0, zone, self.options.parts.rows)?.into());
         }
         let remote: Vec<Arc<dyn Storage>> = files.iter().filter_map(|file| if let File::Remote(file) = file { Some(file.clone()) } else { None }).collect();
         if remote.len() < files.len() {
             let opener = Opener::new(self.memory_for_files());
             let files = try_join_all(files.iter().map(|file| file.clone().open_parquet(opener.clone()))).await?;
-            return Ok(ParquetTable::of_files(files, Some(folders), 0, zone, self.options.parts.rows)?.into());
+            return Ok(ParquetTable::of_files(files, of.columns_of(), Some(folders), 0, zone, self.options.parts.rows)?.into());
         }
         let files = found(remote);
-        Ok(ParquetTable::open(files, false, Some(folders), self.memory_for_files(), zone, self.options.parts.rows).await?.into())
+        Ok(ParquetTable::open(files, false, of.columns_of(), Some(folders), self.memory_for_files(), zone, self.options.parts.rows).await?.into())
     }
 }
 

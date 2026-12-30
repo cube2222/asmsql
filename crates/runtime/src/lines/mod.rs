@@ -421,6 +421,10 @@ pub struct LineTable {
     read_as: BTreeMap<usize, ReadAs>,
     /// If rows with a value that doesn't fit are left out: when that is, for each column.
     checks: Option<Arc<[Option<Check>]>>,
+    /// The columns without any value in the sample.
+    uncertain: Vec<String>,
+    /// Whether a number with a fraction doesn't fit into a column of whole numbers. Otherwise, it's rounded.
+    is_exact: bool,
 }
 
 /// A piece of a file.
@@ -471,7 +475,7 @@ impl LineTable {
     pub(crate) async fn of_files(mut files: Vec<LineFile>, folders: Option<Folders>, format: LineFormat, options: &LineOptions, given: &FileOptions, zone: Zone) -> Result<Self> {
         let is_remote = files.iter().any(|file| file.storage.is_remote());
         let is_compressed = files.iter().any(|file| decompress::is_compressed(&file.storage.name()));
-        let mut sample = sample::read(&mut files, given.sample.unwrap_or(options.sample), is_compressed, format == LineFormat::Json).await?;
+        let mut sample = sample::read(&mut files, given.sample.unwrap_or(options.sample), given.by_name == Some(true), is_compressed, format == LineFormat::Json).await?;
         let mut are_apart = sample.iter().any(|sample| sample.are_apart());
         let ratio = sample::ratio(&sample);
         let (format, columns, shortest): (Arc<dyn Format>, _, _) = match format {
@@ -501,13 +505,14 @@ impl LineTable {
         };
         let density = Density::new(&sample);
         let checks = given.ignores_errors.then(|| columns.iter().map(|(name, reading)| reading.check(name, &given.nulls)).collect::<Result<_>>()).transpose()?;
+        let uncertain = columns.iter().filter(|(_, reading)| !reading.is_certain).map(|(name, _)| name.clone()).collect();
         let read_as = columns.iter().enumerate().filter_map(|(number, (_, reading))| Some((number, reading.read_as.clone()?))).collect();
         let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, reading)| (name, Column::any(reading.stored, true))).unzip();
         let file_columns = FileColumns::new(names.len(), names.iter().map(|name| &name[..]), &[], folders, &names_of(&files));
         let facts = facts_of(&files, columns.into_iter().chain(file_columns.facts()), density, ratio, shortest);
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { first: files[0].name().into(), files, format, names, file_columns, facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart, read_as, checks })
+        Ok(LineTable { first: files[0].name().into(), files, format, names, file_columns, facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart, read_as, checks, uncertain, is_exact: false })
     }
 
     /// A table with other files that are probably like these. They can also have other folders.
@@ -519,7 +524,18 @@ impl LineTable {
         };
         let columns = self.facts.columns[..self.names.len()].iter().copied().chain(file_columns.facts());
         let facts = facts_of(&files, columns, self.density, self.ratio, self.shortest);
-        LineTable { file_columns, files, first: self.first.clone(), format: self.format.clone(), names: self.names.clone(), facts, read_as: self.read_as.clone(), checks: self.checks.clone(), ..*self }
+        LineTable { file_columns, files, first: self.first.clone(), format: self.format.clone(), names: self.names.clone(), facts, read_as: self.read_as.clone(), checks: self.checks.clone(), uncertain: self.uncertain.clone(), ..*self }
+    }
+
+    /// The same if all of its files say together what the columns are, but only some of them have been asked. Then more values mean that it needs the others.
+    pub(crate) fn of_first_files(self) -> LineTable {
+        LineTable { is_exact: true, ..self }
+    }
+
+    /// The names of the columns whose types other files can only make larger.
+    pub(crate) fn certain_names(&self) -> Vec<String> {
+        let of_files = self.file_columns.folders().into_iter().chain(self.file_columns.hidden());
+        self.names.iter().filter(|name| !self.uncertain.contains(name)).cloned().chain(of_files).collect()
     }
 
     pub(crate) fn line_files(&self) -> impl Iterator<Item = &LineFile> {
@@ -575,7 +591,7 @@ impl LineTable {
     pub(crate) async fn sample(&self) -> Result<LineTable> {
         let files = sample::lines(&self.files, self.density, &self.format, self.ratio.is_some(), self.are_apart).await?;
         let file_columns = self.file_columns.of_files(&names_of(&files));
-        Ok(LineTable { files, first: self.first.clone(), format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, shortest: self.shortest, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart, read_as: BTreeMap::new(), checks: self.checks.clone() })
+        Ok(LineTable { files, first: self.first.clone(), format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, shortest: self.shortest, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart, read_as: BTreeMap::new(), checks: self.checks.clone(), uncertain: vec![], is_exact: self.is_exact })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.

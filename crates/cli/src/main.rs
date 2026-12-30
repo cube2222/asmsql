@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--no-folders] [--time-zone <name>] <statements>
+const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--no-folders] [--union-by-name] [--time-zone <name>] <statements>
 
 There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN
 and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
@@ -24,6 +24,10 @@ it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON wit
 compressed ('.csv.gz', '.json.zst').
 The first 1000 rows of these say which columns there are, and what their types are, unless there's another number.
 Folders such as 'events/year=2024/*.parquet' are columns as well, unless there's --no-folders.
+The first of several files says what the columns are. With --union-by-name, all of them do: columns are matched by their names,
+missing ones are null, and types get larger where they differ.
+Files with other options can be read with read_csv, read_json and read_parquet, such as read_csv('x.txt', delim = ';', nullstr =
+'NA', union_by_name = true).
 COPY (SELECT ...) TO 'result.parquet' writes a file. It can also be CSV or JSON, and have options, such as (HEADER false,
 DELIMITER ';', QUOTE '\"', NULL 'NA') for CSV, or (COMPRESSION zstd, ROW_GROUP_SIZE 100000) for Parquet. With
 (PARQUET_VERSION v2), Parquet files are smaller, but not every other program can read them. A file appears once it's
@@ -49,6 +53,7 @@ fn main() -> ExitCode {
         options.lines.sample = rows;
     }
     options.folders = args.iter().position(|a| a == "--no-folders").map(|i| args.remove(i)).is_none();
+    options.by_name = args.iter().position(|a| a == "--union-by-name").map(|i| args.remove(i)).is_some();
     options.time_zone = match take_value(&mut args, "--time-zone").map_or_else(Zone::local, |name| Zone::named(&name)) {
         Ok(zone) => zone,
         Err(error) => {

@@ -27,6 +27,12 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 - Patterns also get generated code, which is cached. For patterns that are calculated, that may only be worth it if one repeats.
 - Generated code works right on the raw Parquet buffers, with their types and encodings. We don't want a type-generic Rust reader that hands decoded arrays to it.
 
+## Extensions
+
+- Extensions are Rust crates that are compiled into the binary, as in Caddy. Whoever wants others makes a build of their own, or embeds the engine together with them.
+- They can do everything that our own sources can, including generated code. So our own sources use the same interface.
+- PostgreSQL is an extension that the normal binary includes. A few more can follow.
+
 ## Planning and running queries
 
 - The optimizer is rule-based. E-graphs are deferred.

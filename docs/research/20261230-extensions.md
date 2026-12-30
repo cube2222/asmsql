@@ -1,6 +1,6 @@
 # Extensions, and sources such as PostgreSQL
 
-How others let people add sources, functions and formats, and what that means for an engine that generates code. What a remote source has to be able to say is in the [notes on planning](20261228-planning.md#sources-that-arent-files). **Nothing here is decided yet.**
+How others let people add sources, functions and formats, and what that means for an engine that generates code. What a remote source has to be able to say is in the [notes on planning](20261228-planning.md#sources-that-arent-files). Kuba decided on 2026-12-30 that extensions are [compiled in](../clarifications.md#extensions).
 
 ## What others do
 

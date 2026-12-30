@@ -76,7 +76,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 12. **Files in and out:**
     - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
     - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Queries over many files start with the first ones, so a `LIMIT` over 10,000 files on S3 takes 64 ms instead of 963. Being built: `union_by_name` for files with different columns, and options for `read_csv` and the like. Then files from `https://`, which can share most of the code with S3. (Kuba)
-13. **Faster and larger:**
+13. **Faster and larger.** What's being built now gets finished first. Then [extensions](#extensions) (step 14) come before the rest of this list:
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - Reading each array in JSON only once is done for `unnest` and everything that becomes one: three fields of each item take 100 ms instead of 150, and 552 in DuckDB. So is generated code for conditions in paths, such as `$[*] ? (@.price > 990)`: 45 ms instead of 713. Being built: [the same](workdocs/json-arrays.md) for changing values, which is plain Rust so far, and parked as `77908d1c` until its tests are done.
     - Queries that find few rows are done: Bloom filters, dictionaries and the page index leave out what nobody needs, and several threads share a row group if others have nothing to do. How it works is in [reading files](architecture/reading-files.md), and what's left is in the [notes](research/20261228-reading-files.md), such as passing on decompressed pages for files from DuckDB.
@@ -92,10 +92,17 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Try to merge all filters into one kernel.
     - [Spill to disk](workdocs/spilling.md) behind a flag: groups first, then compression, sorts and joins. Being built. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
+<a id="extensions"></a>
+14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
+    1. **A design for the interface,** which Kuba sees before it's built, because others will depend on it. It's tried on paper with PostgreSQL and with a file format that needs kernels, such as Vortex or Lance.
+    2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. If the project gets a new name, that's a good time as well.
+    3. **Move Parquet, CSV and JSON behind the interface.** Today, `Table` in `runtime/src/lib.rs` is an enum that 20 files know about. This has to come after step 12, which changes the same code.
+    4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The rules for it are in the [notes on planning](research/20261228-planning.md#sources-that-arent-files).
+    5. **A second one that needs kernels,** to see whether the interface really fits both.
+
 **Later, without an order:**
 
 - On the M4: the groups that [weren't measured on 2026-12-28](benchmarks-m4.md#what-was-measured), and the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
-- PostgreSQL as a source, and possibly an architecture for plugins. Whether we want one is open, and depends on how large the binary gets. (Kuba)
 
 **Parked commits,** which nobody may abandon: `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 

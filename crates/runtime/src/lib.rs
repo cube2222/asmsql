@@ -30,6 +30,7 @@ mod lines;
 mod memory;
 mod order;
 mod parquet;
+mod pipes;
 mod patterns;
 mod pieces;
 mod process;
@@ -415,6 +416,8 @@ pub struct Engine {
     io: tokio::runtime::Runtime,
     s3: S3,
     tables: HashMap<String, Arc<Table>>,
+    /// What was read from pipes, by their paths, because nobody can read it again.
+    pipes: Mutex<HashMap<String, pipes::Pipe>>,
     /// Buffers that no query is using, for reading files, and for the columns that a worker reads.
     read_buffers: Arc<BufferPool>,
     column_buffers: Mutex<Vec<ColumnBuffers>>,
@@ -437,7 +440,7 @@ impl Engine {
         io.enable_all().worker_threads((options.threads / 4).max(2)).max_blocking_threads(options.threads);
         let io = io.build().expect("the operating system can start threads");
         let s3 = S3::new(options.s3.clone());
-        Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
+        Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
@@ -554,6 +557,7 @@ impl Engine {
         } else {
             tables = self.tables_of(&statement, opened, cancel)?;
         }
+        let _in_pipes = memory.reserve(self.bytes_in_pipes(tables.iter().flat_map(|table| table.names_of_files())))?;
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
         let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
         self.keep_memory(memory.most());

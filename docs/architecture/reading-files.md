@@ -115,6 +115,8 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 - **What a kernel can do is a setting of the format:** the delimiter, the quotes, names, and types with a parser of their own.
 - **Everything else is a calculation over the text of the column** (`ReadAs`), which the front end puts in its place: formats for dates, `nullstr` in texts, and types such as `DECIMAL(30, 2)` or lists. So these become a part of the query's own kernels, and filters and joins see through them.
 
+**Pipes** and `/dev/stdin` are read into memory first (`pipes.rs`), once for each path. They count towards the memory of every query that uses them.
+
 **Compressed files** with gzip and zstd are decompressed on the way (`lines/compressed.rs`). Nobody can start in the middle of such a file, so there are three ways:
 
 - **Small files are one piece.** Whoever gets a file decompresses it, and goes through its lines right after that. With thousands of them, that's as parallel as it gets, and nothing has to be set up for each one.

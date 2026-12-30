@@ -710,6 +710,7 @@ Tried on 2026-12-29 with DuckDB 2.0.1 and DataFusion 56:
 - **`filename = true`** adds the column at the end. In DuckDB, it's before the folders.
 - **`skip`** is an error for compressed files, and `escape` has to be the same as `quote`.
 - **All paths in a list have to match a file,** as in DuckDB.
+- **Pipes and `/dev/stdin`** are read into memory, once for each path, so a query can use them twice. In DuckDB, the second use gets nothing. Without `read_csv`, the first bytes say what's in there.
 
 ## Windows and groups
 

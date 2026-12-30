@@ -16,7 +16,7 @@ use crate::{
     parquet::{Opener, ParquetFile},
     storage::{Storage, in_background, open_all},
 };
-use compiler::{Command, Expr, Facts, FileSource, Known, Schema, Statement, filters_of_files, grouped};
+use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped};
 use futures_util::future::try_join_all;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -589,10 +589,20 @@ impl Engine {
         if let Some(found) = opened.tables.get(name) {
             return Ok(found.clone());
         }
-        let source = FileSource::of(name).ok_or_else(|| Error::UnknownTable(name.into()))?;
+        let source = match FileSource::of(name) {
+            Some(source) => source,
+            // The name of a pipe says nothing about what's in there.
+            None => match self.pipe(name)? {
+                Some(pipe) => FileSource { kind: pipe.kind, paths: vec![name.into()], options: FileOptions::default() },
+                None => return Err(Error::UnknownTable(name.into())),
+            },
+        };
         let search = |path: &String| {
             if path.starts_with("s3://") {
                 return self.wait_for(self.s3.search(path), cancel).map(|search| Matches::Remote(path.clone(), search));
+            }
+            if !has_wildcard(path) && let Some(pipe) = self.pipe(path)? {
+                return Ok(Matches::Local(vec![File::Remote(pipe.storage)]));
             }
             let mut files: Vec<File> = local_files(path).unwrap_or_default().into_iter().map(File::Local).collect();
             // All paths in a list have to be there.

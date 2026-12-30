@@ -119,3 +119,26 @@ fn several_statements() {
     assert_eq!(run("DESCRIBE SELECT 1.5 AS x").1, "column_name\tcolumn_type\nx\tDECIMAL(2,1)\n");
     assert!(run("EXPLAIN SELECT count(*) FROM range(10)").1.contains("total: count(*)"));
 }
+
+/// What another program writes to us is a file, too.
+#[test]
+fn standard_input() {
+    let directory = std::env::temp_dir().join(format!("sqlasm-input-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (csv, other) = (directory.join("x.csv"), directory.join("x.txt"));
+    std::fs::write(&csv, "a,b\n1,x\n2,y\n").unwrap();
+    std::fs::write(&other, "a;b\n1;3\n2;4\n").unwrap();
+    let (sqlasm, csv, other) = (env!("CARGO_BIN_EXE_sqlasm"), csv.display(), other.display());
+    for (shell, expected) in [
+        (format!("cat {csv} | {sqlasm} \"SELECT sum(a) AS s FROM '/dev/stdin'\""), "3"),
+        (format!("{sqlasm} \"SELECT count(*) AS n FROM '/dev/stdin'\" < {csv}"), "2"),
+        (format!("cat {other} | {sqlasm} \"SELECT sum(b) AS s FROM read_csv('/dev/stdin', delim = ';')\""), "7"),
+        (format!("cat {csv} | {sqlasm} \"SELECT x.a + y.a AS s FROM '/dev/stdin' x JOIN '/dev/stdin' y ON x.a = y.a - 1\""), "3"),
+        (format!("cat {csv} | {sqlasm} \"SELECT 1; SELECT max(b) AS b FROM '/dev/stdin'; SELECT count(*) + 5 AS n FROM '/dev/stdin'\""), "7"),
+    ] {
+        let output = Command::new("sh").args(["-c", &shell]).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success() && text.split(|c: char| !c.is_alphanumeric()).any(|word| word == expected), "{shell}: {text}{}", String::from_utf8_lossy(&output.stderr));
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

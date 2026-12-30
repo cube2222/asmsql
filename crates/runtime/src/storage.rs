@@ -284,7 +284,12 @@ impl LocalFile {
 }
 
 fn end_of(file: &File, len: usize, bytes: &mut Vec<u8>) -> io::Result<u64> {
-    let size = file.metadata()?.len();
+    let metadata = file.metadata()?;
+    // Others say that they're empty.
+    if !metadata.is_file() {
+        return Err(io::Error::other("this isn't a normal file. A pipe can only be read if the query has its whole name"));
+    }
+    let size = metadata.len();
     let len = size.min(len as u64);
     bytes.resize(len as usize, 0);
     file.read_exact_at(bytes, size - len)?;

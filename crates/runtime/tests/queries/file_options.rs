@@ -214,3 +214,43 @@ fn files_from_everywhere() {
         assert_eq!(rows(&engine.query(&format!("SELECT count(*) FROM (SELECT * FROM {source})")).unwrap()), [[Some(expected[0])]], "{source}");
     }
 }
+
+/// What comes out of a pipe can only be read once, also if a query uses it twice, or several do. Its first bytes say what it is.
+#[test]
+fn pipes() {
+    let directory = Directory::new("options-pipes");
+    let pipe = |name: &str, bytes: Vec<u8>| {
+        let path = directory.0.join(name).display().to_string();
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let to = path.clone();
+        (path, std::thread::spawn(move || std::fs::write(to, bytes).unwrap()))
+    };
+    let csv: String = "a,b\n".to_string() + &(0..50_000).map(|i| format!("{i},text {i}\n")).collect::<String>();
+    let parquet = directory.0.join("x.parquet").display().to_string();
+    duckdb(&format!("COPY (SELECT range AS a FROM range(50000)) TO '{parquet}' (FORMAT parquet)"));
+    let files = [
+        ("p.csv", csv.clone().into_bytes()),
+        ("csv", csv.clone().into_bytes()),
+        ("gzip", crate::lines::compressed(csv.as_bytes(), true, 1)),
+        ("json", (0..50_000).map(|i| format!("{{\"a\": {i}}}\n")).collect::<String>().into_bytes()),
+        ("parquet", std::fs::read(&parquet).unwrap()),
+    ];
+    for (name, bytes) in files {
+        let engine = engine();
+        let (path, writer) = pipe(name, bytes);
+        let count = |sql: &str| rows(&engine.query(&sql.replace('~', &path)).unwrap());
+        assert_eq!(count("SELECT count(*), sum(a) FROM '~'"), [[Some(50_000), Some(1_249_975_000)]], "{name}");
+        writer.join().unwrap();
+        assert_eq!(count("SELECT count(*) FROM '~' x JOIN '~' y ON x.a = y.a + 1"), [[Some(49_999)]], "{name}");
+    }
+    let (path, writer) = pipe("options", b"a;b\n1;2\n".to_vec());
+    assert_eq!(rows(&engine().query(&format!("SELECT b FROM read_csv('{path}', delim = ';')")).unwrap()), [[Some(2)]]);
+    writer.join().unwrap();
+    // It counts towards the memory of a query.
+    let (path, writer) = pipe("large", csv.into_bytes());
+    let small = Engine::new(Options { query_memory: 100 << 10, ..options() });
+    let error = small.query(&format!("SELECT count(*) FROM '{path}'")).unwrap_err().to_string();
+    assert!(error.contains("memory"), "{error}");
+    // Nobody reads the rest of it.
+    _ = writer.join();
+}

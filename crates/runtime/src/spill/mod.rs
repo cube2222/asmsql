@@ -172,6 +172,11 @@ pub struct Block {
 }
 
 impl Block {
+    /// How many bytes its rows have, without their texts.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
     /// How many bytes it takes in memory, with everything that comes after the rows.
     pub fn len(&self) -> usize {
         self.rows + self.texts + CHECKSUM

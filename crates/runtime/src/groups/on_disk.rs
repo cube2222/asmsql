@@ -395,6 +395,11 @@ impl<'a> Merger<'a> {
     ) -> Result<()> {
         let shared = self.shared;
         let size = shared.layout().size;
+        let rows = (chunks.iter().map(|chunk| chunk.used).sum::<usize>() + blocks.iter().map(Block::rows).sum::<usize>()) / size;
+        if self.groups == 0 {
+            // Nothing is known so far, but there can't be more. For a table that's too small, see below.
+            self.groups = rows << part.bits;
+        }
         if needed(&chunks, &blocks) <= share {
             for block in blocks {
                 chunks.push(on_disk.read(block)?);
@@ -403,8 +408,10 @@ impl<'a> Merger<'a> {
             return self.run(part, chunks, tables, take);
         }
 
-        // Many of these can be parts of the same groups, so there may still be enough memory for all different ones.
-        self.start_table(0)?;
+        // Many of these can be parts of the same groups, so there may still be enough memory for all different ones. The table has to be large right away: blocks are pieces of groups
+        // that are in the order of their hashes, so in a small one, all of them would go to the same corner.
+        let slots = 1 << (share / 2 / size).max(4 * BATCH).ilog2();
+        self.start_table(rows.min(slots / 2 - BATCH))?;
         self.add_tables(part, tables)?;
         let mut rest = Rest { on_disk, chunks: chunks.into_iter(), blocks: blocks.into_iter() };
         let mut kept = Kept::new(on_disk.memory, texts);

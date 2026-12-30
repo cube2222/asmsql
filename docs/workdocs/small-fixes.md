@@ -16,7 +16,6 @@
 
 - **`json_strip_nulls` and `json_merge_patch` take very long for values that are nested extremely deeply,** over 40 s for 300,000 levels, because each level is copied again for the one around it. Nobody has such values by chance.
 
-- **`coalesce((SELECT max(n) FROM t WHERE ...), '2') + 1` fails if `n` is an `INTEGER`, and it's known while planning that there are no rows.** The null looks like a plain `NULL` then, so `'2'` stays a text. With all other types, it works.
 
 **`skewness` and `kurtosis` are wrong if the values are far from 0 but close to each other,** such as moments in the same hour. For 1,000 values between -6 and 6, `skewness` is 0.00139. Moved by 10^6, it's 340, and by 10^12, 2.7 * 10^20. DuckDB 2.0.1 still returns 0.00138 there (checked on 2026-12-30). They're templates in `front_end/other_names.rs`, with averages of powers.
 

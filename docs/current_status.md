@@ -94,7 +94,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
-    1. **A design for the interface,** which Kuba sees before it's built, because others will depend on it. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
+    1. **[A design for the interface](workdocs/extensions.md)** is written. Kuba sees it before it's built, because others will depend on it. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
     2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. If the project gets a new name, that's a good time as well.
     3. **Move Parquet, CSV and JSON behind the interface.** Today, `Table` in `runtime/src/lib.rs` is an enum that 20 files know about. This has to come after step 12, which changes the same code.
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The rules for it are in the [notes on planning](research/20261228-planning.md#sources-that-arent-files).

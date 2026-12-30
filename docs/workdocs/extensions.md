@@ -1,0 +1,120 @@
+# The interface for extensions
+
+Step 14 of the [action plan](../current_status.md). **Kuba sees this before anything is built,** because others will depend on it. What's decided is in the [clarifications](../clarifications.md#extensions), and what others do in the [notes](../research/20261230-extensions.md).
+
+**Goal:** PostgreSQL, Vortex and our own Parquet, CSV and JSON use the same interface, and it doesn't cost any speed. **The test for it:** the engine still compiles and runs without Parquet, by leaving out one line.
+
+## How it looks from outside
+
+```rust
+fn main() {
+    asmsql::cli().with(asmsql_parquet::extension()).with(asmsql_postgres::extension()).run()
+}
+```
+
+Embedding is the same, with `Engine::new(options).with(...)`. The normal binary is such a `main`, and nothing else.
+
+## The three parts
+
+An extension is a name with a list of sources and file formats. Later, functions can follow.
+
+### A source has tables
+
+```rust
+trait Source {
+    /// `postgres://...` in `FROM` or `ATTACH`, and functions such as `postgres_query(...)`.
+    fn names(&self) -> &[Name];
+    async fn open(&self, name: &Parsed, with: &Services) -> Result<Arc<dyn Table>>;
+}
+
+trait Table {
+    fn schema(&self) -> Schema;                       // names, types, and what's known about the values
+    fn traits(&self) -> Traits;                       // is it slow to start, can it be read twice, has it changed
+    fn takes(&self, wanted: &Wanted) -> Taken;        // see below
+    fn scan(&self, taken: Taken) -> Result<Arc<dyn TableScan>>;
+}
+
+trait TableScan {
+    /// Pieces of work, each with what has to be fetched for it. More can come while others are read already.
+    fn parts(&self) -> BoxStream<Part>;
+    /// One thread goes through a part, and passes on batches.
+    fn run(&self, part: Part, data: Fetched, worker: &mut Worker, sink: &mut dyn Sink) -> Result<()>;
+}
+```
+
+**`takes` is a negotiation.** The planner asks for each thing on its own: columns, each condition, a limit, an order, and a list of keys from another table. The source says yes, "only roughly" (as with row groups that are skipped), or no. The planner does the rest. So a source can start with nothing but columns.
+
+**It's asked again while the query runs.** Once a joined table is finished, the planner knows its 500 keys, and can ask for only those. Others have to decide that before they start.
+
+### A file format only knows one file
+
+```rust
+trait FileFormat {
+    fn endings(&self) -> &[&str];                     // also `read_parquet`, and its options
+    fn recognizes(&self, start: &[u8]) -> bool;       // for pipes
+    async fn open(&self, file: Arc<dyn Storage>, options: &Options) -> Result<Arc<dyn OpenFile>>;
+    fn table(&self, files: Vec<Arc<dyn OpenFile>>) -> Result<Arc<dyn Table>>;
+    fn writer(&self, columns: &Schema, options: &Options) -> Option<Result<Box<dyn FileWriter>>>;   // for `COPY TO`
+}
+```
+
+**Everything about where files are comes from the engine:** S3, `https://`, pipes, wildcards, folders as columns, `filename`, compression around the whole file, starting with the first of many files, and `union_by_name`.
+
+### What the engine offers them
+
+| | |
+|---|---|
+| **Kernels** | `services.kernel(key, \|\| function)` compiles with our `backend`, and keeps the result for all threads and queries. The function is written with the same `Builder` as ours |
+| **Batches** | `Columns`, which we have already: a column is only read when something asks for it, and only for the rows that are left |
+| **Dictionaries** | A column can say "these are codes, and here are the values". Then `LIKE` runs once for each value. Today, only our Parquet reader can do that, from inside |
+| **Fetching** | Requests ahead of the threads, within a budget of memory, with buffers that are used again |
+| **The rest** | The memory limit, cancelling, threads that help others, and notes for `EXPLAIN ANALYZE` |
+
+**Calls through the interface are for a batch or more,** never for a single row. A batch has 2,048 rows, so a call of a few nanoseconds doesn't count.
+
+## Tried on paper
+
+**PostgreSQL**
+
+1. `ATTACH 'postgres://...' AS pg`, then `FROM pg.public.orders`. As everything else, that only lasts for one call of the tool.
+2. **Schema:** types and `NOT NULL` from the catalog are certain, and so are primary keys. Numbers of rows and ranges of values are only estimates there, so they may only decide what's faster.
+3. **Conditions:** passed on if they mean exactly the same there. Comparing text with `<` often doesn't, because of its language settings.
+4. **Parts:** ranges of pages, one connection for each, all in the same snapshot. With a condition that finds few rows, it's a single query instead, so that PostgreSQL can use an index. DuckDB [gets that wrong](https://github.com/duckdb/duckdb-postgres/issues/369).
+5. **Reading:** `COPY ... (FORMAT binary)`, with a kernel for exactly these columns. Others go through each value by its type.
+
+**Vortex**
+
+1. **Opening:** the end of the file has a tree of layouts, with the smallest and largest values of each part. That becomes the schema and its facts.
+2. **Parts:** ranges of rows. Those without a possible match are left out.
+3. **Reading:** each encoding is a kernel, and nested ones become a single one. For example, a dictionary whose codes are packed with 6 bits. Columns with dictionaries pass them on as such.
+
+**What this has shown:** both fit into `Table` and `TableScan`. PostgreSQL needs `takes` most, and Vortex kernels, dictionaries and reading only some rows. Neither needs anything that Parquet, CSV or JSON don't need as well, apart from `takes` for lists of keys.
+
+## What's in the way today
+
+- **`Table` is an enum** that 20 files know about. Most of them ask the same few questions, which become `schema` and `traits`.
+- **The engine starts each kind of scan itself:** `scan_one` in `lib.rs` has 100 lines about how Parquet and lines are fetched. That moves to their `parts`.
+- **Starting with a few of many files** opens Parquet and lines in different ways (`growing.rs`). With `parts` as a stream, a table can just get more of them. This is the hardest part.
+- **`find.rs` mixes where bytes come from and what they are.** These have to be separate.
+- **What queries use inside stays an enum:** stored results, `UNION ALL`, `unnest`, series and chosen rows. They aren't sources.
+
+## Steps
+
+Each is merged on its own. After each one, the whole suite passes, and ClickBench, TPC-H and TPC-DS take at most 1% more CPU time.
+
+1. **A crate for the interface,** with the traits and the plain types that they need, such as `Type`, `Facts` and conditions. `compiler` and `runtime` use it, and so do extensions, together with `backend`.
+2. **Separate files from formats** in `find.rs`.
+3. **Parquet behind the interface,** then CSV and JSON, for reading. Then each becomes a crate of its own.
+4. **Many files** for all formats in the same way.
+5. **Writing files** with `COPY`.
+6. **A tiny format as a test and an example,** with a kernel of its own, as if it came from somebody else. It's also the documentation of how to write one.
+7. **PostgreSQL,** then **Vortex,** each with a design of its own.
+
+## Questions for Kuba
+
+What we'd do without an answer is in front.
+
+1. **No promises about the interface for now.** An extension is made for one version of asmsql, and may need changes for the next one. With compiling, that's an error message and not a crash. Or would you like it to be stable early?
+2. **`ATTACH` for PostgreSQL,** as in DuckDB, and a function for a whole query that PostgreSQL runs itself. Or something shorter for a single table?
+3. **Functions come later.** An extension could also add SQL functions that write their instructions right into the loop of a query. That's easy to add, but the list of what they'd need isn't clear yet, so it would hold up the rest.
+4. **Reading first.** Writing to PostgreSQL isn't in here.

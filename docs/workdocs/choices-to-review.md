@@ -124,4 +124,4 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## Waiting for Kuba
 
-Nothing yet.
+- **[The interface for extensions](extensions.md):** the design is there to be read before anything is built. It ends with four questions, and says what we'd do without an answer.

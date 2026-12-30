@@ -15,8 +15,9 @@
 //! All of this is only possible if a statement reads the files once. If it doesn't, or if it's better to know more about the files, [`Error::NeedsAllFiles`] says so before any of them is read.
 //! Then all files are opened first, as if this didn't exist.
 
+use extension::OpenFile;
 use crate::{
-    ColumnBuffers, Engine, Error, FileFormat, LineTable, ParquetTable, Result, Table,
+    ColumnBuffers, Engine, Error, LineTable, ParquetTable, Result, Table,
     batch::TextKernels,
     file_columns::Folders,
     find::{File, Files, Wanted},
@@ -147,15 +148,11 @@ impl GrowingTable {
     }
 
     /// Makes a table of some files, of which a scan only needs these columns.
-    fn chunk(&self, files: Opened, reads: &BTreeSet<usize>, engine: &Engine) -> Result<Chunk> {
-        match (&*self.first, files) {
-            (Table::Lines(first), Opened::Lines(files)) => Ok(Chunk::Lines(self.of_lines(first, files))),
-            (Table::Parquet(first), Opened::Parquet(files)) => {
-                let (files, memory) = files.into_iter().unzip();
-                let table = first.with_files(files, reads, engine.options.time_zone)?;
-                Ok(Chunk::Parquet(table, memory))
-            }
-            _ => unreachable!("all files have the same format"),
+    fn chunk(&self, Opened { files, memory }: Opened, reads: &BTreeSet<usize>, engine: &Engine) -> Result<Chunk> {
+        match &*self.first {
+            Table::Lines(first) => Ok(Chunk::Lines(self.of_lines(first, files.into_iter().map(LineFile::from).collect()))),
+            Table::Parquet(first) => Ok(Chunk::Parquet(first.with_files(files.into_iter().map(ParquetFile::from).collect(), reads, engine.options.time_zone)?, memory)),
+            _ => unreachable!("these don't have files"),
         }
     }
 
@@ -182,13 +179,13 @@ fn usual_rows(first: &Table, files: usize) -> u128 {
     first.facts().estimated_rows.0 as u128 * files as u128 / first.count_files() as u128
 }
 
-/// The next files of a table. Those with Parquet have to be opened to know what's in them.
-enum Opened {
-    Lines(Vec<LineFile>),
-    Parquet(Vec<(ParquetFile, OwnedSemaphorePermit)>),
+/// The next files of a table, with permits for those that are in memory.
+struct Opened {
+    files: Vec<OpenFile>,
+    memory: Vec<OwnedSemaphorePermit>,
 }
 
-/// Some of the files. Those with Parquet that are in memory have a permit for that.
+/// Some of the files.
 enum Chunk {
     Lines(LineTable),
     Parquet(ParquetTable, Vec<OwnedSemaphorePermit>),
@@ -206,7 +203,7 @@ struct Incoming<'a> {
     /// How many of the files that were found were looked at.
     seen: usize,
     waiting: VecDeque<File>,
-    opening: JoinSet<Result<(ParquetFile, OwnedSemaphorePermit)>>,
+    opening: JoinSet<Result<(OpenFile, OwnedSemaphorePermit)>>,
     /// How many may be opened at the same time. If the query probably doesn't need all of them, that's few at first.
     at_once: usize,
     memory: Arc<Semaphore>,
@@ -246,13 +243,14 @@ impl Incoming<'_> {
                 }
             }
             self.seen = state.files.len();
-            if let FileFormat::Lines(_) = self.table.files.format {
+            // Then opening them takes no time.
+            if !self.table.files.format.knows_columns() {
                 if !self.waiting.is_empty() {
                     let count = self.waiting.len().min(self.at_once);
-                    let files = self.table.files.open_lines(self.engine, self.waiting.drain(..count).collect()).await?;
+                    let files = self.open.open_all(self.waiting.drain(..count).collect(), self.engine.options.threads).await?;
                     self.at_once = self.at_once.saturating_mul(GROWTH);
                     state.look_ahead();
-                    return Ok(Some(Opened::Lines(files)));
+                    return Ok(Some(Opened { files, memory: vec![] }));
                 }
                 if state.more().await?.is_none() {
                     return Ok(None);
@@ -267,7 +265,7 @@ impl Incoming<'_> {
                     let size = file.first_read().max(UNIT).div_ceil(UNIT).min(most);
                     let permit = memory.acquire_many_owned(size as u32).await.expect("it's never closed");
                     let file = open.open(file).await?;
-                    Ok((file.into(), permit))
+                    Ok((file, permit))
                 });
             }
             let needs_more = self.waiting.is_empty() && !state.has_all();
@@ -287,11 +285,12 @@ impl Incoming<'_> {
                     }
                     if self.at_once != usize::MAX {
                         // Then a limit usually returns the same rows each time.
-                        files.sort_by_cached_key(|(file, _)| file.name());
+                        files.sort_by_cached_key(|(file, _)| file.file.name());
                     }
                     self.at_once = self.at_once.saturating_mul(GROWTH);
                     state.look_ahead();
-                    return Ok(Some(Opened::Parquet(files)));
+                    let (files, memory) = files.into_iter().unzip();
+                    return Ok(Some(Opened { files, memory }));
                 }
                 more = state.more(), if needs_more => { more?; }
             }
@@ -366,7 +365,7 @@ impl Engine {
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
         let first = table.first.names_of_files().into_iter().collect();
         let at_once = if scan.can_end_early { table.first.count_files() } else { usize::MAX };
-        let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, open: Opening::new(table.files.opener.clone(), usize::MAX) };
+        let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, open: Opening::new(table.files.format.clone(), usize::MAX) };
         let given = &AtomicUsize::new(0);
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), Morsel(number, morsel), helpers: &Helpers, give: &dyn Fn(Morsel)| {
             let chunk = chunks.lock().unwrap()[&number].clone();

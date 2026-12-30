@@ -19,13 +19,14 @@ mod wide;
 
 use extension::{OpenFile, Opener};
 use crate::{
-    Bounds, Column, Error, Facts, Result, Schema, Type, Zone,
+    Bounds, Column, Error, Facts, Result, Schema, Table, Type, Zone,
     batch::{Columns, ListValues, TextKernels, stored_columns},
     bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
     extremes::Extremes,
     file_columns::{self, FileColumns, Folders, OfFile},
+    formats::{TableFiles, TableOpener},
     limit::{Counted, ReadMemory},
     sample,
     schedule::{Fetch, Fetched, Stop},
@@ -51,6 +52,7 @@ use search::Searches;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
+    future::ready,
     ops::{Index, Range},
     ptr::null,
     sync::{
@@ -527,13 +529,17 @@ impl ParquetFile {
     }
 }
 
-/// Reads the footers of the files of a table.
-#[derive(Default)]
-pub(crate) struct Footers {
+/// Opens the files of a table, and makes that.
+pub(crate) struct ParquetOpener {
     schemas: Schemas,
+    columns_of: ColumnsOf,
+    /// The moments in the table are shown in this one.
+    zone: Zone,
+    /// See [`PartOptions::rows`].
+    rows_of_part: usize,
 }
 
-impl Opener for Footers {
+impl Opener for ParquetOpener {
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
         Box::pin(async move {
             let error = |source| Error::Io { name: file.name(), source };
@@ -550,7 +556,22 @@ impl Opener for Footers {
     }
 }
 
-impl Footers {
+impl TableOpener for ParquetOpener {
+    fn knows_columns(&self) -> bool {
+        true
+    }
+
+    fn table(self: Arc<Self>, TableFiles { files, in_memory, folders, .. }: TableFiles) -> BoxFuture<Result<Table>> {
+        let files = files.into_iter().map(ParquetFile::from).collect();
+        Box::pin(ready(ParquetTable::of_files(files, self.columns_of, folders, in_memory, self.zone, self.rows_of_part).map(Table::from)))
+    }
+}
+
+impl ParquetOpener {
+    pub fn new(columns_of: ColumnsOf, zone: Zone, rows_of_part: usize) -> Self {
+        ParquetOpener { schemas: Schemas::default(), columns_of, zone, rows_of_part }
+    }
+
     fn parse(&self, name: &str, size: u64, bytes: &[u8], footer_len: usize) -> Result<Metadata> {
         reading(
             || name.into(),
@@ -564,7 +585,7 @@ impl Footers {
 
 impl From<OpenFile> for ParquetFile {
     fn from(OpenFile { file, content, .. }: OpenFile) -> Self {
-        ParquetFile { storage: file, metadata: content.downcast().expect("these files are opened by `Footers`") }
+        ParquetFile { storage: file, metadata: content.downcast().expect("`ParquetOpener` has opened it") }
     }
 }
 

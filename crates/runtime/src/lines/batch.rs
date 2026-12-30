@@ -586,7 +586,7 @@ impl Columns for Batch<'_, '_, '_> {
 mod tests {
     use super::*;
     use crate::{
-        Engine, LineFormat, Options,
+        Engine, LineFormat, Options, Table,
         limit::unlimited,
         lines::{OwnOr, State},
         storage::InMemory,
@@ -604,7 +604,7 @@ mod tests {
         for (format, file) in [(LineFormat::Csv { delimiter: None }, csv), (LineFormat::Json, json)] {
             let bytes = [file.as_bytes(), &[0; LINES_SLACK]].concat();
             let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
-            let table = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap();
+            let Table::Lines(table) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
             let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);

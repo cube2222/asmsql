@@ -28,11 +28,12 @@ mod split;
 
 use extension::{BoxFuture, Detailed, Opener, OpenFile};
 use crate::{
-    Column, Error, Estimate, Facts, Result, Schema, Zone,
+    Column, Error, Estimate, Facts, Result, Schema, Table, Zone,
     batch::{TextKernels, stored_columns},
     broken::{broken, catch, fail},
     decompress::{self, Decompressor},
     file_columns::{self, FileColumns, Folders},
+    formats::{TableFiles, TableOpener},
     limit::{Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
     sink::Sink,
@@ -419,17 +420,38 @@ impl LineFile {
     }
 }
 
-/// Finds out how large files are, and leaves out this many of their first lines.
+/// Opens the files of a table, and makes that.
 pub struct LineOpener {
-    pub skip: usize,
+    pub format: LineFormat,
+    /// What the query says about them.
+    pub given: FileOptions,
+    pub options: LineOptions,
+    /// The moments in the table are shown in this one.
+    pub zone: Zone,
 }
 
 impl Opener for LineOpener {
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
         Box::pin(async move {
             let size = file.size().await.map_err(|source| Error::Io { name: file.name(), source })?;
-            let LineFile { storage: file, size } = skipped::without_lines(LineFile { storage: file, size }, self.skip).await?;
+            let LineFile { storage: file, size } = skipped::without_lines(LineFile { storage: file, size }, self.given.skip).await?;
             Ok(OpenFile { file, size, content: Arc::new(()), again: None })
+        })
+    }
+}
+
+impl TableOpener for LineOpener {
+    fn knows_columns(&self) -> bool {
+        false
+    }
+
+    fn table(self: Arc<Self>, TableFiles { files, folders, like, .. }: TableFiles) -> BoxFuture<Result<Table>> {
+        let files = files.into_iter().map(LineFile::from).collect();
+        Box::pin(async move {
+            match like.as_deref() {
+                Some(Table::Lines(like)) => Ok(like.with_files(files, folders).into()),
+                _ => Ok(LineTable::of_files(files, folders, self.format, &self.options, &self.given, self.zone).await?.into()),
+            }
         })
     }
 }

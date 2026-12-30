@@ -7,19 +7,19 @@
 //! Many queries don't have to wait until all files were found and opened, see `growing.rs`.
 
 use crate::{
-    Cancel, Engine, Error, FileFormat, LineTable, Options, ParquetTable, Result, Table,
+    Cancel, Engine, Error, Result, Table,
     file_columns::{self, Folders},
     growing::GrowingTable,
-    lines::{FIRST_FILES, LineFile},
+    formats::{TableFiles, TableOpener},
+    lines::FIRST_FILES,
     pipes::{START, kind_of},
     s3::search::Search,
     web::files::is_url,
     opening::Opening,
-    parquet::{ColumnsOf, ParquetFile},
     storage::Storage,
 };
 use compiler::{Command, Expr, Facts, FileKind, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, without_query};
-use extension::{OpenFile, Opener};
+use extension::OpenFile;
 use futures_util::future::try_join_all;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -81,8 +81,7 @@ impl File {
 /// The files of a table, as far as they were found.
 pub struct Files {
     source: FileSource,
-    pub(crate) format: FileFormat,
-    pub(crate) opener: Arc<dyn Opener>,
+    pub(crate) format: Arc<dyn TableOpener>,
     /// Whether folders such as `year=2024` are columns.
     has_folders: bool,
     pub state: Mutex<State>,
@@ -96,9 +95,15 @@ pub struct State {
     /// Where those of each path start.
     starts: Vec<usize>,
     /// Some of the first ones as a table.
-    first: Option<Arc<Table>>,
+    first: Option<First>,
     /// The first file of all, if others are being searched for since then. It says what the columns are if there are none.
     before: Option<File>,
+}
+
+struct First {
+    table: Arc<Table>,
+    files: Vec<OpenFile>,
+    in_memory: usize,
 }
 
 /// What a path stands for.
@@ -250,10 +255,6 @@ impl Files {
         self.source.options.by_name == Some(true)
     }
 
-    fn columns_of(&self) -> ColumnsOf {
-        if self.are_by_name() { ColumnsOf::All } else { ColumnsOf::First }
-    }
-
     fn can_be_several(&self) -> bool {
         self.source.paths.len() > 1 || has_wildcard(&self.source.paths[0])
     }
@@ -263,25 +264,17 @@ impl Files {
         folders.showing(self.source.options.file_name.as_deref())
     }
 
-    /// Opens files with lines, in this order.
-    pub(crate) async fn open_lines(&self, engine: &Engine, files: Vec<File>) -> Result<Vec<LineFile>> {
-        let files = Opening::new(self.opener.clone(), 0).open_all(files, engine.options.threads).await?;
-        Ok(files.into_iter().map(LineFile::from).collect())
-    }
-
-    /// A table of files that are open, of which this much is in memory.
-    async fn table(&self, engine: &Engine, files: Vec<OpenFile>, in_memory: usize, folders: Folders) -> Result<Table> {
-        let Options { time_zone, ref parts, ref lines, .. } = engine.options;
-        match self.format {
-            FileFormat::Parquet => Ok(ParquetTable::of_files(files.into_iter().map(ParquetFile::from).collect(), self.columns_of(), Some(folders), in_memory, time_zone, parts.rows)?.into()),
-            FileFormat::Lines(format) => Ok(LineTable::of_files(files.into_iter().map(LineFile::from).collect(), Some(folders), format, lines, &self.source.options, time_zone).await?.into()),
-        }
+    /// Opens files in this order, and returns how much memory they take.
+    async fn open(&self, engine: &Engine, files: Vec<File>) -> Result<(Vec<OpenFile>, usize)> {
+        let opening = Opening::new(self.format.clone(), engine.memory_for_files());
+        let files = opening.open_all(files, engine.options.threads).await?;
+        Ok((files, engine.memory_for_files() - opening.left()))
     }
 
     /// Opens enough files to know the columns: only the first one, or as many of those that a statement wants as it takes. With `ahead`, others are still being searched for meanwhile.
     async fn first(&self, engine: &Engine, wanted: Option<&Wanted>, ahead: bool) -> Result<Arc<Table>> {
         let state = &mut *self.state.lock().await;
-        let most = if let FileFormat::Parquet = self.format { 1 } else { wanted.map_or(1, |_| FIRST_FILES) };
+        let most = if self.format.knows_columns() { 1 } else { wanted.map_or(1, |_| FIRST_FILES) };
         // Only the first page is known to have the first files.
         if state.files.is_empty() {
             state.more().await?;
@@ -300,8 +293,8 @@ impl Files {
             return Err(self.unknown());
         }
         let names: Vec<String> = files.iter().map(File::name).collect();
-        if let Some(table) = state.first.iter().find(|table| table.names_of_files() == names) {
-            return Ok(table.clone());
+        if let Some(first) = state.first.iter().find(|first| first.table.names_of_files() == names) {
+            return Ok(first.table.clone());
         }
         // If a filter is about folders, the search may start again with only some of them.
         let by_folder = wanted.is_none() && state.search_of_folders().is_some();
@@ -311,36 +304,38 @@ impl Files {
         }
         let folders = self.folders(&state.names());
         if by_folder && let Some(search) = state.search_of_folders() {
-            let (table, ()) = tokio::try_join!(engine.open_files(self, &files, folders), search.find_first_folders())?;
-            let table = Arc::new(table);
-            state.first = Some(table.clone());
-            return Ok(table);
+            let (first, ()) = tokio::try_join!(self.open_first(engine, files, folders), search.find_first_folders())?;
+            return Ok(state.first.insert(first).table.clone());
         }
-        let mut opening = std::pin::pin!(engine.open_files(self, &files, folders));
-        let table = loop {
+        let mut opening = std::pin::pin!(self.open_first(engine, files, folders));
+        let first = loop {
             tokio::select! {
                 biased;
-                table = &mut opening => break Arc::new(table?),
+                first = &mut opening => break first?,
                 more = state.more(), if ahead && !state.has_all() => { more?; }
             }
         };
-        state.first = Some(table.clone());
-        Ok(table)
+        Ok(state.first.insert(first).table.clone())
+    }
+
+    async fn open_first(&self, engine: &Engine, files: Vec<File>, folders: Folders) -> Result<First> {
+        let (files, in_memory) = self.open(engine, files).await?;
+        let table = self.format.clone().table(TableFiles { files: files.clone(), in_memory, folders: Some(folders), like: None }).await?;
+        Ok(First { table: Arc::new(table), files, in_memory })
     }
 
     /// All files that a statement wants, as a table. If folders have other types than when the filters were planned, `filters` plans them again.
     async fn all(&self, engine: &Engine, wanted: &mut Wanted, mut filters: impl FnMut(&Folders) -> Vec<Vec<Expr>>) -> Result<Arc<Table>> {
         let state = &mut *self.state.lock().await;
         state.hurry();
-        // Without a filter, Parquet files are opened while others are still being searched for.
-        if let FileFormat::Parquet = self.format
-            && state.first.is_none()
+        // Without a filter, files are opened while others are still being searched for.
+        if state.first.is_none()
             && !state.has_all()
             && wanted.is_all()
             && self.source.paths.len() == 1
         {
             let (sender, found) = unbounded_channel();
-            let opening = Opening::new(self.opener.clone(), engine.memory_for_files());
+            let opening = Opening::new(self.format.clone(), engine.memory_for_files());
             // The others are done once this has dropped the sender.
             let search = async move {
                 // Some may have been found before.
@@ -360,7 +355,8 @@ impl Files {
             }
             files.sort_by_cached_key(|file| file.file.name());
             let folders = self.folders(&files.iter().map(|file| file.file.name()).collect::<Vec<_>>());
-            return Ok(Arc::new(self.table(engine, files, engine.memory_for_files() - opening.left(), folders).await?));
+            let in_memory = engine.memory_for_files() - opening.left();
+            return Ok(Arc::new(self.format.clone().table(TableFiles { files, in_memory, folders: Some(folders), like: None }).await?));
         }
         while state.more().await?.is_some() {}
         if state.files.is_empty() {
@@ -380,20 +376,21 @@ impl Files {
         if files.is_empty() {
             files.push(state.files[0].clone());
         }
+        let (mut known, mut in_memory, mut like) = (HashMap::new(), 0, None);
         if let Some(first) = &state.first {
-            if first.count_files() == files.len() && first.folders() == folders && first.names_of_files().iter().eq(files.iter().map(File::name).collect::<Vec<_>>().iter()) {
-                return Ok(first.clone());
+            if first.table.folders() == folders && first.table.names_of_files().iter().eq(files.iter().map(File::name).collect::<Vec<_>>().iter()) {
+                return Ok(first.table.clone());
             }
+            known = first.files.iter().map(|file| (file.file.name(), file)).collect();
+            in_memory = first.in_memory;
             // By their names, the others can also change what the columns are.
-            if let Table::Lines(first) = &**first && !self.are_by_name() {
-                let known: HashMap<String, &LineFile> = first.line_files().map(|file| (file.name(), file)).collect();
-                let others = files.iter().filter(|file| !known.contains_key(&file.name())).cloned().collect();
-                let mut others = self.open_lines(engine, others).await?.into_iter();
-                let opened = files.iter().map(|file| known.get(&file.name()).map_or_else(|| others.next().expect("the others were opened"), |known| (*known).clone())).collect();
-                return Ok(Arc::new(first.with_files(opened, Some(folders)).into()));
-            }
+            like = (!self.are_by_name()).then(|| first.table.clone());
         }
-        Ok(Arc::new(engine.open_files(self, &files, folders).await?))
+        let others = files.iter().filter(|file| !known.contains_key(&file.name())).cloned().collect();
+        let (others, of_others) = self.open(engine, others).await?;
+        let mut others = others.into_iter();
+        let files = files.iter().map(|file| known.get(&file.name()).map_or_else(|| others.next().expect("the others were opened"), |known| (*known).clone())).collect();
+        Ok(Arc::new(self.format.clone().table(TableFiles { files, in_memory: in_memory + of_others, folders: Some(folders), like }).await?))
     }
 
     /// Finds out which files a statement needs, given the ones that were found first. On S3, folders without any of them aren't listed. Can only be called once, and then, the files are only for
@@ -538,7 +535,7 @@ impl Engine {
         }
         let Found::Files(files) = self.find(name, opened, cancel)? else { return Ok(None) };
         // Footers say what the types are. In other files, they can depend on values that the query doesn't need, so that nobody would notice if they are different.
-        let is_uncertain = matches!(files.format, FileFormat::Lines(_)) && !ends_early;
+        let is_uncertain = !files.format.knows_columns() && !ends_early;
         if files.are_by_name() && (statement.uses_all_columns() || is_uncertain) {
             return Ok(None);
         }
@@ -548,7 +545,7 @@ impl Engine {
                 let is_worth_it = {
                     let state = &mut *files.state.lock().await;
                     // Opening large files doesn't take long compared to reading them, and then more is known about all of them. If the first one was opened alone, that would take longer.
-                    if let FileFormat::Parquet = files.format && !ends_early && !may_leave_out && !state.has_all() {
+                    if files.format.knows_columns() && !ends_early && !may_leave_out && !state.has_all() {
                         state.hurry();
                         if state.files.is_empty() {
                             state.more().await?;
@@ -638,8 +635,7 @@ impl Engine {
         let state = State::new(source.paths.iter().map(search).collect::<Result<Vec<_>>>()?);
         let has_folders = source.options.folders.unwrap_or(self.options.folders);
         source.options.by_name.get_or_insert(self.options.by_name);
-        let format = FileFormat::of(&source);
-        let found = Found::Files(Arc::new(Files { format, opener: format.opener(&source.options), source, has_folders, state: Mutex::new(state) }));
+        let found = Found::Files(Arc::new(Files { format: self.format_of(&source), source, has_folders, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
     }
@@ -656,13 +652,6 @@ impl Engine {
         };
         let start = self.wait_for(async { start.await.map_err(|source: std::io::Error| Error::Io { name: name.into(), source }) }, cancel)?;
         Ok(Some((file, kind_of(&start))))
-    }
-
-    /// Opens files as a table, with their rows in this order.
-    async fn open_files(&self, of: &Files, files: &[File], folders: Folders) -> Result<Table> {
-        let opening = Opening::new(of.opener.clone(), self.memory_for_files());
-        let files = opening.open_all(files.to_vec(), self.options.threads).await?;
-        of.table(self, files, self.memory_for_files() - opening.left(), folders).await
     }
 }
 

@@ -20,6 +20,7 @@ mod extremes;
 mod file_columns;
 mod find;
 mod first;
+mod formats;
 mod group_table;
 mod groups;
 #[cfg(test)]
@@ -89,7 +90,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
 
-use extension::{Detailed, Opener};
+use extension::Detailed;
 use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
@@ -98,12 +99,13 @@ use compiler::{Command, CopyTo, Kind, Output, Pipelines, Scan, SortedGroups, Sta
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
 use find::{File, Opened};
+use formats::{TableFiles, TableOpener};
 use futures_util::stream;
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
-use lines::{Failure, LineFile, LineOpener, OwnOr, Streams};
+use lines::{Failure, OwnOr, Streams};
 use opening::Opening;
-use parquet::{ColumnsOf, Casts, Footers, ParquetFile, Reading, Skipping, parts::Sharing};
+use parquet::{Casts, Reading, Skipping, parts::Sharing};
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
@@ -386,30 +388,6 @@ enum Part {
     Sample,
 }
 
-/// How the rows of a table are stored in its files.
-#[derive(Clone, Copy)]
-enum FileFormat {
-    Parquet,
-    Lines(LineFormat),
-}
-
-impl FileFormat {
-    fn of(source: &FileSource) -> Self {
-        match source.kind {
-            FileKind::Parquet => FileFormat::Parquet,
-            FileKind::Json => FileFormat::Lines(LineFormat::Json),
-            FileKind::Csv => FileFormat::Lines(LineFormat::Csv { delimiter: decompress::without_ending(&source.paths[0]).to_lowercase().ends_with(".tsv").then_some(b'\t') }),
-        }
-    }
-
-    fn opener(self, options: &FileOptions) -> Arc<dyn Opener> {
-        match self {
-            FileFormat::Parquet => Arc::new(Footers::default()),
-            FileFormat::Lines(_) => Arc::new(LineOpener { skip: options.skip }),
-        }
-    }
-}
-
 pub struct Options {
     pub threads: usize,
     /// The most memory that data from files may take, before decompressing it. A single morsel can
@@ -529,28 +507,34 @@ impl Engine {
     }
 
     /// Opens local Parquet files as a single table, with their rows in this order.
-    pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<ParquetTable> {
+    pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<Table> {
         self.open_parquet(paths.iter().map(|path| File::Local(path.as_ref().into())).collect())
     }
 
-    pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
+    pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
         self.open_parquet(files.into_iter().map(File::Remote).collect())
     }
 
-    fn open_parquet(&self, files: Vec<File>) -> Result<ParquetTable> {
-        let opening = Opening::new(FileFormat::Parquet.opener(&FileOptions::default()), self.memory_for_files());
-        let files = self.io.block_on(opening.open_all(files, self.options.threads))?;
-        let columns_of = if self.options.by_name { ColumnsOf::All } else { ColumnsOf::First };
-        if files.is_empty() { Err(Error::NoFiles) } else { ParquetTable::of_files(files.into_iter().map(ParquetFile::from).collect(), columns_of, self.folders(), self.memory_for_files() - opening.left(), self.options.time_zone, self.options.parts.rows) }
+    fn open_parquet(&self, files: Vec<File>) -> Result<Table> {
+        self.open_with(Arc::new(self.parquet(self.options.by_name)), files)
     }
 
     /// Opens files with JSON or CSV as a single table.
-    pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<LineTable> {
-        let options = FileOptions { by_name: Some(self.options.by_name), ..Default::default() };
-        let opening = Opening::new(FileFormat::Lines(format).opener(&options), 0);
+    pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
+        let given = FileOptions { by_name: Some(self.options.by_name), ..Default::default() };
+        self.open_with(Arc::new(self.lines(format, &given)), files.into_iter().map(File::Remote).collect())
+    }
+
+    fn open_with(&self, format: Arc<dyn TableOpener>, files: Vec<File>) -> Result<Table> {
+        if files.is_empty() {
+            return Err(Error::NoFiles);
+        }
         self.io.block_on(async {
-            let files = opening.open_all(files.into_iter().map(File::Remote).collect(), self.options.threads).await?;
-            if files.is_empty() { Err(Error::NoFiles) } else { LineTable::of_files(files.into_iter().map(LineFile::from).collect(), self.folders(), format, &self.options.lines, &options, self.options.time_zone).await }
+            let opening = Opening::new(format.clone(), self.memory_for_files());
+            let files = opening.open_all(files, self.options.threads).await?;
+            // The columns from folders, unless the names of the files say which ones there are.
+            let folders = (!self.options.folders).then(Folders::default);
+            format.table(TableFiles { files, in_memory: self.memory_for_files() - opening.left(), folders, like: None }).await
         })
     }
 
@@ -567,11 +551,6 @@ impl Engine {
                 () = cancel.cancelled() => Err(Error::Cancelled),
             }
         })
-    }
-
-    /// The columns from folders, unless the names of the files say which ones there are.
-    fn folders(&self) -> Option<Folders> {
-        (!self.options.folders).then(Folders::default)
     }
 
     /// How much memory files may take that are read as a whole when they are opened.

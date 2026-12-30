@@ -99,6 +99,15 @@ fn tables_are_only_grouped_for_many_rows() {
     assert_eq!(is_grouped("WHERE a.k IN (SELECT k FROM few)"), (false, 1));
 }
 
+/// In a chain of outer joins, each table is only needed as far as the one before it has matches there. Otherwise, all four million rows would be stored.
+#[test]
+fn few_rows_filter_everything_to_their_right() {
+    let (parts, others) = parts(&engine(|_| {}), "SELECT few.k, max(a.x), max(b.x) FROM few LEFT JOIN many AS a ON a.k = few.k LEFT JOIN many AS b ON b.k = a.x GROUP BY few.k");
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert!(others.contains("filtered by many"), "{others}");
+    assert!(!others.contains("is stored, 4,000,000 rows"), "{others}");
+}
+
 /// A filtered table is tried first, also if the subquery isn't large either.
 #[test]
 fn few_rows_of_a_table_filter_a_small_subquery() {

@@ -1708,6 +1708,21 @@ fn between_two_tables() {
     ]);
 }
 
+/// Only few rows are left of the first table, and they filter the next one, which filters the one after it.
+#[test]
+fn chains_of_outer_joins() {
+    compare_fixed("chains", &[
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN c ON c.m = b.m",
+        "SELECT t.id, b.id, c.id, d.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k AND b.x > 0 LEFT JOIN c ON c.m = b.m AND c.x < 20 LEFT JOIN d ON d.id = c.id",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 3) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN c ON c.k = b.k AND c.k = t.k",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 3) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN c ON c.k = t.k AND c.m = b.m",
+        "SELECT t.id, b.id, g.n FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN (SELECT m, count(*) AS n FROM c GROUP BY m) AS g ON g.m = b.m",
+        "SELECT t.id, b.id, EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.s = b.s), (SELECT max(d.x) FROM d WHERE d.k = b.m) FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k FULL JOIN c ON c.m = b.m",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k AND b.m < 3 LEFT JOIN c ON c.m = b.m WHERE c.id IS NULL",
+    ]);
+}
+
 /// 400 million pairs don't fit into this much memory, and only 200,000 of them match.
 #[test]
 fn pairs_that_only_a_subquery_connects() {

@@ -10,7 +10,7 @@
 //! where it's not worth it anymore. If the first ones show that there will be too many, it stops even earlier, because then the table has to be read again. The same
 //! goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
-use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::Connections};
+use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::{Connections, JoinKey}};
 use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};
 use std::collections::HashSet;
 
@@ -66,7 +66,8 @@ pub struct Narrowing {
 impl Connections {
     /// Whether a table filters another one by a key that both have.
     pub(super) fn can_narrow(&self, table: usize, other: usize) -> bool {
-        self.can_filter(table, other) && self.keys.iter().any(|key| key.of.contains_key(&table) && key.of.get(&other).is_some_and(|other| !other.is_fallible()))
+        let can_filter = |(number, key): (usize, &JoinKey)| key.of.contains_key(&table) && key.of.get(&other).is_some_and(|other| !other.is_fallible()) && self.can_filter(table, other, number);
+        self.keys.iter().enumerate().any(can_filter)
     }
 
     /// All of them, given which tables are the results of subqueries.
@@ -74,10 +75,8 @@ impl Connections {
         let (subqueries, tables): (Vec<usize>, Vec<usize>) = (0..self.tables.len()).partition(|table| is_subquery(*table));
         let pairs = subqueries.iter().flat_map(|subquery| tables.iter().map(move |table| (*subquery, *table)));
         let narrowing = |(subquery, table): (usize, usize)| {
-            if !self.can_filter(table, subquery) {
-                return None;
-            }
-            let keys = self.keys.iter().filter_map(|key| Some((key.of.get(&table)?.clone(), key.of.get(&subquery)?.clone())));
+            let keys = self.keys.iter().enumerate().filter(|(number, _)| self.can_filter(table, subquery, *number));
+            let keys = keys.filter_map(|(_, key)| Some((key.of.get(&table)?.clone(), key.of.get(&subquery)?.clone())));
             // The subquery itself may rule out the rows for which one fails.
             let keys: Vec<(Expr, Expr)> = keys.filter(|(_, of_subquery)| !of_subquery.is_fallible()).collect();
             (!keys.is_empty()).then_some(Narrowing { table, subquery, keys })

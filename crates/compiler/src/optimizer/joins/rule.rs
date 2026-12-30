@@ -212,9 +212,13 @@ impl Joins {
             let rows = estimates.about(&[&left[..], &then].concat());
             let (rows, mut then) = (&rows[..left.len()], rows[left.len()..].iter());
             let cost = |((candidate, left), rows): ((&Candidate, &Left), &f64)| {
-                // If only some of the rows are left, that's probably also about how many of the other ones have a match.
+                // If only some of the rows are left, that's probably also about how many of the other ones have a match. And with few rows, there are only so many matches.
                 let share = (rows / self.tables[left.table].facts.estimated_rows.0.max(1) as f64).min(1.0);
-                let after = candidate.then.map_or(0.0, |_| share * then.next().expect("it's one of these"));
+                let after = candidate.then.map_or(0.0, |table| {
+                    let all = then.next().expect("it's one of these");
+                    let different = candidate.stage.keys.iter().map(|key| self.different_numbers(table, *key)).product::<f64>().min(*all);
+                    (share * all).min(rows * all / different.max(1.0))
+                });
                 rows * candidate.times as f64 + estimates.reading_texts(left, *rows) + after
             };
             let costs: Vec<f64> = candidates.iter().zip(&left).zip(rows).map(cost).collect();

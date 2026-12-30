@@ -84,6 +84,12 @@ fn can_filter(links: &[Link], by: Side, other: Side) -> bool {
     only_by.all(|link| links[*link].kind.needs_match()) && only_other.all(|link| !links[*link].kind.keeps_right())
 }
 
+/// The same if a table is looked up from another one by this key. Then it makes no difference that the other one may be missing itself: in `a LEFT JOIN b ON ... LEFT JOIN c ON c.k = b.k`,
+/// a row without one of `b` has none of `c` either.
+fn is_looked_up_from(links: &[Link], by: usize, other: usize, key: usize) -> bool {
+    links.iter().any(|link| link.right == other && link.left.contains(&by) && link.keys.contains(&key) && !link.kind.keeps_right())
+}
+
 impl Connections {
     /// Of a plan with a join, all of which is possible.
     #[cfg(test)]
@@ -95,15 +101,15 @@ impl Connections {
     }
 
     /// Whether the rows of a table can filter another one, by a key that both have.
-    pub(in crate::optimizer) fn can_filter(&self, by: usize, other: usize) -> bool {
-        can_filter(&self.links, self.tables[by].side, self.tables[other].side)
+    pub(in crate::optimizer) fn can_filter(&self, by: usize, other: usize, key: usize) -> bool {
+        can_filter(&self.links, self.tables[by].side, self.tables[other].side) || is_looked_up_from(&self.links, by, other, key)
     }
 }
 
 impl Joins {
-    /// Whether a stored table can filter another one that has all of its keys.
-    pub(crate) fn can_filter(&self, by: usize, other: usize) -> bool {
-        can_filter(&self.links, self.tables[by].side, self.tables[other].side)
+    /// Whether the rows of a table can filter another one, by a key that both have.
+    pub(crate) fn can_filter(&self, by: usize, other: usize, key: usize) -> bool {
+        can_filter(&self.links, self.tables[by].side, self.tables[other].side) || is_looked_up_from(&self.links, by, other, key)
     }
 
     /// Whether there can be rows without one of a table, because it has no match.
@@ -798,10 +804,10 @@ impl Split {
     /// If a key has to be in some range or list in one table, it does in the others as well.
     fn share_filters(&mut self, keys: &[JoinKey]) {
         let known: Vec<Vec<Expr>> = self.tables.iter().map(|table| table.filter.clone()).collect();
-        for JoinKey { of, .. } in keys {
+        for (key, JoinKey { of, .. }) in keys.iter().enumerate() {
             for (from, value) in of {
                 for (to, other) in of.iter().filter(|(to, _)| *to != from) {
-                    if !can_filter(&self.links, self.tables[*from].side, self.tables[*to].side) {
+                    if !can_filter(&self.links, self.tables[*from].side, self.tables[*to].side) && !is_looked_up_from(&self.links, *from, *to, key) {
                         continue;
                     }
                     let shared = known[*from].iter().filter_map(|condition| for_the_same(condition, value, other));

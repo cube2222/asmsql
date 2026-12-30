@@ -39,6 +39,8 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 - **The right one:** the left one looks up its rows, and keeps those with a match, without one, or all.
 - **The left one:** the right one isn't stored, but marks the rows that it finds. Then the stored rows are read again. For outer joins, the right side can also come last, followed by the rows without a match.
 
+**In a chain of outer joins, few rows stay few.** In `few LEFT JOIN a ON a.k = few.k LEFT JOIN b ON b.k = a.j`, `few` filters `a`, and what's left of `a` filters `b`. A row without one of `a` has none of `b` either, so all others are never needed. The same goes if `b` is a subquery with groups: these are only made for what's left of `a`.
+
 **`ASOF JOIN`** is a link where each row only gets its best match, such as the latest price before a trade. The rows of the right side that have the same key are sorted by time while they are stored, and a lookup finds the right one of them. From then on, it's like a key that nothing else has. ([`joins/best.rs`](../../crates/runtime/src/joins/best.rs))
 
 - **Rows are stored in the order of the table,** also within each key. So sorting them often only takes a look at whether they are in order.

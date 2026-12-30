@@ -28,7 +28,7 @@ fn taken_apart(map: Expr) -> (Expr, Expr) {
 }
 
 /// Both lists have the same length, and are null together.
-fn put_together(keys: Expr, values: Expr) -> Expr {
+pub fn put_together(keys: Expr, values: Expr) -> Expr {
     let of = |list: &Expr| values_of(list.ty).expect("it's a list");
     let ty = Type::map(of(&keys), of(&values));
     Expr { ty, kind: ExprKind::Composite(keys.stored().into_iter().chain(values.stored()).collect()) }

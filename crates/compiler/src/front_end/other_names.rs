@@ -7,7 +7,7 @@
 //! One is only here if it means the same in all databases that have it, or if one meaning is far better known than the others. These are in `docs/sql-semantics.md`.
 
 use super::{expression::constant_text, statement::parsed_expr, walk::{walk, walk_mut}};
-use sqlparser::ast::{self, CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, SelectItem, Value, Visitor, VisitorMut};
+use sqlparser::ast::{self, CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, SelectItem, Value, Visitor, VisitorMut, WindowType};
 use std::{collections::{HashMap, HashSet}, ops::ControlFlow, sync::LazyLock};
 
 /// How to write each of them, where `unit` is a word such as `month`, with or without quotes.
@@ -100,6 +100,14 @@ const NAMES: &[(&str, &str)] = &[
     ("varp(a)", "var_pop(a)"),
     ("percentile(a, b)", "quantile_cont(a, b)"),
     ("percentile_approx(a, b)", "approx_quantile(a, b)"),
+    ("favg(a)", "avg(a::DOUBLE)"),
+    ("fsum(a)", "sum(a::DOUBLE)"),
+    // Without the brackets, a filter would be one for `exp`.
+    ("geomean(a)", "(exp(avg(ln(a::DOUBLE))))"),
+    ("geometric_mean(a)", "(exp(avg(ln(a::DOUBLE))))"),
+    ("skewness(a)", SKEWNESS),
+    ("kurtosis(a)", KURTOSIS),
+    ("kurtosis_pop(a)", KURTOSIS_POP),
     // JSON
     ("json_extract_scalar(a, b)", "json_value(a, b)"),
     ("get_json_object(a, b)", "json_extract_string(a, b)"),
@@ -111,6 +119,22 @@ const NAMES: &[(&str, &str)] = &[
     ("uuid_generate_v4()", "gen_random_uuid()"),
     ("uuid_string()", "gen_random_uuid()"),
 ];
+
+/// The third power of the distance from the average, compared with the variance. A bit larger, as for a sample. Null if all values are the same, as in the others.
+const SKEWNESS: &str = "CASE WHEN count(a) > 2 AND var_pop(a) > 0 THEN
+    sqrt(count(a)::DOUBLE * (count(a) - 1)) / (count(a) - 2) * (avg(power(a::DOUBLE, 3)) - 3 * avg(a::DOUBLE) * avg(power(a::DOUBLE, 2)) + 2 * power(avg(a::DOUBLE), 3)) / power(var_pop(a), 1.5) END";
+
+/// The same with the fourth power, minus the 3 that a normal distribution has.
+const KURTOSIS_POP: &str = "CASE WHEN count(a) > 1 AND var_pop(a) > 0 THEN
+    (avg(power(a::DOUBLE, 4)) - 4 * avg(power(a::DOUBLE, 3)) * avg(a::DOUBLE) + 6 * avg(power(a::DOUBLE, 2)) * power(avg(a::DOUBLE), 2) - 3 * power(avg(a::DOUBLE), 4)) / power(var_pop(a), 2) - 3 END";
+
+const KURTOSIS: &str = "CASE WHEN count(a) > 3 AND var_pop(a) > 0 THEN
+    (count(a) - 1) / (count(a) - 2)::DOUBLE / (count(a) - 3) * ((count(a) + 1)
+    * (avg(power(a::DOUBLE, 4)) - 4 * avg(power(a::DOUBLE, 3)) * avg(a::DOUBLE) + 6 * avg(power(a::DOUBLE, 2)) * power(avg(a::DOUBLE), 2) - 3 * power(avg(a::DOUBLE), 4)) / power(var_pop(a), 2)
+    - 3 * (count(a) - 1)) END";
+
+/// The aggregates in templates that have several of them. Each one gets the `OVER` and the filter of the call.
+const AGGREGATES: [&str; 3] = ["avg", "count", "var_pop"];
 
 /// Other names for units in SQL Server and Snowflake.
 const UNITS: [(&str, &str); 9] = [("yy", "year"), ("yyyy", "year"), ("qq", "quarter"), ("mm", "month"), ("wk", "week"), ("dd", "day"), ("hh", "hour"), ("mi", "minute"), ("ss", "second")];
@@ -196,15 +220,56 @@ impl VisitorMut for Put<'_> {
     }
 }
 
+/// Stands for the window of a call, while its arguments are put into a template. Nothing else can have this name.
+const EACH: &str = "\0";
+
+/// Does something with each function.
+struct OfEach<'a>(&'a mut dyn FnMut(&mut Function));
+
+impl VisitorMut for OfEach<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Function(function) = expr {
+            self.0(function);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether it has more than arguments, which only an aggregate or a window function can have.
+fn has_more(call: &Function) -> bool {
+    let has_clauses = matches!(&call.args, FunctionArguments::List(list) if list.duplicate_treatment.is_some() || !list.clauses.is_empty());
+    call.over.is_some() || call.filter.is_some() || !call.within_group.is_empty() || call.null_treatment.is_some() || has_clauses
+}
+
 impl Template {
     fn applied(&self, call: &Function, arguments: Vec<&Expr>) -> Option<Expr> {
         let has_unit = self.parameters.first().is_some_and(|name| name == "unit");
         let unit = if has_unit { Some(unit(arguments[0])?) } else { None };
         let arguments = arguments.into_iter().map(|argument| if is_simple(argument) { argument.clone() } else { Expr::Nested(Box::new(argument.clone())) }).collect();
         let mut result = self.result.clone();
+        let is_aggregate = !matches!(result, Expr::Function(_)) && (call.over.is_some() || call.filter.is_some());
+        if is_aggregate {
+            // Before there are any arguments, because these can have aggregates of their own.
+            _ = walk_mut(&mut result, &mut OfEach(&mut |function| {
+                if AGGREGATES.contains(&&function.name.to_string()[..]) {
+                    function.over = Some(WindowType::NamedWindow(Ident::new(EACH)));
+                }
+            }));
+        }
         _ = walk_mut(&mut result, &mut Put { parameters: &self.parameters, arguments, unit });
-        let has_more = call.over.is_some() || call.filter.is_some() || !call.within_group.is_empty() || call.null_treatment.is_some() || matches!(&call.args, FunctionArguments::List(list) if list.duplicate_treatment.is_some() || !list.clauses.is_empty());
-        if has_more {
+        if is_aggregate {
+            let mut has_any = false;
+            _ = walk_mut(&mut result, &mut OfEach(&mut |function| {
+                if matches!(&function.over, Some(WindowType::NamedWindow(name)) if name.value == EACH) {
+                    (function.over, function.filter, has_any) = (call.over.clone(), call.filter.clone(), true);
+                }
+            }));
+            let call = Function { over: None, filter: None, ..call.clone() };
+            return (has_any && !has_more(&call)).then_some(result);
+        }
+        if has_more(call) {
             // `DISTINCT`, an order and so on stay for an aggregate, and make no sense for anything else.
             let Expr::Function(new) = &mut result else { return None };
             let (FunctionArguments::List(from), FunctionArguments::List(to)) = (&call.args, &mut new.args) else { return None };

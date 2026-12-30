@@ -714,6 +714,7 @@ fn other_orders() {
                 run(ListKind::Sorted(ListOrder { descending, nulls_first, is_distinct: false, of_places }));
             }
             run(ListKind::Sorted(ListOrder::DISTINCT));
+            run(ListKind::Sorted(ListOrder { of_places: true, ..ListOrder::DISTINCT }));
             run(ListKind::Turned);
             run(ListKind::LongestRun);
             run(ListKind::FirstPresent);

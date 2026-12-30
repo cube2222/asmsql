@@ -387,7 +387,7 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
             let bounds = facts.bounds(&best.value.clone().ordered());
             Bounds { nullable: bounds.nullable || query.can_have_no_best(best, facts), ..bounds }
         }
-        Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
+        Aggregate::Ranked { .. } | Aggregate::OfCounts { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
     }
 }
 
@@ -664,7 +664,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             let value = null_if_none(steps, value, size);
             if rank.is_value() && of.ty.is_float() { steps.float_with_order(value, of.ty) } else { value }
         }
-        Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
+        Aggregate::Ranked { .. } | Aggregate::OfCounts { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
         Aggregate::Concat(_) | Aggregate::Best(_) | Aggregate::LargeSum(_) => unreachable!("they can be text"),
     }
 }

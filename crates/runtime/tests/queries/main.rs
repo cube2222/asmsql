@@ -12,6 +12,7 @@ mod common;
 mod compressed;
 mod conveniences;
 mod copy;
+mod counts;
 mod copy_compressed;
 mod copy_parquet;
 mod copy_partitions;

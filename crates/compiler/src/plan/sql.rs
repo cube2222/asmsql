@@ -1,7 +1,7 @@
 //! Writes expressions as SQL again, for people who want to know how a query runs. It isn't always what was in the statement, because it's what became of that. A function
 //! that SQL doesn't have, or that hardly matters there, only gets a name.
 
-use super::{Aggregate, Arithmetic, Comparison, Each, Expr, ExprKind, OfPairs, Precision, Rank, Reduce, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
+use super::{Aggregate, Arithmetic, Comparison, Each, Expr, ExprKind, OfCounts, OfPairs, Precision, Rank, Reduce, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
     Case, FloatFunction, NumberForm, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
@@ -254,7 +254,15 @@ impl Aggregate {
                 let (Rank::Below(fraction) | Rank::Above(fraction) | Rank::Between(fraction) | Rank::First(fraction) | Rank::Last(fraction)) = rank;
                 format!("quantile({}, {})", of(value), fraction.as_float())
             }
-            Aggregate::MostOften { of: value, .. } => format!("mode({})", of(value)),
+            Aggregate::OfCounts { of: value, kind } => {
+                let name = match kind {
+                    OfCounts::MostOften { .. } => "mode",
+                    OfCounts::Values => "different_values",
+                    OfCounts::Counts => "how_often",
+                    OfCounts::Logarithms => "entropy",
+                };
+                format!("{name}({})", of(collected(value).0))
+            }
             Aggregate::Distinct(inner) => inner.to_sql(column).replacen('(', "(DISTINCT ", 1),
             Aggregate::Concat(all) => {
                 let (value, is_list) = collected(&all.text);

@@ -16,8 +16,8 @@ Each group is merged on its own, in this order:
    - `FETCH FIRST 3 ROWS WITH TIES`.
    - `GLOB`, `try(...)`, `POSITIONAL JOIN`.
    - `HUGEINT` as another name for `DECIMAL(38, 0)`, if nothing speaks against it. Then `UHUGEINT` stays an error.
-3. **Rare aggregates:** `histogram`, `skewness`, `kurtosis`, `entropy`, `approx_top_k`.
-4. **`median`, other quantiles and `count(DISTINCT x)` over sliding frames.** The design is [below](#quantiles-and-different-values-in-sliding-frames).
+3. **Rare aggregates** are done: `histogram`, `skewness`, `kurtosis`, `entropy`, `approx_top_k`, and `geomean`.
+4. **`median`, other quantiles and `count(DISTINCT x)` over sliding frames** are done. The design is [below](#quantiles-and-different-values-in-sliding-frames).
 5. **`CREATE TEMP TABLE x AS SELECT ...`,** which is stored in memory until the call of `sqlasm` ends, and counts towards the memory limit. It's for results that several statements use, such as three files that are written from one expensive query. Views run their query again each time.
 
 Not in here: macros and `SHOW TABLES`, because nothing stays between two calls of `sqlasm`.

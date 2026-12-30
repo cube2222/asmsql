@@ -105,6 +105,9 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | A fraction above 1, or below 0 | Error | Error above 1. -0.3 counts from the end | Error | Error |
 | Several quantiles without any rows, as a list | Null | Null | - | Null |
 | `mode`, two values that come equally often | The first one in its order | Any, without an order | - | Any. Today, it's the first one in its order, but that's no promise |
+| `histogram(x)` | Error | A map from each value to its count | Error | Like DuckDB, but not for lists and structs |
+| `approx_top_k(x, 3)` | Error | About the three values that come most often | Error | Exactly these. With the same count, the smaller value comes first |
+| `entropy(x)`, `skewness(x)`, `kurtosis(x)`, `kurtosis_pop(x)`, `geomean(x)` | Error | Work | Error | Like DuckDB, but not with `DISTINCT` |
 | `corr`, if one side is always the same | Null | `NaN` | Null | Null |
 | `regr_r2`, if only `y` is always the same | 1 | 1 | Null | 1 |
 | `approx_quantile` | - | Approximate | Approximate, with another name | Exact with groups, or below 134M rows. Otherwise, it's from a random sample of at least 64,000 values |

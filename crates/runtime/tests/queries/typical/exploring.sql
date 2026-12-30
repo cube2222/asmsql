@@ -228,3 +228,22 @@ SELECT ordered_at::DATE AS day, count(DISTINCT user_id) OVER (ORDER BY ordered_a
 -- 2024-03-15 | 2
 -- 2024-05-01 | 1
 -- 2024-05-02 | 2
+;
+-- As in DuckDB
+SELECT histogram(status) AS orders, histogram(amount > 50) AS large FROM orders
+-- orders | large
+-- {cancelled=1, paid=7, pending=1, refunded=1} | {false=6, true=3}
+;
+-- As in DuckDB
+SELECT user_id, histogram(status) AS orders FROM orders GROUP BY user_id ORDER BY user_id
+-- user_id | orders
+-- 1 | {paid=3}
+-- 2 | {paid=1, refunded=1}
+-- 3 | {cancelled=1, paid=1}
+-- 4 | {paid=1, pending=1}
+-- 9 | {paid=1}
+;
+-- As in DuckDB
+SELECT approx_top_k(status, 1) AS usual, round(entropy(status), 3) AS bits, round(skewness(amount), 3) AS skew, round(kurtosis(amount), 3) AS tails FROM orders
+-- usual | bits | skew | tails
+-- [paid] | 1.357 | 2.122 | 4.951

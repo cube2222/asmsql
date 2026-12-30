@@ -12,7 +12,7 @@
 //! With a list of fractions, the result is a list as well.
 
 use super::{expression::{Scope, distinct_and_order, exact, expression, only_if, passes}, intervals, lists, sort_key, structs::Parts, summary, types, unsupported};
-use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Precision, Rank, Result, SortKey, Type};
+use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, OfCounts, Precision, Rank, Result, SortKey, Type};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
 /// Which value it is.
@@ -141,7 +141,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     let (fractions, is_list) = match (which, &arguments[..]) {
         (Which::Median { .. }, []) => (vec![Fraction::HALF], false),
         (Which::MostOften, []) if !is_distinct => {
-            return Ok((vec![Aggregate::MostOften { of: value, largest: descending }], Quantiles { from: vec![From::Itself], is_list: false, parts: parts_of_value }));
+            return Ok((vec![Aggregate::OfCounts { of: value, kind: OfCounts::MostOften { largest: descending } }], Quantiles { from: vec![From::Itself], is_list: false, parts: parts_of_value }));
         }
         (Which::Discrete | Which::Continuous | Which::Approximate | Which::Rough, [of]) => match without_parentheses(of) {
             ast::Expr::Array(ast::Array { elem, .. }) => (elem.iter().map(|of| fraction(expr, of, scope)).collect::<Result<_>>()?, true),

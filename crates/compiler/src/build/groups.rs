@@ -46,7 +46,7 @@ use super::{
     states::{Extreme, Kept, Key, LARGEST_KNOWN, NULLS_IN_TAG, Numbered, State, Stored, size_for, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Rank, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}, GroupHashing, Hashing};
+use crate::{Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, ConstantText, Error, Expr, ExprKind, Facts, FieldType, FloatFunction, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, OfCounts, Output, OutputColumn, OverTable, Pipeline, Rank, Result, RowFunction, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, lists::ListRow, plan::{collected, with_sorted_texts}, GroupHashing, Hashing};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -735,7 +735,7 @@ impl Aggregate {
         if let Some((value, rank, is_distinct)) = self.ranked() {
             return Some(Prepared { value: value.clone(), before: Before::Sorted(Sorted::Ranks { ranks: vec![rank], is_distinct }) });
         }
-        let is_counted = matches!(self, Aggregate::MostOften { .. });
+        let is_counted = matches!(self, Aggregate::OfCounts { .. });
         let others = |value: &Expr| if let Aggregate::Distinct(of) = self { of.value().filter(|of| of.whole() == Some(value)).cloned().into_iter().collect() } else { vec![] };
         self.distinct_value().map(|value| Prepared { value: value.clone(), before: Before::Distinct { is_counted, others: others(value) } })
     }
@@ -746,11 +746,27 @@ impl Aggregate {
         let columns = columns(&value);
         let column = Expr::column(columns[0], value.value.ty);
         match self {
-            Aggregate::MostOften { largest, .. } => {
+            Aggregate::OfCounts { of, kind } => {
                 let count = Expr::column(columns[1], Type::Int64);
-                let order = [(count, true), (column.clone(), *largest)].map(|(expr, descending)| SortKey { expr, descending, nulls_first: false });
                 let when = facts.bounds(&column).nullable.then(|| column.clone().is_present());
-                Aggregate::Best(Box::new(BestRow { value: column, order: order.into(), when }))
+                let only = |expr: Expr| {
+                    let null = Expr::null(expr.ty);
+                    when.clone().map_or(expr.clone(), |when| Expr::case(when, expr, null))
+                };
+                // Items can't be a part of a `CASE` here, so null is one of them.
+                let list = |item: Expr| Aggregate::Concat(Box::new(TextOfRows { text: item, separator: ConstantText::new(b""), is_distinct: false, order: vec![], needed: None }));
+                match kind {
+                    OfCounts::MostOften { largest } => {
+                        let order = [(count, true), (column.clone(), *largest)].map(|(expr, descending)| SortKey { expr, descending, nulls_first: false });
+                        Aggregate::Best(Box::new(BestRow { value: column, order: order.into(), when }))
+                    }
+                    OfCounts::Values => list(of.replaced(&|part| (*part == value.value).then(|| column.clone()))),
+                    OfCounts::Counts => list(Expr::of_row(RowFunction::List { of: Type::Int64, kind: ListRow::Item }, vec![count])),
+                    OfCounts::Logarithms => {
+                        let count = count.convert(Type::Float64);
+                        Aggregate::Sum(only(Expr::float_arithmetic(Arithmetic::Multiply, count.clone(), Expr::of_float(FloatFunction::Logarithm2, count))))
+                    }
+                }
             }
             // There's a single row for each group.
             Aggregate::Ranked { rank: Rank::Between(_), .. } => Aggregate::Max(Expr::column(columns[0], Type::Float64)),

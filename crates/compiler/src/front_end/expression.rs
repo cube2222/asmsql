@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, printed, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, template::filled, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, counts, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, printed, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, template::filled, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Precision, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -1361,14 +1361,14 @@ fn spread(name: &str) -> Option<Spread> {
 
 /// Whether an aggregate is 0 and not null if there are no values.
 pub fn is_count(function: &ast::Function) -> bool {
-    ["count", "count_if", "countif", "regr_count", "approx_count_distinct", "approx_distinct", summary::ROUGH_COUNT].contains(&&function.name.to_string().to_lowercase()[..])
+    ["count", "count_if", "countif", "regr_count", "approx_count_distinct", "approx_distinct", summary::ROUGH_COUNT, "entropy"].contains(&&function.name.to_string().to_lowercase()[..])
 }
 
 /// Not if it's a window function, which has a value for each row.
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
     let is_known = ["sum", "avg", "min", "max", "string_agg", "array_agg", "list", "json_group_array", "json_agg", "jsonb_agg", "json_group_object", "json_object_agg", "jsonb_object_agg", "bool_and", "every", "bool_or", "bit_and", "bit_or", "bit_xor", "product"].contains(&&name[..]);
-    function.over.is_none() && (is_known || is_count(function) || spread(&name).is_some() || Which::of(&name).is_some() || quantiles::Which::of(&name).is_some() || pairs::Which::of(&name).is_some())
+    function.over.is_none() && (is_known || is_count(function) || spread(&name).is_some() || Which::of(&name).is_some() || quantiles::Which::of(&name).is_some() || pairs::Which::of(&name).is_some() || counts::Which::of(&name).is_some())
 }
 
 /// What an aggregate is calculated from.
@@ -1394,6 +1394,10 @@ enum ResultOf {
     Quantiles(Quantiles),
     Struct(Parts),
     Correlation,
+    /// The parts are the different values of this type, and how often each of them comes. It's a map with both, or a list with those that come most often.
+    Counts { of: Type, first: Option<usize> },
+    /// The parts are the sum of [the logarithms](OfCounts::Logarithms), and how many values there are.
+    Entropy,
     /// It's `-1 - value`, which has the opposite bits.
     OppositeBits,
     /// It's all 64 bits of a `UBIGINT`, or the opposite ones.
@@ -1454,6 +1458,8 @@ impl Aggregates {
         let value = columns.next().expect("there is one");
         let value = match self.result {
             ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } | ResultOf::Struct(_) | ResultOf::Items(_) => value,
+            ResultOf::Counts { of, first } => counts::value(lists::of_items(value, of), lists::of_items(columns.next().expect("there are two"), Type::Int64), first),
+            ResultOf::Entropy => counts::entropy(value, columns.next().expect("there are two")),
             ResultOf::Stored { is_average } => unsigned::of_sum(value, columns.next().expect("there are two"), is_average),
             ResultOf::AverageOf(ty) => types::converted_float(value, ty),
             ResultOf::Correlation => pairs::limited(value),
@@ -1510,6 +1516,10 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     }
     if let Some(which) = quantiles::Which::of(&name) {
         return quantiles::aggregates(expr, function, list, which, scope).map(|(parts, quantiles)| Aggregates::with(parts, ResultOf::Quantiles(quantiles)));
+    }
+    if let Some(which) = counts::Which::of(&name) {
+        let (parts, of) = counts::aggregates(expr, function, list, which, scope)?;
+        return Ok(Aggregates::with(parts, if which == counts::Which::Entropy { ResultOf::Entropy } else { ResultOf::Counts { of: of.0, first: of.1 } }));
     }
     if let Some(which) = pairs::Which::of(&name) {
         let result = if which.is_correlation() { ResultOf::Correlation } else { ResultOf::Itself };

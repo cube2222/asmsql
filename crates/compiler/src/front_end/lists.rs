@@ -4,7 +4,7 @@ use super::{expression::{Scope, expression, literal_of, string}, intervals, lamb
 use crate::{
     Comparison, ConstantText, Each, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
     json_values::{Form, Shape, Step},
-    lists::{Item, Joined, List, ListKind, ListRow, MOST_MADE, SplitItems, list_of, same_float},
+    lists::{Item, Joined, List, ListKind, ListOrder, ListRow, MOST_MADE, SplitItems, list_of, same_float},
 };
 use sqlparser::ast::{self, Subscript};
 
@@ -119,12 +119,18 @@ pub fn has_nulls(list: Expr) -> Expr {
     of_list(ListKind::HasNulls, list.stored().swap_remove(0))
 }
 
+/// Where the values of a list are, in this order. They are numbers or texts.
+pub fn places_in_order(list: Expr, order: ListOrder) -> Expr {
+    of_list(ListKind::Sorted(ListOrder { of_places: true, ..order }), list)
+}
+
 /// The values of a list at these places, in that order.
 pub fn at_places(list: Expr, places: Expr) -> Expr {
-    each_part(list, |list| {
+    let at = |list: Expr| {
         let value = item(Expr::column(Each::OTHERS, list.ty), Expr::column(Each::VALUE, Type::Int64));
         Expr::each_value(places.clone(), vec![list], Each::of(value))
-    })
+    };
+    if list.is_composite() { each_part(list, at) } else { at(list) }
 }
 
 /// The values of an array in JSON. Everything else that isn't null is an error, or null if `or_null`.

@@ -27,6 +27,19 @@ pub enum OfPairs {
     Determination,
 }
 
+/// What's asked about the different values of a group and how often each of them comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OfCounts {
+    /// The value that comes most often. Of several ones, it's the smallest or the largest one. Null doesn't count.
+    MostOften { largest: bool },
+    /// The values as a list, in any order, where null is one of them. What it's about is an [item](ListRow::Item) of that already, as for `array_agg`.
+    Values,
+    /// How often each one comes, as a list in the same order as the one of the values.
+    Counts,
+    /// The sum of `count * log2(count)`, without null. That's a float with 64 bits.
+    Logarithms,
+}
+
 /// Whether an aggregate has to look at all values at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Precision {
@@ -73,8 +86,8 @@ pub enum Aggregate {
     Bits { of: Expr, is_xor: bool },
     /// What's at this place if all values are sorted, for medians and other quantiles.
     Ranked { of: Expr, rank: Rank, precision: Precision },
-    /// The value that comes most often. Of several ones, it's the smallest or the largest one.
-    MostOften { of: Expr, largest: bool },
+    /// Something about the different values and their counts. Null if there's nothing that counts.
+    OfCounts { of: Expr, kind: OfCounts },
     /// A count, a sum, an average, a spread, a quantile or a list where each value only counts once. The values of the list are in any order.
     Distinct(Box<Aggregate>),
     /// Puts the text of all rows together, see [`TextOfRows`].
@@ -140,7 +153,8 @@ impl Aggregate {
     pub fn ty(&self) -> Type {
         match self {
             Aggregate::Distinct(of) => of.ty(),
-            Aggregate::Concat(_) => Type::Text,
+            Aggregate::Concat(_) | Aggregate::OfCounts { kind: OfCounts::Values | OfCounts::Counts, .. } => Type::Text,
+            Aggregate::OfCounts { kind: OfCounts::Logarithms, .. } => Type::Float64,
             Aggregate::Best(of) => of.value.ty,
             Aggregate::Sum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::Decimal { digits: 38, scale: *scale },
             Aggregate::LargeSum(Expr { ty: Type::Decimal { scale, .. }, .. }) => Type::LargeDecimal { digits: 38, scale: *scale },
@@ -148,7 +162,7 @@ impl Aggregate {
             Aggregate::Sum(Expr { ty: ty @ (Type::Float64 | Type::Interval(_)), .. }) => *ty,
             Aggregate::CountRows | Aggregate::Count(_) | Aggregate::ApproximateCount { .. } | Aggregate::Sum(_) => Type::Int64,
             Aggregate::Average(_) | Aggregate::Spread { .. } | Aggregate::Pairs { .. } | Aggregate::Product(_) | Aggregate::Ranked { rank: Rank::Between(_), .. } => Type::Float64,
-            Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Bits { of: value, .. } | Aggregate::Ranked { of: value, .. } | Aggregate::MostOften { of: value, .. } => value.ty,
+            Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Bits { of: value, .. } | Aggregate::Ranked { of: value, .. } | Aggregate::OfCounts { of: value, .. } => value.ty,
         }
     }
 
@@ -158,7 +172,7 @@ impl Aggregate {
             Aggregate::CountRows => None,
             Aggregate::Count(value) | Aggregate::Sum(value) | Aggregate::LargeSum(value) | Aggregate::Average(value) | Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Product(value) => Some(value),
             Aggregate::Pairs { of, .. } => Some(&of[0]),
-            Aggregate::ApproximateCount { of, .. } | Aggregate::Spread { of, .. } | Aggregate::Bits { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::MostOften { of, .. } => Some(of),
+            Aggregate::ApproximateCount { of, .. } | Aggregate::Spread { of, .. } | Aggregate::Bits { of, .. } | Aggregate::Ranked { of, .. } | Aggregate::OfCounts { of, .. } => Some(of),
             Aggregate::Distinct(of) => of.value(),
             Aggregate::Concat(of) => Some(&of.text),
             Aggregate::Best(of) => Some(&of.value),
@@ -190,7 +204,7 @@ impl Aggregate {
             Aggregate::Product(value) => Aggregate::Product(change(value)),
             Aggregate::Bits { of, is_xor } => Aggregate::Bits { of: change(of), is_xor: *is_xor },
             Aggregate::Ranked { of, rank, precision } => Aggregate::Ranked { of: change(of), rank: *rank, precision: *precision },
-            Aggregate::MostOften { of, largest } => Aggregate::MostOften { of: change(of), largest: *largest },
+            Aggregate::OfCounts { of, kind } => Aggregate::OfCounts { of: change(of), kind: *kind },
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
             Aggregate::Distinct(of) => Aggregate::Distinct(Box::new(of.map(change))),
@@ -255,7 +269,7 @@ impl Aggregate {
     pub fn needs_groups(&self) -> bool {
         match self {
             Aggregate::ApproximateCount { precision, .. } | Aggregate::Ranked { precision, .. } => !matches!(precision, Precision::Sketched | Precision::InFrame),
-            _ => matches!(self, Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_)),
+            _ => matches!(self, Aggregate::OfCounts { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_)),
         }
     }
 
@@ -277,7 +291,8 @@ impl Aggregate {
     pub fn distinct_value(&self) -> Option<&Expr> {
         let of = match self {
             Aggregate::Distinct(of) => of,
-            Aggregate::MostOften { of, .. } | Aggregate::ApproximateCount { of, .. } if self.needs_groups() => return Some(of),
+            Aggregate::OfCounts { of, .. } => return Some(collected(of).0),
+            Aggregate::ApproximateCount { of, .. } if self.needs_groups() => return Some(of),
             _ => return None,
         };
         // Numbers are easier to compare than the texts that they become in a list. And different numbers can have some of the same pieces.

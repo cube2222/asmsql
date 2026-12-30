@@ -6,6 +6,7 @@ mod as_of;
 mod best_rows;
 mod changing_json;
 mod copy;
+mod counts;
 mod days;
 mod depth;
 mod expression;

@@ -33,3 +33,11 @@ SELECT o_orderpriority, bit_xor(o_orderkey), bit_or(o_custkey), bit_and(o_orderk
 SELECT l_shipmode, approx_count_distinct(l_suppkey), approx_count_distinct(l_comment) FROM lineitem GROUP BY l_shipmode
 ;
 SELECT o_custkey, o_orderkey, round(covar_pop(o_totalprice, o_orderkey) OVER (PARTITION BY o_custkey ORDER BY o_orderkey ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) * 0.7310585786300049, 0), bit_xor(o_orderkey) OVER (PARTITION BY o_custkey ORDER BY o_orderkey), quantile_disc(o_orderdate, 0.9) OVER (PARTITION BY o_custkey) FROM orders WHERE o_custkey < 2000
+;
+-- How often each priority comes, in total and in each year.
+SELECT year(o_orderdate) AS y, histogram(o_orderpriority) AS priorities, histogram(o_orderstatus) FILTER (WHERE o_totalprice > 200000) AS expensive, round(entropy(o_orderstatus), 9) AS bits FROM orders GROUP BY ROLLUP (y) ORDER BY y
+;
+-- The shape of prices and quantities. Some digits are lost if large numbers are subtracted from each other.
+SELECT l_returnflag, round(skewness(l_extendedprice), 6) AS skew, round(kurtosis(l_extendedprice), 6) AS tails, round(kurtosis_pop(l_quantity), 6) AS quantity, round(geomean(l_extendedprice), 4) AS usual FROM lineitem GROUP BY l_returnflag
+;
+SELECT s_nationkey, list_sort(approx_top_k(s_suppkey % 7, 7)) AS all_of_them, len(approx_top_k(s_suppkey % 7, 2)) AS two FROM supplier GROUP BY s_nationkey

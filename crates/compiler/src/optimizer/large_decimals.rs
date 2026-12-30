@@ -15,12 +15,13 @@
 //! ```text
 //! round(sum(x), 1)    (sum(x) + CASE WHEN sum(x) < 0 THEN -5 ELSE 5 END) // 10    the same functions, but of large decimals
 //! sum(large)          from_pieces(sum(piece_0(large)), ..., sum(piece_3(large)))    each of these sums fits in 64 bits, also in windows
+//! sum(a * b)          sum(a * (b >> 20)) * 2^20 + sum(a * (b & (2^20 - 1)))         no value needs more than 64 bits, only the sums do. With many digits, there are three
 //! ```
 //!
 //! If something isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
 use super::{Planner, Then};
-use crate::{Aggregate, Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned};
 use std::{cell::Cell, collections::{BTreeMap, HashMap}};
 
 /// What stands for some columns now: the same ones with another type, or something that's calculated from others.
@@ -501,15 +502,28 @@ impl Aggregate {
             Aggregate::Distinct(of) => return Some(of.pieces()?.into_iter().map(|piece| Aggregate::Distinct(Box::new(piece))).collect()),
             _ => return None,
         };
+        if let Some((parts, _)) = value.parts_with_64_bits() {
+            let count = count.map(|_| Aggregate::Count(parts[0].clone()));
+            return Some(parts.into_iter().cloned().map(Aggregate::LargeSum).chain(count).collect());
+        }
         value.ty.is_large().then(|| value.pieces().map(Aggregate::Sum).into_iter().chain(count).collect())
     }
 
     /// Its value, given these.
     fn of_pieces(&self, columns: Vec<Expr>) -> Expr {
-        let scale = self.value().expect("it adds up something").ty.scale();
-        let count = columns.get(PIECES as usize).cloned();
-        let sum = Expr::of_pieces(columns.into_iter().take(PIECES as usize).collect::<Vec<_>>().try_into().expect("there's one for each piece"), scale);
-        match count {
+        let value = self.value().expect("it adds up something");
+        let scale = value.ty.scale();
+        let mut columns = columns.into_iter();
+        let mut next = || columns.next().expect("there's one for each piece");
+        let sum = match value.parts_with_64_bits() {
+            Some((parts, unit)) => {
+                let sums: Vec<Expr> = parts.iter().map(|_| next()).collect();
+                let times = |sum| Expr::large_arithmetic(Arithmetic::Multiply, sum, Expr::constant(unit, Type::Int64), scale);
+                sums.into_iter().reduce(|all, sum| Expr::large_arithmetic(Arithmetic::Add, times(all), sum, scale)).expect("there are several")
+            }
+            None => Expr::of_pieces([(); PIECES as usize].map(|()| next()), scale),
+        };
+        match columns.next() {
             Some(count) => Expr::float_arithmetic(Arithmetic::Divide, sum.large_to_float(), count.convert(Type::Float64)),
             None => sum,
         }
@@ -620,6 +634,14 @@ impl Sizes {
                 let total = left.value.saturating_mul(right.total).min(left.total.saturating_mul(right.value));
                 Size { value: left.value.saturating_mul(right.value), total, is_of_row: is_of_row([left, right]) }
             }
+            // Rounded down, so it can be one more below 0.
+            ExprKind::Arithmetic { op: Arithmetic::ShiftRight, left, right } if let ExprKind::Constant(by @ 0..=62) = right.kind => {
+                let left = of(left);
+                Size { value: (left.value >> by) + 1, total: (left.total >> by).saturating_add(rows), is_of_row: left.is_of_row }
+            }
+            ExprKind::Arithmetic { op: Arithmetic::And, left, right } if let ExprKind::Constant(mask @ 0..) = right.kind => {
+                Size { is_of_row: of(left).is_of_row, ..Size::repeated(mask as u128, rows) }
+            }
             // Never further away than the left side.
             ExprKind::Arithmetic { op: Arithmetic::Divide | Arithmetic::Remainder, left, .. } => of(left),
             _ => Size::of_type(expr.ty, rows, expr.column_numbers().into_iter().all(|column| self.columns[column].is_of_row)),
@@ -699,6 +721,9 @@ impl<'a> Enlarging<'a> {
         if let Aggregate::Spread { of, .. } = aggregate && of.ty.is_large() {
             *of = of.clone().large_to_float();
         }
+        if let Aggregate::Sum(value) | Aggregate::Average(value) = aggregate && value.ty.is_large() && let Some(parts) = old.value().and_then(|old| self.product_in_parts(old)) {
+            *value = parts;
+        }
         if aggregate.exprs().iter().any(|expr| expr.ty.is_large()) {
             self.changes(aggregate.pieces().is_some());
             // The others work with any text.
@@ -712,6 +737,55 @@ impl<'a> Enlarging<'a> {
         if small_sum(aggregate).is_some() && self.deciding.is_some_and(|deciding| deciding.all || is_too_large(self.sizes.of_aggregate(old).value)) {
             self.changes(true);
             *aggregate = with_large_sum(aggregate);
+        }
+    }
+
+    /// A product of two numbers in parts with 64 bits. If it's only added up, nobody has to make it then.
+    fn product_in_parts(&self, product: &Expr) -> Option<Expr> {
+        if self.deciding.is_none_or(|deciding| deciding.all) {
+            return None;
+        }
+        let ty = Type::Decimal { digits: 38, scale: product.ty.scale() };
+        let (parts, bits) = self.split_product(product, ty)?;
+        Some(Expr::of_parts(parts, 1 << bits, ty.scale()))
+    }
+
+    /// Each part is multiplied with a power of two to get to the next one.
+    fn split_product(&self, product: &Expr, ty: Type) -> Option<(Vec<Expr>, u32)> {
+        /// So many bits always fit. If both factors have two parts, two products are added up, so they need one bit more.
+        const FITS: u32 = 62;
+        const IN_TWO_PARTS: u32 = 60;
+        let is_same = |expr: &Expr| self.number(expr) == *expr;
+        let calculated = |op: Arithmetic, left: &Expr, right: Expr, ty: Type| Expr::arithmetic(op, left.clone(), right, ty);
+        // Rounded down, so the rest is never negative.
+        let high = |number: &Expr, bits: u32| calculated(Arithmetic::ShiftRight, number, Expr::constant(bits as i64, Type::Int64), Type::Int64);
+        let low = |number: &Expr, bits: u32| calculated(Arithmetic::And, number, Expr::constant((1 << bits) - 1, Type::Int64), Type::Int64);
+        match &product.kind {
+            // With a `FILTER`, there's nothing to add up in the other case.
+            ExprKind::Case { condition, then, otherwise } if otherwise.kind == ExprKind::Null && is_same(condition) => {
+                let (parts, bits) = self.split_product(then, ty)?;
+                Some((parts.into_iter().map(|part| Expr::case((**condition).clone(), part, Expr::null(ty))).collect(), bits))
+            }
+            // What's stored for a `UBIGINT` is another number.
+            ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } if [left, right].into_iter().all(|side| side.ty != Type::UInt64 && is_same(side)) => {
+                let bits = |side: &Expr| u128::BITS - self.sizes.of(side).value.leading_zeros();
+                let (small, large) = if bits(left) <= bits(right) { (left, right) } else { (right, left) };
+                let (of_small, of_large) = (bits(small), bits(large));
+                let [small, large] = [small, large].map(|side| if side.ty.stored() == ColumnType::Int64 { (**side).clone() } else { (**side).clone().cast(Type::Int64) });
+                let times = |left: &Expr, right: Expr| calculated(Arithmetic::Multiply, left, right, ty);
+                // The low part of the larger one has as many bits as fit together with the smaller one. Often, that's enough for the rest of it as well.
+                if of_large > IN_TWO_PARTS || of_small == 0 {
+                    return None;
+                }
+                let bits = (FITS - of_small).min(of_large);
+                if bits > 0 && of_small + of_large - bits <= FITS {
+                    return Some((vec![times(&small, high(&large, bits)), times(&small, low(&large, bits))], bits));
+                }
+                let bits = FITS / 2;
+                let across = calculated(Arithmetic::Add, &times(&high(&small, bits), low(&large, bits)), times(&high(&large, bits), low(&small, bits)), ty);
+                Some((vec![times(&high(&small, bits), high(&large, bits)), across, times(&low(&small, bits), low(&large, bits))], bits))
+            }
+            _ => None,
         }
     }
 

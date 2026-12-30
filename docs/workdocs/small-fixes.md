@@ -8,7 +8,6 @@
 
 **Confirmed, and open:**
 
-- **Products of decimals from CSV and JSON files take 45% longer** since they have 128 bits from the start (2026-12-30): `sum(p * q)` over 6M rows took 217 ms of CPU time and takes 319 now, with `DECIMAL(12, 2)` for both. Each product is packed like a text and unpacked again for the sum. A kernel could multiply two numbers of 64 bits and add both halves of the result right away. Parquet files with statistics aren't affected, and neither are sums without a product.
 - **An infinite date in a Parquet file is shown as `5881580-07-11`.** PostgreSQL and DuckDB have `infinity` and `-infinity` for dates and timestamps, and people use it, as in `valid_to = 'infinity'`.
 - **A query crashes while planning** if two rows of `VALUES` compare very large decimals, within a `string_agg` with an order.
 - **Intervals above 292,000 years are an error,** such as `INTERVAL '100000000 months'`. All three others can do that, up to 2^31 months, so we should, too. (Kuba, 2026-12-30) A date plus such an interval is an error in the others, because the result is out of range.

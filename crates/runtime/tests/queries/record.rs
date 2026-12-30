@@ -136,6 +136,19 @@ fn subqueries_made_from_outer_rows_are_not_filtered_again() {
     assert!(one.len() == 1 && one[0].contains("(more best many)"), "{one:#?}");
 }
 
+/// But if a condition leaves out some of these rows, they should run first. Here, that's 2,000 of 100,000, and only the outer query says so.
+#[test]
+fn outer_rows_with_a_condition_filter_what_is_made_from_them() {
+    let filters = |condition: &str| {
+        let rows = "WITH RECURSIVE r AS (SELECT k, x, 1 AS level FROM more UNION ALL SELECT k + 1000, x, level + 1 FROM r WHERE level < 100)";
+        let subqueries = "LEFT JOIN (SELECT k, count(*) AS n FROM more GROUP BY k) AS u ON u.k = r.k LEFT JOIN (SELECT k, string_agg(x, ',') AS s FROM many GROUP BY k) AS t ON t.k = r.k";
+        let (parts, _) = parts(&engine(|_| {}), &format!("{rows} SELECT count(*), count(t.s), sum(u.n) FROM r {subqueries} {condition}"));
+        let of_many = parts.iter().find(|part| part.contains("many")).expect("it's read once");
+        of_many.matches("semi").count()
+    };
+    assert_eq!([filters(""), filters("WHERE r.level % 50 = 3")], [1, 2]);
+}
+
 /// The best matches of a few rows are found by reading the other table, and then only these are stored. If there are many, it's the other way around.
 #[test]
 fn the_smaller_side_of_an_as_of_join_is_stored() {

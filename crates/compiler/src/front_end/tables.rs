@@ -597,8 +597,8 @@ impl Join<'_> {
     /// (a Left (c, grouped by k) on c.k = a.k) Left b on a.k = b.k and b.x = max
     /// ```
     ///
-    /// If one is about both, its condition is checked for all different values that their pairs have, and the side whose rows don't all
-    /// stay is joined with those that pass:
+    /// If one is about both, its condition is checked for all of their pairs, and the side whose rows don't all stay is joined with the different values that those have
+    /// that pass:
     ///
     /// ```text
     /// a LEFT JOIN b ON a.k = b.k AND EXISTS (SELECT * FROM c WHERE c.x = a.x AND c.y > b.y)
@@ -662,10 +662,15 @@ impl Join<'_> {
             let expr = both.scope(around).column(&name)?.expect("it's a name");
             names.push((name, expr));
         }
-        let pairs = Level::of_part(inputs, inner([both.tree.clone()], on.iter().cloned().reduce(types::and)));
+        let pairs = Level::of_part(inputs, inner([both.tree.clone()], on.iter().cloned().reduce(types::and))).with_numbers_of(around.outer);
+        for condition in &others {
+            // Before looking for the different ones, so that not all pairs have to be made if a subquery is all that connects both sides.
+            pairs.filter(passes(condition, &mut both.scope(Around { level: Some(&pairs), ..around }))?);
+        }
+        // A subquery may have numbered lists for this, but only the pairs have these numbers, and not the rows that the values are joined with.
+        pairs.forget_numbers();
         let (values, exprs) = values_of(&pairs, context, names, Unnests::Never);
-        let passing = context.passing(&values, &others, around.named)?;
-        let (columns, tree) = inputs.add_table(Origin::Query(passing), values.schema());
+        let (columns, tree) = inputs.add_table(Origin::Query(values.query), values.schema());
         let side = if self.is_swapped { left } else { right };
         let is_about_side = |number: usize| values.names.iter().any(|(name, value)| value.column_numbers().contains(&number) && side.scope(around).has(name));
         let mut own = vec![];

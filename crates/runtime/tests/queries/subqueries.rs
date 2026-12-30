@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, Filtering, GroupOptions, GroupsFirst, JoinOptions, JoinRule, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SortOptions, Strategy, SubqueryFilters, Type};
+use runtime::{Engine, Filtering, GroupOptions, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SortOptions, Strategy, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -359,6 +359,10 @@ impl Generator<'_> {
         let kind = if first.sql.contains("unnest") { self.pick(&["JOIN", "LEFT JOIN"]) } else {
             self.pick(&["JOIN", "JOIN", "JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"])
         };
+        // Only a subquery connects them.
+        if kind == "JOIN" && self.below(8) == 0 {
+            on = self.linked(&left, &right);
+        }
         if self.below(5) == 0 {
             // If something from outside or a subquery is in the condition of an outer join, DuckDB can't run it, or gets it wrong. See docs/other_engine_bugs.md.
             let side = self.below(2);
@@ -372,6 +376,21 @@ impl Generator<'_> {
             format!("{} /*{mark} {}*/ {kind} {} /*{mark}*/ ON {on} /*{mark}*/", first.sql, kind.to_lowercase(), other.sql)
         };
         From { sql, names, guards }
+    }
+
+    /// A condition that a pair of rows passes if another table has both of these numbers in one row.
+    fn linked(&mut self, left: &[String], right: &[String]) -> String {
+        let (alias, table) = (self.alias(), self.pick(&TABLES));
+        let mut own = || format!("{alias}.{}", self.random.pick(&["k", "m", "id", "x"]));
+        let [first, second, third] = [own(), own(), own()];
+        let (left, right) = (self.random.pick(left).clone(), self.random.pick(right).clone());
+        let connects = self.same(&first, &left);
+        let more = if self.below(3) == 0 { format!(" AND {third} {} {right}", self.pick(&["<", ">=", "<>"])) } else { String::new() };
+        if self.below(2) == 0 {
+            format!("{} IN (SELECT {second} FROM {table} AS {alias} WHERE {connects}{more})", self.side(&right))
+        } else {
+            format!("EXISTS (SELECT 1 FROM {table} AS {alias} WHERE {connects} AND {}{more})", self.same(&second, &right))
+        }
     }
 
     /// The values of a list from a query around this one, or the words of a text.
@@ -445,6 +464,15 @@ impl Generator<'_> {
             let key = |of: &[Named], random: &mut Random| of.iter().filter(|(_, kind)| *kind == Kind::Number).map(|(name, _)| name.clone()).take(1 + random.below(2)).last();
             if let (Some(own), Some(outer)) = (key(&from.names, self.random), key(outer, self.random)) {
                 conditions.push(self.same(&own, &outer));
+            }
+            // Now and then, it connects two tables of the query around it.
+            if self.below(4) == 0 {
+                let numbers = |of: &[Named]| of.iter().filter(|(_, kind)| *kind == Kind::Number).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+                let (own, outer) = (numbers(&from.names), numbers(outer));
+                if !own.is_empty() && !outer.is_empty() {
+                    let (own, outer) = (self.random.pick(&own).clone(), self.random.pick(&outer).clone());
+                    conditions.push(self.same(&own, &outer));
+                }
             }
         }
         if self.below(3) > 0 {
@@ -625,8 +653,8 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
     let options = [
         ("usual".to_string(), default.clone(), JoinOptions::default()),
         ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, first_rounds: Some(1), ..default.clone() }, JoinOptions::default()),
-        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, first_rounds: Some(2), ..default.clone() }, random(seed)),
-        ("only outer values".into(), OptimizerOptions { only_outer_values: true, ..default.clone() }, random(seed + 1)),
+        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, first_rounds: Some(2), ..default.clone() }, random(seed)),
+        ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, ..default.clone() }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
         ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),
         ("without any optimization".into(), without(&Optimization::ALL), JoinOptions::default()),
@@ -1627,6 +1655,84 @@ fn connected_by_equalities() {
         "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE a.k + (SELECT count(*) FROM c WHERE c.k = b.m) = b.k)",
         "SELECT id FROM a WHERE EXISTS (SELECT * FROM b WHERE b.k = a.k + (SELECT count(*) FROM c WHERE c.x > 9))",
     ]);
+}
+
+/// A subquery is all that connects two tables, so its different pairs become a table between them.
+#[test]
+fn between_two_tables() {
+    compare_fixed("between", &[
+        "SELECT a.id, b.id FROM a JOIN b ON b.k IN (SELECT c.k FROM c WHERE c.m = a.m)",
+        "SELECT a.id, b.id FROM a, b WHERE b.k IN (SELECT c.k FROM c WHERE c.m = a.m) AND a.x > 5",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m AND c.x > 3) AND a.x > 5 AND b.y < 50",
+        "SELECT count(*), sum(a.x), sum(b.y) FROM a, b WHERE EXISTS (SELECT * FROM c JOIN d ON c.k = d.k WHERE c.id = a.id AND d.id = b.id)",
+        // Texts, and something that's calculated.
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.s = a.s AND c.day = b.day)",
+        "SELECT a.id, b.id FROM a, b WHERE b.s || a.k IN (SELECT c.s || c.k FROM c)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k % 3 = a.k AND coalesce(c.m, 1) = b.m)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.k = b.m)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.k = b.m AND c.m = a.m AND c.m = b.k)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND 3 = b.m AND c.x > 3)",
+        // More conditions about both.
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m AND c.x > b.x)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m AND c.x > b.x AND c.y < a.y)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m AND c.x IS NOT DISTINCT FROM b.x)",
+        "SELECT a.id, b.id FROM a, b WHERE a.k = b.k AND EXISTS (SELECT * FROM c WHERE c.m = a.m AND c.id = b.id)",
+        "SELECT a.id, b.id FROM a, b WHERE a.x < b.x AND EXISTS (SELECT * FROM c WHERE c.m = a.m AND c.id = b.id)",
+        // With other tables.
+        "SELECT a.id, b.id, d.id FROM a JOIN d ON a.id = d.id JOIN b ON b.k IN (SELECT c.k FROM c WHERE c.m = a.m) WHERE d.x > 5",
+        "SELECT a.id, b.id, d.id FROM a, b, d WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m AND c.id = d.id)",
+        "SELECT a.id, b.id, d.id FROM a, b, d WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id) AND EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.id = d.id)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id) AND EXISTS (SELECT * FROM d WHERE d.k = a.k AND d.m = b.m)",
+        "SELECT a.id, b.id, d.id FROM a JOIN b ON b.k IN (SELECT c.k FROM c WHERE c.m = a.m) LEFT JOIN d ON d.id = b.id",
+        "SELECT a.id, b.id, d.id FROM a LEFT JOIN d ON d.id = a.id JOIN b ON b.k IN (SELECT c.k FROM c WHERE c.m = a.m AND c.x > 0)",
+        "SELECT a.id, b.id, d.id FROM a LEFT JOIN d ON d.id = a.id JOIN b ON b.k IN (SELECT c.k FROM c WHERE c.m = d.m)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m AND EXISTS (SELECT * FROM d, e WHERE d.id = c.id AND e.k = d.k AND e.m = c.m))",
+        // Outer joins, and what has to be false.
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k IN (SELECT c.k FROM c WHERE c.m = a.m AND c.x > 10)",
+        "SELECT a.id, b.id FROM a, b WHERE NOT EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m)",
+        "SELECT a.id, b.id FROM a, b WHERE a.k = b.k AND b.m NOT IN (SELECT c.m FROM c WHERE c.k = a.m)",
+        "SELECT a.id, b.id, EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m) FROM a, b WHERE a.id < 10",
+        "SELECT a.id, b.id FROM a, b WHERE a.id < 10 AND (b.x > 20 OR EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.m = b.m))",
+        // How often a row comes may or may not matter.
+        "SELECT DISTINCT a.k, b.m FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id)",
+        "SELECT a.k, max(b.x), count(*) FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id) GROUP BY a.k",
+        "SELECT id FROM e WHERE EXISTS (SELECT * FROM a, b WHERE a.k = e.k AND EXISTS (SELECT * FROM c WHERE c.m = a.m AND c.id = b.id))",
+        "SELECT id, (SELECT count(*) FROM a, b WHERE a.k = e.k AND EXISTS (SELECT * FROM c WHERE c.m = a.m AND c.id = b.id)) FROM e",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id) ORDER BY a.id, b.id LIMIT 7",
+        // The subquery has groups or a limit.
+        "SELECT a.id, b.id FROM a, b WHERE b.k IN (SELECT c.k FROM c WHERE c.m = a.m GROUP BY c.k HAVING count(*) > 1)",
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT c.x FROM c WHERE c.k = a.k AND c.m = b.m UNION ALL SELECT d.x FROM d WHERE d.k = b.k AND d.m = a.m)",
+        // It only fails for rows that nothing needs.
+        "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id AND c.m = b.m AND (CASE WHEN c.x > 100 THEN 'no' ELSE '1' END)::INT = 1)",
+    ]);
+}
+
+/// 400 million pairs don't fit into this much memory, and only 200,000 of them match.
+#[test]
+fn pairs_that_only_a_subquery_connects() {
+    let numbers: Vec<i64> = (0..20_000).collect();
+    let links: [Vec<i64>; 2] = [7, 13].map(|factor| (0..200_000).map(|number| (number * factor + number / 20_000) % 20_000).collect());
+    let column = |values: &[i64]| MemoryColumn::int64(values);
+    let expected = |is_wanted: &dyn Fn(i64, i64) -> bool| links[0].iter().zip(&links[1]).filter(|(a, b)| is_wanted(**a, **b)).collect::<std::collections::BTreeSet<_>>().len() as i128;
+    let engine = |optimizer: OptimizerOptions| {
+        let mut engine = Engine::new(Options { threads: 3, query_memory: 60 << 20, optimizer, ..Default::default() });
+        for name in ["a", "b"] {
+            engine.add(name, MemoryTable::new(vec![("id".into(), column(&numbers)), ("v".into(), column(&numbers))]));
+        }
+        engine.add("l", MemoryTable::new(vec![("a".into(), column(&links[0])), ("b".into(), column(&links[1]))]));
+        engine
+    };
+    let usual = engine(OptimizerOptions::default());
+    let count = |sql: &str| usual.query(sql).map(|result| rows(&result)[0][0].unwrap()).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    assert_eq!(count("SELECT count(*) FROM a JOIN b ON b.id IN (SELECT l.b FROM l WHERE l.a = a.id)"), expected(&|_, _| true));
+    assert_eq!(count("SELECT count(*) FROM a, b WHERE EXISTS (SELECT * FROM l WHERE l.a = a.id AND l.b = b.id) AND a.v < 100"), expected(&|a, _| a < 100));
+    assert_eq!(count("SELECT count(*) FROM a, b WHERE EXISTS (SELECT * FROM l WHERE l.a = a.id AND l.b = b.id AND l.a + 0 < b.v) AND a.v % 10 = 3"), expected(&|a, b| a < b && a % 10 == 3));
+    // Something else connects them, but with 40 million pairs.
+    assert_eq!(count("SELECT count(*) FROM a, b WHERE a.v % 10 = b.v % 10 AND EXISTS (SELECT * FROM l WHERE l.a = a.id AND l.b = b.id)"), expected(&|a, b| a % 10 == b % 10));
+    assert_eq!(count("SELECT count(b.id) FROM a LEFT JOIN b ON b.id IN (SELECT l.b FROM l WHERE l.a = a.id)"), expected(&|_, _| true));
+    let without = engine(OptimizerOptions { without: [Optimization::TablesBetween].into(), ..Default::default() });
+    assert_eq!(without.query("SELECT count(*) FROM a JOIN b ON b.id IN (SELECT l.b FROM l WHERE l.a = a.id)").unwrap_err().to_string(), "the query needs more than the limit of 60 MB of memory");
 }
 
 /// Everything else, for which the values of the outer rows are needed.

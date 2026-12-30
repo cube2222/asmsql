@@ -118,11 +118,12 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 
 **Pipes** and `/dev/stdin` are read into memory first (`pipes.rs`), once for each path. They count towards the memory of every query that uses them.
 
-**Compressed files** with gzip and zstd are decompressed on the way (`lines/compressed.rs`). Nobody can start in the middle of such a file, so there are three ways:
+**Compressed files** with gzip and zstd are decompressed on the way (`lines/compressed.rs`). Nobody can simply start in the middle of such a file, so there are four ways:
 
 - **Small files are one piece.** Whoever gets a file decompresses it, and goes through its lines right after that. With thousands of them, that's as parallel as it gets, and nothing has to be set up for each one.
-- **A large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there.
 - **zstd files with many frames,** such as those from `COPY` and `pzstd`, are split at these. Finding them only takes a look at the header of each block.
+- **A large file with gzip** is split anywhere, and [all threads decompress it](#one-large-file-with-gzip).
+- **Any other large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there. That's also so for gzip if there are at least half as many large files as threads, because it takes less CPU time.
 
 **gzip has two steps** ([`deflate.rs`](../../crates/compiler/src/deflate.rs)), also for pages of Parquet files:
 
@@ -132,6 +133,24 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 Decoding mostly waits for tables. So it works at five places of a block at once, although nobody knows where a code starts in the middle of it: whoever starts anywhere is wrong at first, but falls into step after 5 to 20 tokens. A part counts from the first place on that the one before it also gets to.
 
 A piece is a part of the compressed file, because only the number of these is known in advance. A few bytes can stand for very many, so what comes out of a piece is passed on in **chunks**, usually of up to 2 MB.
+
+### One large file with gzip
+
+A piece has all blocks that start in it (`lines/blocks.rs`). Two things are missing for a thread that gets one:
+
+- **Where its first block starts.** It searches for something that looks like one: a few bits that have to fit together, and then the description of the codes. That's nearly always right, but it can also be a block of another file that's stored in this one. So it only counts if the piece before has ended exactly there. If not, the piece starts again.
+- **The last 32 KB before that,** which copies can refer to. Decoding doesn't need them, but copying does. So right after decoding, each thread finds out where its own last 32 KB come from: it goes through its tokens with 16 bits for each byte, which are either the byte or its place in the 32 KB before, and keeps only the end of that. Then the next thread can go on as soon as this one knows what's before its own piece, and doesn't have to wait for the copying.
+
+```
+thread 1    search ─ decode 0 ─┤ last bytes? ├─ copy ─ lines and rows ───┤
+                                             ↓ the last 32 KB
+thread 2      search ─ decode 1 ─┤ last bytes? ├─ copy ─ lines and rows ───┤
+                                               ↓ the last 32 KB
+```
+
+**That takes 40% more CPU time for decompressing,** so it's only done if it helps: if the thread before isn't done yet, and if the time for lines and rows is so short that decompressing one piece after the other couldn't keep up.
+
+Files with many others in them, such as from `bgzip`, are the easy case, because nothing refers to what's before one of them. The checksum of each file in there is put together from all threads that had a part of it.
 
 ## IO next to processing
 
@@ -150,6 +169,7 @@ A piece is a part of the compressed file, because only the number of these is kn
 - **Picking single values:** encoding, and number of rows left
 - **A function once per dictionary entry or per row:** size of the dictionary, and values needed so far
 - **Variant for Snappy and zstd:** a look at some of the data
+- **Decompressing a piece of a gzip file before it's known what comes before it:** how long decompressing took so far, and how long everything else did
 
 ## What's compiled at runtime
 
@@ -192,7 +212,7 @@ A piece is a part of the compressed file, because only the number of these is kn
 - **Two ranges with `OR`** are only known as the range around both, when row groups and pages are left out.
 - **Columns with lists** are always fetched as a whole, because a page doesn't say how many values its rows have.
 - **JSON and CSV have no statistics,** so no part can be skipped.
-- **A large file with gzip,** or with zstd and a single frame, is decompressed by a single thread.
+- **A large file with zstd and a single frame** is decompressed by a single thread. So is one with gzip that only has a single block, but hardly any program makes these.
 - **If another program shortens a local file,** the process crashes.
 
 ## Where things are

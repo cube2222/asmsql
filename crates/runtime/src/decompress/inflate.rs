@@ -13,19 +13,28 @@
 //!
 //! So each part goes on until it's at a place that the next one also got to. What the next one has before that is left out. If they never meet, everything after the first part is thrown
 //! away.
+//!
+//! Several threads can decompress one file, because decoding doesn't need to know what comes before. Each of them starts at a block that it has to [search](search) for, decodes everything,
+//! and [finds out](trace) where its last 32 KB come from. That's all the next one is waiting for.
 
+mod search;
 mod tables;
+mod trace;
 
 use super::{Input, Output, PADDING, TOO_SHORT};
 use crate::{broken::{broken, require}, compress::deflate::Checksum, kernels::{deflate_copier, deflate_decoder}};
 use compiler::deflate::{COPY_SLACK, Copier, Copying, Decoding, LONGEST_TOKEN, Missing, PARTS, Token, WINDOW};
 use std::ops::Range;
+pub use search::find;
 use tables::{Bits, Broken, Lengths, Tables};
+pub use trace::Traced;
 
 const BROKEN: &str = "the data in gzip is broken";
+pub const WRONG_CHECKSUM: &str = "the checksum of the data in gzip is wrong";
 
 /// How many tokens are decoded before their bytes are copied. All of that should fit into the L2 cache.
 const TOKENS: usize = 48 << 10;
+pub const TOKENS_SIZE: usize = TOKENS * size_of::<Token>();
 
 /// The most bits of a token.
 const TOKEN_BITS: u64 = 48;
@@ -64,17 +73,30 @@ pub struct Inflate {
     /// For how many rounds not to try several parts, and how many it's going to be if they don't meet again.
     pause: usize,
     next_pause: usize,
-    tokens: Box<[Token]>,
+    tokens: Vec<Token>,
     /// How many of them are used.
     used: usize,
+    traced: Vec<u16>,
     chunks: Vec<Chunk>,
     stops: Vec<Stop>,
     /// What they are for.
     runs: Vec<Run>,
     /// The next one of these, and how much of it was copied already.
     next: (usize, usize),
-    /// The bytes of the current file.
+    /// If this is a part of a file, it ends with the first [place that can be found](search) at this bit or after it, and whether it has.
+    until: Option<u64>,
+    has_ended: bool,
+    /// What's broken after the tokens that are there.
+    failure: Option<Broken>,
+    /// The bytes of the current file, as far as they are in this part.
     checksum: Checksum,
+    /// How many of its bytes come before this part. More than what copies can refer to doesn't count.
+    before: usize,
+    /// Whether the current file started before this part. If one did and is over, what this part has of it, and how it should end.
+    goes_on_from_before: bool,
+    opened_before: Option<(Checksum, Option<Checksum>)>,
+    /// Whether there's a current file.
+    is_open: bool,
     /// Whether most copies have more than 16 bytes.
     has_long_copies: bool,
 }
@@ -91,6 +113,22 @@ enum Place {
     AfterFile,
 }
 
+/// A place in a file where decompressing can start: a block, or another file in there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Start {
+    /// The first bit.
+    pub bit: u64,
+    pub is_file: bool,
+}
+
+/// What a part has of the files that go on before or after it.
+pub struct Checks {
+    /// The end of one that started before, and what it should be if it's over.
+    pub first: Option<(Checksum, Option<Checksum>)>,
+    /// The start of one that goes on after it.
+    pub last: Checksum,
+}
+
 /// Something that makes output.
 #[derive(Clone, Debug)]
 enum Run {
@@ -100,7 +138,7 @@ enum Run {
     Stored(Range<usize>),
     /// A new file starts.
     Start,
-    End { checksum: u32, size: u32 },
+    End(Checksum),
 }
 
 impl Default for Inflate {
@@ -116,13 +154,21 @@ impl Default for Inflate {
             bits_in_token: 20,
             pause: 0,
             next_pause: 1,
-            tokens: vec![Token(0); TOKENS].into(),
+            tokens: vec![],
             used: 0,
+            traced: vec![],
             chunks: vec![],
             stops: vec![],
             runs: vec![],
             next: (0, 0),
+            until: None,
+            has_ended: false,
+            failure: None,
             checksum: Checksum::default(),
+            before: 0,
+            goes_on_from_before: false,
+            opened_before: None,
+            is_open: false,
             has_long_copies: false,
         }
     }
@@ -142,11 +188,72 @@ impl Inflate {
         (self.at, self.place) = (0, Place::BeforeFile { is_first: true });
         (self.last_block, self.pause, self.next_pause) = (None, 0, 1);
         (self.next, self.checksum) = ((0, 0), Checksum::default());
+        (self.until, self.has_ended, self.failure, self.before) = (None, false, None, 0);
+        (self.goes_on_from_before, self.opened_before, self.is_open) = (false, None, false);
         self.runs.clear();
+        self.used = 0;
+    }
+
+    /// The next bytes are from somewhere else in a file. Nobody knows yet what comes before.
+    pub fn start_at(&mut self, start: Start) {
+        self.start();
+        self.at = start.bit;
+        self.place = if start.is_file { Place::BeforeFile { is_first: false } } else { Place::BeforeBlock };
+        (self.is_open, self.goes_on_from_before) = (!start.is_file, !start.is_file);
+    }
+
+    /// Ends with the first [place that can be found](find) at this bit or after it, counted from the first byte of the input that isn't used up.
+    pub fn end_at(&mut self, until: Option<u64>) {
+        (self.until, self.has_ended) = (until, false);
+    }
+
+    /// Sets how many bytes of the current file come before this part. They have to be before the output.
+    pub fn go_on_after(&mut self, before: usize) {
+        self.before = before;
+    }
+
+    /// Where this part has ended, and the next one starts.
+    pub fn end(&self) -> Option<Start> {
+        self.has_ended.then_some(Start { bit: self.at, is_file: self.place != Place::BeforeBlock })
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    /// How many bytes of the current file there were, up to the most that copies can refer to.
+    pub fn own_bytes(&self) -> usize {
+        if self.is_open { WINDOW.min(self.before + self.checksum.size as usize) } else { 0 }
+    }
+
+    /// Ends this part. What comes after that belongs to the next one.
+    pub fn take_checks(&mut self) -> Checks {
+        let own = std::mem::take(&mut self.checksum);
+        self.before = if self.is_open { WINDOW.min(self.before + own.size as usize) } else { 0 };
+        match self.opened_before.take() {
+            None if self.goes_on_from_before => Checks { first: Some((own, None)), last: Checksum::default() },
+            first => {
+                self.goes_on_from_before = self.is_open;
+                Checks { first, last: own }
+            }
+        }
+    }
+
+    /// Decodes all of the input before anything is copied. It can be called again if there's more input. If something is broken, that's only noticed once somebody needs it.
+    pub fn decode_ahead(&mut self, input: &Input) {
+        let rest = Rest { bytes: &input.bytes[input.at..input.end + PADDING], len: input.end - input.at, is_last: input.is_last };
+        self.failure = self.decode(&rest, true).err();
+    }
+
+    /// After [decoding everything](Self::decode_ahead), finds out where the last bytes come from.
+    pub fn trace(&mut self, input: &Input) -> Traced {
+        trace::trace(&self.runs, &self.tokens, &input.bytes[input.at..], &mut self.traced)
     }
 
     /// What its tokens take.
-    pub const MEMORY: usize = TOKENS * size_of::<Token>();
+    pub fn memory(&self) -> usize {
+        self.tokens.capacity() * size_of::<Token>() + 2 * self.traced.capacity()
+    }
 
     /// About how many bytes of the input the output comes from, of those that aren't used up. That only happens once all of these tokens were copied.
     pub fn used(&self) -> usize {
@@ -161,14 +268,22 @@ impl Inflate {
         let end = output.at + most;
         while output.at < end {
             if self.next.0 == self.runs.len() {
+                if let Some(what) = self.failure {
+                    what.fail();
+                }
                 // Everything that's left of it is a part of the next token.
-                input.at += (self.at / 8) as usize;
+                let used = self.at / 8;
+                input.at += used as usize;
                 self.at %= 8;
+                self.until = self.until.map(|until| until.saturating_sub(8 * used));
+                self.runs.clear();
+                (self.used, self.next) = (0, (0, 0));
                 let rest = Rest { bytes: &input.bytes[input.at..input.end + PADDING], len: input.end - input.at, is_last: input.is_last };
-                self.decode(&rest).unwrap_or_else(|what| what.fail());
+                self.decode(&rest, false).unwrap_or_else(|what| what.fail());
                 if self.runs.is_empty() {
                     let is_over = matches!(self.place, Place::BeforeFile { is_first: false }) && self.at == 8 * rest.len as u64;
-                    require(is_over || !input.is_last, TOO_SHORT);
+                    // A part can end before the input does.
+                    require(is_over || !input.is_last || self.end().is_some(), TOO_SHORT);
                     return;
                 }
             }
@@ -189,22 +304,37 @@ impl Broken {
 // ---- Decoding ----
 
 impl Inflate {
-    /// Makes the next tokens, as many as there's input and room for.
-    fn decode(&mut self, rest: &Rest) -> Result<(), Broken> {
-        self.runs.clear();
-        (self.used, self.next) = (0, (0, 0));
-        while self.advance(rest)? && self.decode_some(rest)? {}
+    /// Makes the next tokens, as many as there's input for. If it isn't for all of it, there's only room for some.
+    fn decode(&mut self, rest: &Rest, is_all: bool) -> Result<(), Broken> {
+        if self.tokens.is_empty() {
+            self.tokens.resize(TOKENS, Token(0));
+        }
+        let mut most = TOKENS.max(self.used);
+        while self.advance(rest)? {
+            if is_all && most - self.used < TOKENS / 2 {
+                most *= 2;
+                self.tokens.resize(most.max(self.tokens.len()), Token(0));
+            }
+            if !self.decode_some(rest, most)? {
+                break;
+            }
+        }
         Ok(())
     }
 
     /// Goes on up to the next tokens. Returns whether there are any.
     fn advance(&mut self, rest: &Rest) -> Result<bool, Broken> {
         let end = 8 * rest.len as u64;
+        let until = self.until.unwrap_or(u64::MAX);
         // Nothing comes after the last byte.
         let more = || if rest.is_last { Err(Broken::TooShort) } else { Ok(false) };
         loop {
             match self.place {
                 Place::InBlock => return Ok(true),
+                Place::BeforeFile { .. } | Place::BeforeBlock if self.at >= until && (self.place != Place::BeforeBlock || search::is_usual(rest.bytes, self.at)) => {
+                    self.has_ended = true;
+                    return Ok(false);
+                }
                 Place::BeforeFile { is_first } => {
                     let left = &rest.bytes[(self.at / 8) as usize..rest.len];
                     if !is_first && left.iter().all(|byte| *byte == 0) {
@@ -243,7 +373,7 @@ impl Inflate {
                     let from = self.at.div_ceil(8) as usize;
                     let Some(bytes) = rest.bytes[..rest.len].get(from..from + 8) else { return more() };
                     let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("these are 4 bytes"));
-                    self.runs.push(Run::End { checksum: number(0), size: number(4) });
+                    self.runs.push(Run::End(Checksum { value: number(0), size: number(4) as u64 }));
                     self.at = 8 * from as u64 + 64;
                     self.place = Place::BeforeFile { is_first: false };
                 }
@@ -283,12 +413,12 @@ impl Inflate {
         self.place = if self.is_last_block { Place::AfterFile } else { Place::BeforeBlock };
     }
 
-    /// Makes some tokens of the current block. Returns whether there's input and room for more.
-    fn decode_some(&mut self, rest: &Rest) -> Result<bool, Broken> {
+    /// Makes some tokens of the current block, up to `most` in total. Returns whether there's input and room for more.
+    fn decode_some(&mut self, rest: &Rest, most: usize) -> Result<bool, Broken> {
         let end = 8 * rest.len as u64;
         // The last ones of all can be read like all others, because of the zeros after them. If one goes on into these, that's noticed below.
         let limit = if rest.is_last { end + 8 * (PADDING as u64 - 16) } else { end };
-        let (left, room) = (limit.saturating_sub(self.at), self.tokens.len() - self.used);
+        let (left, room) = (limit.saturating_sub(self.at), most - self.used);
         if left < TOKEN_BITS {
             return if rest.is_last { Err(Broken::TooShort) } else { Ok(false) };
         }
@@ -316,7 +446,7 @@ impl Inflate {
             },
             starts: std::array::from_fn(|number| self.at + number as u64 * part),
             limit,
-            tokens: &mut self.tokens,
+            tokens: &mut self.tokens[..most],
             used: &mut self.used,
             chunks: &mut self.chunks,
             stops: &mut self.stops,
@@ -583,7 +713,7 @@ impl Inflate {
                 Run::Tokens { first, stride, count } => {
                     let next = (count - done).min(COPIED_AT_ONCE);
                     // Copies can't refer to another file.
-                    let own = self.checksum.size as usize + (output.at - counted);
+                    let own = self.before + self.checksum.size as usize + (output.at - counted);
                     let (is_checked, start) = (own < WINDOW, output.at - own.min(WINDOW));
                     assert!(first + (done + next - 1) * stride < self.tokens.len() && output.at >= WINDOW && output.at + next * LONGEST_TOKEN + COPY_SLACK <= output.bytes.len());
                     let all = output.bytes.as_mut_ptr();
@@ -605,13 +735,15 @@ impl Inflate {
                     done + count == range.len()
                 }
                 Run::Start => {
-                    self.checksum = Checksum::default();
+                    (self.before, self.is_open) = (0, true);
                     true
                 }
-                Run::End { checksum, size } => {
+                Run::End(end) => {
                     self.checksum.add(&output.bytes[counted..output.at]);
                     counted = output.at;
-                    require((checksum, size) == (self.checksum.value, self.checksum.size as u32), "the checksum of the data in gzip is wrong");
+                    let own = std::mem::take(&mut self.checksum);
+                    self.is_open = false;
+                    if std::mem::take(&mut self.goes_on_from_before) { self.opened_before = Some((own, Some(end))) } else { require(own.is_like(end), WRONG_CHECKSUM) }
                     true
                 }
             };
@@ -620,6 +752,13 @@ impl Inflate {
             }
         }
         self.checksum.add(&output.bytes[counted..output.at]);
+    }
+}
+
+impl Checksum {
+    /// The size at the end of a file only has the lowest 32 bits.
+    pub fn is_like(self, end: Checksum) -> bool {
+        (self.value, self.size as u32) == (end.value, end.size as u32)
     }
 }
 

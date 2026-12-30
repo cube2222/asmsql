@@ -191,6 +191,19 @@ impl Lengths {
         let most = *SYMBOL_BITS.end();
         if fit(most as usize) > fit(most as usize - 1) + 0.15 { most } else { most - 1 }
     }
+
+    /// Whether the codes are complete, so that all bits stand for something. If not, it's no block.
+    pub fn are_complete(&self) -> bool {
+        let used = |lengths: &[u8]| lengths.iter().filter(|length| **length > 0).map(|length| 1u32 << (MOST_BITS - *length as usize)).sum::<u32>();
+        let distances = &self.all[self.symbols..][..self.distances];
+        // With a single distance, one bit is enough, and half of the codes aren't used. There can also be none.
+        let is_single = || distances.iter().filter(|length| **length > 0).count() == 1;
+        used(&self.all[..self.symbols]) == 1 << MOST_BITS && match used(distances) {
+            0 => true,
+            all if all == 1 << MOST_BITS => true,
+            all => all == 1 << (MOST_BITS - 1) && is_single(),
+        }
+    }
 }
 
 impl Tables {

@@ -1,7 +1,7 @@
 //! Runs the kernels for DEFLATE on random data, in the interpreter to check what memory they access, and as machine code. How they work together is tested in the runtime, with real files.
 
 use backend::{Function, Kernel, Pool};
-use compiler::deflate::{COPY_SLACK, Copier, CopyFn, Copying, DISTANCE_BITS, DecodeFn, Decoding, Distance, LONGEST, Missing, PARTS, SYMBOL_BITS, Symbol, Token, WINDOW, copier, decoder};
+use compiler::deflate::{COPY_SLACK, Copier, CopyFn, Copying, DISTANCE_BITS, DecodeFn, Decoding, Distance, LONGEST, Missing, PARTS, SYMBOL_BITS, Symbol, TRACE_SLACK, Token, TraceFn, Tracing, WINDOW, copier, decoder, tracer};
 use std::{array::from_fn, ops::Range};
 
 struct Random(u64);
@@ -311,6 +311,44 @@ fn copying() {
                     assert!(output[..len] == expected[..], "{which:?}");
                 }
             }
+        }
+    }
+}
+
+/// The same with 16 bits for each byte. Those before the start can be anything.
+#[test]
+fn tracing() {
+    let random = &mut Random(4);
+    let kernels = [false, true].map(|is_long| both(|| tracer(is_long)));
+    for round in 0..5000 {
+        let (function, kernel) = &kernels[round % 2];
+        let (count, stride) = (1 + random.below(40), 1 + random.below(5));
+        let mut start: Vec<u16> = (0..WINDOW).map(|_| random.next() as u16).collect();
+        let mut tokens = vec![Token(u64::MAX); (count - 1) * stride + 1];
+        let mut expected = start.clone();
+        let (longest, farthest) = ([4, 16, 40, 258][random.below(4)], [3, 16, 40, 400, WINDOW][random.below(5)]);
+        for i in 0..count {
+            let literals: Vec<u8> = (0..random.below(4)).map(|_| random.next() as u8).collect();
+            expected.extend(literals.iter().map(|byte| *byte as u16));
+            let length = if random.below(4) == 0 { 0 } else { 3 + random.below(longest - 2) };
+            let distance = 1 + random.below(farthest);
+            (0..length).for_each(|_| expected.push(expected[expected.len() - distance]));
+            tokens[i * stride] = token(&literals, length, distance, random.next() & 0x7ff);
+        }
+        let len = expected.len();
+        start.resize(len + TRACE_SLACK, 0x5555);
+        for is_machine in [false, true] {
+            if !is_machine && round > 100 {
+                continue;
+            }
+            let mut output = start.clone();
+            let mut state = Tracing { tokens: tokens.as_ptr(), output: unsafe { output.as_mut_ptr().add(WINDOW) } };
+            let arguments = [&raw mut state as u64, count as u64, 8 * stride as u64];
+            if is_machine { unsafe { kernel.function::<TraceFn>()(&mut state, count, 8 * stride) } } else {
+                unsafe { function.interpret(&arguments, &[range(&tokens), range(&output), one(&state), statics()]) }
+            };
+            assert_eq!((state.output as usize - output.as_ptr() as usize) / 2, len);
+            assert!(output[..len] == expected[..]);
         }
     }
 }

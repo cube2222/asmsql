@@ -58,6 +58,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`regexp_count('aaa', 'a*')` is 1,** as in DataFusion. PostgreSQL says 2, because it also counts the empty text at the end.
 - **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`. `decode` returns text, because we have no type for bytes.
 - **`version()` returns `sqlasm 0.1.0`.**
+- **A large gzip file takes more CPU time than before if several threads share it.** A query that hardly does anything takes 120 instead of 390 ms with 8 threads, but 840 instead of 590 ms of CPU time. That's only done if there are fewer than half as many large files as threads, and if the query has little to do for each row. Otherwise, it costs what it did.
+- **If a gzip file has several mistakes, it can change which one the error is about.** Threads look for lines in one part while others are still checking the parts before. So a broken file can fail because of a line that isn't really there, instead of its checksum.
 - **The first bytes of a CSV or JSON file decide how it's compressed,** and not only its name. So an `x.csv.gz` that isn't compressed works, and so does gzip in a file called `x.csv`. DuckDB, DataFusion and ClickHouse fail for both.
 - **Zeros after the end of a gzip file are ignored,** as `gzip` itself does. A wrong checksum is an error, which DuckDB doesn't notice.
 - **With a `LIMIT`, a compressed file that's cut off is only an error** if the query gets that far.

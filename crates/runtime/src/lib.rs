@@ -834,7 +834,7 @@ impl Engine {
                 };
                 if !streamed.is_empty() {
                     let ahead = if in_order { 0 } else if table.is_remote() { 8 } else { 2 };
-                    streams = Some((streamed, AtomicUsize::new(0), ahead, budget.clone()));
+                    streams = Some((streamed, lines::Progress::default(), ahead, budget.clone()));
                     of_streams = Some(sender.clone());
                 }
                 let fetch = schedule::fetch_all(stream::iter(morsels), |morsel, data| Morsel::Lines(morsel, data), sender, budget, self.read_buffers.clone(), stop.clone());
@@ -865,11 +865,11 @@ impl Engine {
             _ => unreachable!("morsels belong to their table"),
         };
         let workers = std::thread::scope(|scope| {
-            if let Some(((files, next, ahead, budget), sender)) = streams.as_ref().zip(of_streams.take()) {
+            if let Some(((files, progress, ahead, budget), sender)) = streams.as_ref().zip(of_streams.take()) {
                 for _ in 0..files.len().min(threads) {
                     let sender = sender.clone();
                     let scan = lines.get().expect("the scan has started");
-                    let streams = Streams { scan, files, next, ahead: *ahead, io: &self.io, budget: budget.clone(), memory, stop };
+                    let streams = Streams { scan, files, progress, threads, ahead: *ahead, io: &self.io, budget: budget.clone(), memory, stop };
                     scope.spawn(move || streams.run(&|piece| sender.send(piece.map(|(morsel, data)| Morsel::Lines(morsel, data))).is_ok()));
                 }
             }

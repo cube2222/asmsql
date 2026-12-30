@@ -150,13 +150,13 @@ A piece is a part of the compressed file, because only the number of these is kn
 | Dictionary codes, delta-packed numbers | Bit width, and size of the values |
 | Strings | Way to store them, such as lengths first |
 | Decimals stored as bytes | How many bytes, and size of the values |
-| Intervals | - |
+| Intervals, UUIDs | - |
 | Nulls, and picking values | Size of the values |
 | Snappy | Short, medium or long pieces, or sorted numbers |
 | zstd | Step, blocks at once, and kind of data |
 | Lists | Bit width of the levels, and type of the values |
 | Keys in JSON | Length, and how to compare them, but not their names |
-| CSV | Delimiter |
+| CSV | Delimiter, and quote |
 | Brackets in JSON | Nothing, there's a single one |
 | Values in JSON and CSV | Type |
 

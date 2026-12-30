@@ -71,7 +71,7 @@ pub use snappy::{
     CompressFn, CompressorState, FIRST_CHUNK, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables, snappy_compressor,
 };
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
-pub use text::{intervals, json as json_values, list as lists, moments};
+pub use text::{intervals, json as json_values, list as lists, moments, uuid};
 pub use text::{
     TextForms, TextNumbers, start_of,
     CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, CsvField, DigestKind, Encoding, End, Interpreter, JsonFunction, JsonRecord, ListFunction, MISSING, MomentFormat, NO_MATCH, NumberFormat, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SEPARATOR, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,

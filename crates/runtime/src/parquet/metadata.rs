@@ -7,7 +7,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, SmallInt, TextCondition, TextKeyCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}};
+use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, SmallInt, TextCondition, TextKeyCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}, uuid};
 use std::{
     ops::Range,
     sync::{Arc, Mutex},
@@ -283,7 +283,9 @@ impl Statistics {
 
     /// Changes them in the same way as the values of a column that isn't in a list.
     fn adapt(&mut self, ty: Type, conversion: Option<Conversion>, texts: &mut Vec<u8>) {
-        if let Some(conversion) = conversion {
+        if conversion == Some(Conversion::Uuid) {
+            self.of_uuids(texts);
+        } else if let Some(conversion) = conversion {
             self.convert(conversion);
         } else if ty.can_be_large() {
             self.of_long_decimals(texts);
@@ -309,11 +311,25 @@ impl Statistics {
         });
     }
 
+    /// As texts, UUIDs have the same order. Writers can shorten bounds, and then zeros after them are right for both.
+    fn of_uuids(&mut self, texts: &mut Vec<u8>) {
+        (self.min, self.max) = (None, None);
+        for place in [&mut self.min_text, &mut self.max_text] {
+            *place = place.and_then(|(from, len)| {
+                let mut bytes = [0; uuid::IN_FILE];
+                bytes.get_mut(..len as usize)?.copy_from_slice(&texts[from as usize..][..len as usize]);
+                let start = u32::try_from(texts.len()).ok()?;
+                texts.extend(uuid::to_text(bytes));
+                Some((start, uuid::LEN as u32))
+            });
+        }
+    }
+
     fn convert(&mut self, conversion: Conversion) {
         for bound in [&mut self.min, &mut self.max] {
             *bound = bound.and_then(|value| match conversion {
                 Conversion::Time(TimeUnit::Milliseconds) => value.checked_mul(1000),
-                Conversion::Time(TimeUnit::Julian) => None,
+                Conversion::Time(TimeUnit::Julian) | Conversion::Uuid => None,
                 Conversion::Unsigned32 => Some(value as u32 as i64),
                 Conversion::Unsigned64 => Some(value ^ i64::MIN),
             });
@@ -502,6 +518,7 @@ enum Meaning {
     Decimal(Decimal),
     /// Months, days and milliseconds.
     Interval,
+    Uuid,
     /// What's in it are the values of a list.
     List,
     /// What's in it are keys with their values.
@@ -573,6 +590,10 @@ impl Meaning {
                 }
                 8 => meaning = Meaning::timestamp(r),
                 10 => meaning = Meaning::integer(r),
+                14 => {
+                    meaning = Meaning::Uuid;
+                    r.skip(field.kind);
+                }
                 _ => r.skip(field.kind),
             }
         }
@@ -686,6 +707,7 @@ impl SchemaElement {
             (_, Ok(Meaning::Timestamp { unit, .. } | Meaning::Time { unit })) => unit.map(Conversion::Time),
             (_, Ok(Meaning::Unsigned32)) => Some(Conversion::Unsigned32),
             (_, Ok(Meaning::Unsigned64)) => Some(Conversion::Unsigned64),
+            (_, Ok(Meaning::Uuid)) => Some(Conversion::Uuid),
             _ => None,
         }
     }
@@ -713,6 +735,7 @@ impl SchemaElement {
             (INT64, Meaning::Timestamp { .. }) => Ok(Type::TimestampTz(Zone::utc())),
             (INT64, Meaning::Nanoseconds { .. }) => Ok(Type::TimestampTzNs(Zone::utc())),
             (FIXED_LEN_BYTE_ARRAY, Meaning::Interval) if self.len == IN_FILE as i64 => Ok(Type::Interval(IntervalKind::Parts)),
+            (FIXED_LEN_BYTE_ARRAY, Meaning::Uuid) if self.len == uuid::IN_FILE as i64 => Ok(Type::Text),
             (_, Meaning::Decimal(Decimal { digits: 39.., .. })) => Err("a decimal with more than 38 digits"),
             (_, Meaning::Decimal(Decimal { digits, scale })) if digits < 1 || !(0..=digits).contains(&scale) => Err("a decimal with an impossible number of digits"),
             (FIXED_LEN_BYTE_ARRAY, Meaning::Decimal(_)) if !(1..=i32::MAX as i64).contains(&self.len) => Err("a decimal with an impossible size"),

@@ -123,6 +123,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **What comes out of a pipe or `/dev/stdin` is read into memory as a whole,** so that a query can use it twice. More than the memory limit of a query is an error.
 - **With `union_by_name`, types that have nothing in common become text,** such as a number and a date. DuckDB picks one of them, and then fails at the first value that doesn't fit.
 - **With `union_by_name`, `BIGINT` and `DECIMAL(10, 2)` become `DECIMAL(18, 2)`,** so an integer with more than 16 digits is an error there. In DuckDB, it's `DECIMAL(21, 2)`.
+- **UUIDs in Parquet files are texts with small letters,** because there's no type for them. So `id = 'ABCD...'` with capital letters finds nothing, and in DuckDB and PostgreSQL it does.
 
 ## Waiting for Kuba
 

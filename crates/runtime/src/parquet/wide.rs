@@ -1,7 +1,8 @@
-//! Numbers that become texts, so this is a part of the reader for texts:
+//! Values that become texts, so this is a part of the reader for texts:
 //!
 //! - [Decimals](compiler::large) with more than 18 digits, unless the statistics say that all of them fit in 64 bits.
 //! - [Intervals](compiler::intervals).
+//! - [UUIDs](compiler::uuid).
 
 use super::{
     column::{join, make_plain, packed, with_length},
@@ -15,13 +16,14 @@ use crate::{
     limit::{Buffer, ReadMemory},
 };
 use compiler::{
-    ColumnType, Decoder, ROWS_PER_STEP, Text, Type,
+    ColumnType, Conversion, Decoder, ROWS_PER_STEP, Text, Type,
     intervals::{IN_FILE, LONG},
-    large,
+    large, uuid,
 };
 
 /// How much memory one of them can need.
-const LONGEST: usize = if LONG > large::LONGEST { LONG } else { large::LONGEST };
+const LONGEST: usize = uuid::LEN;
+const _: () = assert!(LONGEST >= LONG && LONGEST >= large::LONGEST);
 
 /// What a reader keeps from one page to the next, and for the next row group.
 #[derive(Default)]
@@ -38,6 +40,7 @@ pub struct WideBuffers {
 pub enum WideKind {
     Decimals(Physical),
     Intervals,
+    Uuids,
 }
 
 impl WideKind {
@@ -45,13 +48,18 @@ impl WideKind {
         match self {
             WideKind::Decimals(physical) => physical,
             WideKind::Intervals => Physical::FixedBytes(IN_FILE),
+            WideKind::Uuids => Physical::FixedBytes(uuid::IN_FILE),
         }
     }
 }
 
-/// If the values of a column are intervals.
-pub fn intervals_of(ty: Type) -> Option<WideKind> {
-    matches!(ty, Type::Interval(_)).then_some(WideKind::Intervals)
+/// If the values of a column are intervals or UUIDs.
+pub fn kind_of(ty: Type, conversion: Option<Conversion>) -> Option<WideKind> {
+    match (ty, conversion) {
+        (Type::Interval(_), _) => Some(WideKind::Intervals),
+        (_, Some(Conversion::Uuid)) => Some(WideKind::Uuids),
+        _ => None,
+    }
 }
 
 /// The numbers of a page that haven't been read yet.
@@ -95,7 +103,11 @@ impl<'a> WideNumbers<'a> {
         let mut long = long.take(all * LONGEST, memory);
         if let Physical::FixedBytes(size) = self.kind.physical() {
             let (start, bytes) = packed(&mut self.content, count, size, &mut self.stored);
-            let kernel = if let WideKind::Intervals = self.kind { Decoder::Intervals } else { Decoder::BigEndian { ty: ColumnType::Text, bytes } };
+            let kernel = match self.kind {
+                WideKind::Intervals => Decoder::Intervals,
+                WideKind::Uuids => Decoder::Uuids,
+                WideKind::Decimals(_) => Decoder::BigEndian { ty: ColumnType::Text, bytes },
+            };
             unsafe { decode(kernel)(start, all / ROWS_PER_STEP, long, to.as_mut_ptr().cast()) };
             require(!matches!(self.kind, WideKind::Intervals) || to[..count].iter().all(|interval| interval.len() > 0), "an interval is too long");
         } else {

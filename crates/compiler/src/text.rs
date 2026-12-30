@@ -34,7 +34,7 @@ mod sha512;
 mod substring;
 mod translate;
 mod trim;
-mod uuid;
+pub mod uuid;
 
 use crate::{Bounds, ColumnType, IntervalKind, Type, Zone, hash, large, lines::Converter};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};

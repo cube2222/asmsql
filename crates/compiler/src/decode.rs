@@ -3,7 +3,7 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use crate::{Arithmetic, ColumnType, Text, calendar::DAY, generate::division::rounded_down, intervals, large};
+use crate::{Arithmetic, ColumnType, Text, calendar::DAY, generate::division::rounded_down, intervals, large, uuid};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use std::array::from_fn;
 
@@ -24,6 +24,8 @@ pub enum Decoder {
     /// Months, days and milliseconds with 32 bits each, as an [interval with parts](crate::intervals). `extra` is memory for [`LONG`](crate::intervals::LONG) bytes of
     /// each value. Those that are too long are empty.
     Intervals,
+    /// [UUIDs](uuid) with 16 bytes as texts. `extra` is memory for [`LEN`](uuid::LEN) bytes of each value.
+    Uuids,
     /// The low halves of 64-bit integers. `extra` isn't used.
     Narrow,
     /// Integers with 32 bits as ones with 64. `extra` isn't used.
@@ -40,7 +42,7 @@ pub enum Decoder {
     Split { ty: ColumnType },
 }
 
-/// What a number in a file means, if that's not the same as the number in memory. Both have 64 bits, apart from [`TimeUnit::Julian`].
+/// What a value in a file means, if that's not the same as in memory. Numbers have 64 bits in both, apart from [`TimeUnit::Julian`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conversion {
     /// Microseconds since 1970, or since midnight.
@@ -49,6 +51,8 @@ pub enum Conversion {
     Unsigned32,
     /// All of it is one, for a [`Type::UInt64`](crate::Type::UInt64).
     Unsigned64,
+    /// 16 bytes that become a text, see [`uuid`].
+    Uuid,
 }
 
 /// How timestamps and times of a day are stored, if it's not as a number of microseconds.
@@ -82,7 +86,7 @@ pub struct DeltaState {
 }
 
 impl Decoder {
-    pub const COUNT: usize = 3 * (Self::OTHERS + 6);
+    pub const COUNT: usize = 3 * (Self::OTHERS + 7);
     /// The first number after those that depend on a size.
     const OTHERS: usize = (MAX_CODE_WIDTH + 1) + 65 + (MAX_DECIMAL_BYTES + 1);
 
@@ -104,10 +108,12 @@ impl Decoder {
                     Conversion::Time(unit) => unit as usize,
                     Conversion::Unsigned32 => 3,
                     Conversion::Unsigned64 => 4,
+                    Conversion::Uuid => unreachable!("these are texts"),
                 };
                 return (Self::OTHERS + 4) * 3 + number;
             }
             Decoder::Intervals => return (Self::OTHERS + 4) * 3 + 5,
+            Decoder::Uuids => return (Self::OTHERS + 4) * 3 + 6,
         };
         kind * 3 + ty as usize
     }
@@ -174,6 +180,17 @@ impl Decoder {
                     advance(f, out, size_of::<Text>());
                 });
             }
+            Decoder::Uuids => {
+                let left = f.lsl_x(groups, 3);
+                let left = f.variable(left);
+                repeat(&mut f, left, |f| {
+                    let bytes = f.ldur_q(input, 0);
+                    let result = uuid::write(f, bytes.cast(), extra);
+                    f.stp_x(result[0], result[1], out, 0);
+                    advance(f, input, uuid::IN_FILE);
+                    advance(f, out, size_of::<Text>());
+                });
+            }
             Decoder::Narrow => {
                 repeat(&mut f, groups, |f| {
                     let [a, b, c, d] = [0, 16, 32, 48].map(|at| f.ldur_q(input, at));
@@ -198,6 +215,7 @@ impl Decoder {
                     match conversion {
                         Conversion::Time(unit) => timestamps(f, unit, input, out),
                         Conversion::Unsigned32 | Conversion::Unsigned64 => unsigned(f, conversion, input, out),
+                        Conversion::Uuid => unreachable!("these are texts"),
                     }
                     advance(f, input, if conversion == Conversion::Time(TimeUnit::Julian) { 8 * 12 } else { 64 });
                     advance(f, out, 64);

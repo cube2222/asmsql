@@ -634,6 +634,8 @@ PostgreSQL has none. DataFusion can parse them, but not run them. We return the 
 | `uuid()` | - | Works | Works | Works, as text |
 | `uuidv7()` | Works | Works | - | Error |
 
+**UUIDs in Parquet files** are texts for us as well, always with small letters. So a comparison with a constant in capital letters finds nothing, while DuckDB and PostgreSQL have a type for them where that's the same UUID.
+
 - **There's no generator with a state.** A number is [calculated from the row](../crates/compiler/src/front_end/random.rs), the call and a seed for the statement. So nothing depends on which thread gets to a row first. That's only certain for rows of tables, though, and for joins and groups of these. The rows of something like `EXCEPT ALL` are numbered as they come.
 - `setseed` also counts for the other calls in its own statement, and for all statements after it.
 

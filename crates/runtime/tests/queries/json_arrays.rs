@@ -522,6 +522,90 @@ fn random_arrays() {
     }
 }
 
+/// Most items are objects with the same fields, but in any order, and some have none. `k` is always a number.
+fn random_item(random: &mut Random) -> String {
+    if random.below(12) == 0 {
+        return value(1, random);
+    }
+    let sku = match random.below(8) {
+        0 => "null".into(),
+        1 => "\"quotes \\\" and \\\\\"".into(),
+        2 => format!("\"a longer text with a number {}\"", random.below(1000)),
+        _ => format!("\"sku-{}\"", random.below(50)),
+    };
+    let n = if random.below(6) == 0 { value(2, random) } else { (random.below(300) as i64 - 100).to_string() };
+    let list = format!("[{}]", (0..random.below(4)).map(|i| format!("{{\"n\":{i},\"sku\":\"inner\"}}")).collect::<Vec<_>>().join(","));
+    let mut fields = vec![format!("\"k\":{}", random.below(100))];
+    for (field, rarely) in [(format!("\"sku\":{sku}"), 8), (format!("\"n\":{n}"), 8), (format!("\"list\":{list}"), 2), ("\"é\":{\"k\":\"not this\"}".into(), 3)] {
+        if random.below(rarely) > 0 {
+            fields.push(field);
+        }
+    }
+    fields.sort_by_key(|_| random.next());
+    format!("{{{}}}", fields.join(","))
+}
+
+/// Arrays of items, each of which is only read once, however many of its fields are needed. That's compared with DuckDB as well.
+#[test]
+fn random_items() {
+    for seed in [1, 2, 3] {
+        let mut random = Random(seed);
+        let directory = Directory::new(&format!("json-items-{seed}"));
+        let rows = if seed == 1 { 3000 } else { 300 };
+        let items = |random: &mut Random, row: usize| {
+            // Some go on in the next batch, and in the one after that.
+            let count = if row % 199 == 5 { random.below(6000) } else { random.below(6) };
+            format!("[{}]", (0..count).map(|_| random_item(random)).collect::<Vec<_>>().join(","))
+        };
+        let data = Data::of((0..rows).map(|row| {
+            let [plain, inside] = [row, row + 1].map(|row| items(&mut random, row));
+            let object = match random.below(6) {
+                0 => "{}".into(),
+                1 => "{\"items\":null}".into(),
+                _ => format!("{{\"o\":1,\"items\":{inside},\"sku\":\"outer\"}}"),
+            };
+            [(random.below(9) > 0).then_some(plain), (random.below(9) > 0).then_some(object)]
+        }).collect());
+        let mut queries = vec![];
+        for list in ["n::JSON[]", "n->'$[*]'", "(m->'items')::JSON[]", "m->'$.items[*]'"] {
+            let from = format!("FROM (SELECT id, unnest({list}) AS i FROM t)");
+            // DuckDB's cast makes a null in JSON one in SQL.
+            let item = if list.ends_with("[]") { "coalesce(i, 'null'::JSON)" } else { "i" };
+            let [least, most, n] = [(100, 0), (100, 0), (300, 100)].map(|(most, less)| random.below(most) as i64 - less);
+            queries.extend([
+                format!("SELECT id, (i->>'sku'), TRY_CAST(i->>'k' AS INT), TRY_CAST(i->>'n' AS INT) {from}"),
+                format!("SELECT id, {item}, (i->>'sku'), (i->'n') {from}"),
+                format!("SELECT count(*), count({item}), min(id) {from}"),
+                format!("SELECT (i->>'sku') AS s, count(*), sum(TRY_CAST(i->>'k' AS INT)) {from} GROUP BY s"),
+                // What isn't needed for the first condition may be calculated later.
+                format!("SELECT id, (i->>'sku'), (i->'list') {from} WHERE TRY_CAST(i->>'k' AS INT) > {least}"),
+                format!("SELECT id, (i->>'sku'), (i->>'n') {from} WHERE TRY_CAST(i->>'k' AS INT) = {least}"),
+                format!("SELECT id, {item} {from} WHERE TRY_CAST(i->>'k' AS INT) < {most} AND TRY_CAST(i->>'n' AS INT) > {n}"),
+                format!("SELECT id, (i->>'n') {from} WHERE (i->>'sku') = 'sku-7' OR (i->>'sku') IS NULL AND id % 3 = 0"),
+                // Paths that go further, and functions that don't start with a key.
+                format!("SELECT id, (i->'$.é.k'), (i->>'$.list[1].n'), (i->>'$.list[-1].sku'), 'a ' || json_type({item}), json_array_length(i, '$.list') {from}"),
+                format!("SELECT id, k, (e->>'n') FROM (SELECT id, (i->>'k') AS k, unnest(i->'$.list[*]') AS e {from})"),
+                // For long arrays, DuckDB needs too much memory for these.
+                format!("SELECT s.id, nr, (i->>'k') FROM (SELECT * FROM t WHERE id % 199 NOT IN (4, 5)) s, unnest({list}) WITH ORDINALITY AS u(i, nr) WHERE nr % 2 = 1"),
+                format!("SELECT s.id, (i->>'k'), (i->>'sku') FROM (SELECT * FROM t WHERE id % 199 NOT IN (4, 5)) s LEFT JOIN unnest({list}) AS u(i) ON true"),
+            ]);
+        }
+        for list in ["n->>'$[*].sku'", "n->'$[*].n'", "m->>'$.items[*].sku'", "m->'$.items[*].é.k'", "m->>'$.items[*].list[*].n'"] {
+            queries.extend([format!("SELECT id, unnest({list}) AS e FROM t"), format!("SELECT e, count(*), min(id) FROM (SELECT id, unnest({list}) AS e FROM t) GROUP BY e")]);
+        }
+        let expected = expected(&data.setup(&directory), &queries);
+        for (number, (name, open)) in data.tables(&directory).into_iter().enumerate() {
+            let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][(number + seed as usize) % 3];
+            let mut engine = lines::engine_with(9999, filtering);
+            let table = open(&engine);
+            engine.add("t", table);
+            for (query, expected) in queries.iter().zip(&expected) {
+                check(&format!("{query}, from {name} with {filtering:?}"), engine.query(query), expected);
+            }
+        }
+    }
+}
+
 /// Arrays that are much longer than a batch, and texts that are longer than anything else.
 #[test]
 fn large_arrays() {
@@ -533,6 +617,7 @@ fn large_arrays() {
     let numbers = (0..20_000).step_by(3).sum::<i64>() + 5;
     let one = |sql: &str| rows(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}")).1.join("; ");
     assert_eq!(one("SELECT count(*), sum((e->>'n')::INT) FROM t, unnest(j) AS u(e)"), format!("20001 {numbers}"));
+    assert_eq!(one("SELECT count(*), sum(nr), max(nr) FROM t, unnest(j) WITH ORDINALITY AS u(e, nr)"), "20001 200010001 20000");
     assert_eq!(one("SELECT sum(n) FROM (SELECT unnest((j->'$[*].n')::BIGINT[]) AS n FROM t)"), numbers.to_string());
     assert_eq!(one("SELECT len(j->'$[*]') FROM t"), "0; 20000; NULL; 1");
     assert_eq!(one("SELECT md5(json_group_array(e)::VARCHAR) = (SELECT md5(j::VARCHAR) FROM t WHERE json_array_length(j) > 1) FROM t, unnest(j) AS u(e) WHERE json_array_length(j) > 1"), "true");

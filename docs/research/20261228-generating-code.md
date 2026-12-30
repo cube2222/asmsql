@@ -369,18 +369,30 @@ What if a query compares a field with a number, but a row has something else in 
 
 Paths such as `$.items[*].price`, rows from arrays, and functions that change values. The data is a file with 600,000 events and 150 MB, in `local/experiments/json_arrays/`. All of it was measured on a Graviton5 with 8 cores while other jobs ran. (2026-12-28 and 2026-12-29)
 
-**Rows from arrays,** with `unnest(items)`, in ms:
+**Rows from arrays,** with `unnest(items)`, in ms of CPU time:
 
-| | DuckDB | Ours |
-|---|---|---|
-| Count and sum by a field of the items | 316 | 78 |
-| Count by tag | 153 | 38 |
-| Events with more than 3 items | 242 | 27 |
-| Events whose first item has some name | 253 | 23 |
+| | DuckDB | With lists | In one walk |
+|---|---|---|---|
+| Count and sum by a field of the items | 860 | 215 | 165 |
+| Count by tag | 286 | 71 | 57 |
+| Events with more than 3 items | 621 | 83 | 83 |
+| Events whose first item has some name | 670 | 64 | 63 |
 
 - **Everything becomes `unnest`.** `jsonb_to_recordset`, `JSON_TABLE` and `json_each` are subqueries over it, such as `LATERAL (SELECT i->>'a' AS a FROM unnest(t.items) AS u (i))`. (`front_end/json_table.rs`)
 - **Such a subquery has to be a part of the join.** It only calculates something for each value, so it's `unnest` itself with other columns. If its rows are made first and then joined with the ones that they came from, it takes three times as long: 201 instead of 64 ms.
-- **Reading each item several times is what's left:** finding `items` in each line takes 16 ms, a row for each item another 17, and two of its fields 17 more. There's a [plan](../workdocs/json-arrays.md) for that.
+- **An array is only read once,** however many fields of its items are needed. (`text/json/items.rs`) Before, a list of all items was made first, then a row for each of them, and then each item was searched for its fields. Without the time for reading the columns, `unnest` takes this much CPU time for 1.8 million items of 40 bytes, from a Parquet file in memory:
+
+  | | DuckDB | With lists | In one walk |
+  |---|---|---|---|
+  | The items themselves | 155 | 57 | 40 |
+  | One field | 259 | 88 | 48 |
+  | Two fields | 381 | 119 | 72 |
+  | Three fields, with a price as `DOUBLE` | 552 | 150 | 100 |
+  | A filter by the price, and another field | 320 | 109 | 67 |
+  | `unnest(items->>'$[*].sku')` | 154 | 54 | 36 |
+
+- **With a filter, there are two ways:** at first, only what the first condition needs is made together with the items, and the rest for those that are left. If more than a quarter of them need the rest, everything is made at once.
+- **An index of all places doesn't help.** [simdjson](https://arxiv.org/abs/1902.08318) first writes down where all brackets and quotes are, and only then looks at them. For up to 2 kB at a time, that took 15 instead of 16 ns for an item, but 31 instead of 30 with two fields, and 50 instead of 44 with three. The end of each array is all that the CPU can't predict, which costs 3 to 4 ns for each item. The rest is plain work, and an index is more of that.
 
 **Making JSON is putting texts together,** which generated code already does well: `json_object('a', x)` is `'{"a":' || x || '}'`. Only strings need a kernel, for their escapes.
 

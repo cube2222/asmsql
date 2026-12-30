@@ -31,7 +31,7 @@ pub use links::{CopiedLink, StoredEnd, StoredOrder};
 pub use one_side::{SideColumn, SideScan};
 pub use output::MOST_WORDS_TO_MOVE;
 pub use series::Series;
-pub use unnest::{UnnestColumn, UnnestScan};
+pub use unnest::{JsonRows, JsonWay, UnnestColumn, UnnestScan};
 use best::BestOf;
 use groups::EarlyStates;
 use sides::OfQuery;
@@ -483,19 +483,24 @@ impl Table<'_> {
     }
 }
 
-/// Paths into the same JSON only take one kernel if they are needed at the same time: by the same filter, or by nothing before all filters
-/// have run. Then a new column has the values at all of them, and each of the others only takes its own from there.
-fn share_json<'a>(mut columns: Vec<PipelineColumn>, filters: impl Iterator<Item = &'a Pipeline>) -> Vec<PipelineColumn> {
+/// The columns that each of some filters needs, also those that others are made from.
+fn needed_by<'a>(filters: impl Iterator<Item = &'a Pipeline>, columns: &[PipelineColumn]) -> Vec<BTreeSet<usize>> {
     let needed = |filter: &Pipeline| {
         let (mut all, mut next) = (BTreeSet::new(), filter.reads().into_iter().collect::<Vec<_>>());
         while let Some(column) = next.pop() {
             if all.insert(column) {
-                next.extend(columns[column].sources(&columns).into_iter().chain(columns[column].of));
+                next.extend(columns[column].sources(columns).into_iter().chain(columns[column].of));
             }
         }
         all
     };
-    let needed: Vec<BTreeSet<usize>> = filters.map(needed).collect();
+    filters.map(needed).collect()
+}
+
+/// Paths into the same JSON only take one kernel if they are needed at the same time: by the same filter, or by nothing before all filters
+/// have run. Then a new column has the values at all of them, and each of the others only takes its own from there.
+fn share_json<'a>(mut columns: Vec<PipelineColumn>, filters: impl Iterator<Item = &'a Pipeline>) -> Vec<PipelineColumn> {
+    let needed = needed_by(filters, &columns);
     // By the stored column, the function of it that they are about, and the first filter that needs them.
     let mut groups: BTreeMap<_, Vec<(usize, JsonFunction)>> = BTreeMap::new();
     for (i, column) in columns.iter().enumerate() {

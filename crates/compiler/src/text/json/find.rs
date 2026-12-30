@@ -22,7 +22,7 @@
 //!
 //! [`TEXT_SLACK`]: super::super::TEXT_SLACK
 
-use super::{Form, JsonFunction, MISSING, Shape, Step, collect::{self, Notes}, convert, parse::plain_kind, string::escaped};
+use super::{Form, JsonFunction, MISSING, Shape, Step, collect::{self, Notes}, convert, items::Output, parse::plain_kind, string::escaped};
 use crate::{
     Text, TextWork, Type,
     lines::{
@@ -70,7 +70,7 @@ pub struct Node<'a> {
     /// What it becomes, each with the number of the function.
     forms: Vec<(Form, usize)>,
     /// What to do with the values in it.
-    keys: Vec<(&'a str, Node<'a>)>,
+    pub keys: Vec<(&'a str, Node<'a>)>,
     positions: Vec<(i64, Node<'a>)>,
     all: Vec<(Shape, Node<'a>)>,
 }
@@ -120,7 +120,7 @@ pub struct Texts {
     pub strings: Var<P>,
     /// How many results each text has, and where the ones of the current text go.
     count: usize,
-    results: Var<P>,
+    pub results: Var<P>,
     /// Where the result of the current value goes.
     to: Var<P>,
     /// Where it is in the text, and where that ends.
@@ -132,6 +132,11 @@ pub struct Texts {
     place: Var<P>,
     /// If the path leads to several values, those that were found.
     pub notes: Option<Notes>,
+    /// The object around the current value, if its quotes are known. They say where a string ends.
+    pub around: Option<Level>,
+    /// If each value that's found becomes a row, where that goes. And where the latest value ends, with its quotes, if something needs to know that.
+    pub output: Option<Output>,
+    pub after: Option<Var<P>>,
 
     /// Goes on after the current value, also if there is none.
     pub missing: Label,
@@ -144,32 +149,33 @@ pub struct Texts {
 }
 
 /// What it takes to go through an object or an array. Those inside of it that have to be searched as well have one of their own.
-struct Level {
+#[derive(Clone, Copy)]
+pub struct Level {
     /// The current 64 bytes.
-    at: Var<P>,
+    pub at: Var<P>,
     /// All bits are set if the last block ended in a string, and 1 if the next byte is escaped.
     in_string: Var<X>,
     is_escaped: Var<X>,
     /// How many brackets are open.
-    depth: Var<X>,
+    pub depth: Var<X>,
     /// Where these are in the block. First everywhere, and then only outside of strings.
-    opening: Var<X>,
-    closing: Var<X>,
+    pub opening: Var<X>,
+    pub closing: Var<X>,
     quotes: Var<X>,
     /// First all commas, and then only those that could be the goal, or keys that could be.
-    others: Var<X>,
+    pub others: Var<X>,
     /// What wasn't looked at yet, and the current place.
-    places: Var<X>,
-    place: Var<P>,
+    pub places: Var<X>,
+    pub place: Var<P>,
     /// How many commas are missing, or a bit for each key that is.
-    remaining: Var<X>,
+    pub remaining: Var<X>,
     /// Whether there was a backslash since the start of the object, and where that is.
-    has_escapes: Var<X>,
-    start: Var<P>,
+    pub has_escapes: Var<X>,
+    pub start: Var<P>,
 }
 
 impl Level {
-    fn new(f: &mut Builder) -> Level {
+    pub fn new(f: &mut Builder) -> Level {
         let [in_string, is_escaped, depth, opening, closing, quotes, others, places, remaining, has_escapes]: [Var<X>; 10] = from_fn(|_| f.uninitialized());
         let [at, place, start]: [Var<P>; 3] = from_fn(|_| f.uninitialized());
         Level { at, in_string, is_escaped, depth, opening, closing, quotes, others, places, place, remaining, has_escapes, start }
@@ -178,7 +184,7 @@ impl Level {
 
 /// What to look for in an object or an array. Everything ends at the bracket that closes it.
 #[derive(Clone, Copy, PartialEq)]
-enum Goal<'a> {
+pub enum Goal<'a> {
     /// Keys with these lengths, as they are written in the text.
     Keys(&'a [usize]),
     Comma,
@@ -238,7 +244,7 @@ impl Texts {
         let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(MISSING));
         (0..count).for_each(|number| f.stp_x(zero, nowhere, results, number * size_of::<Text>()));
         let (to, ends, is_escaped, place) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
-        let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, missing: advance, unusual, in_lines, next, advance, done };
+        let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, around: None, output: None, after: None, missing: advance, unusual, in_lines, next, advance, done };
         if in_lines {
             let len = texts.f.distance(end, at);
             texts.f.branch_zero(len, advance);
@@ -246,6 +252,14 @@ impl Texts {
             texts.skip_spaces();
         }
         texts
+    }
+
+    /// For a kernel that decides itself which value comes next. `results` is where the ones of a value start, and `missing` where it goes on without any.
+    pub fn within(mut f: Builder, [work, strings, results, at, end]: [Var<P>; 5], count: usize, [missing, unusual]: [Label; 2]) -> Texts {
+        let (to, ends, is_escaped, place) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
+        // These are only for texts that come one after the other.
+        let (input, left, out) = (f.uninitialized(), f.uninitialized(), f.uninitialized());
+        Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, around: None, output: None, after: None, missing, unusual, in_lines: false, next: missing, advance: missing, done: missing }
     }
 
     pub fn into_function(self) -> Function {
@@ -337,6 +351,7 @@ impl Texts {
                 self.f.jump(self.missing);
                 return;
             }
+            _ if let Some(output) = self.output => return self.add_row(output, form),
             Form::Cast(ty) => return convert::convert(self, ty),
             Form::Whole => return convert::convert(self, Type::Int64),
             Form::Json | Form::Text => self.value(form),
@@ -376,7 +391,7 @@ impl Texts {
     }
 
     /// Goes behind the first byte of a value, if it's this bracket.
-    fn enter(&mut self, bracket: u8) {
+    pub fn enter(&mut self, bracket: u8) {
         let f = &mut self.f;
         let byte = f.ldrb(self.at, 0);
         f.branch_x_imm(byte, Cond::Ne, bracket as usize, self.missing);
@@ -388,36 +403,54 @@ impl Texts {
     fn keys(&mut self, keys: &[(&str, Node)]) {
         self.enter(b'{');
         let (done, ended, level) = (self.missing, self.f.label(), Level::new(&mut self.f));
-        let several = keys.len() > 1;
+        self.start_object(&level, keys.len());
+        self.each_key(&level, keys, ended, Some(done));
+        self.missing = done;
+        self.f.place(ended);
+        self.look_for_escaped_keys(&level, keys);
+    }
+
+    /// Before the first key of an object, of which so many are needed.
+    pub fn start_object(&mut self, level: &Level, keys: usize) {
         let f = &mut self.f;
         let zero = f.mov_x_imm(0);
         f.set(level.has_escapes, zero);
         f.set(level.start, self.at.fixed());
-        if several {
-            let all = f.constant::<X>((1 << keys.len()) - 1);
-            f.set(level.remaining, all);
-        }
+        let all = f.constant::<X>((1 << keys) - 1);
+        f.set(level.remaining, all);
+    }
+
+    /// Goes through an object, and does everything with the values of these keys. Once it has all of them, it jumps to `done`. Without that, it also goes through the rest. At the
+    /// end of the object, it jumps to `ended`. Returns where to go on after changing the [places](Level::places).
+    pub fn each_key(&mut self, level: &Level, keys: &[(&str, Node)], ended: Label, done: Option<Label>) -> Label {
+        let several = keys.len() > 1;
         // How they are usually written.
         let written: Vec<Vec<u8>> = keys.iter().map(|(key, _)| escaped(key.as_bytes())).collect();
         let mut lens: Vec<usize> = written.iter().map(|key| key.len()).collect();
         lens.sort();
         lens.dedup();
-        let next_place = self.search(&level, Goal::Keys(&lens), ended);
+        let next_place = self.search(level, Goal::Keys(&lens), ended);
+        let (outer, around) = (self.missing, self.around);
+        // In a line, nobody keeps the quotes.
+        self.around = (!self.in_lines).then_some(*level);
 
         // Where it goes on after each value.
-        let go_on = |texts: &mut Texts| {
-            if several {
-                texts.f.branch_not_zero(level.remaining, next_place);
+        let go_on = |texts: &mut Texts| match done {
+            Some(done) => {
+                if several {
+                    texts.f.branch_not_zero(level.remaining, next_place);
+                }
+                texts.f.jump(done);
             }
-            texts.f.jump(done);
+            None => texts.f.jump(next_place),
         };
         // What several values become is only there once.
         let mut shared: Vec<(Form, Label)> = vec![];
         self.f.branch_x_imm(level.depth, Cond::Ne, 1, next_place);
         for (i, ((_, node), key)) in keys.iter().zip(&written).enumerate() {
             let other = self.f.label();
-            self.compare_key(&level, key, other, next_place);
-            if several {
+            self.compare_key(level, key, other, next_place);
+            if several || done.is_none() {
                 // If a key comes twice, the first one counts.
                 let f = &mut self.f;
                 let bit = f.ubfx_x(level.remaining, BitRange { start: i as u32, len: 1 });
@@ -454,13 +487,12 @@ impl Texts {
             self.f.place(after);
             go_on(self);
         }
-        self.missing = done;
-        self.f.place(ended);
-        self.look_for_escaped_keys(&level, keys);
+        (self.missing, self.around) = (outer, around);
+        next_place
     }
 
     /// At the end of an object that doesn't have all keys, goes on if none of them can be written in another way.
-    fn look_for_escaped_keys(&mut self, level: &Level, keys: &[(&str, Node)]) {
+    pub fn look_for_escaped_keys(&mut self, level: &Level, keys: &[(&str, Node)]) {
         let f = &mut self.f;
         f.branch_zero(level.has_escapes, self.missing);
         // The only other way to write a character is with `\u`, and `\u0` if it's ASCII. A slash can also have a backslash.
@@ -879,14 +911,34 @@ impl Texts {
 
     /// If the next value comes after this one, that's where it ends.
     fn note_end(&mut self, end: Val<P>) {
-        if let Some(notes) = self.notes {
-            self.f.set(notes.end, end);
+        for after in [self.notes.map(|notes| notes.end), self.after].into_iter().flatten() {
+            self.f.set(after, end);
         }
+    }
+
+    /// Makes a row of the value that starts here. As text, null isn't one, but it still has a row.
+    pub fn add_row(&mut self, output: Output, form: Form) {
+        let is_null = self.f.label();
+        let missing = std::mem::replace(&mut self.missing, is_null);
+        let [from, to] = self.range(form);
+        let len = self.f.distance(to, from);
+        let text = text_at(&mut self.f, len, from.fixed());
+        output.add(&mut self.f, Some(text));
+        self.f.jump(missing);
+        self.f.place(is_null);
+        if form == Form::Text {
+            output.add_null(&mut self.f);
+        }
+        self.f.jump(missing);
+        self.missing = missing;
     }
 
     /// Finds the end of a string. Without its quotes, it's what it stands for, which can be a new string.
     fn string(&mut self, has_quotes: bool, [from, to]: [Var<P>; 2]) {
         let ([ended, escaped, found, done], cut_off) = (from_fn(|_| self.f.label()), self.cut_off());
+        if let Some(level) = self.around {
+            self.string_in_block(&level, has_quotes, [from, to], done);
+        }
         let f = &mut self.f;
         let inside = f.add_p_imm(self.at, 1);
         f.set(self.at, inside);
@@ -956,6 +1008,35 @@ impl Texts {
             f.set(self.strings, to.fixed());
         }
         f.place(done);
+    }
+
+    /// If the whole string is in the current block of the object around it, and there's no backslash in that object so far, finds its end without looking at any byte, and jumps
+    /// to `done`.
+    fn string_in_block(&mut self, level: &Level, has_quotes: bool, [from, to]: [Var<P>; 2], done: Label) {
+        let f = &mut self.f;
+        let elsewhere = f.label();
+        let place = f.distance(self.at, level.at);
+        f.branch_x_imm(place, Cond::AboveEq, BLOCK - 1, elsewhere);
+        f.branch_not_zero(level.has_escapes, elsewhere);
+        let quotes = f.lsr_x_by(level.quotes, place);
+        let quotes = f.lsr_x(quotes, 1);
+        let quotes = f.variable(quotes);
+        f.branch_zero(quotes, elsewhere);
+        let len = f.trailing_zeros_x(quotes);
+        let inside = f.add_p_imm(self.at, 1);
+        let end = f.add_p(inside, len);
+        // If the text isn't JSON, it can end before that.
+        let left = f.distance(self.end, end);
+        f.branch_x_imm(left, Cond::Le, 0, elsewhere);
+        if !has_quotes {
+            f.set(from, inside);
+        }
+        let after = f.add_p_imm(end, has_quotes as usize);
+        f.set(to, after);
+        let after = f.add_p_imm(end, 1);
+        self.note_end(after);
+        self.f.jump(done);
+        self.f.place(elsewhere);
     }
 
     /// How many values the array that starts here has, or 0 if it's something else.

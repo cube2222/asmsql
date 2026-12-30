@@ -115,6 +115,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
   - `listagg(a)` has nothing between the values, as in Oracle, Snowflake and Redshift. DuckDB has a comma.
   - `date_format` takes MySQL's formats. Those of Spark, such as `yyyy-MM`, are an error.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
+- **Rows of many files on S3 come in the order in which the files arrive,** so without an `ORDER BY`, it can change from run to run. Before, it was the order of the names, but that was never promised.
+- **If the first file has a `SMALLINT` and a later one an `INTEGER`,** the column is a `SMALLINT`, and larger values are an error, as in DuckDB. Before, it became an `INTEGER`.
+- **A query over many files with a `LIMIT 1` for a rare row can take longer than before,** 301 instead of 220 ms for 10,000 files, because files are requested in steps. With 100,000 files, it's faster.
 
 ## Waiting for Kuba
 

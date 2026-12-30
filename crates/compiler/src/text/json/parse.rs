@@ -123,13 +123,19 @@ pub fn values_at<'a>(all: &'a [u8], value: &'a [u8], path: &[Step]) -> Vec<&'a [
     values
 }
 
+/// The value that comes first in a text, and what comes after it.
+pub fn first_value(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let value = value_at(text, &[])?;
+    Some((value, &text[value.as_ptr_range().end.addr() - text.as_ptr().addr()..]))
+}
+
 /// The values in one that has this shape, and in an object, the key of each one. Without its quotes, but as it's written.
 pub fn parts(value: &[u8], shape: Shape) -> Vec<(Option<&[u8]>, &[u8])> {
     if shape.starts_with(value[0]) { (Parser { text: value, at: 0 }).parts().unwrap_or_default() } else { vec![] }
 }
 
 /// The text of the value at a path. `None` if there's none.
-fn value_at<'a>(text: &'a [u8], path: &[Step]) -> Option<&'a [u8]> {
+pub fn value_at<'a>(text: &'a [u8], path: &[Step]) -> Option<&'a [u8]> {
     let mut parser = Parser { text, at: 0 };
     for step in path {
         match step {

@@ -3,11 +3,11 @@
 use backend::{Function, Kernel, Pool};
 use compiler::{
     JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
-    json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, path},
+    json_values::{Form, Found, InLine, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
     lists::{Item, list_of},
     run_text,
 };
-use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::null_mut};
+use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::{null, null_mut}};
 
 struct Random(u64);
 
@@ -539,6 +539,145 @@ fn records() {
         }
     }
     assert!(found > 5000, "{found}");
+}
+
+/// Rows for the values of arrays, with any functions of them, and any number of rows at once.
+#[test]
+fn rows_of_arrays() {
+    let mut random = Random(16);
+    let (mut found, mut errors) = (0, 0);
+    for round in 0..1500 {
+        let is_damaged = round % 4 == 3;
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| {
+            let mut parts = vec![];
+            for _ in 0..random.pick(&[0, 1, 3, 3, 40]) {
+                parts.push(node(random.pick(&[0, 1, 1, 1, 3]), round % 3 == 0, &mut random));
+            }
+            let separators: Vec<String> = parts.iter().map(|part| format!("{}{}{}", space(&mut random), part.text, space(&mut random))).collect();
+            let text = format!("[{}]", if parts.is_empty() { space(&mut random).to_string() } else { separators.join(",") });
+            Node { plain: Some(text.clone()), text, values: Values::Array(parts) }
+        }).collect();
+        let strings: Vec<Vec<u8>> = nodes.iter().map(|node| {
+            let text = match random.below(if round % 5 == 0 { 10 } else { 40 }) {
+                0 => "null".into(),
+                1 => String::new(),
+                2 if round % 10 == 0 => random.pick(&["5", "{\"a\": 1}", "\"[1]\""]).into(),
+                _ => format!("{}{}{}", space(&mut random), node.text, space(&mut random)),
+            };
+            if is_damaged { damage(text.as_bytes(), &mut random) } else { text.into_bytes() }
+        }).collect();
+        let all: Vec<&Node> = nodes.iter().flat_map(|node| node.parts(Shape::Array)).map(|(_, value)| value).collect();
+        let key = |random: &mut Random| {
+            let objects: Vec<&str> = if all.is_empty() { vec![] } else { all[random.below(all.len())].parts(Shape::Object).into_iter().filter_map(|(key, _)| key).collect() };
+            Step::Key(if objects.is_empty() || random.below(5) == 0 { random.pick(&KEYS) } else { random.pick(&objects) }.into())
+        };
+        let items = if random.below(3) == 0 {
+            JsonItems::Found { keys: (0..random.below(3)).map(|_| key(&mut random)).collect(), form: random.pick(&[Form::Json, Form::Text]) }
+        } else {
+            let count = random.pick(&[0, 1, 1, 2, 3, 7]);
+            let functions: Vec<JsonFunction> = (0..count).map(|_| {
+                let others = if random.below(4) == 0 && !all.is_empty() { some_path(&nodes, &mut random) } else { vec![] };
+                JsonFunction { path: [key(&mut random)].into_iter().chain(others).collect(), form: random.pick(&FORMS) }
+            }).collect();
+            JsonItems::All { with_items: functions.is_empty() || random.below(2) == 0, functions: functions.into() }
+        };
+        let most = random.pick(&[1, 2, 7, 64, 500]);
+        let results = [false, true].map(|interpreted| if interpreted && round % 5 > 0 { None } else { Some(rows_of(&items, &strings, most, interpreted, &mut random)) });
+        if let [Some(compiled), Some(interpreted)] = &results {
+            assert!(is_damaged || compiled == interpreted, "{items:?} is different if it's interpreted");
+        }
+        if is_damaged {
+            continue;
+        }
+        // What's expected of each value, one after the other.
+        let (mut expected, mut error, mut is_ambiguous) = (vec![], None, false);
+        for (row, string) in strings.iter().enumerate() {
+            match (JsonFunction { path: [].into(), form: Form::Is(Shape::Array) }).apply(string) {
+                Found::Wrong(wrong) => {
+                    error = Some(wrong);
+                    break;
+                }
+                Found::Nothing => continue,
+                _ => {}
+            }
+            for (_, value) in nodes[row].parts(Shape::Array) {
+                let text = value.text.as_bytes();
+                let keys = |path: &[Step]| {
+                    let mut node = Some(value);
+                    path.iter().any(|step| {
+                        let is_ambiguous = node.is_some_and(|node| node.is_ambiguous(step));
+                        node = node.and_then(|node| node.get(step));
+                        is_ambiguous
+                    })
+                };
+                match &items {
+                    JsonItems::All { functions, with_items } => {
+                        is_ambiguous |= functions.iter().any(|function| keys(&function.path));
+                        expected.push((row, with_items.then(|| Found::Text(text.to_vec())), functions.iter().map(|function| function.apply(text)).collect()));
+                    }
+                    JsonItems::Found { keys: path, form } => {
+                        is_ambiguous |= keys(path);
+                        if (JsonFunction { path: path.clone(), form: Form::Json }).apply(text) != Found::Nothing {
+                            expected.push((row, Some(JsonFunction { path: path.clone(), form: *form }.apply(text)), vec![]));
+                        }
+                    }
+                }
+            }
+        }
+        if !is_ambiguous {
+            found += expected.len();
+            errors += error.is_some() as usize;
+            let expected = error.map_or(Ok(expected), Err);
+            assert_eq!(results[0].as_ref().unwrap(), &expected, "{items:?} of {}", strings.iter().map(|string| String::from_utf8_lossy(string)).collect::<Vec<_>>().join("\n"));
+        }
+    }
+    assert!(found > 20_000 && errors > 10, "{found} and {errors}");
+}
+
+/// The row of each value, the value if it's needed, and what the functions make of it.
+type ItemRow = (usize, Option<Found>, Vec<Found>);
+
+fn rows_of(items: &JsonItems, strings: &[Vec<u8>], most: usize, interpreted: bool, random: &mut Random) -> Result<Vec<ItemRow>, Vec<u8>> {
+    let code = items::kernel(items);
+    let kernel = Kernel::new(&code.allocate(Pool::ALL));
+    let views = Views::new(strings, random);
+    let (functions, with_items) = if let JsonItems::All { functions, with_items } = items { (&functions[..], *with_items) } else { (&[][..], true) };
+    let of_items = JsonFunction { path: [].into(), form: if let JsonItems::Found { form, .. } = items { *form } else { Form::Json } };
+    let (mut parents, mut values, mut records) = (vec![0u32; most], vec![Text::default(); if with_items { most } else { 0 }], vec![Text::default(); most * functions.len()]);
+    let mut memory = vec![0xa5u8; items.strings(strings.iter().map(Vec::len).sum(), most)];
+    let mut state = ItemsState {
+        texts: views.views.as_ptr(), rows: strings.len(), row: 0, at: null(), most, parents: parents.as_mut_ptr(), items: values.as_mut_ptr(), records: records.as_mut_ptr(), has_nulls: 0,
+        work: TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() },
+    };
+    let mut rows = vec![];
+    loop {
+        (state.work.strings, state.has_nulls) = (memory.as_mut_ptr(), 0);
+        let count = if interpreted {
+            let ranges = [views.ranges(), items.memory(), vec![range(&parents), range(&values), range(&records), range(&memory), range(std::slice::from_ref(&state))]].concat();
+            thread_local!(static INTERPRETED: std::cell::RefCell<Option<(Function, Vec<Range<usize>>)>> = const { std::cell::RefCell::new(None) });
+            INTERPRETED.set(Some((items::kernel(items), ranges)));
+            unsafe extern "C" fn interpret(state: *mut ItemsState) -> usize {
+                INTERPRETED.with_borrow(|code| {
+                    let (code, ranges) = code.as_ref().unwrap();
+                    unsafe { code.interpret(&[state as u64], ranges) as usize }
+                })
+            }
+            unsafe { items::run(items, true, interpret, &mut state)? }
+        } else {
+            unsafe { items::run(items, true, kernel.function::<ItemsFn>(), &mut state)? }
+        };
+        assert!(state.work.strings as usize <= range(&memory).end);
+        let texts = views.memory.iter().map(|memory| range(&memory[..memory.len() - TEXT_SLACK]));
+        let reader = Reader { memory: texts.chain([range(&memory)]).collect() };
+        for number in 0..count {
+            let item = with_items.then(|| reader.found(&of_items, values[number]));
+            assert!(item != Some(Found::Nothing) || state.has_nulls != 0);
+            rows.push((parents[number] as usize, item, functions.iter().zip(&records[number * functions.len()..]).map(|(function, result)| reader.found(function, *result)).collect()));
+        }
+        if count < most {
+            return Ok(rows);
+        }
+    }
 }
 
 /// If all results are new strings that are nearly as long as the texts, there's hardly any memory left for something else.

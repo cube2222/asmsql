@@ -11,7 +11,7 @@
 //! The front end makes a query for each subquery that can't be merged into the one around it. What happens with them after that is up to the
 //! [`Planner`](crate::Planner).
 
-use crate::{Bounds, Column, Estimate, Expr, ExprKind, Facts, Plan, Type, unnest::MonthStep};
+use crate::{Bounds, Column, Estimate, Expr, ExprKind, Facts, Plan, Type, json_values::items::JsonArray, unnest::MonthStep};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
@@ -321,6 +321,19 @@ impl Unnested {
     pub fn below(&self) -> Side {
         let columns = self.side.columns.iter().chain(&self.lists).cloned().collect();
         Side { columns, ..self.side.clone() }
+    }
+
+    /// The same for reading them. If the values come right from [an array in JSON](Unnested::json), that's one more column. A scan only reads that or the list.
+    pub fn to_read(&self) -> Side {
+        let mut below = self.below();
+        below.columns.extend(self.json().map(|array| array.json));
+        below
+    }
+
+    /// The array in JSON that the only list is made from, if it is.
+    pub fn json(&self) -> Option<JsonArray> {
+        let [list] = &self.lists[..] else { return None };
+        if self.added == Added::Lists && !self.is_padded() { JsonArray::of(list) } else { None }
     }
 
     /// Whether some rows have null in place of a value that isn't there.

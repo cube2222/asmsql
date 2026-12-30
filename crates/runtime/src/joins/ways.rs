@@ -85,8 +85,9 @@ impl Measured {
 /// What all threads know.
 pub struct Choice {
     options: GroupsFirst,
-    /// About how many there are.
+    /// About how many there are, and how many groups they can have at most.
     rows: f64,
+    most_groups: f64,
     state: Mutex<State>,
 }
 
@@ -155,8 +156,8 @@ impl Taken {
 
 impl Choice {
     /// `rows` is about how many there are.
-    pub fn new(options: GroupsFirst, rows: usize) -> Self {
-        Choice { options, rows: rows as f64, state: Mutex::default() }
+    pub fn new(options: GroupsFirst, rows: usize, most_groups: usize) -> Self {
+        Choice { options, rows: rows as f64, most_groups: most_groups as f64, state: Mutex::default() }
     }
 
     fn next(&self) -> Turn {
@@ -211,7 +212,8 @@ impl Choice {
             // Later, there are fewer groups for each row than after such a short time.
             Turn { is_trial: true, .. } => {
                 let (groups, all_rows) = (taken.groups as f64, self.rows.max(rows));
-                let all = expected_groups(groups, rows, all_rows);
+                // If each of these few rows has a group of its own, that says nothing about the others. But there's a limit.
+                let all = expected_groups(groups, rows, all_rows).min(self.most_groups);
                 (state.after, state.share, state.expects_partitions) = (taken.after.as_secs_f64() / groups.max(1.0), all / all_rows, all > taken.capacity as f64);
                 (state.adding, state.since_trial) = (Measured::default(), Taken::default());
                 state.adding.add(taken.time.as_secs_f64() / rows);
@@ -489,5 +491,32 @@ impl<S: Sink> Sink for Option<S> {
 
 /// Everything about the way with groups that a join has to keep while it runs.
 pub fn early<'a>(stage: &'a EarlyStage, options: &'a crate::Options, memory: &'a crate::limit::QueryMemory, stop: &'a Stop, rows: usize) -> Early<'a> {
-    Early { groups: EarlyGroups::new(stage, options, memory, stop), choice: Choice::new(options.joins.groups_first, rows) }
+    Early { groups: EarlyGroups::new(stage, options, memory, stop), choice: Choice::new(options.joins.groups_first, rows, stage.most_groups) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All rows of a trial can have a group of their own although there are few groups in total. Then it's up to how many there can be.
+    #[test]
+    fn a_trial_with_only_new_groups() {
+        // Looking up a group takes 2 µs, and a row in the usual way 130 ns.
+        let last_way = |most_groups: usize| {
+            let choice = Choice::new(GroupsFirst::Adaptive, 10_000_000, most_groups);
+            let turns = (0..10 * TURNS_THAT_COUNT).map(|_| {
+                let turn = choice.next();
+                let rows = turn.batches * BATCH;
+                let nanos = |rows: usize, each: u64| Duration::from_nanos(rows as u64 * each);
+                let new = if turn.is_trial { rows } else { rows / 200 };
+                let taken = Taken { batches: turn.batches, rows, time: nanos(rows, if turn.is_early { 60 } else { 130 }), ..Taken::default() };
+                choice.finished(&turn, &if turn.is_early { Taken { groups: new, new, after: nanos(new, 2000), capacity: usize::MAX, ..taken } } else { taken });
+                (turn.is_early, turn.is_trial)
+            });
+            let turns: Vec<(bool, bool)> = turns.collect();
+            assert!(turns.contains(&(true, true)));
+            turns[turns.len() - 1].0
+        };
+        assert_eq!([54_000, usize::MAX].map(last_way), [true, false]);
+    }
 }

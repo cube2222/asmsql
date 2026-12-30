@@ -9,7 +9,7 @@ What papers say about compiling queries, what we measured, and what we tried and
 **Generating machine code without LLVM saves compile time, and costs little speed:**
 
 - **Umbra on x86:** its own backend compiled TPC-H's queries 108 times faster than LLVM with `-O3`, and they ran 1.2 times slower. ([Kersten et al. 2021](https://doi.org/10.1007/s00778-020-00643-4), table 3)
-- **Umbra on ARM:** compiling often takes 1 to 5 ms, and 2.1 times as long on the M1's efficiency cores. ([Gruber et al. 2023](papers/bringing-compiling-databases-to-risc-architectures.pdf), section 5)
+- **Umbra on ARM:** compiling often takes 1 to 5 ms, and 2.1 times as long on the M1's efficiency cores. ([Gruber et al. 2023](https://www.vldb.org/pvldb/vol16/p1222-gruber.pdf), section 5)
 - **TPDE,** a newer framework, does everything in a single pass. On ARM, all of TPC-DS took it 0.067 s to compile, and optimizing LLVM 7.3 s. The queries ran 13% longer. ([Schwarz et al. 2025](https://arxiv.org/abs/2505.22610), section 7.2)
 
 **A simple register allocator is enough for queries.** Keeping values in registers was Umbra's most important optimization, with 32% less execution time. A better allocator (linear scan) only gained 1% more. (Kersten et al., section 5.5) That's not true for all code: ordinary programs from TPDE took 1.8 times as long as with LLVM's `-O1`. (Schwarz et al., section 5.2.3)
@@ -19,7 +19,7 @@ What papers say about compiling queries, what we measured, and what we tried and
 - **A general IR hides useful instructions.** Umbra's has no multiply-add, so its ARM backend has to search for the pattern. Ours consists of ARM64 instructions.
 - **Memory ordering that's too strong is expensive.** With acquire and release for all loads and stores, TPC-H's Q1 took 188 instead of 79 ms on an M1.
 
-**Why we don't use callbacks.** In [LB2](papers/how-to-architect-a-query-compiler-revisited.pdf), operators call each other, and code comes out in a single pass. But that hides the loops of a pipeline in which function calls which. Ours are plain data, so they can be printed, changed, and run by a slow interpreter in tests.
+**Why we don't use callbacks.** In [LB2](https://doi.org/10.1145/3183713.3196893), operators call each other, and code comes out in a single pass. But that hides the loops of a pipeline in which function calls which. Ours are plain data, so they can be printed, changed, and run by a slow interpreter in tests.
 
 ## Where the time goes
 

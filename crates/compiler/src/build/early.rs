@@ -117,7 +117,7 @@ impl Joins {
         if keys.is_empty() || keys.len() > MOST_KEYS || keys.iter().any(|key| facts.columns[*key].ty.is_text()) {
             return None;
         }
-        let EarlyGroups { ways, grouping, rows: of_rows, columns, width } = groups::early(&mut rows, &facts, &keys, &states, &own, columns, self.hashing).ok()?;
+        let EarlyGroups { ways, grouping, rows: of_rows, columns, width } = groups::early(&mut rows, &facts, &keys, &states, &own, columns, self.hashing.of_groups_before()).ok()?;
         // Rows without a match can be skipped in both ways.
         let Scan { conditions, text_conditions, about_texts, key_conditions, text_key_conditions, .. } = &direct.scan;
         let scan = Scan { conditions: conditions.clone(), text_conditions: text_conditions.clone(), about_texts: about_texts.clone(), key_conditions: key_conditions.clone(), text_key_conditions: text_key_conditions.clone(), ..rows.scan() };

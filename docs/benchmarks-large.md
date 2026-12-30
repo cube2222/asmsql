@@ -22,6 +22,8 @@ How fast we are on a machine with 32 cores, compared with DuckDB, DataFusion and
 
 These aren't official results of TPC.
 
+The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results, because they don't comply with all of the TPC's rules.
+
 ## Results
 
 **We're faster than all three others in 273 of 277 queries,** and 2.1x as fast as the fastest of them on average. In TPC-H, TPC-DS and the Join Order Benchmark, that's every query.

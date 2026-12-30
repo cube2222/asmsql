@@ -80,6 +80,16 @@ impl<'a> Reservation<'a> {
         Ok(())
     }
 
+    /// Takes a part of it. Unlike [`QueryMemory::reserve`], no other thread notices, so that's faster.
+    pub fn split(&mut self, bytes: usize) -> Reservation<'a> {
+        self.bytes = self.bytes.checked_sub(bytes).expect("it has so much");
+        Reservation { memory: self.memory, bytes }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Gives back a part of it, if it's more than this.
     pub fn shrink_to(&mut self, bytes: usize) {
         let less = self.bytes.saturating_sub(bytes);

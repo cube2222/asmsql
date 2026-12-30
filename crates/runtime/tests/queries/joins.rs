@@ -1443,6 +1443,22 @@ fn groups_first_with_many_rows_and_keys() {
     }
 }
 
+/// Groups come in the order of their hashes. If the ones after the join had the same hashes, each of them would have to pass more and more of the others in their table, and this would take
+/// minutes instead of a fraction of a second.
+#[test]
+fn groups_first_by_the_same_key() {
+    const KEYS: i64 = 1_500_000;
+    let joins = JoinOptions { groups_first: GroupsFirst::Always, ..Default::default() };
+    let mut engine = Engine::new(Options { threads: 1, joins, groups: GroupOptions { table_size: 1 << 30, ..Default::default() }, ..Default::default() });
+    let column = |rows: i64| MemoryColumn::int64(&(0..rows).map(|row| row * 7919 % KEYS).collect::<Vec<_>>());
+    engine.add("keys", MemoryTable::new(vec![("k".into(), column(KEYS))]));
+    engine.add("many", MemoryTable::new(vec![("k".into(), column(3 * KEYS))]));
+    let start = Instant::now();
+    let result = engine.query("SELECT count(*), sum(n) FROM (SELECT keys.k, count(*) AS n FROM many JOIN keys ON keys.k = many.k GROUP BY keys.k)").unwrap();
+    assert_eq!(rows(&result), [[Some(KEYS as i128), Some(3 * KEYS as i128)]]);
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
 /// The statistics of a single table say that these fit, but rows can be there several times after a join.
 #[test]
 fn copies_count_for_sums() {

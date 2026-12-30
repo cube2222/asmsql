@@ -16,7 +16,7 @@ Whenever you do a major rearchitecture of the codebase (layout, code architectur
 
 Our goal is to surpass the state of the art, not just to research it and adhere to it. So for everything we design, first find out what the best engines and papers do, and why. Then look for what we can do better. This should include (though not be limited to) considering adaptive approaches: decide while a query runs from live statistics, try alternatives on a small part of the data, and change course if something else is faster. But don't stay limited to that and try other ways to surpass the sota too. We also compile code for exactly what a query needs, and can afford much more implementation work than others. Plans should say where we go further than others, and measurements should show whether it worked.
 
-There's also some relevant papers in ./docs/research/papers, though don't overfocus on them. They're more as "relevant stuff" but my goal is that with our agent-first approach we can improve on their results a lot.
+There's also some relevant papers linked in ./docs/references.md, though don't overfocus on them. They're more as "relevant stuff" but my goal is that with our agent-first approach we can improve on their results a lot.
 
 As part of the project, make sure to write idiomatic and reasonably well-structured code. Use tests, esp. end-to-end or integration tests (they give me the most trust).
 

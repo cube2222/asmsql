@@ -8,7 +8,7 @@ use super::{
     lanes::{Active, Calculator, Known, Lanes},
     pack,
 };
-use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash, Hashing};
+use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash, GroupHashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, P, Q, S4, Val, Var, X};
 use std::{
     array::from_fn,
@@ -706,7 +706,7 @@ impl Generator<'_> {
     }
 
     /// The same as [`hash::hash`].
-    fn hash(&mut self, of: &[(Group, ColumnType)], Hashing { seed, mask }: Hashing) -> Val<S4> {
+    fn hash(&mut self, of: &[(Group, ColumnType)], GroupHashing { seed, mask }: GroupHashing) -> Val<S4> {
         let mut words = vec![];
         for (group, ty) in of {
             let mut calculator = self.calculator();

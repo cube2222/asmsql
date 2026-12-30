@@ -41,7 +41,7 @@ pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{Conversion, DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
 pub use optimizer::extremes::{ExtremeColumn, OverExtremes};
-pub use hash::{Hashing, seed_for_file};
+pub use hash::{GroupHashing, Hashing, seed_for_file};
 pub use chance::random_bits;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;

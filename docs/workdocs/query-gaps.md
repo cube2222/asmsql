@@ -22,6 +22,19 @@ Each group is merged on its own, in this order:
 
 Not in here: macros and `SHOW TABLES`, because nothing stays between two calls of `sqlasm`.
 
+## Smaller ones, found on 2026-12-30
+
+They came up while over 400 statements were tried for the [page about features](../features.md). They can go into any of the commits above.
+
+- **A named pipe is read as an empty file, without an error.** With `mkfifo p.csv` and 5 rows in it, `count(*)` is 0. The same goes for a link to `/dev/stdin`. The agent for files does this one.
+- **A Parquet column with UUIDs can't be read,** so `SELECT *` and `DESCRIBE` fail for the whole file. It could be text, as `uuid()` returns. Also for the agent for files.
+- `asmsql --help` and `--version` print nothing.
+- A file that doesn't exist gives "there is no table `missing.csv`".
+- `a && b` and `a @> b` for lists, which `sql-semantics.md` lists, but which don't work. `list_has_any` and `list_has_all` do.
+- Functions: `format`, `printf`, `isnan`, `make_interval`, `list_where`, `array_union`, `array_except`, `strip_accents`, `jaro_winkler_similarity`, `sha1`. Only those that at least two of the others have, or that are easy.
+- `hex(255)` is `ff`, and `FF` in DuckDB. Check what the others do.
+- Parquet with LZ4 or Brotli is rare, and has no plan.
+
 ## Rules
 
 - Where the others disagree, PostgreSQL, DuckDB and DataFusion are checked, and the choice goes to [choices to review](choices-to-review.md). If all three agree, we do the same.

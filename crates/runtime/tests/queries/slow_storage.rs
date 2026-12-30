@@ -14,8 +14,8 @@ use std::{
 };
 
 const ROWS: usize = 200_000;
-/// Two for the footer, and one for each column and row group.
-const READS: usize = 2 + 2 * ROWS.div_ceil(2048);
+/// One for the footer, and one for each column and row group.
+const READS: usize = 1 + 2 * ROWS.div_ceil(2048);
 /// Enough for a few morsels at once, out of about 1 MB.
 const LITTLE_MEMORY: usize = 200_000;
 
@@ -64,6 +64,7 @@ impl Storage for Shared {
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let size = self.0.bytes.len();
+        let len = len.min(size);
         let read = self.read_one((size - len) as u64..size as u64, vec![0; len]);
         Box::pin(async move { Ok(End { size: size as u64, bytes: read.await? }) })
     }
@@ -805,10 +806,10 @@ fn samples_can_be_cancelled() {
     });
     assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
     wait_until("dropping the reads", || files.iter().all(|file| file.0.reads.load(SeqCst) == 0));
-    // Two are for the footer, and the others are for the samples. Nobody waited for all of them.
+    // One is for the footer, and the others are for the samples. Nobody waited for all of them.
     for file in files {
         let (started, finished) = (file.0.started.load(SeqCst), file.0.finished.load(SeqCst));
-        assert!(finished < started && started <= 2 + 2 * 16, "{finished} of {started} reads");
+        assert!(finished < started && started <= 1 + 2 * 16, "{finished} of {started} reads");
     }
 }
 
@@ -829,7 +830,7 @@ fn a_limit_stops_reading_joined_tables() {
 #[test]
 fn joins_can_be_cancelled_and_fail() {
     const SQL: &str = "SELECT s, sum(v) FROM t JOIN small USING (a) GROUP BY s";
-    // The small table has two reads for its footer and four for its columns.
+    // The small table has one read for its footer and four for its columns.
     for (file, reads) in [(1, 3), (0, 10)] {
         let (engine, files) = setup_joins(Duration::from_millis(50), Fails::Never);
         let cancel = Cancel::new();
@@ -893,7 +894,7 @@ fn small_tables_are_read_at_the_same_time() {
         assert_eq!(rows_of_one(&query.join().unwrap()), 50);
     });
 
-    for (limit, fails) in [("0", Fails::Never), ("50", Fails::Read(3))] {
+    for (limit, fails) in [("0", Fails::Never), ("50", Fails::Read(2))] {
         let (engine, files) = with_small_tables([0, 2000, 2000], fails, 3, AtOnce::Small);
         let start = Instant::now();
         let result = engine.query(&SQL.replace("LIMIT_OF_FIRST", limit)).map(|result| rows_of_one(&result)).map_err(|error| error.to_string());

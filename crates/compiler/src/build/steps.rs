@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}, Hashing};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}, GroupHashing};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -247,7 +247,7 @@ impl Steps {
                 let [high, low] = [1, 2].map(|start| {
                     let first = (self.constant(start, Type::Int32), ColumnType::Int32);
                     let of = [first].into_iter().chain(of.iter().copied()).collect();
-                    self.add_bounded(Bounds::new(0, u32::MAX as i64), |out| Step::Hash { out, of, hashing: Hashing { seed: 0, mask: u32::MAX } })
+                    self.add_bounded(Bounds::new(0, u32::MAX as i64), |out| Step::Hash { out, of, hashing: GroupHashing { seed: 0, mask: u32::MAX } })
                 });
                 // The result is stored as a number that's 2^63 smaller.
                 let (first, shift) = (self.constant(1 << 31, Type::Int64), self.constant(1 << 32, Type::Int64));

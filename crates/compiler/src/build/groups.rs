@@ -46,7 +46,7 @@ use super::{
     states::{Extreme, Kept, Key, LARGEST_KNOWN, NULLS_IN_TAG, Numbered, State, Stored, size_for, states},
     steps::Steps,
 };
-use crate::{Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Rank, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}, Hashing};
+use crate::{Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Error, Expr, ExprKind, Facts, FieldType, Grouped, Grouping, Input, KeySet, Loop, Merge, Next, Output, OutputColumn, OverTable, Pipeline, Rank, Result, RowsToSort, RunningGroups, SortKey, SortedGroups, Step, TextFunction, TextOfRows, Type, Value, Ways, plan::{collected, with_sorted_texts}, GroupHashing, Hashing};
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
@@ -60,13 +60,13 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
     let (mut from_table, mut ends): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
     for query in queries {
         let is_first = levels.is_empty();
-        let added = Level::add(query, &facts, &mut levels)?;
+        let added = Level::add(query, &facts, hashing, &mut levels)?;
         if !added.values.is_empty() && !is_first {
             return Err(Error::Unsupported("sorted values of groups, in the same query".into()));
         }
         for SortedValue { value, kind, from, parts, to } in added.values {
             let level = &levels[to];
-            let then = |left: &mut Table| level.over_table(left, Some(&parts), hashing);
+            let then = |left: &mut Table| level.over_table(left, Some(&parts));
             sorted.push((to, match (kind, from) {
                 (Sorted::Ranks { ranks, is_distinct }, _) => output::ranks(&level.query.keys, &value, &ranks, is_distinct, &facts, table, then),
                 (Sorted::Text(of), None) => output::concat(&level.query.keys, &of, &facts, table, then),
@@ -100,7 +100,7 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
     order.sort_by_key(|number| stages[*number]);
     let place = |number: usize| order.iter().position(|other| *other == number).expect("all of them are there");
 
-    let scan: Vec<Ways<OverTable>> = from_table.iter().map(|number| levels[*number].over(table, None, early, hashing)).collect();
+    let scan: Vec<Ways<OverTable>> = from_table.iter().map(|number| levels[*number].over(table, None, early)).collect();
     // Not if there's something to count or to filter, or if a row could fail that isn't looked at then.
     let row_can_fail = scan.iter().any(|ways| ways.aggregate.all.can_fail()) || table.can_fail() || table.filter_can_fail();
     let any_is_right = levels.len() == 1 && ends.len() == 1 && levels[0].stored.states.is_empty() && levels[0].query.having.is_none() && ending.sort.is_empty();
@@ -130,7 +130,7 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
             && levels[number].next.iter().all(|edge| edge.parts.as_ref().is_some_and(|parts| parts.values.is_empty()))
             && through_sorting.iter().all(|(from, _)| *from != number),
         // Groups of these groups are like any others.
-        ..levels[number].grouping(&levels, &place, hashing, running.filter(|_| from_table.contains(&number)))
+        ..levels[number].grouping(&levels, &place, running.filter(|_| from_table.contains(&number)))
     });
     let groupings = groupings.collect();
     let sorted = sorted.into_iter().map(|(to, sorted)| {
@@ -166,7 +166,7 @@ impl EarlyStates {
 /// `None` if that's not possible.
 pub fn needed_states(queries: &[Query], facts: &Facts) -> Option<Vec<State>> {
     let mut levels = vec![];
-    let added = Level::add(queries.first()?.clone(), facts, &mut levels).ok()?;
+    let added = Level::add(queries.first()?.clone(), facts, Hashing::default(), &mut levels).ok()?;
     let mut states: Vec<State> = vec![];
     for state in added.first.iter().flat_map(|number| levels[*number].stored.states.iter()).map(|kept| kept.state.clone()) {
         // The addresses of texts are only right for as long as the batch is there.
@@ -232,8 +232,8 @@ pub fn early(table: &mut Table, facts: &Facts, columns: &[usize], states: &[Stat
         }
     }
     let stored = Stored::grouped(&query.keys, kept, facts, &[State::Rows])?;
-    let level = Level { query, facts: facts.clone(), stored, view: None, is_part: true, is_only_about_values: false, next: vec![] };
-    let ways = level.over_table(table, None, hashing);
+    let level = Level { query, facts: facts.clone(), stored, hashing: hashing.of_grouping(0), view: None, is_part: true, is_only_about_values: false, next: vec![] };
+    let ways = level.over_table(table, None);
 
     let mut steps = Steps::default();
     let mut groups = Groups::new(&mut steps, level.complete());
@@ -261,7 +261,7 @@ pub fn early(table: &mut Table, facts: &Facts, columns: &[usize], states: &[Stat
     let width = cells.len();
     steps.push(Step::Output { cells });
     let rows = Pipeline { layout: level.stored.layout.clone(), loops: vec![steps.build(Input::Slots)], ..Pipeline::default() };
-    let grouping = Grouping { passes_on: true, ..level.grouping(&[], &|number| number, hashing, None) };
+    let grouping = Grouping { passes_on: true, ..level.grouping(&[], &|number| number, None) };
     Ok(EarlyGroups { ways, grouping, rows, columns: places, width })
 }
 
@@ -271,6 +271,8 @@ pub struct Level {
     /// About its input.
     facts: Facts,
     stored: Stored,
+    /// No other one has the same.
+    hashing: GroupHashing,
     /// If the query has several sets of keys, and this is the grouping for one of them.
     view: Option<View>,
     /// Whether its groups are only parts of those of the query.
@@ -473,7 +475,7 @@ struct Added {
 impl Level {
     /// Adds the grouping of a query, or one for each of its sets of keys, and what comes before that: groupings for its distinct values. The
     /// values for its medians are up to the caller. The facts are about its rows.
-    fn add(query: Query, facts: &Facts, levels: &mut Vec<Level>) -> Result<Added> {
+    fn add(query: Query, facts: &Facts, hashing: Hashing, levels: &mut Vec<Level>) -> Result<Added> {
         // Groups can count exactly.
         let exact: Vec<Aggregate> = query.aggregates.into_iter().map(Aggregate::exact).collect();
         let query = Query { aggregates: with_sorted_texts(&exact, &query.sets), ..query };
@@ -528,7 +530,7 @@ impl Level {
                     Some(from) => levels[parts[from][number]].add_parts_of(new),
                     None => first.push(new),
                 }
-                levels.push(Level { query, facts: facts.clone(), stored, view: None, is_part: true, is_only_about_values: number > 0, next: vec![] });
+                levels.push(Level { query, facts: facts.clone(), stored, hashing: hashing.of_grouping(new), view: None, is_part: true, is_only_about_values: number > 0, next: vec![] });
                 own.push(new);
             }
             // The groups of these are sorted once they are complete. If nothing else does it, the first ones also have everything that is plain.
@@ -548,7 +550,7 @@ impl Level {
                     Some(from) => levels[parts[from][distinct.len() + number]].add_parts_of(new),
                     None => first.push(new),
                 }
-                levels.push(Level { query, facts: facts.clone(), stored, view: None, is_part: true, is_only_about_values: false, next: vec![] });
+                levels.push(Level { query, facts: facts.clone(), stored, hashing: hashing.of_grouping(new), view: None, is_part: true, is_only_about_values: false, next: vec![] });
                 own.push(new);
             }
             parts.push(own);
@@ -601,7 +603,7 @@ impl Level {
                 let parts = Parts { names: parts.names.into_iter().map(Expr::ordered).collect(), ..parts };
                 sorted.push(SortedValue { value: of.clone(), kind: kind.clone(), from, parts, to: new });
             }
-            levels.push(Level { query: own, facts: all.clone(), stored, view, is_part: false, is_only_about_values: false, next: vec![] });
+            levels.push(Level { query: own, facts: all.clone(), stored, hashing: hashing.of_grouping(new), view, is_part: false, is_only_about_values: false, next: vec![] });
             ends.extend(repeat_n(new, node.copies));
         }
         Ok(Added { first, values: sorted, ends, facts: of_groups })
@@ -621,15 +623,15 @@ impl Level {
     }
 
     /// Adds the rows of a table. They can also be parts of groups.
-    fn over_table(&self, table: &mut Table, parts: Option<&Parts>, hashing: Hashing) -> Ways<OverTable> {
-        self.over(table, parts, None, hashing)
+    fn over_table(&self, table: &mut Table, parts: Option<&Parts>) -> Ways<OverTable> {
+        self.over(table, parts, None)
     }
 
-    fn over(&self, table: &mut Table, parts: Option<&Parts>, early: Option<&EarlyStates>, hashing: Hashing) -> Ways<OverTable> {
+    fn over(&self, table: &mut Table, parts: Option<&Parts>, early: Option<&EarlyStates>) -> Ways<OverTable> {
         self.ways(|way| {
             table.over_table(&self.stored.layout, |table| {
                 let input = Input::Buffer { filtered: table.is_filtered() };
-                let mut builder = Builder { source: &mut Rows { table, parts, early }, facts: &self.facts, stored: &self.stored, hashing };
+                let mut builder = Builder { source: &mut Rows { table, parts, early }, facts: &self.facts, stored: &self.stored, hashing: self.hashing };
                 let mut loops = vec![builder.hashes()];
                 let mut steps = Steps::default();
                 let hash = steps.add(Step::BufferedHash);
@@ -679,7 +681,7 @@ impl Level {
     }
 
     /// Makes its pipelines. `place` says where another level is among all groupings.
-    fn grouping(&self, levels: &[Level], place: &dyn Fn(usize) -> usize, hashing: Hashing, running: Option<RunningKey>) -> Grouping {
+    fn grouping(&self, levels: &[Level], place: &dyn Fn(usize) -> usize, running: Option<RunningKey>) -> Grouping {
         let pipeline = |steps: Steps, input| Pipeline { layout: self.stored.layout.clone(), loops: vec![steps.build(input)], ..Pipeline::default() };
         let to_next = |Edge { to, parts }: &Edge| {
             let (next, parts, complete) = (&levels[*to], parts.as_ref(), self.complete());
@@ -690,7 +692,7 @@ impl Level {
             if parts.is_none() && (complete.having().is_some_and(|having| having.needs_table()) || next.needs_table()) {
                 let facts = complete.facts();
                 let mut table = Table::new(&facts, complete.having());
-                let ways = next.over_table(&mut table, None, hashing);
+                let ways = next.over_table(&mut table, None);
                 let (rows, table) = output::group_table(complete, table, ways);
                 return Next::Table(rows, Box::new(table));
             }
@@ -699,15 +701,15 @@ impl Level {
                 // Whether a group passes only matters for the query.
                 let groups = if parts.is_some() { Groups::new(&mut steps, Complete { view: None, ..complete }) } else { Groups::passing(&mut steps, complete) };
                 let source = &mut CompleteGroups { level: self, parts, groups };
-                let mut builder = Builder { source, facts: &next.facts, stored: &next.stored, hashing };
+                let mut builder = Builder { source, facts: &next.facts, stored: &next.stored, hashing: next.hashing };
                 let hash = builder.hash_of_row(&mut steps);
                 builder.row(&mut steps, hash, way);
                 Pipeline { next: Some(next.stored.layout.clone()), ..pipeline(steps, Input::Slots) }
             }))
         };
         Grouping {
-            partition_groups: pipeline(self.stored.partition_groups(&self.facts, hashing), Input::Groups),
-            merge: pipeline(self.stored.merge(&self.facts, hashing), Input::Groups),
+            partition_groups: pipeline(self.stored.partition_groups(&self.facts, self.hashing), Input::Groups),
+            merge: pipeline(self.stored.merge(&self.facts, self.hashing), Input::Groups),
             next: self.next.iter().map(|edge| (place(edge.to), to_next(edge))).collect(),
             texts: self.stored.states.iter().filter_map(|kept| if let State::Texts { separator, .. } = &kept.state { Some((kept.fields.start, separator.clone())) } else { None }).collect(),
             stage: 0,
@@ -880,7 +882,7 @@ impl Source for CompleteGroups<'_> {
 
 /// Adds the steps that calculate what's kept of a single row.
 pub fn states_of_row(steps: &mut Steps, source: &mut impl Source, facts: &Facts, stored: &Stored) -> Vec<Value> {
-    Builder { source, facts, stored, hashing: Hashing::default() }.states_of_row(steps)
+    Builder { source, facts, stored, hashing: GroupHashing::default() }.states_of_row(steps)
 }
 
 /// Makes the steps that add the rows of a source to a grouping.
@@ -888,7 +890,7 @@ struct Builder<'a, S> {
     source: &'a mut S,
     facts: &'a Facts,
     stored: &'a Stored,
-    hashing: Hashing,
+    hashing: GroupHashing,
 }
 
 impl Builder<'_, Rows<'_, '_>> {
@@ -1132,7 +1134,7 @@ impl Stored {
         }
     }
 
-    fn partition_groups(&self, facts: &Facts, hashing: Hashing) -> Steps {
+    fn partition_groups(&self, facts: &Facts, hashing: GroupHashing) -> Steps {
         let mut steps = Steps::default();
         let fields = fields(&mut steps, 0..self.layout.fields.len());
         let hash = self.hash_of_group(&mut steps, &fields, facts, hashing);
@@ -1140,7 +1142,7 @@ impl Stored {
         steps
     }
 
-    fn merge(&self, facts: &Facts, hashing: Hashing) -> Steps {
+    fn merge(&self, facts: &Facts, hashing: GroupHashing) -> Steps {
         let mut steps = Steps::default();
         let keys = fields(&mut steps, 0..self.layout.keys);
         let hash = self.hash_of_group(&mut steps, &keys, facts, hashing);
@@ -1170,7 +1172,7 @@ impl Stored {
     }
 
     /// The hash of the current group, given its key fields.
-    fn hash_of_group(&self, steps: &mut Steps, key: &[Value], facts: &Facts, hashing: Hashing) -> Value {
+    fn hash_of_group(&self, steps: &mut Steps, key: &[Value], facts: &Facts, hashing: GroupHashing) -> Value {
         if let Some(field) = self.hash {
             return key[field];
         }
@@ -1183,7 +1185,7 @@ impl Stored {
 }
 
 /// Without any keys, there's only one group, and any hash is right.
-fn hash(steps: &mut Steps, of: Vec<(Value, ColumnType)>, hashing: Hashing) -> Value {
+fn hash(steps: &mut Steps, of: Vec<(Value, ColumnType)>, hashing: GroupHashing) -> Value {
     if of.is_empty() { steps.constant(0, Type::Int32) } else { steps.add(|out| Step::Hash { out, of, hashing }) }
 }
 

@@ -4,6 +4,8 @@ How fast we are, compared with DuckDB 2.0.1, DataFusion 56.0.0, and OctoSQL 0.13
 
 **Measured on** 2026-12-27, on a Graviton5 with 4 cores and 16 GB of memory (`m9g.xlarge`), with nothing else running. All programs are compiled for this CPU. Times are the best of 9 runs in ms (3 for OctoSQL). "Speedup" always compares with the best of the others, and averages are geometric. DuckDB and DataFusion only print whole milliseconds, so very short queries are less certain.
 
+The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results, because they don't comply with all of the TPC's rules.
+
 ## In short
 
 **We're faster in 702 of 714 queries,** about the same in 5, and [slower in 7](#where-were-slower). On average, it's 2.6x.
@@ -74,7 +76,7 @@ On 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), wh
 
 ## On other machines
 
-- **On a MacBook Air with an M4,** we were 2.4x as fast on average on 2026-12-28, over 418 queries: [benchmarks-m4.md](benchmarks-m4.md).
+- **On a MacBook Air with an M4,** we were 2.4x as fast on average on 2026-12-30, over 418 queries: [benchmarks-m4.md](benchmarks-m4.md).
 - **With 32 cores and up to 100 times as much data,** and with ClickHouse as well: [benchmarks-large.md](benchmarks-large.md).
 
 For these groups, the M4 was last measured on 2026-12-23 and 24, compared with the better of the other two:

@@ -52,7 +52,7 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 
 Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is the gold standard. If all three agree, we do the same. If not, we pick the more reasonable one, or something of our own. More details are in the [note on semantics](sql-semantics.md).
 
-Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BLOB`, `BIT` and `UNION`, `MATCH_RECOGNIZE`, full-text search, maps, XML and Excel files.
+Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BLOB`, `BIT` and `UNION`, `MATCH_RECOGNIZE`, full-text search, geographic functions, XML and Excel files.
 
 ### Numbers
 

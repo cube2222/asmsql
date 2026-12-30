@@ -46,6 +46,8 @@ block   ├───────── a ─────────┼───
 - **It works for everything:** small files, pages, and a single huge block. And there's only one table that has to stay in the L1 cache.
 - The first design searched for the start of other blocks, as for several threads. That was a third slower for large files, and no help for small ones, which only have one to three blocks.
 
+**A part can overtake the ones after it,** and then it's the first at the end of the input. All of them decode the same number of tokens, but these can have between 3 and 48 bits. Usually, a fast part falls into step with the next one and gets as slow. But a prepared file can prevent that: there are patterns of 48 bits that are one token from their start on, and 8 from nearly everywhere else, forever. So before each call of the kernel, every part has to have enough input for all tokens. The first version only looked at the last part, and read behind the input. Now the tests have such a file, and memory that can't be accessed around all buffers.
+
 GPUs decode JPEG images [like that](https://arxiv.org/abs/2111.09219). We haven't found anybody who does it for gzip, or within a single thread.
 
 **3. Several threads start at blocks that they search for,** because the codes of a block have to be known. If a place only looks like a start, that's noticed: whoever decodes the part before it has to end exactly there. Otherwise, it's decoded again.

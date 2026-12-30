@@ -398,11 +398,12 @@ impl Round<'_> {
         let mut active = self.count;
         let mut wanted = (part / bits_in_token + OVERLAP) as usize;
         while active > 0 {
-            // The last one is the first for which there isn't enough input.
-            while active > 1 && self.limit.saturating_sub(self.state.at[active - 1]) < TOKEN_BITS {
-                active -= 1;
+            // Tokens can be much longer in one part than in another, so any of them can be the first at the end of the input. It's then behind all places where others started after it.
+            if let Some(part) = (0..active).find(|part| self.left(*part) < TOKEN_BITS) {
+                (active, self.count) = (part, part + 1);
+                continue;
             }
-            let fits = (self.limit.saturating_sub(self.state.at[active - 1]) / TOKEN_BITS) as usize;
+            let fits = (0..active).map(|part| self.left(part) / TOKEN_BITS).min().expect("there's at least one") as usize;
             // Some have to be left for joining them.
             let room = (self.tokens.len() - *self.used).saturating_sub(RESERVE) / active;
             let rounds = wanted.min(fits).min(room);
@@ -425,6 +426,11 @@ impl Round<'_> {
         }
     }
 
+    /// How many bits a part can still read.
+    fn left(&self, part: usize) -> u64 {
+        self.limit.saturating_sub(self.state.at[part])
+    }
+
     /// How many tokens a part has.
     fn count_of(&self, part: usize) -> usize {
         self.chunks.iter().filter(|chunk| chunk.parts > part).map(|chunk| chunk.count).sum()
@@ -433,7 +439,8 @@ impl Round<'_> {
     /// Decodes up to so many tokens for each of the first parts, and returns how many it was.
     fn run(&mut self, parts: usize, rounds: usize) -> usize {
         let first = *self.used;
-        assert!(first + parts * rounds <= self.tokens.len());
+        // The kernel doesn't check that.
+        assert!(first + parts * rounds <= self.tokens.len() && (0..parts).all(|part| rounds as u64 * TOKEN_BITS <= self.left(part)));
         let left = unsafe { deflate_decoder(parts)(&mut self.state, self.tokens.as_mut_ptr().add(first), rounds) } as usize;
         let count = rounds - left;
         self.chunks.push(Chunk { first, parts, count });

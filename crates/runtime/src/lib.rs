@@ -22,6 +22,10 @@ mod find;
 mod first;
 mod group_table;
 mod groups;
+#[cfg(test)]
+#[path = "../tests/broken/guard.rs"]
+#[allow(dead_code)]
+mod guard;
 mod growing;
 mod joins;
 mod kernels;
@@ -76,6 +80,10 @@ pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: guard::Guard = guard::Guard;
 
 use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;

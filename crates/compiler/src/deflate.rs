@@ -104,10 +104,7 @@ impl Token {
     /// Whether the kernel couldn't decode it. If it's the end of a block, how many bits that takes.
     pub fn missing(self) -> Option<Missing> {
         if self.0 >> MISSING_SYMBOL.start & 1 == 1 {
-            return Some(match END_BITS.of(self.0) {
-                0 => Missing::Broken,
-                bits => Missing::End { bits: bits as u32 },
-            });
+            return Some(if self.0 & field(IS_END, 1) != 0 { Missing::End { bits: END_BITS.of(self.0) as u32 } } else { Missing::Broken });
         }
         // Without a copy, it doesn't need one.
         (self.0 >> MISSING_DISTANCE.start & 1 == 1).then_some(Missing::Broken)
@@ -125,6 +122,7 @@ pub enum Missing {
 const SECOND_START: BitRange = BitRange { start: 18, len: 13 };
 const SECOND_BITS: BitRange = BitRange { start: 31, len: 4 };
 const END_BITS: BitRange = BitRange { start: 35, len: 4 };
+const IS_END: BitRange = BitRange { start: 39, len: 1 };
 
 /// The same for a distance.
 const SECOND_DISTANCE_START: BitRange = BitRange { start: 0, len: 10 };
@@ -164,7 +162,7 @@ impl Symbol {
 
     pub const fn end() -> Symbol {
         // The number of bits comes with the code.
-        Symbol(field(MISSING_SYMBOL, 1))
+        Symbol(field(MISSING_SYMBOL, 1) | field(IS_END, 1))
     }
 
     /// Where a second table is, whose entries are selected by this many of the bits after the first ones.
@@ -174,7 +172,13 @@ impl Symbol {
 
     /// The same with a code of this many bits.
     pub const fn with_code(self, bits: u32) -> Symbol {
-        if self.is_missing() { Symbol(self.0 | field(END_BITS, bits as u64)) } else { Symbol(self.0 + (bits as u64) + ((bits as u64) << 8)) }
+        if !self.is_missing() {
+            Symbol(self.0 + (bits as u64) + ((bits as u64) << 8))
+        } else if self.0 & field(IS_END, 1) != 0 {
+            Symbol(self.0 | field(END_BITS, bits as u64))
+        } else {
+            self
+        }
     }
 
     pub const fn is_missing(self) -> bool {

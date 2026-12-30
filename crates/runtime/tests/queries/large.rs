@@ -251,8 +251,8 @@ fn too_much_code() {
         format!("SELECT count(*) FROM t WHERE {}", chain(30_000, " OR ", |i| format!("x * {i} = y"))),
         format!("SELECT count(*) FROM t WHERE {}", chain(20_000, " AND ", |i| format!("x * y <> {i}"))),
         format!("SELECT {} FROM t", chain(30_000, " OR ", |i| format!("x * {i} = y"))),
-        columns(2500),
         columns(5000),
+        columns(7500),
     ] {
         let error = engine.query(&sql).err().map(|error| error.to_string());
         assert_eq!(error.as_deref(), Some("not supported: so many columns, conditions or calculations at once. The code for them would get too large"), "{sql:.200}");
@@ -303,12 +303,17 @@ fn cell(is_mixed: bool, column: usize, row: usize) -> String {
     }
 }
 
+/// Whether two cells are the same, apart from the last digits of floats.
+fn is_nearly(a: &str, b: &str) -> bool {
+    a == b || matches!([a, b].map(str::parse::<f64>), [Ok(a), Ok(b)] if (a - b).abs() <= 1e-9 * a.abs())
+}
+
 /// Files with very many columns are common. Every step has to work for them, and not only reading them.
 #[test]
 fn thousands_of_columns() {
     let directory = Directory::new("many-columns");
     let engine = engine();
-    for (columns, is_mixed, rows) in [(33, false, 300), (100, true, 100), (150, false, 5000), (300, true, 100), (2000, false, 40), (2000, true, 40)] {
+    for (columns, is_mixed, rows) in [(33, false, 300), (200, true, 100), (150, false, 5000), (300, true, 100), (2000, false, 40), (2000, true, 40)] {
         let file = directory.0.join(format!("{columns}-{is_mixed}.csv"));
         let line = |cells: &dyn Fn(usize) -> String| (0..columns).map(cells).collect::<Vec<_>>().join(",") + "\n";
         std::fs::write(&file, (0..rows).fold(line(&|column| format!("c{column}")), |all, row| all + &line(&|column| cell(is_mixed, column, row)))).unwrap();
@@ -321,7 +326,9 @@ fn thousands_of_columns() {
         let summary = query(&format!("SUMMARIZE {table}"));
         assert_eq!(summary.len(), columns);
         for column in [0, 1, 6, columns / 2, columns - 1] {
-            assert_eq!([summary[column].clone()], query(&format!("SUMMARIZE SELECT c{column} FROM {table}"))[..], "column {column} of {columns}");
+            // The last digits of averages can be others.
+            let alone = query(&format!("SUMMARIZE SELECT c{column} FROM {table}")).swap_remove(0);
+            assert!(summary[column].iter().zip(&alone).all(|(a, b)| is_nearly(a, b)), "column {column} of {columns}: {:?} and {alone:?}", summary[column]);
         }
         // A row for each value.
         let cells: Vec<(usize, usize, String)> = (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column, cell(is_mixed, column, row)))).collect();
@@ -338,7 +345,7 @@ fn thousands_of_columns() {
         assert_eq!(listed, [[cells.len(), there.len(), expected[1]].map(|number| number.to_string())]);
         let calculated = query(&format!("SELECT count(value), sum(length(value)) FROM (SELECT unnest([{}]) AS value FROM {of_columns})", as_texts(" || '100'")));
         assert_eq!(calculated, [[there.len(), expected[1] + 3 * there.len()].map(|number| number.to_string())]);
-        if columns != 100 {
+        if columns != 200 {
             continue;
         }
         // All rows are different, and each of these needs every column.
@@ -348,7 +355,7 @@ fn thousands_of_columns() {
             format!("SELECT sum(n) FROM (SELECT *, count(*) AS n FROM {table} GROUP BY ALL)"),
             format!("SELECT count(*) FROM (SELECT * FROM {table} UNION SELECT * FROM {table})"),
             format!("SELECT count(*) FROM (SELECT * FROM {table} EXCEPT SELECT * FROM {table} WHERE false)"),
-            format!("SELECT count(*) FROM {table} a JOIN {table} b USING (c0, c1, c2) WHERE a.c99 IS NOT DISTINCT FROM b.c99"),
+            format!("SELECT count(*) FROM {table} a JOIN {table} b USING (c0, c1, c2) WHERE a.c199 IS NOT DISTINCT FROM b.c199"),
             format!("SELECT count(DISTINCT to_json(t)) FROM {table} t"),
             format!("SELECT count(*) FROM (SELECT *, row_number() OVER (PARTITION BY c0 ORDER BY c1, c2) FROM {table} ORDER BY ALL)"),
             format!("COPY {table} TO '{0}'; SELECT count(*) FROM (SELECT DISTINCT * FROM '{0}')", out("parquet")),

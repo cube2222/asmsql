@@ -156,7 +156,7 @@ impl Converter {
         }
     }
 
-    /// The memory that the kernels read apart from what they get as arguments, and from the tables of [zones](Zone::memory).
+    /// The memory that the kernels read apart from what they get as arguments, and from the [tables of zones](crate::memory_of).
     pub fn memory() -> Vec<Range<usize>> {
         [&numbers::memory()[..], &[dates::memory(), constants()]].concat()
     }

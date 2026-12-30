@@ -76,7 +76,7 @@ impl Planner<'_> {
                 return None;
             }
             // They are calculated for periods without a minute as well.
-            if [&found.start, &found.end].into_iter().flatten().any(|time| periods.can_fail(&own(time))) {
+            if [&found.start, &found.end].into_iter().flatten().any(|time| own(time).can_fail(&|number| periods.of(number))) {
                 return None;
             }
             let about_length = |plan: Plan, types: [Type; 2]| Attempt { reader: number, place: Place::Length, plan, columns: vec![0, 1], types: types.to_vec(), most: None };

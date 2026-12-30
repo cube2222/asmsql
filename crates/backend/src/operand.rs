@@ -442,6 +442,6 @@ places! {
     Label, "L{}", 1, to_label, label;
     /// A constant stored after the code. Its bits are the distance in instructions.
     Literal, "C{}", 1, to_literal, literal;
-    /// 16 bytes of the stack frame. Its bits are its number.
-    Slot, "{}", 16, slot, slot;
+    /// 8 bytes of the stack frame. Its bits are its number. A vector takes two of them, and the first one has an even number.
+    Slot, "{}", 8, slot, slot;
 }

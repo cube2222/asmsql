@@ -153,7 +153,7 @@ impl Stored {
         let ordered: Vec<Expr> = keys.iter().map(|key| key.clone().ordered()).collect();
         let (stored, derived) = derive(&ordered);
         let derived = derived.into_iter().zip(keys).map(|(key, of)| if of.ty.is_float() { key.from_float_order(of.ty) } else { key }).collect();
-        let nullable = stored.iter().filter(|key| facts.bounds(key).nullable).count();
+        let nullable = stored.iter().filter(|key| key.bounds_in(facts).nullable).count();
         let mut types = vec![];
         let hash = stored.iter().any(|key| key.ty.is_text()).then(|| {
             types.push((FieldType::Unsigned32, Merge::Same));
@@ -167,7 +167,7 @@ impl Stored {
         let tags = first..types.len();
         let mut add = |expr: Expr| {
             let field = types.len();
-            let ty = if expr.ty.is_text() { &[FieldType::Int64; 2][..] } else { &[FieldType::from(facts.stored(&expr))] };
+            let ty = if expr.ty.is_text() { &[FieldType::Int64; 2][..] } else { &[FieldType::from(expr.stored_in(facts))] };
             types.extend(ty.iter().map(|ty| (*ty, Merge::Same)));
             Key { expr, field }
         };
@@ -290,7 +290,7 @@ impl State {
             State::Different(_) => vec![(FieldType::Int64, Merge::Same)],
             State::Bits { is_xor, .. } => vec![(FieldType::Int64, if *is_xor { Merge::Xor } else { Merge::Or })],
             State::Extreme { value, largest } => {
-                let is_small = Extreme::new(facts.bounds(value), *largest).distance <= u32::MAX as u64;
+                let is_small = Extreme::new(value.bounds_in(facts), *largest).distance <= u32::MAX as u64;
                 vec![(unsigned(is_small), Merge::Max)]
             }
             State::ExtremeText { largest, .. } => [Merge::Text { largest: *largest }, Merge::Rest, Merge::Rest].map(|merge| (FieldType::Int64, merge)).to_vec(),
@@ -354,7 +354,7 @@ impl State {
 
     /// The number of rows where the expression isn't null.
     pub fn count(expr: &Expr, facts: &Facts) -> State {
-        if !facts.bounds(expr).nullable {
+        if !expr.bounds_in(facts).nullable {
             return State::Rows;
         }
         // It can also be null for another reason than its columns.
@@ -365,7 +365,7 @@ impl State {
             return State::Values(vec![without_constants(expr).for_presence()]);
         }
         // Several expressions over the same columns can share it, and it can't fail.
-        let mut nullable: Vec<Expr> = expr.columns().into_iter().filter(|column| facts.bounds(column).nullable).cloned().collect();
+        let mut nullable: Vec<Expr> = expr.columns().into_iter().filter(|column| column.bounds_in(facts).nullable).cloned().collect();
         nullable.sort_by_key(Expr::column_numbers);
         State::Values(nullable.iter().map(Expr::for_presence).collect())
     }
@@ -411,7 +411,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {
             let (value, largest) = (&value.clone().ordered(), matches!(aggregate, Aggregate::Max(_)));
-            let needs_count = query.can_be_empty(value, facts) && !Extreme::new(facts.bounds(value), largest).is_beyond;
+            let needs_count = query.can_be_empty(value, facts) && !Extreme::new(value.bounds_in(facts), largest).is_beyond;
             let mut states = vec![];
             states.extend(needs_count.then(|| State::count(value, facts)));
             states.push(State::Extreme { value: value.clone(), largest });
@@ -466,7 +466,7 @@ impl Centered {
         if expr.ty.is_float() || !has_few_rows(facts) {
             return None;
         }
-        let Bounds { min, max, .. } = facts.bounds(expr);
+        let Bounds { min, max, .. } = expr.bounds_in(facts);
         let is_small = |by: i64| min as i128 - by as i128 >= -LARGEST as i128 && max as i128 - by as i128 <= LARGEST as i128;
         let middle = ((min as i128 + max as i128) >> 1) as i64;
         let by = [0, middle].into_iter().find(|by| is_small(*by))?;
@@ -491,7 +491,7 @@ impl Sum {
         if expr.can_lose_infinity(&|number| facts.of(number)) {
             return Sum { value: expr.clone(), factor: 1, offset: 0 };
         }
-        if !facts.can_fail(expr) && let Some(sum) = Sum::linear(expr).filter(|sum| sum.fits(facts)) {
+        if !expr.can_fail(&|number| facts.of(number)) && let Some(sum) = Sum::linear(expr).filter(|sum| sum.fits(facts)) {
             return sum;
         }
         // Adding constants at the end is exact, so this can't fail anymore. With more rows, the product of the
@@ -526,7 +526,7 @@ impl Sum {
     /// All values that the result can have, also for only some of the rows. Unlike the expression itself, it can be
     /// beyond what the type's limits allow for each row, because the offset is only added at the end.
     pub fn bounds(&self, facts: &Facts) -> Exact {
-        let Bounds { min, max, .. } = facts.bounds(&self.value);
+        let Bounds { min, max, .. } = self.value.bounds_in(facts);
         let ends = [min, max].map(|value| (value as i128 * self.factor as i128 + self.offset) * facts.most_rows as i128);
         Exact { min: ends[0].min(ends[1]).min(0), max: ends[0].max(ends[1]).max(0) }
     }
@@ -535,14 +535,14 @@ impl Sum {
     pub fn fits(&self, facts: &Facts) -> bool {
         let rows = Bounds::new(0, facts.most_rows as i64);
         let times = |a: Bounds, b: Bounds| Some(Arithmetic::Multiply.range(a, b)).filter(|exact| exact.fits(Bounds::ANY)).map(|exact| exact.within(Bounds::ANY));
-        let sum = times(facts.bounds(&self.value), rows).and_then(|sum| times(sum, Bounds::constant(self.factor)));
+        let sum = times(self.value.bounds_in(facts), rows).and_then(|sum| times(sum, Bounds::constant(self.factor)));
         let offsets = i64::try_from(self.offset).ok().and_then(|offset| times(rows, Bounds::constant(offset)));
         sum.zip(offsets).is_some_and(|(sum, offsets)| Arithmetic::Add.range(sum, offsets).fits(Bounds::ANY))
     }
 
     /// The state with the sum of `value`, if it's needed.
     pub fn state(&self, facts: &Facts) -> Option<State> {
-        let fits = facts.sum_bounds(&self.value).fits(Bounds::ANY);
+        let fits = self.value.sum_in(facts).fits(Bounds::ANY);
         (self.factor != 0).then(|| if fits { State::Sum(self.value.clone()) } else { State::Halves(self.value.clone()) })
     }
 }

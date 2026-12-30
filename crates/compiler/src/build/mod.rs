@@ -28,7 +28,7 @@ pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, S
 pub(crate) use links::{End, without_offset};
 pub use states::{LARGEST_KNOWN, size_for};
 pub use links::{CopiedLink, StoredEnd, StoredOrder};
-pub use one_side::{SideColumn, SideScan};
+pub use one_side::{SideColumn, SideScan, facts_of_sides};
 pub use output::MOST_WORDS_TO_MOVE;
 pub use series::Series;
 pub use unnest::{JsonRows, JsonWay, UnnestColumn, UnnestScan};
@@ -210,7 +210,7 @@ fn numbers(value: Expr) -> Vec<Expr> {
 impl Query {
     /// Whether a group can have no values at all.
     fn can_be_empty(&self, expr: &Expr, facts: &Facts) -> bool {
-        self.keys.is_empty() || facts.bounds(expr).nullable
+        self.keys.is_empty() || expr.bounds_in(facts).nullable
     }
 
     /// Whether a group can have no row that counts.
@@ -394,7 +394,7 @@ impl Table<'_> {
         let own = self.of_query.as_ref().map_or_else(|| expr.simplified(&known), |query| query.own(expr).simplified(&known));
         let value = steps.expression(&own, &mut |steps, input| self.input(steps, input, input.bounds(&|number| self.bounds[number])));
         // Whatever comes after this is the same for all tables, so it has to work for the values of all of them.
-        match self.of_query.as_ref().map(|query| query.facts.bounds(expr)) {
+        match self.of_query.as_ref().map(|query| expr.bounds_in(&query.facts)) {
             Some(bounds) if steps.bounds(value) != bounds => steps.add_bounded(bounds, |out| Step::Assume { out, value }),
             _ => value,
         }
@@ -461,7 +461,7 @@ impl Table<'_> {
 
     /// Of the value that [`Self::expression`] calculates.
     fn bounds(&self, expr: &Expr) -> Bounds {
-        self.of_query.as_ref().map_or_else(|| self.own_bounds(expr), |query| query.facts.bounds(expr))
+        self.of_query.as_ref().map_or_else(|| self.own_bounds(expr), |query| expr.bounds_in(&query.facts))
     }
 
     /// Of something about the columns of this table, in rows that pass the filter.

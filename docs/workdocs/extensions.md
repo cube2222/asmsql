@@ -14,63 +14,107 @@ fn main() {
 
 Embedding is the same, with `Engine::new(options).with(...)`. The normal binary is such a `main`, and nothing else.
 
-## The three parts
+## How it's put together
 
-An extension is a name with a list of sources and file formats. Later, functions can follow.
+An extension is a name with a list of sources and file formats. Later, functions can follow. What an extension uses is in the crate `extension`:
 
-### A source has tables
-
-```rust
-trait Source {
-    /// `postgres://...` in `FROM` or `ATTACH`, and functions such as `postgres_query(...)`.
-    fn names(&self) -> &[Name];
-    async fn open(&self, name: &Parsed, with: &Services) -> Result<Arc<dyn Table>>;
-}
-
-trait Table {
-    fn schema(&self) -> Schema;                       // names, types, and what's known about the values
-    fn traits(&self) -> Traits;                       // is it slow to start, can it be read twice, has it changed
-    fn takes(&self, wanted: &Wanted) -> Taken;        // see below
-    fn scan(&self, taken: Taken) -> Result<Arc<dyn TableScan>>;
-}
-
-trait TableScan {
-    /// Pieces of work, each with what has to be fetched for it. More can come while others are read already.
-    fn parts(&self) -> BoxStream<Part>;
-    /// One thread goes through a part, and passes on batches.
-    fn run(&self, part: Part, data: Fetched, worker: &mut Worker, sink: &mut dyn Sink) -> Result<()>;
-}
+```
+backend ← extension ← kernels ← compiler ← runtime ← cli
+                         ↑                            |
+                         └─────── parquet, lines ←────┘   (only `main` names these two)
 ```
 
-**`takes` is a negotiation.** The planner asks for each thing on its own: columns, each condition, a limit, an order, and a list of keys from another table. The source says yes, "only roughly" (as with row groups that are skipped), or no. The planner does the rest. So a source can start with nothing but columns.
+- **`extension`** has the traits, and the plain types that they need: types, time zones, conditions, what's known about columns, files, fetching, and batches.
+- **`kernels`** has generated code that several parts need: Snappy, zstd and gzip for Parquet and `COPY`, and reading numbers and dates for CSV, JSON and `CAST`.
+- Functions about expressions stay in `compiler`, because extensions don't have to know our expressions.
 
-**It's asked again while the query runs.** Once a joined table is finished, the planner knows its 500 keys, and can ask for only those. Most others have to decide that before they start. Trino waits for the keys, but passes on at most 256.
-
-### A file format only knows one file
+### A file format only knows its files
 
 ```rust
 trait FileFormat {
-    fn endings(&self) -> &[&str];                     // also `read_parquet`, and its options
-    fn recognizes(&self, start: &[u8]) -> bool;       // for pipes
-    async fn open(&self, file: Arc<dyn Storage>, options: &Options) -> Result<Arc<dyn OpenFile>>;
-    fn table(&self, files: Vec<Arc<dyn OpenFile>>) -> Result<Arc<dyn Table>>;
-    fn writer(&self, columns: &Schema, options: &Options) -> Option<Result<Box<dyn FileWriter>>>;   // for `COPY TO`
+    fn names(&self) -> &Names;                       // endings, functions such as `read_parquet`, options
+    fn recognizes(&self, start: &[u8]) -> bool;      // for pipes
+    fn open(&self, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>>;
+    fn table(&self, files: Vec<OpenFile>, options: &Options) -> BoxFuture<Result<Arc<dyn Table>>>;
 }
 ```
 
 **Everything about where files are comes from the engine:** S3, `https://`, pipes, wildcards, folders as columns, `filename`, compression around the whole file, starting with the first of many files, and `union_by_name`.
+
+- **`OpenFile` is a struct** with the file, its size, and whatever the format wants to remember. The engine only asks for the first two.
+- **`table` is asynchronous,** because CSV and JSON read a sample. For later files of the same table, it also needs the first table. How exactly is open.
+- **Writing** is one more function that returns a writer, or nothing.
+
+### A table says what it knows, and the engine does the skipping
+
+```rust
+trait Table {
+    fn schema(&self) -> &Schema;                     // names, types, and what's known about the values
+    fn pieces(&self) -> &[Piece];                    // such as row groups, with their rows. Can be empty
+    fn statistics(&self, column: usize, ...) -> ...; // of a column in each piece, see below
+    fn scan(&self, wanted: Wanted, with: &Services) -> Result<Scan>;
+}
+trait Reader {
+    /// One thread goes through a part, and passes on batches.
+    fn read(&self, part: Part, worker: &mut Worker, sink: &mut dyn Sink) -> Result<()>;
+}
+```
+
+- **`statistics` is enough for a lot:** which pieces no row can pass in, which ones have the best rows, answers from footers, samples and estimates. All of that is in the engine once, and not in each format. Finer things stay with the format, such as pages, Bloom filters and dictionaries.
+- **`Statistics` says how much it's worth:** whether the smallest and largest value are exact or only limits, whether a text was cut off, whether there can be a `NaN`, and how many nulls there are. Skipping only needs limits, but answers need exact values.
+- **Its shape is measured first.** One call for each piece and column may be too slow with 100,000 row groups, so it's probably all pieces of a column at once.
+- **`Reader`** is what the designs for PostgreSQL and Vortex call `TableScan`.
+- **`Wanted`** has the columns, the pieces, and conditions, limits and orders. For files, these are only hints, because the engine checks every row again.
+- **`Scan`** has a stream of parts and a `Reader`. More parts can come while others are read already. Each one says what has to be fetched for it, or brings its data along. It also says how far to read ahead, and how much memory a thread needs.
+
+### A source has tables
+
+It gets a name such as `postgres://...`, and returns a `Table`. What it can do itself is a negotiation: the planner asks for each condition, a limit, an order, or a list of keys from another table. The source says yes, "only roughly", or no. That's the function `takes`, which comes with PostgreSQL, because files don't need it.
+
+**It's asked again while the query runs.** Once a joined table is finished, the planner knows its 500 keys, and can ask for only those. Most others have to decide that before they start. Trino waits for the keys, but passes on at most 256.
 
 ### What the engine offers them
 
 | | |
 |---|---|
 | **Kernels** | `services.kernel(key, \|\| function)` compiles with our `backend`, and keeps the result for all threads and queries. The function is written with the same `Builder` as ours |
-| **Batches** | `Columns`, which we have already: a column is only read when something asks for it, and only for the rows that are left |
-| **Dictionaries** | A column can say "these are codes, and here are the values". Then `LIKE` runs once for each value. Today, only our Parquet reader can do that, from inside |
+| **Batches** | `Columns`: a column is only read when something asks for it, and only for the rows that are left. What comes back is [one of three things](#dictionaries) |
 | **Fetching** | Requests ahead of the threads, within a budget of memory, with buffers that are used again |
 | **The rest** | The memory limit, cancelling, threads that help others, and notes for `EXPLAIN ANALYZE` |
 
 **Calls through the interface are for a batch or more,** never for a single row. A batch has 2,048 rows, so a call of a few nanoseconds doesn't count.
+
+**The engine keeps its own `Columns` and `Sink`** for joins, stored results and everything else inside it, with functions that only it needs. The interface has smaller ones, and a single file translates between the two.
+
+<a id="dictionaries"></a>
+### Columns with a dictionary
+
+Kuba agreed to this on 2026-12-30. A format only passes on codes and entries, and the engine runs functions such as `LIKE` once for each entry, for every format. Today, `parquet/text.rs` does both: it reads codes, and it runs functions on the entries. All other tables run the same functions themselves, each in its own place.
+
+- **A column of a batch is one of three things:** values, codes with a dictionary, or a single value for all rows.
+- **A dictionary has its entries and a number.** Results for its entries are kept for as long as the number stays the same.
+- **The engine asks for a column of the file,** and calculates what the query needs of it. So functions disappear from all readers, and are in the file that translates.
+- **The engine decides what's faster,** by today's rule: once for each entry, or only for the rows that are left if the dictionary is large.
+- **It can ask twice for the same batch:** first for all rows, and later for some of them. Then it already has the codes, and the format isn't asked again.
+
+What stays with the format:
+
+- **Numbers.** Parquet unpacks codes and looks them up in a single loop, so they come as values.
+- **Mixed batches,** where a page with codes is followed by one without. The reader makes values out of them.
+- **Skipping,** such as looking for `x = 5` in a dictionary before anything else is decompressed.
+- **How intervals and large decimals are read.** That depends on what the query needs of them, such as only the months. So a scan has to say that when it starts.
+- **Questions about lists,** such as whether one has a value. Lists use the same code as texts for everything else.
+
+**Grouping and joining by codes** can come after the extensions. It would need the codes, the number of the dictionary, and how many entries it has.
+
+### What an extension has to guarantee
+
+Generated code relies on it, so each of these is also written next to the function that it's about. The engine checks what's cheap to check. For our own formats, these are the rules for files that nobody trusts.
+
+- **Buffers:** how many bytes can be read after their end.
+- **Codes** are all within their dictionary.
+- **Texts** have the right length, and their bytes stay where they are until the batch is done.
+- **Limits in `Statistics`** are never too narrow, since rows would be missing otherwise.
 
 ## Tried on paper
 
@@ -92,42 +136,58 @@ The whole design is in [reading from PostgreSQL](postgresql.md).
 
 The whole design is in [reading Vortex files](vortex.md).
 
-**What this has shown:** both fit into `Table` and `TableScan`. PostgreSQL needs `takes` most, and Vortex kernels, dictionaries and reading only some rows. Neither needs anything that Parquet, CSV or JSON don't need as well, apart from `takes` for lists of keys.
+**What this has shown:** both fit into `Table` and `Reader`. PostgreSQL needs `takes` most, and Vortex kernels, dictionaries and reading only some rows.
 
-**What the design for PostgreSQL has added on 2026-12-30.** The main path fits, but these are missing in the traits above, and belong into step 1. The reasons are in [that design](postgresql.md#does-it-fit-into-the-interface):
+**The two designs have added 13 things.** The reasons are in [PostgreSQL](postgresql.md#does-it-fit-into-the-interface) and [Vortex](vortex.md#does-it-fit-into-the-interface). What only one of them needs comes with it:
 
-1. **A part can bring its data along,** because nobody knows how much a connection returns next. It asks for memory from the engine's budget, and waits until there is some.
-2. **`async fn estimate(&self, taken: &Taken) -> Estimate`,** with rows and work, next to `takes`. That one stays quick, and is only about meaning.
-3. **Something that all tables of a query share,** such as connections and a snapshot. The source is told when the last one was read.
-4. **`parts` can look at what's known by now,** such as the bound of the 10 best rows. Parquet has that already, inside the engine.
-5. **Cleaning up can take a while,** such as cancelling a query on a server. So a source can start a task for it.
-6. **Conditions are a small type of their own:** a column, an operator and constants, with `AND`, `OR` and `NOT`.
-7. **A finished batch** can be passed on as well, and not only columns that are read when they're needed.
-
-**What the design for Vortex has added on 2026-12-30.** These belong into step 1 as well, and Parquet could use most of them. The reasons are in [that design](vortex.md#does-it-fit-into-the-interface):
-
-1. **Several parts can need the same bytes,** which are fetched once, and kept until the last of these parts is done.
-2. **Conditions that are answered for each batch,** because only then it's known how the values are stored. If the format can't do it, the engine gets the values.
-3. **Reading before there are parts,** such as bounds of the columns with conditions, with the engine's own fetching.
-4. **A place to keep something for a piece of a file,** which all threads share.
-5. **A number for each dictionary,** so that a function over its entries only runs once.
-6. **A single value for a whole batch,** next to values and dictionaries.
+| | Where it goes | When |
+|---|---|---|
+| **PostgreSQL** 1. A part brings its data along | `Part` has data, or what to fetch. Large gzip files need it already | Step 3 |
+| 2. `estimate`, with rows and work | A function of `Table`, by default from `statistics` | PostgreSQL |
+| 3. Something that all tables of a query share | A place in `Services`, one for each query | PostgreSQL |
+| 4. What's known by now, such as the bound of the 10 best rows | `scan` gets it, as Parquet has today | Step 3 |
+| 5. Cleaning up, such as cancelling on a server | `Services` can start tasks (step 3), and waits for them at the end | PostgreSQL |
+| 6. Conditions as a small type | One enum for the four kinds that we have. `AND`, `OR` and `NOT` come later | Step 3, PostgreSQL |
+| 7. Finished batches | A struct that implements `Columns` | PostgreSQL |
+| **Vortex** 1. Several parts need the same bytes | Inside the engine's fetching. Parts still name ranges of a file | Vortex |
+| 2. Conditions that are answered for each batch | `Columns::test`, which returns nothing by default | Vortex |
+| 3. Reading before there are parts | `Services` fetches. Page indexes and Bloom filters need it already | Step 3 |
+| 4. A place to keep something for a piece of a file | Next to the shared bytes in `Fetched` | Vortex |
+| 5. A number for each dictionary | It's a part of the [dictionary](#dictionaries) | Step 3 |
+| 6. A single value for a whole batch | One of the [three kinds of columns](#dictionaries). Folders need it already | Step 3 |
 
 ## What's in the way today
 
-- **`Table` is an enum** that 20 files know about. Most of them ask the same few questions, which become `schema` and `traits`.
+- **`Table` is an enum** that 20 files know about. Most of them ask the same few questions.
 - **The engine starts each kind of scan itself:** `scan_one` in `lib.rs` has 100 lines about how Parquet and lines are fetched. That moves to their `parts`.
 - **Starting with a few of many files** opens Parquet and lines in different ways (`growing.rs`). With `parts` as a stream, a table can just get more of them. This is the hardest part.
 - **`find.rs` mixes where bytes come from and what they are.** These have to be separate.
+- **The kernels that read numbers and dates in CSV and JSON are also those of `CAST`,** so they can't become a part of the crate for these formats.
 - **What queries use inside stays an enum:** stored results, `UNION ALL`, `unnest`, series and chosen rows. They aren't sources.
 
 ## Steps
 
-Each is merged on its own. After each one, the whole suite passes, and ClickBench, TPC-H and TPC-DS take at most 1% more CPU time.
+Each commit can be merged on its own. After those that touch what runs for each batch or file, ClickBench, TPC-H, TPC-DS and the Join Order Benchmark take at most 1% more CPU time, and opening 1,000 small files takes no longer.
 
-1. **A crate for the interface,** with the traits and the plain types that they need, such as `Type`, `Facts` and conditions. `compiler` and `runtime` use it, and so do extensions, together with `backend`.
-2. **Separate files from formats** in `find.rs`.
-3. **Parquet behind the interface,** then CSV and JSON, for reading. Then each becomes a crate of its own.
+1. **The crate `extension`:**
+   1. Types, facts, conditions and time zones. That only moves code.
+   2. Batches. Readers get a `&mut dyn Sink`, which is called once per batch.
+   3. `Storage`, fetching, memory, kernels and errors.
+2. **Files and formats apart from each other** in `find.rs`:
+   1. One way to open a file, instead of one for local files and one for others.
+   2. `FileFormat` in `find.rs` and `growing.rs`. The trait stays in `runtime` until `Table` is one as well.
+   3. Names and options come from the formats, so the parser doesn't know any.
+3. **Parquet behind the interface,** then CSV and JSON, for reading:
+   1. `filename`, folders and the numbers of rows come from the engine, and not from each format.
+   2. `statistics`, and skipping in the engine.
+   3. [Dictionaries](#dictionaries), before anything moves, because **that's the largest risk for speed.** Each step is measured and merged on its own:
+      - Split `parquet/text.rs` into reading and calculating, still within Parquet.
+      - Add the three kinds of columns to the engine. Parquet passes on codes, and everything else values.
+      - Move the functions of all other tables to the same place.
+      - Folders such as `year=2024` become a single value.
+      - After the first two: the four benchmarks, and all queries with `LIKE` on their own. **If anything loses more than 1%, it stops there,** and the calculating half stays a helper that a format calls itself.
+      - Tests: random files with and without dictionaries, with nulls, mixed pages and few rows left, compared with the same data as plain values.
+   4. `Table` and `Reader`, then the crates `kernels`, `parquet` and `lines`.
 4. **Many files** for all formats in the same way.
 5. **Writing files** with `COPY`.
 6. **A tiny format as a test and an example,** with a kernel of its own, as if it came from somebody else. It's also the documentation of how to write one.

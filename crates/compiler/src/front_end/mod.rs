@@ -69,7 +69,7 @@ use expression::{AliasScope, GroupScope, NoColumns, Scope, exact, expression, in
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, different_names};
 pub use depth::{DEEPEST, with_levels};
-pub use file_options::{ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, moment_format, type_named, without_query};
+pub use file_options::{ColumnTypes, FileKind, FileOptions, FileSource, moment_format, type_named, value_read_as, without_query};
 pub use files::{can_convert, common_in_files};
 pub use script::{Command, commands};
 pub use statement::Statement;

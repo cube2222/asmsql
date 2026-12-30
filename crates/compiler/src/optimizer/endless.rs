@@ -16,8 +16,7 @@
 
 use super::{Finished, For, Part, Planner, Running, Then, duplicates::Join, joins::simplified};
 use crate::{
-    ColumnType, Constants, Error, Expr, ExprKind, First, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Recursion, Result, Rounds, Type, Wanted,
-    plan::{Kept, Numbering, conditions_of},
+    ColumnType, Constants, Error, Expr, ExprKind, First, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Recursion, Result, Rounds, Type, Wanted, plan::{Kept, Numbering, conditions_of}, plan::become_exact,
 };
 use std::{cell::RefCell, collections::BTreeSet};
 
@@ -123,7 +122,7 @@ impl Planner<'_> {
             let Finished { stored, columns, .. } = &self.results[&all];
             if stored.facts.most_rows > 0 && used.range(numbering.columns_of(input)).next().is_none() {
                 *origin = Origin::Stored(all);
-                facts.become_exact(&stored.facts, columns);
+                become_exact(facts, &stored.facts, columns);
                 is_changed = true;
             }
         }

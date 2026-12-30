@@ -166,13 +166,13 @@ impl Joins {
             column
         };
         // Only counts rows where the value isn't null.
-        let is_present = |value: &Expr, of: Expr| if facts.bounds(value).nullable { Expr::case(value.clone().is_null(), Expr::constant(0, of.ty), of) } else { of };
+        let is_present = |value: &Expr, of: Expr| if value.bounds_in(&facts).nullable { Expr::case(value.clone().is_null(), Expr::constant(0, of.ty), of) } else { of };
         let count = |value: &Expr| sum(is_present(value, sign.clone()));
         let result = |aggregate: &Aggregate| match aggregate {
             Aggregate::CountRows => Some(sum(sign.clone())),
             Aggregate::Count(value) => Some(count(value)),
             Aggregate::Sum(value) | Aggregate::Average(value) if aggregate.can_be_subtracted() => {
-                let bounds = facts.bounds(value);
+                let bounds = value.bounds_in(&facts);
                 let largest = bounds.min.unsigned_abs().max(bounds.max.unsigned_abs()) as u128;
                 let is_average = matches!(aggregate, Aggregate::Average(_));
                 // On the way to an average, the sum could be larger than the largest number, but not here.

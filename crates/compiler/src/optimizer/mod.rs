@@ -53,7 +53,7 @@ pub use group_first::{GroupingTables, KeyCount, ManyPairs};
 pub use rules::Optimization;
 pub use source::Source;
 
-use crate::{Error, Expr, ExprKind, Facts, First, FirstOfEach, Known, Named, Origin, Plan, Program, Query, Result, SubqueryId, Type, Wanted};
+use crate::{Error, Expr, ExprKind, Facts, First, FirstOfEach, Known, Named, Origin, Plan, Program, Query, Result, SubqueryId, Type, Wanted, plan::become_exact};
 use endless::Check;
 use joins::Connections;
 pub use large_decimals::LargePlan;
@@ -829,7 +829,7 @@ impl Planner<'_> {
             let mut change = |origin: &mut Origin, known: &mut Facts| {
                 if *origin == Origin::Query(query) {
                     *origin = Origin::Stored(result);
-                    known.become_exact(facts, columns);
+                    become_exact(known, facts, columns);
                     // These rely on what was known about it.
                     state.connections = None;
                 }

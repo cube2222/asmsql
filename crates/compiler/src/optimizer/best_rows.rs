@@ -88,7 +88,7 @@ impl Planner<'_> {
         let is_same = rows.len() == aggregates.len() && rows.iter().all(|row| row.order == *order && when(row) == when(rows[0]));
         let (first, when) = (&order[0], when(rows[0]));
         // Null would be the best key if there's nothing else.
-        let is_present = !facts.bounds(&first.expr).nullable || when.iter().flat_map(|when| when.conjuncts()).any(|condition| *condition == first.expr.clone().is_present());
+        let is_present = !first.expr.bounds_in(facts).nullable || when.iter().flat_map(|when| when.conjuncts()).any(|condition| *condition == first.expr.clone().is_present());
         let is_simple = |expr: &Expr| expr.inputs().iter().all(|input| matches!(input.kind, ExprKind::Column(_)));
         let filter = input.table_filter();
         if !keys.is_empty() || !sets.is_empty() || !is_same || !is_present || !self.can_read_again(input) || !is_simple(&first.expr) || !filter.is_none_or(is_simple) {

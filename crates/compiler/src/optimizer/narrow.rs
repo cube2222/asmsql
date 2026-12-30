@@ -11,7 +11,7 @@
 //! goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
 use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::{Connections, JoinKey}};
-use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};
+use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering, plan::become_exact};
 use std::collections::HashSet;
 
 /// A table filters a subquery if at most one in this many of its rows are left. If more of the keys are needed, reading them again
@@ -216,12 +216,12 @@ impl Planner<'_> {
         match place {
             Place::Table(table) => {
                 *tables[table].0 = Origin::Stored(part);
-                tables[table].1.become_exact(&facts, &columns);
+                become_exact(&mut tables[table].1, &facts, &columns);
             }
             Place::Side(number) => {
                 let (Origin::Union { sides, .. }, known) = &mut tables[0] else { unreachable!("it has sides") };
                 let mut known = known.clone();
-                known.become_exact(&facts, &columns);
+                become_exact(&mut known, &facts, &columns);
                 sides[number] = Side::whole(Origin::Stored(part), known);
             }
             Place::Keys(_) | Place::Length => unreachable!("that's done already"),

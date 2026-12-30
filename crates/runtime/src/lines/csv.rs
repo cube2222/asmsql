@@ -10,7 +10,7 @@
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     json::without_mark,
-    reading::{Reading, given_types, moment_formats},
+    reading::{GivenFormat, Reading, given_types, moment_formats},
     marks::{EMPTY, is_nothing},
     sample::Sample,
     search::find,
@@ -23,7 +23,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    Converter, FileOptions, Guess, MomentFormat, NullsFn, Zone,
+    Converter, FileOptions, Guess, NullsFn, Zone,
     csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
     ends, parse_value, type_named,
 };
@@ -256,7 +256,7 @@ struct Known<'o> {
     options: &'o FileOptions,
     guesses: Vec<Guesses>,
     /// The formats for dates and for timestamps, if there are any.
-    formats: [Option<Arc<MomentFormat>>; 2],
+    formats: [Option<GivenFormat>; 2],
     zone: Zone,
 }
 
@@ -277,7 +277,7 @@ impl<'o> Known<'o> {
                 guesses.any = guesses.any.or(Guess::new(text, self.zone));
             }
             for (has_format, format) in guesses.has_format.iter_mut().zip(&self.formats) {
-                *has_format &= format.as_ref().is_some_and(|format| format.read(text).is_some());
+                *has_format &= format.as_ref().is_some_and(|format| format.read.read(text).is_some());
             }
         }
     }
@@ -312,7 +312,7 @@ impl<'o> Known<'o> {
                 Some(ty) => ty,
                 None if options.all_text => Type::Text,
                 None if is_date => Type::Date,
-                None if is_timestamp => formats[1].as_ref().expect("there's one").ty,
+                None if is_timestamp => formats[1].as_ref().expect("there's one").read.ty,
                 None => guesses.any.ty(),
             };
             // Without it in the sample, dates are read in the usual way.

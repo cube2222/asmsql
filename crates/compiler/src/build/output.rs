@@ -98,7 +98,7 @@ impl<'a> ToSort<'a> {
     /// The rows that are left of each group, as a table with the keys and the value. `more` are other columns, and `width` is the size of a row with these.
     fn left(&self, facts: &Facts, output: &Output, more: Vec<(Column, OutputColumn)>, width: usize, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> GroupTable<Ways<OverTable>> {
         let column = |expr: &Expr| {
-            let known = facts.bounds(expr);
+            let known = expr.bounds_in(facts);
             Column::new(expr.ty, Bounds { nullable: known.nullable && self.text != Some(expr), ..known })
         };
         let facts = Facts { columns: self.outputs.iter().chain(self.text).map(column).chain(more.iter().map(|(column, _)| *column)).collect(), ..*facts };
@@ -116,7 +116,7 @@ impl<'a> ToSort<'a> {
 pub fn ranks(keys: &[Expr], value: &Expr, ranks: &[Rank], is_distinct: bool, facts: &Facts, table: &mut Table, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> SortedGroups {
     let to_sort = ToSort::by_value(keys, value);
     let present = value.clone().is_present();
-    let condition = Some(&present).filter(|_| facts.bounds(value).nullable);
+    let condition = Some(&present).filter(|_| value.bounds_in(facts).nullable);
     let (Select { rows, output }, packing) = of_some_rows(&to_sort.ending(), condition, table);
     // The row with the first one is there already. All others come after it.
     let first = output.columns[keys.len()];
@@ -127,7 +127,7 @@ pub fn ranks(keys: &[Expr], value: &Expr, ranks: &[Rank], is_distinct: bool, fac
         width += if rank.is_value() { value.len() } else { 1 };
         // Rows without a value aren't sorted.
         let column = OutputColumn { value: start, present: None, ..first };
-        let known = facts.bounds(&to_sort.outputs[keys.len()]);
+        let known = to_sort.outputs[keys.len()].bounds_in(facts);
         if rank.is_value() {
             (Column::new(to_sort.outputs[keys.len()].ty, Bounds { nullable: false, ..known }), column)
         } else {
@@ -148,7 +148,7 @@ pub fn concat(keys: &[Expr], of: &TextOfRows, facts: &Facts, table: &mut Table, 
         to_sort.sort.pop();
     }
     let present = of.text.clone().is_present();
-    let condition = Some(&present).filter(|_| facts.bounds(&of.text).nullable);
+    let condition = Some(&present).filter(|_| of.text.bounds_in(facts).nullable);
     let (Select { rows, output }, packing) = of_some_rows(&to_sort.ending(), condition, table);
     let packing = packing.expect("the place is a key");
     let left = LeftOfGroup::Text { at: packing.text.expect("there is one"), separator: of.separator.clone() };
@@ -359,7 +359,7 @@ pub fn add_cells(steps: &mut Steps, cells: &mut Vec<Value>, ty: Type, values: &[
 /// the order of floats.
 pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
     let Some(aggregate) = number.checked_sub(query.keys.len()).map(|number| &query.aggregates[number]) else {
-        return facts.bounds(&query.keys[number].clone().ordered());
+        return query.keys[number].clone().ordered().bounds_in(facts);
     };
     let of = |expr: &Expr, bounds: Bounds| Bounds { nullable: query.can_be_empty(expr, facts), ..bounds };
     match aggregate {
@@ -377,14 +377,14 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         // It can be a bit more than there are rows.
         Aggregate::ApproximateCount { .. } => Bounds::new(0, i64::MAX),
         Aggregate::Ranked { rank: Rank::Between(_), precision: Precision::Sketched | Precision::InFrame, .. } => Bounds { nullable: true, ..Bounds::ANY },
-        Aggregate::Ranked { of: expr, precision: Precision::Sketched | Precision::InFrame, .. } => Bounds { nullable: true, ..facts.bounds(&expr.clone().ordered()) },
+        Aggregate::Ranked { of: expr, precision: Precision::Sketched | Precision::InFrame, .. } => Bounds { nullable: true, ..expr.clone().ordered().bounds_in(facts) },
         Aggregate::Pairs { .. } => Bounds { nullable: true, ..Bounds::ANY },
         Aggregate::Product(expr) => of(expr, Bounds::ANY),
-        Aggregate::Bits { of: expr, .. } => of(expr, bounds_of_bits(facts.bounds(expr))),
-        Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, facts.bounds(&expr.clone().ordered())),
+        Aggregate::Bits { of: expr, .. } => of(expr, bounds_of_bits(expr.bounds_in(facts))),
+        Aggregate::Min(expr) | Aggregate::Max(expr) => of(expr, expr.clone().ordered().bounds_in(facts)),
         Aggregate::Concat(texts) => of(&texts.text, Bounds::ANY),
         Aggregate::Best(best) => {
-            let bounds = facts.bounds(&best.value.clone().ordered());
+            let bounds = best.value.clone().ordered().bounds_in(facts);
             Bounds { nullable: bounds.nullable || query.can_have_no_best(best, facts), ..bounds }
         }
         Aggregate::Ranked { .. } | Aggregate::OfCounts { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
@@ -497,7 +497,7 @@ fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
     let mut nulls = 0;
     let mut values = vec![];
     for key in &stored.keys {
-        let bounds = facts.bounds(&key.expr);
+        let bounds = key.expr.bounds_in(facts);
         nulls += bounds.nullable as usize;
         let mut read = |field: usize| {
             let field = |out| Step::Field { out, field };
@@ -512,7 +512,7 @@ fn keys(steps: &mut Steps, facts: &Facts, stored: &Stored) -> Vec<[Value; 2]> {
         let first = read(key.field);
         values.push([first, if key.expr.ty.is_text() { read(key.field + 1) } else { first }]);
     }
-    let known: Vec<Bounds> = stored.keys.iter().map(|key| facts.bounds(&key.expr)).collect();
+    let known: Vec<Bounds> = stored.keys.iter().map(|key| key.expr.bounds_in(facts)).collect();
     let bounds = |number: usize| known[number];
     let mut key = |key: &Expr| {
         let mut input = |steps: &mut Steps, input: &Expr| steps.of_group(input, &mut |_, input| match &input.kind {
@@ -632,7 +632,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             if query.can_be_empty(of, facts) { null_if_none(steps, value, count) } else { value }
         }
         Aggregate::Bits { of, is_xor } => {
-            let value = stored.read(steps, &State::Bits { value: of.clone(), is_xor: *is_xor }, bounds_of_bits(facts.bounds(of)));
+            let value = stored.read(steps, &State::Bits { value: of.clone(), is_xor: *is_xor }, bounds_of_bits(of.bounds_in(facts)));
             if !query.can_be_empty(of, facts) {
                 return value;
             }
@@ -641,7 +641,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
         }
         Aggregate::Min(value) | Aggregate::Max(value) => {
             let expr = &value.clone().ordered();
-            let (largest, bounds) = (matches!(aggregate, Aggregate::Max(_)), facts.bounds(expr));
+            let (largest, bounds) = (matches!(aggregate, Aggregate::Max(_)), expr.bounds_in(facts));
             let from_order = |steps: &mut Steps, result| if value.ty.is_float() { steps.float_with_order(result, value.ty) } else { result };
             let Extreme { start, is_beyond, .. } = Extreme::new(bounds, largest);
             let distance = stored.read(steps, &State::Extreme { value: expr.clone(), largest }, Bounds::ANY);
@@ -659,7 +659,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
         }
         Aggregate::Ranked { of, rank, precision: Precision::Sketched | Precision::InFrame } => {
             let expr = of.clone().ordered();
-            let bounds = if rank.is_value() { facts.bounds(&expr) } else { Bounds::ANY };
+            let bounds = if rank.is_value() { expr.bounds_in(facts) } else { Bounds::ANY };
             let [size, value] = stored.ranked(steps, &expr, *rank, bounds);
             let value = null_if_none(steps, value, size);
             if rank.is_value() && of.ty.is_float() { steps.float_with_order(value, of.ty) } else { value }
@@ -785,7 +785,7 @@ fn sum(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, expr: &Expr) -> (Val
             let halves = stored.read_all(steps, &state, Bounds::ANY);
             (halves[0], Some(halves[1]))
         }
-        Some(state) => (stored.read(steps, &state, facts.sum_bounds(&sum.value).within(Bounds::ANY)), None),
+        Some(state) => (stored.read(steps, &state, sum.value.sum_in(facts).within(Bounds::ANY)), None),
     };
     if offset == 0 {
         return (if factor == 1 { low } else { calculate(steps, Arithmetic::Multiply, low, factor) }, high);

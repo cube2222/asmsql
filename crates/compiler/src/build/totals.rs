@@ -54,7 +54,7 @@ fn extremes(query: &Query, facts: &Facts, stored: &Stored) -> Option<Vec<Extreme
         let sort = [SortKey { expr: value.clone(), descending: largest, nulls_first: false }];
         let ending = Ending { sort: &sort, first_of_each: None, offset: 0, limit: Some(1), windows: None, outputs: &[], text: None };
         let key = Packing::new(&ending, vec![], facts.estimated_rows, false, &bounds).and_then(|packing| packing.first_key(&bounds));
-        let start = if value.ty.is_text() { 0 } else { Extreme::new(facts.bounds(value), largest).start };
+        let start = if value.ty.is_text() { 0 } else { Extreme::new(value.bounds_in(facts), largest).start };
         Some(key.map(|key| ExtremeOfColumn { key, field: kept.fields.start, start, largest }))
     };
     stored.states.iter().filter_map(extreme).collect()

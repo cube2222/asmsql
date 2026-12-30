@@ -1,8 +1,8 @@
 //! Expressions with resolved columns and known types.
 
-use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, converted, float_order};
+use super::{Arithmetic, Bounds, Column, Comparison, Exact, Type, conversion_can_fail, converted, float_order, numbers::{boolean, compared}};
 use crate::{
-    ConstantText, End, FloatFunction, JsonFunction, ListFunction, MomentFormat, Nulls, RowFunction, TextFunction, TextRange, ZoneFunction, ZoneKind,
+    ConstantText, FloatFunction, JsonFunction, ListFunction, MomentFormat, Nulls, RowFunction, TextEnd, TextFunction, TextRange, ZoneFunction, ZoneKind,
     calendar::{self, DateFunction},
     json_values::{self, Found}, lists::{Item, ListKind, ListRow, list_of}, parse_text,
     print::{NumberForm, printed},
@@ -803,7 +803,7 @@ impl Expr {
                 let Bounds { min, max, nullable } = input(*number);
                 Bounds { min: min.clamp(0, 1), max: max.clamp(0, 1), nullable }
             }
-            ExprKind::Column(number) if self.ty.has_order() => input(*number),
+            ExprKind::Column(number) if !self.ty.is_float() && !self.ty.is_text() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
             ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::InForm { .. } | ExprKind::FromFloatOrder(_) => Bounds { nullable, ..self.ty.limits() },
             ExprKind::Parsed { .. } if self.ty.infinity().is_some() => Bounds { nullable, ..bounds[0] },
@@ -843,19 +843,19 @@ impl Expr {
                 let known = if let ExprKind::Column(number) = value.kind { input(number) } else { Bounds::ANY };
                 Bounds { nullable, ..Exact::from(known).within(Bounds::new(min, max)) }
             }
-            ExprKind::Compare { op, left, right } => Bounds { nullable, ..op.bounds(bounds[0].of(left.ty), bounds[1].of(right.ty)) },
+            ExprKind::Compare { op, left, right } => Bounds { nullable, ..compared(*op, bounds[0].of(left.ty), bounds[1].of(right.ty)) },
             ExprKind::In { list, .. } => {
                 let possible = list.iter().any(|value| bounds[0].contains(*value as i128));
-                Bounds { nullable, ..Bounds::boolean(false, possible) }
+                Bounds { nullable, ..boolean(false, possible) }
             }
             ExprKind::And(_) => {
-                Bounds { nullable, ..Bounds::boolean(bounds.iter().all(|b| b.min == 1), bounds.iter().all(|b| b.max == 1)) }
+                Bounds { nullable, ..boolean(bounds.iter().all(|b| b.min == 1), bounds.iter().all(|b| b.max == 1)) }
             }
             ExprKind::Or(_) => {
-                Bounds { nullable, ..Bounds::boolean(bounds.iter().any(|b| b.min == 1), bounds.iter().any(|b| b.max == 1)) }
+                Bounds { nullable, ..boolean(bounds.iter().any(|b| b.min == 1), bounds.iter().any(|b| b.max == 1)) }
             }
-            ExprKind::Not(_) => Bounds { nullable, ..Bounds::boolean(bounds[0].max == 0, bounds[0].min == 0) },
-            ExprKind::IsNull(_) => Bounds::boolean(false, nullable),
+            ExprKind::Not(_) => Bounds { nullable, ..boolean(bounds[0].max == 0, bounds[0].min == 0) },
+            ExprKind::IsNull(_) => boolean(false, nullable),
         }
     }
 
@@ -1281,7 +1281,7 @@ fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
         Comparison::Eq => is_same(value),
         Comparison::Ne => is_same(value).negated(),
         Comparison::Lt | Comparison::Le | Comparison::Gt | Comparison::Ge => {
-            let end = Some(End::new(text, matches!(op, Comparison::Le | Comparison::Ge)));
+            let end = Some(TextEnd::new(text, matches!(op, Comparison::Le | Comparison::Ge)));
             let is_start = matches!(op, Comparison::Gt | Comparison::Ge);
             let range = if is_start { TextRange { from: end, to: None } } else { TextRange { from: None, to: end } };
             Expr::of_text(TextFunction::Within(range), value)

@@ -38,7 +38,8 @@ mod windows;
 mod zones;
 pub mod zstd;
 
-pub use build::{EarlyStage, CopiedLink, Fetching, JsonRows, JsonWay, LARGEST_KNOWN, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredEnd, StoredOrder, StoredStage, UnnestColumn, UnnestScan, size_for};
+pub use extension::{Bounds, Column, ColumnType, Comparison, Condition, Estimate, Exact, Facts, float_order, from_float_order, IntervalKind, KeyCondition, MomentPattern, ReadAs, Schema, SmallInt, StructFields, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, UnsupportedColumn, Zone};
+pub use build::{EarlyStage, CopiedLink, Fetching, JsonRows, JsonWay, LARGEST_KNOWN, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredEnd, StoredOrder, StoredStage, UnnestColumn, UnnestScan, facts_of_sides, size_for};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use decode::{Conversion, DECODE_SLACK, DecodeFn, Decoder, DeltaState, LARGEST_GROUP, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit};
 pub use decode_text::{TEXT_DECODE_SLACK, TextDecodeFn, TextDecoder, TextInput};
@@ -48,7 +49,7 @@ pub use chance::random_bits;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use math::Trigonometric;
-pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, can_convert, common_in_files, commands, different_names, moment_format, type_named, without_query, with_levels};
+pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, ColumnTypes, FileKind, FileOptions, FileSource, can_convert, common_in_files, commands, different_names, moment_format, type_named, value_read_as, without_query, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NOT_FULL, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PartitionRoom, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
@@ -61,11 +62,10 @@ pub use pipeline::{
     Pipelines, RangeEnd, ReduceList, RangeFilter, RowFilter, RowValue, RowsToSort, RunningGroups, Sample, Scan, SecondEnd, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, OfFrame, Slid, Windows, has_only_digits, merge_spreads, multiplied, products_of,
 };
 pub use plan::{
-    Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Each, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfCounts, OfPairs, Plan, PLACES_IN_MORSEL, Precision, Rank, Reduce, Schema, SmallInt, SortKey, Spread, StructFields, TextCondition, TextKeyCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
-    conversion_can_fail, converted, float_order, from_float_order,
+    Aggregate, Arithmetic, BestMatch, BestRow, Each, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, JoinInput, JoinKind, JoinTree, KeySet, OfCounts, OfPairs, Plan, PLACES_IN_MORSEL, Precision, Rank, Reduce, SortKey, Spread, TextOfRows, WindowFunction, WindowPlace, WindowValue, conversion_can_fail, converted,
 };
 pub use print::{NumberForm, grouped, parts_of_interval, printed, unsigned, write_interval, write_value};
-pub use zones::{Stretches, Zone, ZoneFunction, ZoneKind, printed_offset};
+pub use zones::{Stretches, ZoneFunction, ZoneKind, memory_of, offsets_of, printed_offset};
 pub use optimizer::{ComparingPairs, FrontEnd, GroupingTables, KeyCount, LargePlan, Linking, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
@@ -76,7 +76,7 @@ pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, So
 pub use text::{intervals, json as json_values, list as lists, moments, uuid};
 pub use text::{
     Bytes, TextForms, TextNumbers,
-    start_of, CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, CsvField, DigestKind, Encoding, End, Interpreter, JsonFunction, JsonRecord, ListFunction, MISSING, MomentFormat, NO_MATCH, NumberFormat, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SEPARATOR, SHORT_TEXT, Substring, TEXT_SLACK, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,
+    start_of, CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, CsvField, DigestKind, Encoding, Interpreter, JsonFunction, JsonRecord, ListFunction, MISSING, MomentFormat, NO_MATCH, NumberFormat, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SEPARATOR, SHORT_TEXT, Substring, TEXT_SLACK, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextVars, TextWork,
     Translate, Trim, Wildcards, WorkSize, compare_columns, compare_texts, compare_with, error_at, error_bytes, parse_text, run_rows, run_text, text_of,
 };
 pub use frames::{SEARCHED, SearchFn, SearchState, SlideFn, SlideState, search, slide};

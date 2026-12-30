@@ -36,7 +36,8 @@ impl Sampler<Physical> for Random {
         Some(Literal(self.below(LITERALS) as u32))
     }
     fn slot(&mut self) -> Option<Slot> {
-        Some(Slot(self.below(MAX_SLOTS) as u32))
+        // Vectors and the whole frame need an even one.
+        Some(Slot(self.below(MAX_SLOTS / 2) as u32 * 2))
     }
 }
 

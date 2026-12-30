@@ -13,11 +13,7 @@ use super::{
     TextWork,
     parse::{InTexts, MOST_SHOWN, no_result},
 };
-use crate::{
-    Type, Zone,
-    calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in},
-    lines::{OfValues, Source, dates::{days_of, pairs, utc}, nibbles},
-};
+use crate::{Type, Zone, calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in}, lines::{OfValues, Source, dates::{days_of, pairs, utc}, nibbles}, memory_of};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, Val, Var, X};
 use std::{array::from_fn, collections::VecDeque, ops::Range, sync::LazyLock};
 
@@ -300,7 +296,7 @@ impl MomentFormat {
     /// The memory that the kernel reads.
     pub fn memory(&self) -> Vec<Range<usize>> {
         let empty = self.empty.as_ptr_range();
-        let of_zone = self.ty.zone().map_or(vec![], Zone::memory);
+        let of_zone = self.ty.zone().map_or(vec![], memory_of);
         [vec![crate::lines::dates::memory(), empty.start as usize..empty.end as usize], Names::memory(), of_zone].concat()
     }
 

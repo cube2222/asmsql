@@ -23,7 +23,7 @@
 //! That happens right before a query runs. Then all rules had their chance to change it, and it's known which calculations can fail.
 
 use super::Planner;
-use crate::{Aggregate, Bounds, Column, Comparison, Expr, ExprKind, Facts, Origin, Plan, Query, Side, SortKey, Type, build::filter, plan::type_of_missing_keys};
+use crate::{Aggregate, Bounds, Column, Comparison, Expr, ExprKind, Facts, Origin, Plan, Query, Side, SortKey, Type, build::filter, plan::type_of_missing_keys, facts_of_sides};
 use std::collections::BTreeSet;
 
 impl Planner<'_> {
@@ -118,7 +118,7 @@ impl Plan {
             Expr::choice(&cases, &last).unwrap_or_else(one_by_one)
         };
         let types = simple.iter().map(|number| facts.columns[*number].ty).chain(shared.iter().copied()).chain([Type::Int32]);
-        let new_facts = Facts { columns: types.map(|ty| Column::any(ty, true)).collect(), ..*facts }.of_sides(&new_sides);
+        let new_facts = facts_of_sides(&Facts { columns: types.map(|ty| Column::any(ty, true)).collect(), ..*facts }, &new_sides);
         let values: Vec<Expr> = (0..facts.columns.len()).map(value).collect();
         let source = Plan::Scan { origin: Origin::Union { sides: new_sides, compared: None }, facts: new_facts };
         Some(source.then(&operators, &|expr| expr.with_columns(&|number| values[number].clone())))

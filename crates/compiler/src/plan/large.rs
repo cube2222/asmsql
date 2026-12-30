@@ -19,19 +19,6 @@ impl LargeFunction {
     }
 }
 
-impl Type {
-    /// Whether it's a decimal that can need more than 64 bits.
-    pub fn is_large(self) -> bool {
-        matches!(self, Type::LargeDecimal { .. })
-    }
-
-    /// Whether it's a decimal that isn't one of these, but can still turn out to be. The planner only decides that right before a query runs, so nothing may conclude from this
-    /// type that a value fits in 64 bits.
-    pub fn can_be_large(self) -> bool {
-        matches!(self, Type::Decimal { digits: 19.., .. })
-    }
-}
-
 /// An expression that fails with this [error](crate::error_at) if the condition is true. If that's null, it isn't.
 fn unless(is_wrong: Expr, error: &[u8], value: Expr) -> Expr {
     match is_wrong.kind {

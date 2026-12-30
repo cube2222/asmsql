@@ -201,7 +201,7 @@ pub fn early_states(states: &[State], first: usize, own: &dyn Fn(&Expr) -> Expr,
     };
     let state = |state: &State| {
         let early = match state {
-            State::Extreme { value, .. } => EarlyState::Value(add(value.ty, facts.bounds(&own(value)).nullable)),
+            State::Extreme { value, .. } => EarlyState::Value(add(value.ty, own(value).bounds_in(facts).nullable)),
             state => EarlyState::Numbers(state.fields(facts).into_iter().map(|(ty, _)| add(number_type(ty), false)).collect()),
         };
         (state.clone(), early)
@@ -345,7 +345,7 @@ impl Prepared {
 
     /// The types and bounds of its columns. The facts are about the rows that they are made from.
     fn columns(&self, facts: &Facts) -> Vec<Column> {
-        let value = Column { ty: self.value.ty, bounds: facts.bounds(&self.value.clone().ordered()) };
+        let value = Column { ty: self.value.ty, bounds: self.value.clone().ordered().bounds_in(facts) };
         match &self.before {
             Before::Sorted(Sorted::Ranks { ranks, .. }) => {
                 let distance = Column { ty: Type::Float64, bounds: Bounds::new(0, 1f64.to_bits() as i64) };
@@ -353,7 +353,7 @@ impl Prepared {
             }
             Before::Distinct { is_counted, others } => {
                 let count = is_counted.then(|| Column { ty: Type::Int64, bounds: facts.count_bounds() });
-                [value].into_iter().chain(count).chain(others.iter().map(|other| Column { ty: other.ty, bounds: facts.bounds(other) })).collect()
+                [value].into_iter().chain(count).chain(others.iter().map(|other| Column { ty: other.ty, bounds: other.bounds_in(facts) })).collect()
             }
             _ => vec![value],
         }
@@ -497,7 +497,7 @@ impl Level {
         let texts: Vec<(usize, TextOfRows)> = values.iter().enumerate().filter_map(|(number, value)| Some((number, value.different_texts()?.clone()))).collect();
         let mut distinct: Vec<Option<usize>> = (0..values.len()).filter(|number| values[*number].is_distinct()).map(Some).collect();
         // Rows without a value aren't sorted, so then something else has to know all groups.
-        let has_all_groups = query.keys.is_empty() || values.iter().any(|value| !facts.bounds(&value.value).nullable);
+        let has_all_groups = query.keys.is_empty() || values.iter().any(|value| !value.value.bounds_in(facts).nullable);
         let needs_others = distinct.is_empty() && !values.is_empty() && !(plain.is_empty() && has_all_groups);
         if needs_others && texts.is_empty() {
             distinct.push(None);
@@ -537,7 +537,7 @@ impl Level {
             for (number, (_, of)) in texts.iter().enumerate() {
                 let keys: Vec<Expr> = keys_of(&node.keys).into_iter().chain([of.text.clone()]).collect();
                 let present = Expr::column(keys.len() - 1, Type::Text).is_present();
-                let having = Some(present).filter(|_| facts.bounds(&of.text).nullable);
+                let having = Some(present).filter(|_| of.text.bounds_in(facts).nullable);
                 let query = Query { keys, sets: vec![], aggregates: aggregates_for_order(of), having };
                 let mut states = self::states(&query, facts);
                 if needs_others && number == 0 {
@@ -563,7 +563,7 @@ impl Level {
         let never_zero = match &values[..] {
             // Some groups may start with rows that nothing is counted with.
             _ if values.iter().any(|value| !value.is_distinct()) => vec![],
-            [of] if !facts.bounds(&of.value).nullable => vec![State::Rows, State::Values(columns(0).take(1).collect())],
+            [of] if !of.value.bounds_in(facts).nullable => vec![State::Rows, State::Values(columns(0).take(1).collect())],
             [] | [_] => vec![State::Rows],
             // Some groups may start with a value that nothing else is counted with.
             _ => vec![],
@@ -666,7 +666,7 @@ impl Level {
         let (value, name) = (self.query.keys.last()?, parts.names.get(self.query.keys.len() - 1)?);
         let mut needed = next.stored.states.iter().filter(|kept| !matches!(self.origin(Some(parts), &kept.state), Origin::None));
         let (Some(kept), None) = (needed.next(), needed.next()) else { return None };
-        let is_count = kept.state == State::Values(vec![name.clone()]) && !self.facts.bounds(value).nullable;
+        let is_count = kept.state == State::Values(vec![name.clone()]) && !value.bounds_in(&self.facts).nullable;
         (next.query.keys.is_empty() && is_count).then_some(kept.fields.start)
     }
 
@@ -674,7 +674,7 @@ impl Level {
     /// would need the same slots.
     fn number_groups(&mut self, key: usize) {
         let key = self.stored.keys.iter().position(|stored| stored.expr == self.query.keys[key]).expect("it's a column");
-        let most = self.facts.bounds(&self.stored.keys[key].expr).max;
+        let most = self.stored.keys[key].expr.bounds_in(&self.facts).max;
         if size_for(most as usize + 1, self.stored.layout.size) <= LARGEST_KNOWN {
             self.stored.numbered = Some(Numbered { key, factor: u32::MAX as i64 / (most + 1) });
         }
@@ -748,7 +748,7 @@ impl Aggregate {
         match self {
             Aggregate::OfCounts { of, kind } => {
                 let count = Expr::column(columns[1], Type::Int64);
-                let when = facts.bounds(&column).nullable.then(|| column.clone().is_present());
+                let when = column.bounds_in(facts).nullable.then(|| column.clone().is_present());
                 let only = |expr: Expr| {
                     let null = Expr::null(expr.ty);
                     when.clone().map_or(expr.clone(), |when| Expr::case(when, expr, null))
@@ -888,7 +888,7 @@ impl Source for CompleteGroups<'_> {
 
     fn expression(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
         // It's the same for all of them.
-        if expr.kind == ExprKind::Place { steps.add_bounded(self.level.facts.bounds(expr), |out| Step::Place { out, is_left: false }) } else { self.groups.expression(steps, expr) }
+        if expr.kind == ExprKind::Place { steps.add_bounded(expr.bounds_in(&self.level.facts), |out| Step::Place { out, is_left: false }) } else { self.groups.expression(steps, expr) }
     }
 
     fn origin(&self, state: &State) -> Origin {
@@ -930,7 +930,7 @@ impl<S: Source> Builder<'_, S> {
         let mut hashed = |key: &Key| {
             let expr = self.source.own(&key.expr);
             if !expr.ty.is_text() {
-                return (self.source.expression(steps, &expr), self.facts.stored(&key.expr));
+                return (self.source.expression(steps, &expr), key.expr.stored_in(&self.facts));
             }
             // Text has a hash of its own.
             (self.source.expression(steps, &Expr::of_text(TextFunction::Hash, expr)), TextFunction::Hash.stored())
@@ -971,7 +971,7 @@ impl<S: Source> Builder<'_, S> {
     /// The key fields of the group that a row belongs to.
     fn key_of_row(&mut self, steps: &mut Steps, hash: Value) -> Vec<Value> {
         let keys: Vec<Vec<Value>> = self.stored.keys.iter().map(|key| self.numbers_of_row(steps, &key.expr)).collect();
-        let nullable: Vec<bool> = self.stored.keys.iter().map(|key| self.facts.bounds(&key.expr).nullable).collect();
+        let nullable: Vec<bool> = self.stored.keys.iter().map(|key| key.expr.bounds_in(&self.facts).nullable).collect();
         let mut fields = vec![];
         fields.extend(self.stored.hash.map(|_| hash));
         let mut of = keys.iter().zip(&nullable).filter(|(_, nullable)| **nullable).map(|(key, _)| key[0]);
@@ -1040,11 +1040,11 @@ impl<S: Source> Builder<'_, S> {
             }
             State::Sum(expr) | State::FloatSum(expr) => self.value_or_zero(steps, expr),
             State::Spread(exprs) => {
-                let nullable = self.facts.bounds(&exprs[0]).nullable;
+                let nullable = exprs[0].bounds_in(&self.facts).nullable;
                 let values: Vec<Value> = exprs.iter().map(|expr| self.value(steps, expr)).collect();
                 let count = if nullable { steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value: values[0] }) } else { steps.constant(1, Type::Int64) };
                 let mut fields = vec![count];
-                fields.extend(values.into_iter().zip(exprs).map(|(value, expr)| or_zero(steps, value, self.facts.bounds(expr).nullable)));
+                fields.extend(values.into_iter().zip(exprs).map(|(value, expr)| or_zero(steps, value, expr.bounds_in(&self.facts).nullable)));
                 let zero = steps.constant(0, Type::Int64);
                 fields.resize(state.fields(self.facts).len(), zero);
                 return Some(fields);
@@ -1053,7 +1053,7 @@ impl<S: Source> Builder<'_, S> {
                 let value = self.value(steps, expr);
                 // Without a value, it's 1. That's what 0 stands for.
                 let one = steps.constant(1f64.to_bits() as i64, Type::Int64);
-                let nullable = self.facts.bounds(expr).nullable;
+                let nullable = expr.bounds_in(&self.facts).nullable;
                 let stored = steps.add_bounded(Bounds { nullable, ..Bounds::ANY }, |out| Step::Arithmetic { out, op: Arithmetic::Subtract, left: value, right: one, check: None });
                 or_zero(steps, stored, nullable)
             }
@@ -1063,7 +1063,7 @@ impl<S: Source> Builder<'_, S> {
                 return Some(vec![steps.add(|out| Step::Low { out, value }), steps.add(|out| Step::High { out, value })]);
             }
             State::Extreme { value: expr, largest } => {
-                let bounds = self.facts.bounds(expr);
+                let bounds = expr.bounds_in(&self.facts);
                 let value = match &other {
                     Some(other) => self.source.expression(steps, other),
                     None => self.value(steps, expr),
@@ -1080,7 +1080,7 @@ impl<S: Source> Builder<'_, S> {
                 or_zero(steps, distance, bounds.nullable)
             }
             State::ExtremeText { value: expr, .. } => {
-                let nullable = self.facts.bounds(expr).nullable;
+                let nullable = expr.bounds_in(&self.facts).nullable;
                 let text = self.numbers_of_row(steps, expr).try_into().expect("text has two numbers");
                 return Some(text_and_present(steps, text, nullable).to_vec());
             }
@@ -1116,7 +1116,7 @@ impl<S: Source> Builder<'_, S> {
 
     fn value_or_zero(&mut self, steps: &mut Steps, expr: &Expr) -> Value {
         let value = self.value(steps, expr);
-        or_zero(steps, value, self.facts.bounds(expr).nullable)
+        or_zero(steps, value, expr.bounds_in(&self.facts).nullable)
     }
 }
 
@@ -1195,7 +1195,7 @@ impl Stored {
         if let Some(numbered) = self.numbered {
             return numbered.hash(steps, key[self.keys[numbered.key].field]);
         }
-        let of = self.keys.iter().map(|Key { expr, field }| (key[*field], facts.stored(expr))).collect();
+        let of = self.keys.iter().map(|Key { expr, field }| (key[*field], expr.stored_in(facts))).collect();
         hash(steps, of, hashing)
     }
 }

@@ -7,7 +7,7 @@ use super::{
     implied::{for_some_tables, for_the_same, is_same_number, without_common},
     tree::{Known, Simplified, simplified},
 };
-use crate::{Bounds, Column, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Type, plan::{Numbering, conditions_of}, Hashing};
+use crate::{Bounds, Column, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Pipelines, Plan, Result, Type, plan::{Numbering, conditions_of}, Hashing, plan::rows_of_all};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expressions that have to be the same, each with its table.
@@ -154,7 +154,7 @@ fn facts(tables: &[JoinTable], columns: &[ColumnOf], is_missing: &dyn Fn(usize) 
         ColumnOf::Row(_) => Column::new(Type::Int32, Bounds::new(0, i32::MAX as i64)),
         ColumnOf::Nothing => boolean(false, false),
     };
-    let (most_rows, estimated_rows) = Facts::rows(tables.iter().map(|table| &table.facts), usize::max);
+    let (most_rows, estimated_rows) = rows_of_all(tables.iter().map(|table| &table.facts), usize::max);
     Facts { most_rows, estimated_rows, columns: columns.iter().enumerate().map(column).collect() }
 }
 

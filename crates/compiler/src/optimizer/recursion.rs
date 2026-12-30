@@ -28,7 +28,7 @@
 //! go on forever.
 
 use super::{Finished, For, Optimization, Part, Planner, Running, State, Then, needs::{NeedsOfTable, Rows}};
-use crate::{Added, Aggregate, Compared, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Rounds, Query, Recursion, Side, Stored, SubqueryId, Type};
+use crate::{Added, Aggregate, Compared, Comparison, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Rounds, Query, Recursion, Side, Stored, SubqueryId, Type, plan::become_exact};
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet, HashMap, HashSet}, ops::Range, time::{Duration, Instant}};
 
 /// About how long it takes to store a row of a table and to put it into a hash table, with several threads.
@@ -131,7 +131,7 @@ impl Planner<'_> {
                     Origin::LastRound(recursion) if *recursion == id => {
                         let Finished { stored, columns, .. } = &self.results[&last];
                         *origin = Origin::Stored(last);
-                        facts.become_exact(&stored.facts, &columns);
+                        become_exact(facts, &stored.facts, &columns);
                     }
                     Origin::Recursion(Recursion { next, rounds: Rounds::First(first), .. }) => (*next, *first) = (copies[next], copies[first]),
                     _ => {}
@@ -514,7 +514,7 @@ impl Planner<'_> {
             Origin::Query(inner) if let Some(Recursion { rounds: Rounds::SoFar { all, .. }, .. }) = self.recursion(*inner) => {
                 let Finished { stored, columns, .. } = &self.results[&all];
                 *origin = Origin::Stored(all);
-                facts.become_exact(&stored.facts, &columns);
+                become_exact(facts, &stored.facts, &columns);
             }
             Origin::Union { sides, .. } => {
                 if let Some(growing) = sides.iter().position(|side| self.is_growing(&side.origin)) {

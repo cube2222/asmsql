@@ -1115,7 +1115,7 @@ impl Inputs {
         let mut next = || columns.next().expect("there's one for each name, and each part of a struct");
         let column = |(number, name): (usize, String)| {
             let expr = if let Some(ty) = composite.get(&number) { Expr::each_stored(*ty, &mut |_| next()) } else { next() };
-            let expr = read_as.get(&number).map_or(expr.clone(), |read_as| read_as.value(expr).expect("this was checked"));
+            let expr = read_as.get(&number).map_or(expr.clone(), |read_as| super::value_read_as(read_as, expr).expect("this was checked"));
             Output { expr, name }
         };
         let mut supported: Vec<Output> = names.into_iter().chain(folders).chain(hidden).enumerate().map(column).collect();

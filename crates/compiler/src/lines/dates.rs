@@ -1,10 +1,7 @@
 //! Dates such as `1994-01-31`, and timestamps such as `1994-01-31 10:20:30.5`, in microseconds or nanoseconds.
 
 use super::{InLines, OfValues, Source, nibbles};
-use crate::{
-    Type, Zone,
-    calendar::{DAY, MINUTE},
-};
+use crate::{Type, Zone, calendar::{DAY, MINUTE}, offsets_of};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, H8, Mask, P, S4, Val, X};
 use std::{array::from_fn, ops::Range};
 
@@ -243,7 +240,7 @@ pub(crate) fn utc(f: &mut Builder, local: Val<X>, zone: Zone) -> Val<X> {
 pub(crate) fn offset(f: &mut Builder, time: Val<X>, zone: Zone, is_local: bool) -> Val<X> {
     match zone.only_offset() {
         Some(offset) => f.constant::<X>(offset as u64),
-        None => zone.table(is_local).found(f, time),
+        None => offsets_of(zone, is_local).found(f, time),
     }
 }
 

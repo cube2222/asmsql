@@ -1124,15 +1124,15 @@ instructions! { cpu;
 
     ldr_x_literal(from: Literal) -> (t: X) "ldr x{t}, {from}" [0x58000000 | near(from) | t] { cpu.literal(from) as u64 }
     ldr_q_literal(from: Literal) -> (t: Q) "ldr q{t}, {from}" [0x9c000000 | near(from) | t] { cpu.literal(from) }
-    ldr_x_slot(from: Slot) -> (t: X) "ldr x{t}, [sp, #{from}]" [0xf94003e0 | (from * 2) << 10 | t] { cpu.stack(from) as u64 }
-    str_x_slot(t: X, to: Slot) -> () "str x{t}, [sp, #{to}]" [0xf90003e0 | (to * 2) << 10 | t] { cpu.set_stack(to, t as u128) }
-    ldr_q_slot(from: Slot) -> (t: Q) "ldr q{t}, [sp, #{from}]" [0x3dc003e0 | from << 10 | t] { cpu.stack(from) }
-    str_q_slot(t: Q, to: Slot) -> () "str q{t}, [sp, #{to}]" [0x3d8003e0 | to << 10 | t] { cpu.set_stack(to, t) }
-    /// Makes room for all slots before this one.
+    ldr_x_slot(from: Slot) -> (t: X) "ldr x{t}, [sp, #{from}]" [0xf94003e0 | from << 10 | t] { cpu.stack(from) as u64 }
+    str_x_slot(t: X, to: Slot) -> () "str x{t}, [sp, #{to}]" [0xf90003e0 | to << 10 | t] { cpu.set_stack(to, t as u128) }
+    ldr_q_slot(from: Slot) -> (t: Q) "ldr q{t}, [sp, #{from}]" [0x3dc003e0 | (from / 2) << 10 | t] { cpu.stack(from) }
+    str_q_slot(t: Q, to: Slot) -> () "str q{t}, [sp, #{to}]" [0x3d8003e0 | (to / 2) << 10 | t] { cpu.set_stack(to, t) }
+    /// Makes room for all slots before this one, which has an even number.
     enter(end: Slot) -> ()
         "sub sp, sp, #{end} / 4096, lsl #12\nsub sp, sp, #{end} % 4096"
-        [0xd14003ff | (end >> 8) << 10, 0xd10003ff | (end % 256 * 16) << 10] { }
+        [0xd14003ff | (end >> 9) << 10, 0xd10003ff | (end % 512 * 8) << 10] { }
     leave(end: Slot) -> ()
         "add sp, sp, #{end} / 4096, lsl #12\nadd sp, sp, #{end} % 4096"
-        [0x914003ff | (end >> 8) << 10, 0x910003ff | (end % 256 * 16) << 10] { }
+        [0x914003ff | (end >> 9) << 10, 0x910003ff | (end % 512 * 8) << 10] { }
 }

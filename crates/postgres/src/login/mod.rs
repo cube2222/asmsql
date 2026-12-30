@@ -5,6 +5,7 @@ pub mod scram;
 
 use crate::{
     Error, Result, Settings,
+    connect::Safety,
     connection::{Session, asynchronous},
     error::broken,
     messages::{Fields, server_error, write, write_text, write_without_kind},
@@ -18,14 +19,6 @@ const VERSION: i32 = 3 << 16;
 
 /// A server that's fine sends far less than this before it takes queries.
 const MOST_MESSAGES: usize = 1000;
-
-/// What a password can be sent over.
-pub struct Safety {
-    pub is_encrypted: bool,
-    /// Nothing leaves this machine.
-    pub is_local: bool,
-    pub bound: Bound,
-}
 
 /// How far we are.
 enum Stage {
@@ -79,7 +72,7 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
                 (3, Stage::Start) if !settings.logins.password => return refused("wants the password itself"),
                 (3, Stage::Start) => {
                     fields.end()?;
-                    if !safety.is_encrypted && !safety.is_local {
+                    if !safety.is_safe() {
                         return Err(Error::Login("the server wants the password itself, but the connection isn't encrypted, so everybody in between could read it. `sslmode=require` encrypts it".into()));
                     }
                     let password = password()?.secret.clone();
@@ -166,11 +159,12 @@ fn mechanism(mut fields: Fields, safety: &Safety, binding: Binding) -> Result<Bo
     }
     fields.end()?;
     let has = |name: &str| names.iter().any(|other| other == name);
-    match &safety.bound {
-        Bound::To(hash) if has("SCRAM-SHA-256-PLUS") && binding != Binding::Disable => Ok(Bound::To(hash.clone())),
-        _ if binding == Binding::Require => Err(Error::Login("the password can't be bound to the connection, as `channel_binding=require` wants it. That needs encryption, and a server from version 11 on".into())),
+    // Not every certificate has a hash that both sides would calculate in the same way.
+    match safety.peer.as_ref().and_then(|peer| peer.hash.as_ref()) {
+        Some(hash) if has("SCRAM-SHA-256-PLUS") && binding != Binding::Disable => Ok(Bound::To(hash.clone())),
+        _ if binding == Binding::Require => Err(Error::Login("the password can't be bound to the connection, as `channel_binding=require` wants it. That needs encryption, a server from version 11 on, and a certificate that isn't for Ed25519".into())),
         _ if !has("SCRAM-SHA-256") => Err(Error::Login(format!("the server wants one of these ways to log in, and we don't know any of them: {}", names.join(", ")))),
-        Bound::To(_) if binding == Binding::Prefer => Ok(Bound::Refused),
+        Some(_) if binding == Binding::Prefer => Ok(Bound::Refused),
         _ => Ok(Bound::No),
     }
 }

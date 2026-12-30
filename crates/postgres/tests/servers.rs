@@ -77,15 +77,18 @@ async fn what_the_server_knows() {
 async fn round_trips() {
     let Some(server) = &*SERVER else { return };
     let proxy = Proxy::start(server.port, Duration::from_millis(10)).await;
-    let through = |user: &str| server.url(user).replace(&server.port.to_string(), &proxy.port.to_string());
+    let through = |user: &str, mode: &str| server.url(user).replace(&server.port.to_string(), &proxy.port.to_string()) + "?sslmode=" + mode;
     for (user, expected) in [("trusted", 1), ("plain", 2), ("md5", 2), ("scram", 3)] {
-        let connection = open(&through(user)).await;
-        assert_eq!(proxy.seen.take(), (1, expected), "{user}");
-        connection.close().await;
-        sleep(Duration::from_millis(50)).await;
-        proxy.seen.take();
+        // Asking whether the server can encrypt takes another one.
+        for (mode, more) in [("disable", 0), ("prefer", 1)] {
+            let connection = open(&through(user, mode)).await;
+            assert_eq!(proxy.seen.take(), (1, expected + more), "{user}, {mode}");
+            connection.close().await;
+            sleep(Duration::from_millis(50)).await;
+            proxy.seen.take();
+        }
     }
-    let mut connection = open(&through("trusted")).await;
+    let mut connection = open(&through("trusted", "disable")).await;
     proxy.seen.take();
     let queries = ["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "SELECT pg_export_snapshot()", "SELECT oid, relname FROM pg_class", "COMMIT"].map(Query::new);
     connection.send(&queries).unwrap();

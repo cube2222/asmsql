@@ -24,7 +24,6 @@ pub enum Bound {
     /// We could, but the server says that it can't. If that's not true, somebody is in between, and the server notices it.
     Refused,
     /// To the certificate with this hash.
-    #[expect(dead_code, reason = "it needs TLS, which comes next")]
     To(Vec<u8>),
 }
 

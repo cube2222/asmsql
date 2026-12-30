@@ -8,7 +8,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}},
     time::{Duration, Instant},
 };
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpStream, UnixStream}, sync::mpsc, time::{sleep, sleep_until}};
@@ -156,6 +156,8 @@ pub struct Seen {
     pub connections: AtomicUsize,
     /// How often we have sent something after the server had sent something, or at the start. So that's how often we had to wait for it, without connecting itself.
     pub trips: AtomicUsize,
+    /// The first bytes of what we have sent, as everybody in between can read them.
+    pub sent: Mutex<Vec<u8>>,
     /// Whether the last thing on a connection came from the server.
     has_answered: AtomicBool,
 }
@@ -181,8 +183,14 @@ impl Proxy {
                 shared.has_answered.store(true, SeqCst);
                 let ((from_client, to_client), (from_server, to_server)) = (client.into_split(), server.into_split());
                 let (before, after) = (shared.clone(), shared.clone());
-                pass_on(from_client, to_server, delay, move || _ = before.has_answered.swap(false, SeqCst).then(|| before.trips.fetch_add(1, SeqCst)));
-                pass_on(from_server, to_client, delay, move || after.has_answered.store(true, SeqCst));
+                pass_on(from_client, to_server, delay, move |bytes| {
+                    before.has_answered.swap(false, SeqCst).then(|| before.trips.fetch_add(1, SeqCst));
+                    let mut sent = before.sent.lock().unwrap();
+                    if sent.len() < 1 << 20 {
+                        sent.extend(bytes);
+                    }
+                });
+                pass_on(from_server, to_client, delay, move |_| after.has_answered.store(true, SeqCst));
             }
         });
         Proxy { port: own, seen }
@@ -190,12 +198,12 @@ impl Proxy {
 }
 
 /// `seen` is called as soon as something comes.
-fn pass_on(mut from: impl AsyncReadExt + Unpin + Send + 'static, mut to: impl AsyncWriteExt + Unpin + Send + 'static, delay: Duration, seen: impl Fn() + Send + 'static) {
+fn pass_on(mut from: impl AsyncReadExt + Unpin + Send + 'static, mut to: impl AsyncWriteExt + Unpin + Send + 'static, delay: Duration, seen: impl Fn(&[u8]) + Send + 'static) {
     let (sender, mut receiver) = mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(1000);
     tokio::spawn(async move {
         let mut buffer = vec![0; 64 << 10];
         while let Ok(count @ 1..) = from.read(&mut buffer).await {
-            seen();
+            seen(&buffer[..count]);
             if sender.send((tokio::time::Instant::now() + delay, buffer[..count].to_vec())).await.is_err() {
                 break;
             }

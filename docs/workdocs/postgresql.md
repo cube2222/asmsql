@@ -163,8 +163,9 @@ For groups and joins, a source would have to take over a part of a plan, and ret
 ## Steps
 
 1. **The protocol,** in `crates/postgres`, which knows nothing about the engine. Tests run against servers that they start themselves, and against others that do something wrong.
-   - Done: all settings, logging in, several queries at once, rows as buffers of 256 KB, cancelling, and errors.
-   - Being built: TLS. Then fewer round trips for the second and all later connections.
+   - Done: all settings, logging in, TLS, several queries at once, rows as buffers of 256 KB, cancelling, and errors.
+   - Being built: fewer round trips for the second and all later connections.
+   - Left out: certificates of version 1 for `verify-ca` and `verify-full`, unless the same one is in `sslrootcert`. Old instructions for `openssl` made those, and `rustls` can't check them. The error says so.
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
 3. **Conditions, `LIMIT` and `count(*)`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.
 4. **Keys from joins.**

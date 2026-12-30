@@ -18,6 +18,7 @@ mod rows;
 mod secret;
 pub mod settings;
 mod stream;
+mod tls;
 mod wire;
 
 pub use cancel::Canceller;

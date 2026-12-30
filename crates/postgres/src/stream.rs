@@ -2,10 +2,12 @@
 
 use std::{io, pin::Pin, task::{Context, Poll}};
 use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, net::{TcpStream, UnixStream}};
+use tokio_rustls::client::TlsStream;
 
 pub enum Stream {
     Socket(UnixStream),
     Network(TcpStream),
+    Encrypted(Box<TlsStream<TcpStream>>),
 }
 
 impl Stream {
@@ -13,6 +15,7 @@ impl Stream {
         match self {
             Stream::Socket(stream) => stream,
             Stream::Network(stream) => stream,
+            Stream::Encrypted(stream) => stream,
         }
     }
 
@@ -20,6 +23,7 @@ impl Stream {
         match self {
             Stream::Socket(stream) => stream,
             Stream::Network(stream) => stream,
+            Stream::Encrypted(stream) => stream,
         }
     }
 }

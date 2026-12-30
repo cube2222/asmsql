@@ -181,6 +181,6 @@ impl Settings {
     }
 }
 
-fn wrong<T>(what: impl Into<String>) -> Result<T> {
+pub(crate) fn wrong<T>(what: impl Into<String>) -> Result<T> {
     Err(Error::Settings(what.into()))
 }

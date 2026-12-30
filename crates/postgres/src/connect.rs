@@ -2,13 +2,15 @@
 
 use crate::{
     Connection, Error, Query, Result, Settings,
-    login::{Safety, log_in, scram::Bound},
-    settings::{Host, Place, Wanted},
+    login::log_in,
+    settings::{Host, Mode, Place, Wanted},
     stream::Stream,
+    tls::{self, Peer, Tls},
     wire::Wire,
 };
-use std::{io, net::{IpAddr, SocketAddr}, path::PathBuf, time::Duration};
+use std::{io, net::{IpAddr, SocketAddr}, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::{TcpSocket, UnixStream, lookup_host}, time::timeout};
+use tokio_rustls::rustls::ClientConfig;
 
 /// Where one server is, once its name is looked up.
 #[derive(Clone, Debug)]
@@ -17,25 +19,57 @@ pub enum Address {
     Network(SocketAddr),
 }
 
-impl Address {
-    pub(crate) async fn connect(&self) -> io::Result<Stream> {
-        match self {
-            Address::Socket(path) => UnixStream::connect(path).await.map(Stream::Socket),
-            Address::Network(address) => {
-                let socket = if address.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-                socket.set_nodelay(true)?;
-                // So that we notice a server that's gone while a query takes long.
-                socket.set_keepalive(true)?;
-                socket.connect(*address).await.map(Stream::Network)
+/// How to get there.
+#[derive(Clone, Debug)]
+pub struct Route {
+    address: Address,
+    tls: Option<Tls>,
+    /// If the server can't encrypt anything, it's fine without.
+    may_be_plain: bool,
+}
+
+/// A connection that nobody is logged in to.
+pub struct Link {
+    pub stream: Stream,
+    pub safety: Safety,
+}
+
+/// What's known about a connection before logging in.
+pub struct Safety {
+    /// Who is on the other side, if it's encrypted.
+    pub peer: Option<Peer>,
+    /// Nothing leaves this machine.
+    is_local: bool,
+}
+
+impl Safety {
+    /// Whether nobody else can read what we send.
+    pub fn is_safe(&self) -> bool {
+        self.is_local || self.peer.is_some()
+    }
+}
+
+impl Route {
+    pub async fn connect(&self) -> io::Result<Link> {
+        let address = match &self.address {
+            Address::Socket(path) => return Ok(Link { stream: Stream::Socket(UnixStream::connect(path).await?), safety: Safety { peer: None, is_local: true } }),
+            Address::Network(address) => *address,
+        };
+        let socket = if address.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+        socket.set_nodelay(true)?;
+        // So that we notice a server that's gone while a query takes long.
+        socket.set_keepalive(true)?;
+        let (mut stream, is_local) = (socket.connect(address).await?, address.ip().is_loopback());
+        if let Some(tls) = &self.tls {
+            if tls.is_possible(&mut stream).await? {
+                let (stream, peer) = tls.encrypt(stream).await?;
+                return Ok(Link { stream: Stream::Encrypted(Box::new(stream)), safety: Safety { peer: Some(peer), is_local } });
+            }
+            if !self.may_be_plain {
+                return Err(io::Error::other("the server can't encrypt the connection, and `sslmode` wants that"));
             }
         }
-    }
-
-    fn is_local(&self) -> bool {
-        match self {
-            Address::Socket(_) => true,
-            Address::Network(address) => address.ip().is_loopback(),
-        }
+        Ok(Link { stream: Stream::Network(stream), safety: Safety { peer: None, is_local } })
     }
 }
 
@@ -50,6 +84,8 @@ enum Failed {
 impl Connection {
     /// Connects to the first of the servers that answers, and logs in.
     pub async fn open(settings: &Settings) -> Result<Connection> {
+        let has_network = settings.hosts.iter().any(|host| matches!(host.place, Place::Network { .. }));
+        let tls = if has_network && settings.encryption.mode != Mode::Disable { Some(tls::config(&settings.encryption)?) } else { None };
         let mut hosts: Vec<&Host> = settings.hosts.iter().collect();
         if settings.is_shuffled {
             shuffle(&mut hosts);
@@ -71,7 +107,7 @@ impl Connection {
                     shuffle(&mut addresses);
                 }
                 for address in addresses {
-                    let attempt = attempt(settings, host, &address, wanted);
+                    let attempt = attempt(settings, host, &address, &tls, wanted);
                     let result = in_time(settings.patience, attempt).await.unwrap_or_else(|| Err(Failed::Here(format!("no answer within {} s", settings.patience.unwrap_or_default().as_secs()))));
                     match result {
                         Ok(connection) => return Ok(connection),
@@ -114,20 +150,52 @@ async fn addresses(host: &Host, patience: Option<Duration>) -> io::Result<Vec<Ad
     if addresses.is_empty() { Err(io::Error::new(io::ErrorKind::NotFound, "it has no address")) } else { Ok(addresses) }
 }
 
-async fn attempt(settings: &Settings, host: &Host, address: &Address, wanted: Wanted) -> std::result::Result<Connection, Failed> {
-    let stream = address.connect().await.map_err(|error| Failed::Here(error.to_string()))?;
+/// One address, with and without encryption if both are fine. The server can also say after that that it only wants the other one from this user.
+async fn attempt(settings: &Settings, host: &Host, address: &Address, tls: &Option<Arc<ClientConfig>>, wanted: Wanted) -> std::result::Result<Connection, Failed> {
+    let tls = match (&host.place, address, tls) {
+        (Place::Network { name, .. }, Address::Network(address), Some(tls)) => Some(Tls::new(tls.clone(), name, address.ip(), settings.encryption.is_direct)),
+        _ => None,
+    };
+    let mode = settings.encryption.mode;
+    let ways = match tls {
+        None => vec![None],
+        tls if mode == Mode::Allow => vec![None, tls],
+        tls if mode == Mode::Prefer => vec![tls, None],
+        tls => vec![tls],
+    };
+    let mut failed = None;
+    for tls in ways {
+        let route = Route { address: address.clone(), tls, may_be_plain: mode == Mode::Prefer };
+        let link = match route.connect().await {
+            Ok(link) => link,
+            Err(error) => {
+                failed.get_or_insert(Failed::Here(error.to_string()));
+                continue;
+            }
+        };
+        match open(settings, host, link, route, wanted).await {
+            // That user can't log in from here in this way.
+            Err(Failed::Everywhere(Error::Server(error))) if error.code == "28000" => _ = failed.get_or_insert(Failed::Everywhere(Error::Server(error))),
+            result => return result,
+        }
+    }
+    Err(failed.expect("there's at least one way"))
+}
+
+async fn open(settings: &Settings, host: &Host, Link { stream, safety }: Link, mut route: Route, wanted: Wanted) -> std::result::Result<Connection, Failed> {
+    // Cancelling uses the same way later.
+    (route.may_be_plain, route.tls) = (false, route.tls.filter(|_| safety.peer.is_some()));
     let mut wire = Wire::new(stream);
-    let safety = Safety { is_encrypted: false, is_local: address.is_local(), bound: Bound::No };
     let session = log_in(&mut wire, settings, host, &safety).await.map_err(|error| match error {
         // It's starting, or stopping.
         Error::Server(error) if error.code == "57P03" => Failed::Here(error.to_string()),
         Error::Lost(error) => Failed::Here(error.to_string()),
         error => Failed::Everywhere(error),
     })?;
-    let mut connection = Connection::new(wire, session, address.clone());
+    let mut connection = Connection::new(wire, session, route);
     if wanted != Wanted::Any && !is_right(&mut connection, wanted).await.map_err(Failed::Everywhere)? {
         connection.close().await;
-        return Err(Failed::Here(format!("it isn't the kind of server that `target_session_attrs` wants")));
+        return Err(Failed::Here("it isn't the kind of server that `target_session_attrs` wants".into()));
     }
     Ok(connection)
 }

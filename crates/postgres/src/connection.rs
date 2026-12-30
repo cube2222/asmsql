@@ -3,7 +3,7 @@
 use crate::{
     Error, Result, Secret, ServerError,
     cancel::Canceller,
-    connect::Address,
+    connect::Route,
     error::broken,
     messages::{Column, Fields, Format, columns, server_error, write, write_text},
     rows::Rows,
@@ -29,7 +29,8 @@ const MOST_PARAMETERS: usize = 100;
 pub struct Connection {
     wire: Wire,
     session: Session,
-    address: Address,
+    /// How to get there, for cancelling.
+    route: Route,
     /// What the server still has to answer, in this order.
     expected: VecDeque<Expected>,
     /// How many columns the rows have that come next. `None` if there can't be any rows.
@@ -143,8 +144,8 @@ pub fn asynchronous(kind: u8, session: &mut Session, fields: &mut Fields) -> Res
 }
 
 impl Connection {
-    pub(crate) fn new(wire: Wire, session: Session, address: Address) -> Connection {
-        Connection { wire, session, address, expected: VecDeque::new(), columns: None, transaction: Transaction::None, is_over: false }
+    pub(crate) fn new(wire: Wire, session: Session, route: Route) -> Connection {
+        Connection { wire, session, route, expected: VecDeque::new(), columns: None, transaction: Transaction::None, is_over: false }
     }
 
     pub fn session(&self) -> &Session {
@@ -342,7 +343,7 @@ impl Connection {
 
     /// For cancelling what runs, also while somebody else waits for it.
     pub fn canceller(&self) -> Canceller {
-        Canceller::new(self.address.clone(), self.session.process, self.session.key.clone())
+        Canceller::new(self.route.clone(), self.session.process, self.session.key.clone())
     }
 
     /// Tells the server that we're done. Without this, it only notices that the connection is gone.

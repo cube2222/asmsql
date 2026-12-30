@@ -542,6 +542,8 @@ dependencies = [
  "stringprep",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

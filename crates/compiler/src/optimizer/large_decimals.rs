@@ -1,13 +1,13 @@
 //! Decides which decimals have [128 bits](crate::large).
 //!
-//! That's when a query would run next, because all of its inputs are there by then. So it's known exactly how many rows they have, and how large their values are:
+//! That's when a query would run next, because all of its inputs are there by then. So it's known how many rows they have at most, and how large their values can be:
 //!
-//! - **A sum has 128 bits if it can need more than 64,** going by the largest value and the number of rows in the largest table. The same goes for everything that's calculated
-//!   from sums.
-//! - **It could still need more,** because a join can return more rows than each of its tables has. That's rare. Then the query stops with an error, and runs once more with 128
-//!   bits. The same goes for calculations with the values of a table, because statistics often allow numbers that no row has.
+//! - **A sum has 128 bits unless it's proven that 64 are enough,** going by the largest value and the number of rows. The same goes for everything that's calculated from sums, and from
+//!   the values of a row. If nothing is known about a column, its type is a limit as well: 900 million values with 10 digits always fit.
+//! - **A join only knows how many rows it can return once all other tables are stored:** those of the last table, times the most matches that a key has in each of them. If more would
+//!   be possible in theory, there are two [plans](LargePlan), and it chooses one of them before its last step.
 //!
-//! So nobody pays for what could only happen in theory. In TPC-H with 100 GB, a single sum of Q1 needs it.
+//! So nothing has to run a second time because a number didn't fit, and hardly anybody pays for what can only happen in theory. In TPC-H with 100 GB, a single sum of Q1 needs 128 bits.
 //!
 //! These decimals have another [type](Type::LargeDecimal), and so has everything that passes them on, also in the queries that read this one. All other rules and the front end
 //! only know the small ones, so whatever can be calculated from these has something here that does the same with large ones:
@@ -19,7 +19,7 @@
 //!
 //! If something isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
-use super::Planner;
+use super::{Planner, Then};
 use crate::{Aggregate, Arithmetic, Bounds, Column, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned};
 use std::{cell::Cell, collections::{BTreeMap, HashMap}};
 
@@ -36,63 +36,81 @@ struct Size {
     value: u128,
     /// All values together, if none of them is negative. A sum of sums has the same total as a single sum, however many groups there are.
     total: u128,
-    /// Whether it's calculated from the values of a single row. Then that's only what the statistics allow.
+    /// Whether it's calculated from the values of a single row. Then the number of rows makes no difference.
     is_of_row: bool,
 }
 
-/// Of each column, if that's known.
-type Sizes = Vec<Option<Size>>;
-
-/// What didn't fit in 64 bits when a query ran.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-pub enum Overflowed {
-    Nothing,
-    Sum,
-    /// Something else that was calculated, which can also be about a single row.
-    Value,
+/// The sizes of all columns after a part of a plan, and how many rows there can be. Nothing's in here if it isn't up to that what has 128 bits.
+#[derive(Clone, Default)]
+struct Sizes {
+    columns: Vec<Size>,
+    rows: u128,
 }
 
 /// What has 128 bits.
 struct Deciding<'a> {
-    /// What's known about the columns of the tables, and how many rows the largest of these has.
+    /// What's known about the columns of the tables, and how many rows there can be after joining them.
     known: &'a [Column],
     rows: u128,
-    /// What didn't fit already.
-    overflowed: Overflowed,
     /// Whether all of them have 128 bits.
     all: bool,
     /// Whether calculations keep their 64 bits, unless they're about something larger.
     only_sums: bool,
-    /// Whether anything has more bits than before.
+    /// Whether anything has more bits than before, and whether that's something about the values of a row.
     is_changed: Cell<bool>,
+    changes_rows: Cell<bool>,
+}
+
+/// What becomes of a plan if there can be this many rows.
+struct Enlarged {
+    plan: Plan,
+    types: Types,
+    is_changed: bool,
+    changes_rows: bool,
+}
+
+/// How a query with joins runs if 64 bits aren't enough for its sums, which only the joins find out.
+#[derive(Clone, Debug)]
+pub struct LargePlan {
+    pub plan: Plan,
+    /// The names and types of its columns, see [`Then::Return`].
+    pub result: Vec<(String, Type)>,
+}
+
+/// The same together with the others that read its result, for its new types.
+#[derive(Clone)]
+pub(super) struct Large {
+    pub(super) query: LargePlan,
+    readers: Vec<(usize, Plan)>,
 }
 
 impl Planner<'_> {
     /// For a query that would run next. Returns whether some of its decimals have 128 bits now.
     pub(super) fn enlarge_decimals(&mut self, number: usize) -> bool {
+        self.states[number].large = None;
         let plan = &self.program.queries[number].plan;
         if !plan.has_long_decimals() {
             return false;
         }
-        // A union doesn't know yet what its sides turned out to be.
-        let mut exact = plan.clone();
-        for (origin, facts) in exact.tables_mut() {
-            if let Origin::Union { sides, .. } = origin {
-                *facts = facts.of_sides(sides);
-            }
-        }
-        let rows = exact.tables().into_iter().map(|(_, facts)| facts.most_rows).max().unwrap_or(0);
-        let known = &exact.known_columns();
-        // If something can't be calculated from the larger values, larger sums alone may still be enough.
-        let enlarged = [false, true].into_iter().find_map(|only_sums| {
-            let deciding = Deciding { known, rows: rows as u128, overflowed: self.states[number].overflowed, all: self.options.only_large_decimals, only_sums, is_changed: Cell::new(false) };
-            let (source, changed) = plan.source_with_types_of(&HashMap::new(), Some(&deciding))?;
-            plan.enlarged(source, changed, Some(&deciding)).map(|enlarged| (enlarged, deciding.is_changed.get()))
-        });
-        if let Some((_, false)) = enlarged {
+        let (is_join, all) = (matches!(plan.source(), Plan::Join { .. }), self.options.only_large_decimals);
+        let rows = plan.tables().into_iter().map(|(origin, facts)| if let Origin::Union { sides, .. } = origin { facts.of_sides(sides).most_rows } else { facts.most_rows });
+        let rows = rows.fold(1u128, |all, rows| all.saturating_mul(rows as u128));
+        if !all && !plan.may_need_large(rows) {
             return false;
         }
-        if !enlarged.is_some_and(|((plan, types), _)| self.set_plan_with_types(number, plan, types)) {
+        let mut enlarged = plan.enlarged_for(rows, all);
+        if let Some(Enlarged { is_changed: false, .. }) = enlarged {
+            return false;
+        }
+        if is_join && !all && let Some(large) = &enlarged {
+            if !large.changes_rows && let Some(large) = self.large_plan(number, large) {
+                self.states[number].large = Some(large);
+                return false;
+            }
+            // Conditions of the joins can be about these, so that can't wait.
+            enlarged = plan.enlarged_for(1, all).filter(|few| few.is_changed).or(enlarged);
+        }
+        if !enlarged.is_some_and(|Enlarged { plan, types, .. }| self.set_plan_with_types(number, plan, types)) {
             self.note(|_| format!("query {number} could need decimals with 128 bits, but that isn't possible yet"));
             return false;
         }
@@ -100,13 +118,29 @@ impl Planner<'_> {
         true
     }
 
-    /// Whether it's worth it to run a query again after a number didn't fit in 64 bits, because some have 128 bits now.
-    pub(super) fn overflowed(&mut self, number: usize, what: Overflowed) -> bool {
-        let is_new = what > self.states[number].overflowed;
-        if is_new {
-            self.states[number].overflowed = what;
+    /// If it can run in either way.
+    fn large_plan(&self, number: usize, Enlarged { plan, types, .. }: &Enlarged) -> Option<Large> {
+        let readers = self.readers_with_types(number, types.clone())?;
+        let result = || Query { plan: plan.clone(), ..self.program.queries[number].clone() }.result();
+        (plan.rows_of_window().is_none() && self.are_possible(&readers)).then(|| Large { query: LargePlan { result: result(), plan: plan.clone() }, readers })
+    }
+
+    /// Has to be told if a part has run with its [large plan](Part::large), before anything else about it. Returns what happens with its rows then.
+    pub fn has_large_decimals(&mut self, part: usize, then: &Then) -> Then {
+        let of = &self.running[&part].of;
+        let query = self.query_of(of).expect("the program hasn't changed");
+        let Large { query: LargePlan { plan, result }, readers } = self.states[query].large.take().expect("it had one");
+        self.set_plan(query, plan);
+        assert!(self.set_plans(readers), "it was possible before");
+        match then {
+            Then::Return(_) => Then::Return(result),
+            Then::Constant(wanted, _) => Then::Constant(*wanted, result[0].1),
+            Then::Store { unless, adds_to, .. } => {
+                let Then::Store { types, columns, .. } = self.store(query) else { unreachable!("that's what it returns") };
+                Then::Store { types, columns, unless: *unless, adds_to: *adds_to }
+            }
+            Then::Repeat { .. } => unreachable!("recursions have no groups"),
         }
-        is_new && self.enlarge_decimals(number)
     }
 
     /// For a new program, before anything else looks at it: [constants](ExprKind::LargeConstant) and [other values](Expr::as_small) that need 128 bits, and the columns of files
@@ -148,16 +182,20 @@ impl Planner<'_> {
         self.set_plans([(number, plan)].into_iter().chain(readers).collect())
     }
 
-    /// Whether that's possible for all of them.
-    fn set_plans(&mut self, plans: Vec<(usize, Plan)>) -> bool {
-        let split: Vec<(usize, Plan, Option<Plan>)> = plans.into_iter().map(|(number, plan)| { let rows = plan.rows_of_window(); (number, plan, rows) }).collect();
+    /// Whether all of them can have these plans.
+    fn are_possible(&self, plans: &[(usize, Plan)]) -> bool {
         // These only work for a single query.
         let is_single = |number: usize| self.program.queries[number].is_repeated || self.program.queries[number].first_of_each.is_some();
-        if split.iter().any(|(number, _, rows)| rows.is_some() && is_single(*number)) {
+        !plans.iter().any(|(number, plan)| is_single(*number) && plan.rows_of_window().is_some())
+    }
+
+    /// Returns whether that's possible.
+    fn set_plans(&mut self, plans: Vec<(usize, Plan)>) -> bool {
+        if !self.are_possible(&plans) {
             return false;
         }
-        for (number, plan, rows) in split {
-            let Some(rows) = rows else {
+        for (number, plan) in plans {
+            let Some(rows) = plan.rows_of_window() else {
                 self.set_plan(number, plan);
                 continue;
             };
@@ -254,8 +292,7 @@ impl Side {
     fn take_types_of(&mut self, queries: &HashMap<usize, Types>, others: &mut [Expr], deciding: Option<&Deciding>) -> Option<()> {
         let changed = columns_with(self.origin.take_types_of(&mut self.facts, queries, deciding)?, 0);
         let rows = self.facts.most_rows as u128;
-        let sizes = self.facts.columns.iter().map(|column| Some(Size::within(column.bounds, column.ty, rows))).collect();
-        let enlarging = Enlarging { sizes, rows, deciding, ..Enlarging::new(&changed) };
+        let enlarging = Enlarging { sizes: Sizes::of_columns(&self.facts.columns, rows), deciding, ..Enlarging::new(&changed) };
         self.columns.iter_mut().chain(&mut self.filter).chain(others).for_each(|expr| *expr = enlarging.expression(expr));
         (!enlarging.failed.get()).then_some(())
     }
@@ -266,7 +303,68 @@ fn columns_with(types: Types, first: usize) -> Changed {
     types.into_iter().map(|(column, ty)| (first + column, Expr::column(first + column, ty))).collect()
 }
 
+impl LargePlan {
+    /// Whether a query with this plan needs it, if there can be so many rows after its joins.
+    pub fn is_needed(&self, plan: &Plan, rows: usize) -> bool {
+        plan.may_need_large(rows as u128) && plan.enlarged_for(rows as u128, false).is_none_or(|enlarged| enlarged.is_changed)
+    }
+}
+
 impl Plan {
+    /// What's known about the columns of its tables.
+    fn known_exactly(&self) -> Vec<Column> {
+        if self.tables().iter().all(|(origin, _)| !matches!(origin, Origin::Union { .. })) {
+            return self.known_columns();
+        }
+        // A union doesn't know yet what its sides turned out to be.
+        let mut exact = self.clone();
+        for (origin, facts) in exact.tables_mut() {
+            if let Origin::Union { sides, .. } = origin {
+                *facts = facts.of_sides(sides);
+            }
+        }
+        exact.known_columns()
+    }
+
+    /// Whether [`Self::enlarged_for`] could change something, which takes longer. For nearly all queries, that's not the case.
+    fn may_need_large(&self, rows: u128) -> bool {
+        if self.tables().into_iter().any(|(origin, _)| origin.exprs().into_iter().any(|expr| !expr.find(can_overflow).is_empty())) {
+            return true;
+        }
+        fn is_large_in(expr: &Expr, sizes: &Sizes) -> bool {
+            can_overflow(expr) && is_too_large(sizes.of(expr).value) || expr.parts().into_iter().any(|part| is_large_in(part, sizes))
+        }
+        let mut sizes = Sizes::of_columns(&self.known_exactly(), rows);
+        if self.source().own_exprs().into_iter().any(|expr| is_large_in(expr, &sizes)) {
+            return true;
+        }
+        let is_sum = |aggregate: &Aggregate, sizes: &Sizes| aggregate.pieces().is_some() || small_sum(aggregate).is_some() && is_too_large(sizes.of_aggregate(aggregate).value);
+        for operator in self.operators() {
+            let has_sum = match operator {
+                Plan::Aggregate { aggregates, .. } => aggregates.iter().any(|aggregate| is_sum(aggregate, &sizes)),
+                Plan::Window { functions, .. } => functions.iter().any(|function| matches!(&function.value, WindowValue::Aggregate(aggregate, _) if is_sum(aggregate, &sizes))),
+                _ => false,
+            };
+            if has_sum || operator.own_exprs().into_iter().any(|expr| is_large_in(expr, &sizes)) {
+                return true;
+            }
+            sizes = sizes.after(operator);
+        }
+        false
+    }
+
+    /// Gives 128 bits to everything that can need them if its tables have so many rows after joining them. `None` if that isn't possible.
+    fn enlarged_for(&self, rows: u128, all: bool) -> Option<Enlarged> {
+        let known = &self.known_exactly();
+        // If something can't be calculated from the larger values, larger sums alone may still be enough.
+        [false, true].into_iter().find_map(|only_sums| {
+            let deciding = Deciding { known, rows, all, only_sums, is_changed: Cell::new(false), changes_rows: Cell::new(false) };
+            let (source, changed) = self.source_with_types_of(&HashMap::new(), Some(&deciding))?;
+            let (plan, types) = self.enlarged(source, changed, Some(&deciding))?;
+            Some(Enlarged { plan, types, is_changed: deciding.is_changed.get(), changes_rows: deciding.changes_rows.get() })
+        })
+    }
+
     /// After window functions, nothing can be made anymore, such as functions of large decimals. If something above them needs that, these are their rows, so that the rest can read
     /// them like any table.
     fn rows_of_window(&self) -> Option<Plan> {
@@ -309,11 +407,10 @@ impl Plan {
     /// Puts its operators over this source, some of whose columns are something else now. If something can need 128 bits, that's changed as well, and all types that depend on it.
     /// Also returns which columns of the result have another type. `None` if something isn't possible with 128 bits yet.
     fn enlarged(&self, source: Plan, mut changed: Changed, deciding: Option<&Deciding>) -> Option<(Plan, Types)> {
-        let mut rows = deciding.map_or(0, |deciding| deciding.rows);
-        let mut sizes: Sizes = deciding.map_or(vec![], |deciding| deciding.known.iter().map(|column| Some(Size::within(column.bounds, column.ty, rows))).collect());
+        let mut sizes = deciding.map_or(Sizes::default(), |deciding| Sizes::of_columns(deciding.known, deciding.rows));
         let mut plan = match source {
             Plan::Join { inputs, tree } => {
-                let enlarging = Enlarging { sizes, rows, deciding, ..Enlarging::new(&changed) };
+                let enlarging = Enlarging { sizes, deciding, ..Enlarging::new(&changed) };
                 let tree = tree.changed(&|input| input, &|expr| enlarging.expression(expr));
                 if enlarging.failed.get() {
                     return None;
@@ -324,20 +421,15 @@ impl Plan {
             source => source,
         };
         for operator in self.operators() {
-            let enlarging = Enlarging { sizes, rows, deciding, ..Enlarging::new(&changed) };
+            let enlarging = Enlarging { sizes, deciding, ..Enlarging::new(&changed) };
             plan = operator.again(plan, &|expr| enlarging.expression(expr));
-            let (mut own, mut split, mut times) = (vec![], Changed::new(), 1);
+            let mut split = Changed::new();
             match (&mut plan, operator) {
-                (Plan::Aggregate { keys, sets, aggregates, .. }, Plan::Aggregate { keys: old_keys, aggregates: old, .. }) => {
-                    own = old_keys.iter().map(|key| enlarging.size(key)).chain((!sets.is_empty()).then_some(None)).chain(old.iter().map(|aggregate| enlarging.size_of(aggregate))).collect();
-                    // Each of the sets has all rows once.
-                    times = sets.len().max(1) as u128;
-                    own.iter_mut().flatten().for_each(|size| size.total = size.total.saturating_mul(times));
+                (Plan::Aggregate { keys, sets, aggregates, .. }, Plan::Aggregate { aggregates: old, .. }) => {
                     aggregates.iter_mut().zip(old).for_each(|(aggregate, old)| enlarging.enlarge_sum(aggregate, old));
                     split = split_sums(aggregates, columns_of_keys(keys, sets), &|aggregate| Some(aggregate.clone()), &|_, aggregate| aggregate);
                 }
-                (Plan::Window { kept, functions, .. }, Plan::Window { kept: old_kept, functions: old, .. }) => {
-                    own = old_kept.iter().map(|column| enlarging.size(column)).chain(old.iter().map(|function| enlarging.size_of_window(function))).collect();
+                (Plan::Window { kept, functions, .. }, Plan::Window { functions: old, .. }) => {
                     functions.iter_mut().zip(old).for_each(|(function, old)| enlarging.enlarge_window(function, old));
                     let aggregate = |function: &WindowFunction| if let WindowValue::Aggregate(aggregate, _) = &function.value { Some(aggregate.clone()) } else { None };
                     let with = |function: &WindowFunction, aggregate: Aggregate| {
@@ -351,8 +443,7 @@ impl Plan {
             if enlarging.failed.get() {
                 return None;
             }
-            rows = rows.saturating_mul(times);
-            sizes = if operator.has_own_columns() { own } else { enlarging.sizes };
+            sizes = if deciding.is_some() { enlarging.sizes.after(operator) } else { enlarging.sizes };
             if operator.has_own_columns() {
                 changed = columns_with(operator.types_that_differ(&plan), 0);
                 changed.extend(split);
@@ -462,7 +553,15 @@ impl Size {
 
     /// The same if it's within these bounds.
     fn within(Bounds { min, max, .. }: Bounds, ty: Type, rows: u128) -> Size {
+        // Without statistics, its digits still say something.
+        let Bounds { min: least, max: most, .. } = if let Type::Decimal { .. } = ty { ty.limits() } else { Bounds::ANY };
+        let (min, max) = (min.max(least), max.min(most));
         Size::of_row(if ty == Type::UInt64 { unsigned(max) } else { min.unsigned_abs().max(max.unsigned_abs()) }, rows)
+    }
+
+    /// If nothing else is known about it than its type.
+    fn of_type(ty: Type, rows: u128, is_of_row: bool) -> Size {
+        if ty.is_large() { Size { value: u128::MAX, total: u128::MAX, is_of_row } } else { Size { is_of_row, ..Size::within(ty.limits(), ty, rows) } }
     }
 
     /// If each of so many rows can have the same value.
@@ -470,34 +569,84 @@ impl Size {
         Size { value, total: value.saturating_mul(rows), is_of_row: false }
     }
 
-    /// Of an expression, given those of the columns and how many rows there are.
-    fn of(expr: &Expr, columns: &Sizes, rows: u128) -> Option<Size> {
-        let of = |expr: &Expr| Size::of(expr, columns, rows);
+}
+
+impl Sizes {
+    fn of_columns(columns: &[Column], rows: u128) -> Sizes {
+        Sizes { columns: columns.iter().map(|column| Size::within(column.bounds, column.ty, rows)).collect(), rows }
+    }
+
+    /// Those of the columns that an operator makes.
+    fn after(self, operator: &Plan) -> Sizes {
+        match operator {
+            Plan::Aggregate { keys, sets, aggregates, .. } => {
+                // Each of the sets has all rows once.
+                let times = sets.len().max(1) as u128;
+                let missing = (!sets.is_empty()).then(|| Size::of_type(crate::plan::type_of_missing_keys(keys.len()), self.rows, true));
+                let columns = keys.iter().map(|key| self.of(key)).chain(missing).chain(aggregates.iter().map(|aggregate| self.of_aggregate(aggregate)));
+                Sizes { columns: columns.map(|size| Size { total: size.total.saturating_mul(times), ..size }).collect(), rows: self.rows.saturating_mul(times) }
+            }
+            Plan::Window { kept, functions, .. } => {
+                let columns = kept.iter().map(|column| self.of(column)).chain(functions.iter().map(|function| self.of_window(function))).collect();
+                Sizes { columns, rows: self.rows }
+            }
+            Plan::Project { columns, .. } => Sizes { columns: columns.iter().map(|column| self.of(column)).collect(), rows: self.rows },
+            _ => self,
+        }
+    }
+
+    fn of(&self, expr: &Expr) -> Size {
+        let (of, rows) = (|expr: &Expr| self.of(expr), self.rows);
+        let is_of_row = |sides: [Size; 2]| sides.iter().all(|side| side.is_of_row);
         match &expr.kind {
-            ExprKind::Column(number) => columns.get(*number).copied().flatten(),
-            ExprKind::Constant(number) => Some(Size::within(Bounds::constant(*number), expr.ty, rows)),
-            ExprKind::Null => Some(Size::of_row(0, rows)),
+            ExprKind::Column(number) => self.columns[*number],
+            ExprKind::Constant(number) => Size::within(Bounds::constant(*number), expr.ty, rows),
+            ExprKind::Null => Size::of_row(0, rows),
             // What's stored for a `UBIGINT` is 2^63 smaller. These two only go from one to the other.
             ExprKind::Arithmetic { op: Arithmetic::Subtract, left, right } if right.kind == ExprKind::Constant(i64::MIN) && let ExprKind::Cast(value) = &left.kind && value.ty == Type::UInt64 => of(value),
             ExprKind::Arithmetic { op: Arithmetic::Add, left, right } if right.kind == ExprKind::Constant(i64::MIN) && expr.ty == Type::UInt64 => of(left),
-            ExprKind::Cast(value) if (value.ty == Type::UInt64) != (expr.ty == Type::UInt64) => Some(Size::within(Bounds::ANY, expr.ty, rows)),
+            ExprKind::Cast(value) if (value.ty == Type::UInt64) != (expr.ty == Type::UInt64) => Size::within(Bounds::ANY, expr.ty, rows),
             ExprKind::Cast(value) | ExprKind::Abs(value) => of(value),
             ExprKind::Case { then: left, otherwise: right, .. } | ExprKind::Extreme { left, right, .. } => {
-                let (left, right) = (of(left)?, of(right)?);
-                Some(Size { value: left.value.max(right.value), total: left.total.saturating_add(right.total), is_of_row: left.is_of_row && right.is_of_row })
+                let (left, right) = (of(left), of(right));
+                Size { value: left.value.max(right.value), total: left.total.saturating_add(right.total), is_of_row: is_of_row([left, right]) }
             }
             ExprKind::Arithmetic { op: Arithmetic::Add | Arithmetic::Subtract, left, right } => {
-                let (left, right) = (of(left)?, of(right)?);
-                Some(Size { value: left.value.saturating_add(right.value), total: left.total.saturating_add(right.total), is_of_row: left.is_of_row && right.is_of_row })
+                let (left, right) = (of(left), of(right));
+                Size { value: left.value.saturating_add(right.value), total: left.total.saturating_add(right.total), is_of_row: is_of_row([left, right]) }
             }
             ExprKind::Arithmetic { op: Arithmetic::Multiply, left, right } => {
-                let (left, right) = (of(left)?, of(right)?);
+                let (left, right) = (of(left), of(right));
                 let total = left.value.saturating_mul(right.total).min(left.total.saturating_mul(right.value));
-                Some(Size { value: left.value.saturating_mul(right.value), total, is_of_row: left.is_of_row && right.is_of_row })
+                Size { value: left.value.saturating_mul(right.value), total, is_of_row: is_of_row([left, right]) }
             }
             // Never further away than the left side.
             ExprKind::Arithmetic { op: Arithmetic::Divide | Arithmetic::Remainder, left, .. } => of(left),
-            _ => None,
+            _ => Size::of_type(expr.ty, rows, expr.column_numbers().into_iter().all(|column| self.columns[column].is_of_row)),
+        }
+    }
+
+    fn of_aggregate(&self, aggregate: &Aggregate) -> Size {
+        // Different values are at most as many.
+        let size = match if let Aggregate::Distinct(of) = aggregate { of } else { aggregate } {
+            Aggregate::Min(value) | Aggregate::Max(value) => return self.of(value),
+            Aggregate::CountRows | Aggregate::Count(_) => self.rows,
+            _ => match small_sum(aggregate) {
+                Some(value) => self.of(value).total,
+                None => return Size::of_type(aggregate.ty(), self.rows, false),
+            },
+        };
+        Size { value: size, total: size, is_of_row: false }
+    }
+
+    /// The same for a window function, where each row can have the value of a whole partition.
+    fn of_window(&self, function: &WindowFunction) -> Size {
+        let repeated = |size: Size| Size { is_of_row: size.is_of_row, ..Size::repeated(size.value, self.rows) };
+        match &function.value {
+            WindowValue::Aggregate(aggregate, _) => repeated(self.of_aggregate(aggregate)),
+            WindowValue::Of { value, .. } => repeated(self.of(value)),
+            WindowValue::Before { .. } | WindowValue::PercentRank | WindowValue::CumeDist => Size::of_type(function.ty(), self.rows, false),
+            _ => Size::repeated(self.rows, self.rows),
         }
     }
 }
@@ -525,8 +674,8 @@ fn is_large_value(expr: &Expr) -> bool {
 /// Changes the expressions of an operator.
 struct Enlarging<'a> {
     changed: &'a Changed,
+    /// Of its input, as it was before.
     sizes: Sizes,
-    rows: u128,
     /// If it isn't there, only what's about something large becomes large itself.
     deciding: Option<&'a Deciding<'a>>,
     failed: Cell<bool>,
@@ -534,32 +683,7 @@ struct Enlarging<'a> {
 
 impl<'a> Enlarging<'a> {
     fn new(changed: &'a Changed) -> Self {
-        Enlarging { changed, sizes: vec![], rows: 0, deciding: None, failed: Cell::new(false) }
-    }
-
-    fn size(&self, expr: &Expr) -> Option<Size> {
-        Size::of(expr, &self.sizes, self.rows)
-    }
-
-    /// Of an aggregate as it was before.
-    fn size_of(&self, aggregate: &Aggregate) -> Option<Size> {
-        let of = aggregate.value().and_then(|value| self.size(value));
-        // Different values are at most as many.
-        match if let Aggregate::Distinct(of) = aggregate { of } else { aggregate } {
-            Aggregate::Min(_) | Aggregate::Max(_) => of,
-            Aggregate::CountRows | Aggregate::Count(_) => Some(Size { value: self.rows, total: self.rows, is_of_row: false }),
-            _ => small_sum(aggregate).and(of).map(|of| Size { value: of.total, total: of.total, is_of_row: false }),
-        }
-    }
-
-    /// The same for a window function, where each row can have the value of a whole partition.
-    fn size_of_window(&self, function: &WindowFunction) -> Option<Size> {
-        match &function.value {
-            WindowValue::Aggregate(aggregate, _) => self.size_of(aggregate).map(|size| Size { is_of_row: size.is_of_row, ..Size::repeated(size.value, self.rows) }),
-            WindowValue::Of { value, .. } => self.size(value).map(|size| Size { is_of_row: size.is_of_row, ..Size::repeated(size.value, self.rows) }),
-            WindowValue::Before { .. } | WindowValue::PercentRank | WindowValue::CumeDist => None,
-            _ => Some(Size::repeated(self.rows, self.rows)),
-        }
+        Enlarging { changed, sizes: Sizes::default(), deciding: None, failed: Cell::new(false) }
     }
 
     fn changes(&self, is_changed: bool) {
@@ -585,8 +709,7 @@ impl<'a> Enlarging<'a> {
             });
             return;
         }
-        let is_too_large = || self.size_of(old).is_some_and(|sum| is_too_large(sum.value));
-        if small_sum(aggregate).is_some() && self.deciding.is_some_and(|deciding| deciding.all || deciding.overflowed != Overflowed::Nothing || is_too_large()) {
+        if small_sum(aggregate).is_some() && self.deciding.is_some_and(|deciding| deciding.all || is_too_large(self.sizes.of_aggregate(old).value)) {
             self.changes(true);
             *aggregate = with_large_sum(aggregate);
         }
@@ -633,7 +756,6 @@ impl<'a> Enlarging<'a> {
         }
         self.changes(needs_more);
         match &expr.kind {
-            // The kernels for small ones say which text can't be converted, and they're faster. So that's only for a second try.
             ExprKind::Parsed { value, .. } if needs_more && let Some(text) = value.unparsed() => return Expr::text_to_large(text.clone(), expr.ty, false),
             ExprKind::Convert(_) if needs_more => return Expr::float_to_large(parts[0].clone().convert_to_double(), expr.ty, false),
             _ if let Some((value, divisor)) = expr.as_rounded() => {
@@ -691,9 +813,9 @@ impl<'a> Enlarging<'a> {
         if !can_overflow(expr) {
             return false;
         }
-        match self.size(expr) {
-            Some(size) if size.is_of_row => deciding.overflowed == Overflowed::Value && is_too_large(size.value),
-            size => deciding.all || deciding.overflowed != Overflowed::Nothing || size.is_some_and(|size| is_too_large(size.value)),
-        }
+        let size = self.sizes.of(expr);
+        let needs_more = deciding.all || is_too_large(size.value);
+        deciding.changes_rows.set(deciding.changes_rows.get() || needs_more && size.is_of_row);
+        needs_more
     }
 }

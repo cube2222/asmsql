@@ -8,18 +8,7 @@
 
 **Confirmed, and open:**
 
-- **No second run because of a sum of decimals.** (Kuba doesn't oppose it, 2026-12-30) Today, a sum has 64 bits unless the largest value and the rows of the largest table say that it could need more. If a join returns more rows than that, or nothing is known about the values, it only shows at the end, and the query runs again with 128 bits. Instead, a sum gets 128 bits from the start unless 64 are proven to be enough:
-  - **The limit for the rows of a join** is the number of rows of the table that comes last, times the most matches that a key has in each stored table. That's counted while storing it. If it isn't known early enough, it's 128 bits.
-  - **Without statistics,** the digits of the type are a limit, too: a `DECIMAL(10, 2)` fits for up to 900M rows. Otherwise it's 128 bits.
-  - **The same goes for calculations with the values of a row** that could get too large in theory.
-  - **Why not always 128 bits, as in the others:** measured on 2026-12-30 at scale factor 1, that takes 0.8% more CPU time in TPC-H and 1.8% in TPC-DS, but Q51 takes 176 instead of 99 ms, Q66 68 instead of 47, and Q58 63 instead of 52. 1.5M groups with four sums take 4% more time and 7% more memory, and a sum over a window 15% and 29%.
-  - **The goal:** within 0.5% of today in TPC-H and TPC-DS, also Q51, Q58 and Q66.
-  - **Tests for each way to decide.** (Kuba, 2026-12-30) Each one checks the result, whether the sum had 64 or 128 bits, and that nothing ran twice:
-    - **Known values:** a Parquet file whose statistics prove that 64 bits are enough, and one where they don't. Also right at the limit, with totals of 2^63 - 1 and 2^63, and with negative ones.
-    - **Unknown values:** Parquet without statistics, CSV and JSON with `types`, and many small files on S3 of which only the first ones are known. Each once with a type whose digits are enough, and once with one where they aren't.
-    - **Joins:** at most one match for each key, a known number of matches that still fits, one that doesn't, and joins where it isn't known early enough. Also outer joins, several joins after each other, and grouping before a join.
-    - **What's calculated from sums:** sums of sums, windows, `UNION ALL`, `GROUPING SETS`, and products within a sum.
-    - **A random test** with values close to the limit, over all of these sources, against sums with 128 bits.
+- **Products of decimals from CSV and JSON files take 45% longer** since they have 128 bits from the start (2026-12-30): `sum(p * q)` over 6M rows took 217 ms of CPU time and takes 319 now, with `DECIMAL(12, 2)` for both. Each product is packed like a text and unpacked again for the sum. A kernel could multiply two numbers of 64 bits and add both halves of the result right away. Parquet files with statistics aren't affected, and neither are sums without a product.
 - **An infinite date in a Parquet file is shown as `5881580-07-11`.** PostgreSQL and DuckDB have `infinity` and `-infinity` for dates and timestamps, and people use it, as in `valid_to = 'infinity'`.
 - **A query crashes while planning** if two rows of `VALUES` compare very large decimals, within a `string_agg` with an order.
 - **Intervals above 292,000 years are an error,** such as `INTERVAL '100000000 months'`. All three others can do that, up to 2^31 months, so we should, too. (Kuba, 2026-12-30) A date plus such an interval is an error in the others, because the result is out of range.

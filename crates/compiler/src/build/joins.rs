@@ -450,7 +450,7 @@ impl Joins {
     }
 
     /// The most rows that there can be after the last stage.
-    pub(crate) fn most_rows(&self, last: &Stage, finished: &[Finished]) -> usize {
+    pub fn most_rows(&self, last: &Stage, finished: &[Finished]) -> usize {
         let own = if last.again { find(last.table, finished).rows } else { self.tables[last.table].facts.most_rows };
         let without_match = self.rest_of(last).map_or(0, |table| {
             let other = find(table, finished);

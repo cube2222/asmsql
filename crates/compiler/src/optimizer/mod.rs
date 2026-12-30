@@ -56,7 +56,7 @@ pub use source::Source;
 use crate::{Error, Expr, ExprKind, Facts, First, FirstOfEach, Known, Named, Origin, Plan, Program, Query, Result, SubqueryId, Type, Wanted};
 use endless::Check;
 use joins::Connections;
-use large_decimals::Overflowed;
+pub use large_decimals::LargePlan;
 use narrow::Attempt;
 use duplicates::Unique;
 use needs::{Needs, Rows};
@@ -135,6 +135,8 @@ pub struct Part {
     pub enough: Option<usize>,
     /// Whether its joins should count their pairs, because there's [another way](Outcome::ManyPairs) if there are too many.
     pub counts_pairs: bool,
+    /// How it runs if its joins can return too many rows for sums with 64 bits. Whoever runs it has to [say so](Planner::has_large_decimals).
+    pub large: Option<LargePlan>,
     pub then: Then,
 }
 
@@ -258,8 +260,8 @@ struct State {
     has_many_pairs: bool,
     /// With how many rows of recursions it has been tried in vain.
     tried: usize,
-    /// Whether a number didn't fit in 64 bits, see [`Planner::enlarge_decimals`].
-    overflowed: Overflowed,
+    /// If only its joins can say whether 64 bits are enough for its decimals, how it runs if they aren't.
+    large: Option<large_decimals::Large>,
     /// If it's a recursion, whether each round has to be planned.
     has_single_rounds: bool,
     /// How many rounds were planned, how long they took together, and when the last one started.
@@ -275,7 +277,7 @@ struct State {
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, groups_for: None, before_groups: None, has_failed_groups: false, reads_first: None, failed_groups: vec![], pairs: None, has_many_pairs: false, tried: 0, overflowed: Overflowed::Nothing, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, groups_for: None, before_groups: None, has_failed_groups: false, reads_first: None, failed_groups: vec![], pairs: None, has_many_pairs: false, tried: 0, large: None, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
     }
 }
 
@@ -393,7 +395,13 @@ impl<'a> Planner<'a> {
                 continue;
             }
             // Whether that can lead to something better is only known by now.
-            part.counts_pairs = matches!(running.of, For::Result | For::Query(_) | For::Constant(_)) && self.query_of(&running.of).is_some_and(|query| self.counts_pairs(query));
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && let Some(query) = self.query_of(&running.of) {
+                part.counts_pairs = self.counts_pairs(query);
+                part.large = self.states[query].large.as_ref().map(|large| large.query.clone());
+                if let (Some(large), Then::Store { unless: Some(most), .. }) = (&mut part.large, &part.then) {
+                    large.plan = large.plan.clone().with_at_most(*most);
+                }
+            }
             #[cfg(debug_assertions)]
             part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
             if self.options.explains {
@@ -432,7 +440,7 @@ impl<'a> Planner<'a> {
             Some(narrow::First::Attempt(attempt)) => {
                 let Attempt { plan, columns, types, most, .. } = &attempt;
                 let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None };
-                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, then };
+                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, large: None, then };
                 return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail, rows: 0 }));
             }
             Some(narrow::First::Query(query)) => return inner(query),
@@ -454,7 +462,7 @@ impl<'a> Planner<'a> {
         if let Then::Store { unless: Some(most), .. } = then {
             plan = plan.with_at_most(most);
         }
-        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, counts_pairs: false, then }, Running { of, columns, can_fail, rows: 0 }))
+        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, counts_pairs: false, large: None, then }, Running { of, columns, can_fail, rows: 0 }))
     }
 
     /// Whether something that runs right now has to be finished before anything else can be done for a query.
@@ -582,15 +590,6 @@ impl<'a> Planner<'a> {
                 return Ok(());
             }
             _ => {}
-        }
-        let overflowed = match error {
-            Error::SumOverflow => Overflowed::Sum,
-            Error::OutOfRange => Overflowed::Value,
-            _ => Overflowed::Nothing,
-        };
-        if overflowed != Overflowed::Nothing && let For::Query(_) | For::Result | For::Constant(_) = &of && let Some(query) = self.query_of(&of) && self.overflowed(query, overflowed) {
-            self.note(|_| format!("part {part} failed: {error}. It runs again with 128 bits"));
-            return Ok(());
         }
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
         if is_about_values && let Some(query) = self.query_of(&of) && self.join_without_groups(query) {

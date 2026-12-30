@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** intervals as long as in the others, and infinite dates. Sums of decimals [without second runs](workdocs/small-fixes.md). Sorts on disk, then [joins](workdocs/spilling.md), and several threads for one large gzip file (step 13).
+**Running now:** intervals as long as in the others, and infinite dates. A design for [Vortex](https://docs.vortex.dev/specs/file-format) as an extension (step 14). Sorts on disk, then [joins](workdocs/spilling.md), and several threads for one large gzip file (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 

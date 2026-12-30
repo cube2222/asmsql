@@ -953,7 +953,8 @@ mod tests {
     /// The type of an expression over the table's columns.
     fn type_of(sql: &str) -> Type {
         let Aggregate::Max(value) = &parts(&format!("SELECT max({sql}) FROM ints")).aggregates[0] else { panic!("{sql}") };
-        value.ty
+        // How many bits it has is up to the planner, and nobody sees that.
+        if let Type::LargeDecimal { digits, scale } = value.ty { decimal(digits, scale) } else { value.ty }
     }
 
     /// Mostly as in DuckDB. `typeof` says what its types are.
@@ -1079,7 +1080,7 @@ mod tests {
         assert_eq!(constant("(-(2) * 3 + 1)"), Expr::constant(-5, Type::Int32));
         assert_eq!(constant("1::decimal(5, 2)"), Expr::constant(100, decimal(5, 2)));
         assert_eq!(constant("0::decimal(38, 20)"), Expr::constant(0, decimal(38, 20)));
-        assert!(matches!(constant("1::decimal(38, 20)").kind, ExprKind::Arithmetic { op: Arithmetic::Multiply, .. }));
+        assert_eq!(constant("1::decimal(38, 20)").ty, Type::LargeDecimal { digits: 38, scale: 20 });
         // These fail, but only if there are rows.
         assert!(matches!(constant("(2147483647 + 1)").kind, ExprKind::Arithmetic { op: Arithmetic::Add, .. }));
         assert!(matches!(constant("(1 % 0)").kind, ExprKind::Arithmetic { op: Arithmetic::Remainder, .. }));

@@ -137,17 +137,17 @@ fn around_64_bits() {
     }
 }
 
-/// A join can return more rows than each of its tables has. Then the query runs again. If tables are grouped before that, it's known from the start.
+/// A join can return more rows than each of its tables has. That's known before it adds anything up, and with groups before the join, even from the start.
 #[test]
 fn more_rows_than_expected() {
     let values = vec![9_000_000_000_000_000i64; 1000];
     let total = 9_000_000_000_000_000i128 * 3_000_000;
-    for (without, runs_again) in [(vec![Optimization::GroupingFirst], true), (vec![], false)] {
+    for without in [vec![Optimization::GroupingFirst], vec![]] {
         let optimizer = OptimizerOptions { without: without.into_iter().collect(), ..options().optimizer };
         let mut engine = Engine::new(runtime::Options { record: true, optimizer, ..options() });
         engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 1000])), ("x".into(), MemoryColumn::typed(Type::Decimal { digits: 16, scale: 0 }, &values))]));
         let result = engine.query("SELECT sum(a.x) FROM t a JOIN t b ON a.k = b.k JOIN (SELECT 1 AS k FROM t LIMIT 3) c ON a.k = c.k").unwrap();
-        assert_eq!(result.record.iter().any(|note| note.text.contains("It runs again with 128 bits")), runs_again, "{:?}", result.record);
+        assert!(result.record.iter().any(|note| note.text.contains("128 bits")), "{:?}", result.record);
         let row: Vec<String> = result.rows.iter().next().unwrap().map(|value| value.unwrap().to_string()).collect();
         assert_eq!(row, [total.to_string()]);
     }

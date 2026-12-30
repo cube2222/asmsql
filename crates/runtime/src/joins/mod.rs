@@ -74,6 +74,7 @@ use ends::Ends;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
 use std::{
+    cell::OnceCell,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -176,8 +177,11 @@ fn position(scan: &Scan, source: ColumnSource) -> usize {
 }
 
 impl Engine {
-    /// `tables` are in the order of the query.
-    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+    /// `tables` are in the order of the query. Once it's certain how many rows there can be at most, `large` returns the joins to go on with, if these are others: they have the same
+    /// tables and conditions, but larger sums.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, large: &dyn Fn(usize) -> Result<Option<Joins>>, to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let with_large = OnceCell::new();
         let mut run = Run { engine: self, tables, names, joins, to, memory, cancel, started: Instant::now(), finished: vec![], stored: vec![] };
         let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], to, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
@@ -187,14 +191,21 @@ impl Engine {
         let JoinOptions { rule, at_once, by_row, running, .. } = &self.options.joins;
         let choosing = Choosing { rule, at_once: *at_once, by_row: *by_row };
         loop {
-            let step = joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
+            let step = run.joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
+            if let Some(JoinStep::Last(stage) | JoinStep::ByRow(stage, _)) = &step
+                && with_large.get().is_none()
+                && let Some(large) = large(run.joins.most_rows(stage, &run.finished))?
+            {
+                run.joins = with_large.get_or_init(|| large);
+                continue;
+            }
             match step.ok_or_else(|| compiler::Error::Unsupported("these joins, because no order for them was found".into()))? {
                 JoinStep::ByRow(stage, by_row) => {
                     cancel.note(|| format!("  {} comes last, grouped by the rows of {}", run.describe(&stage), run.names_of(by_row.tables.iter().map(|rows| rows.table))));
                     return run.by_row(&stage, &by_row);
                 }
                 JoinStep::Last(stage) => {
-                    let last = joins.last_stage(&stage, &run.finished, *running, None)?;
+                    let last = run.joins.last_stage(&stage, &run.finished, *running, None)?;
                     let totals = last.running.map_or(String::new(), |RunningStage { table, is_between, .. }| {
                         let ends = if is_between { "from its first match to its last one" } else { "from one match on" };
                         format!(", without any pairs: each row counts for the rows of {} {ends}", names[table])

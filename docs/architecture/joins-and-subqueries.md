@@ -85,6 +85,15 @@ customer: look up c_nationkey  → 150,000 rows → groups, where c_acctbal is m
 
 **That's not the same as grouping before the lookups,** which a thread can do with the rows of the last table, and which is measured while the query runs. It has the same groups at the end, but doesn't need an own query, and can't help if the other tables are what's repeated.
 
+## How many bits sums have
+
+A sum of decimals has 64 bits if the largest value, times the number of rows, is proven to fit. Otherwise, it has 128. That must be known before anything is added up, because a query never runs a second time to find out.
+
+- **Without a join,** the footers of the files say how many rows there are and how large the values can be. For CSV and JSON, it's the size of the files and the digits of the type.
+- **With a join,** rows can come many times. The product of all tables is hardly ever small enough, but the last step knows better: all other tables are stored by then, with the most matches that a key has in each of them. So there are two plans for such a query, and this step chooses one. Up to there, both are the same.
+
+In TPC-H and TPC-DS at scale factor 5, three queries have 128 bits. If the result goes to a file, it's only written once the choice is made, because the types of the columns depend on it.
+
 ## How subqueries run
 
 In expressions, the first of these that's possible is taken:

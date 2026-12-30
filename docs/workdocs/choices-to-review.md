@@ -121,6 +121,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`s NOT LIKE ANY ('a%', 'b%')` is true if one of the patterns doesn't match,** as in PostgreSQL. `NOT LIKE ALL` is for texts that match none of them.
 - **`HUGEINT` is another name for `DECIMAL(38, 0)`,** so the largest ones, with 39 digits, are an error.
 - **`try(...)` only works for casts, `strptime` and sums of whole numbers.** For everything else that can fail, it's an error that says so.
+- **`format` is the one of DuckDB if there are any `{}`, and the one of PostgreSQL otherwise.** Both only take a constant that says what it looks like, and so does `printf`.
+- **`ARRAY[1, NULL] @> ARRAY[NULL]` is false,** as in PostgreSQL and DataFusion, but not in DuckDB.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
 - **Rows of many files on S3 come in the order in which the files arrive,** so without an `ORDER BY`, it can change from run to run. Before, it was the order of the names, but that was never promised.
 - **If the first file has a `SMALLINT` and a later one an `INTEGER`,** the column is a `SMALLINT`, and larger values are an error, as in DuckDB. Before, it became an `INTEGER`.
@@ -132,6 +134,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **UUIDs in Parquet files are texts with small letters,** because there's no type for them. So `id = 'ABCD...'` with capital letters finds nothing, and in DuckDB and PostgreSQL it does.
 - **`http://` works as well as `https://`,** as in DuckDB. But if a server with `https://` says that the file is at an address with `http://`, that's an error.
 - **If a server can't send parts of a file, all of it is kept in memory.** More than the memory limit of a query is an error.
+- **`printf('%.2f', 2.675)` is 2.68,** because `2.675` is a decimal and gets rounded as one, like `round(2.675, 2)`. C and DuckDB first make a float of it, which is slightly smaller, and return 2.67.
 
 ## Waiting for Kuba
 

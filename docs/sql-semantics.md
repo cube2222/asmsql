@@ -114,6 +114,12 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `try(x::INTEGER)`, `try(x + 1)` | Error | Null instead of an error, for nearly all functions | Error | Like DuckDB, but only for casts, `strptime` and sums of whole numbers |
 | `max(x, 3)`, `min(x, 3)`, `arg_max(a, x, 3)` and `arg_min(a, x, 3)` | Error | A list of the best values | Error | Like DuckDB |
 | `array_agg(x ORDER BY y LIMIT 3)`, from BigQuery | Error | Error | Error | The first three |
+| `hex(255)`, `to_hex(255)` | Error, `ff` | `FF`, `FF` | Error, `ff` | `FF`, `ff` |
+| `format('%s of %s', a, b)` | Works, with nulls as empty texts | Leaves the `%s` as they are | Error | Like PostgreSQL, for a constant format without other kinds of `%` |
+| `format('{} of {:,.2f}', a, b)`, `printf('%05d', a)` | Error | Works | Error | Like DuckDB, for a constant format and the usual kinds |
+| `isnan(x)`, `isinf(x)` | Error | Works | Only `isnan` | Works |
+| `make_interval(days => 10)` | Works | Error | Error | Works |
+| `sha1(s)`, `strip_accents(s)` | Error | Works | Error | Works |
 | `true = 1` | Error | Works | Error | Error |
 | `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
 
@@ -519,6 +525,9 @@ DataFusion has no JSON type.
 | `array_length(a, 1)` of an empty list | **Null** | 0 | 0 |
 | `array_length(a, 2)` of a list of numbers | Null | Error | Null |
 | `array_remove`, `array_replace`, `array_positions` | Work | None | Work |
+| `a && b`, `a @> b`, `a <@ b` | Work | Work | Work |
+| `ARRAY[1, NULL] @> ARRAY[NULL]` | **False** | True | False, as in PostgreSQL and DataFusion |
+| `array_union(a, b)` and `array_except(a, b)`, from DataFusion and Spark | None | None | Work, each value once, also null |
 | `5 = ANY(a)` if `a` is null | Null | False | Null |
 | `NULL::INTEGER[] \|\| ARRAY[1]` | `[1]` | Null | `[1]` |
 | Length of `string_to_array('', ',')` | 0 | 1 | 0 |

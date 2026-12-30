@@ -1,4 +1,4 @@
-//! `upper` and `lower`. Each character is changed on its own, so a string never has more of them than before, but it can have more
+//! `upper`, `lower` and `strip_accents`. Each character is changed on its own, so a string never has more of them than before, but it can have more
 //! bytes.
 //!
 //! ASCII only takes flipping a bit in some of the bytes, 16 at a time. All other characters are looked up:
@@ -7,7 +7,7 @@
 //! number of the character → its first bits choose a page → its last 6 bits an entry → which bits of its bytes are different
 //! ```
 
-use super::{SHORT_TEXT, Text, TextWork, WorkSize, address, length, like::lower, text_at};
+use super::{SHORT_TEXT, Text, TextWork, WorkSize, address, length, like::lower, regex::parse::{Set, unicode}, text_at};
 use crate::generate::first_bytes;
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, Q, Val, Var, X};
 use std::{collections::BTreeMap, mem::offset_of, ops::Range, sync::LazyLock};
@@ -16,9 +16,14 @@ use std::{collections::BTreeMap, mem::offset_of, ops::Range, sync::LazyLock};
 pub enum Case {
     Upper,
     Lower,
+    /// Letters without their accents, such as `e` for `é`. What's an accent on its own is left out.
+    WithoutAccents,
 }
 
-/// No character after this one has another case.
+/// Letters, each of them with all characters that are the same with one or more accents, by the canonical decomposition of Unicode 16.0.
+const ACCENTS: &str = include_str!("accents.txt");
+
+/// No character after this one has another case, or an accent. Only some that choose between forms of others are later, and stay.
 pub const LAST: u32 = 0x1ffff;
 
 /// How much can be written after the last new string.
@@ -26,20 +31,22 @@ const SLACK: usize = 64;
 
 impl Case {
     pub fn change(self, char: char) -> char {
-        if self == Case::Lower {
-            return lower(char);
-        }
-        let mut upper = char.to_uppercase();
-        match (upper.next(), upper.next()) {
-            (Some(upper), None) => upper,
-            // Such as `SS` for `ß`. There can still be a single character whose lowercase is this one, here `ẞ`.
-            _ => UNUSUAL.get(&char).copied().unwrap_or(char),
+        self.changed(char).unwrap_or(char)
+    }
+
+    /// `None` if nothing takes its place.
+    fn changed(self, char: char) -> Option<char> {
+        match self {
+            Case::Upper => Some(upper(char)),
+            Case::Lower => Some(lower(char)),
+            Case::WithoutAccents if MARKS.contains(char as u32) && char as u32 <= LAST => None,
+            Case::WithoutAccents => Some(LETTERS.get(&char).copied().unwrap_or(char)),
         }
     }
 
     /// A simple version, for tests and constants.
     pub fn apply(self, text: &[u8]) -> Vec<u8> {
-        text.utf8_chunks().flat_map(|chunk| [chunk.valid().chars().map(|char| self.change(char)).collect::<String>().into_bytes(), chunk.invalid().to_vec()].concat()).collect()
+        text.utf8_chunks().flat_map(|chunk| [chunk.valid().chars().filter_map(|char| self.changed(char)).collect::<String>().into_bytes(), chunk.invalid().to_vec()].concat()).collect()
     }
 
     pub fn work_size(self, lens: impl Iterator<Item = usize>) -> WorkSize {
@@ -62,6 +69,23 @@ impl Case {
     }
 }
 
+fn upper(char: char) -> char {
+    let mut upper = char.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) => upper,
+        // Such as `SS` for `ß`. There can still be a single character whose lowercase is this one, here `ẞ`.
+        _ => UNUSUAL.get(&char).copied().unwrap_or(char),
+    }
+}
+
+/// What's on its own if it isn't a part of a letter.
+static MARKS: LazyLock<Set> = LazyLock::new(|| unicode(r"\p{M}").expect("it exists"));
+
+/// The letter without accents, for each one that has some.
+static LETTERS: LazyLock<BTreeMap<char, char>> = LazyLock::new(|| {
+    ACCENTS.split_whitespace().flat_map(|letters| letters.chars().skip(1).map(|char| (char, letters.chars().next().expect("there are several")))).collect()
+});
+
 /// The uppercase of characters where Rust knows more than one.
 static UNUSUAL: LazyLock<BTreeMap<char, char>> = LazyLock::new(|| {
     let all = ('\0'..=char::from_u32(LAST).expect("it's one")).filter(|upper| lower(*upper) != *upper);
@@ -75,14 +99,14 @@ pub struct Table {
     pub entries: Vec<u32>,
 }
 
-static TABLES: LazyLock<[Table; 2]> = LazyLock::new(|| {
-    [Case::Upper, Case::Lower].map(|case| {
+static TABLES: LazyLock<[Table; 3]> = LazyLock::new(|| {
+    [Case::Upper, Case::Lower, Case::WithoutAccents].map(|case| {
         let bytes = |char: char| {
             let mut bytes = [0; 4];
             char.encode_utf8(&mut bytes);
             u32::from_le_bytes(bytes)
         };
-        let entry = |number: u32| char::from_u32(number).map_or(0, |char| bytes(char) ^ bytes(case.change(char)));
+        let entry = |number: u32| char::from_u32(number).map_or(0, |char| bytes(char) ^ case.changed(char).map_or(0, bytes));
         let mut table = Table { pages: vec![], entries: vec![] };
         // Everything after the last one is on its page, which has no changes.
         for page in 0..=LAST >> 6 {
@@ -99,6 +123,9 @@ static TABLES: LazyLock<[Table; 2]> = LazyLock::new(|| {
 
 /// Changes the letters among some bytes, as far as they are ASCII.
 fn change_ascii(f: &mut Builder, case: Case, bytes: Val<B16>) -> Val<B16> {
+    if case == Case::WithoutAccents {
+        return bytes;
+    }
     let (first, last) = if case == Case::Upper { (b'a', b'z') } else { (b'A', b'Z') };
     let (before, size) = (f.constant::<B16>([first; 16]), f.constant::<B16>([last - first + 1; 16]));
     let distance = f.sub_16b(bytes, before);

@@ -158,7 +158,7 @@ def functions():
     yield from of_several("array_to_string", lists, ["','"], ["'?'"])
     yield "list[i]", [f"({a})[{i}]" for a in lists for i in ["1", "2", "0", "9", "NULL"]]
     yield "list[i:j]", [f"({a})[{i}:{j}]" for a in lists for i in ["1", "2"] for j in ["1", "2", "9"]]
-    for op in ["=", "<>", "<", ">="]:
+    for op in ["=", "<>", "<", ">=", "&&", "@>", "<@"]:
         yield f"list {op} list", [f"{a} {op} {b}" for ty in ["INTEGER[]", "VARCHAR[]"] for a in all_of(ty) for b in all_of(ty)]
     yield "= ANY(list)", [f"{x} = ANY({a})" for a in all_of("INTEGER[]") for x in ["1", "9", "NULL"]]
 

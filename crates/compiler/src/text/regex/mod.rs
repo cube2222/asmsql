@@ -13,7 +13,7 @@
 mod calculated;
 mod check;
 mod generate;
-mod parse;
+pub mod parse;
 mod program;
 mod run;
 mod similar;

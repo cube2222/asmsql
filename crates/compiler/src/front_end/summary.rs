@@ -18,6 +18,7 @@ use super::{
     star::{Expanded, Star},
     statement::{parsed, parsed_expr as expression},
     tables::TableScope,
+    template::filled,
     types,
 };
 use crate::{Result, Type};
@@ -94,11 +95,7 @@ fn cells(column: &Expr, name: &str, ty: Type) -> [Expr; 12] {
     let is_number = types::is_exact_number(ty.without_small()) || ty.is_float();
     let is_time_of_day = matches!(ty, Type::Time | Type::TimeNs);
     let is_moment = matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_));
-    let of = |sql: &str| {
-        let mut expr = expression(sql);
-        put(&mut expr, column);
-        expr
-    };
+    let of = |sql: &str| filled(sql, &[("x", column)]);
     let average = match ty {
         _ if is_number || is_time_of_day => of("avg(x)::VARCHAR"),
         Type::TimestampTz(_) | Type::TimestampTzNs(_) => of("(make_timestamp(avg(epoch_us(x))::BIGINT) AT TIME ZONE 'UTC')::VARCHAR"),
@@ -125,22 +122,6 @@ fn cells(column: &Expr, name: &str, ty: Type) -> [Expr; 12] {
         expression("count(*)"),
         of("round(100.0 * (count(*) - count(x)) / nullif(count(*), 0), 2)::DECIMAL(9, 2)"),
     ]
-}
-
-/// Puts a column in place of `x`.
-fn put(expr: &mut Expr, column: &Expr) {
-    struct Put<'a>(&'a Expr);
-    impl ast::VisitorMut for Put<'_> {
-        type Break = ();
-
-        fn post_visit_expr(&mut self, expr: &mut Expr) -> std::ops::ControlFlow<()> {
-            if matches!(expr, Expr::Identifier(name) if name.value == "x" && name.quote_style.is_none()) {
-                *expr = self.0.clone();
-            }
-            std::ops::ControlFlow::Continue(())
-        }
-    }
-    _ = super::walk::walk_mut(expr, &mut Put(column));
 }
 
 impl Clauses<'_> {

@@ -531,7 +531,7 @@ fn new_strings() {
         let len = random.below(most);
         let functions = [
             TextFunction::Reverse,
-            TextFunction::Digest([DigestKind::Md5, DigestKind::Sha224, DigestKind::Sha256, DigestKind::Sha384, DigestKind::Sha512][round % 5]),
+            TextFunction::Digest([DigestKind::Md5, DigestKind::Sha1, DigestKind::Sha224, DigestKind::Sha256, DigestKind::Sha384, DigestKind::Sha512][round % 6]),
             TextFunction::Encode([Encoding::Base64, Encoding::Hex][round % 2]),
             TextFunction::Capitalize,
             TextFunction::Pad(Pad::new(len, fill, random.below(2) == 0)),
@@ -745,7 +745,7 @@ fn several_values() {
 fn upper_and_lower() {
     let mut random = Random(12);
     let characters: Vec<char> = ('\0'..=char::MAX).filter(|char| (*char as u32) < 0x3_0000 || (*char as u32).is_multiple_of(97)).collect();
-    for function in [TextFunction::Case(Case::Upper), TextFunction::Case(Case::Lower), TextFunction::Capitalize, TextFunction::Reverse] {
+    for function in [TextFunction::Case(Case::Upper), TextFunction::Case(Case::Lower), TextFunction::Case(Case::WithoutAccents), TextFunction::Capitalize, TextFunction::Reverse] {
         for (number, some) in characters.chunks(2000).enumerate() {
             let around = |char: &char| match number % 3 {
                 0 => format!("{char}"),

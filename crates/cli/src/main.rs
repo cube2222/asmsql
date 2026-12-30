@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "usage: sqlasm [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--no-folders] [--union-by-name] [--time-zone <name>] <statements>
+const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--sample <rows>] [--no-folders] [--union-by-name] [--time-zone <name>] <statements>
 
 There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN
 and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
@@ -44,6 +44,14 @@ fn main() -> ExitCode {
     allow_many_files();
     clean_up_at_signals();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| ["--help", "-h"].contains(&&arg[..])) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| ["--version", "-V"].contains(&&arg[..])) {
+        println!("asmsql {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
     let mut options = Options::default();
     if let Some(megabytes) = take_number(&mut args, "--query-memory") {

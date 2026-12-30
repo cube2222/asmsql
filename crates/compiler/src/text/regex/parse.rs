@@ -114,7 +114,7 @@ static CASES: LazyLock<BTreeMap<char, Vec<char>>> = LazyLock::new(|| {
 pub static WORD: LazyLock<Set> = LazyLock::new(|| unicode(r"\w").expect("it exists"));
 
 /// The characters of a class in Unicode 16.0. `None` if there's no class with this name.
-fn unicode(class: &str) -> Option<Set> {
+pub fn unicode(class: &str) -> Option<Set> {
     match regex_syntax::parse(class).ok()?.into_kind() {
         HirKind::Class(Class::Unicode(class)) => Some(Set::new(class.iter().map(|range| (range.start() as u32, range.end() as u32)).collect())),
         // There's only one of them.

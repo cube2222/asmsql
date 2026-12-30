@@ -1,15 +1,16 @@
-//! `md5`, `sha256` and its relatives.
+//! `md5`, `sha1`, `sha256` and its relatives.
 //!
 //! A text is hashed in blocks of 64 or 128 bytes, one after the other. The last block is a copy that's filled up: with a 1, zeros, and how many bits the text has. The result is
 //! text as well, with two hexadecimal digits for each byte.
 
-use super::{TEXT_SLACK, TextVars, WorkSize, length, md5::Md5, sha256::Sha256, sha512::Sha512, text_at};
+use super::{TEXT_SLACK, TextVars, WorkSize, length, md5::Md5, sha1::Sha1, sha256::Sha256, sha512::Sha512, text_at};
 use backend::{B16, BitRange, Builder, Cond, Mask, P, Q, Val, Var, X};
 use std::array::from_fn;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DigestKind {
     Md5,
+    Sha1,
     Sha224,
     Sha256,
     Sha384,
@@ -21,6 +22,7 @@ macro_rules! of_kind {
     ($kind:expr, $function:ident($($argument:expr),*)) => {
         match $kind {
             DigestKind::Md5 => $function::<Md5>($($argument),*),
+            DigestKind::Sha1 => $function::<Sha1>($($argument),*),
             DigestKind::Sha224 => $function::<Sha256<56>>($($argument),*),
             DigestKind::Sha256 => $function::<Sha256<64>>($($argument),*),
             DigestKind::Sha384 => $function::<Sha512<96>>($($argument),*),

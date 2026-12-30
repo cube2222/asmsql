@@ -8,6 +8,7 @@ use compiler::{
     json::{self, BracketsFn, JsonFindFn, JsonFinder, UnescapeFn},
     levels::{self, MOST_LEVEL_BITS, ReachedFn, RowsFn, StartsFn, UnpackFn},
     lists::{self, RangesFn, RangesKind, SameFn},
+    planes::{self, DifferencesFn, PlaneKernel, PlanesFn},
     deflate, zstd,
 };
 use std::{
@@ -183,6 +184,18 @@ pub fn zstd_copy(copier: zstd::Copier) -> zstd::CopyFn {
 pub fn unpack_levels(width: usize) -> UnpackFn {
     static KERNELS: [OnceLock<Kernel>; MOST_LEVEL_BITS + 1] = [const { OnceLock::new() }; MOST_LEVEL_BITS + 1];
     unsafe { KERNELS[width].get_or_init(|| compile(|| levels::unpack(width))).function() }
+}
+
+/// The kernels that split rows into their bytes, and that put them together again.
+pub fn planes(kernel: PlaneKernel) -> PlanesFn {
+    static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
+    unsafe { KERNELS[kernel as usize].get_or_init(|| compile(|| kernel.generate())).function() }
+}
+
+/// The kernel that finds out which bits aren't the same in all numbers.
+pub fn differences() -> DifferencesFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(planes::differences)).function() }
 }
 
 /// The kernel that finds out which levels are large enough.

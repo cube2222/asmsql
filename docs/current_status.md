@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** intervals as long as in the others, and infinite dates. Threads without work that wait for nothing, which is one reason why short joins got slower. Smaller blocks on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
+**Running now:** intervals as long as in the others, and infinite dates. Threads without work that wait for nothing, which is one reason why short joins got slower. Sorts on disk, then [joins](workdocs/spilling.md), and several threads for one large gzip file (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -43,7 +43,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | TPC-DS Q72 | 29% | 1 to 2% at scale factor 10, on one core | Not known. It's not another plan, and not how row groups are handed out |
   | TPC-DS Q11 | 16% | 1 to 2% at scale factor 10, on one core | Not known |
   | Join Order Benchmark | 7% | 4%, but not in CPU time | Since threads can share a row group (`6481787f`), those with nothing to do wait until the end of each step. That's about 1.3%, and is being fixed. Starting the program takes 0.3 to 0.5 ms longer, because it has grown. For the rest, there's no single cause |
-- **To measure the next time that the large machine runs:** Q72 and Q11 at scale factor 100, in turns with `13832b0b`, `76afffce`, `08f2ed4c`, `6481787f`, `e84cca5e`, `41163dcf` and `235fdd31`. If one of them stands out, then `PERF=1 scripts/scaling.py` for that one and the one before.
+- **To measure the next time that the large machine runs:** Q72 and Q11 at scale factor 100, in turns with `13832b0b`, `76afffce`, `08f2ed4c`, `6481787f`, `e84cca5e`, `41163dcf` and `235fdd31`. These programs are in `local/experiments/large-machine/`, built for Graviton5. If one of them stands out, then `PERF=1 scripts/scaling.py` for that one and the one before.
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
@@ -86,12 +86,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
     - Read a table only once for several subqueries.
-    - gzip as a kernel, and with several threads for one large file. Decompressing is about 70% of the CPU time for CSV files with gzip.
+    - gzip as a kernel is done, and about twice as fast as before. Several threads for one large file are being built.
     - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
     - Grouping before joins that multiply rows is done, for `count`, `sum`, `avg` and all aggregates where repeated rows make no difference. How it works is in [joins and subqueries](architecture/joins-and-subqueries.md).
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
-    - [Spill to disk](workdocs/spilling.md) behind a flag: groups are done, with `--spill <folder>`. 30M of them take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Next are smaller blocks, sorts and joins. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+    - [Spill to disk](workdocs/spilling.md) behind a flag: groups are done, with `--spill <folder>`. 30M of them take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. What's written is split into bytes, and takes about half the space for numbers. Next are sorts and joins. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).

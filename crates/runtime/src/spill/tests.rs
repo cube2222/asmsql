@@ -79,7 +79,8 @@ fn fake(problem: Problem) -> In {
 }
 
 /// Rows with a number and two texts, which can be long.
-const TEXTS: TextsAt = TextsAt { words: 5, at: &[1, 3] };
+const ROW: usize = 5;
+const TEXTS: TextsAt = TextsAt { size: ROW * 8, at: &[1, 3] };
 
 fn texts(row: usize) -> [String; 2] {
     let long = |salt: usize| format!("{row} {}", "-".repeat((row * 7919 + salt) % 61));
@@ -100,13 +101,13 @@ fn write<'a>(spill: &Spill<'a>, memory: &'a QueryMemory, from: usize, count: usi
     let rows = rows(from, count, &own);
     // In several pieces.
     let piece = |rows: &[u64]| Ok(Rows { memory: rows.to_vec(), bytes: size_of_val(rows), reservation: memory.reserve(size_of_val(rows))? });
-    let pieces = rows.chunks(TEXTS.words * (1 + count / 3)).map(piece).collect::<Result<_>>()?;
+    let pieces = rows.chunks(ROW * (1 + count / 3)).map(piece).collect::<Result<_>>()?;
     unsafe { spill.write(pieces, TEXTS) }
 }
 
 fn check(loaded: &Rows, from: usize, count: usize) {
-    assert_eq!(loaded.bytes, count * TEXTS.words * 8);
-    for (number, row) in (from..).zip(loaded.memory[..loaded.bytes / 8].chunks(TEXTS.words)) {
+    assert_eq!(loaded.bytes, count * ROW * 8);
+    for (number, row) in (from..).zip(loaded.memory[..loaded.bytes / 8].chunks(ROW)) {
         let texts_of_row = [1, 3].map(|at| unsafe { String::from_utf8(Text { first: row[at], rest: row[at + 1] }.bytes().to_vec()) }.unwrap());
         assert_eq!((row[0], texts_of_row), (number as u64, texts(number)));
     }
@@ -121,9 +122,9 @@ fn io() -> tokio::runtime::Runtime {
 fn rows_come_back() {
     let (io, folder) = (io(), Folder(std::env::temp_dir()));
     let slow = fake(Problem::Slow(Duration::from_micros(300)));
-    for place in [&folder as &dyn Place, &slow, &fake(Problem::None)] {
+    for (place, zstd) in [(&folder as &dyn Place, UseZstd::IfBusy), (&slow, UseZstd::IfBusy), (&folder, UseZstd::Always), (&fake(Problem::None), UseZstd::Never)] {
         let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
-        let spill = Spill::new(place, io.handle(), &memory, &cancel);
+        let spill = Spill::new(place, zstd, io.handle(), &memory, &cancel);
         std::thread::scope(|scope| {
             for thread in 0..4 {
                 let (spill, memory) = (&spill, &memory);
@@ -137,7 +138,10 @@ fn rows_come_back() {
                 });
             }
         });
-        assert!(spill.written() > 4 * 15 * 3700 * 40);
+        let [written, before] = spill.written();
+        assert!(before > 4 * 15 * 3700 * 40);
+        // Half of each address and most of each number are the same everywhere, and all texts are nearly the same.
+        assert!(written < before / if zstd == UseZstd::Always { 4 } else { 1 }, "{written} of {before} bytes, {zstd:?}");
         drop(spill);
         assert_eq!(memory.used(), 0);
     }
@@ -148,7 +152,7 @@ fn rows_come_back() {
 fn threads_wait_for_a_slow_disk() {
     let (io, slow) = (io(), fake(Problem::Slow(Duration::from_millis(1))));
     let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
-    let spill = Spill::new(&slow, io.handle(), &memory, &cancel);
+    let spill = Spill::new(&slow, UseZstd::Never, io.handle(), &memory, &cancel);
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let (spill, memory) = (&spill, &memory);
@@ -165,11 +169,52 @@ fn many_blocks_wait() {
     // Until the first ones are written, all others wait.
     let (io, slow) = (io(), fake(Problem::Slow(Duration::from_secs(3))));
     let (memory, cancel, start) = (QueryMemory::new(1 << 30), Cancel::new(), Instant::now());
-    let spill = Spill::new(&slow, io.handle(), &memory, &cancel);
+    let spill = Spill::new(&slow, UseZstd::Never, io.handle(), &memory, &cancel);
     let blocks: Vec<Block> = (0..60_000).map(|i| write(&spill, &memory, i, 1).unwrap()).collect();
-    let (waited, time) = (memory.later() / (TEXTS.words * 8), start.elapsed());
+    let (waited, time) = (memory.later() / (ROW * 8), start.elapsed());
     drop((blocks, spill));
     assert!(waited > 20_000 && time < Duration::from_secs(12), "{waited} of them, {time:?}");
+}
+
+#[test]
+fn who_is_faster() {
+    let (mut disk, zstd) = (Speed::default(), Speed { bytes: 200e6, seconds: 1.0 });
+    assert!(!disk.is_busy_for(1 << 40, zstd, 1));
+    // It takes 10 ms for the 1.3 MB that wait, and zstd takes 5 ms for a megabyte.
+    disk.add(13_000_000, Duration::from_millis(100));
+    assert!(disk.is_busy_for(1_300_000, zstd, 1_000_000) && !disk.is_busy_for(500_000, zstd, 1_000_000) && !disk.is_busy_for(0, zstd, 1));
+    // Once it's 100 times as fast for a while, what happened before hardly counts anymore.
+    (0..5).for_each(|_| disk.add(13_000_000_000, Duration::from_secs(1)));
+    assert!(!disk.is_busy_for(1_300_000, zstd, 1_000_000) && disk.is_busy_for(130_000_000, zstd, 1_000_000));
+}
+
+/// How many of 200 blocks of 40 KB were tried with zstd, and how much smaller everything got, with a disk that takes so long for each of them.
+fn with_disk(time: Duration, block: impl Fn(&Spill, &QueryMemory, usize)) -> (u64, u64) {
+    let (io, slow) = (io(), fake(Problem::Slow(time)));
+    // Only a few blocks can wait at the same time, so the first ones are done before most of the others.
+    let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
+    let spill = Spill::new(&slow, UseZstd::IfBusy, io.handle(), &memory, &cancel);
+    (0..200).for_each(|number| block(&spill, &memory, number));
+    let [written, before] = spill.written();
+    let tried = spill.compressed[0].load(Relaxed) - ZSTD_SPEED / 100;
+    (tried * 200 / before, before / written)
+}
+
+#[test]
+fn zstd_is_used_if_the_disk_is_busy() {
+    // The texts of these rows are nearly the same.
+    let similar = |spill: &Spill, memory: &QueryMemory, number: usize| drop(write(spill, memory, number * 1000, 1000).unwrap());
+    let (tried, smaller) = with_disk(Duration::from_millis(200), similar);
+    assert!(tried > 50 && smaller >= 2, "{tried} of them, a {smaller}th is left");
+    // Nothing makes random numbers smaller, so most of these don't try it for long.
+    let random = |spill: &Spill, memory: &QueryMemory, number: usize| {
+        let mut state = number as u64;
+        let rows: Vec<u64> = (0..5000).map(|_| random::next(&mut state)).collect();
+        let reservation = memory.reserve(size_of_val(&rows[..])).unwrap();
+        drop(unsafe { spill.write(vec![Rows { bytes: size_of_val(&rows[..]), memory: rows, reservation }], TextsAt { size: 40, at: &[] }).unwrap() });
+    };
+    let (tried, _) = with_disk(Duration::from_millis(200), random);
+    assert!((1..20).contains(&tried), "{tried} of them");
 }
 
 #[test]
@@ -177,7 +222,7 @@ fn errors() {
     let io = io();
     let message = |problem: Problem| {
         let (place, memory, cancel) = (fake(problem), QueryMemory::new(4 << 20), Cancel::new());
-        let spill = Spill::new(&place, io.handle(), &memory, &cancel);
+        let spill = Spill::new(&place, UseZstd::Always, io.handle(), &memory, &cancel);
         // It can take some more blocks until somebody knows about a failed write.
         let blocks: Result<Vec<Block>> = (0..200).map(|i| write(&spill, &memory, i * 100, 100)).collect();
         blocks.and_then(|blocks| blocks.into_iter().try_for_each(|block| spill.read(block, TEXTS).map(drop))).unwrap_err().to_string()
@@ -186,7 +231,7 @@ fn errors() {
     assert_eq!(message(Problem::Unreadable), "spilling to a fake: Input/output error (os error 5)");
     assert_eq!(message(Problem::Broken), "spilling to a fake: the disk returned something else than what was written");
     let (nowhere, memory, cancel) = (Folder("/nothing/like/that".into()), QueryMemory::new(4 << 20), Cancel::new());
-    let error = write(&Spill::new(&nowhere, io.handle(), &memory, &cancel), &memory, 0, 10).unwrap_err();
+    let error = write(&Spill::new(&nowhere, UseZstd::IfBusy, io.handle(), &memory, &cancel), &memory, 0, 10).unwrap_err();
     assert_eq!(error.to_string(), "spilling to /nothing/like/that: No such file or directory (os error 2)");
 }
 
@@ -195,7 +240,7 @@ fn errors() {
 fn cancelled_while_waiting() {
     let (io, stuck) = (io(), fake(Problem::Slow(Duration::from_secs(2))));
     let (memory, cancel) = (QueryMemory::new(1 << 20), Cancel::new());
-    let spill = Spill::new(&stuck, io.handle(), &memory, &cancel);
+    let spill = Spill::new(&stuck, UseZstd::Never, io.handle(), &memory, &cancel);
     let start = Instant::now();
     let error = std::thread::scope(|scope| {
         let writes = scope.spawn(|| (0..10).try_for_each(|i| write(&spill, &memory, i * 1000, 1000).map(drop)).unwrap_err());

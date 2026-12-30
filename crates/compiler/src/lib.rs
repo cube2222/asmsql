@@ -26,6 +26,7 @@ mod optimizer;
 pub mod pieces;
 mod pipeline;
 mod plan;
+pub mod planes;
 mod print;
 mod program;
 mod sketch;

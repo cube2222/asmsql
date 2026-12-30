@@ -1068,6 +1068,12 @@ instructions! { cpu;
     uzp1_4s(n: S4, m: S4) -> (d: S4) "uzp1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e801800 | m << 16 | n << 5 | d] { [n[0], n[2], m[0], m[2]] }
     /// The odd lanes of `n`, then those of `m`.
     uzp2_4s(n: S4, m: S4) -> (d: S4) "uzp2 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e805800 | m << 16 | n << 5 | d] { [n[1], n[3], m[1], m[3]] }
+    /// The even lanes of `n`, then those of `m`.
+    uzp1_16b(n: B16, m: B16) -> (d: B16)
+        "uzp1 v{d}.16b, v{n}.16b, v{m}.16b" [0x4e001800 | m << 16 | n << 5 | d] { from_fn(|i| if i < 8 { n[2 * i] } else { m[2 * i - 16] }) }
+    /// The odd lanes of `n`, then those of `m`.
+    uzp2_16b(n: B16, m: B16) -> (d: B16)
+        "uzp2 v{d}.16b, v{n}.16b, v{m}.16b" [0x4e005800 | m << 16 | n << 5 | d] { from_fn(|i| if i < 8 { n[2 * i + 1] } else { m[2 * i - 15] }) }
     /// The low lanes of both.
     uzp1_2d(n: D2, m: D2) -> (d: D2) "uzp1 v{d}.2d, v{n}.2d, v{m}.2d" [0x4ec01800 | m << 16 | n << 5 | d] { [n[0], m[0]] }
     /// The high lanes of both.

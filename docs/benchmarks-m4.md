@@ -13,7 +13,7 @@ How fast we are on a MacBook Air, compared with DuckDB and DataFusion. The ones 
 
 Times are the best of 9 runs in ms, or of 3 if a query takes longer than a second in DuckDB or DataFusion. "Speedup" always compares with the faster of the other two, and averages are geometric. DuckDB and DataFusion only print whole milliseconds, so very short queries are less certain.
 
-The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results, because they don't comply with all of the TPC's rules.
+The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results: we only run their queries, and not the complete benchmarks as the TPC specifies them.
 
 ## In short
 

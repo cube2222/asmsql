@@ -72,6 +72,8 @@ pub fn all_grouping_engines() -> Vec<(&'static str, Engine)> {
         ("bad hashes, always direct", groups(Strategy::Partition, large, 0xc0fc_0000)),
         ("tiny tables, merges early", GroupOptions { merge_early: MergeEarly::Always, ..groups(Strategy::Adaptive, large, all) }),
         ("always direct, merges early", GroupOptions { merge_early: MergeEarly::Always, ..groups(Strategy::Partition, 1, all) }),
+        // Groups that are passed on have texts of others that are merged after that.
+        ("passes on some of them, merges early", GroupOptions { merge_early: MergeEarly::Always, few_shared: 80, ..groups(Strategy::Aggregate, large, all) }),
     ];
     let engine = |groups, filtering| Engine::new(Options { groups, filtering, ..self::options() });
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together].into_iter().cycle();

@@ -54,11 +54,12 @@ impl Collector<'_> {
     }
 
     fn merge_partitions(&mut self) -> Result<()> {
-        let Collector { shared, partitions: Some(partitions), texts, pieces, .. } = self else { unreachable!("there's something to merge") };
+        let Collector { shared, partitions: Some(partitions), texts, pieces, next: others, passed_on, .. } = self else { unreachable!("there's something to merge") };
         let (layout, mut merger) = (shared.layout(), Merger::new(shared)?);
         partitions.start_morsel(None);
         // Better texts and pieces of all partitions are in here.
-        let _others = (texts.start_again(PARTITION_BITS), pieces.start_again());
+        // Groups that were passed on have the same addresses.
+        let mut all_old = vec![texts.start_again(PARTITION_BITS), pieces.start_again().into()];
         for number in 0..partitions.rooms.len() {
             let (part, chunks) = (Part { number, bits: PARTITION_BITS }, partitions.take(number));
             if chunks.is_empty() {
@@ -68,7 +69,7 @@ impl Collector<'_> {
             // Everything is in the table now, apart from the strings.
             drop(chunks);
             let table = &merger.table;
-            let _strings = texts.start_partition_again(number);
+            let strings = texts.start_partition_again(number);
             let bytes = table.used * layout.size;
             let capacity = bytes + next_chunk(bytes, layout.size);
             let reservation = shared.memory.reserve(capacity)?;
@@ -84,8 +85,14 @@ impl Collector<'_> {
                     next = next.add(layout.size);
                 }
             }
+            if !others.is_empty() {
+                all_old.push(strings);
+            }
             merger.groups = table.used << part.bits;
             partitions.push(number, chunk, capacity);
+        }
+        if !others.is_empty() {
+            passed_on.append(&mut all_old);
         }
         Ok(())
     }

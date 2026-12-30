@@ -3,7 +3,7 @@
 //! [`subqueries`]: super::subqueries
 
 use crate::{common::*, memory::table, subqueries::compare_fixed};
-use runtime::Type;
+use runtime::{Engine, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Type};
 
 #[test]
 fn on_their_own() {
@@ -280,6 +280,43 @@ fn sums_that_only_fit_in_the_end() {
         for sets in ["ROLLUP (a, b)", "GROUPING SETS ((a, b), ())"] {
             let result = engine.query(&format!("SELECT a, b, sum(x) FROM t GROUP BY {sets}"));
             assert!(matches!(result, Err(runtime::Error::Compiler(compiler::Error::SumOverflow))), "{name}, {sets}");
+        }
+    }
+}
+
+/// Groups of larger sets are passed on to the smaller ones, and share their texts. These have to stay when the thread merges its other groups after that, and copies the texts of those.
+#[test]
+fn texts_of_groups_that_were_passed_on() {
+    const ROWS: usize = 200_000;
+    // At first, many rows share a group, so groups are passed on. Later, none do, so they go to partitions.
+    let number = |row: usize| if row < ROWS / 2 { row * 7919 % (50 + row / 100) } else { row };
+    let texts = |text: &dyn Fn(usize) -> String| MemoryColumn::text(&(0..ROWS).map(|row| Some(text(row))).collect::<Vec<_>>());
+    let columns = vec![
+        ("k".to_string(), MemoryColumn::int64(&(0..ROWS).map(|row| number(row) as i64).collect::<Vec<_>>())),
+        ("t".into(), texts(&|row| format!("a long text with number {}", number(row)))),
+        ("s".into(), texts(&|row| format!("another long text, {}", row * 7919 % 1009))),
+        ("x".into(), MemoryColumn::int64(&(0..ROWS as i64).map(|row| row % 2).collect::<Vec<_>>())),
+    ];
+    let engine = |groups: GroupOptions| {
+        let mut engine = Engine::new(Options { groups, ..options() });
+        engine.add("t", MemoryTable::new(columns.clone()));
+        engine
+    };
+    let usual = engine(GroupOptions { merge_early: MergeEarly::Never, ..Default::default() });
+    let others = [1 << 13, 1 << 14, 1 << 15, 1 << 16].map(|table_size| (table_size, engine(GroupOptions { table_size, merge_early: MergeEarly::Always, ..Default::default() })));
+    // In the key, as the best one, in pieces, and in the best row.
+    for (key, value) in [("t", "count(*)"), ("k", "max(s)"), ("k", "string_agg(s, ', ')"), ("t", "array_agg(s)"), ("k", "arg_max(s, t)")] {
+        let sql = format!("SELECT {key}, x, {value} FROM t GROUP BY GROUPING SETS (({key}), (x))");
+        let sorted = |engine: &Engine| {
+            let mut rows = cells(&engine.query(&sql).unwrap());
+            rows.sort();
+            rows
+        };
+        let expected = sorted(&usual);
+        for (table_size, engine) in &others {
+            let ours = sorted(engine);
+            assert_eq!(ours.len(), expected.len(), "{sql} with tables of {table_size} bytes");
+            assert!(ours == expected, "{sql} with tables of {table_size} bytes");
         }
     }
 }

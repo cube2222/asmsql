@@ -161,6 +161,22 @@ impl<'a> Texts<'a> {
     }
 }
 
+/// Strings, or pieces of some, that have newer copies.
+pub struct OldTexts<'a>(Vec<TextChunk<'a>>);
+
+impl<'a> From<Texts<'a>> for OldTexts<'a> {
+    fn from(texts: Texts<'a>) -> Self {
+        OldTexts(texts.chunks)
+    }
+}
+
+impl OldTexts<'_> {
+    /// The memory, for as long as someone uses the strings.
+    pub fn into_chunks(mut self) -> Vec<Vec<u8>> {
+        self.0.iter_mut().map(|chunk| std::mem::take(&mut chunk.bytes)).collect()
+    }
+}
+
 /// The strings of a thread's groups. While generated code goes through a batch, some of them still point into it.
 pub struct GroupTexts<'a> {
     /// In one room, for as long as all groups fit in a table.
@@ -241,21 +257,20 @@ impl<'a> GroupTexts<'a> {
 
     /// Starts with new copies. All groups still have the old ones, which this returns, until [`Self::keep_again`] was called for each of
     /// them. The ones of the partitions stay for now. `bits` is the same as in [`Self::start`].
-    pub fn start_again(&mut self, bits: usize) -> impl Sized + use<'a> {
+    pub fn start_again(&mut self, bits: usize) -> OldTexts<'a> {
         let new = Texts::new(self.texts.memory);
         if !self.texts.chunks.is_empty() {
             self.by_partition.get_or_insert_with(|| Texts::with_rooms(1 << bits, self.texts.memory));
         }
-        std::mem::replace(&mut self.texts, new)
+        std::mem::replace(&mut self.texts, new).into()
     }
 
     /// The same for a partition.
-    pub fn start_partition_again(&mut self, partition: usize) -> impl Sized + use<'a> {
-        let old = self.by_partition.as_mut().map(|texts| {
+    pub fn start_partition_again(&mut self, partition: usize) -> OldTexts<'a> {
+        OldTexts(self.by_partition.as_mut().map_or(vec![], |texts| {
             (texts.rooms[partition], texts.sizes[partition]) = (TextRoom { next: null_mut(), end: null_mut() }, 0);
-            texts.chunks.extract_if(.., |chunk| chunk.room == partition).collect::<Vec<_>>()
-        });
-        old
+            texts.chunks.extract_if(.., |chunk| chunk.room == partition).collect()
+        }))
     }
 
     /// Copies all strings of a group in a partition again.

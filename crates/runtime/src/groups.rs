@@ -36,7 +36,7 @@ use crate::{
     schedule::{Cancel, Stop, in_parallel, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     sort,
-    text::{GroupTexts, Texts},
+    text::{GroupTexts, OldTexts, Texts},
 };
 use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, LARGEST_KNOWN, Layout, LeftOfGroup, NOT_FULL, Next, Output, OverTable, PLACES_IN_MORSEL, PartitionRoom, RowsToSort, RunningGroups, Ways, size_for};
 use first::{First, LOOK_AT_SLOTS, SharedFirst};
@@ -632,6 +632,8 @@ struct Collector<'a> {
     merge_at: usize,
     /// Where its groups went that were [passed on](Grouping::passes_on), once there are any.
     next: Vec<Collector<'a>>,
+    /// Texts and pieces that those can still have the addresses of, although this one has newer copies.
+    passed_on: Vec<OldTexts<'a>>,
     was_full: bool,
 }
 
@@ -645,7 +647,7 @@ impl<'a> Collector<'a> {
         let needed = size_for(shared.most_groups, shared.layout().size);
         let table_size = if needed <= LARGEST_KNOWN && merge_at > 0 { needed.max(merge_at) } else { merge_at };
         let direct = if shared.options.groups.strategy == Strategy::Partition { usize::MAX } else { 0 };
-        Ok(Collector { groups, shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, morsel: None, in_table: None, texts, pieces: shared.pieces(), table_size, merge_at, next: vec![], was_full: false })
+        Ok(Collector { groups, shared, table, partitions: None, direct, window: Window::default(), patience: 0, rows: 0, morsel: None, in_table: None, texts, pieces: shared.pieces(), table_size, merge_at, next: vec![], passed_on: vec![], was_full: false })
     }
 
     fn start_morsel(&mut self, number: usize) {
@@ -767,8 +769,11 @@ impl<'a> Collector<'a> {
         }
         self.was_full = true;
         let few_share = self.few_share();
-        // If few rows share a group, partitions could still have far fewer groups, and all others would have more to do without them.
-        if self.shared.grouping.passes_on && !few_share && !self.shared.next.is_empty() {
+        // If few rows share a group, partitions could still have far fewer groups, and all others would have more to do without them. And if there's little memory, no texts should have
+        // to stay just because others have their addresses.
+        let has_texts = !self.shared.layout().texts.is_empty() || !self.shared.grouping.texts.is_empty();
+        let shares_texts = has_texts && self.shared.memory.is_scarce();
+        if self.shared.grouping.passes_on && !few_share && !self.shared.next.is_empty() && !shares_texts {
             return self.pass_on();
         }
         let rows = self.rows;
@@ -1298,7 +1303,7 @@ fn finish_with<'a>(
     // By grouping: what others have passed on to them already.
     let mut passed_on: Vec<Vec<Collector>> = shared.groupings.iter().map(|_| vec![]).collect();
     // They have to stay until the end, because later groups still have their addresses. Also how many groups they are from.
-    let (mut texts, mut count) = (vec![], 0);
+    let (mut texts, mut old_texts, mut count) = (vec![], vec![], 0);
     for stage in 0..=shared.groupings.last().expect("there is at least one").grouping.stage {
         let numbers = shared.stage(stage);
         let first = numbers.start;
@@ -1309,6 +1314,7 @@ fn finish_with<'a>(
         }
         for collector in collectors.iter_mut().flatten() {
             texts.push(std::mem::replace(&mut collector.texts, GroupTexts::new(&Layout::default(), shared.memory)));
+            old_texts.append(&mut collector.passed_on);
             let next = std::mem::take(&mut collector.next).into_iter().zip(&collector.shared.next);
             next.for_each(|(next, (to, _))| passed_on[*to].push(next));
         }
@@ -1343,6 +1349,7 @@ fn finish_with<'a>(
     }
     let rows = collect(results, writers, shared.options, cancel)?;
     chunks.extend(texts.into_iter().flat_map(GroupTexts::into_chunks));
+    chunks.extend(old_texts.into_iter().flat_map(OldTexts::into_chunks));
     rows.keep_texts(count, chunks, shared.memory)
 }
 

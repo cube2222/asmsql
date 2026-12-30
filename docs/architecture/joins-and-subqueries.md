@@ -41,6 +41,8 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 
 **In a chain of outer joins, few rows stay few.** In `few LEFT JOIN a ON a.k = few.k LEFT JOIN b ON b.k = a.j`, `few` filters `a`, and what's left of `a` filters `b`. A row without one of `a` has none of `b` either, so all others are never needed. The same goes if `b` is a subquery with groups: these are only made for what's left of `a`.
 
+**What a condition asks about the right side of an outer join is looked up before it,** as in `a LEFT JOIN b ON a.k = b.k WHERE b.x IN (SELECT y FROM c) OR b.x IS NULL`. That's one more column of `b`. After the join, all of its rows would have to be stored for that. And as null is as good as false in a condition, nobody has to find out which of both `IN` is. ([`joins/marks.rs`](../../crates/compiler/src/optimizer/joins/marks.rs))
+
 **`ASOF JOIN`** is a link where each row only gets its best match, such as the latest price before a trade. The rows of the right side that have the same key are sorted by time while they are stored, and a lookup finds the right one of them. From then on, it's like a key that nothing else has. ([`joins/best.rs`](../../crates/runtime/src/joins/best.rs))
 
 - **Rows are stored in the order of the table,** also within each key. So sorting them often only takes a look at whether they are in order.

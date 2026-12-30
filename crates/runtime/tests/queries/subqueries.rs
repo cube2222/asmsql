@@ -1723,6 +1723,28 @@ fn chains_of_outer_joins() {
     ]);
 }
 
+/// Whether there's a match is only about the right side of an outer join, so that's looked up before it.
+#[test]
+fn right_of_outer_joins() {
+    compare_fixed("right-of-outer", &[
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.m IN (SELECT m FROM c WHERE x > 5) OR b.m IS NULL",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.m IN (SELECT m FROM c WHERE x > 5) OR b.x > 20",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.m NOT IN (SELECT m FROM c WHERE x > 5) OR b.m IS NULL",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE NOT (b.m IN (SELECT m FROM c WHERE x > 5) AND b.x > 3)",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.id IS NULL OR EXISTS (SELECT * FROM c WHERE c.k = b.k AND c.x < b.x)",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE EXISTS (SELECT * FROM c WHERE c.m = b.m) = (a.x > 5)",
+        "SELECT a.id, b.id, EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.x > 5) FROM a LEFT JOIN b ON b.k = a.k AND b.x > 0",
+        "SELECT a.id, b.id, b.m IN (SELECT m FROM c WHERE x > 5), b.m NOT IN (SELECT m FROM c WHERE m IS NOT NULL) FROM a LEFT JOIN b ON b.k = a.k",
+        "SELECT a.id, CASE WHEN b.m IN (SELECT m FROM c) THEN 'in' ELSE 'out' END, CASE WHEN b.m IN (SELECT m FROM c) IS NULL THEN 1 END FROM a LEFT JOIN b ON b.k = a.k",
+        "SELECT count(*), count(*) FILTER (WHERE b.m IN (SELECT m FROM c WHERE x > 5)), sum(b.x) FILTER (WHERE b.m NOT IN (SELECT m FROM c WHERE x > 5)) FROM a LEFT JOIN b ON b.k = a.k",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE EXISTS (SELECT * FROM c WHERE coalesce(b.m, 3) = c.m) OR a.x > 10",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE EXISTS (SELECT * FROM c WHERE c.x = 7 OR b.m IS NULL) OR a.x > 20",
+        "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.k = a.k LEFT JOIN c ON c.m = b.m WHERE c.x IN (SELECT x FROM d) OR b.x IN (SELECT x FROM d) OR c.x IS NULL",
+        "SELECT a.id, b.id FROM a FULL JOIN b ON b.k = a.k WHERE b.m IN (SELECT m FROM c WHERE x > 5) OR a.m IN (SELECT m FROM c WHERE x < 5)",
+        "SELECT a.id, (SELECT x FROM b WHERE b.id = a.id) IN (SELECT x FROM c) OR a.k = 3 FROM a",
+    ]);
+}
+
 /// 400 million pairs don't fit into this much memory, and only 200,000 of them match.
 #[test]
 fn pairs_that_only_a_subquery_connects() {

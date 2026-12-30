@@ -45,6 +45,9 @@ impl Planner<'_> {
         }
         let mut plan = self.program.queries[number].plan.clone();
         let mut is_better = plan.add_rows();
+        if let Some(plain) = plan.with_plain_marks() {
+            (plan, is_better) = (plain, true);
+        }
         if let Some(without) = plan.without_nullable_in() {
             (plan, is_better) = (without, true);
         }

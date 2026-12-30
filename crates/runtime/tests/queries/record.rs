@@ -108,6 +108,13 @@ fn few_rows_filter_everything_to_their_right() {
     assert!(!others.contains("is stored, 4,000,000 rows"), "{others}");
 }
 
+/// What a condition says about the right side of an outer join is looked up before it. After it, all of these rows would be stored first.
+#[test]
+fn matches_are_looked_up_before_outer_joins() {
+    let (parts, _) = parts(&engine(|_| {}), "SELECT count(*) FROM few LEFT JOIN many ON many.k = few.k WHERE many.x IN (SELECT x FROM more WHERE k < 5) OR many.x IS NULL");
+    assert_eq!(parts.len(), 1, "{parts:?}");
+}
+
 /// A filtered table is tried first, also if the subquery isn't large either.
 #[test]
 fn few_rows_of_a_table_filter_a_small_subquery() {

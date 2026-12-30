@@ -14,7 +14,7 @@ pub fn firsts<'a>(shared: &Results<'a>, order: &Order, of: FirstOfGroups, chunks
     let (options, words) = (&SortOptions::default(), order.words);
     let groups = &Groups { order, bits: of.bits, texts: of.texts };
     let mut kept: Vec<i64> = vec![];
-    with_tasks(shared, order, options, chunks, 1, &Cancel::new(), |tasks| {
+    with_tasks(shared, order, options, (chunks, None), 1, &Cancel::new(), |tasks| {
         let mut sorting = Sorting::new(order, options, shared.memory);
         tasks.into_iter().try_for_each(|task| {
             sorting.run(task, &|_, _| true, &mut |_, sorted| {

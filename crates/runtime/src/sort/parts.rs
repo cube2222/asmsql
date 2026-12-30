@@ -44,7 +44,7 @@ pub fn split<'a>(
     let output = Shared(all.numbers.as_mut_ptr());
     let tasks = pieces.iter().zip(assigned).zip(places);
     in_parallel(threads, tasks, cancel, || Ok(()), |(), ((piece, mut assigned), places)| {
-        unsafe { assigned.distribute(piece, words, output.pointer(), &places) };
+        unsafe { assigned.distribute(piece, words, places.iter().map(|place| output.pointer().add(*place).cast()).collect()) };
         Ok(())
     })?;
     unsafe { all.numbers.set_len(numbers) };
@@ -67,9 +67,9 @@ impl Shared {
 }
 
 /// Cuts the range of all rows into parts.
-struct Splitters {
+pub struct Splitters {
     /// For each part, where its rows aren't the same anymore, or `None` if all of them have the same key.
-    parts: Vec<Option<Place>>,
+    pub parts: Vec<Option<Place>>,
     search: Search,
 }
 
@@ -88,14 +88,14 @@ enum Search {
 /// With more parts, there are too many places to write to at once.
 const MOST_LEVELS: usize = 10;
 /// How many rows to look at for each part.
-const SAMPLES: usize = 16;
+pub const SAMPLES: usize = 16;
 /// How many bits of a row to look at, and the most splitters to compare with after that.
 const RANGE_BITS: usize = 13;
 const MOST_IN_RANGE: usize = 5;
 
 impl Splitters {
     /// For about this many parts of similar size.
-    fn new(pieces: &[&[i64]], order: &Order, parts: usize) -> Self {
+    pub fn new(pieces: &[&[i64]], order: &Order, parts: usize) -> Self {
         let words = order.words;
         let levels = (parts.next_power_of_two().ilog2() as usize).clamp(1, MOST_LEVELS);
         let first_words = |row: &[i64]| (row[0] as u64 as u128) << 64 | row.get(1).map_or(0, |word| *word as u64 as u128);
@@ -132,7 +132,7 @@ impl Splitters {
     }
 
     /// The same if some keys are strings. They have to exist for as long as the splitters are used.
-    fn with_texts(pieces: &[&[i64]], order: &Order, place: Place, options: &SortOptions, memory: &QueryMemory, parts: usize) -> Self {
+    pub fn with_texts(pieces: &[&[i64]], order: &Order, place: Place, options: &SortOptions, memory: &QueryMemory, parts: usize) -> Self {
         let parts = parts.next_power_of_two().clamp(2, 1 << MOST_LEVELS);
         let samples = Sorting::new(order, options, memory).sorted(&sample(pieces, order.words, SAMPLES * parts), place);
         // If all rows have the same first string, it doesn't matter anymore.
@@ -170,7 +170,7 @@ impl Search {
 }
 
 /// Random rows.
-fn sample<'r>(pieces: &[&'r [i64]], words: usize, count: usize) -> Vec<&'r [i64]> {
+pub fn sample<'r>(pieces: &[&'r [i64]], words: usize, count: usize) -> Vec<&'r [i64]> {
     let rows: usize = pieces.iter().map(|piece| piece.len() / words).sum();
     let mut samples = Vec::with_capacity(count);
     let (mut piece, mut start) = (0, 0);
@@ -202,14 +202,14 @@ fn plant(splitters: &[u128], at: usize, compared: usize, tree: &mut [u64]) {
 }
 
 /// Which parts the rows of a piece belong to.
-struct Assigned {
+pub struct Assigned {
     /// See [`SortState::parts`] and [`SortState::counts`].
     parts: Vec<u16>,
     counts: Vec<u32>,
 }
 
 impl Assigned {
-    fn new(rows: &[i64], words: usize, splitters: &Splitters) -> Self {
+    pub fn new(rows: &[i64], words: usize, splitters: &Splitters) -> Self {
         let mut assigned = Assigned { parts: Vec::with_capacity(rows.len() / words), counts: vec![0; 2 * splitters.parts.len()] };
         let (parts, counts) = (assigned.parts.as_mut_ptr(), assigned.counts.as_mut_ptr());
         let state = SortState { parts, counts, ..NO_SORT_STATE };
@@ -235,14 +235,19 @@ impl Assigned {
         assigned
     }
 
+    /// How many rows a part gets.
+    pub fn count(&self, part: usize) -> usize {
+        self.counts[self.counts.len() / 2 + part] as usize
+    }
+
     /// Moves the rows, given where the first one of each part goes.
     ///
     /// # Safety
     /// There has to be room for all rows of the piece in each part.
-    unsafe fn distribute(&mut self, rows: &[i64], words: usize, output: *mut i64, places: &[usize]) {
+    pub unsafe fn distribute(&mut self, rows: &[i64], words: usize, places: Vec<*mut u64>) {
         // See `SortState::ends`.
         let mut ends = vec![null_mut(); places.len()];
-        ends.extend(places.iter().map(|place| unsafe { output.add(*place).cast::<u64>() }));
+        ends.extend(places);
         let mut state = SortState { parts: self.parts.as_mut_ptr(), ends: ends.as_mut_ptr(), ..NO_SORT_STATE };
         unsafe { run(Sorter::Distribute { words }, rows, words, &mut state) };
     }
@@ -258,7 +263,7 @@ fn places(assigned: &[Assigned], words: usize) -> (Vec<Vec<usize>>, Vec<Range<us
         let start = end;
         for (piece, places) in assigned.iter().zip(&mut places) {
             places.push(end);
-            end += piece.counts[parts + part] as usize * words;
+            end += piece.count(part) * words;
         }
         ranges.push(start..end);
     }

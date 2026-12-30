@@ -46,7 +46,7 @@ struct Edge {
 pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroups, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<(Vec<Chunk<'a>>, Vec<Texts<'a>>)> {
     let (joining, large_len) = (&Joining::new(order, sorted), options.large_texts);
     let (mut rows, mut edges, mut texts) = (vec![], vec![], vec![]);
-    let found = with_tasks(shared, order, options, chunks, threads, cancel, |tasks| {
+    let found = with_tasks(shared, order, options, (chunks, None), threads, cancel, |tasks| {
         let start = || Ok((Sorting::new(order, options, shared.memory), Worker::new(shared.memory), vec![]));
         let found = in_parallel(threads.min(tasks.len()), tasks.into_iter(), cancel, start, |(sorting, worker, results), task| {
             sorting.run(task, &|_, _| true, &mut |start, sorted| {

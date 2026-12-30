@@ -144,8 +144,14 @@ pub fn sorting_engines() -> Vec<(&'static str, InTime)> {
         ("tiny parts, filters first", SortOptions { part_size: 100, large_texts: 20, ..Default::default() }, Filtering::First),
         ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0, ..Default::default() }, Filtering::Together),
     ];
-    let engine = |sort, filtering| Engine::new(Options { sort, filtering, ..self::options() }).into();
-    random::some_of(0, options.into()).into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect()
+    let engine = |sort, filtering| InTime(Engine::new(Options { sort, filtering, ..self::options() }));
+    let mut engines: Vec<(&str, InTime)> = options.into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect();
+    // With all rows on disk, and also if each range has to be split again.
+    for (name, least, largest_range) in [("on disk", 4 << 20, usize::MAX), ("on disk, tiny ranges", 1, 1000)] {
+        let sort = SortOptions { largest_range, ..Default::default() };
+        engines.push((name, Engine::new(Options { sort, spill: all_on_disk(least), ..self::options() }).into()));
+    }
+    random::some_of(0, engines)
 }
 
 pub struct Random(pub u64);

@@ -11,14 +11,11 @@ use crate::{
     Options, Result,
     limit::QueryMemory,
     schedule::Cancel,
-    spill::{Block, Rows, Spill, TextsAt},
+    spill::{Block, Chosen, Rows, Spill, TextsAt},
     text::{OldTexts, Texts},
 };
 use compiler::Layout;
-use std::{sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}, vec::IntoIter};
-
-/// When partitions are chosen, so many percent of the limit are given back. Otherwise, more of them would be needed right after that.
-const ENOUGH: usize = 12;
+use std::{sync::atomic::{AtomicUsize, Ordering::Relaxed}, vec::IntoIter};
 
 /// With so many percent of the limit in use, threads wait for the disk before they take any more.
 const NEARLY_FULL: usize = 88;
@@ -55,17 +52,13 @@ pub(super) struct OnDisk<'a> {
     spill: &'a Spill<'a>,
     memory: &'a QueryMemory,
     options: &'a Options,
-    /// This partition and all after it are on disk.
-    first: AtomicUsize,
-    /// How many bytes the chunks of each partition have in memory, over all threads.
-    pub in_memory: Vec<AtomicUsize>,
+    pub chosen: Chosen,
     /// How many parts that are only in memory aren't [merged](Unfinished) yet.
     unfinished: AtomicUsize,
     /// How many bytes a thread collects for a partition before it writes them.
     block: usize,
     pub largest_chunk: usize,
     pub largest_table: usize,
-    choosing: Mutex<()>,
     /// How many bytes a group has.
     size: usize,
     /// Where texts are in a group, in 64-bit words, and those of them that have a [room](compiler::Merge::has_room) of their own.
@@ -82,13 +75,11 @@ impl<'a> OnDisk<'a> {
             spill,
             memory,
             options,
-            first: AtomicUsize::new(1 << bits),
-            in_memory: (0..1 << bits).map(|_| AtomicUsize::new(0)).collect(),
+            chosen: Chosen::new(options.spill.from, 1 << bits),
             block: (for_each_thread >> bits).clamp(*options.spill.block.start(), *options.spill.block.end()),
             unfinished: AtomicUsize::new(0),
             largest_chunk: (memory.limit() / CHUNKS_SHARE / (options.threads << bits)).clamp(LEAST_CHUNK, LARGEST_CHUNK),
             largest_table: memory.limit() / TABLES_SHARE / options.threads,
-            choosing: Mutex::default(),
             size: layout.size,
             texts: layout.texts.iter().map(words).collect(),
             with_room: layout.texts.iter().filter(|field| layout.fields[**field].merge.has_room()).map(words).collect(),
@@ -97,32 +88,6 @@ impl<'a> OnDisk<'a> {
 
     fn has_texts(&self) -> bool {
         !self.texts.is_empty()
-    }
-
-    /// The first partition that's on disk, after choosing some more of them if that's necessary. `weight` says how many bytes there are in memory for each one of the chunks,
-    /// because of texts.
-    fn choose(&self, weight: impl Fn() -> f64) -> usize {
-        let first = self.first.load(Relaxed);
-        let from = self.options.spill.from;
-        if first == 0 || !self.memory.is_over(from) {
-            return first;
-        }
-        // If another thread is about to, this one gets to know it next time.
-        let Ok(_only_one) = self.choosing.try_lock() else { return first };
-        let weight = weight();
-        let bytes = |partition: usize| (self.in_memory[partition].load(Relaxed) as f64 * weight) as usize;
-        let first = self.first.load(Relaxed);
-        let goal = self.memory.limit() / 100 * from.saturating_sub(ENOUGH);
-        // Others may not have written theirs yet.
-        let mut left = self.memory.used().saturating_sub((first..self.in_memory.len()).map(bytes).sum::<usize>() + self.memory.later());
-        let chosen = (0..first).rev().take_while(|partition| {
-            let is_needed = left > goal || from == 0;
-            left = left.saturating_sub(bytes(*partition));
-            is_needed
-        });
-        let first = first - chosen.count();
-        self.first.store(first, Relaxed);
-        first
     }
 
     fn texts_at(&self) -> TextsAt<'_> {
@@ -171,11 +136,6 @@ impl<'a> OnDisk<'a> {
         self.unfinished.fetch_add(1, Relaxed);
         Unfinished(&self.unfinished)
     }
-
-    /// Whether any partition is on disk. Then there's little memory for merging those that aren't, too.
-    pub fn is_in_use(&self) -> bool {
-        self.first.load(Relaxed) < self.in_memory.len()
-    }
 }
 
 /// A part that's only in memory, and others [wait](OnDisk::wait_for_others) for it. It ends with the part itself, so also if a thread leaves that alone, because of an error or because a
@@ -216,7 +176,7 @@ impl Collector<'_> {
     /// about a single partition that's full, no other one has changed much.
     pub(super) fn write_if_needed(&mut self, full: Option<usize>) -> Result<()> {
         let Collector { shared: Shared { on_disk: Some(on_disk), .. }, partitions: Some(partitions), texts, on_disk_from, .. } = self else { return Ok(()) };
-        let first = on_disk.choose(|| 1.0 + texts.bytes() as f64 / partitions.capacity.max(1) as f64);
+        let first = on_disk.chosen.choose(on_disk.memory, || 1.0 + texts.bytes() as f64 / partitions.capacity.max(1) as f64);
         let all = partitions.rooms.len();
         if first == all {
             return Ok(());
@@ -496,7 +456,7 @@ pub(super) unsafe fn keep_texts(table: &Table, texts: &mut Texts) -> Result<()> 
 /// Says how much was written.
 pub(super) fn note(stage: &[Shared], cancel: &Cancel) {
     for on_disk in stage.iter().filter_map(|shared| shared.on_disk.as_ref()) {
-        let (first, all) = (on_disk.first.load(Relaxed), on_disk.in_memory.len());
+        let (first, all) = (on_disk.chosen.first(), on_disk.chosen.parts());
         if first < all {
             let megabytes = |bytes: usize| bytes.div_ceil(1 << 20);
             let limit = on_disk.memory.limit();

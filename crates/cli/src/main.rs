@@ -36,7 +36,8 @@ complete, and replaces another one with that name. 'result.csv.gz' and 'result.c
 PARTITION_BY (a, b)), it's a folder with files such as 'a=1/b=2/data_0.parquet'. Both can also be on S3, such as
 's3://bucket/result.parquet'.
 Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit. With --spill,
-groups that don't fit go to a folder while the query runs. Its files have no names, and are gone after that.
+groups and sorted rows that don't fit go to a folder while the query runs. Its files have no names, and are gone after that. The
+result still has to fit, unless COPY writes it to a file.
 Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an
 optimization as it's called there, and --groups-first says whether rows are grouped before a join.";
@@ -116,7 +117,7 @@ fn main() -> ExitCode {
     if let Err(error) = done {
         eprintln!("error: {error}");
         if matches!(error, runtime::Error::QueryMemory(_)) && !can_spill {
-            eprintln!("With `--spill <folder>`, groups that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit.");
+            eprintln!("With `--spill <folder>`, groups and sorted rows that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit.");
         }
         return ExitCode::FAILURE;
     }

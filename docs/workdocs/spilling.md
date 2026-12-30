@@ -6,10 +6,11 @@ Designed on 2026-12-29.
 |---|---|
 | 1. Groups | Built, see [below](#step-1-groups-built). [How it works](../architecture/grouping-and-sorting.md#groups-on-disk) is in the architecture |
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
-| 3. Sorts and window functions | Not started |
+| 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
+| Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
 | 4. Joins | Not started |
 
-**To continue,** start with [what step 1 leaves open](#what-step-1-leaves-open). `runtime/src/spill/` knows nothing about groups, so sorts and joins can use it as it is: it writes rows with their texts, reads them again, and waits for the disk.
+**To continue,** start with what's left open in [step 1](#what-step-1-leaves-open) and [step 3](#what-step-3-leaves-open). `runtime/src/spill/` knows nothing about groups or sorting, so joins can use it as it is: it writes rows with their texts, reads them again, waits for the disk, and chooses what goes there (`Chosen`).
 
 **Goal:** groups, sorts and joins that don't fit into the memory limit still finish, and take only as much longer as the disk needs for what didn't fit. It's behind a flag that's off by default. ([Kuba](../clarifications.md#planning-and-running-queries)) Without it, nothing gets slower.
 
@@ -141,21 +142,47 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 | | Texts | 19.0 s | 19.1 s | 11.1 s | 9.9 s |
 | | Dates and sums | 11.4 s | 5.9 s | 6.1 s | 5.9 s |
 
+**The table for merging a partition block by block has to be large from the start.** It used to begin small and grow. But blocks are pieces of a partition in the order of their hashes, so in a small table, all of their groups go to the same corner, and each one walks past many others. With `GROUP BY l_comment` and 500 MB, that took 9.1 to 11.0 s of CPU time, and 5.2 to 8.0 with a table that's as large as it may get. Generated code went from 8,900 samples in a profile to 1,700. (Other jobs ran meanwhile)
+
 **Left out:** packing numbers into bits, which would save a third more than splitting for the first query, but then zstd finds hardly anything. And Snappy, because both others are better.
 
-## Step 3: sorts
+## Step 3: sorts (built)
 
-1. Once memory is scarce, a sample of the rows so far and the bounds in the footers give splitters for up to 256 ranges. Rows are moved to their range, and the last ranges are written.
-2. All rows after that go to their range right away.
-3. At the end, one range after the other is read, sorted by all threads as today, and passed on.
+1. Once three quarters of the limit are in use, one thread takes a sample of its rows, which gives splitters for 16 to 256 ranges. All threads use the same ones. Rows are moved to their range whenever a chunk is full, and the last ranges are written.
+2. At the end, ranges are passed on in their order. As long as each thread has room for a whole range, it reads and sorts one alone. Otherwise, all threads read and sort a single range together, as in memory.
+3. A range that's too large gets splitters of its own, and its rows are written again, up to three times. If one of the new ranges still has more than three quarters of the rows, that isn't tried again, and it just has to fit.
 
 **Many rows with the same key** get a range of their own, which doesn't have to be sorted, so it's passed on block by block, however large it is.
 
-**If later rows are different,** for example in a table that's sorted by time, a range can get far too large. Then it gets more splitters while the query runs. What's already on disk stays there, and is split when it's read. So each row is written once, or twice in the worst case.
+**`COPY ... TO` gets each part as soon as it's sorted,** so the result never has to be in memory. That's useful without the flag as well. All other results have to fit, and count towards the limit while further ranges are sorted.
 
-**The result has to go somewhere while it's made.** `COPY ... TO` already takes rows part by part, so it gets them in order, and printing should work in the same way. Otherwise, a sorted table wouldn't fit into memory at the end.
+**Long texts** stay where they are while their rows are in memory. If a thread has too many of them, it writes all of its ranges, also those that would fit. It does the same if there's no room left for moving rows, because there's always some memory for writing. So 3 threads can sort 1.5M rows with 90 MB in 20 MB of memory.
 
-**Window functions** sort by the keys of their partitions first. So ranges only end between two of these, and each range is calculated on its own. A single window partition still has to fit, and so does everything in windows without `PARTITION BY`.
+**With a `LIMIT`,** threads usually only keep the best rows, twice as many as needed. If all of them could take more than a quarter of the limit, they collect all rows instead, so that these can go to disk.
+
+**With less and less memory,** 30M rows into a Parquet file (TPC-H at scale factor 5, 8 threads, 2026-12-30). Each number is the time in ms and how many MB we wrote. The folder was in memory, because the slow disk of this machine hides everything else. The better one of two runs, while other jobs ran.
+
+| | Limit | Ours | DuckDB | DataFusion |
+|---|---|---|---|---|
+| 5 numbers, by date and order | 8,000 MB | 495, 0 | 1,203 | 2,679 |
+| | 1,000 MB | 744, 0 | 2,519 | 4,073 |
+| | 500 MB | 1,095, 309 | 2,692 | 4,319 |
+| | 250 MB | 1,667, 328 | 3,518 | fails |
+| `ORDER BY l_comment`, long texts | 8,000 MB | 2,232, 0 | 3,883 | 8,513 |
+| | 2,000 MB | 3,086, 1,084 | 5,088 | fails |
+| | 1,000 MB | 2,604, 1,013 | 5,126 | fails |
+| | 500 MB | 3,264, 1,198 | 8,866 | fails |
+| | 250 MB | 5,441, 1,284 | fails | fails |
+
+CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the texts. In DuckDB, it's 5.7 to 10.1 s, and 16.0 to 25.3 s.
+
+### What step 3 leaves open
+
+- **Window functions** still have to fit. They sort by the keys of their partitions first. So ranges would only end between two of these, and each range is calculated on its own. A single window partition would still have to fit, and so would everything in windows without `PARTITION BY`.
+- **Writing Parquet needs more than sorting.** The same 1.5M rows need 60 MB if they go to a Parquet file, because its row groups are put together in memory. Without sorting, it's 25.
+- **Printing a sorted result** could work like `COPY`, part by part. Until then, the whole result has to fit.
+- **Sorted CSV and JSON files:** their lines are made before sorting, so the lines go to disk, and not the narrow rows.
+- **The splitters come from the rows of a single thread.** If those are different from what comes later, ranges are split again. The bounds in the footers could help, but aren't used.
 
 ## Step 4: joins
 

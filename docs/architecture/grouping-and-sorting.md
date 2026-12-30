@@ -58,7 +58,7 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 
 **Addresses of texts change** when a block is read into other memory. All of them move by the same distance, so one number is added to each.
 
-**`string_agg` and `array_agg` don't go to disk yet,** and neither do sorts and joins.
+**`string_agg` and `array_agg` don't go to disk yet,** and neither do joins. How it works for sorted rows is [below](#sorted-rows-on-disk).
 
 ## The best row of each group
 
@@ -104,11 +104,24 @@ SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY 
 - **`LIMIT` alone** returns the [first rows](../clarifications.md#order-of-rows). A morsel stops once it has enough together with those before it. For groups, any are right.
 - **`rank() <= 3`** and similar conditions only keep the best rows for each `PARTITION BY` key. For just the first one, there's [a faster way](#the-best-row-of-each-group).
 
+## Sorted rows on disk
+
+With `--spill <folder>`, they can also take more memory than a query may have. (`runtime/src/sort/on_disk.rs`)
+
+1. **At three quarters of the limit,** a sample of a thread's rows gives splitters for 16 to 256 ranges of keys. From then on, threads move their rows to these ranges whenever a chunk is full. As with groups, the last ranges go to disk, and only as many as needed.
+2. **At the end,** ranges come in their order. If each thread has room for one, it reads and sorts it alone. Otherwise, all threads work on the same one, as if it was the whole table. Nothing is merged, and ranges that a `LIMIT` or `OFFSET` leaves out aren't even read.
+3. **A range that's too large,** because later rows were different, gets splitters of its own, and is written once more. If all of its rows have the same key, it goes block by block, and nothing is sorted.
+
+**With a `LIMIT`,** each thread usually [only keeps the best rows](#how-limit-min-and-max-avoid-work). If these could take more than a quarter of the memory limit, threads collect all rows instead, because only these can go to disk.
+
+**The result has to fit into memory,** unless it goes [to a file](writing-files.md#how-it-runs). Window functions don't go to disk yet.
+
 ## What's decided while the query runs, and from what
 
 - **Own table, or straight to the partitions:** groups per 100 rows, and whether one partition gets over a third of the rows
 - **Merging partitions early:** whether over half of the memory limit is used
-- **What goes to disk:** whether over three quarters of it are used, and how large each partition is
+- **What goes to disk:** whether over three quarters of it are used, and how large each partition or range is
+- **Who sorts a range from disk,** one thread or all of them: how much memory is left
 - **Early filtering for `rank() <= 3`:** how many rows it removes
 
 ## What's compiled at runtime
@@ -160,7 +173,7 @@ Mistakes here silently give wrong results, or worse:
 
 ## What it can't do well
 
-- **Everything has to fit into the memory limit,** by default half of what the machine has. Only groups can go to disk, and only with `--spill`.
+- **Everything has to fit into the memory limit,** by default half of what the machine has. Only groups and sorted rows can go to disk, and only with `--spill`.
 - **Slightly too many groups for a thread's table** fill it again and again.
 - **Windows with different orders** each sort and store all rows.
 

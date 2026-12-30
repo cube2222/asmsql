@@ -27,7 +27,7 @@ use crate::{
     Result,
     kernels::sorter,
     rows::{Chunk, Results},
-    schedule::{Cancel, in_parallel},
+    schedule::{Cancel, Stop, in_order, in_parallel},
     sink::{BATCH, GroupKernel, NO_STATE},
 };
 use compiler::{GroupState, Order, Place, SortState, Sorter};
@@ -85,7 +85,7 @@ fn overlap(range: &Range<usize>, start: usize, count: usize) -> bool {
     count > 0 && start < range.end && start + count > range.start
 }
 
-/// The result, in several parts.
+/// The result, in several parts. It's empty if the rows [go to a file](Results::sorted_to).
 pub fn sort(shared: &Results, order: &Order, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<Vec<Vec<i64>>> {
     let words = order.words;
     let count = chunks.iter().map(|chunk| chunk.numbers.len()).sum::<usize>() / words;
@@ -98,6 +98,20 @@ pub fn sort(shared: &Results, order: &Order, options: &SortOptions, chunks: Vec<
     let mut done = with_tasks(shared, order, options, chunks, threads, cancel, |mut tasks| {
         tasks.retain(|task| overlap(&wanted, task.start, task.rows.len() / words));
         let threads = threads.min(tasks.len());
+        if let Some(to) = shared.sorted_to {
+            // Each part waits for those before it, so that there are never many of them in memory.
+            tasks.sort_unstable_by_key(|task| task.start);
+            let start = || Ok((Sorting::new(order, options, shared.memory), to.writer(Stop::new(cancel), false)));
+            in_order(threads, tasks.into_iter().enumerate(), cancel, start, |(sorting, writer), (number, task)| {
+                writer.start_part(number);
+                sorting.run(task, &|start, rows| overlap(&wanted, start, rows), &mut |start, sorted| {
+                    let rows = output(shared, &kernel, sorted, words, wanted.start.saturating_sub(start)..wanted.end - start)?;
+                    unsafe { writer.add(&rows.numbers, shared.query.width, &shared.query.columns) }
+                })?;
+                writer.end_part()
+            })?;
+            return Ok(vec![]);
+        }
         let start = || Ok((Sorting::new(order, options, shared.memory), vec![]));
         let done = in_parallel(threads, tasks.into_iter(), cancel, start, |(sorting, done), task| {
             sorting.run(task, &|start, rows| overlap(&wanted, start, rows), &mut |start, sorted| {

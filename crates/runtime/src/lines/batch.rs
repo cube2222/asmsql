@@ -206,8 +206,9 @@ unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, text
         let count = unsafe { find(left.as_ptr(), left.len(), to, &mut work) };
         left = &left[left.len() - count..];
         let Some((unusual, others)) = left.split_first() else { return Ok(()) };
-        // This looks at the whole value, and also finds out what's wrong with it.
-        let text = raw(lines.bytes, unsafe { unusual.start.offset_from_unsigned(lines.bytes.as_ptr()) })?;
+        // This looks at the whole value, if there is one, and also finds out what's wrong with it.
+        let is_there = unusual.start != unusual.end;
+        let text = if is_there { raw(lines.bytes, unsafe { unusual.start.offset_from_unsigned(lines.bytes.as_ptr()) })? } else { b"" };
         let to = unsafe { results.add((texts.len() - left.len()) * function.stored().width()) };
         find_unusual(functions, &[Text::new(text)], to, &mut work);
         left = others;

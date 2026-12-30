@@ -51,7 +51,7 @@ impl JsonRows {
                 Some(TextFunction::JsonRecord(record)) => &record.functions,
                 _ => &[],
             };
-            let starts_with_key = |function: &JsonFunction| matches!(function.path.first(), Some(Step::Key(_))) && !function.makes_list();
+            let starts_with_key = |function: &JsonFunction| matches!(function.path.first(), Some(Step::Key(_))) && !function.is_alone();
             if !all.is_empty() && all.iter().all(starts_with_key) { functions.push((number, all)) } else { others = true }
         }
         let way = |is_first: &dyn Fn(usize) -> bool| {

@@ -26,7 +26,7 @@ use crate::{
     limit::{LOOK, QueryMemory, Reservation},
     schedule::Cancel,
 };
-use compiler::{TEXT_SLACK, Text};
+use compiler::{Bytes, TEXT_SLACK};
 use std::{
     collections::HashSet,
     io,
@@ -205,14 +205,14 @@ pub struct TextsAt<'b> {
 
 impl TextsAt<'_> {
     /// Calls this with each text that isn't in the row itself.
-    fn each(self, rows: &mut [u64], mut run: impl FnMut(&mut Text)) {
+    fn each(self, rows: &mut [u64], mut run: impl FnMut(&mut Bytes)) {
         if self.at.is_empty() {
             return;
         }
         for row in rows.chunks_exact_mut(self.size / 8) {
             for at in self.at {
                 let [first, rest] = [row[*at], row[at + 1]];
-                let mut text = Text { first, rest };
+                let mut text = Bytes { first, rest };
                 if text.has_address() {
                     run(&mut text);
                     row[at + 1] = text.rest;

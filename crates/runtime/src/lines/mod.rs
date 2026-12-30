@@ -41,7 +41,7 @@ pub use batch::Buffers;
 use batch::{Batch, Finders};
 pub use compressed::{Pieces, Progress, Streams};
 use compressed::{More, PieceStart};
-use compiler::{Converter, FileOptions, LINES_SLACK, NullsFn, PipelineColumn, ReadAs, Text, grouped};
+use compiler::{Bytes, Converter, FileOptions, LINES_SLACK, NullsFn, PipelineColumn, ReadAs, grouped};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
 use reading::Check;
@@ -325,7 +325,7 @@ pub trait Format: Send + Sync {
 
     /// Converts strings that the kernel left out, as far as that's possible for many at once. `rows` has their numbers. Returns how
     /// many are left for [`Format::value`], which are the first ones in `rows` then. Every row has room in `texts`.
-    fn convert_texts(&self, _column: usize, _lines: Lines, _places: &[u32], rows: &mut [u32], _texts: &mut [Text], _memory: &mut Unescaped) -> usize {
+    fn convert_texts(&self, _column: usize, _lines: Lines, _places: &[u32], rows: &mut [u32], _texts: &mut [Bytes], _memory: &mut Unescaped) -> usize {
         rows.len()
     }
 

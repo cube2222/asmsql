@@ -78,7 +78,7 @@ pub trait Storage: Send + Sync {
 
     /// The bytes in the range, if they are in memory already, so that they don't have to be copied.
     /// It must be possible to read `padding` more bytes after them.
-    fn cached(&self, _range: Range<u64>, _padding: usize) -> Option<Bytes> {
+    fn cached(&self, _range: Range<u64>, _padding: usize) -> Option<FileBytes> {
         None
     }
 }
@@ -94,20 +94,20 @@ pub struct End {
 }
 
 /// The bytes of a range.
-pub enum Bytes {
+pub enum FileBytes {
     /// The start of a buffer.
     Buffer(Vec<u8>, usize),
     Shared(Arc<Vec<u8>>, Range<usize>),
     Mapped(MappedBytes),
 }
 
-impl Deref for Bytes {
+impl Deref for FileBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
-            Bytes::Buffer(buffer, len) => &buffer[..*len],
-            Bytes::Shared(buffer, range) => &buffer[range.clone()],
-            Bytes::Mapped(bytes) => bytes,
+            FileBytes::Buffer(buffer, len) => &buffer[..*len],
+            FileBytes::Shared(buffer, range) => &buffer[range.clone()],
+            FileBytes::Mapped(bytes) => bytes,
         }
     }
 }
@@ -155,9 +155,9 @@ impl Storage for InMemory {
         Box::pin(async { Ok(ranges.into_iter().map(|(_, buffer)| buffer).collect()) })
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
         let range = range.start as usize..range.end as usize;
-        (range.end + padding <= self.bytes.len()).then(|| Bytes::Shared(self.bytes.clone(), range))
+        (range.end + padding <= self.bytes.len()).then(|| FileBytes::Shared(self.bytes.clone(), range))
     }
 }
 
@@ -206,10 +206,10 @@ impl Storage for WithEnd {
         self.storage.read(ranges)
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
         let start = range.start.checked_sub(self.start)? as usize;
         let end = start + (range.end - range.start) as usize;
-        (end + padding <= self.end.len()).then(|| Bytes::Shared(self.end.clone(), start..end))
+        (end + padding <= self.end.len()).then(|| FileBytes::Shared(self.end.clone(), start..end))
     }
 }
 
@@ -338,12 +338,12 @@ impl Storage for LocalFile {
         Box::pin(async move { try_join_all(ranges.into_iter().map(read)).await })
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
         let map = self.map.get_or_init(|| Map::new(&self.file).ok().map(Arc::new)).as_ref()?;
         let range = range.start as usize..range.end as usize;
         // The rest of the last page is readable, and full of zeros.
         let fits = range.end + padding <= map.len.next_multiple_of(page_size());
-        (fits && map.is_resident(&range)).then(|| Bytes::Mapped(MappedBytes { map: map.clone(), range }))
+        (fits && map.is_resident(&range)).then(|| FileBytes::Mapped(MappedBytes { map: map.clone(), range }))
     }
 }
 

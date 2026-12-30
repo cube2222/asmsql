@@ -18,7 +18,7 @@
 //! Whatever is wrong between two objects stays there, or gets a special byte. So it's in a line that isn't an object, and whoever reads that one notices it, at the right time.
 
 use super::split::{After, Before, STATES, State};
-use crate::{kernels, schedule::{BufferPool, Fetched}, storage::Bytes};
+use crate::{kernels, schedule::{BufferPool, Fetched}, storage::FileBytes};
 use compiler::{LINES_SLACK, json::{BlockMarks, Brackets}};
 use std::sync::Arc;
 
@@ -116,7 +116,7 @@ pub fn some_lines(start: &[u8], part: &[u8], is_start: bool) -> Vec<u8> {
     let lines = |from: usize, before: Before| -> Option<Vec<u8>> {
         let (mut objects, pool) = (Objects::default(), Arc::default());
         let bytes = &part[from..];
-        let mut piece = Fetched::new(Bytes::Buffer([bytes, &[0; LINES_SLACK]].concat(), bytes.len()), Arc::clone(&pool), None);
+        let mut piece = Fetched::new(FileBytes::Buffer([bytes, &[0; LINES_SLACK]].concat(), bytes.len()), Arc::clone(&pool), None);
         objects.mark(&mut piece, &pool);
         objects.separate(&mut piece, before, &pool);
         let end = piece.ranges[0].iter().rposition(|byte| *byte == b'\n')? + 1;
@@ -181,15 +181,15 @@ impl Objects {
         self.escapes_quote = piece.ranges[0].get(slashes) == Some(&b'"');
 
         let mut copy = match piece.ranges[0] {
-            Bytes::Buffer(..) => None,
+            FileBytes::Buffer(..) => None,
             _ => Some(pool.take(len + LINES_SLACK)),
         };
         let (from, to) = match (&mut piece.ranges[0], &mut copy) {
-            (Bytes::Buffer(buffer, _), _) => (buffer.as_ptr(), buffer.as_mut_ptr()),
+            (FileBytes::Buffer(buffer, _), _) => (buffer.as_ptr(), buffer.as_mut_ptr()),
             (bytes, Some(copy)) => (bytes.as_ptr(), copy.as_mut_ptr()),
             _ => unreachable!("there's a copy"),
         };
-        assert!(!matches!(&piece.ranges[0], Bytes::Buffer(buffer, _) if buffer.len() < len + LINES_SLACK));
+        assert!(!matches!(&piece.ranges[0], FileBytes::Buffer(buffer, _) if buffer.len() < len + LINES_SLACK));
         let kernel = kernels::brackets();
         let mut state = Brackets { outside: [0; 2], all: [0; 2], bytes: from, text: to, marks: self.marks.as_mut_ptr(), in_string: 0, is_escaped: 0, breaks_in: 0, breaks_outside: 0 };
         if whole > 0 {
@@ -207,7 +207,7 @@ impl Objects {
         }
         if let Some(copy) = copy {
             let reservation = piece.take_reservation();
-            *piece = Fetched::new(Bytes::Buffer(copy, len), pool.clone(), reservation);
+            *piece = Fetched::new(FileBytes::Buffer(copy, len), pool.clone(), reservation);
         }
 
         self.has_broken_strings = [state.breaks_in != 0, state.breaks_outside != 0];
@@ -233,7 +233,7 @@ impl Objects {
 
     /// Changes what [`Self::mark`] has returned, so that each object is in a line of its own.
     pub fn separate(&mut self, piece: &mut Fetched, before: Before, pool: &Arc<BufferPool>) {
-        let Bytes::Buffer(buffer, len) = &mut piece.ranges[0] else { unreachable!("it has its own buffer") };
+        let FileBytes::Buffer(buffer, len) = &mut piece.ranges[0] else { unreachable!("it has its own buffer") };
         debug_assert!(*len == self.len);
         let in_string = self.starts_in_string(before.state);
         let flip = if in_string { u64::MAX } else { 0 };
@@ -307,7 +307,7 @@ impl Objects {
         all[done + self.added.len()..len].copy_from_slice(&bytes[done..]);
         all[len..].fill(0);
         let reservation = piece.take_reservation();
-        *piece = Fetched::new(Bytes::Buffer(all, len), pool.clone(), reservation);
+        *piece = Fetched::new(FileBytes::Buffer(all, len), pool.clone(), reservation);
     }
 }
 
@@ -386,7 +386,7 @@ mod tests {
             let to = file.len().min(from + size());
             let bytes = &file[from..to];
             // They're either in a buffer that can be changed, or not.
-            let data = if from % 2 == 0 { Bytes::Buffer([bytes, &[b'"'; LINES_SLACK]].concat(), bytes.len()) } else { Bytes::Shared(Arc::new(file.to_vec()), from..to) };
+            let data = if from % 2 == 0 { FileBytes::Buffer([bytes, &[b'"'; LINES_SLACK]].concat(), bytes.len()) } else { FileBytes::Shared(Arc::new(file.to_vec()), from..to) };
             let mut piece = Fetched::new(data, Arc::clone(&pool), None);
             let after = objects.mark(&mut piece, &pool);
             objects.separate(&mut piece, before, &pool);

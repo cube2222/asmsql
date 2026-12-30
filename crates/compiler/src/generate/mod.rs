@@ -24,7 +24,7 @@ pub use rows::{Scalar, change_of_product};
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 
-use crate::{Comparison, Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, Text, WindowState, math, pieces::Piece};
+use crate::{Bytes, Comparison, Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, WindowState, math, pieces::Piece};
 use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
@@ -84,7 +84,7 @@ pub struct GroupState {
     pub output: *mut i64,
     /// The largest row that's still good enough to be sorted. Has as many words as there are for keys. If some of these
     /// are text, their strings come after that, with two words each, and all of it is the smallest row that isn't good
-    /// enough anymore. [`Text::UNKNOWN`](crate::Text::UNKNOWN) means that rows are good enough if everything before it is the same.
+    /// enough anymore. [`Bytes::UNKNOWN`](crate::Bytes::UNKNOWN) means that rows are good enough if everything before it is the same.
     pub bound: *const u64,
     /// For [`Step::KeepFirst`](crate::Step::KeepFirst): the largest word of a group that has all of its rows.
     pub first: u64,
@@ -96,13 +96,13 @@ pub struct GroupState {
     pub new_text_count: u64,
     /// The same for the first two of the fields of a [`Merge::Text`](crate::Merge::Text) that have changed. Nothing copies
     /// these, and some can be there several times.
-    pub better_texts: *mut *mut Text,
+    pub better_texts: *mut *mut Bytes,
     pub better_text_count: u64,
     /// Where copies go. The texts of a group use number `hash >> text_shift`.
     pub text_rooms: *mut TextRoom,
     pub text_shift: u64,
     /// For [`Step::Concat`](crate::Step::Concat): where new strings go, with room for all of them and for [`CONCAT_SLACK`] bytes more.
-    /// The output gets a [`Text`] for each row, and `valid` a bit that says whether it isn't null. If none of them can be, nothing is
+    /// The output gets a [`Bytes`] for each row, and `valid` a bit that says whether it isn't null. If none of them can be, nothing is
     /// written there. The same goes for [`Step::Valid`](crate::Step::Valid).
     pub strings: *mut u8,
     pub valid: *mut u64,
@@ -137,7 +137,7 @@ pub const NOT_FULL: u64 = u64::MAX;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NewText {
-    pub text: *mut Text,
+    pub text: *mut Bytes,
     pub room: *mut TextRoom,
 }
 

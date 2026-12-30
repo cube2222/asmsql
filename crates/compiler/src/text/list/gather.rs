@@ -5,7 +5,7 @@
 //! ```
 
 use super::{START, TextVars, add_entries, entry_width, look::first_byte, make::{finish, header}};
-use crate::{ColumnType, Text, Type, decode_text::copy, generate::first_bytes, text::length};
+use crate::{Bytes, ColumnType, Type, decode_text::copy, generate::first_bytes, text::length};
 use backend::{B16, Builder, Cond, Function, P, Q, S4, Val, Var, X};
 use std::mem::offset_of;
 
@@ -14,14 +14,14 @@ const WORD: usize = 8;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GatherState {
-    /// Numbers with 64 bits, or [`Text`]s. It must be possible to read 32 bytes after them.
+    /// Numbers with 64 bits, or [`Bytes`]s. It must be possible to read 32 bytes after them.
     pub values: *const u8,
     /// A byte for each value, which is 1 if it isn't null, and 0 if it is. Null if all of them are there. It must be possible to read 16 bytes after them.
     pub present: *const u8,
     /// Where each list ends, as a number of values.
     pub ends: *const u64,
     pub lists: usize,
-    pub results: *mut Text,
+    pub results: *mut Bytes,
     /// Room for the bytes of all lists, see [`gathered_size`].
     pub strings: *mut u8,
 }
@@ -100,7 +100,7 @@ pub fn gather(of: Type) -> Function {
 
     let numbers = finish(f, header.fixed(), len.fixed(), strings);
     f.stp_x(numbers[0], numbers[1], results, 0);
-    for (pointer, by) in [(ends, WORD), (results, size_of::<Text>())] {
+    for (pointer, by) in [(ends, WORD), (results, size_of::<Bytes>())] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }
@@ -181,7 +181,7 @@ fn write_numbers(f: &mut Builder, values: Var<P>, entries: Var<P>, count: Var<X>
 fn write_ends(f: &mut Builder, texts: Var<P>, entries: Var<P>, count: Var<X>, end: Var<X>) {
     let to = f.get(entries);
     let to = f.variable(to);
-    each_step(f, count, 1, [(texts, size_of::<Text>()), (to, super::END_WIDTH)], &mut |f| {
+    each_step(f, count, 1, [(texts, size_of::<Bytes>()), (to, super::END_WIDTH)], &mut |f| {
         let len = f.ldr_w(texts, 0);
         let after = f.add_x(end, len);
         f.set(end, after);
@@ -192,7 +192,7 @@ fn write_ends(f: &mut Builder, texts: Var<P>, entries: Var<P>, count: Var<X>, en
 fn copy_texts(f: &mut Builder, texts: Var<P>, to: Val<P>, count: Var<X>) {
     let to = f.variable(to);
     // The other pointer already moves by the length of each text.
-    each_step(f, count, 1, [(texts, size_of::<Text>()), (to, 0)], &mut |f| {
+    each_step(f, count, 1, [(texts, size_of::<Bytes>()), (to, 0)], &mut |f| {
         let (first, rest) = f.ldp_x(texts, 0);
         let text = TextVars { first: f.variable(first), rest: f.variable(rest), place: texts };
         let (from, len) = (text.start(f), length(f, text.first));

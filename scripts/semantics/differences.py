@@ -13,7 +13,7 @@ We're asked everything twice, once with constants and once with the same values 
 
 Where we differ on purpose, or know what's missing, there's a reason in `ON_PURPOSE`. `--all` shows these as well. With `--two`, it's enough if PostgreSQL and DuckDB agree.
 
-PostgreSQL has to run already, see local/tools/postgres/run.sh. The engine is target/debug/sqlasm, or whatever SQLASM says.
+PostgreSQL has to run already, see local/tools/postgres/run.sh. The engine is target/debug/asmsql, or whatever SQLASM says.
 """
 import collections, csv, decimal, functools, io, itertools, os, re, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor

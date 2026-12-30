@@ -15,7 +15,7 @@ use crate::{
     limit::{Buffer, ReadMemory},
     sink::BATCH,
 };
-use compiler::{ColumnBatch, Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, Text, TimeUnit, levels::PACKED_SLACK};
+use compiler::{Bytes, ColumnBatch, Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, TimeUnit, levels::PACKED_SLACK};
 use std::{
     array::from_fn,
     ptr::{null, null_mut},
@@ -455,7 +455,7 @@ pub fn make_plain<'a>(content: Content, encoding: Encoding, most: usize, physica
     let mut strings = Strings::new(encoding, content, buffers, memory);
     let mut left = strings.count();
     require(left <= most, "a page has more values than rows");
-    let mut values = vec![Text::default(); left.min(BATCH)];
+    let mut values = vec![Bytes::default(); left.min(BATCH)];
     plain.clear();
     while left > 0 {
         let values = &mut values[..left.min(BATCH)];

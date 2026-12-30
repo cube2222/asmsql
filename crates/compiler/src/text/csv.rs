@@ -25,12 +25,12 @@ impl CsvField {
 
     /// The length of what stands for null, and its first 4 bytes. If they are the same for a longer text, it gets quotes that it doesn't need, but that's rare.
     fn start_of_null(&self) -> u64 {
-        super::Text::new(&self.null).first
+        super::Bytes::new(&self.null).first
     }
 
     /// A simple version.
     pub fn apply(&self, text: &[u8]) -> Vec<u8> {
-        let needs_quotes = text.is_empty() || super::Text::new(text).first == self.start_of_null() || text.iter().any(|byte| self.special().contains(byte));
+        let needs_quotes = text.is_empty() || super::Bytes::new(text).first == self.start_of_null() || text.iter().any(|byte| self.special().contains(byte));
         if !needs_quotes {
             return text.to_vec();
         }

@@ -2,7 +2,7 @@
 
 use backend::{Kernel, Pool};
 use compiler::{
-    ConvertFn, Converter, Fields, LINES_SLACK, NullsFn, Text, ends,
+    Bytes, ConvertFn, Converter, Fields, LINES_SLACK, NullsFn, ends,
     json::{BlockMarks, Brackets, BracketsFn, EscapedTexts, JsonFindFn, JsonLines, JsonSearch, Key, UnescapeFn, brackets, nulls, unescape},
 };
 use std::{collections::HashMap, ops::Range, ptr::null};
@@ -611,7 +611,7 @@ fn escaped_characters() {
         // Everything together needs at most as much as before, and some slack.
         let memory = vec![0x55u8; bytes.len() + LINES_SLACK];
         let run = |run: &dyn Fn(*mut EscapedTexts, Vec<Range<usize>>) -> u64| {
-            let (mut left, mut memory, mut texts) = (rows.clone(), memory.clone(), vec![Text::default(); lines.len()]);
+            let (mut left, mut memory, mut texts) = (rows.clone(), memory.clone(), vec![Bytes::default(); lines.len()]);
             let to = memory.as_mut_ptr();
             let mut state = EscapedTexts { start: file.as_ptr(), places: places.as_ptr(), ends: &ENDS, rows: left.as_mut_ptr(), to, texts: texts.as_mut_ptr() };
             let mut known = vec![range(&file), range(&places), range(&left), range(&memory), range(&texts), range(std::slice::from_ref(&state)), range(&ENDS), Converter::memory().pop().unwrap()];
@@ -647,7 +647,7 @@ fn texts(converter: Converter, lines: &[u8], places: &[u32], string_ends: &[u32]
     let code = converter.generate();
     let ends = ENDS;
     let run = |run: &dyn Fn(*const Fields, *mut u8, Vec<Range<usize>>) -> u64| {
-        let (mut texts, mut unusual) = (vec![Text::default(); places.len()], vec![0u32; places.len() + 1]);
+        let (mut texts, mut unusual) = (vec![Bytes::default(); places.len()], vec![0u32; places.len() + 1]);
         let start = lines.as_ptr();
         let fields = Fields {
             start, places: places.as_ptr(), ends: &ends, separators: null(), quotes: null(), string_ends: string_ends.as_ptr(), unusual: unusual.as_mut_ptr(),
@@ -655,7 +655,7 @@ fn texts(converter: Converter, lines: &[u8], places: &[u32], string_ends: &[u32]
         let mut memory = vec![range(lines), range(places), range(string_ends), range(&ends), range(&texts), range(&unusual), range(std::slice::from_ref(&fields))];
         memory.extend(Converter::memory());
         let left = run(&fields, texts.as_mut_ptr().cast(), memory) as usize;
-        let value = |(row, text): (usize, &Text)| (!unusual[..left].contains(&(row as u32))).then(|| unsafe { text.bytes() }.to_vec());
+        let value = |(row, text): (usize, &Bytes)| (!unusual[..left].contains(&(row as u32))).then(|| unsafe { text.bytes() }.to_vec());
         texts.iter().enumerate().map(value).collect::<Vec<_>>()
     };
     let kernel = Kernel::new(&code.allocate(Pool::ALL));

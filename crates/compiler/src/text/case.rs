@@ -7,7 +7,7 @@
 //! number of the character → its first bits choose a page → its last 6 bits an entry → which bits of its bytes are different
 //! ```
 
-use super::{SHORT_TEXT, Text, TextWork, WorkSize, address, length, like::lower, regex::parse::{Set, unicode}, text_at};
+use super::{Bytes, SHORT_TEXT, TextWork, WorkSize, address, length, like::lower, regex::parse::{Set, unicode}, text_at};
 use crate::generate::first_bytes;
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, Q, Val, Var, X};
 use std::{collections::BTreeMap, mem::offset_of, ops::Range, sync::LazyLock};
@@ -224,7 +224,7 @@ pub fn kernel(case: Case) -> Function {
     change_all(f, case, from, len, strings, out);
 
     f.place(done);
-    for (pointer, by) in [(input, size_of::<Text>()), (out, size_of::<Text>())] {
+    for (pointer, by) in [(input, size_of::<Bytes>()), (out, size_of::<Bytes>())] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }

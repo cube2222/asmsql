@@ -10,7 +10,7 @@ use std::{fmt, sync::Mutex};
 pub enum ColumnType {
     Int32,
     Int64,
-    /// Two numbers with 64 bits, see [`Text`](crate::Text).
+    /// Two numbers with 64 bits, see [`Bytes`](crate::Bytes).
     Text,
 }
 

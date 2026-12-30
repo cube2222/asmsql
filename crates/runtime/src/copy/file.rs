@@ -79,7 +79,7 @@ impl Places {
     /// Creates something with another name in this folder. If that fails, there are no places, because dropping them would remove what somebody else has there.
     fn create<T>(finished: PathBuf, folder: &Path, create: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<(T, Places)> {
         // Every `RandomState` has different keys. The number of the process wouldn't be enough, because several containers can have the same ones, and write to the same disk.
-        let unfinished = folder.join(format!(".sqlasm-{:016x}.unfinished", RandomState::new().hash_one(())));
+        let unfinished = folder.join(format!(".asmsql-{:016x}.unfinished", RandomState::new().hash_one(())));
         // Whoever removes all of them waits until this one is among them.
         let mut all = UNFINISHED.lock().unwrap();
         let created = create(&unfinished)?;
@@ -286,7 +286,7 @@ mod tests {
     /// Another process may be writing something with the same name.
     #[test]
     fn what_others_write_stays() {
-        let folder = std::env::temp_dir().join(format!("sqlasm-places-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("asmsql-places-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         let mut place = PathBuf::new();
         let created = Places::create(folder.join("file"), &folder, |unfinished| {

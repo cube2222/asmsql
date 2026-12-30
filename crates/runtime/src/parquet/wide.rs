@@ -16,7 +16,7 @@ use crate::{
     limit::{Buffer, ReadMemory},
 };
 use compiler::{
-    ColumnType, Conversion, Decoder, ROWS_PER_STEP, Text, Type,
+    Bytes, ColumnType, Conversion, Decoder, ROWS_PER_STEP, Type,
     intervals::{IN_FILE, LONG, is_cut},
     large, uuid,
 };
@@ -95,7 +95,7 @@ impl<'a> WideNumbers<'a> {
     }
 
     /// Reads the next numbers. There has to be room for 7 more. Long ones go to this memory, until its next batch.
-    pub fn read(&mut self, count: usize, to: &mut [Text], long: &mut BatchMemory, memory: &ReadMemory) {
+    pub fn read(&mut self, count: usize, to: &mut [Bytes], long: &mut BatchMemory, memory: &ReadMemory) {
         if count == 0 {
             return;
         }

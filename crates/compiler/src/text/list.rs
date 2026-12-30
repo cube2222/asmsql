@@ -31,7 +31,7 @@ mod series;
 mod sort;
 mod two;
 
-use super::{ConstantText, NEW_TEXT_SLACK, Text, TextVars, WorkSize, intervals::unpacked};
+use super::{Bytes, ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, intervals::unpacked};
 pub use concat::{Joined, SplitItems};
 pub use fold::Fold;
 pub use gather::{GatherFn, GatherState, gather, gathered_size};
@@ -80,7 +80,7 @@ pub fn values_of(ty: Type) -> Option<Type> {
 }
 
 /// How many values a list has, or 0 for an empty text.
-pub fn count_of(list: &Text) -> u32 {
+pub fn count_of(list: &Bytes) -> u32 {
     (list.first >> 32) as u32 & !HAS_NULLS
 }
 
@@ -581,7 +581,7 @@ impl ListRow {
 
     /// The bytes of all texts of a row.
     fn bytes(self, of: Type, row: &[u64]) -> usize {
-        (0..self.texts(of)).map(|text| Text { first: row[2 * text], rest: 0 }.len()).sum()
+        (0..self.texts(of)).map(|text| Bytes { first: row[2 * text], rest: 0 }.len()).sum()
     }
 
     /// See [`RowFunction::work_size`](super::RowFunction::work_size).
@@ -594,7 +594,7 @@ impl ListRow {
             ListRow::Item if of.is_text() => texts() + rows * END_WIDTH + NEW_TEXT_SLACK,
             ListRow::Concat => values.chunks_exact(width.max(1)).map(|row| concat::longest(self.bytes(of, row))).sum::<usize>() + NEW_TEXT_SLACK,
             ListRow::Series => values.chunks_exact(width.max(1)).map(|row| series::size(row[2] as i64)).fold(NEW_TEXT_SLACK, usize::saturating_add),
-            ListRow::Common => values.chunks_exact(width.max(1)).map(|row| sort::longest_turned(of, Text { first: row[0], rest: 0 }.len())).sum::<usize>() + NEW_TEXT_SLACK,
+            ListRow::Common => values.chunks_exact(width.max(1)).map(|row| sort::longest_turned(of, Bytes { first: row[0], rest: 0 }.len())).sum::<usize>() + NEW_TEXT_SLACK,
             ListRow::Resize { fills } => values.chunks_exact(width.max(1)).map(|row| sort::longest_resized(self.bytes(of, row), row[2] as i64, fills)).fold(NEW_TEXT_SLACK, usize::saturating_add),
             _ => 0,
         }

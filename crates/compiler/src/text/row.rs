@@ -8,7 +8,7 @@
 //! ```
 
 use super::{
-    CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, WorkSize, Translate, compare_texts, constants,
+    Bytes, CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, TextFunction, TextVars, TextWork, WorkSize, Translate, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
     distance, divisor, intervals, json::{self, JsonChange}, length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
@@ -99,7 +99,7 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
     while left > 0 {
         let (now, start) = (most.min(left), rows - left);
         for (row, values) in values[start * width..].chunks_exact(width).take(now).enumerate() {
-            let text = |number: usize| unsafe { (*values[2 * number..].as_ptr().cast::<Text>()).bytes() };
+            let text = |number: usize| unsafe { (*values[2 * number..].as_ptr().cast::<Bytes>()).bytes() };
             match function {
                 RowFunction::Like(like) => {
                     let matches = like.matches(text(0), (1..function.texts()).map(text), &mut buffer);
@@ -119,7 +119,7 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
 /// Calculates the result of a single row, and writes it.
 unsafe fn run_large(function: LargeFunction, values: &[u64], to: *mut u8, work: &mut TextWork) {
     let (texts, numbers) = values.split_at(2 * function.large as usize);
-    let texts = texts.chunks_exact(2).map(|text| large::from_bytes(unsafe { (*text.as_ptr().cast::<Text>()).bytes() }));
+    let texts = texts.chunks_exact(2).map(|text| large::from_bytes(unsafe { (*text.as_ptr().cast::<Bytes>()).bytes() }));
     let numbers: Vec<i128> = texts.chain(numbers.iter().map(|number| *number as i64 as i128)).collect();
     if !function.ty().is_text() {
         return unsafe { to.cast::<i64>().write_unaligned(function.apply(&numbers)) };
@@ -132,7 +132,7 @@ unsafe fn run_large(function: LargeFunction, values: &[u64], to: *mut u8, work: 
 /// # Safety
 /// They have to be there for as long as the result.
 unsafe fn texts_of<'a>(values: &[u64]) -> Vec<&'a [u8]> {
-    values.chunks_exact(2).map(|text| unsafe { from_raw_parts(text.as_ptr().cast::<Text>(), 1)[0].bytes() }).collect()
+    values.chunks_exact(2).map(|text| unsafe { from_raw_parts(text.as_ptr().cast::<Bytes>(), 1)[0].bytes() }).collect()
 }
 
 /// How long the result for a row can be.
@@ -149,9 +149,9 @@ unsafe fn write_new(result: &[u8], to: *mut u8, work: &mut TextWork) {
     unsafe {
         let place = work.strings;
         place.copy_from_nonoverlapping(result.as_ptr(), result.len());
-        let text = Text::new(from_raw_parts(place, result.len()));
+        let text = Bytes::new(from_raw_parts(place, result.len()));
         work.strings = place.add(if text.has_address() { result.len() } else { 0 });
-        to.cast::<Text>().write_unaligned(text);
+        to.cast::<Bytes>().write_unaligned(text);
     }
 }
 
@@ -234,7 +234,7 @@ impl RowFunction {
 
     /// How many bytes all of its new strings need.
     fn size_of_strings(self, values: &[u64]) -> usize {
-        let len = |row: &[u64], text: usize| Text { first: row[2 * text], rest: 0 }.len();
+        let len = |row: &[u64], text: usize| Bytes { first: row[2 * text], rest: 0 }.len();
         let rows = values.chunks_exact(self.width());
         match self {
             RowFunction::Repeat => rows.map(|row| pad::repeated(len(row, 0), row[2] as i64)).sum::<usize>() + NEW_TEXT_SLACK,
@@ -369,7 +369,7 @@ impl RowFunction {
         f.branch_zero(left, done);
         let next = f.place_here();
         let texts: Vec<TextVars> = (0..self.texts()).map(|text| {
-            let place = f.add_p_imm(values, text * size_of::<Text>());
+            let place = f.add_p_imm(values, text * size_of::<Bytes>());
             let (first, rest) = f.ldp_x(place, 0);
             TextVars { first: f.variable(first), rest: f.variable(rest), place: f.variable(place) }
         }).collect();

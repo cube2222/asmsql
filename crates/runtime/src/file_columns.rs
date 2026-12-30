@@ -18,7 +18,7 @@ use crate::{
     batch::{Results, TextKernels},
     sink::BATCH,
 };
-use compiler::{Bounds, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, Type, UnsupportedColumn, Zone, parse_value, without_query};
+use compiler::{Bounds, Bytes, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Type, UnsupportedColumn, Zone, parse_value, without_query};
 use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
 
 const FILE_NAME: &str = "filename";
@@ -402,8 +402,8 @@ impl<'a> OfFile<'a> {
                 Some(Value::Number(number)) => number.to_le_bytes()[..width].repeat(ROWS),
                 Some(Value::Text(text)) => {
                     self.texts.push([&text[..], &[0; TEXT_SLACK]].concat());
-                    let text = Text::new(&self.texts[self.texts.len() - 1][..text.len()]);
-                    let texts = [text; 1 + TEXT_SLACK / size_of::<Text>()];
+                    let text = Bytes::new(&self.texts[self.texts.len() - 1][..text.len()]);
+                    let texts = [text; 1 + TEXT_SLACK / size_of::<Bytes>()];
                     let value = self.kernels.calculate(&mut self.results, column, texts.as_ptr(), 1)?;
                     unsafe { from_raw_parts(value, width) }.repeat(ROWS)
                 }

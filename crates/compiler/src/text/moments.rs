@@ -949,7 +949,7 @@ impl Names {
 }
 
 /// What the kernel leaves out, see [`parse_unusual`](super::parse::parse_unusual).
-pub fn read_unusual(format: &MomentFormat, texts: &[super::Text], explains: bool, results: *mut u8, work: &mut TextWork) {
+pub fn read_unusual(format: &MomentFormat, texts: &[super::Bytes], explains: bool, results: *mut u8, work: &mut TextWork) {
     super::parse::write_unusual(texts, explains, results, work, &|text| format.read(text), &|text| format.error(text));
 }
 

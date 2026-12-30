@@ -13,7 +13,7 @@ Each crate only uses those before it:
 - **`backend`** turns functions into machine code. It knows nothing about queries.
 - **`compiler`** turns SQL into these functions, and says what runs next. It knows nothing about threads, or where bytes come from.
 - **`runtime`** reads tables, and runs the code on all cores. It knows nothing about SQL, or what's in the code.
-- **`cli`** is the `sqlasm` tool.
+- **`cli`** is the `asmsql` tool.
 
 ## How a query runs
 
@@ -78,7 +78,7 @@ A **kernel** is a generated function that's ready to run:
 
 - **When:** the first thread that needs a kernel generates it, and others wait for it.
 - **Versions:** a pipeline over a table has one for batches with nulls, and one without. Others are for batches where hardly any row passes, and for rows that a separate filter has left.
-- **How long:** usually 50 to 100 µs. With [TPC-H's tables](../development.md#data-and-tools) at scale factor 1, the example takes 5 to 6 ms on 4 cores, and its 12 kernels 0.7, added up over all threads. (`sqlasm --timing`)
+- **How long:** usually 50 to 100 µs. With [TPC-H's tables](../development.md#data-and-tools) at scale factor 1, the example takes 5 to 6 ms on 4 cores, and its 12 kernels 0.7, added up over all threads. (`asmsql --timing`)
 
 **How a function becomes a kernel:**
 

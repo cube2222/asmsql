@@ -6,7 +6,7 @@
 //!
 //! Texts have another one, whose results then go into this one like any other number.
 
-use crate::{SHORT_TEXT, Text, generate::first_bytes, text::{address, length}};
+use crate::{Bytes, SHORT_TEXT, generate::first_bytes, text::{address, length}};
 use backend::{B16, Builder, Cond, D2, Function, Label, P, Q, Val, Var, X, aes_round};
 use std::array::from_fn;
 
@@ -107,7 +107,7 @@ pub fn of_text(text: &[u8]) -> i32 {
 
 /// The same with 64 bits.
 pub fn long_of_text(text: &[u8]) -> i64 {
-    let Text { first, rest } = Text::new(text);
+    let Bytes { first, rest } = Bytes::new(text);
     let mut state = if text.len() <= SHORT_TEXT {
         aes_round(bytes([first, rest]), bytes(KEYS[0]))
     } else {
@@ -137,7 +137,7 @@ pub fn of_texts() -> Function {
     let next = f.place_here();
     let (result, long) = hash.hash_at(&mut f, input);
     f.str_w(result, out, 0);
-    for (pointer, by) in [(input, size_of::<Text>()), (out, 4)] {
+    for (pointer, by) in [(input, size_of::<Bytes>()), (out, 4)] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }

@@ -2,7 +2,7 @@
 
 use super::{Copy, RowWriter, Target, compressed::{self, CompressedFiles, Part}, in_order::{Consumer, InOrder}, jobs::Jobs, partitions::{Clustered, PartitionReader}};
 use crate::{Result, limit::Reservation, schedule::{Cancel, Stop}};
-use compiler::{OutputColumn, Text};
+use compiler::{Bytes, OutputColumn};
 use std::{mem::{replace, take}, ops::Range, sync::Arc};
 
 /// Blocks that are smaller than that are written together.
@@ -254,9 +254,9 @@ impl RowWriter for LineWriter<'_, '_> {
 
     unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn]) -> Result<()> {
         let at = columns[0].value;
-        let lines = || rows.chunks_exact(width).map(|row| unsafe { &*row[at..at + 2].as_ptr().cast::<Text>() });
+        let lines = || rows.chunks_exact(width).map(|row| unsafe { &*row[at..at + 2].as_ptr().cast::<Bytes>() });
         let bytes = &mut self.block.bytes;
-        bytes.reserve(lines().map(Text::len).sum::<usize>().max(self.usual.saturating_sub(bytes.len())));
+        bytes.reserve(lines().map(Bytes::len).sum::<usize>().max(self.usual.saturating_sub(bytes.len())));
         self.reservation.grow_to(bytes.capacity())?;
         self.block.rows += rows.len() / width;
         // Generated code writes texts one right after the other, so mostly, all of them can be copied at once.

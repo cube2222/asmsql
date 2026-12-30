@@ -10,7 +10,7 @@ use crate::{
     kernels::decode_text,
     limit::{Buffer, Counted, ReadMemory},
 };
-use compiler::{ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecoder, TextInput};
+use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecoder, TextInput};
 use std::{
     ptr::{null, null_mut},
     slice::{from_raw_parts, from_raw_parts_mut},
@@ -26,7 +26,7 @@ pub struct StringBuffers {
     lengths: Vec<u32>,
     shared: Vec<u32>,
     addresses: Vec<*const u8>,
-    pub texts: Vec<Text>,
+    pub texts: Vec<Bytes>,
     /// For the last string before the batch, if others start like it, and for lengths that all come before the strings.
     before: Counted,
     lengths_of_page: Counted,
@@ -64,7 +64,7 @@ impl BatchMemory {
     ///
     /// # Safety
     /// It has to be there.
-    pub unsafe fn copy(&mut self, text: &Text, memory: &ReadMemory) -> Text {
+    pub unsafe fn copy(&mut self, text: &Bytes, memory: &ReadMemory) -> Bytes {
         if !text.has_address() {
             return *text;
         }
@@ -72,7 +72,7 @@ impl BatchMemory {
         let to = self.take(bytes.len(), memory);
         unsafe {
             to.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-            Text::new(from_raw_parts(to, bytes.len()))
+            Bytes::new(from_raw_parts(to, bytes.len()))
         }
     }
 
@@ -167,7 +167,7 @@ fn count_within(lengths: &[u32], room: usize) -> usize {
     count
 }
 
-fn run(decoder: TextDecoder, mut input: TextInput, to: &mut [Text]) -> *const u8 {
+fn run(decoder: TextDecoder, mut input: TextInput, to: &mut [Bytes]) -> *const u8 {
     let result = unsafe { decode_text(decoder)(&mut input, to.len(), to.as_mut_ptr()) };
     require(result == 0, TOO_LONG);
     input.next
@@ -212,7 +212,7 @@ impl<'a> Strings<'a> {
     }
 
     /// Finds the next strings. They are valid as long as the page is, and until the buffers are used for the next batch.
-    pub fn read(&mut self, to: &mut [Text], buffers: &mut StringBuffers, memory: &ReadMemory) {
+    pub fn read(&mut self, to: &mut [Bytes], buffers: &mut StringBuffers, memory: &ReadMemory) {
         if to.is_empty() {
             return;
         }
@@ -263,7 +263,7 @@ impl<'a> Strings<'a> {
 
     /// Finds some of the next `count` strings, by position and in order, and moves on by all of them. After the positions come
     /// 7 zeros, and `to` needs room for 7 more strings.
-    pub fn pick(&mut self, count: usize, positions: &[u32], to: &mut [Text], buffers: &mut StringBuffers, memory: &ReadMemory) {
+    pub fn pick(&mut self, count: usize, positions: &[u32], to: &mut [Bytes], buffers: &mut StringBuffers, memory: &ReadMemory) {
         if let Strings::Lengths { bytes, lengths } = self
             && positions.len() * FEW <= count
         {
@@ -296,7 +296,7 @@ impl<'a> Strings<'a> {
             return;
         }
         let mut all = std::mem::take(&mut buffers.texts);
-        all.resize(all.len().max(count), Text::default());
+        all.resize(all.len().max(count), Bytes::default());
         self.read(&mut all[..count], buffers, memory);
         assert!(to.len() >= positions.len().next_multiple_of(ROWS_PER_STEP));
         unsafe { gather(ColumnType::Text, all.as_ptr().cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
@@ -367,7 +367,7 @@ mod tests {
                 let (now, later) = left.split_at((1 + random.below(700)).min(left.len()));
                 let share = [0, 1, 20, 300][random.below(4)];
                 let positions: Vec<u32> = (0..now.len() as u32).filter(|_| random.below(300) < share).collect();
-                let mut texts = vec![Text::default(); now.len() + ROWS_PER_STEP];
+                let mut texts = vec![Bytes::default(); now.len() + ROWS_PER_STEP];
                 buffers.start_batch();
                 let expected: Vec<&Vec<u8>> = if random.below(3) == 0 {
                     read.read(&mut texts[..now.len()], &mut buffers, unlimited());

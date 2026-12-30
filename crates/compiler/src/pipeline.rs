@@ -555,7 +555,7 @@ pub struct Order {
     /// The keys that are text, in order.
     pub texts: Vec<KeyText>,
     /// Where all strings of a row are, including those that aren't keys. Each one takes two words, see
-    /// [`Text`](crate::Text), and starts at this one. In place of a null, there's an empty string.
+    /// [`Bytes`](crate::Bytes), and starts at this one. In place of a null, there's an empty string.
     pub strings: Vec<usize>,
     /// Where a row has the address of an error, if there is one, see [`error_at`](crate::error_at). Otherwise, it's 0.
     pub errors: Vec<usize>,

@@ -4,7 +4,7 @@
 //! simple version in Rust. They can't fail, because nothing knows yet whether a row matters. Instead, each string gets two numbers: its
 //! value, and 0 or the address of an [`error`]. The code that uses the value looks at both.
 
-use super::{Text, TextWork, WorkSize, address, json, length};
+use super::{Bytes, TextWork, WorkSize, address, json, length};
 use crate::{
     Error, Type,
     calendar::DAY,
@@ -127,12 +127,12 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
 }
 
 /// What the kernel leaves out. `explains` says whether errors have a text. Otherwise, they only aren't 0.
-pub fn parse_unusual(texts: &[Text], ty: Type, explains: bool, results: *mut u8, work: &mut TextWork) {
+pub fn parse_unusual(texts: &[Bytes], ty: Type, explains: bool, results: *mut u8, work: &mut TextWork) {
     write_unusual(texts, explains, results, work, &|text| parse(text, ty), &|text| error(text, ty));
 }
 
 /// The same for anything that reads a text, or has an error if that isn't possible.
-pub(super) fn write_unusual(texts: &[Text], explains: bool, results: *mut u8, work: &mut TextWork, read: &dyn Fn(&[u8]) -> Option<i64>, error: &dyn Fn(&[u8]) -> Vec<u8>) {
+pub(super) fn write_unusual(texts: &[Bytes], explains: bool, results: *mut u8, work: &mut TextWork, read: &dyn Fn(&[u8]) -> Option<i64>, error: &dyn Fn(&[u8]) -> Vec<u8>) {
     for (number, text) in texts.iter().enumerate() {
         let text = unsafe { text.bytes() };
         let result = read(text).map_or_else(
@@ -261,7 +261,7 @@ impl InTexts {
     pub(crate) fn advance(&mut self) {
         let f = &mut self.f;
         for pointer in [self.input, self.out] {
-            let after = f.add_p_imm(pointer, size_of::<Text>());
+            let after = f.add_p_imm(pointer, size_of::<Bytes>());
             f.set(pointer, after);
         }
         let fewer = f.sub_x_imm(self.left, 1);

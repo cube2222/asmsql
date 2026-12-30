@@ -1,7 +1,7 @@
 //! Answers queries from the footers of files as far as possible, see [`OverExtremes`](compiler::OverExtremes).
 
 use crate::{Engine, MemoryColumn, MemoryTable, Result, Rows, Table, limit::QueryMemory, schedule::Cancel};
-use compiler::{ExtremeColumn, OutputColumn, OverExtremes, Pipelines, Plan, Text, Type, Hashing};
+use compiler::{Bytes, ExtremeColumn, OutputColumn, OverExtremes, Pipelines, Plan, Type, Hashing};
 
 /// The smallest and largest value of each column in a part of a table, or how many there are and a 0.
 pub type Extremes = Vec<[Option<i64>; 2]>;
@@ -42,7 +42,7 @@ fn only_value(found: &Rows, column: &OutputColumn, rows: usize) -> MemoryColumn 
     let row = found.pieces().next().expect("a query without groups has a row");
     let is_present = column.present.is_none_or(|present| row[present] == 1);
     if column.ty.is_text() {
-        let text = Text { first: row[column.value] as u64, rest: row[column.value + 1] as u64 };
+        let text = Bytes { first: row[column.value] as u64, rest: row[column.value + 1] as u64 };
         let first = is_present.then(|| unsafe { text.bytes() });
         return MemoryColumn::text_as(column.ty, &[&[first][..], &vec![None; rows - 1]].concat());
     }

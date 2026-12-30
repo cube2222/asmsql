@@ -16,7 +16,7 @@
 //! [`GroupState::piece_shift`](crate::GroupState::piece_shift).
 
 use crate::{
-    ConstantText, FieldType, Layout, SHORT_TEXT, TEXT_SLACK, Text,
+    Bytes, ConstantText, FieldType, Layout, SHORT_TEXT, TEXT_SLACK,
     decode_text::copy,
     lists::HAS_NULLS,
     text::{address, length, text_at},
@@ -41,7 +41,7 @@ pub struct Piece {
 #[repr(C)]
 #[derive(Debug)]
 pub struct Far {
-    pub text: Text,
+    pub text: Bytes,
     /// The next one that has to be copied, or null.
     pub next: *mut Piece,
     /// See [`Content::head`], and how many bytes of it there are.
@@ -141,7 +141,7 @@ pub unsafe fn pieces_of(part: Part) -> Vec<*const Piece> {
 /// Like [`pieces_of`].
 pub unsafe fn joined(Texts { part, only }: Texts, separator: &[u8]) -> Option<Vec<u8>> {
     if only != 0 {
-        let text = Text { first: part.merged as u64, rest: part.piece as u64 };
+        let text = Bytes { first: part.merged as u64, rest: part.piece as u64 };
         return Some(unsafe { text.bytes() }.to_vec());
     }
     let mut pieces = unsafe { pieces_of(part) };

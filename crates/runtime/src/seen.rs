@@ -6,7 +6,7 @@ use crate::{
     memory::{MemoryTable, Value, number_of},
     schedule::{Cancel, in_parallel},
 };
-use compiler::{OutputColumn, Text};
+use compiler::{Bytes, OutputColumn};
 
 /// How many rows are looked up at the same time.
 const TOGETHER: usize = 64;
@@ -44,8 +44,8 @@ fn full_slot(hash: u64, number: usize) -> Result<u64> {
     Ok((hash & !(u32::MAX as u64)) | (number as u64 + 1))
 }
 
-fn text([first, rest]: [i64; 2]) -> Text {
-    Text { first: first as u64, rest: rest as u64 }
+fn text([first, rest]: [i64; 2]) -> Bytes {
+    Bytes { first: first as u64, rest: rest as u64 }
 }
 
 impl<'a> Seen<'a> {

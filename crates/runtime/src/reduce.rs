@@ -18,7 +18,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    ColumnBatch, ColumnType, Error, GroupState, ROWS_PER_STEP, ReduceList, TEXT_SLACK, Text, Type,
+    Bytes, ColumnBatch, ColumnType, Error, GroupState, ROWS_PER_STEP, ReduceList, TEXT_SLACK, Type,
     lists::count_of,
     unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
 };
@@ -36,7 +36,7 @@ pub struct ReduceKernels<'a> {
 /// What a thread has.
 pub struct ReduceBuffers<'a> {
     batch: Batch<'a>,
-    lists: Vec<Text>,
+    lists: Vec<Bytes>,
     /// The values of all lists, one after the other, and where those of each row start.
     all: Column,
     parents: Vec<u32>,
@@ -141,7 +141,7 @@ struct Texts {
 }
 
 impl Texts {
-    fn keep(&mut self, text: Text, memory: &QueryMemory) -> Text {
+    fn keep(&mut self, text: Bytes, memory: &QueryMemory) -> Bytes {
         const LEAST: usize = 1 << 16;
         if !text.has_address() {
             return text;
@@ -157,7 +157,7 @@ impl Texts {
         let to = self.used.last_mut().expect("there's one by now");
         let start = to.len();
         to.extend_from_slice(unsafe { text.bytes() });
-        let kept = Text::new(&to[start..]);
+        let kept = Bytes::new(&to[start..]);
         to.extend([0; TEXT_SLACK]);
         kept
     }
@@ -206,14 +206,14 @@ impl<'a> ReduceKernels<'a> {
         let (memory, cells, count) = (self.functions.memory, to.stored().width().div_ceil(8), rows.len() / width);
 
         lists.clear();
-        lists.extend(rows.chunks_exact(width).map(|row| Text { first: row[0], rest: row[1] }));
+        lists.extend(rows.chunks_exact(width).map(|row| Bytes { first: row[0], rest: row[1] }));
         starts.clear();
         starts.push(0);
         starts.extend(lists.iter().scan(0, |end, list| {
             *end += count_of(list) as usize;
             Some(*end)
         }));
-        lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Text>()), Text::default());
+        lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Bytes>()), Bytes::default());
         all.make_room(starts[count] + UNNEST_SLACK, memory);
         parents.resize(parents.len().max(starts[count] + UNNEST_SLACK), 0);
         let mut state = UnnestState {
@@ -231,7 +231,7 @@ impl<'a> ReduceKernels<'a> {
             match to.stored() {
                 ColumnType::Int32 => results.cast::<i32>().add(row).write(value[0] as i32),
                 ColumnType::Int64 => results.cast::<u64>().add(row).write(value[0]),
-                ColumnType::Text => results.cast::<Text>().add(row).write(done.keep(Text { first: value[0], rest: value[1] }, memory)),
+                ColumnType::Text => results.cast::<Bytes>().add(row).write(done.keep(Bytes { first: value[0], rest: value[1] }, memory)),
             }
         };
         left.clear();
@@ -281,7 +281,7 @@ impl<'a> ReduceKernels<'a> {
             // The texts so far aren't needed anymore, so the new ones can take their place.
             texts.swap(0, 1);
             if to.is_text() {
-                let new = unsafe { from_raw_parts_mut(next.as_mut_ptr().cast::<Text>(), count) };
+                let new = unsafe { from_raw_parts_mut(next.as_mut_ptr().cast::<Bytes>(), count) };
                 let size: usize = new.iter().filter(|text| text.has_address()).map(|text| text.len() + TEXT_SLACK).sum();
                 let to = &mut texts[0];
                 let before = to.capacity();

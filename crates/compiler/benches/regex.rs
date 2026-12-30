@@ -8,7 +8,7 @@
 //! whether there's a bitmap.
 
 use backend::{Kernel, Pool};
-use compiler::{Regex, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, WorkSize, run_text};
+use compiler::{Bytes, Regex, TEXT_SLACK, TextFn, TextFunction, TextWork, WorkSize, run_text};
 use std::{sync::LazyLock, time::Instant};
 
 /// As many as in the engine's batches.
@@ -20,9 +20,9 @@ fn main() {
     let mut bytes = std::fs::read(file).unwrap();
     let len = bytes.len();
     bytes.resize(len + TEXT_SLACK, 0);
-    let mut texts: Vec<Text> = bytes[..len].split_inclusive(|byte| *byte == b'\n').map(|line| Text::new(&line[..line.len() - 1])).collect();
+    let mut texts: Vec<Bytes> = bytes[..len].split_inclusive(|byte| *byte == b'\n').map(|line| Bytes::new(&line[..line.len() - 1])).collect();
     let count = texts.len();
-    texts.resize(count + TEXT_SLACK / size_of::<Text>(), Text::default());
+    texts.resize(count + TEXT_SLACK / size_of::<Bytes>(), Bytes::default());
 
     let regex = match &function[..] {
         "matches" => Regex::matches(pattern, ""),
@@ -38,14 +38,14 @@ fn main() {
     let kernel = unsafe { kernel.function::<TextFn>() };
     let other = LazyLock::new(|| Kernel::new(&function.generate_other().unwrap().allocate(Pool::ALL)));
     let mut memory = [vec![], vec![], vec![]];
-    let mut results = vec![0u8; (BATCH + 8) * size_of::<Text>()];
+    let mut results = vec![0u8; (BATCH + 8) * size_of::<Bytes>()];
     let (mut best, mut result) = (f64::INFINITY, 0);
     for _ in 0..9 {
         result = 0;
         let start = Instant::now();
         for batch in texts[..count].chunks(BATCH) {
             // The same as in the engine.
-            let WorkSize { strings, stack, bitmap } = function.work_size(batch.iter().map(Text::len));
+            let WorkSize { strings, stack, bitmap } = function.work_size(batch.iter().map(Bytes::len));
             memory.iter_mut().zip([strings, stack, bitmap]).for_each(|(memory, size): (&mut Vec<u8>, usize)| memory.reserve(size));
             let [strings, stack, bitmap] = memory.each_mut().map(|memory| memory.as_mut_ptr());
             unsafe { run_text(&function, kernel, || other.function(), batch, results.as_mut_ptr(), &mut TextWork { strings, stack, bitmap }) };

@@ -46,7 +46,7 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 - How many rows there can be at most, and how many we expect, are two separate things.
 - Only the fields that a query uses are read, in every source. The optimizer has to make sure of that for all queries.
 - A `LIMIT` stops the work below it.
-- One call of `sqlasm` can have several statements, such as `CREATE VIEW ...; SELECT ...`. Views only exist within that call, and nothing is stored between calls.
+- One call of `asmsql` can have several statements, such as `CREATE VIEW ...; SELECT ...`. Views only exist within that call, and nothing is stored between calls.
 - Later, there may be sources such as a remote PostgreSQL. So decisions must not assume that reading a table again is cheap, or returns the same. If such a table is too large to read, looking up single rows should be possible.
 - Groups, sorts and joins have to fit in memory for now, or the query fails. Spilling to disk comes later, behind a flag that's off by default.
 - The memory that reading a Parquet file takes counts towards the limit of a query.
@@ -194,7 +194,7 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - In `SELECT a + 1 AS b, b * 2`, a column called `b` comes first, also one of the query around it. If two items have the same name from `AS`, it's the last one.
 - `DISTINCT ON (a) ... ORDER BY b` works.
 - `0x1F` is 31.
-- If any statement in one call of `sqlasm` has a mistake in its syntax, none of them runs.
+- If any statement in one call of `asmsql` has a mistake in its syntax, none of them runs.
 - `DESCRIBE` only returns the names and types of columns. `EXPLAIN` describes the plan in words and SQL.
 
 **Aggregates**

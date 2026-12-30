@@ -3,7 +3,7 @@
 //! The query says in which folder a row belongs, such as `a=1/b=2`. Here, each of them gets a number, which is the same for all threads.
 
 use super::texts::Numbered;
-use compiler::{OutputColumn, Text};
+use compiler::{Bytes, OutputColumn};
 use std::{ops::Range, sync::Mutex};
 
 /// The numbers of all folders.
@@ -48,7 +48,7 @@ impl<'a> PartitionReader<'a> {
     pub unsafe fn add(&mut self, rows: &[i64], width: usize, column: &OutputColumn, to: &mut Vec<u32>) {
         let at = column.value;
         for row in rows.chunks_exact(width) {
-            let folder = unsafe { (*row[at..at + 2].as_ptr().cast::<Text>()).bytes() };
+            let folder = unsafe { (*row[at..at + 2].as_ptr().cast::<Bytes>()).bytes() };
             if self.numbers.is_empty() || self.own.texts.get(self.last) != folder {
                 self.last = self.own.number(folder) as usize;
                 if self.last == self.numbers.len() {

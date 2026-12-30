@@ -1,7 +1,7 @@
 //! What sorted rows have to do with groups: where each one ends, and which rows are the same.
 
 use super::Sorted;
-use compiler::{Order, Text};
+use compiler::{Bytes, Order};
 use std::ops::Range;
 
 /// Tells whether two rows belong to the same group.
@@ -39,7 +39,7 @@ impl Groups<'_> {
 
 /// Whether two rows have the same string at this word.
 fn same_text(a: &[i64], b: &[i64], at: usize) -> bool {
-    let [a, b] = [a, b].map(|row| Text { first: row[at] as u64, rest: row[at + 1] as u64 });
+    let [a, b] = [a, b].map(|row| Bytes { first: row[at] as u64, rest: row[at + 1] as u64 });
     a.first == b.first && (a.rest == b.rest || a.has_address() && unsafe { a.bytes() == b.bytes() })
 }
 

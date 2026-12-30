@@ -4,7 +4,7 @@
 //! that isn't valid goes to the simple version, which also has to explain what's wrong, and so do texts with very deep values.
 
 use crate::{
-    Text,
+    Bytes,
     text::{TextVars, length},
 };
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
@@ -36,7 +36,7 @@ pub fn kernel() -> Function {
     let zero = f.constant::<X>(0);
     f.stp_x(zero, zero, out, 0);
     for pointer in [input, out] {
-        let after = f.add_p_imm(pointer, size_of::<Text>());
+        let after = f.add_p_imm(pointer, size_of::<Bytes>());
         f.set(pointer, after);
     }
     let fewer = f.sub_x_imm(left, 1);

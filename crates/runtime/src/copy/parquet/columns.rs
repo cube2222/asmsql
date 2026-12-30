@@ -3,7 +3,7 @@
 //! Each thread turns its rows into columns right away, while they are still in the cache. A row group then takes its rows from several threads.
 
 use super::super::texts::{Numbered, Texts};
-use compiler::{OutputColumn, Text};
+use compiler::{Bytes, OutputColumn};
 use std::{mem::take, ops::Range};
 
 /// With fewer different texts than that, nobody knows yet whether many are the same.
@@ -135,7 +135,7 @@ impl Column {
             Values::Bytes(texts) => add_texts(rows, width, value, present, |text| texts.push(unsafe { text.bytes() })),
             Values::Repeated(different, numbers) => {
                 // The texts of a batch often are from a dictionary, so the same one also has the same address.
-                let mut last = [(Text::default(), u32::MAX); 64];
+                let mut last = [(Bytes::default(), u32::MAX); 64];
                 add_texts(rows, width, value, present, |text| {
                     let slot = ((text.first ^ text.rest.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
                     if last[slot].0 != *text || last[slot].1 == u32::MAX {
@@ -204,8 +204,8 @@ fn add_numbers<T: Copy + Default>(values: &mut Vec<T>, rows: &[i64], width: usiz
     values.truncate(end);
 }
 
-fn add_texts(rows: &[i64], width: usize, at: usize, present: Option<(usize, &mut Vec<bool>)>, mut add: impl FnMut(&Text)) {
-    let mut add = |row: &[i64]| add(unsafe { &*row[at..at + 2].as_ptr().cast::<Text>() });
+fn add_texts(rows: &[i64], width: usize, at: usize, present: Option<(usize, &mut Vec<bool>)>, mut add: impl FnMut(&Bytes)) {
+    let mut add = |row: &[i64]| add(unsafe { &*row[at..at + 2].as_ptr().cast::<Bytes>() });
     match present {
         None => rows.chunks_exact(width).for_each(add),
         Some((is_there, present)) => rows.chunks_exact(width).for_each(|row| {

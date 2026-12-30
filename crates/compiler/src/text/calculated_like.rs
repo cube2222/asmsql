@@ -151,7 +151,7 @@ impl CalculatedLike {
         f.set(result, yes);
         f.place(done);
         f.str_w(result, out, 0);
-        for (pointer, by) in [(values, (1 + self.pieces()) * size_of::<super::Text>()), (out, size_of::<i32>())] {
+        for (pointer, by) in [(values, (1 + self.pieces()) * size_of::<super::Bytes>()), (out, size_of::<i32>())] {
             let after = f.add_p_imm(pointer, by);
             f.set(pointer, after);
         }
@@ -200,7 +200,7 @@ impl CalculatedLike {
     fn split_row(self, f: &mut Builder, values: Var<P>, [matches, fails, others]: [Label; 3]) {
         let (at_start, at_end) = if let CalculatedLike::Pieces { at_start, at_end, .. } = self { (at_start, at_end) } else { (true, true) };
         let text = Rest::new(f, values, 0);
-        let (place, pieces, is_first) = (f.add_p_imm(values, size_of::<super::Text>()), f.mov_x_imm(self.pieces()), f.mov_x_imm(at_start as usize));
+        let (place, pieces, is_first) = (f.add_p_imm(values, size_of::<super::Bytes>()), f.mov_x_imm(self.pieces()), f.mov_x_imm(at_start as usize));
         let (place, pieces, is_first) = (f.variable(place), f.variable(pieces), f.variable(is_first));
 
         let next_piece = f.place_here();
@@ -237,7 +237,7 @@ impl CalculatedLike {
         f.jump(next_part);
 
         f.place(piece_done);
-        let after = f.add_p_imm(place, size_of::<super::Text>());
+        let after = f.add_p_imm(place, size_of::<super::Bytes>());
         f.set(place, after);
         let fewer = f.sub_x_imm(pieces, 1);
         f.set(pieces, fewer);
@@ -274,7 +274,7 @@ struct Rest {
 impl Rest {
     /// All of one of the texts of a row.
     fn new(f: &mut Builder, values: Var<P>, number: usize) -> Rest {
-        let place = f.add_p_imm(values, number * size_of::<super::Text>());
+        let place = f.add_p_imm(values, number * size_of::<super::Bytes>());
         let (first, rest) = f.ldp_x(place, 0);
         let text = TextVars { first: f.variable(first), rest: f.variable(rest), place: f.variable(place) };
         let (start, len) = (text.start(f), super::length(f, text.first));

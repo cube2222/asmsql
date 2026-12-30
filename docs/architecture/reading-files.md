@@ -193,7 +193,7 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 
 **Others belong to one query:** filters, functions such as `LIKE`, finding columns in CSV, and paths within JSON. Filters have versions with and without nulls, and for when few rows pass.
 
-`SELECT sum(l_quantity) FROM 'lineitem.parquet'` needs four, as `sqlasm --timing` shows: for Snappy, codes with 6 bits, the sum, and the result.
+`SELECT sum(l_quantity) FROM 'lineitem.parquet'` needs four, as `asmsql --timing` shows: for Snappy, codes with 6 bits, the sum, and the result.
 
 **Plain Rust** makes the tables for zstd and gzip, and reads footers, page headers, repeated codes, which rows are null, and unusual values.
 

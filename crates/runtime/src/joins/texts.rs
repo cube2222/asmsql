@@ -10,7 +10,7 @@ use crate::{
     schedule::{Cancel, in_parallel},
     sink::BATCH,
 };
-use compiler::{ColumnType, ROWS_PER_STEP, TEXT_SLACK, Text, TextForms, TextFunction, TextNumbers, start_of};
+use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_SLACK, TextForms, TextFunction, TextNumbers, start_of};
 use std::{
     cmp::Ordering,
     slice::from_raw_parts,
@@ -50,10 +50,10 @@ pub fn number<'m>(rows: &mut [Rows], threads: usize, memory: &'m QueryMemory, ca
     Ok(Some((numbers, reservation)))
 }
 
-fn numbers_of(texts: &[Text], kernel: TextKernel, stored: ColumnType) -> Result<Vec<i64>> {
+fn numbers_of(texts: &[Bytes], kernel: TextKernel, stored: ColumnType) -> Result<Vec<i64>> {
     let mut numbers = Vec::with_capacity(texts.len());
     // The kernel reads a bit more than the last text.
-    let (mut batch, mut results) = ([Text::default(); BATCH + TEXT_SLACK / size_of::<Text>()], [0i64; BATCH + ROWS_PER_STEP]);
+    let (mut batch, mut results) = ([Bytes::default(); BATCH + TEXT_SLACK / size_of::<Bytes>()], [0i64; BATCH + ROWS_PER_STEP]);
     for texts in texts.chunks(BATCH) {
         batch[..texts.len()].copy_from_slice(texts);
         unsafe { kernel.run(batch.as_ptr(), texts.len(), results.as_mut_ptr().cast(), &mut WorkBuffers::default())? };
@@ -67,7 +67,7 @@ fn numbers_of(texts: &[Text], kernel: TextKernel, stored: ColumnType) -> Result<
 
 /// All of them, but only once if the same one comes several times in a row. The strings stay for as long as the rows.
 fn texts_of<'a>(chunk: &'a Chunk) -> impl Iterator<Item = &'a [u8]> {
-    let of_order = |texts: &'a Vec<Text>| {
+    let of_order = |texts: &'a Vec<Bytes>| {
         let is_new = |at: &usize| *at == 0 || texts[*at] != texts[at - 1];
         (0..texts.len()).filter(is_new).map(|at| unsafe { texts[at].bytes() })
     };

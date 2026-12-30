@@ -6,7 +6,7 @@
 
 use super::{LARGEST, kernel::{Results, Wide, add, negate_if}, to_text};
 use crate::{
-    Text, TextWork,
+    Bytes, TextWork,
     lines::{OfValues, Source, no_digits, nibbles, numbers::{self, MOST_DIGITS, POWERS, combine_all, load, moved_to_end, skip_sign, without_point}, parse::wide_number},
     text::parse::InTexts,
 };
@@ -41,10 +41,10 @@ pub fn parsed(text: &[u8], digits: u8, scale: u8) -> Option<i128> {
 ///
 /// # Safety
 /// The memory needs room for a number of each text.
-pub unsafe fn parse_unusual(texts: &[Text], digits: u8, scale: u8, results: *mut Text, work: &mut TextWork) {
+pub unsafe fn parse_unusual(texts: &[Bytes], digits: u8, scale: u8, results: *mut Bytes, work: &mut TextWork) {
     for (number, text) in texts.iter().enumerate() {
         unsafe {
-            let result = parsed(text.bytes(), digits, scale).map_or(Text::default(), |number| to_text(number, &mut work.strings));
+            let result = parsed(text.bytes(), digits, scale).map_or(Bytes::default(), |number| to_text(number, &mut work.strings));
             results.add(number).write_unaligned(result);
         }
     }

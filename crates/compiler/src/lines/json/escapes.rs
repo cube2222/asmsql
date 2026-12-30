@@ -20,7 +20,7 @@ use super::{
     branch_unless_end,
     tokens::{BLOCK, Block, bits, escapes, is, load},
 };
-use crate::text::{Text, text_at};
+use crate::text::{Bytes, text_at};
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
 
@@ -39,7 +39,7 @@ pub struct EscapedTexts {
     /// larger than all of the strings.
     pub to: *mut u8,
     /// Where to write the strings, by row.
-    pub texts: *mut Text,
+    pub texts: *mut Bytes,
 }
 
 /// Also takes how many rows there are, which is at least one. Returns how many are left.

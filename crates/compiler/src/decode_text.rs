@@ -1,7 +1,7 @@
 //! Generates the kernels that find the strings of a Parquet page. Long ones stay where they are, unless they have to be
 //! put together first.
 
-use crate::text::{Text, numbers_at, text_at};
+use crate::text::{Bytes, numbers_at, text_at};
 use backend::{B16, Builder, Cond, Function, P, Q, Val, Var, X};
 use std::mem::offset_of;
 
@@ -44,7 +44,7 @@ pub struct TextInput {
 ///
 /// May read up to [`TEXT_DECODE_SLACK`] bytes after the end of any string, and write as many after the last one in the
 /// buffer.
-pub type TextDecodeFn = unsafe extern "C" fn(*mut TextInput, usize, *mut Text) -> u64;
+pub type TextDecodeFn = unsafe extern "C" fn(*mut TextInput, usize, *mut Bytes) -> u64;
 
 /// Strings are copied in steps of this size.
 pub const TEXT_DECODE_SLACK: usize = 32;
@@ -131,7 +131,7 @@ impl TextDecoder {
                 f.set(next, after);
             }
         }
-        advance(&mut f, out, size_of::<Text>());
+        advance(&mut f, out, size_of::<Bytes>());
         let fewer = f.sub_x_imm(left, 1);
         f.set(left, fewer);
         f.branch_not_zero(left, start);

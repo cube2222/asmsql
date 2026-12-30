@@ -14,7 +14,7 @@
 mod kernel;
 pub(crate) mod parse;
 
-use crate::{Arithmetic, Bounds, SHORT_TEXT, Text, Type, plan::power_of_ten};
+use crate::{Arithmetic, Bounds, Bytes, SHORT_TEXT, Type, plan::power_of_ten};
 pub(crate) use kernel::decoder;
 use std::fmt;
 
@@ -181,19 +181,19 @@ pub fn from_bytes(bytes: &[u8]) -> i128 {
 ///
 /// # Safety
 /// There has to be room for [`LONGEST`] bytes.
-pub unsafe fn to_text(number: i128, memory: &mut *mut u8) -> Text {
+pub unsafe fn to_text(number: i128, memory: &mut *mut u8) -> Bytes {
     if number.unsigned_abs() > LARGEST as u128 {
-        return Text::default();
+        return Bytes::default();
     }
     let bytes = to_bytes(number);
     if bytes.len() <= SHORT_TEXT {
-        return Text::new(&bytes);
+        return Bytes::new(&bytes);
     }
     unsafe {
         let start = *memory;
         start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         *memory = start.add(bytes.len());
-        Text::new(std::slice::from_raw_parts(start, bytes.len()))
+        Bytes::new(std::slice::from_raw_parts(start, bytes.len()))
     }
 }
 

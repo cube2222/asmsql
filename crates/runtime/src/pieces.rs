@@ -3,7 +3,7 @@
 use crate::{Options, Result, kernels::compile, limit::QueryMemory, text::Texts};
 use backend::Kernel;
 use compiler::{
-    ConstantText, GroupState, Layout, TEXT_SLACK, Text,
+    Bytes, ConstantText, GroupState, Layout, TEXT_SLACK,
     pieces::{self, COPIES_AHEAD, Copy, CopyFn, Far, FinishTexts, FinishTextsFn, Merged, Part, Piece, copy_pieces, least_room},
 };
 use std::{arch::asm, ops::Range, ptr::{null, null_mut}};
@@ -199,7 +199,7 @@ impl<'a> Finisher<'a> {
             unsafe { copy(copies.0.as_ptr(), count) };
         }
         for (slot, (start, len)) in slots.iter().zip(new) {
-            let text = Text::new(unsafe { std::slice::from_raw_parts(start, len) });
+            let text = Bytes::new(unsafe { std::slice::from_raw_parts(start, len) });
             unsafe { slot.add(self.at).cast::<[u64; 3]>().write([text.first, text.rest, 1]) };
         }
         Ok(())

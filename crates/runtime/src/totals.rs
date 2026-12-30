@@ -16,7 +16,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     text::{self, GroupTexts},
 };
-use compiler::{ExtremeOfColumn, OverTable, GroupState, Merge, Sketch, Text, Totals, merge_spreads, multiplied};
+use compiler::{Bytes, ExtremeOfColumn, OverTable, GroupState, Merge, Sketch, Totals, merge_spreads, multiplied};
 use std::{cmp::Ordering, collections::{BTreeMap, btree_map::Entry}};
 
 /// The code of a query, which all threads share.
@@ -123,7 +123,7 @@ impl<'a> Worker<'a> {
                 continue;
             }
             *told = [first, rest];
-            let text = Text { first: first as u64, rest: rest as u64 };
+            let text = Bytes { first: first as u64, rest: rest as u64 };
             let text = unsafe { text.bytes() };
             let [(word, _), _] = key.first_texts(Some([Some(text); 2]), false);
             self.stop.tighten(number, Some(Bound { word, text: Some(TextBound { text: text.into(), descending: *largest, included: false }) }));

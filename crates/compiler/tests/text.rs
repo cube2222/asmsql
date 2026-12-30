@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, End, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, Text, TextDecodeFn, TextDecoder, TextFn,
+    Bytes, CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, End, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecodeFn, TextDecoder, TextFn,
     TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Translate, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
@@ -459,7 +459,7 @@ fn among_others() {
         }).collect();
         let strings: Vec<Vec<u8>> = ranges.iter().map(|range| memory[range.clone()].to_vec()).collect();
         let mut views = Views::new(&strings, &mut random);
-        ranges.into_iter().zip(&mut views.views).for_each(|(range, view)| *view = Text::new(&memory[range]));
+        ranges.into_iter().zip(&mut views.views).for_each(|(range, view)| *view = Bytes::new(&memory[range]));
         views.memory = vec![memory];
         let [one, two, three] = [few[0], &few[..2].concat(), &few.concat()].map(|text| ConstantText::new(text.as_bytes()));
         let number = 1 + random.below(3);
@@ -1177,7 +1177,7 @@ fn comparing_two() {
     f.ret(order);
     let code = f.finish();
     let kernel = Kernel::new(&code.allocate(Pool::ALL));
-    let run = unsafe { kernel.function::<unsafe extern "C" fn(*const Text, *const Text) -> i64>() };
+    let run = unsafe { kernel.function::<unsafe extern "C" fn(*const Bytes, *const Bytes) -> i64>() };
     for seed in 0..30 {
         let mut random = Random(seed);
         let mut strings = strings(&mut random);
@@ -1269,7 +1269,7 @@ fn strings_that_are_too_long() {
                 page[at..at + 4].copy_from_slice(&lengths[wrong].to_le_bytes());
             }
             let end = page[..page.len() - TEXT_DECODE_SLACK].as_ptr_range().end;
-            let mut texts = vec![Text::default(); strings.len()];
+            let mut texts = vec![Bytes::default(); strings.len()];
             let mut input = TextInput { next: page.as_ptr(), end, lengths: lengths.as_ptr(), shared: null(), before: null(), before_len: 0, buffer: null_mut() };
             let range = |start: usize, len: usize| start..start + len;
             let ranges = [
@@ -1307,7 +1307,7 @@ fn strings_that_share_too_much() {
         shared[wrong] = (len as u32 + 1).saturating_add((random.next() >> (32 + random.below(32))) as u32);
         // As much as the strings before it need.
         let mut buffer = vec![0u8; strings[..wrong].iter().map(Vec::len).sum::<usize>() + TEXT_DECODE_SLACK];
-        let mut texts = vec![Text::default(); strings.len()];
+        let mut texts = vec![Bytes::default(); strings.len()];
         let before = [0u8; TEXT_DECODE_SLACK];
         let mut input = TextInput { next: page.as_ptr(), end: null(), lengths: lengths.as_ptr(), shared: shared.as_ptr(), before: before.as_ptr(), before_len: 0, buffer: buffer.as_mut_ptr() };
         let range = |start: usize, len: usize| start..start + len;
@@ -1343,7 +1343,7 @@ fn stored_strings() {
             for interpret in [true, false] {
                 let len = if decoder == TextDecoder::Shared { strings.iter().map(Vec::len).sum() } else { 0 };
                 let mut buffer = vec![0x55u8; len + TEXT_DECODE_SLACK + 8];
-                let mut texts = vec![Text::default(); strings.len() + 1];
+                let mut texts = vec![Bytes::default(); strings.len() + 1];
                 let mut input = TextInput { next: start, end, lengths: null(), shared: null(), before: page.as_ptr(), before_len: 0, buffer: buffer.as_mut_ptr() };
                 let mut done = 0;
                 while done < strings.len() {
@@ -1359,7 +1359,7 @@ fn stored_strings() {
                             range(input.lengths as usize, 4 * count),
                             range(input.shared as usize, 4 * count),
                             range(buffer.as_ptr() as usize, buffer.len() - 8),
-                            range(out as usize, count * size_of::<Text>()),
+                            range(out as usize, count * size_of::<Bytes>()),
                             range(&raw const STATIC as usize - (16 << 20), 32 << 20),
                         ];
                         assert_eq!(unsafe { code.interpret(&[&raw mut input as u64, count as u64, out as u64], &ranges) }, 0);
@@ -1372,11 +1372,11 @@ fn stored_strings() {
                     input.before = input.buffer.wrapping_sub(input.before_len);
                 }
                 assert_eq!(input.next, end, "{decoder:?}");
-                assert!(texts[done] == Text::default() && buffer.ends_with(&[0x55; 8]), "{decoder:?} wrote too much");
+                assert!(texts[done] == Bytes::default() && buffer.ends_with(&[0x55; 8]), "{decoder:?} wrote too much");
                 for (text, expected) in texts.iter().zip(&strings) {
                     assert_eq!(unsafe { text.bytes() }, expected, "{decoder:?}");
                     // Unused bytes have to be 0.
-                    let same = Text::new(expected);
+                    let same = Bytes::new(expected);
                     assert!(text.first == same.first && (text.has_address() || text.rest == same.rest), "{decoder:?}");
                 }
             }

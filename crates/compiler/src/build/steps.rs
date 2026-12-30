@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds, infinities}, GroupHashing};
+use crate::{Arithmetic, Bounds, Bytes, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds, infinities}, GroupHashing};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -764,7 +764,7 @@ impl Cases {
             _ => return None,
         };
         self.texts.push(text.clone());
-        let Text { first, rest } = text.text();
+        let Bytes { first, rest } = text.text();
         Some(if is_rest { rest } else { first } as i64)
     }
 

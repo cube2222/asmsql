@@ -19,7 +19,7 @@ pub use parse::{Guess, has_zone, parse};
 pub(crate) use parse::{moment, whole_number};
 
 use crate::{
-    TEXT_SLACK, Text, Type, Zone,
+    Bytes, TEXT_SLACK, Type, Zone,
     text::{constants, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
@@ -294,7 +294,7 @@ impl Rows {
         let [first, rest] = text_at(f, len, text.start.fixed());
         f.stp_x(first, rest, self.out, 0);
         let next = f.place_here();
-        self.advance(size_of::<Text>());
+        self.advance(size_of::<Bytes>());
         let f = &mut self.f;
         f.place(unusual);
         f.str_w_at(self.row, self.unusual, self.unusual_count);

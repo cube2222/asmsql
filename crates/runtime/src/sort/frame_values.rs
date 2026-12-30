@@ -22,7 +22,7 @@ use crate::{
     limit::{QueryMemory, Reservation},
     schedule::{Cancel, in_parallel},
 };
-use compiler::{OfFrame, Rank, Text};
+use compiler::{Bytes, OfFrame, Rank};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
@@ -68,7 +68,7 @@ impl Records<'_> {
     fn text(&self, row: usize) -> &[u8] {
         let halves = &self.numbers[3 * row..][..2];
         // That's how it's stored, and the bytes stay where they are for as long as the rows do.
-        unsafe { (*halves.as_ptr().cast::<Text>()).bytes() }
+        unsafe { (*halves.as_ptr().cast::<Bytes>()).bytes() }
     }
 
     /// Whether rows with the same number have the same value.
@@ -503,7 +503,7 @@ mod tests {
                 match value {
                     Some(value) if is_text => {
                         let text = &texts[value as usize];
-                        let text = Text::new(&text[..text.len() - compiler::TEXT_SLACK]);
+                        let text = Bytes::new(&text[..text.len() - compiler::TEXT_SLACK]);
                         numbers.extend([text.first as i64, text.rest as i64, 1]);
                     }
                     Some(value) => numbers.extend([value, 1]),

@@ -2,7 +2,7 @@
 //! the same anymore.
 
 use super::{Loop, SortState, number, pointer};
-use crate::{KeyText, Order, SHORT_TEXT, Text};
+use crate::{Bytes, KeyText, Order, SHORT_TEXT};
 use backend::{BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{cmp::Ordering, mem::offset_of};
 
@@ -42,7 +42,7 @@ impl Order {
                 }
                 Place::Text { number, .. } => {
                     let KeyText { at, descending, .. } = self.texts[number];
-                    let [a, b] = [a, b].map(|row| Text { first: row[at] as u64, rest: row[at + 1] as u64 });
+                    let [a, b] = [a, b].map(|row| Bytes { first: row[at] as u64, rest: row[at + 1] as u64 });
                     let order = unsafe { a.bytes().cmp(b.bytes()) };
                     if descending { order.reverse() } else { order }
                 }

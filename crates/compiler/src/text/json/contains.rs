@@ -160,7 +160,7 @@ impl Contains {
             }
             let no = f.mov_x_imm(0);
             f.str_w(no, out, 0);
-            for (pointer, by) in [(input, size_of::<crate::Text>()), (out, 4)] {
+            for (pointer, by) in [(input, size_of::<crate::Bytes>()), (out, 4)] {
                 let after = f.add_p_imm(pointer, by);
                 f.set(pointer, after);
             }

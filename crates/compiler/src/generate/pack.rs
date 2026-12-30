@@ -2,7 +2,7 @@
 //! over batches, which only have to find out whether a row is good enough, and one for single rows.
 
 use super::{batch::Group, lanes::{Calculator, Lanes}, rows::Scalar};
-use crate::{Code, ColumnType, Packed, Text, compare_texts};
+use crate::{Bytes, Code, ColumnType, Packed, compare_texts};
 use backend::{BitRange, Builder, Cond, D2, Label, Mask, P, S4, Val, Var, X};
 use std::array::from_fn;
 
@@ -113,7 +113,7 @@ pub fn keep_best(f: &mut Builder, words: &[Var<X>], texts: &[(usize, [Var<X>; 2]
     let mut from = 0;
     for ((after, text, descending), string) in texts.iter().zip(strings.as_chunks::<2>().0) {
         compare_words(f, &words[from..*after], &bound[from..*after], keep, skip);
-        let unknown = f.constant::<X>(Text::UNKNOWN.first);
+        let unknown = f.constant::<X>(Bytes::UNKNOWN.first);
         f.branch_x(string[0], Cond::Eq, unknown, keep);
         let order = if *descending { compare_texts(f, *string, *text) } else { compare_texts(f, *text, *string) };
         let order = f.variable(order);

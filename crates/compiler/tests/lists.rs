@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Kernel, Pool};
 use compiler::{
-    ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, Text, TextFn, TextFunction, TextWork, Type, Zone, float_order,
+    Bytes, ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, TextFn, TextFunction, TextWork, Type, Zone, float_order,
     lists::{ConstantItem, Fold, GatherFn, GatherState, Item, Joined, List, ListKind, ListOrder, ListRow, MOST_MADE, OfVectors, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, count_of, gather, gathered_size, item, list_of, ranges, ranges_size, same, same_float, write_list},
     run_rows,
     unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
@@ -522,7 +522,7 @@ fn values_of_a_column() {
             for interpreted in [false, true].into_iter().take(1 + (round % 4 == 0) as usize) {
                 let count = |list: &([u32; 2], _)| (list.0[1] - list.0[0]) as usize;
                 let size = ranges_size(of, all.len(), all.iter().map(count).sum(), texts.iter().map(Vec::len).sum());
-                let (mut strings, mut lists, mut list_levels) = (vec![0xa5u8; size], vec![Text::default(); all.len() + 1], vec![0x55u8; all.len() + 1]);
+                let (mut strings, mut lists, mut list_levels) = (vec![0xa5u8; size], vec![Bytes::default(); all.len() + 1], vec![0x55u8; all.len() + 1]);
                 let values = if of.is_text() { views.views.as_ptr().cast() } else { numbers.as_ptr() };
                 let mut state = [RangesState {
                     values, valid: valid.as_ptr(), levels: levels.as_ptr(), from: from.as_ptr(), to: to.as_ptr(), count: all.len(), present: 1, filled: 2,
@@ -543,7 +543,7 @@ fn values_of_a_column() {
                         continue;
                     }
                     assert_eq!(unsafe { list.bytes() }, expected, "{of}, interpreted: {interpreted}");
-                    assert!(list.has_address() || *list == Text::new(expected));
+                    assert!(list.has_address() || *list == Bytes::new(expected));
                 }
                 assert!(from.iter().zip(&list_levels).all(|(from, level)| levels[*from as usize] == *level));
                 assert_eq!(list_levels[all.len()], 0x55);
@@ -797,7 +797,7 @@ fn lists_of_a_column() {
             let code = gather(of);
             let kernel = Kernel::new(&code.allocate(Pool::ALL));
             for interpreted in [false, true].into_iter().filter(|other| round % 8 == 0 || !other) {
-                let (mut results, mut strings) = (vec![Text::default(); all.len()], vec![0xa5u8; size]);
+                let (mut results, mut strings) = (vec![Bytes::default(); all.len()], vec![0xa5u8; size]);
                 let mut state = [GatherState {
                     values: values.as_ptr().cast(), present: if has_nulls || round % 2 == 0 { present.as_ptr() } else { std::ptr::null() }, ends: ends.as_ptr(), lists: all.len(),
                     results: results.as_mut_ptr(), strings: strings.as_mut_ptr(),
@@ -812,7 +812,7 @@ fn lists_of_a_column() {
                 for (list, result) in all.iter().zip(&results) {
                     let expected = list_of(of, &list.iter().map(|value| value.as_ref().map(Value::item)).collect::<Vec<_>>());
                     assert_eq!(unsafe { result.bytes() }, expected, "{of}[] of {list:?}, interpreted: {interpreted}");
-                    assert!(result.has_address() || *result == Text::new(&expected));
+                    assert!(result.has_address() || *result == Bytes::new(&expected));
                 }
             }
         }

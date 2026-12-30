@@ -13,7 +13,7 @@
 //!
 //! The end of a group is where the next one starts. So there's one more at the end, which these kernels don't know about.
 
-use crate::{Merge, Text, compare_texts, generate::{branch_if_different, change_of_product}, merge_spreads, multiplied, products_of};
+use crate::{Bytes, Merge, compare_texts, generate::{branch_if_different, change_of_product}, merge_spreads, multiplied, products_of};
 use backend::{BitRange, Builder, Cond, D, D2, Function, Label, Mask, P, Val, Var, X};
 use std::{cmp::Ordering, mem::offset_of};
 
@@ -102,7 +102,7 @@ pub fn add_records(fields: &[AddedUp], starts_again: impl Fn(usize) -> bool, bef
             cleared.iter().for_each(|other| before[field + other] = 0);
         }
         let float = |bits: i64| f64::from_bits(bits as u64);
-        let text = |numbers: &[i64]| Text { first: numbers[field] as u64, rest: numbers[field + 1] as u64 };
+        let text = |numbers: &[i64]| Bytes { first: numbers[field] as u64, rest: numbers[field + 1] as u64 };
         match fields[field].merge {
             Merge::Add => before[field] = before[field].wrapping_add(record[field]),
             Merge::Max => before[field] = (before[field] as u64).max(record[field] as u64) as i64,

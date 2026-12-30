@@ -1,7 +1,7 @@
 //! Compares every decode kernel with a simple implementation.
 
 use backend::{Kernel, Pool};
-use compiler::{ColumnType, Conversion, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, Text, TimeUnit, intervals::{LONG, MONTH, is_cut, simple_pack, unpacked}, large::{LARGEST, LONGEST, to_bytes as to_bytes_of_large}, uuid};
+use compiler::{Bytes, ColumnType, Conversion, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit, intervals::{LONG, MONTH, is_cut, simple_pack, unpacked}, large::{LARGEST, LONGEST, to_bytes as to_bytes_of_large}, uuid};
 use std::ops::Range;
 
 const TYPES: [ColumnType; 2] = [ColumnType::Int32, ColumnType::Int64];
@@ -176,10 +176,10 @@ fn large_decimals() {
             let mut memory = vec![0; VALUES * LONGEST];
             let decoded = run(Decoder::BigEndian { ty: ColumnType::Text, bytes }, &input, &mut memory, None);
             for (value, text) in values.iter().zip(decoded.as_chunks::<16>().0) {
-                let text = unsafe { text.as_ptr().cast::<Text>().read_unaligned() };
+                let text = unsafe { text.as_ptr().cast::<Bytes>().read_unaligned() };
                 let expected = if value.unsigned_abs() > LARGEST as u128 { vec![] } else { to_bytes_of_large(*value) };
                 assert_eq!(unsafe { text.bytes() }, expected, "{value} with {bytes} bytes");
-                assert!(text.has_address() || text == Text::new(&expected));
+                assert!(text.has_address() || text == Bytes::new(&expected));
             }
         }
     }
@@ -197,7 +197,7 @@ fn stored_intervals() {
         let mut memory = vec![0; VALUES * LONG];
         let decoded = run(Decoder::Intervals, &input, &mut memory, None);
         for ([months, days, millis], text) in values.into_iter().zip(decoded.as_chunks::<16>().0) {
-            let text = unsafe { text.as_ptr().cast::<Text>().read_unaligned() };
+            let text = unsafe { text.as_ptr().cast::<Bytes>().read_unaligned() };
             let millis_together = months * (MONTH / 1000) + days * (DAY / 1000) + millis;
             assert_eq!(unsafe { text.bytes() }, simple_pack([millis_together.wrapping_mul(1000), days, months]), "{months} months, {days} days, {millis} ms");
             // The parts are right, also if the length has lost some bits.
@@ -213,7 +213,7 @@ fn stored_uuids() {
     let mut memory = vec![0; VALUES * uuid::LEN];
     let decoded = run(Decoder::Uuids, &input, &mut memory, Some(uuid::memory()));
     for (bytes, text) in input.as_chunks::<{ uuid::IN_FILE }>().0.iter().zip(decoded.as_chunks::<16>().0) {
-        let text = unsafe { text.as_ptr().cast::<Text>().read_unaligned() };
+        let text = unsafe { text.as_ptr().cast::<Bytes>().read_unaligned() };
         assert_eq!(unsafe { text.bytes() }, uuid::to_text(*bytes));
         assert_eq!(uuid::from_text(unsafe { text.bytes() }), Some(*bytes));
     }

@@ -8,7 +8,7 @@ use crate::{
     schedule::Stop,
     sink::{BATCH, Sink},
 };
-use compiler::{ColumnBatch, ColumnType, Expr, OutputColumn, PipelineColumn, ROWS_PER_STEP, TEXT_SLACK, Text, float_order};
+use compiler::{Bytes, ColumnBatch, ColumnType, Expr, OutputColumn, PipelineColumn, ROWS_PER_STEP, TEXT_SLACK, float_order};
 use std::{any::Any, collections::BTreeMap, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 /// How many rows a thread takes at once. Columns have chunks of this size, so all values of a morsel are next to each other.
@@ -151,9 +151,9 @@ impl MemoryColumn {
         let mut view = |text: &Option<T>| {
             let start = at;
             at += text.as_ref().map_or(0, |text| text.as_ref().len());
-            Text::new(&bytes[start..at])
+            Bytes::new(&bytes[start..at])
         };
-        let views: Vec<Text> = values.iter().map(&mut view).collect();
+        let views: Vec<Bytes> = values.iter().map(&mut view).collect();
         let numbers = views.iter().flat_map(|text| [text.first, text.rest]).flat_map(u64::to_le_bytes);
         let mut column = Self::new(ty, values.len(), numbers, std::iter::empty());
         column.set_valid(values.iter().map(|v| v.is_some()));
@@ -197,7 +197,7 @@ impl MemoryColumn {
         match self.value(0) {
             None => Expr::null(self.ty),
             Some([first, rest]) if self.ty.is_text() => {
-                let text = Text { first: first as u64, rest: rest as u64 };
+                let text = Bytes { first: first as u64, rest: rest as u64 };
                 Expr { ty: self.ty, ..Expr::text(unsafe { text.bytes() }) }
             }
             Some([number, _]) => Expr::constant(number, self.ty),
@@ -611,10 +611,10 @@ impl Columns for MemoryBatch<'_> {
         if self.functions.columns[column].function.is_none() || !stored.valid.is_null() {
             return Ok(None);
         }
-        let texts = unsafe { from_raw_parts(stored.values.cast::<Text>(), self.rows) };
-        let mut texts: Vec<Text> = rows.iter().map(|row| texts[*row as usize]).collect();
+        let texts = unsafe { from_raw_parts(stored.values.cast::<Bytes>(), self.rows) };
+        let mut texts: Vec<Bytes> = rows.iter().map(|row| texts[*row as usize]).collect();
         // Functions can read some more.
-        texts.reserve(TEXT_SLACK / size_of::<Text>());
+        texts.reserve(TEXT_SLACK / size_of::<Bytes>());
         Ok(Some(ColumnBatch { values: self.functions.calculate(&mut self.results, column, texts.as_ptr(), rows.len())?, valid: null() }))
     }
 }
@@ -637,7 +637,7 @@ mod tests {
         for (row, (value, text)) in values.iter().zip(&texts).enumerate() {
             let own: Vec<Value> = table.row(row).collect();
             let own_text = own[1].map(|[first, rest]| {
-                let text = Text { first: first as u64, rest: rest as u64 };
+                let text = Bytes { first: first as u64, rest: rest as u64 };
                 unsafe { text.bytes() }.to_vec()
             });
             assert_eq!((own[0].map(|[number, _]| number), own_text), (*value, text.as_ref().map(|text| text.clone().into_bytes())), "row {row}");

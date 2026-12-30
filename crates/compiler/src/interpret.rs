@@ -3,7 +3,7 @@
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
 use crate::{
-    Arithmetic, BestText, Bounds, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, Text, TextFunction, TextPart, Value, converted,
+    Arithmetic, BestText, Bounds, Bytes, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, TextFunction, TextPart, Value, converted,
     Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::{NO_RESULT, TOO_LARGE}, print::printed, random_bits,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
@@ -109,7 +109,7 @@ impl Row<'_> {
     /// The same key, but texts that another group has are in the same place.
     fn with_known_texts(&self, mut key: Vec<i64>, table: &BTreeMap<Vec<i64>, Vec<i64>>) -> Vec<i64> {
         for &at in self.layout.texts.iter().filter(|at| **at < self.layout.keys) {
-            let text = |key: &[i64]| Text { first: key[at] as u64, rest: key[at + 1] as u64 };
+            let text = |key: &[i64]| Bytes { first: key[at] as u64, rest: key[at + 1] as u64 };
             let same = table.keys().find(|known| text_bytes(&text(known)) == text_bytes(&text(&key)));
             if let Some(same) = same {
                 key[at + 1] = same[at + 1];
@@ -250,7 +250,7 @@ impl Row<'_> {
                     if !large::is_short(sum) {
                         return Err(Error::SumOverflow);
                     }
-                    let Text { first, rest } = Text::new(&large::to_bytes(sum));
+                    let Bytes { first, rest } = Bytes::new(&large::to_bytes(sum));
                     (out, Some(if *is_rest { rest } else { first } as i64))
                 }
                 Step::Spread { out, count, sum, squares } => {
@@ -408,7 +408,7 @@ impl Row<'_> {
                     let start = group.len() + field - self.layout.fields.len();
                     let [before, text] = [&mut group[start..][..3], &mut value.each_ref().map(number)[..]];
                     let is_better = || {
-                        let [before, text] = [&before, &text].map(|fields| Text { first: fields[0] as u64, rest: fields[1] as u64 });
+                        let [before, text] = [&before, &text].map(|fields| Bytes { first: fields[0] as u64, rest: fields[1] as u64 });
                         let order = unsafe { text.bytes().cmp(before.bytes()) };
                         order == if *largest { Ordering::Greater } else { Ordering::Less }
                     };
@@ -426,7 +426,7 @@ impl Row<'_> {
                     let before: Vec<u64> = group[start(*field)..][..words.len()].iter().map(|word| *word as u64).collect();
                     let texts: Vec<_> = texts.iter().map(|(field, best)| {
                         let numbers = &group[start(*field)..];
-                        (best.after, Text { first: numbers[0] as u64, rest: numbers[1] as u64 }, best.descending)
+                        (best.after, Bytes { first: numbers[0] as u64, rest: numbers[1] as u64 }, best.descending)
                     }).collect();
                     skips = when.as_ref().is_some_and(|when| number(when) == 0) || !is_good_enough(&before, &texts, &row);
                     continue;
@@ -465,7 +465,7 @@ impl Row<'_> {
                 Step::Item { out, value, ty, is_second } => {
                     let value = values[value];
                     let bytes = [&value.unwrap_or(0).to_le_bytes()[..ty.width()], &[value.is_some() as u8]].concat();
-                    let Text { first, rest } = Text::new(&bytes);
+                    let Bytes { first, rest } = Bytes::new(&bytes);
                     (out, Some(if *is_second { rest } else { first } as i64))
                 }
                 Step::MergePieces { field, part, .. } => {
@@ -487,7 +487,7 @@ impl Row<'_> {
                 Step::OfText { out, function, text, rest } => {
                     let result = text_of(text.map(|part| values[&part])).map(|text| match function {
                         TextFunction::Substring(substring) => {
-                            let result = Text::new(substring.apply(text_bytes(&text)));
+                            let result = Bytes::new(substring.apply(text_bytes(&text)));
                             if *rest { result.rest as i64 } else { result.first as i64 }
                         }
                         _ => function.apply(text_bytes(&text)),
@@ -527,16 +527,16 @@ impl Row<'_> {
 }
 
 /// See [`GroupState::bound`](crate::GroupState::bound).
-fn is_good_enough(words: &[u64], texts: &[(usize, Text, bool)], bound: &[u64]) -> bool {
+fn is_good_enough(words: &[u64], texts: &[(usize, Bytes, bool)], bound: &[u64]) -> bool {
     let (bound, strings) = bound.split_at(words.len());
     if texts.is_empty() {
         return words <= bound;
     }
     let mut from = 0;
     for ((after, text, descending), [first, rest]) in texts.iter().zip(strings.as_chunks().0) {
-        let other = Text { first: *first, rest: *rest };
+        let other = Bytes { first: *first, rest: *rest };
         let order = words[from..*after].cmp(&bound[from..*after]);
-        if order.is_ne() || other.first == Text::UNKNOWN.first {
+        if order.is_ne() || other.first == Bytes::UNKNOWN.first {
             return order.is_le();
         }
         let order = text_bytes(text).cmp(text_bytes(&other));
@@ -548,19 +548,19 @@ fn is_good_enough(words: &[u64], texts: &[(usize, Text, bool)], bound: &[u64]) -
     words[from..] < bound[from..]
 }
 
-fn text_of(numbers: [Option<i64>; 2]) -> Option<Text> {
+fn text_of(numbers: [Option<i64>; 2]) -> Option<Bytes> {
     let [first, rest] = numbers;
-    Some(Text { first: first? as u64, rest: rest? as u64 })
+    Some(Bytes { first: first? as u64, rest: rest? as u64 })
 }
 
 /// What a row adds to the texts of a group, which is never nothing if it's an item.
-fn added_text(text: Option<Text>, is_item: bool) -> Option<Vec<u8>> {
+fn added_text(text: Option<Bytes>, is_item: bool) -> Option<Vec<u8>> {
     let bytes = text.as_ref().map(text_bytes);
     if is_item { Some(item(Type::Text, bytes.map(Item::Bytes))) } else { bytes.map(<[u8]>::to_vec) }
 }
 
 /// Whoever made the numbers of the string has to keep its bytes.
-fn text_bytes(text: &Text) -> &[u8] {
+fn text_bytes(text: &Bytes) -> &[u8] {
     unsafe { text.bytes() }
 }
 

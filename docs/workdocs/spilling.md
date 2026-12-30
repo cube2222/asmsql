@@ -215,5 +215,5 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 ## Agreed
 
-- **The flag takes a folder,** as in `sqlasm --spill /mnt/fast "..."`, and has no default. `/tmp` is in memory on many Linux systems, so writing there would do the opposite. If a query fails for lack of memory, the message mentions the flag.
+- **The flag takes a folder,** as in `asmsql --spill /mnt/fast "..."`, and has no default. `/tmp` is in memory on many Linux systems, so writing there would do the opposite. If a query fails for lack of memory, the message mentions the flag.
 - **There's no limit for how much of the disk a query takes,** because it's all given back at the end. DuckDB takes up to 90% of what's free.

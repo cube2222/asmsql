@@ -201,7 +201,7 @@ impl File {
         let starts_elsewhere = place != self.first_place;
         for _ in 0..MOST_REDIRECTS {
             let server = self.web.server(&place)?;
-            let mut request = Request::get(&place).header(header::ACCEPT, "*/*").header(header::ACCEPT_ENCODING, "identity").header(header::USER_AGENT, concat!("sqlasm/", env!("CARGO_PKG_VERSION")));
+            let mut request = Request::get(&place).header(header::ACCEPT, "*/*").header(header::ACCEPT_ENCODING, "identity").header(header::USER_AGENT, concat!("asmsql/", env!("CARGO_PKG_VERSION")));
             if let Some(range) = range {
                 request = request.header(header::RANGE, range);
             }
@@ -462,7 +462,7 @@ impl Storage for WebFile {
         })
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<storage::Bytes> {
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<storage::FileBytes> {
         self.0.whole.get()?.0.cached(range, padding)
     }
 }

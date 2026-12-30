@@ -26,7 +26,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Best, ColumnBatch, ColumnType, JoinTable, PLACES_IN_MORSEL, ROWS_PER_STEP, Scan, StoredStage, Text};
+use compiler::{Best, Bytes, ColumnBatch, ColumnType, JoinTable, PLACES_IN_MORSEL, ROWS_PER_STEP, Scan, StoredStage};
 use std::{ops::Range, slice::from_raw_parts, sync::Mutex};
 
 /// What all threads share.
@@ -140,8 +140,8 @@ impl<'m> Found<'m> {
         let mut texts = Texts::new(memory);
         for Values { values, present, .. } in self.best.columns.iter_mut().filter(|column| column.kept.stored() == ColumnType::Text) {
             for (value, _) in values.as_chunks_mut::<16>().0.iter_mut().zip(present).filter(|(_, present)| **present == 1) {
-                let text: Text = unsafe { value.as_ptr().cast::<Text>().read_unaligned() };
-                unsafe { value.as_mut_ptr().cast::<Text>().write_unaligned(texts.keep(text)?) };
+                let text: Bytes = unsafe { value.as_ptr().cast::<Bytes>().read_unaligned() };
+                unsafe { value.as_mut_ptr().cast::<Bytes>().write_unaligned(texts.keep(text)?) };
             }
         }
         (self.used, self.texts) = (texts.bytes(), texts);
@@ -203,9 +203,9 @@ impl<'a, 'm> Worker<'a, 'm> {
                 ColumnType::Int32 => put::<4>(column, from, changed, &mut Ok)?,
                 ColumnType::Int64 => put::<8>(column, from, changed, &mut Ok)?,
                 ColumnType::Text => put::<16>(column, from, changed, &mut |value| {
-                    let text = unsafe { texts.keep(value.as_ptr().cast::<Text>().read_unaligned())? };
+                    let text = unsafe { texts.keep(value.as_ptr().cast::<Bytes>().read_unaligned())? };
                     let mut value = [0; 16];
-                    unsafe { value.as_mut_ptr().cast::<Text>().write_unaligned(text) };
+                    unsafe { value.as_mut_ptr().cast::<Bytes>().write_unaligned(text) };
                     Ok(value)
                 })?,
             }

@@ -1,7 +1,7 @@
 //! Files that can only be read once, and that don't say how large they are: named pipes, and what another program writes to us.
 //!
 //! ```text
-//! cat x.csv | sqlasm "SELECT count(*) FROM '/dev/stdin'"
+//! cat x.csv | asmsql "SELECT count(*) FROM '/dev/stdin'"
 //! ```
 //!
 //! All of it is read into memory, once for each path. After that, it's like any other file.
@@ -10,7 +10,7 @@ use crate::{
     Engine, Error, Result,
     decompress::{Decompressor, Kind},
     broken::catch,
-    storage::{BoxFuture, Bytes, End, InMemory, Storage},
+    storage::{BoxFuture, End, FileBytes, InMemory, Storage},
 };
 use compiler::{FileKind, LINES_SLACK};
 use std::{
@@ -56,12 +56,12 @@ impl Storage for Contents {
         self.0.read(ranges)
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
         self.0.cached(range, padding)
     }
 }
 
-/// Whether something is there, but isn't a normal file or a folder. With `sqlasm ... < x.csv`, `/dev/stdin` is a normal file, but its name doesn't say of which kind.
+/// Whether something is there, but isn't a normal file or a folder. With `asmsql ... < x.csv`, `/dev/stdin` is a normal file, but its name doesn't say of which kind.
 fn is_pipe(path: &str) -> bool {
     std::fs::metadata(path).is_ok_and(|file| !file.is_dir() && (!file.is_file() || path.starts_with("/dev/")))
 }

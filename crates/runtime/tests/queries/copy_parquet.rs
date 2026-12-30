@@ -50,7 +50,7 @@ fn encodings() {
     engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..rows).collect::<Vec<_>>()))]));
     let path = directory.0.join("file.parquet");
     copy(&engine, "SELECT i, hash(i) AS noise, i % 100 AS few, i * 7919 % 1000003 AS many, 'text ' || i % 10 AS texts, md5(i::VARCHAR) AS different, i % 2 = 0 AS b, NULLIF(i // 10000, 3) AS runs, repeat('long ', 100) || i AS long, sqrt(i) AS root FROM t", &path, "(ROW_GROUP_SIZE 20000, PARQUET_VERSION v2)");
-    assert_eq!(asked(&path, "SELECT num_rows, num_row_groups, created_by LIKE 'sqlasm version%' FROM parquet_file_metadata('{}')"), "50000,3,true\n");
+    assert_eq!(asked(&path, "SELECT num_rows, num_row_groups, created_by LIKE 'asmsql version%' FROM parquet_file_metadata('{}')"), "50000,3,true\n");
     let about = asked(&path, "SELECT path_in_schema, encodings, compression, stats_null_count FROM parquet_metadata('{}') WHERE row_group_id = 1 ORDER BY column_id");
     let expected = [
         "i,\"RLE, DELTA_BINARY_PACKED\",SNAPPY,0",

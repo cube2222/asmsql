@@ -10,7 +10,7 @@
 
 use super::{LARGEST, LONGEST, LargeFunction, LargeKind, PIECES};
 use crate::{
-    Arithmetic, MAX_DECIMAL_BYTES, SHORT_TEXT, Text, TextWork, Type,
+    Arithmetic, Bytes, MAX_DECIMAL_BYTES, SHORT_TEXT, TextWork, Type,
     generate::TextWriter,
     plan::power_of_ten,
     text::address,
@@ -211,7 +211,7 @@ pub(crate) fn decoder(bytes: usize) -> Function {
     };
     let to = Results::new(f);
     let long = to.store(f, number, None, out);
-    for (pointer, by) in [(input, bytes), (out, size_of::<Text>())] {
+    for (pointer, by) in [(input, bytes), (out, size_of::<Bytes>())] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }

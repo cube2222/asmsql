@@ -19,7 +19,7 @@ use crate::{
     bound::{Bound, Start},
     broken::{catch, require},
     schedule::Stop,
-    storage::{Bytes, Storage},
+    storage::{FileBytes, Storage},
 };
 use compiler::{Condition, FirstKey, KeyCondition, Scan, TextCondition, TextKeyCondition};
 use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
@@ -112,7 +112,7 @@ impl OfColumn {
     }
 
     /// What was read of it, in the order of its rows.
-    pub fn pieces<'a>(&'a self, ranges: &'a [Bytes]) -> Vec<Piece<'a>> {
+    pub fn pieces<'a>(&'a self, ranges: &'a [FileBytes]) -> Vec<Piece<'a>> {
         let (range, has_start, runs, starts) = match self {
             OfColumn::Whole(range) => return vec![Piece::Pages { data: &ranges[*range], starts: None }],
             OfColumn::Pages { range, has_start, runs, starts } => (*range, *has_start, runs, starts),
@@ -176,9 +176,9 @@ impl Loaded {
         Loaded(file.read(wanted).await.map_or(vec![], |all| ranges.into_iter().zip(all.into_iter().map(Arc::new)).collect()))
     }
 
-    pub fn get(&self, file: &dyn Storage, wanted: &Range<u64>) -> Option<Bytes> {
+    pub fn get(&self, file: &dyn Storage, wanted: &Range<u64>) -> Option<FileBytes> {
         let loaded = self.0.iter().find(|(range, _)| range == wanted);
-        loaded.map(|(_, bytes)| Bytes::Shared(bytes.clone(), 0..bytes.len())).or_else(|| file.cached(wanted.clone(), 0))
+        loaded.map(|(_, bytes)| FileBytes::Shared(bytes.clone(), 0..bytes.len())).or_else(|| file.cached(wanted.clone(), 0))
     }
 }
 
@@ -231,7 +231,7 @@ impl PageFilter {
     }
 
     /// Which rows of a row group can be needed, in their order. `None` if nothing says that, or if it's nearly all of them. `read` returns a part of the file, if that's possible.
-    pub fn select(&self, table: &ParquetTable, file: usize, group: &RowGroup, stop: &Stop, read: impl Fn(&Range<u64>) -> Option<Bytes>) -> Option<Vec<Stretch>> {
+    pub fn select(&self, table: &ParquetTable, file: usize, group: &RowGroup, stop: &Stop, read: impl Fn(&Range<u64>) -> Option<FileBytes>) -> Option<Vec<Stretch>> {
         if !self.success.is_worth_it() {
             return None;
         }
@@ -357,7 +357,7 @@ fn in_both(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
 }
 
 impl Pages {
-    fn read(table: &ParquetTable, file: usize, group: &RowGroup, column: usize, read: impl Fn(&Range<u64>) -> Option<Bytes>) -> Option<Pages> {
+    fn read(table: &ParquetTable, file: usize, group: &RowGroup, column: usize, read: impl Fn(&Range<u64>) -> Option<FileBytes>) -> Option<Pages> {
         let of_table = &table.columns[column];
         let InFile::Values { leaf, conversion, nesting: None, .. } = &of_table.files[file] else { return None };
         let PageIndex { bounds: Some(bounds), places } = group.index(*leaf)? else { return None };

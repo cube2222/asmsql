@@ -2,7 +2,7 @@
 //! checks what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{ConstantText, GroupBounds, Input, KNOWN_TEXTS, KeyEnd, KeyText, KnownText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, Text, TextGroupState, TextGroups, TextGroupsFn, constants, logarithm, string_word};
+use compiler::{Bytes, ConstantText, GroupBounds, Input, KNOWN_TEXTS, KeyEnd, KeyText, KnownText, Layout, Loop, Order, Pipeline, Place, SortFn, SortState, Sorter, SplitTree, TEXT_SLACK, TextGroupState, TextGroups, TextGroupsFn, constants, logarithm, string_word};
 use std::{
     ops::Range,
     ptr::{null, null_mut},
@@ -328,7 +328,7 @@ impl Texts {
         for row in rows.chunks_exact_mut(words) {
             for at in at {
                 let number = random.below(few);
-                let text = Text::new(&memory[number][..lens[number]]);
+                let text = Bytes::new(&memory[number][..lens[number]]);
                 (row[*at], row[at + 1]) = (text.first as i64, text.rest as i64);
             }
         }
@@ -350,7 +350,7 @@ impl Texts {
 }
 
 fn text(row: &[i64], at: usize) -> Vec<u8> {
-    let text = Text { first: row[at] as u64, rest: row[at + 1] as u64 };
+    let text = Bytes { first: row[at] as u64, rest: row[at + 1] as u64 };
     unsafe { text.bytes() }.to_vec()
 }
 

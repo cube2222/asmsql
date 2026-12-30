@@ -11,7 +11,7 @@ and a build that keeps frame pointers, because `perf` can't follow the stack thr
 import collections, json, os, re, subprocess, sys, tempfile, time
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sqlasm = os.environ.get("SQLASM", f"{root}/target/release/sqlasm")
+asmsql = os.environ.get("SQLASM", f"{root}/target/release/asmsql")
 folder, queries = os.path.abspath(sys.argv[1]), sys.argv[2:]
 cores = sorted(os.sched_getaffinity(0))
 # For profiles: samples in each second of CPU time, how often a query runs, and how many functions are shown.
@@ -39,7 +39,7 @@ def views(sql):
 def run(sql, count):
     """The times on the clock and of the CPU in ms, with only the first cores."""
     start = time.perf_counter()
-    process = subprocess.Popen([sqlasm, sql], stdout=subprocess.DEVNULL, preexec_fn=lambda: os.sched_setaffinity(0, cores[:count]))
+    process = subprocess.Popen([asmsql, sql], stdout=subprocess.DEVNULL, preexec_fn=lambda: os.sched_setaffinity(0, cores[:count]))
     _, status, usage = os.wait4(process.pid, 0)
     if status:
         sys.exit(f"failed: {sql}")
@@ -60,7 +60,7 @@ def profile(sql, count, used):
     times, callers, places = collections.Counter(), collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
     with tempfile.TemporaryDirectory() as directory:
         for _ in range(PROFILED):
-            record = ["perf", "record", "-q", "-F", str(FREQUENCY), "--call-graph", "fp", "-o", f"{directory}/perf", sqlasm, views(sql) + sql]
+            record = ["perf", "record", "-q", "-F", str(FREQUENCY), "--call-graph", "fp", "-o", f"{directory}/perf", asmsql, views(sql) + sql]
             result = subprocess.run(record, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, preexec_fn=lambda: os.sched_setaffinity(0, cores[:count]))
             if result.returncode:
                 sys.exit(f"perf failed: {result.stderr}")
@@ -123,7 +123,7 @@ for query in queries:
     if os.environ.get("PERF"):
         compare(sql, {count: used[count] for count in counts[-2:]})
         continue
-    plan = subprocess.run([sqlasm, views(sql) + "EXPLAIN ANALYZE " + sql], capture_output=True, text=True).stdout.replace(folder + "/", "")
+    plan = subprocess.run([asmsql, views(sql) + "EXPLAIN ANALYZE " + sql], capture_output=True, text=True).stdout.replace(folder + "/", "")
     # Not how the plan was made, only what ran, and when.
     lines = [line for line in plan.splitlines() if re.match(r" *[\d,.]+ ms", line) and " changed query " not in line or " in total" in line]
     print("\n".join(line[:240] for line in lines))

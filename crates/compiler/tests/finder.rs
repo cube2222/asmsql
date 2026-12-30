@@ -2,7 +2,7 @@
 //! what memory they access.
 
 use backend::{Allocated, Kernel, Pool};
-use compiler::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, SHORT_TEXT, TEXT_SLACK, Text, constants, copy_matches, filter_bits, hash_key};
+use compiler::{BUCKET, Bytes, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, SHORT_TEXT, TEXT_SLACK, constants, copy_matches, filter_bits, hash_key};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -124,7 +124,7 @@ fn hash_tables() {
     let strings: Vec<String> = (0..200).map(|i| string(i, &mut random)).collect();
     // The same strings at two different addresses, with something after each one.
     let padded = [b'x', b'y'].map(|end| strings.iter().map(|string| [string.as_bytes(), &[end; TEXT_SLACK]].concat()).collect::<Vec<Vec<u8>>>());
-    let text = |side: usize, i: usize| Text::new(&padded[side][i][..strings[i].len()]);
+    let text = |side: usize, i: usize| Bytes::new(&padded[side][i][..strings[i].len()]);
     let texts: Vec<Range<usize>> = padded.iter().flatten().map(|text| range(text)).collect();
     for _ in 0..800 {
         // The numbers of a key: either a string or a number.
@@ -138,7 +138,7 @@ fn hash_tables() {
         let key = |random: &mut Random| parts.iter().map(|_| random.below(different)).collect::<Vec<usize>>();
         let numbers = |side: usize, key: &[usize]| -> Vec<i64> {
             let part = |(is_text, i): (&bool, &usize)| {
-                let Text { first, rest } = text(side, *i);
+                let Bytes { first, rest } = text(side, *i);
                 if *is_text { vec![first as i64, rest as i64] } else { vec![*i as i64 * 0x1_0000_0001] }
             };
             parts.iter().zip(key).flat_map(part).collect()
@@ -274,7 +274,7 @@ fn texts_have_different_hashes() {
     assert!(texts.iter().any(|text| text.len() > SHORT_TEXT));
     let padded: Vec<Vec<u8>> = texts.iter().map(|text| [text.as_bytes(), &[0; TEXT_SLACK]].concat()).collect();
     let keys: Vec<i64> = padded.iter().zip(&texts).flat_map(|(bytes, text)| {
-        let Text { first, rest } = Text::new(&bytes[..text.len()]);
+        let Bytes { first, rest } = Bytes::new(&bytes[..text.len()]);
         [first as i64, rest as i64]
     }).collect();
     let shape = KeyShape { width: 2, texts: vec![0], hash_mask: u64::MAX };

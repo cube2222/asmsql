@@ -3,7 +3,7 @@
 //! that have in common is only compared once.
 
 use super::{Loop, Place, SortState, add_one, number, pointer, string_word, texts::{StringVars, ahead, find_difference, prefetch}};
-use crate::{KeyText, Order, Text};
+use crate::{Bytes, KeyText, Order};
 use backend::{Cond, Function, P, X};
 use std::{mem::offset_of, ops::Range, ptr::null};
 
@@ -41,12 +41,12 @@ pub struct SplitNode {
 #[derive(Clone, Debug)]
 pub struct KnownText {
     pub word: u64,
-    pub text: Text,
+    pub text: Bytes,
     pub child: u64,
 }
 
 impl KnownText {
-    pub const NONE: KnownText = KnownText { word: 0, text: Text::UNKNOWN, child: 0 };
+    pub const NONE: KnownText = KnownText { word: 0, text: Bytes::UNKNOWN, child: 0 };
 }
 
 pub const KNOWN_TEXTS: usize = 1 << 9;
@@ -154,7 +154,7 @@ impl TreeBuilder<'_> {
             }
             Place::Text { number, depth } => {
                 let KeyText { at, descending, .. } = self.order.texts[number];
-                let string = move |splitter: &Splitter| Text { first: splitter.row[at] as u64, rest: splitter.row[at + 1] as u64 };
+                let string = move |splitter: &Splitter| Bytes { first: splitter.row[at] as u64, rest: splitter.row[at + 1] as u64 };
                 // They are in order, so what these two have in common is the same in all of them.
                 let ends = [string(first), string(last)];
                 let [a, b] = ends.each_ref().map(|text| unsafe { text.bytes() });

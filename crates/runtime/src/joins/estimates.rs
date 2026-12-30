@@ -12,7 +12,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, Text, grouped};
+use compiler::{Bytes, Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, grouped};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -80,7 +80,7 @@ impl Keys {
     /// Two of these are the same if the keys are.
     fn bytes(&self, row: usize) -> Vec<u8> {
         match *self.of(row) {
-            [first, rest] => unsafe { Text { first: first as u64, rest: rest as u64 }.bytes().to_vec() },
+            [first, rest] => unsafe { Bytes { first: first as u64, rest: rest as u64 }.bytes().to_vec() },
             [number] => number.to_le_bytes().to_vec(),
             _ => unreachable!("only text has two numbers"),
         }

@@ -24,7 +24,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 
 - **Always test with `--workspace`.** With `-p`, cargo may choose other features, and compiles nearly everything again.
 - **`cargo bench -p cli -- all --others`** also measures DuckDB and DataFusion again, over an hour. That's only needed if their version, the data or the machine changes. `scripts/duckdb.sh` compiles DuckDB for the local CPU.
-- **DuckDB's answers for the end-to-end suite** are stored in `/tmp/sqlasm-duckdb-results`. If a query, a file or DuckDB's version changes, it runs again.
+- **DuckDB's answers for the end-to-end suite** are stored in `/tmp/asmsql-duckdb-results`. If a query, a file or DuckDB's version changes, it runs again.
 - **If `heavy.sh` stops a group for lack of memory,** it prints no result, and a pipe such as `| tail` hides the exit code. So use `set -o pipefail`, or check that each group has its `test result`. `by_hand`, `joins::` and `recursion::` together are too much for one job, but fit as three at the same time.
 - **Random tests** get other numbers with `RANDOM_SEED=7`. `scripts/heavy.sh scripts/random_tests.py 45` runs all of them with new ones for 45 minutes, a few at a time, and prints how to repeat each failure. With `ALONE=1`, more of them run at once.
 - **To look at one random query with subqueries,** run `subqueries::try_queries` with `--ignored --nocapture`. `SUBQUERY_SEED` is the seed that's printed next to the query, and `SUBQUERY_SQL` has one or more queries, one per line. `SUBQUERY_WAY` is the number of the way to run it, where 0 is the usual one. If a test crashes or never ends, `SUBQUERY_PRINT=1` prints each query before it runs.
@@ -53,6 +53,6 @@ They're in `local/`, which isn't checked in. `scripts/data.sh` makes the data, a
 - **The remote machine,** `asm-compiler-claude-remote`, is where development happens. It's an `m9g.2xlarge` with 8 cores, 32 GB of memory and a disk of 200 GB. (Until 2026-12-28, it was an `m9g.xlarge` with half of that, so older times can't be compared) If memory runs out, it hangs completely, which is what `scripts/heavy.sh` prevents. There are no AWS credentials on it, but it can [read files on S3](#machines).
 - **The benchmark machine** is an `m9g.2xlarge` in `eu-north-1`, and only a session on Kuba's laptop can start it: `local/aws/start.sh`, `stop.sh`, `sync.sh`, and `run.sh <command>`. It stops by itself after an hour. Everything in AWS is listed in `local/aws_resources.md`.
 - **Files on S3** can be read from both machines, because the bucket lets their IP addresses in. No credentials are needed, and writing isn't possible. Its name and what's in it are in `local/s3_bucket.md`, and `scripts/s3_data.sh` made the files.
-  - A single query: `AWS_REGION=eu-north-1 sqlasm "SELECT count(*) FROM 's3://<bucket>/hits/*.parquet'"`
+  - A single query: `AWS_REGION=eu-north-1 asmsql "SELECT count(*) FROM 's3://<bucket>/hits/*.parquet'"`
   - The benchmark: `S3_BUCKET=<bucket> AWS_REGION=eu-north-1 cargo bench -p cli --bench s3 -- <part of a name>`
   - **Requests cost money,** and the queries over 10,000 files need at least one for each file, for each of six contenders and five rounds. So run single queries, or only a part of the benchmark, and all of it only when Kuba asks.

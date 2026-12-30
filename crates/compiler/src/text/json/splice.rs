@@ -17,7 +17,7 @@ use super::{
     pieces::{LONGEST_PART, Pieces, Sign},
 };
 use crate::{
-    Text, TextWork,
+    Bytes, TextWork,
     lines::json::{nested::skip_spaces_back, tokens::{BLOCK, any, bits, is, load, without_escaped}},
     text::{TextVars, length, new::NewString},
 };
@@ -48,7 +48,7 @@ pub fn kernel(change: JsonChange) -> Option<Function> {
 
     f.place(next);
     let given: Vec<[Var<P>; 2]> = (0..change.texts()).map(|number| {
-        let place = f.add_p_imm(values, number * size_of::<Text>());
+        let place = f.add_p_imm(values, number * size_of::<Bytes>());
         let (first, rest) = f.ldp_x(place, 0);
         let text = TextVars { first: f.variable(first), rest: f.variable(rest), place: f.variable(place) };
         let start = text.start(&mut f);
@@ -88,7 +88,7 @@ pub fn kernel(change: JsonChange) -> Option<Function> {
     numbers.iter().zip(result).for_each(|(number, result)| f.set(*number, result));
     f.place(write);
     f.stp_x(numbers[0], numbers[1], out, 0);
-    for (pointer, by) in [(values, change.texts() * size_of::<Text>()), (out, size_of::<Text>())] {
+    for (pointer, by) in [(values, change.texts() * size_of::<Bytes>()), (out, size_of::<Bytes>())] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }

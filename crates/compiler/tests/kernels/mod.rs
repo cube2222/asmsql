@@ -3,7 +3,7 @@
 #![allow(dead_code)] // Not every test needs all of it.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{RowFunction, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, WorkSize, run_rows, run_text};
+use compiler::{Bytes, RowFunction, TEXT_SLACK, TextFn, TextFunction, TextWork, WorkSize, run_rows, run_text};
 use std::{ops::Range, ptr::null_mut};
 
 pub struct Random(pub u64);
@@ -26,19 +26,19 @@ pub fn range(bytes: &[u8]) -> Range<usize> {
 /// of them.
 pub struct Views {
     pub memory: Vec<Vec<u8>>,
-    pub views: Vec<Text>,
+    pub views: Vec<Bytes>,
     count: usize,
 }
 
 impl Views {
     pub fn new(strings: &[Vec<u8>], random: &mut Random) -> Views {
         let memory: Vec<Vec<u8>> = strings.iter().map(|text| [&text[..], &[(); TEXT_SLACK].map(|()| random.next() as u8)].concat()).collect();
-        let mut views: Vec<Text> = memory.iter().zip(strings).map(|(memory, text)| Text::new(&memory[..text.len()])).collect();
-        views.extend((0..TEXT_SLACK / size_of::<Text>()).map(|_| Text { first: random.next(), rest: random.next() }));
+        let mut views: Vec<Bytes> = memory.iter().zip(strings).map(|(memory, text)| Bytes::new(&memory[..text.len()])).collect();
+        views.extend((0..TEXT_SLACK / size_of::<Bytes>()).map(|_| Bytes { first: random.next(), rest: random.next() }));
         Views { memory, views, count: strings.len() }
     }
 
-    pub fn all(&self) -> &[Text] {
+    pub fn all(&self) -> &[Bytes] {
         &self.views[..self.count]
     }
 
@@ -48,13 +48,13 @@ impl Views {
     }
 }
 
-pub fn text(numbers: &[u8]) -> Text {
+pub fn text(numbers: &[u8]) -> Bytes {
     let number = |at: usize| u64::from_le_bytes(numbers[at..][..8].try_into().unwrap());
-    Text { first: number(0), rest: number(8) }
+    Bytes { first: number(0), rest: number(8) }
 }
 
 /// A kernel that leaves all strings to others.
-unsafe extern "C" fn leaves_all(_: *const Text, count: usize, _: *mut u8, _: *mut TextWork) -> usize {
+unsafe extern "C" fn leaves_all(_: *const Bytes, count: usize, _: *mut u8, _: *mut TextWork) -> usize {
     count
 }
 
@@ -135,7 +135,7 @@ pub fn check_results(function: &TextFunction, strings: &[Vec<u8>], results: &[u8
             let actual = || format!("{} bytes with {:?}", result.len(), result);
             assert!(is_same, "{function:?} of {:?} should be {:?}, but it's {}, {how}", show(text), show(&expected), actual());
             // Short ones have zeros after them.
-            assert!(result.has_address() || result == Text::new(&expected));
+            assert!(result.has_address() || result == Bytes::new(&expected));
             continue;
         }
         let expected = function.apply(text);
@@ -208,7 +208,7 @@ pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random
             let Some(expected) = expected(row) else { continue };
             let is_right = if function.ty().is_text() {
                 let result = text(result);
-                unsafe { result.bytes() == expected && (result.has_address() || result == Text::new(&expected)) }
+                unsafe { result.bytes() == expected && (result.has_address() || result == Bytes::new(&expected)) }
             } else {
                 result == expected
             };

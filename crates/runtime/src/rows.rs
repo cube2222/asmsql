@@ -29,7 +29,7 @@ use crate::{
 use backend::Kernel;
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Text, Windows};
+use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Windows};
 use std::{
     mem::ManuallyDrop,
     sync::{Mutex, atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}}},
@@ -149,7 +149,7 @@ impl<'a> Results<'a> {
             return;
         };
         let start = |row: &[i64]| (row[0] as u64, string(row, key.at));
-        let compare = |(a_word, a): &(u64, Text), (b_word, b): &(u64, Text)| {
+        let compare = |(a_word, a): &(u64, Bytes), (b_word, b): &(u64, Bytes)| {
             let order = unsafe { a.bytes().cmp(b.bytes()) };
             a_word.cmp(b_word).then(if key.descending { order.reverse() } else { order })
         };
@@ -550,7 +550,7 @@ impl<'a> Writer<'a> {
         let mut bound = sort::key(worst, order.key_bits);
         let mut text = None;
         let has_better = if order.texts.is_empty() { sort::decrement(&mut bound) } else {
-            let strings: Vec<Text> = order.texts.iter().map(|text| string(worst, text.at)).collect();
+            let strings: Vec<Bytes> = order.texts.iter().map(|text| string(worst, text.at)).collect();
             // The best string is an empty one. In a descending order, that's never at zero, unless it's null.
             let has_better = bound.iter().any(|word| *word > 0) || strings.iter().any(|text| !text.is_empty());
             if order.first_text().is_some() {
@@ -579,8 +579,8 @@ fn keep_texts(texts: &mut Texts, rows: &mut [i64], width: usize, texts_at: &[usi
 }
 
 /// The string that starts at a word of a row.
-fn string(row: &[i64], at: usize) -> Text {
-    Text { first: row[at] as u64, rest: row[at + 1] as u64 }
+fn string(row: &[i64], at: usize) -> Bytes {
+    Bytes { first: row[at] as u64, rest: row[at + 1] as u64 }
 }
 
 /// The end of a scan for a query about rows.

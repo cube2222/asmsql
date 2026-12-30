@@ -79,7 +79,7 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
         let starts: Vec<usize> = texts.iter().scan(0, |at, text| { *at += text.len(); Some(*at - text.len()) }).collect();
         let bytes = |value: &Option<i64>| match (value, ty) {
             (Some(value), Type::Text) => {
-                let Text { first, rest } = Text::new(&strings[starts[*value as usize]..][..texts[*value as usize].len()]);
+                let Bytes { first, rest } = Bytes::new(&strings[starts[*value as usize]..][..texts[*value as usize].len()]);
                 [first.to_le_bytes(), rest.to_le_bytes()].concat()
             }
             (value, ty) => [value.unwrap_or(0).to_le_bytes(), [0; 8]].concat()[..ty.stored().width()].to_vec(),
@@ -121,13 +121,13 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
     assert!((0..=(size - CONCAT_SLACK) as isize).contains(&end), "{end} of {size} bytes");
     let text = |row: usize| {
         let [first, rest] = output[row];
-        let text = Text { first, rest };
+        let text = Bytes { first, rest };
         let is_valid = valid[row / 64] >> (row % 64) & 1 == 1;
         assert!(is_valid || (first, rest) == (0, 0));
         // The same numbers as for any other text.
         let bytes = unsafe { text.bytes().to_vec() };
-        assert_eq!(text.has_address() as u64 * rest + first, Text::new(&bytes).first + text.has_address() as u64 * rest);
-        assert!(text.has_address() || text == Text::new(&bytes));
+        assert_eq!(text.has_address() as u64 * rest + first, Bytes::new(&bytes).first + text.has_address() as u64 * rest);
+        assert!(text.has_address() || text == Bytes::new(&bytes));
         is_valid.then_some(bytes)
     };
     Some((0..rows).map(text).collect())

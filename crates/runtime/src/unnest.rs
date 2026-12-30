@@ -21,7 +21,7 @@ use crate::{
     union::UnionTable,
 };
 use backend::Kernel;
-use compiler::{Added, ColumnBatch, ColumnType, Facts, JsonRows, JsonWay, PipelineColumn, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, TextFunction, Type, UnnestColumn, UnnestScan, Unnested, WorkSize, error_at, json_values::{MISSING, items::{self, ItemsFn, ItemsState, JsonItems}}, lists, unnest::{SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest}};
+use compiler::{Added, Bytes, ColumnBatch, ColumnType, Facts, JsonRows, JsonWay, PipelineColumn, ROWS_PER_STEP, Scan, TEXT_SLACK, TextFunction, Type, UnnestColumn, UnnestScan, Unnested, WorkSize, error_at, json_values::{MISSING, items::{self, ItemsFn, ItemsState, JsonItems}}, lists, unnest::{SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest}};
 use std::{ptr::{null, null_mut}, slice::from_raw_parts, sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 pub struct UnnestTable {
@@ -139,7 +139,7 @@ struct UnnestSink<'a, S> {
 /// What a thread has.
 struct Buffers {
     /// The lists of all rows, if some of them are null, and how many values they have at most.
-    texts: Vec<Vec<Text>>,
+    texts: Vec<Vec<Bytes>>,
     counts: Vec<u32>,
     /// If rows without values stay, which ones have some. Only if something needs the places of the values.
     has_values: Vec<bool>,
@@ -154,9 +154,9 @@ struct Buffers {
     picked: Vec<Picked>,
     results: Vec<Results>,
     /// For values from JSON: the arrays if some of them are null, the values, everything that was calculated together with them, and which way that was.
-    arrays: Vec<Text>,
-    items: Vec<Text>,
-    records: Vec<Text>,
+    arrays: Vec<Bytes>,
+    items: Vec<Bytes>,
+    records: Vec<Bytes>,
     strings: WorkBuffers,
     way: usize,
 }
@@ -309,16 +309,16 @@ impl Values {
 }
 
 /// The texts of a column, with an empty one for each null. As a list, and as an array in JSON, that has no values.
-fn without_nulls(all: ColumnBatch, rows: usize, texts: &mut Vec<Text>) -> *const Text {
-    let given = all.values.cast::<Text>();
+fn without_nulls(all: ColumnBatch, rows: usize, texts: &mut Vec<Bytes>) -> *const Bytes {
+    let given = all.values.cast::<Bytes>();
     if all.valid.is_null() {
         return given;
     }
     // Whatever is in the place of a null could be anything.
     let is_valid = |row: usize| unsafe { *all.valid.add(row / 8) } >> (row % 8) & 1 == 1;
     texts.clear();
-    texts.extend((0..rows).map(|row| if is_valid(row) { unsafe { *given.add(row) } } else { Text::default() }));
-    texts.resize(rows + TEXT_SLACK / size_of::<Text>(), Text::default());
+    texts.extend((0..rows).map(|row| if is_valid(row) { unsafe { *given.add(row) } } else { Bytes::default() }));
+    texts.resize(rows + TEXT_SLACK / size_of::<Bytes>(), Bytes::default());
     texts.as_ptr()
 }
 
@@ -368,7 +368,7 @@ impl Buffers {
     /// See [`Sink::batch`].
     unsafe fn add_json(&mut self, shared: &Shared, json: &JsonRows, kernels: &[OnceLock<Kernel>], columns: &mut dyn Columns, rows: usize, inner: &mut impl Sink) -> Result<()> {
         let texts = without_nulls(columns.all(json.column)?, rows, &mut self.arrays);
-        let len: usize = unsafe { from_raw_parts(texts, rows) }.iter().map(Text::len).sum();
+        let len: usize = unsafe { from_raw_parts(texts, rows) }.iter().map(Bytes::len).sum();
         let mut state = ItemsState {
             texts, rows, row: 0, at: null(), most: BATCH, parents: self.parents.as_mut_ptr(), items: null_mut(), records: null_mut(), has_nulls: 0, work: self.strings.reserve(WorkSize::default(), shared.functions.memory),
         };
@@ -380,9 +380,9 @@ impl Buffers {
             let JsonWay { items, .. } = &json.ways[self.way];
             let kernel = kernels[self.way].get_or_init(|| compile(|| items::kernel(items)));
             let (count, with_items) = if let JsonItems::All { functions, with_items } = items { (functions.len(), *with_items) } else { (0, true) };
-            self.records.resize(self.records.len().max(BATCH * count), Text::default());
+            self.records.resize(self.records.len().max(BATCH * count), Bytes::default());
             if with_items {
-                self.items.resize(BATCH + ROWS_PER_STEP, Text::default());
+                self.items.resize(BATCH + ROWS_PER_STEP, Bytes::default());
             }
             (state.items, state.records, state.has_nulls) = (self.items.as_mut_ptr(), self.records.as_mut_ptr(), 0);
             state.work = self.strings.reserve(WorkSize { strings: items.strings(len, BATCH), ..WorkSize::default() }, shared.functions.memory);
@@ -484,7 +484,7 @@ impl UnnestBatch<'_, '_> {
         let JsonItems::All { functions, .. } = items else { unreachable!("only these have functions") };
         let records = &self.buffers.records[..self.count * functions.len()];
         let (results, _) = self.buffers.results[column].add(count, *ty);
-        let results = unsafe { std::slice::from_raw_parts_mut(results.cast::<Text>(), count) };
+        let results = unsafe { std::slice::from_raw_parts_mut(results.cast::<Bytes>(), count) };
         match positions {
             None => results.iter_mut().zip(records[entry..].iter().step_by(functions.len())).for_each(|(result, found)| *result = *found),
             Some(positions) => results.iter_mut().zip(positions).for_each(|(result, position)| *result = records[*position as usize * functions.len() + entry]),

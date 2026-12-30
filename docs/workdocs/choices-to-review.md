@@ -57,7 +57,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`gcd` and `lcm` always return a `BIGINT`,** and `factorial` a decimal with up to 38 digits, so it's an error from 34 on, as in DuckDB.
 - **`regexp_count('aaa', 'a*')` is 1,** as in DataFusion. PostgreSQL says 2, because it also counts the empty text at the end.
 - **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`. `decode` returns text, because we have no type for bytes.
-- **`version()` returns `sqlasm 0.1.0`.**
+- **`version()` returns `asmsql 0.1.0`.**
 - **A large gzip file takes more CPU time than before if several threads share it.** A query that hardly does anything takes 120 instead of 390 ms with 8 threads, but 840 instead of 590 ms of CPU time. That's only done if there are fewer than half as many large files as threads, and if the query has little to do for each row. Otherwise, it costs what it did.
 - **If a gzip file has several mistakes, it can change which one the error is about.** Threads look for lines in one part while others are still checking the parts before. So a broken file can fail because of a line that isn't really there, instead of its checksum.
 - **The first bytes of a CSV or JSON file decide how it's compressed,** and not only its name. So an `x.csv.gz` that isn't compressed works, and so does gzip in a file called `x.csv`. DuckDB, DataFusion and ClickHouse fail for both.
@@ -87,7 +87,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **The page index of a Parquet file is only used for a row group if it rules out at least an eighth of its rows.** If its places don't fit the pages, it's ignored without a message, and the column is read as a whole. `--without 'reading page indexes'` turns it off.
 - **`'5'::INTERVAL` is 5 seconds,** as in PostgreSQL and DuckDB. In DataFusion, it's 5 months.
 - **If a CSV or JSON file has several broken lines, the error is about the first one,** whichever thread finds one first.
-- **The flag for spilling to disk takes a folder,** as in `sqlasm --spill /mnt/fast "..."`, and has no default, because `/tmp` is in memory on many Linux systems. There's no limit for how much of the disk it takes. The [design](spilling.md) is written, and being built.
+- **The flag for spilling to disk takes a folder,** as in `asmsql --spill /mnt/fast "..."`, and has no default, because `/tmp` is in memory on many Linux systems. There's no limit for how much of the disk it takes. The [design](spilling.md) is written, and being built.
 - **Threads that have nothing to do help with the row groups of others,** even if that takes more CPU time in total. In ClickBench, that's up to a third more for a single query, which then takes half as long, and 1.3% for all of them.
 - **Sums of floats over a single row group can now differ in the last digits** between two runs, as for all other files.
 - **`generate_series` in `SELECT` makes rows, as in PostgreSQL.** Before, it was a list there, as in DuckDB, which you had seen. But queries for PostgreSQL that make a row for each day are far more common. `range` still returns a list.

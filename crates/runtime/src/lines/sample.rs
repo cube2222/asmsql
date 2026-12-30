@@ -7,7 +7,7 @@ use crate::{
     decompress::{Decompressor, Kind},
     sample::{PLACES, pick},
     schedule::Fetched,
-    storage::{BoxFuture, Bytes, End, InMemory, Storage},
+    storage::{BoxFuture, End, FileBytes, InMemory, Storage},
 };
 use futures_util::future::try_join_all;
 use compiler::LINES_SLACK;
@@ -82,7 +82,7 @@ impl Apart {
         let file = Arc::get_mut(&mut self.file).expect("nobody else has it yet");
         file.extend_from_slice(more);
         let (mut objects, pool) = (Objects::default(), Arc::default());
-        let mut piece = Fetched::new(Bytes::Buffer([more, &[0; LINES_SLACK]].concat(), more.len()), Arc::clone(&pool), None);
+        let mut piece = Fetched::new(FileBytes::Buffer([more, &[0; LINES_SLACK]].concat(), more.len()), Arc::clone(&pool), None);
         let after = objects.mark(&mut piece, &pool);
         objects.separate(&mut piece, self.before, &pool);
         self.before = after.of(self.before);
@@ -161,9 +161,9 @@ impl Storage for Started {
         self.storage.read(ranges)
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
         if range.end as usize + padding.max(LINES_SLACK) <= self.start.len() {
-            return Some(Bytes::Shared(self.start.clone(), range.start as usize..range.end as usize));
+            return Some(FileBytes::Shared(self.start.clone(), range.start as usize..range.end as usize));
         }
         self.storage.cached(range, padding)
     }

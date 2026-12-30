@@ -3,7 +3,7 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use crate::{Arithmetic, ColumnType, Text, calendar::DAY, generate::division::rounded_down, intervals, large, uuid};
+use crate::{Arithmetic, Bytes, ColumnType, calendar::DAY, generate::division::rounded_down, intervals, large, uuid};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use std::array::from_fn;
 
@@ -177,7 +177,7 @@ impl Decoder {
                     let result = intervals::from_file(f, input, extra);
                     f.stp_x(result[0], result[1], out, 0);
                     advance(f, input, intervals::IN_FILE);
-                    advance(f, out, size_of::<Text>());
+                    advance(f, out, size_of::<Bytes>());
                 });
             }
             Decoder::Uuids => {
@@ -188,7 +188,7 @@ impl Decoder {
                     let result = uuid::write(f, bytes.cast(), extra);
                     f.stp_x(result[0], result[1], out, 0);
                     advance(f, input, uuid::IN_FILE);
-                    advance(f, out, size_of::<Text>());
+                    advance(f, out, size_of::<Bytes>());
                 });
             }
             Decoder::Narrow => {

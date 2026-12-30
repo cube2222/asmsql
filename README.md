@@ -105,10 +105,10 @@ plan
 git clone https://github.com/cube2222/asmsql
 cd asmsql
 cargo build --release
-cp target/release/sqlasm ~/.local/bin/asmsql   # or anywhere else in your PATH
+cp target/release/asmsql ~/.local/bin/asmsql   # or anywhere else in your PATH
 ```
 
-The binary is still called `sqlasm` for now. It's compiled for exactly the processor that builds it, so it may not run on an older one.
+The binary is still called `asmsql` for now. It's compiled for exactly the processor that builds it, so it may not run on an older one.
 
 ## License
 

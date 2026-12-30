@@ -10,7 +10,7 @@ Things that we might try, without any commitment. One line each.
 - A pass that improves the finished instructions.
 - Specialize code for a file's statistics, beyond what `GROUP BY` does with them.
 - One table for `GROUP BY` that all threads share, with ["tickets"](research/20261228-planning.md#operators-in-general).
-- Print a line whenever a query adapts while it runs, and a summary at the end. `sqlasm --record` does most of it.
+- Print a line whenever a query adapts while it runs, and a summary at the end. `asmsql --record` does most of it.
 - Build all tables of a join at the same time, and read the one last that's still running then.
 - Take a sample to decide which of several subqueries runs first.
 - [Long columns as a second format for lists](research/20261228-grouping-and-sorting.md#long-columns-as-a-second-format).

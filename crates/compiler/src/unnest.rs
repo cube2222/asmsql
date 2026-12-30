@@ -9,7 +9,7 @@
 //! For `generate_series`, there are no lists. Its values are calculated right here.
 
 use crate::{
-    Arithmetic, Bounds, ColumnType, Text, TextVars, Type, Zone,
+    Arithmetic, Bounds, Bytes, ColumnType, TextVars, Type, Zone,
     calendar::{DAY, DateFunction, length_of_day},
     generate::{calendar::{of_date, start_of_any_month}, division::{divide, rounded_down}},
     lines::dates::offset,
@@ -27,7 +27,7 @@ pub const UNNEST_SLACK: usize = 64;
 #[derive(Clone, Copy, Debug)]
 pub struct UnnestState {
     /// A list for each row, and how many rows there are. It must be possible to read [`TEXT_SLACK`](crate::TEXT_SLACK) bytes after the last one.
-    pub lists: *const Text,
+    pub lists: *const Bytes,
     pub rows: usize,
     /// How often each row comes. If that's more than its list has, the others are null. Only if the kernel is `padded`.
     pub counts: *const u32,

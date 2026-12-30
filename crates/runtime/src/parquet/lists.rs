@@ -35,7 +35,7 @@ use crate::{
     sink::BATCH,
 };
 use compiler::{
-    ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK, Text, Type,
+    Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK, Type,
     levels::{LEVELS_AT_ONCE, PACKED_SLACK, POSITIONS_SLACK},
     lists::{Needs, RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of},
 };
@@ -48,7 +48,7 @@ pub struct ListBuffers {
     nests: Vec<NestBuffers>,
     rows: Entries,
     /// Lists have no dictionary, but whoever uses these looks for one.
-    dictionary: Buffer<Text>,
+    dictionary: Buffer<Bytes>,
     loaded: LoadedBuffers,
     answers: AnswerBuffers,
     items: Vec<Item>,
@@ -60,7 +60,7 @@ pub struct ReaderBuffers<'a> {
     levels: &'a mut [Buffer<u8>; 2],
     nests: &'a mut Vec<NestBuffers>,
     rows: &'a mut Entries,
-    dictionary: &'a mut Buffer<Text>,
+    dictionary: &'a mut Buffer<Bytes>,
     loaded: &'a mut LoadedBuffers,
     items: &'a mut Vec<Item>,
     picks: &'a mut Picks,
@@ -118,7 +118,7 @@ impl<'a> ListReader<'a> {
         let Entries { texts, levels: [_, definition] } = &mut *self.rows;
         std::mem::swap(self.loaded.texts, texts);
         // Functions of text can read some more.
-        self.loaded.texts.resize(BATCH + 1 + TEXT_SLACK / size_of::<Text>(), Text::default());
+        self.loaded.texts.resize(BATCH + 1 + TEXT_SLACK / size_of::<Bytes>(), Bytes::default());
         (self.loaded.rows, self.loaded.has_all) = (definition.len(), only.is_none());
         self.loaded.present = reached(definition, self.nest.levels.present, self.loaded.valid);
         Ok(())
@@ -231,7 +231,7 @@ impl<'a> Values<'a> {
 #[derive(Default)]
 struct Entries {
     /// If they are lists, the ones that aren't null.
-    texts: Vec<Text>,
+    texts: Vec<Bytes>,
     levels: [Vec<u8>; 2],
 }
 
@@ -689,7 +689,7 @@ impl<'a> Nest<'a> {
         for (from, to) in from.iter().zip(&*to).map(|(from, to)| (*from as usize, *to as usize)) {
             count += to - from;
             if self.of.is_text() {
-                let len = total_len(unsafe { from_raw_parts(values.cast::<Text>().add(from), to - from) });
+                let len = total_len(unsafe { from_raw_parts(values.cast::<Bytes>().add(from), to - from) });
                 // What else they have is far less than the other half.
                 if len > MOST_BYTES / 2 {
                     return Err(Error::ListTooLong);
@@ -755,8 +755,8 @@ fn kind_of(of: Type, valid: *const u8) -> RangesKind {
     RangesKind::Lists { of: number_like(of), can_have_nulls: !valid.is_null() }
 }
 
-fn total_len(texts: &[Text]) -> usize {
-    texts.iter().map(Text::len).sum()
+fn total_len(texts: &[Bytes]) -> usize {
+    texts.iter().map(Bytes::len).sum()
 }
 
 /// Memory for some more lists of a batch.
@@ -826,7 +826,7 @@ pub struct Pieces {
     pub count: usize,
     numbers: Buffer<u8>,
     /// Their bytes are copies.
-    texts: Buffer<Text>,
+    texts: Buffer<Bytes>,
     strings: BatchMemory,
     bytes: usize,
     /// If any of them is null, a bit for each one that says whether it isn't.
@@ -850,7 +850,7 @@ impl Pieces {
         let (first, count) = (self.count, entries.len());
         self.count += count;
         if of.is_text() {
-            let texts = unsafe { from_raw_parts(values.cast::<Text>().add(entries.start), count) };
+            let texts = unsafe { from_raw_parts(values.cast::<Bytes>().add(entries.start), count) };
             let len = total_len(texts);
             self.bytes += len;
             if self.bytes <= MOST_BYTES {
@@ -864,7 +864,7 @@ impl Pieces {
                         from_raw_parts(to, bytes.len())
                     };
                     to = to.wrapping_add(bytes.len());
-                    Text::new(copy)
+                    Bytes::new(copy)
                 }));
             }
         } else {
@@ -897,7 +897,7 @@ impl Pieces {
     fn finish(&mut self) {
         let len = self.numbers.len();
         self.numbers.resize(len + RANGES_SLACK, 0);
-        self.texts.push(Text::default());
+        self.texts.push(Bytes::default());
         if !self.valid.is_empty() {
             let len = self.valid.len();
             self.valid.resize(len + 8, 0);

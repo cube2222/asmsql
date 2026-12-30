@@ -7,7 +7,7 @@ use crate::{
     sink::BATCH,
     sort::NO_SORT_STATE,
 };
-use compiler::{GroupState, Layout, NewText, SortState, Sorter, TEXT_SLACK, Text, TextRoom, json_values::MISSING};
+use compiler::{Bytes, GroupState, Layout, NewText, SortState, Sorter, TEXT_SLACK, TextRoom, json_values::MISSING};
 use std::{cmp::Ordering, ptr::null_mut};
 
 /// Copies of strings. They never move.
@@ -67,7 +67,7 @@ impl<'a> Texts<'a> {
     ///
     /// # Safety
     /// There has to be a string at its address.
-    pub unsafe fn keep(&mut self, text: Text) -> Result<Text> {
+    pub unsafe fn keep(&mut self, text: Bytes) -> Result<Bytes> {
         unsafe { self.keep_in(0, text) }
     }
 
@@ -75,13 +75,13 @@ impl<'a> Texts<'a> {
     ///
     /// # Safety
     /// There has to be a string at its address.
-    unsafe fn keep_in(&mut self, room: usize, text: Text) -> Result<Text> {
+    unsafe fn keep_in(&mut self, room: usize, text: Bytes) -> Result<Bytes> {
         if !text.has_address() {
             return Ok(text);
         }
         let to = self.allocate_in(room, text.len())?;
         unsafe { to.copy_from_nonoverlapping(text.rest as *const u8, text.len()) };
-        Ok(Text { rest: to as u64, ..text })
+        Ok(Bytes { rest: to as u64, ..text })
     }
 
     /// How much memory it has taken.
@@ -139,7 +139,7 @@ impl<'a> Texts<'a> {
             self.rooms[0].next = state.copies;
             rows = &mut rows[done * words..];
             if let Some(first) = rows.get(at) {
-                self.make_room(0, Text { first: *first as u64, rest: 0 }.len(), self.next_size(0))?;
+                self.make_room(0, Bytes { first: *first as u64, rest: 0 }.len(), self.next_size(0))?;
             }
         }
         Ok(())
@@ -201,7 +201,7 @@ pub struct GroupTexts<'a> {
     by_partition: Option<Texts<'a>>,
     /// See [`GroupState::new_texts`] and [`GroupState::better_texts`].
     new: Vec<NewText>,
-    better: Vec<*mut Text>,
+    better: Vec<*mut Bytes>,
 }
 
 // The pointers only mean something during a batch.
@@ -295,7 +295,7 @@ impl<'a> GroupTexts<'a> {
             return Ok(());
         }
         for &field in &layout.texts {
-            let text = unsafe { group.add(layout.fields[field].offset).cast::<Text>() };
+            let text = unsafe { group.add(layout.fields[field].offset).cast::<Bytes>() };
             if layout.fields[field].merge.has_room() {
                 let fields = text.cast::<[u64; 3]>();
                 unsafe {
@@ -322,7 +322,7 @@ impl<'a> GroupTexts<'a> {
 /// memory.
 unsafe fn keep_better(fields: *mut [u64; 3], texts: &mut Texts, number: usize) -> Result<()> {
     let [first, rest, mut room] = unsafe { *fields };
-    let text = Text { first, rest };
+    let text = Bytes { first, rest };
     if !text.has_address() || rest == room {
         // It was replaced again, or it's in the list twice.
         return Ok(());
@@ -347,6 +347,6 @@ unsafe fn keep_better(fields: *mut [u64; 3], texts: &mut Texts, number: usize) -
 /// # Safety
 /// There have to be strings at their addresses.
 pub unsafe fn compare(a: &[i64], b: &[i64]) -> Ordering {
-    let text = |numbers: &[i64]| Text { first: numbers[0] as u64, rest: numbers[1] as u64 };
+    let text = |numbers: &[i64]| Bytes { first: numbers[0] as u64, rest: numbers[1] as u64 };
     unsafe { text(a).bytes().cmp(text(b).bytes()) }
 }

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{Result, Type, kernels, schedule::{BufferPool, Fetched}};
 use compiler::{
-    Converter, Fields, FileOptions, Guess, MomentFormat, NullsFn, ReadAs, Text, Zone, ends, type_named,
+    Bytes, Converter, Fields, FileOptions, Guess, MomentFormat, NullsFn, ReadAs, Zone, ends, type_named,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
     json_values::InLine,
 };
@@ -338,7 +338,7 @@ impl Format for Json {
         Some(kernels::json_nulls(width))
     }
 
-    fn convert_texts(&self, column: usize, lines: Lines, places: &[u32], rows: &mut [u32], texts: &mut [Text], memory: &mut Unescaped) -> usize {
+    fn convert_texts(&self, column: usize, lines: Lines, places: &[u32], rows: &mut [u32], texts: &mut [Bytes], memory: &mut Unescaped) -> usize {
         // Other values keep their escaped characters.
         let Kind::Strings(_) = self.columns[column].kind else { return rows.len() };
         let has_many = has_many_escapes(lines.bytes, rows.iter().map(|row| places[*row as usize] as usize));
@@ -706,7 +706,7 @@ fn nested_end(bytes: &[u8], start: usize) -> Read<usize> {
 /// it is wrong.
 fn long_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     let place = start as u32;
-    let (mut text, mut unusual) = (Text::default(), [0; 2]);
+    let (mut text, mut unusual) = (Bytes::default(), [0; 2]);
     // This can also be a key, so whatever comes after it is checked later.
     let fields = Fields { start: bytes.as_ptr(), places: &place, ends: &[1; 256], separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
     let left = unsafe { kernels::converter(Converter::JsonRaw)(&fields, 1, (&raw mut text).cast()) };

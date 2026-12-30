@@ -17,7 +17,7 @@ use crate::{
     limit::QueryMemory,
 };
 use backend::Kernel;
-use compiler::{CalculatedRegex, Interpreter, RegexBuffers, RowFunction, Text, TextFn, TextFunction, WorkSize};
+use compiler::{Bytes, CalculatedRegex, Interpreter, RegexBuffers, RowFunction, TextFn, TextFunction, WorkSize};
 use std::{
     collections::HashMap,
     ptr::null_mut,
@@ -154,12 +154,12 @@ impl Patterns {
         let (width, is_condition) = (2 * self.regex.texts(), !self.regex.ty().is_text());
         buffers.start_batch();
         for (row, values) in values.chunks_exact(width).take(rows).enumerate() {
-            let result = unsafe { results.add(row * if is_condition { size_of::<i32>() } else { size_of::<Text>() }) };
+            let result = unsafe { results.add(row * if is_condition { size_of::<i32>() } else { size_of::<Bytes>() }) };
             if valid[row / 64] >> (row % 64) & 1 == 0 {
-                unsafe { if is_condition { result.cast::<i32>().write(0) } else { result.cast::<Text>().write(Text::default()) } }
+                unsafe { if is_condition { result.cast::<i32>().write(0) } else { result.cast::<Bytes>().write(Bytes::default()) } }
                 continue;
             }
-            let texts = |number: usize| unsafe { &*values[2 * number..].as_ptr().cast::<Text>() };
+            let texts = |number: usize| unsafe { &*values[2 * number..].as_ptr().cast::<Bytes>() };
             let text = unsafe { texts(0).bytes() };
             let known = match unsafe { self.known(values, buffers, memory) } {
                 Ok(known) => unsafe { &mut *known },
@@ -199,9 +199,9 @@ impl Patterns {
                     place.copy_from_nonoverlapping(new.as_ptr(), new.len());
                     std::slice::from_raw_parts(place, new.len())
                 };
-                let new = Text::new(new);
+                let new = Bytes::new(new);
                 buffers.strings.keep(if new.has_address() { new.len() } else { 0 });
-                unsafe { result.cast::<Text>().write(new) };
+                unsafe { result.cast::<Bytes>().write(new) };
             }
             known.steps += buffers.interpreter.steps;
         }
@@ -226,7 +226,7 @@ impl Patterns {
         }
         buffers.key_of(values);
         if !buffers.known.contains_key(&buffers.key[..]) {
-            let others: Vec<&[u8]> = values[2..].chunks_exact(2).map(|text| unsafe { (*text.as_ptr().cast::<Text>()).bytes() }).collect();
+            let others: Vec<&[u8]> = values[2..].chunks_exact(2).map(|text| unsafe { (*text.as_ptr().cast::<Bytes>()).bytes() }).collect();
             let interpreter = self.regex.interpreter(&others)?;
             buffers.make_room();
             buffers.size += interpreter.size() + 2 * buffers.key.len() + size_of::<Known>();
@@ -249,7 +249,7 @@ impl Known {
     unsafe fn is_of(&self, values: &[u64]) -> bool {
         let mut at = 0;
         values[2..].chunks_exact(2).all(|text| {
-            let text = unsafe { &*text.as_ptr().cast::<Text>() };
+            let text = unsafe { &*text.as_ptr().cast::<Bytes>() };
             let start = at + size_of::<u32>();
             at = start + text.len();
             !text.has_address() || self.key[start..at] == *unsafe { text.bytes() }
@@ -274,7 +274,7 @@ impl PatternBuffers {
     fn key_of(&mut self, values: &[u64]) -> &[u8] {
         self.key.clear();
         for text in values[2..].chunks_exact(2) {
-            let text = unsafe { (*text.as_ptr().cast::<Text>()).bytes() };
+            let text = unsafe { (*text.as_ptr().cast::<Bytes>()).bytes() };
             self.key.extend((text.len() as u32).to_le_bytes());
             self.key.extend(text);
         }
@@ -346,7 +346,7 @@ mod tests {
                     texts.into_iter().map(|text| [text.as_bytes(), &[b'a'; TEXT_SLACK]].concat()).collect()
                 }).collect();
                 let bytes = |text: &Vec<u8>| text[..text.len() - TEXT_SLACK].to_vec();
-                let mut values: Vec<u64> = rows.iter().flatten().flat_map(|text| { let text = Text::new(&text[..text.len() - TEXT_SLACK]); [text.first, text.rest] }).collect();
+                let mut values: Vec<u64> = rows.iter().flatten().flat_map(|text| { let text = Bytes::new(&text[..text.len() - TEXT_SLACK]); [text.first, text.rest] }).collect();
                 values.extend([7; TEXT_SLACK / 8]);
                 let valid: Vec<u64> = (0..rows.len().div_ceil(64)).map(|_| if random.below(2) == 0 { u64::MAX } else { !(1 << random.below(64)) }).collect();
                 let mut results = vec![0u64; 2 * rows.len() + 2];
@@ -374,7 +374,7 @@ mod tests {
                     }
                     let same = same.unwrap_or_else(|error| panic!("{context} should fail: {error}"));
                     if regex.ty().is_text() {
-                        let result = unsafe { *results.as_ptr().cast::<Text>().add(row) };
+                        let result = unsafe { *results.as_ptr().cast::<Bytes>().add(row) };
                         assert_eq!(String::from_utf8_lossy(unsafe { result.bytes() }), String::from_utf8_lossy(&same.apply_text(&texts[0])), "{context}");
                     } else {
                         let result = unsafe { *results.as_ptr().cast::<i32>().add(row) };
@@ -398,7 +398,7 @@ mod tests {
         for batch in 0..20u64 {
             let numbers: Vec<u64> = (0..1000).map(|row| if row % 2 == 0 { row % 10 } else { batch * 1000 + row }).collect();
             let mut values: Vec<u64> = numbers.iter().flat_map(|number| {
-                let (text, pattern) = (Text::new(format!("a{}", number / 2 * 2).as_bytes()), Text::new(format!("^a{number}$").as_bytes()));
+                let (text, pattern) = (Bytes::new(format!("a{}", number / 2 * 2).as_bytes()), Bytes::new(format!("^a{number}$").as_bytes()));
                 [text.first, text.rest, pattern.first, pattern.rest]
             }).collect();
             values.extend([0; TEXT_SLACK / 8]);

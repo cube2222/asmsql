@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** sorts on disk (step 13). `SUMMARIZE` and `UNPIVOT` for very many text columns. A few [small fixes](workdocs/small-fixes.md). **Then nobody builds anything for a moment,** and everything gets renamed (steps 5 and 14). After that, the crate for the interface. [Joins on disk](workdocs/spilling.md) go on next to it.
+**Running now:** the crate for the interface of extensions (step 14). Next to it: the protocol of [PostgreSQL](workdocs/postgresql.md), which doesn't need the interface, [joins on disk](workdocs/spilling.md), and [small fixes](workdocs/small-fixes.md), of which `skewness` is the first.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -52,7 +52,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
-5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `0996ebf5` (constants in registers), `72664cac` (casting text to decimals) and `d940a126` (conditions with text functions over several tables).
+5. **`Text` is `Bytes` now,** the 16 bytes for a string, a list or JSON. The tests for three older fixes are a part of step 4: `0996ebf5` (constants in registers), `72664cac` (casting text to decimals) and `d940a126` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. These points are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
    - Does counting the reader's memory cost speed? Compare with `427fb42f`, mainly for texts, many columns, very short queries, zstd and lists.
@@ -96,7 +96,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
     1. **[A design for the interface](workdocs/extensions.md)** is written, and Kuba agreed to it on 2026-12-30. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
-    2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. The program `sqlasm` becomes `asmsql` at the same time, everywhere in the code, the scripts and the docs.
+    2. **Everything has its new name:** `Text` is `Bytes`, because that becomes a part of the interface, and the program is `asmsql` everywhere in the code, the scripts and the docs.
     3. **Move Parquet, CSV and JSON behind the interface.** Today, `Table` in `runtime/src/lib.rs` is an enum that 20 files know about. This has to come after step 12, which changes the same code.
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
     5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts.
@@ -151,7 +151,7 @@ crates/runtime/        everything around generated code: files, threads, memory
   tests/broken/          broken Parquet files
 
 crates/random/         random numbers for the tests of all crates, which `RANDOM_SEED` changes
-crates/cli/            the `sqlasm` tool, and the benchmarks in `benches/`
+crates/cli/            the `asmsql` tool, and the benchmarks in `benches/`
 scripts/               tests, benchmarks, comparing engines and versions, and setting up a machine
 docs/                  see AGENTS.md. How to test, measure and set up a machine is in `development.md`
 local/                 data, tools and experiments, not checked in

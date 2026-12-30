@@ -20,7 +20,7 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Best, Bounds, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, Text, TextNumbers, TextRange, float_order};
+use compiler::{Best, Bounds, Bytes, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, TextNumbers, TextRange, float_order};
 use std::{collections::BTreeSet, ptr::null, sync::Arc};
 
 pub struct StoredTable<'a> {
@@ -106,7 +106,7 @@ fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues>
     if key.texts.contains(&at) {
         // The strings stay for as long as the table.
         let bytes = |key: &[i64]| -> Arc<[u8]> {
-            let text = Text { first: key[at] as u64, rest: key[at + 1] as u64 };
+            let text = Bytes { first: key[at] as u64, rest: key[at + 1] as u64 };
             unsafe { text.bytes() }.into()
         };
         if !are_few {
@@ -114,7 +114,7 @@ fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues>
         }
         let (min, max) = (keys().map(bytes).min()?, keys().map(bytes).max()?);
         // Unlike numbers, they can be long.
-        let len: usize = keys().map(|key| Text { first: key[at] as u64, rest: 0 }.len()).sum();
+        let len: usize = keys().map(|key| Bytes { first: key[at] as u64, rest: 0 }.len()).sum();
         let all = (len <= LONGEST_KEYS).then(|| keys().map(bytes).collect::<BTreeSet<_>>().into_iter().collect());
         return Some(KeyValues::Texts { range: TextRange { from: Some(End::new(&min, true)), to: Some(End::new(&max, true)) }, all });
     }

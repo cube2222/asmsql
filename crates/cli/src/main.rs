@@ -1,9 +1,9 @@
 //! Runs queries over files:
 //!
 //! ```sh
-//! sqlasm "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
-//! sqlasm "COPY (SELECT a, sum(v) AS total FROM 'ints.parquet' GROUP BY a) TO 'totals.csv'"
-//! sqlasm "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
+//! asmsql "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
+//! asmsql "COPY (SELECT a, sum(v) AS total FROM 'ints.parquet' GROUP BY a) TO 'totals.csv'"
+//! asmsql "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
 use runtime::{Cancel, Engine, Folder, GroupsFirst, Optimization, Options, QueryResult, SkipOptions, Zone, allow_many_files, clean_up_at_signals, use_large_regions};

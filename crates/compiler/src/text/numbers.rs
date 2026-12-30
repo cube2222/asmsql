@@ -11,7 +11,7 @@
 //!   example.
 //! - **Otherwise,** all different ones are sorted, and a binary search finds the place.
 
-use super::{SIGN, TEXT_SLACK, Text, TextVars, compare_texts, length, prefix};
+use super::{Bytes, SIGN, TEXT_SLACK, TextVars, compare_texts, length, prefix};
 use crate::Bounds;
 use backend::{B16, BitRange, Builder, Cond, H8, Mask, P, S4, Val, Var, X};
 use std::{
@@ -142,7 +142,7 @@ pub enum TextNumbers {
     Calculated { places: Box<[[i64; SYMBOLS]]>, blocks: Option<Vec<ByteBlock>>, largest: i64 },
     /// All different ones in order: their first 8 bytes as numbers with the same order, the texts, and all bytes of these, with room to read after them. If the first 8 bytes of two
     /// texts are different, nothing else has to be loaded.
-    Sorted { starts: Vec<u64>, texts: Vec<Text>, _bytes: Vec<u8> },
+    Sorted { starts: Vec<u64>, texts: Vec<Bytes>, _bytes: Vec<u8> },
 }
 
 // The addresses are those of its own bytes, which never change.
@@ -156,7 +156,7 @@ impl TextNumbers {
         let mut own = |text: &&[u8]| {
             let start = bytes.len();
             bytes.extend_from_slice(text);
-            Text::new(&bytes[start..])
+            Bytes::new(&bytes[start..])
         };
         let (starts, texts) = (texts.iter().map(|text| start_of(text)).collect(), texts.iter().map(&mut own).collect());
         bytes.resize(bytes.len() + TEXT_SLACK, 0);
@@ -165,7 +165,7 @@ impl TextNumbers {
 
     /// How many bytes [`Self::sorted`] needs.
     pub fn size_of_sorted(texts: &[&[u8]]) -> usize {
-        texts.iter().map(|text| text.len() + size_of::<(u64, Text)>()).sum::<usize>() + TEXT_SLACK
+        texts.iter().map(|text| text.len() + size_of::<(u64, Bytes)>()).sum::<usize>() + TEXT_SLACK
     }
 
     pub fn bounds(&self) -> Bounds {
@@ -319,7 +319,7 @@ pub fn start_of(text: &[u8]) -> u64 {
     u64::from_be_bytes(from_fn(|at| text.get(at).copied().unwrap_or(0)))
 }
 
-fn search(f: &mut Builder, text: TextVars, starts: &[u64], texts: &[Text]) -> Val<X> {
+fn search(f: &mut Builder, text: TextVars, starts: &[u64], texts: &[Bytes]) -> Val<X> {
     let own = prefix(f, text.first, text.rest, 64);
     // That one has the order of numbers with a sign.
     let sign = f.constant::<X>(SIGN);

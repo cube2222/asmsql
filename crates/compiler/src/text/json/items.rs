@@ -13,7 +13,7 @@
 
 use super::{Form, Found, JsonFunction, MISSING, Shape, Step, find::{Node, Texts}, parse::{first_value, value_at}};
 use crate::{
-    Expr, ExprKind, Text, TextFunction, TextWork,
+    Bytes, Expr, ExprKind, TextFunction, TextWork,
     text::{TextVars, length, parse, text_at},
 };
 use backend::{Builder, Cond, Function, P, Val, Var, X};
@@ -80,7 +80,7 @@ impl JsonArray {
 #[derive(Clone, Copy, Debug)]
 pub struct ItemsState {
     /// The JSON of each row. It must be possible to read [`TEXT_SLACK`](crate::TEXT_SLACK) bytes after the last one.
-    pub texts: *const Text,
+    pub texts: *const Bytes,
     pub rows: usize,
     /// The next row, and where the next value of its array starts. That's null if nobody has looked at it yet.
     pub row: usize,
@@ -90,9 +90,9 @@ pub struct ItemsState {
     /// The row that each value is from.
     pub parents: *mut u32,
     /// The values, or those that were found. If one is null, but should be text, it's [`MISSING`], and `has_nulls` isn't 0.
-    pub items: *mut Text,
+    pub items: *mut Bytes,
     /// For each value, the results of all functions.
-    pub records: *mut Text,
+    pub records: *mut Bytes,
     pub has_nulls: u64,
     /// Where new strings go.
     pub work: TextWork,
@@ -119,7 +119,7 @@ impl Output {
         f.set(self.parents, after);
         if let Some([first, rest]) = item {
             f.stp_x(first, rest, self.items, 0);
-            let after = f.add_p_imm(self.items, size_of::<Text>());
+            let after = f.add_p_imm(self.items, size_of::<Bytes>());
             f.set(self.items, after);
         }
         let fewer = f.sub_x_imm(self.room, 1);
@@ -188,7 +188,7 @@ pub fn kernel(items: &JsonItems) -> Function {
 
     f.place(next_row);
     f.branch_x(output.row, Cond::AboveEq, rows, done);
-    let place = f.add_p_scaled(texts, output.row, size_of::<Text>().ilog2() as usize);
+    let place = f.add_p_scaled(texts, output.row, size_of::<Bytes>().ilog2() as usize);
     let place = f.variable(place);
     let (first_number, rest) = f.ldp_x(place, 0);
     let (first_number, rest) = (f.variable(first_number), f.variable(rest));
@@ -236,7 +236,7 @@ pub fn kernel(items: &JsonItems) -> Function {
                 start_value(texts);
                 // Without any results so far.
                 let (zero, nowhere) = (texts.f.constant::<X>(0), texts.f.constant::<X>(MISSING));
-                (0..count).for_each(|number| texts.f.stp_x(zero, nowhere, records, number * size_of::<Text>()));
+                (0..count).for_each(|number| texts.f.stp_x(zero, nowhere, records, number * size_of::<Bytes>()));
             };
             let at_end = |texts: &mut Texts| {
                 let f = &mut texts.f;
@@ -246,7 +246,7 @@ pub fn kernel(items: &JsonItems) -> Function {
                 });
                 output.add(f, item);
                 if count > 0 {
-                    let after = f.add_bytes(records, count * size_of::<Text>());
+                    let after = f.add_bytes(records, count * size_of::<Bytes>());
                     f.set(records, after);
                 }
             };
@@ -333,16 +333,16 @@ unsafe fn do_unusual(items: &JsonItems, fails: bool, state: &mut ItemsState) -> 
         let item = match items {
             JsonItems::All { functions, with_items } => {
                 for (number, function) in functions.iter().enumerate() {
-                    function.find_unusual(&Text::new(value), unsafe { state.records.add(number) }, &mut state.work);
+                    function.find_unusual(&Bytes::new(value), unsafe { state.records.add(number) }, &mut state.work);
                 }
                 has_row = true;
-                with_items.then(|| Text::new(value))
+                with_items.then(|| Bytes::new(value))
             }
             JsonItems::Found { keys, form } => value_at(value, keys).map(|found| {
                 has_row = true;
                 state.has_nulls |= (*form == Form::Text && found == b"null") as u64;
-                let mut result = Text::default();
-                (JsonFunction { path: [].into(), form: *form }).find_unusual(&Text::new(found), &mut result, &mut state.work);
+                let mut result = Bytes::default();
+                (JsonFunction { path: [].into(), form: *form }).find_unusual(&Bytes::new(found), &mut result, &mut state.work);
                 result
             }),
         };

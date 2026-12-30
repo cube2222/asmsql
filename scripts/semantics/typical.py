@@ -9,7 +9,7 @@ script finds out what the others return, and with `--write`, it stores the resul
 To add queries, write them into one of the files, with a line that only has a `;` between two of them, and run this with `--write`. A result is only stored if PostgreSQL or DuckDB returns the same.
 If we differ from both on purpose, a line before the query has to say why: `-- Differs: averages of decimals are floats`. `--all` also shows what's the same everywhere.
 
-PostgreSQL has to run already, see local/tools/postgres/run.sh. The engine is target/debug/sqlasm, or whatever SQLASM says.
+PostgreSQL has to run already, see local/tools/postgres/run.sh. The engine is target/debug/asmsql, or whatever SQLASM says.
 """
 import collections, functools, json, pathlib, re, sys
 from concurrent.futures import ThreadPoolExecutor

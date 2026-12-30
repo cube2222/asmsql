@@ -41,7 +41,7 @@ const FLOATS: [f64; 11] = [
 ];
 
 /// Strings that are often the same in many places, or have the same length. Each one is only there once.
-static TEXTS: LazyLock<(Vec<u8>, Vec<Text>)> = LazyLock::new(|| {
+static TEXTS: LazyLock<(Vec<u8>, Vec<Bytes>)> = LazyLock::new(|| {
     let long = b"0123456789abcdefghijklmnopqrstuvwxyz".repeat(4);
     let mut all: Vec<Vec<u8>> = [&b""[..], b"\0", b"a", b"b", b"ab", b"exactly 12 b", b"exactly 12 c"].map(<[u8]>::to_vec).to_vec();
     for len in [13, 16, 17, 31, 32, 33, 64, 65, 100] {
@@ -71,7 +71,7 @@ static TEXTS: LazyLock<(Vec<u8>, Vec<Text>)> = LazyLock::new(|| {
     let mut at = 0;
     let texts = all.iter().map(|text| {
         at += text.len();
-        Text::new(&bytes[at - text.len()..at])
+        Bytes::new(&bytes[at - text.len()..at])
     });
     let texts = texts.collect();
     (bytes, texts)
@@ -86,18 +86,18 @@ fn text_functions() -> Vec<TextFunction> {
 static ERROR: [u8; 9] = *b"\x05\0\0\0wrong";
 
 /// The two numbers of a text.
-fn numbers(text: Text) -> [i64; 2] {
+fn numbers(text: Bytes) -> [i64; 2] {
     [text.first as i64, text.rest as i64]
 }
 
-fn text(numbers: &[i64]) -> Text {
-    Text { first: numbers[0] as u64, rest: numbers[1] as u64 }
+fn text(numbers: &[i64]) -> Bytes {
+    Bytes { first: numbers[0] as u64, rest: numbers[1] as u64 }
 }
 
 /// The same text in `TEXTS`, or among those that were put together from these, wherever it is now.
 fn found(text: &[i64]) -> [i64; 2] {
     let bytes = unsafe { self::text(text).bytes().to_vec() };
-    TEXTS.1.iter().find(|text| unsafe { text.bytes() } == bytes).map_or_else(|| numbers(Text::new(OTHERS.of(&bytes, bytes.len()))), |text| numbers(*text))
+    TEXTS.1.iter().find(|text| unsafe { text.bytes() } == bytes).map_or_else(|| numbers(Bytes::new(OTHERS.of(&bytes, bytes.len()))), |text| numbers(*text))
 }
 
 /// Bytes that stay where they are, each of them once.
@@ -137,7 +137,7 @@ fn sorted_texts(part: &[i64]) -> Option<Vec<u8>> {
 /// Groups that are complete have a single text instead of pieces.
 fn with_whole_texts(mut group: Vec<i64>, layout: &Layout) -> Vec<i64> {
     for at in (0..group.len()).filter(|at| layout.fields[*at].merge == Merge::Pieces) {
-        let text = sorted_texts(&group[at..]).map(|texts| found(&numbers(Text::new(OTHERS.of(&texts, texts.len() - SEPARATOR.len())))));
+        let text = sorted_texts(&group[at..]).map(|texts| found(&numbers(Bytes::new(OTHERS.of(&texts, texts.len() - SEPARATOR.len())))));
         group[at..at + 3].copy_from_slice(&text.map_or([0; 3], |[first, rest]| [first, rest, 1]));
     }
     group
@@ -781,7 +781,7 @@ impl Data {
             let mut value = rows.get(i).copied().flatten().unwrap_or(any);
             if is_text && rows.get(i).is_some_and(|row| row.is_some()) {
                 let len = text(&value).len();
-                value = numbers(Text::new(&texts[at..at + len]));
+                value = numbers(Bytes::new(&texts[at..at + len]));
                 at += len;
             }
             values.extend(&value.map(i64::to_le_bytes).concat()[..ty.width()]);
@@ -795,7 +795,7 @@ impl Data {
 }
 
 /// What the function of a column is about. That can be the result of another function, which is a column as well.
-fn argument(columns: &[PipelineColumn], texts: &[Vec<Text>], c: &PipelineColumn, row: usize) -> Vec<u8> {
+fn argument(columns: &[PipelineColumn], texts: &[Vec<Bytes>], c: &PipelineColumn, row: usize) -> Vec<u8> {
     let Some(of) = c.of else { return unsafe { texts[c.number][row].bytes() }.to_vec() };
     columns[of].function.as_ref().unwrap().apply_text(&argument(columns, texts, &columns[of], row))
 }
@@ -818,7 +818,7 @@ impl Batch {
             (0..rows).map(|_| random.below(100) < percent).collect()
         }).collect();
         let few = 1 + random.below(TEXTS.1.len());
-        let texts: Vec<Vec<Text>> = schema.facts.columns.iter().map(|_| (0..rows).map(|_| random.pick(&TEXTS.1[..few])).collect()).collect();
+        let texts: Vec<Vec<Bytes>> = schema.facts.columns.iter().map(|_| (0..rows).map(|_| random.pick(&TEXTS.1[..few])).collect()).collect();
         let errors = random.pick(&[0, 0, 0, 5]);
         let column = |c: &PipelineColumn| {
             let column = &schema.facts.columns[c.number];
@@ -1144,7 +1144,7 @@ fn texts_in_groups() {
 
         let text = |random: &mut Random| {
             let i = random.below(texts.len());
-            let Text { first, rest } = Text::new(&memory[i][..texts[i].len()]);
+            let Bytes { first, rest } = Bytes::new(&memory[i][..texts[i].len()]);
             [first as i64, rest as i64]
         };
         let group = |random: &mut Random| {
@@ -1406,7 +1406,7 @@ fn check_rows(
         // Sometimes, the first string isn't known, and nothing after it.
         let is_known = order.texts.is_empty() || random.chance(70);
         for text in &order.texts {
-            let string = if is_known { [end[text.at] as u64, end[text.at + 1] as u64] } else { [Text::UNKNOWN.first, 0] };
+            let string = if is_known { [end[text.at] as u64, end[text.at + 1] as u64] } else { [Bytes::UNKNOWN.first, 0] };
             bound.as_mut().unwrap().extend(string);
         }
         if let Some(bound) = bound {
@@ -1696,7 +1696,7 @@ fn cut(rows: usize, random: &mut Random) -> Vec<Range<usize>> {
 fn of_values<'a>(of: &OfFrame, records: impl Iterator<Item = &'a [i64]>) -> Vec<i64> {
     let OfFrame::Ranked(ranks) = of else {
         let bytes = |record: &[i64]| match record {
-            [first, rest, _] => unsafe { Text { first: *first as u64, rest: *rest as u64 }.bytes().to_vec() },
+            [first, rest, _] => unsafe { Bytes { first: *first as u64, rest: *rest as u64 }.bytes().to_vec() },
             _ => record[0].to_le_bytes().to_vec(),
         };
         return vec![records.map(bytes).collect::<BTreeSet<Vec<u8>>>().len() as i64];
@@ -2133,7 +2133,7 @@ struct Memory {
     output: Vec<i64>,
     bound: Vec<u64>,
     new_texts: Vec<NewText>,
-    better_texts: Vec<*mut Text>,
+    better_texts: Vec<*mut Bytes>,
     text_rooms: Vec<TextRoom>,
     /// What the rooms point to.
     copies: Vec<Vec<u8>>,
@@ -2251,7 +2251,7 @@ impl Memory {
         for text in self.new_texts[..new].iter().map(|new| new.text).chain(self.better_texts[..better].iter().copied()) {
             let text = unsafe { &mut *text };
             self.more_copies.push([unsafe { text.bytes() }, &[0xef; TEXT_SLACK]].concat());
-            *text = Text::new(&self.more_copies.last().unwrap()[..text.len()]);
+            *text = Bytes::new(&self.more_copies.last().unwrap()[..text.len()]);
         }
     }
 

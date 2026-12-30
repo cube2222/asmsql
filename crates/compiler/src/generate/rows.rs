@@ -8,7 +8,7 @@ use super::{
     texts::{self, NewTexts},
 };
 use crate::{
-    Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, NumberForm, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
+    Arithmetic, BestText, Bounds, Bytes, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, NumberForm, Pipeline, Step, TextPart, TextVars, Type, Value, compare_texts,
     WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, chance::emit_random_bits, sketch::emit_add, GroupHashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, mem::offset_of};
@@ -1146,7 +1146,7 @@ impl Generator<'_> {
         let [first, rest] = writer.finish(present);
         let (f, output) = (&mut *self.f, self.output.unwrap());
         f.stp_x(first, rest, output, 0);
-        advance(f, output, size_of::<Text>());
+        advance(f, output, size_of::<Bytes>());
         if let Some(present) = present {
             self.write_valid(present.fixed());
         }
@@ -1658,7 +1658,7 @@ impl Generator<'_> {
         }
         if let Some(end) = self.better_texts {
             let (list, count) = (offset_of!(GroupState, better_texts), offset_of!(GroupState, better_text_count));
-            texts::store_count(self.f, self.state, end, list, count, size_of::<*mut Text>());
+            texts::store_count(self.f, self.state, end, list, count, size_of::<*mut Bytes>());
         }
         if let Some(output) = self.output {
             self.f.str_p(output, self.state, offset_of!(GroupState, output));

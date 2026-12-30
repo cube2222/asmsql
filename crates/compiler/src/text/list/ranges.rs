@@ -7,7 +7,7 @@
 //! An empty list and one that's null have a place among the values as well, with a [level](crate::levels) that says so.
 
 use super::{END_WIDTH, START, TextVars, entry_width, look::{add_entries, first_byte}, make::{finish, header}};
-use crate::{ColumnType, Text, Type, text::{NEW_TEXT_SLACK, new::NewString}};
+use crate::{Bytes, ColumnType, Type, text::{NEW_TEXT_SLACK, new::NewString}};
 use backend::{BitRange, Builder, Cond, D2, Function, Mask, P, Q, S4, Val, Var, X};
 use std::{array::from_fn, mem::offset_of};
 
@@ -34,7 +34,7 @@ pub struct RangesState {
     pub present: usize,
     pub filled: usize,
     /// Where the lists go that aren't null, and the levels of all of them.
-    pub lists: *mut Text,
+    pub lists: *mut Bytes,
     pub list_levels: *mut u8,
     /// Memory for them, see [`ranges_size`].
     pub strings: *mut u8,
@@ -91,7 +91,7 @@ pub fn ranges(kind: RangesKind) -> Function {
         }
     };
     f.stp_x(numbers[0], numbers[1], lists, 0);
-    let after = f.add_p_imm(lists, size_of::<Text>());
+    let after = f.add_p_imm(lists, size_of::<Bytes>());
     let after = f.select_p(level, Cond::AboveEq, present, after, lists.fixed());
     f.set(lists, after);
     for (pointer, by) in [(from, 4), (to, 4), (list_levels, 1)] {
@@ -105,7 +105,7 @@ pub fn ranges(kind: RangesKind) -> Function {
     f.place(done);
     let first = f.ldr_p(state, offset_of!(RangesState, lists));
     let bytes = f.distance(lists, first);
-    let written = f.lsr_x(bytes, size_of::<Text>().ilog2() as usize);
+    let written = f.lsr_x(bytes, size_of::<Bytes>().ilog2() as usize);
     f.ret(written);
     builder.finish()
 }
@@ -248,7 +248,7 @@ fn copy_bits(f: &mut Builder, valid: Var<P>, start: Var<X>, count: Var<X>, strin
 fn copy_texts(f: &mut Builder, values: Var<P>, start: Var<X>, count: Var<X>, strings: Var<P>, first: Val<X>) -> Val<X> {
     let new = NewString::new(f, strings);
     new.skip(f, first);
-    let (from, entry, left) = (f.add_p_scaled(values, start, size_of::<Text>().ilog2() as usize), f.add_p_imm(strings, START), f.get(count));
+    let (from, entry, left) = (f.add_p_scaled(values, start, size_of::<Bytes>().ilog2() as usize), f.add_p_imm(strings, START), f.get(count));
     let (from, entry, left, done) = (f.variable(from), f.variable(entry), f.variable(left), f.label());
     f.branch_zero(left, done);
     let next = f.place_here();
@@ -257,7 +257,7 @@ fn copy_texts(f: &mut Builder, values: Var<P>, start: Var<X>, count: Var<X>, str
     new.append_text(f, text);
     let end = f.distance(new.end, strings);
     f.str_w(end, entry, 0);
-    for (pointer, by) in [(from, size_of::<Text>()), (entry, END_WIDTH)] {
+    for (pointer, by) in [(from, size_of::<Bytes>()), (entry, END_WIDTH)] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }

@@ -310,7 +310,7 @@ impl Drop for Part {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{broken::reading, decompress::tests::Folder, guard::{Side, protect_here}, schedule::BufferPool, storage::Bytes};
+    use crate::{broken::reading, decompress::tests::Folder, guard::{Side, protect_here}, schedule::BufferPool, storage::FileBytes};
     use std::{fs, process::Command, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
 
     /// Decompresses a file with several threads, and maybe with memory that can't be accessed on one side of all buffers. Some pieces can have a start that was found, but is wrong. Also returns
@@ -318,7 +318,7 @@ mod tests {
     fn run(file: &[u8], piece: usize, threads: usize, most: usize, has_wrong: bool, guard: Option<Side>, random: &mut u64) -> (Result<Vec<u8>, String>, usize) {
         let mut next = |below: u64| random::next(random) % below;
         let pool = Arc::new(BufferPool::default());
-        let pieces: Vec<Arc<Fetched>> = file.chunks(piece).map(|bytes| Arc::new(Fetched::new(Bytes::Buffer(bytes.to_vec(), bytes.len()), pool.clone(), None))).collect();
+        let pieces: Vec<Arc<Fetched>> = file.chunks(piece).map(|bytes| Arc::new(Fetched::new(FileBytes::Buffer(bytes.to_vec(), bytes.len()), pool.clone(), None))).collect();
         let links = Links::new(threads as f64);
         let parts: Vec<Mutex<Option<Part>>> = pieces.iter().enumerate().map(|(number, own)| {
             let first = (piece * number) as u64;

@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Kernel, Pool};
 use compiler::{
-    DAY, IntervalKind, RowFunction, Text, TextFn, TextFunction, TextWork, Type,
+    Bytes, DAY, IntervalKind, RowFunction, TextFn, TextFunction, TextWork, Type,
     intervals::{IntervalPart, MONTH, is_cut, length_of, simple_pack, simple_pack_large, unpacked},
     write_interval,
 };
@@ -177,7 +177,7 @@ fn usual_texts_have_a_kernel() {
     for _ in 0..5000 {
         let text = written(true, &mut random);
         let views = Views::new(&[text.clone().into_bytes()], &mut Random(1));
-        let (mut result, mut memory) = (Text::default(), [0u8; 128]);
+        let (mut result, mut memory) = (Bytes::default(), [0u8; 128]);
         let mut work = TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
         let left = unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), 1, (&raw mut result).cast(), &mut work) };
         assert_eq!(left, 0, "{text}");

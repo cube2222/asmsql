@@ -41,7 +41,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         (name, [value, from, to]) if name.trim_matches('"') == PART_OF_TEXT => {
             text(expr, value, scope).and_then(|value| Ok(Expr::of_row(RowFunction::Part, vec![value, whole_number(expr, from, scope)?, whole_number(expr, to, scope)?])))
         }
-        ("version", []) => Ok(Expr::text(concat!("sqlasm ", env!("CARGO_PKG_VERSION")).as_bytes())),
+        ("version", []) => Ok(Expr::text(concat!("asmsql ", env!("CARGO_PKG_VERSION")).as_bytes())),
         ("chr", [number]) => whole_number(expr, number, scope).and_then(character),
         ("translate", [value, from, to]) => translated(expr, [value, from, to], scope),
         ("overlay", [value, new, start, len @ ..]) if len.len() <= 1 => overlaid(expr, [value, new, start], len.first(), scope),

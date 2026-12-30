@@ -1,7 +1,7 @@
 //! Compares the kernels that convert the fields of JSON and CSV files with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{ConvertFn, Converter, Fields, LINES_SLACK, Text, Type, Zone, ends, parse_value};
+use compiler::{Bytes, ConvertFn, Converter, Fields, LINES_SLACK, Type, Zone, ends, parse_value};
 use std::{ops::Range, ptr::null};
 
 struct Random(u64);
@@ -335,9 +335,9 @@ fn texts() {
             let expected = usual_text(field);
             assert_eq!(expected.is_none(), unusual.contains(&(row as u32)), "{:?}", String::from_utf8_lossy(field));
             if let Some(expected) = expected {
-                let text = unsafe { *values.as_ptr().cast::<Text>().add(row) };
+                let text = unsafe { *values.as_ptr().cast::<Bytes>().add(row) };
                 assert_eq!(unsafe { text.bytes() }, expected, "{:?}", String::from_utf8_lossy(field));
-                assert!(text.has_address() || text == Text::new(expected), "zeros have to come after short strings");
+                assert!(text.has_address() || text == Bytes::new(expected), "zeros have to come after short strings");
             }
         }
     }

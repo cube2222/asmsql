@@ -89,7 +89,7 @@ fn texts(row: usize) -> [String; 2] {
 
 fn rows(from: usize, count: usize, texts_of_rows: &[[String; 2]]) -> Vec<u64> {
     let row = |number: usize| {
-        let [a, b] = texts_of_rows[number - from].each_ref().map(|text| Text::new(text.as_bytes()));
+        let [a, b] = texts_of_rows[number - from].each_ref().map(|text| Bytes::new(text.as_bytes()));
         [number as u64, a.first, a.rest, b.first, b.rest]
     };
     (from..from + count).flat_map(row).collect()
@@ -108,7 +108,7 @@ fn write<'a>(spill: &Spill<'a>, memory: &'a QueryMemory, from: usize, count: usi
 fn check(loaded: &Rows, from: usize, count: usize) {
     assert_eq!(loaded.bytes, count * ROW * 8);
     for (number, row) in (from..).zip(loaded.memory[..loaded.bytes / 8].chunks(ROW)) {
-        let texts_of_row = [1, 3].map(|at| unsafe { String::from_utf8(Text { first: row[at], rest: row[at + 1] }.bytes().to_vec()) }.unwrap());
+        let texts_of_row = [1, 3].map(|at| unsafe { String::from_utf8(Bytes { first: row[at], rest: row[at + 1] }.bytes().to_vec()) }.unwrap());
         assert_eq!((row[0], texts_of_row), (number as u64, texts(number)));
     }
 }

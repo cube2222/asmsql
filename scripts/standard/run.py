@@ -2,10 +2,10 @@
 """Runs ClickBench, TPC-H, TPC-DS and the Join Order Benchmark in four engines, each through its own command-line tool:
 
     scripts/standard/run.py --scale 100 --hits 100                         # everything
-    scripts/standard/run.py --scale 100 --hits 100 --only tpch,job --engines sqlasm,duckdb
+    scripts/standard/run.py --scale 100 --hits 100 --only tpch,job --engines asmsql,duckdb
     scripts/standard/run.py --scale 100 --hits 100 --check                 # compares results instead of measuring
 
-It needs the data from `scripts/standard/data.sh`, the engines in `local/tools/bin`, and `sqlasm` from `cargo build --release`.
+It needs the data from `scripts/standard/data.sh`, the engines in `local/tools/bin`, and `asmsql` from `cargo build --release`.
 
 Each query first runs once in a process of its own, with a time limit. Then a second process runs it again a few times, and the best and the median of these count, unless the first run took longer than a minute. All
 engines have the same limit of memory. Times go to a file with tabs, one line for each query and engine, and a query that's in there already isn't run again. So the
@@ -16,7 +16,7 @@ import argparse, csv, io, math, os, pathlib, re, signal, statistics, subprocess,
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN = ROOT / "local/tools/bin"
-ENGINES = ["sqlasm", "duckdb", "datafusion", "clickhouse"]
+ENGINES = ["asmsql", "duckdb", "datafusion", "clickhouse"]
 BENCHMARKS = ["clickbench", "tpch", "tpcds", "job"]
 UNITS = {"ns": 1e-6, "µs": 1e-3, "ms": 1.0, "s": 1000.0}
 
@@ -77,9 +77,9 @@ def command(engine, tables, sql, runs, show):
     words = set(re.findall(r"\w+", sql))
     used = {name: file for name, file in tables.items() if name in words}
     repeated = f"{sql};\n" * runs
-    if engine == "sqlasm":
+    if engine == "asmsql":
         views = "".join(f"CREATE VIEW {name} AS SELECT * FROM '{file}'; " for name, file in used.items())
-        return [str(ROOT / "target/release/sqlasm"), "--timing", views + repeated.rstrip(";\n")], ""
+        return [str(ROOT / "target/release/asmsql"), "--timing", views + repeated.rstrip(";\n")], ""
     if engine == "duckdb":
         views = "".join(f"CREATE VIEW {name} AS SELECT * FROM '{file}';\n" for name, file in used.items())
         mode = ".mode csv\n.nullvalue NULL\n" if show else ".mode trash\n"
@@ -100,7 +100,7 @@ def command(engine, tables, sql, runs, show):
 
 def times(engine, out, err, runs):
     """The milliseconds of each run, or none if there aren't enough."""
-    if engine == "sqlasm":
+    if engine == "asmsql":
         found = [float(number) * UNITS[unit] for number, unit in re.findall(r"^([\d.]+)(ns|µs|ms|s) in total", err, re.M)]
     elif engine == "duckdb":
         found = [float(seconds) * 1000 for seconds in re.findall(r"Run Time \(s\): real ([\d.]+)", out)]
@@ -165,7 +165,7 @@ def measure(engine, tables, sql, limit, cores):
 
 def rows(engine, text):
     """The rows of a result, sorted, with numbers that can be compared."""
-    if engine == "sqlasm":
+    if engine == "asmsql":
         lines = [line.split("\t") for line in text.rstrip("\n").split("\n")]
     else:
         kept = [line for line in text.splitlines(keepends=True) if not re.match(r"Run Time|Elapsed |\d+ row\(s\) |DataFusion CLI|\\q$", line)]

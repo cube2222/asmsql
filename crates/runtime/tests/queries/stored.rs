@@ -15,7 +15,7 @@ use std::{
 static VERSION: LazyLock<String> = LazyLock::new(|| String::from_utf8(Command::new("duckdb").args(["-no-agent", "--version"]).output().unwrap().stdout).unwrap());
 
 fn folder() -> PathBuf {
-    let folder = std::env::temp_dir().join("sqlasm-duckdb-results");
+    let folder = std::env::temp_dir().join("asmsql-duckdb-results");
     fs::create_dir_all(&folder).unwrap();
     folder
 }

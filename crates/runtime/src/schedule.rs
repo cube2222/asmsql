@@ -7,7 +7,7 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record, storage::{Bytes, Storage}};
+use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record, storage::{FileBytes, Storage}};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, select};
 use futures_util::{Stream, StreamExt};
 use std::{
@@ -313,14 +313,14 @@ pub struct Fetch {
 /// The bytes of a morsel. When it's dropped, its memory goes back to the budget.
 pub struct Fetched {
     /// One for each range. The padding after them is readable, but not included.
-    pub ranges: Vec<Bytes>,
+    pub ranges: Vec<FileBytes>,
     pool: Arc<BufferPool>,
     _reservation: Option<Reservation>,
 }
 
 impl Fetched {
     /// Bytes that don't come right from a file.
-    pub fn new(bytes: Bytes, pool: Arc<BufferPool>, _reservation: Option<Reservation>) -> Fetched {
+    pub fn new(bytes: FileBytes, pool: Arc<BufferPool>, _reservation: Option<Reservation>) -> Fetched {
         Fetched { ranges: vec![bytes], pool, _reservation }
     }
 
@@ -337,7 +337,7 @@ impl Fetched {
 
 impl Drop for Fetched {
     fn drop(&mut self) {
-        let buffers = self.ranges.drain(..).filter_map(|r| if let Bytes::Buffer(buffer, _) = r { Some(buffer) } else { None });
+        let buffers = self.ranges.drain(..).filter_map(|r| if let FileBytes::Buffer(buffer, _) = r { Some(buffer) } else { None });
         self.pool.0.lock().unwrap().extend(buffers);
     }
 }
@@ -400,7 +400,7 @@ impl Fetch {
 
     pub async fn run(self, pool: Arc<BufferPool>, reservation: Option<Reservation>) -> Result<Fetched> {
         let Fetch { file, ranges, padding, .. } = self;
-        let mut fetched: Vec<Option<Bytes>> = ranges.iter().map(|range| file.cached(range.clone(), padding)).collect();
+        let mut fetched: Vec<Option<FileBytes>> = ranges.iter().map(|range| file.cached(range.clone(), padding)).collect();
         let len = |range: &Range<u64>| (range.end - range.start) as usize;
         let missing = ranges.iter().zip(&fetched).filter(|(_, bytes)| bytes.is_none());
         let missing = missing.map(|(range, _)| (range.clone(), pool.take(len(range) + padding))).collect();
@@ -409,7 +409,7 @@ impl Fetch {
             *bytes = buffers.next().map(|mut buffer| {
                 // If a file is broken, some of the padding can end up in a result. That may not be what another file left there.
                 buffer[len(range)..].fill(0);
-                Bytes::Buffer(buffer, len(range))
+                FileBytes::Buffer(buffer, len(range))
             });
         }
         let ranges = fetched.into_iter().map(|bytes| bytes.expect("all ranges were read")).collect();
@@ -838,7 +838,7 @@ mod tests {
             let pool = Arc::new(BufferPool(Mutex::new(vec![vec![7; 200]])));
             let fetch = Fetch { number: 0, file: Arc::new(Ones), ranges: vec![10..20], padding: 64, least: vec![] };
             let fetched = fetch.run(pool, Some(Budget::new(UNIT, UNIT).reserve(1).await)).await.unwrap();
-            let Bytes::Buffer(buffer, 10) = &fetched.ranges[0] else { panic!("it was read") };
+            let FileBytes::Buffer(buffer, 10) = &fetched.ranges[0] else { panic!("it was read") };
             assert_eq!(buffer[..], [[1; 10].as_slice(), &[0; 64]].concat());
         });
     }

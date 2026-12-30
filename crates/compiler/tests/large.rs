@@ -3,7 +3,7 @@
 mod kernels;
 
 use backend::{Kernel, Pool};
-use compiler::{Arithmetic, RowFunction, Text, TextFn, TextFunction, TextWork, large::{LARGEST, LONGEST, LargeFunction, LargeKind, is_short, to_bytes}};
+use compiler::{Arithmetic, Bytes, RowFunction, TextFn, TextFunction, TextWork, large::{LARGEST, LONGEST, LargeFunction, LargeKind, is_short, to_bytes}};
 use kernels::{Random, Row, Views, applied, check_rows};
 use std::ptr::null_mut;
 
@@ -172,7 +172,7 @@ fn usual_texts_have_a_kernel() {
         let whole = if after > 8 { whole.min(8) } else { whole };
         let text = [&b"-"[..], &digits(whole), if after > 0 { b"." } else { b"" }, &digits(after)].concat();
         let views = Views::new(&[text.clone()], &mut Random(1));
-        let (mut result, mut memory) = (Text::default(), [0u8; LONGEST]);
+        let (mut result, mut memory) = (Bytes::default(), [0u8; LONGEST]);
         let mut work = TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
         let left = unsafe { kernel.function::<TextFn>()(views.views.as_ptr(), 1, (&raw mut result).cast(), &mut work) };
         assert_eq!(left, 0, "{}", String::from_utf8_lossy(&text));

@@ -18,7 +18,7 @@ use crate::{
     limit::{Buffer, ReadMemory},
     sink::BATCH,
 };
-use compiler::{ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, Text};
+use compiler::{Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK};
 use std::ptr::null;
 
 const _: () = assert!(TEXT_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
@@ -26,13 +26,13 @@ const _: () = assert!(TEXT_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
 /// Kernels work on this many values at once, so there has to be room for more than a batch. Functions of text can also read
 /// [`TEXT_SLACK`] bytes after the last string.
 const ROOM: usize = BATCH + ROWS_PER_STEP;
-const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Text>());
+const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Bytes>());
 
 /// Buffers for reading a column, which are reused for all morsels.
 #[derive(Default)]
 pub struct TextBuffers {
     dictionary_page: PageBuffer,
-    dictionary: Buffer<Text>,
+    dictionary: Buffer<Bytes>,
     wide: WideBuffers,
     /// The current page, if it was compressed.
     page: PageBuffer,
@@ -52,7 +52,7 @@ pub struct TextBuffers {
 pub struct LoadedBuffers {
     /// The values that aren't null: codes, unless a page has none. Then all of them are strings.
     codes: Vec<u32>,
-    texts: Vec<Text>,
+    texts: Vec<Bytes>,
     valid: Vec<u8>,
     outputs: Vec<OutputBuffers>,
 }
@@ -66,7 +66,7 @@ struct OutputBuffers {
     /// Which of the batch's values are needed, and what they are.
     positions: Vec<u32>,
     codes: Vec<u32>,
-    texts: Vec<Text>,
+    texts: Vec<Bytes>,
     values: Results,
     /// The same at their rows.
     expanded: Vec<u8>,
@@ -110,10 +110,10 @@ pub struct TextReader<'a> {
 /// The rows of the current batch, and what the query needs of them. The values can also be [lists](super::lists), which look like strings.
 pub struct Loaded<'a> {
     /// It always has at least one string, because kernels also look up some codes that aren't real.
-    dictionary: &'a mut Buffer<Text>,
+    dictionary: &'a mut Buffer<Bytes>,
     memory: &'a ReadMemory<'a>,
     codes: &'a mut Vec<u32>,
-    pub texts: &'a mut Vec<Text>,
+    pub texts: &'a mut Vec<Bytes>,
     pub valid: &'a mut Vec<u8>,
     /// How many rows were read, whether that's all of them, how many of them have a value, and whether these are codes.
     pub rows: usize,
@@ -146,15 +146,15 @@ pub fn outputs_of<'a>(kernels: &'a TextKernels<'a>, outputs: &[usize]) -> Vec<Wa
 }
 
 impl<'a> Loaded<'a> {
-    pub fn new(dictionary: &'a mut Buffer<Text>, buffers: &'a mut LoadedBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
+    pub fn new(dictionary: &'a mut Buffer<Bytes>, buffers: &'a mut LoadedBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
         let LoadedBuffers { codes, texts, valid, outputs: output_buffers } = buffers;
         codes.resize(ROOM, 0);
-        texts.resize(ROOM, Text::default());
+        texts.resize(ROOM, Bytes::default());
         valid.resize(BATCH / 8 + 8, 0);
         output_buffers.resize_with(outputs.len(), Default::default);
         // Those of another row group or file may not exist anymore.
         dictionary.clear();
-        dictionary.push(Text::default());
+        dictionary.push(Bytes::default());
         let output = |((function, of, ty), buffers): (Wanted<'a>, &'a mut OutputBuffers)| Output { function, of, ty, has_entries: false, calculated: 0, buffers };
         let outputs = outputs.into_iter().zip(output_buffers).map(output).collect();
         Loaded { dictionary, memory, codes, texts, valid, rows: 0, has_all: true, present: 0, has_codes: true, outputs }
@@ -295,11 +295,11 @@ impl<'a> TextReader<'a> {
         // Functions of text can read some more, and numbers are written in whole steps.
         self.loaded.dictionary.make_room(count + ROOM - BATCH, self.memory);
         if let Some(kind) = self.wide {
-            self.loaded.dictionary.resize(count.next_multiple_of(ROWS_PER_STEP), Text::default());
+            self.loaded.dictionary.resize(count.next_multiple_of(ROWS_PER_STEP), Bytes::default());
             WideNumbers::plain(kind, content).read(page.values, self.loaded.dictionary, &mut self.wide_buffers.dictionary, self.memory);
             return self.loaded.dictionary.truncate(count);
         }
-        self.loaded.dictionary.resize(count, Text::default());
+        self.loaded.dictionary.resize(count, Bytes::default());
         Strings::new(Encoding::Plain, content, self.strings, self.memory).read(&mut self.loaded.dictionary[..page.values], self.strings, self.memory);
     }
 
@@ -387,7 +387,7 @@ impl<'a> TextReader<'a> {
                     PageValues::Strings(strings) => strings.pick(count, positions, self.loaded.texts, self.strings, self.memory),
                     PageValues::Wide(numbers) => {
                         let StringBuffers { memory, texts, .. } = &mut *self.strings;
-                        texts.resize(ROOM, Text::default());
+                        texts.resize(ROOM, Bytes::default());
                         numbers.read(count, texts, memory, self.memory);
                         pick(ColumnType::Text, texts, positions, self.loaded.texts);
                     }
@@ -431,10 +431,10 @@ fn how(page: &Page) -> Opening {
 
 /// The values of a batch that aren't null.
 struct Source<'a> {
-    dictionary: &'a [Text],
+    dictionary: &'a [Bytes],
     /// If there are none, the values are in `texts`.
     codes: Option<&'a [u32]>,
-    texts: &'a [Text],
+    texts: &'a [Bytes],
     /// The ones that are needed, or `None` for all, and how many that is.
     needed: Option<&'a [u32]>,
     count: usize,
@@ -457,7 +457,7 @@ impl Source<'_> {
             }
         };
         let entries = is_entry.then(|| self.entries(outputs, number)).transpose()?;
-        let texts = of.filter(|_| !is_entry).map(|of| self.calculate(outputs, of)).transpose()?.map(|texts| texts.cast::<Text>());
+        let texts = of.filter(|_| !is_entry).map(|of| self.calculate(outputs, of)).transpose()?.map(|texts| texts.cast::<Bytes>());
         let Output { function, ty, buffers, .. } = &mut outputs[number];
         let OutputBuffers { codes: some_codes, texts: some_texts, values, .. } = &mut **buffers;
         let codes = self.codes.filter(|_| texts.is_none()).map(|codes| {
@@ -569,7 +569,7 @@ mod tests {
                 let is_valid = valid.is_null() || unsafe { *valid.add(i / 8) } >> (i % 8) & 1 == 1;
                 assert_eq!(is_valid, expected.is_some());
                 // Others may look at what's in place of a null.
-                let text = unsafe { *values.cast::<Text>().add(i) };
+                let text = unsafe { *values.cast::<Bytes>().add(i) };
                 assert_eq!(unsafe { text.bytes() }, expected.unwrap_or("").as_bytes());
             }
         }

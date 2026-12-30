@@ -41,7 +41,7 @@ pub struct Folder(pub PathBuf);
 
 impl Folder {
     pub fn new(name: &str) -> Folder {
-        let folder = std::env::temp_dir().join(format!("sqlasm-{name}-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("asmsql-{name}-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         Folder(folder)
     }

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 data, factor, limit = f"{root}/local/data", 5, 90
-sqlasm = os.environ.get("SQLASM", f"{root}/target/release/sqlasm")
+asmsql = os.environ.get("SQLASM", f"{root}/target/release/asmsql")
 
 
 def duckdb(sql):
@@ -31,7 +31,7 @@ def seconds(sql, folder):
     tables = [file[:-8] for file in sorted(os.listdir(folder)) if file.endswith(".parquet")]
     views = "".join(f"CREATE VIEW {table} AS SELECT * FROM '{folder}/{table}.parquet'; " for table in tables if re.search(rf"\b{table}\b", sql, re.I))
     with tempfile.TemporaryFile() as output:
-        process = subprocess.Popen(["timeout", str(limit), sqlasm, views + sql], stdout=subprocess.DEVNULL, stderr=output)
+        process = subprocess.Popen(["timeout", str(limit), asmsql, views + sql], stdout=subprocess.DEVNULL, stderr=output)
         _, status, usage = os.wait4(process.pid, 0)
         output.seek(0)
         error = output.read().decode().strip()

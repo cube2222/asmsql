@@ -16,7 +16,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, Text, TextFunction, TextWork, Type, Zone, has_zone,
+    Bytes, ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, TextFunction, TextWork, Type, Zone, has_zone,
     json_values::{InLine, find_kernel, find_unusual},
     parse_value,
 };
@@ -160,7 +160,7 @@ const SMALL: usize = 64;
 /// What the outputs of a field are calculated from.
 #[derive(Clone, Copy)]
 enum Source<'q, 'a> {
-    Texts(*const Text),
+    Texts(*const Bytes),
     /// The text of the field hasn't been looked at yet.
     InLines { from: *const InLine, paths: &'a [OnceLock<Kernel>], lines: Lines<'a>, origin: Origin<'q, 'a> },
 }
@@ -211,7 +211,7 @@ unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, text
         let is_there = unusual.start != unusual.end;
         let text = if is_there { raw(lines.bytes, unsafe { unusual.start.offset_from_unsigned(lines.bytes.as_ptr()) })? } else { b"" };
         let to = unsafe { results.add((texts.len() - left.len()) * function.stored().width()) };
-        find_unusual(functions, &[Text::new(text)], to, &mut work);
+        find_unusual(functions, &[Bytes::new(text)], to, &mut work);
         left = others;
     }
 }
@@ -329,7 +329,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
                 None => true,
                 Some(Check::Range(Bounds { min, max, .. })) => (*min..=*max).contains(&i64::from_le_bytes(values[row * 8..][..8].try_into().expect("there are 8"))),
                 Some(check) => {
-                    let texts: &[Text] = unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), self.rows) };
+                    let texts: &[Bytes] = unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), self.rows) };
                     check.fits_text(unsafe { texts[row].bytes() })
                 }
             };
@@ -516,7 +516,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
                 Err(broken) => return Err(origin.broken(broken)),
             };
             if ty.is_text() {
-                let text = Text::new(value);
+                let text = Bytes::new(value);
                 to[..8].copy_from_slice(&text.first.to_le_bytes());
                 to[8..].copy_from_slice(&text.rest.to_le_bytes());
             } else if let Some(number) = parse_value(value, ty).filter(|_| !self.scan.table.is_exact || ty != Type::Int64 || !value.iter().any(|byte| matches!(byte, b'.' | b'e' | b'E'))) {
@@ -622,7 +622,7 @@ mod tests {
                 let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());
                 for i in 0..rows {
                     let is_valid = |column: ColumnBatch| column.valid.is_null() || unsafe { *column.valid.add(i / 8) } >> (i % 8) & 1 == 1;
-                    let (number, text) = unsafe { (*numbers.values.cast::<i64>().add(i), *texts.values.cast::<Text>().add(i)) };
+                    let (number, text) = unsafe { (*numbers.values.cast::<i64>().add(i), *texts.values.cast::<Bytes>().add(i)) };
                     assert_eq!((is_valid(numbers), is_valid(texts)), (row == 0, row == 0));
                     let expected = if row == 0 { (7, long) } else { (0, "") };
                     assert_eq!((number, unsafe { text.bytes() }), (expected.0, expected.1.as_bytes()));

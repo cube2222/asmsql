@@ -28,7 +28,7 @@ pub mod string;
 mod truth;
 mod walk;
 
-use super::{Text, TextWork, WorkSize};
+use super::{Bytes, TextWork, WorkSize};
 use crate::{Type, lines::Converter};
 use std::{fmt, ops::Range, sync::Arc};
 pub use change::{JsonChange, Path};
@@ -137,7 +137,7 @@ pub struct JsonFunction {
 pub const MISSING: u64 = u64::MAX;
 
 /// Stands for a value that isn't there. For all other functions, it's an empty string.
-const NOTHING: Text = Text { first: 0, rest: MISSING };
+const NOTHING: Bytes = Bytes { first: 0, rest: MISSING };
 
 /// How much can be written after the last new string.
 const SLACK: usize = 64;
@@ -213,7 +213,7 @@ impl JsonFunction {
     }
 
     /// Writes the result for a text that the kernel leaves out.
-    fn find_unusual(&self, text: &Text, result: *mut Text, work: &mut TextWork) {
+    fn find_unusual(&self, text: &Bytes, result: *mut Bytes, work: &mut TextWork) {
         let mut copy = |bytes: &[u8]| {
             let place = work.strings;
             unsafe {
@@ -224,9 +224,9 @@ impl JsonFunction {
         };
         let found = match self.apply(unsafe { text.bytes() }) {
             Found::Nothing => NOTHING,
-            Found::Text(found) => Text::new(copy(&found)),
-            Found::Number(number) => Text { first: number as u64, rest: 0 },
-            Found::Wrong(error) => Text { first: 0, rest: copy(&error).as_ptr() as u64 },
+            Found::Text(found) => Bytes::new(copy(&found)),
+            Found::Number(number) => Bytes { first: number as u64, rest: 0 },
+            Found::Wrong(error) => Bytes { first: 0, rest: copy(&error).as_ptr() as u64 },
         };
         unsafe { result.write_unaligned(found) };
     }
@@ -240,7 +240,7 @@ pub struct JsonRecord {
 
 impl JsonRecord {
     fn size(&self) -> usize {
-        self.functions.len() * size_of::<Text>()
+        self.functions.len() * size_of::<Bytes>()
     }
 
     pub fn work_size(&self, lens: impl Iterator<Item = usize>) -> WorkSize {
@@ -255,17 +255,17 @@ impl JsonRecord {
 }
 
 /// What the kernel leaves out. With several functions, that's all of them for these texts.
-pub fn find_unusual(functions: &[JsonFunction], texts: &[Text], results: *mut u8, work: &mut TextWork) {
+pub fn find_unusual(functions: &[JsonFunction], texts: &[Bytes], results: *mut u8, work: &mut TextWork) {
     for (number, text) in texts.iter().enumerate() {
-        let result = unsafe { results.cast::<Text>().add(number) };
+        let result = unsafe { results.cast::<Bytes>().add(number) };
         if let [function] = functions {
             function.find_unusual(text, result, work);
             continue;
         }
-        let (record, size) = (work.strings.cast::<Text>(), functions.len() * size_of::<Text>());
+        let (record, size) = (work.strings.cast::<Bytes>(), functions.len() * size_of::<Bytes>());
         work.strings = unsafe { work.strings.add(size) };
         functions.iter().enumerate().for_each(|(entry, function)| function.find_unusual(text, unsafe { record.add(entry) }, work));
-        unsafe { result.write_unaligned(Text { first: size as u64, rest: record as u64 }) };
+        unsafe { result.write_unaligned(Bytes { first: size as u64, rest: record as u64 }) };
     }
 }
 

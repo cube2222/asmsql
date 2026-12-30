@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{ColumnType, ConstantText, Expr, OutputColumn, StructFields, Text, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
+use compiler::{Bytes, ColumnType, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -87,7 +87,7 @@ impl Rows {
         let same = &all[all.len() - columns..];
         let is_same = |a: &[i64], b: &[i64]| same.iter().all(|OutputColumn { ty, value, present }| {
             let are_present = present.map_or([true; 2], |present| [a, b].map(|row| row[present] == 1));
-            let text = |row: &[i64]| unsafe { (*row[*value..].as_ptr().cast::<Text>()).bytes() as *const [u8] };
+            let text = |row: &[i64]| unsafe { (*row[*value..].as_ptr().cast::<Bytes>()).bytes() as *const [u8] };
             are_present == [false; 2] || are_present == [true; 2] && if ty.is_text() { unsafe { *text(a) == *text(b) } } else { a[*value] == b[*value] }
         });
         let (mut kept, mut before, mut count) = (vec![], None, 0);
@@ -188,7 +188,7 @@ impl Rows {
             let OutputColumn { ty, value, present } = *columns.next().expect("the query returns it");
             match ty {
                 _ if present.is_some_and(|present| row[present] == 0) => Expr::null(ty),
-                _ if ty.is_text() => Expr { ty, ..Expr::text(unsafe { (*row[value..].as_ptr().cast::<Text>()).bytes() }) },
+                _ if ty.is_text() => Expr { ty, ..Expr::text(unsafe { (*row[value..].as_ptr().cast::<Bytes>()).bytes() }) },
                 // Constants with 32 bits have a sign.
                 _ if ty.stored() == ColumnType::Int32 => Expr::constant(row[value] as i32 as i64, ty),
                 _ => Expr::constant(row[value], ty),
@@ -228,7 +228,7 @@ impl Rows {
 fn value_of<'a>(row: &'a [i64], columns: &[OutputColumn], ty: Type) -> Option<Value<'a>> {
     let part = |column: &OutputColumn| {
         let is_there = column.present.is_none_or(|present| row[present] == 1);
-        let text = || Item::Bytes(unsafe { (*row[column.value..].as_ptr().cast::<Text>()).bytes() });
+        let text = || Item::Bytes(unsafe { (*row[column.value..].as_ptr().cast::<Bytes>()).bytes() });
         (column.ty, is_there.then(|| if column.ty.is_text() { text() } else { Item::Number(row[column.value]) }))
     };
     // Its own type can also say that it's a decimal that needs more than 64 bits.

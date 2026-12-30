@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     decode_text::copy,
-    text::{SHORT_TEXT, Text, TextVars, TextWork, length, search::{differs, share_of_byte}, text_at},
+    text::{Bytes, SHORT_TEXT, TextVars, TextWork, length, search::{differs, share_of_byte}, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, collections::HashSet, mem::offset_of};
@@ -35,7 +35,7 @@ use std::{array::from_fn, collections::HashSet, mem::offset_of};
 /// How much can be written after the last new string.
 pub const COPY_SLACK: usize = 64;
 
-type Bytes = [bool; 256];
+type ByteSet = [bool; 256];
 
 /// In place of where a match ends.
 const NOWHERE: u64 = u64::MAX;
@@ -159,9 +159,9 @@ pub fn kernel(regex: &Regex, version: &Version, is_ascii: bool) -> Function {
     let width = match regex.goal {
         Goal::Matches => size_of::<i32>(),
         Goal::Count => size_of::<i64>(),
-        Goal::Extract { .. } | Goal::Captures { .. } | Goal::Replace { .. } => size_of::<Text>(),
+        Goal::Extract { .. } | Goal::Captures { .. } | Goal::Replace { .. } => size_of::<Bytes>(),
     };
-    for (pointer, by) in [(input, size_of::<Text>()), (out, width)] {
+    for (pointer, by) in [(input, size_of::<Bytes>()), (out, width)] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }
@@ -251,7 +251,7 @@ enum Finder {
     Everywhere,
     /// Where there's one of these bytes at each of these distances. For patterns that start with a run, only where the run does.
     /// If a match can start with something else than ASCII, only where a character does.
-    Probes { probes: Vec<(usize, Bytes)>, is_run: bool, has_others: bool },
+    Probes { probes: Vec<(usize, ByteSet)>, is_run: bool, has_others: bool },
 }
 
 /// With more probes, it takes longer to look at all bytes than what's gained by finding fewer wrong ones.
@@ -270,7 +270,7 @@ impl Finder {
         if let Some(set) = version.starts_with_run.as_ref().filter(|set| is_simple(set)) {
             return Finder::Probes { probes: vec![(0, bytes_of(set))], is_run: true, has_others: false };
         }
-        let mut probes: Vec<(usize, Bytes)> = first_bytes(program, shortest(program).min(PROBED)).into_iter().enumerate().collect();
+        let mut probes: Vec<(usize, ByteSet)> = first_bytes(program, shortest(program).min(PROBED)).into_iter().enumerate().collect();
         let has_others = probes.first().is_some_and(|(_, bytes)| has_others(bytes));
         probes.sort_by(|a, b| share(&a.1).total_cmp(&share(&b.1)));
         match probes.first().map(|(_, bytes)| share(bytes)) {
@@ -286,7 +286,7 @@ impl Finder {
 
 /// How many bytes of a text are one of these, roughly. Most texts only have a single script besides ASCII, so only the most common
 /// one of the other bytes counts.
-fn share(bytes: &Bytes) -> f64 {
+fn share(bytes: &ByteSet) -> f64 {
     let shares = |range: std::ops::Range<usize>| range.filter(|byte| bytes[*byte]).map(|byte| share_of_byte(byte as u8));
     (shares(0..0x80).sum::<u32>() + shares(0x80..0x100).max().unwrap_or(0)) as f64 / 1000.0
 }
@@ -317,7 +317,7 @@ fn shortest(program: &Program) -> usize {
 }
 
 /// Which bytes a match can have at each of its first positions.
-fn first_bytes(program: &Program, count: usize) -> Vec<Bytes> {
+fn first_bytes(program: &Program, count: usize) -> Vec<ByteSet> {
     let mut all = vec![[false; 256]; count];
     let (mut seen, mut left) = (HashSet::new(), vec![(program.start, 0)]);
     while let Some((at, offset)) = left.pop() {
@@ -325,7 +325,7 @@ fn first_bytes(program: &Program, count: usize) -> Vec<Bytes> {
             continue;
         }
         // If the number of bytes isn't clear, anything can come after the first one.
-        let mut add = |bytes: &Bytes, is_single: bool| {
+        let mut add = |bytes: &ByteSet, is_single: bool| {
             all[offset].iter_mut().zip(bytes).for_each(|(all, byte)| *all |= byte);
             if !is_single {
                 all[offset + 1..].iter_mut().for_each(|all| *all = [true; 256]);
@@ -356,7 +356,7 @@ fn first_bytes(program: &Program, count: usize) -> Vec<Bytes> {
 }
 
 /// Whether there are any bytes that aren't ASCII.
-fn has_others(bytes: &Bytes) -> bool {
+fn has_others(bytes: &ByteSet) -> bool {
     bytes[0x80..].contains(&true)
 }
 
@@ -589,7 +589,7 @@ impl<'a> Matcher<'a> {
 
     /// Emits the search for places with the right bytes, 16 at a time. Sets `candidate` to the next one, and places `another` for
     /// going on after that. Returns where to start again from a later candidate.
-    fn find(&mut self, probes: &[(usize, Bytes)], is_run: bool, candidate: Var<X>, last: Var<X>, [another, none]: [Label; 2]) -> Label {
+    fn find(&mut self, probes: &[(usize, ByteSet)], is_run: bool, candidate: Var<X>, last: Var<X>, [another, none]: [Label; 2]) -> Label {
         let restart = self.f.place_here();
         let block = self.f.get(candidate);
         let block = self.f.variable(block);
@@ -1078,7 +1078,7 @@ impl<'a> Matcher<'a> {
     }
 
     /// Moves on to the first byte that isn't one of these, or to a limit.
-    fn scan(&mut self, bytes: &Bytes, limit: Var<X>) {
+    fn scan(&mut self, bytes: &ByteSet, limit: Var<X>) {
         let [stops, end] = self.labels();
         let next = self.f.place_here();
         let block = self.f.ldr_q_byte(self.start, self.at).cast();
@@ -1112,7 +1112,7 @@ impl<'a> Matcher<'a> {
     }
 
     /// The same, but it writes down all positions on the way, and jumps if it comes to one that it knows.
-    fn scan_unseen(&mut self, at: At, bytes: &Bytes, seen: Label) {
+    fn scan_unseen(&mut self, at: At, bytes: &ByteSet, seen: Label) {
         const STEP: u64 = 16;
         let row = self.shape.rows[at].expect("the pattern has a bitmap");
         let row = self.f.constant::<X>(row as u64);
@@ -1159,7 +1159,7 @@ impl<'a> Matcher<'a> {
     /// has a row in the bitmap, this also writes down the positions, and jumps if it comes to one that it knows.
     fn scan_looking_up(&mut self, at: Option<At>, set: &Set, table: &Table, seen: Label) {
         let at = at.filter(|at| self.shape.rows[*at].is_some());
-        let ascii: Bytes = from_fn(|byte| byte < 0x80 && set.contains(byte as u32));
+        let ascii: ByteSet = from_fn(|byte| byte < 0x80 && set.contains(byte as u32));
         let [others, more, end] = self.labels();
         let next = self.f.place_here();
         match at {
@@ -1282,9 +1282,9 @@ impl<'a> Matcher<'a> {
     }
 
     /// Jumps if the byte isn't one of these.
-    fn test(&mut self, byte: Val<X>, wanted: &Bytes, no: Label) {
+    fn test(&mut self, byte: Val<X>, wanted: &ByteSet, no: Label) {
         let f = &mut *self.f;
-        let range = |wanted: bool, bytes: &Bytes| {
+        let range = |wanted: bool, bytes: &ByteSet| {
             let first = bytes.iter().position(|byte| *byte == wanted)?;
             let last = bytes.iter().rposition(|byte| *byte == wanted)?;
             bytes[first..=last].iter().all(|byte| *byte == wanted).then_some((first, last))
@@ -1328,7 +1328,7 @@ impl<'a> Matcher<'a> {
                 let place = f.add_p(self.start, self.at);
                 let place = f.add_bytes(place, i * 16);
                 let mut found: Val<B16> = f.ldr_q(place, 0).cast();
-                // Bytes after the last one can be anything.
+                // ByteSet after the last one can be anything.
                 let of = |number: fn(&ByteRange) -> u8, other: u8| from_fn(|i| bytes.get(i).map_or(other, number));
                 if bytes.iter().any(|byte| byte.fold != 0) {
                     let fold = f.constant::<B16>(of(|byte| byte.fold, 0));
@@ -1667,7 +1667,7 @@ impl<'a> Matcher<'a> {
     }
 }
 
-fn ascii_word() -> Bytes {
+fn ascii_word() -> ByteSet {
     from_fn(|byte| (byte as u8).is_ascii_alphanumeric() || byte as u8 == b'_')
 }
 
@@ -1678,7 +1678,7 @@ fn nibbles(f: &mut Builder, mask: Val<B16>) -> Val<X> {
 }
 
 /// 1 if the byte is one of these, or 0.
-fn bit_of(f: &mut Builder, byte: Val<X>, wanted: &Bytes) -> Val<X> {
+fn bit_of(f: &mut Builder, byte: Val<X>, wanted: &ByteSet) -> Val<X> {
     let words: [u64; 4] = from_fn(|word| (0..64).fold(0, |bits, i| bits | (wanted[word * 64 + i] as u64) << i));
     let mut bits = f.constant::<X>(words[3]);
     for i in (0..3).rev() {
@@ -1701,13 +1701,13 @@ fn negative(f: &mut Builder, bytes: Val<B16>) -> Val<B16> {
 }
 
 /// Whether [`members`] finds these with only a few instructions.
-fn is_easy(wanted: &Bytes) -> bool {
+fn is_easy(wanted: &ByteSet) -> bool {
     let all: Vec<u8> = (0..0x80).filter(|byte| wanted[*byte as usize]).collect();
     all.len() <= 2 || [0, 0x20].iter().any(|fold| fold_range(wanted, &all, *fold).is_some())
 }
 
 /// The first and last of these bytes if they are all those between them, once the bits in `fold` are set.
-fn fold_range(wanted: &Bytes, all: &[u8], fold: u8) -> Option<(u8, u8)> {
+fn fold_range(wanted: &ByteSet, all: &[u8], fold: u8) -> Option<(u8, u8)> {
     let (from, to) = (all[0] | fold, all[all.len() - 1] | fold);
     (0..0x80u8).all(|byte| (from..=to).contains(&(byte | fold)) == wanted[byte as usize]).then_some((from, to))
 }
@@ -1716,7 +1716,7 @@ fn fold_range(wanted: &Bytes, all: &[u8], fold: u8) -> Option<(u8, u8)> {
 /// the first number, by its low half, and the second one, by its high half, have a bit in common.
 ///
 /// This is only for bytes that aren't all ASCII, and that don't have all others.
-fn rows(wanted: &Bytes) -> Option<[[u8; 16]; 2]> {
+fn rows(wanted: &ByteSet) -> Option<[[u8; 16]; 2]> {
     if !has_others(wanted) || !wanted[0x80..].contains(&false) {
         return None;
     }
@@ -1742,7 +1742,7 @@ fn look_up_halves(f: &mut Builder, bytes: Val<B16>, [of_low, of_high]: [[u8; 16]
 
 /// All bits of a byte are set if it's one of these. If any that isn't ASCII is wanted, all of them can count, unless [`rows`] can
 /// tell them apart.
-pub fn members(f: &mut Builder, bytes: Val<B16>, wanted: &Bytes) -> Val<B16> {
+pub fn members(f: &mut Builder, bytes: Val<B16>, wanted: &ByteSet) -> Val<B16> {
     if wanted[..0x80] == [true; 0x80] && wanted[0x80..0xc0] == [false; 0x40] && wanted[0xc0..] == [true; 0x40] {
         // As signed numbers, all others are up to this one.
         let last_other = f.constant::<B16>([0xbf; 16]);
@@ -1754,8 +1754,8 @@ pub fn members(f: &mut Builder, bytes: Val<B16>, wanted: &Bytes) -> Val<B16> {
     let is_free = |high: usize| !wanted[high << 4..][..16].contains(&true);
     let free = (0..8).find(|high| is_free(*high));
     if has_others(wanted) {
-        let ascii: Bytes = from_fn(|byte| byte < 0x80 && wanted[byte]);
-        let other: Bytes = from_fn(|byte| byte < 0x80 && !wanted[byte]);
+        let ascii: ByteSet = from_fn(|byte| byte < 0x80 && wanted[byte]);
+        let other: ByteSet = from_fn(|byte| byte < 0x80 && !wanted[byte]);
         if is_easy(&other) || !is_easy(&ascii) && free.is_none() {
             let others = members(f, bytes, &other);
             return f.not_q(others).cast();

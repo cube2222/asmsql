@@ -446,7 +446,7 @@ fn needed(chunks: &[Chunk], blocks: &[Block]) -> usize {
 pub(super) unsafe fn keep_texts(table: &Table, texts: &mut Texts) -> Result<()> {
     for group in (0..table.slots).filter(|slot| !table.is_empty(*slot)).map(|slot| table.pointer(slot)) {
         for field in &table.layout.texts {
-            let text = group.wrapping_add(table.layout.fields[*field].offset).cast::<compiler::Text>().cast_mut();
+            let text = group.wrapping_add(table.layout.fields[*field].offset).cast::<compiler::Bytes>().cast_mut();
             unsafe { *text = texts.keep(*text)? };
         }
     }

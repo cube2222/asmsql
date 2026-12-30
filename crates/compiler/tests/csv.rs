@@ -1,7 +1,7 @@
 //! Compares the kernels that find lines and columns in CSV files with a simple version, which looks at one byte after the other.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{Fields, LINES_SLACK, NullsFn, Text, csv::*, ends};
+use compiler::{Bytes, Fields, LINES_SLACK, NullsFn, csv::*, ends};
 use std::ops::Range;
 
 struct Random(u64);
@@ -334,7 +334,7 @@ fn value(random: &mut Random) -> (String, Option<Option<String>>) {
 #[test]
 fn texts_without_quotes() {
     let random = &mut Random(6);
-    let (kernels, null_kernels) = (Runner::both(|| texts(None)), Runner::both(|| nulls((size_of::<Text>(), None))));
+    let (kernels, null_kernels) = (Runner::both(|| texts(None)), Runner::both(|| nulls((size_of::<Bytes>(), None))));
     const ENDS: [u8; 256] = ends(b",\r\n", false);
     for _ in 0..100 {
         let (mut file, mut places, mut values, mut marks) = (vec![], vec![], vec![], vec![]);
@@ -353,7 +353,7 @@ fn texts_without_quotes() {
         file.extend([b'"'; LINES_SLACK]);
         file.shrink_to_fit();
         for i in 0..2 {
-            let (mut texts, mut unusual, mut valid) = (vec![Text::UNKNOWN; places.len()], vec![u32::MAX; places.len()], vec![u64::MAX; places.len().div_ceil(64)]);
+            let (mut texts, mut unusual, mut valid) = (vec![Bytes::UNKNOWN; places.len()], vec![u32::MAX; places.len()], vec![u64::MAX; places.len().div_ceil(64)]);
             let fields = Fields {
                 start: file.as_ptr(),
                 places: places.as_ptr(),
@@ -388,7 +388,7 @@ fn texts_and_nulls() {
     const QUOTES: [u8; 2] = [b'"', b'\''];
     let all = QUOTES.map(|quote| {
         let kernels = Runner::both(|| texts(Some(quote)));
-        (kernels, Runner::both(|| nulls((size_of::<Text>(), Some(quote)))), [4, 8].map(|width| (width, Runner::both(|| nulls((width, Some(quote)))))))
+        (kernels, Runner::both(|| nulls((size_of::<Bytes>(), Some(quote)))), [4, 8].map(|width| (width, Runner::both(|| nulls((width, Some(quote)))))))
     });
     const ENDS: [u8; 256] = ends(b",\r\n", true);
     for round in 0..500 {
@@ -412,7 +412,7 @@ fn texts_and_nulls() {
         file.extend((0..LINES_SLACK).map(|_| random.pick(b"\",\na")));
         file.shrink_to_fit();
         for i in 0..if round < 50 { 2 } else { 1 } {
-            let (mut texts, mut unusual) = (vec![Text::UNKNOWN; places.len()], vec![u32::MAX; places.len()]);
+            let (mut texts, mut unusual) = (vec![Bytes::UNKNOWN; places.len()], vec![u32::MAX; places.len()]);
             let fields = Fields {
                 start: file.as_ptr(),
                 places: places.as_ptr(),
@@ -450,7 +450,7 @@ fn texts_and_nulls() {
                     assert!(!is_null || bytes.iter().all(|byte| *byte == 0));
                 }
             };
-            find_nulls(size_of::<Text>(), &null_kernels[i], out, range(&texts));
+            find_nulls(size_of::<Bytes>(), &null_kernels[i], out, range(&texts));
             for (width, kernels) in other_null_kernels {
                 let mut numbers = vec![7u64; places.len()];
                 find_nulls(*width, &kernels[i], numbers.as_mut_ptr().cast(), range(&numbers));
@@ -462,7 +462,7 @@ fn texts_and_nulls() {
                         traded(&mut value);
                     }
                     assert_eq!(unsafe { texts[row].bytes() }, value);
-                    assert!(texts[row].has_address() || texts[row] == Text::new(&value), "zeros have to come after short strings");
+                    assert!(texts[row].has_address() || texts[row] == Bytes::new(&value), "zeros have to come after short strings");
                 }
             }
         }

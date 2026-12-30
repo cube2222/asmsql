@@ -61,7 +61,7 @@ fn unnamed(folder: &Path) -> io::Result<File> {
 fn deleted(folder: &Path) -> io::Result<File> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = folder.join(format!(".sqlasm-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
+    let path = folder.join(format!(".asmsql-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed)));
     let file = OpenOptions::new().read(true).write(true).create_new(true).mode(MODE).open(&path)?;
     std::fs::remove_file(&path)?;
     Ok(file)
@@ -109,7 +109,7 @@ mod tests {
     /// Nobody sees a file, only the owner could read it, and its space is given back for each part.
     #[test]
     fn files_have_no_name() {
-        let folder = std::env::temp_dir().join(format!("sqlasm-spill-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("asmsql-spill-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         for open in [unnamed, deleted] {
             let file = open(&folder).unwrap();

@@ -2,7 +2,7 @@
 
 use backend::{Kernel, Pool};
 use compiler::{
-    Field, FieldType, Layout, Merge, TEXT_SLACK, Text, constants,
+    Bytes, Field, FieldType, Layout, Merge, TEXT_SLACK, constants,
     pieces::{COPIES_AHEAD, Copy, CopyFn, FinishTexts, FinishTextsFn, Part, Texts, copy_pieces, joined, simple_piece},
 };
 use std::{ops::Range, ptr::null};
@@ -61,7 +61,7 @@ fn complete_groups() {
                 }
                 3 => {
                     let bytes = random.bytes(12);
-                    let text = Text::new(&bytes);
+                    let text = Bytes::new(&bytes);
                     ([text.first, text.rest, 1 + random.next() / 2], Some(bytes))
                 }
                 _ => ([0, first, 0], unsafe { joined(Texts { part: Part { merged: null(), piece: first as *const _ }, only: 0 }, &separator) }),
@@ -88,9 +88,9 @@ fn complete_groups() {
         for (number, ((slot, before), expected)) in slots.iter().zip(&before).zip(expected).enumerate() {
             match expected {
                 Some(Some(text)) => {
-                    let new = Text { first: slot[1], rest: slot[2] };
+                    let new = Bytes { first: slot[1], rest: slot[2] };
                     assert_eq!((slot[0], unsafe { new.bytes() }, slot[3]), (before[0], &text[..], 1), "seed {seed}");
-                    assert!(new.has_address() || new == Text::new(&text), "seed {seed}");
+                    assert!(new.has_address() || new == Bytes::new(&text), "seed {seed}");
                 }
                 other => {
                     assert_eq!(slot, before, "seed {seed}");

@@ -3,14 +3,14 @@
 
     scripts/semantics/compare.py [part of a name]
 
-PostgreSQL has to run already, see local/tools/postgres/run.sh. The engine is target/debug/sqlasm, or whatever SQLASM says.
+PostgreSQL has to run already, see local/tools/postgres/run.sh. The engine is target/debug/asmsql, or whatever SQLASM says.
 """
 import csv, io, os, pathlib, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "local/tools"
-SQLASM = os.environ.get("SQLASM", str(ROOT / "target/debug/sqlasm"))
+SQLASM = os.environ.get("SQLASM", str(ROOT / "target/debug/asmsql"))
 
 INTS = "(VALUES (1), (NULL), (3), (2)) t(x)"
 LARGE = "(VALUES (2147483647), (1)) t(x)"

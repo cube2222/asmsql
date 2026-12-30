@@ -1459,7 +1459,7 @@ fn compiling(query: &Query) -> String {
         return "-".into();
     }
     let sql = query.over_files();
-    let output = Command::new(env!("CARGO_BIN_EXE_sqlasm")).args(["--timing", &sql]).output().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_asmsql")).args(["--timing", &sql]).output().unwrap();
     let text = String::from_utf8(output.stderr).unwrap();
     // "Generated 3 kernels in 120.5µs, added up over all threads."
     let (_, text) = text.split_once("Generated ").expect("it prints statistics");

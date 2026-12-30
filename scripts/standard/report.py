@@ -7,9 +7,9 @@ only takes queries that all engines have tried.
 
 import collections, math, pathlib, re, sys
 
-ENGINES = ["duckdb", "datafusion", "clickhouse", "sqlasm"]
+ENGINES = ["duckdb", "datafusion", "clickhouse", "asmsql"]
 OTHERS = ENGINES[:-1]
-NAMES = {"duckdb": "DuckDB", "datafusion": "DataFusion", "clickhouse": "ClickHouse", "sqlasm": "Ours"}
+NAMES = {"duckdb": "DuckDB", "datafusion": "DataFusion", "clickhouse": "ClickHouse", "asmsql": "Ours"}
 TITLES = {"clickbench": "ClickBench", "tpch": "TPC-H", "tpcds": "TPC-DS", "job": "Join Order Benchmark"}
 SAME = 0.05
 
@@ -43,7 +43,7 @@ def main():
     ran = lambda times, engines=ENGINES: all(isinstance(times[engine], float) for engine in engines)
     fastest = lambda times: min((times[engine] for engine in OTHERS if isinstance(times[engine], float)), default=None)
     # Nothing to compare with if we failed, or everybody else did.
-    speedup = lambda times: fastest(times) / times["sqlasm"] if ran(times, ["sqlasm"]) and fastest(times) else None
+    speedup = lambda times: fastest(times) / times["asmsql"] if ran(times, ["asmsql"]) and fastest(times) else None
 
     out = ["Added up over all queries. If an engine doesn't finish some of them, it has no total, and there's a second row without these queries:\n"]
     rows = []
@@ -61,10 +61,10 @@ def main():
     rows = []
     every = [times for queries in full.values() for times in queries.values()]
     for title, queries in [*((TITLES[name], list(queries.values())) for name, queries in full.items()), ("**All**", every)]:
-        against = [average([times[engine] / times["sqlasm"] for times in queries if ran(times, [engine, "sqlasm"])]) for engine in OTHERS]
+        against = [average([times[engine] / times["asmsql"] for times in queries if ran(times, [engine, "asmsql"])]) for engine in OTHERS]
         ratios = [ratio for times in queries if (ratio := speedup(times))]
         faster, slower = sum(ratio > 1 + SAME for ratio in ratios), sum(ratio < 1 - SAME for ratio in ratios)
-        rows.append([title, *(f"{ratio:.1f}x" for ratio in against), f"{average(ratios):.1f}x", faster, len(ratios) - faster - slower, slower, sum(isinstance(times["sqlasm"], str) for times in queries)])
+        rows.append([title, *(f"{ratio:.1f}x" for ratio in against), f"{average(ratios):.1f}x", faster, len(ratios) - faster - slower, slower, sum(isinstance(times["asmsql"], str) for times in queries)])
     out.append(table(["", *(f"Against {NAMES[engine]}" for engine in OTHERS), "Against the fastest one", "Faster", "Same", "Slower", "We have no result"], rows))
 
     failed = [(TITLES[name], query, engine, times[engine]) for name, queries in full.items() for query, times in queries.items() for engine in ENGINES if isinstance(times[engine], str)]

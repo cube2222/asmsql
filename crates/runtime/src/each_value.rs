@@ -18,7 +18,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    ColumnBatch, ColumnType, EachValue, GroupState, ROWS_PER_STEP, RowValue, TEXT_SLACK, Text, WorkSize,
+    Bytes, ColumnBatch, ColumnType, EachValue, GroupState, ROWS_PER_STEP, RowValue, TEXT_SLACK, WorkSize,
     lists::{GatherFn, GatherState, count_of, gather, gathered_size},
     unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
 };
@@ -41,7 +41,7 @@ pub struct EachValueKernels<'a> {
 /// What a thread has.
 pub struct EachValueBuffers<'a> {
     batch: Batch<'a>,
-    lists: Vec<Text>,
+    lists: Vec<Bytes>,
     /// The next values: which row each one is from, the values, and which of them aren't null, first in bytes and then in bits.
     parents: Vec<u32>,
     values: Vec<u8>,
@@ -65,7 +65,7 @@ struct Beside {
 #[derive(Default)]
 struct OtherList {
     /// Those of all rows, once they are needed.
-    lists: Vec<Text>,
+    lists: Vec<Bytes>,
     parents: Vec<u32>,
     values: Vec<u8>,
     present: Vec<u8>,
@@ -125,15 +125,15 @@ impl<'a> EachValueKernels<'a> {
     ///
     /// # Safety
     /// All texts in the rows have to be there, with [`TEXT_SLACK`] bytes after the last row, and there has to be room for the results.
-    pub unsafe fn run(&'a self, rows: &[u64], buffers: &mut EachValueBuffers<'a>, results: *mut Text, work: &mut WorkBuffers) -> Result<()> {
+    pub unsafe fn run(&'a self, rows: &[u64], buffers: &mut EachValueBuffers<'a>, results: *mut Bytes, work: &mut WorkBuffers) -> Result<()> {
         let EachValueBuffers { batch, lists, parents, values, present, valid, places, others, beside, functions, found } = buffers;
         beside.counts.clear();
         beside.lists.iter_mut().for_each(|list| list.lists.clear());
         let count = rows.len() / self.of.width;
         let lists = if self.of.width == 2 { rows.as_ptr().cast() } else {
             lists.clear();
-            lists.extend(rows.chunks_exact(self.of.width).map(|row| Text { first: row[0], rest: row[1] }));
-            lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Text>()), Text::default());
+            lists.extend(rows.chunks_exact(self.of.width).map(|row| Bytes { first: row[0], rest: row[1] }));
+            lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Bytes>()), Bytes::default());
             lists.as_ptr()
         };
         found.start(count);
@@ -216,9 +216,9 @@ impl Found {
 
     /// Copies the last texts, because the next ones take their place.
     unsafe fn keep_texts(&mut self, last: usize, memory: &QueryMemory) {
-        let texts = unsafe { from_raw_parts_mut(self.values.as_mut_ptr().cast::<Text>(), self.count) };
+        let texts = unsafe { from_raw_parts_mut(self.values.as_mut_ptr().cast::<Bytes>(), self.count) };
         let new = &mut texts[self.count - last..];
-        let size: usize = new.iter().filter(|text| text.has_address()).map(Text::len).sum();
+        let size: usize = new.iter().filter(|text| text.has_address()).map(Bytes::len).sum();
         let mut kept = self.texts.iter().position(|kept| kept.is_empty() && kept.capacity() >= size + TEXT_SLACK).map(|number| self.texts.swap_remove(number)).unwrap_or_default();
         let before = kept.capacity();
         kept.reserve_exact(size + TEXT_SLACK);
@@ -233,14 +233,14 @@ impl Found {
     }
 
     /// Makes a list for each row.
-    unsafe fn lists(&mut self, kernels: &EachValueKernels, results: *mut Text, work: &mut WorkBuffers) -> Result<()> {
+    unsafe fn lists(&mut self, kernels: &EachValueKernels, results: *mut Bytes, work: &mut WorkBuffers) -> Result<()> {
         let (of, mut last) = (kernels.of.to, 0);
         for end in &mut self.ends {
             last = last.max(*end);
             *end = last;
         }
-        let texts = if of.is_text() { unsafe { from_raw_parts(self.values.as_ptr().cast::<Text>(), self.count) } } else { &[] };
-        let size = |values: usize, texts: &[Text]| gathered_size(of, 1, values, texts.iter().map(Text::len).sum());
+        let texts = if of.is_text() { unsafe { from_raw_parts(self.values.as_ptr().cast::<Bytes>(), self.count) } } else { &[] };
+        let size = |values: usize, texts: &[Bytes]| gathered_size(of, 1, values, texts.iter().map(Bytes::len).sum());
         if size(self.count, texts) > u32::MAX as usize {
             // Then it can be a single one.
             let mut start = 0;
@@ -251,7 +251,7 @@ impl Found {
                 start = end;
             }
         }
-        let strings = gathered_size(of, self.ends.len(), self.count, texts.iter().map(Text::len).sum());
+        let strings = gathered_size(of, self.ends.len(), self.count, texts.iter().map(Bytes::len).sum());
         let work = work.reserve(WorkSize { strings, ..WorkSize::default() }, kernels.functions.memory);
         // Without any values, there may not be any memory to read either.
         if self.values.is_empty() {
@@ -309,12 +309,12 @@ impl Columns for Values<'_, '_> {
         let count = self.rows.len() / width;
         let Beside { counts, lists } = &mut *self.beside;
         if counts.is_empty() {
-            counts.extend(self.rows.chunks_exact(width).map(|row| count_of(&Text { first: row[0], rest: row[1] })));
+            counts.extend(self.rows.chunks_exact(width).map(|row| count_of(&Bytes { first: row[0], rest: row[1] })));
         }
         let OtherList { lists, parents, values, present, valid } = &mut lists[number];
         if lists.is_empty() {
-            lists.extend(self.rows.chunks_exact(width).map(|row| Text { first: row[at], rest: row[at + 1] }));
-            lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Text>()), Text::default());
+            lists.extend(self.rows.chunks_exact(width).map(|row| Bytes { first: row[at], rest: row[at + 1] }));
+            lists.resize(count + TEXT_SLACK.div_ceil(size_of::<Bytes>()), Bytes::default());
             parents.resize(BATCH + UNNEST_SLACK, 0);
             values.resize((BATCH + UNNEST_SLACK) * of.stored().width(), 0);
             present.resize(BATCH + UNNEST_SLACK, 0);

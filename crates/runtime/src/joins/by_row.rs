@@ -16,7 +16,7 @@ use crate::{
     schedule::{Cancel, Stop, in_parallel},
     sink::Sink,
 };
-use compiler::{Bounds, ByRow, ColumnType, Fetching, Stage, Text};
+use compiler::{Bounds, ByRow, Bytes, ColumnType, Fetching, Stage};
 use std::slice::from_raw_parts;
 
 impl Run<'_> {
@@ -130,7 +130,7 @@ impl<'a> StoredTable<'a> {
                 match ty {
                     ColumnType::Text if is_null(column.valid) => keys.extend([0; 2]),
                     ColumnType::Text => {
-                        let Text { first, rest } = unsafe { *column.values.cast::<Text>().add(row) };
+                        let Bytes { first, rest } = unsafe { *column.values.cast::<Bytes>().add(row) };
                         keys.extend([first as i64, rest as i64]);
                     }
                     _ if is_null(column.valid) => keys.push(0),

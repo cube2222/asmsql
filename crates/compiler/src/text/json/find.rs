@@ -24,7 +24,7 @@
 
 use super::{Form, JsonFunction, MISSING, Shape, Step, truth::{Checks, Held}, collect::{self, Notes}, condition::Filter, convert, items::Output, parse::plain_kind, string::escaped};
 use crate::{
-    Text, TextWork, Type,
+    Bytes, TextWork, Type,
     lines::{
         json::{
             self,
@@ -300,13 +300,13 @@ impl Texts {
             out
         } else {
             let record = f.variable(strings.fixed());
-            let after = f.add_bytes(record, count * size_of::<Text>());
+            let after = f.add_bytes(record, count * size_of::<Bytes>());
             f.set(strings, after);
             record
         };
         // If nothing is found, it stays like this.
         let (zero, nowhere) = (f.constant::<X>(0), f.constant::<X>(MISSING));
-        (0..count).for_each(|number| f.stp_x(zero, nowhere, results, number * size_of::<Text>()));
+        (0..count).for_each(|number| f.stp_x(zero, nowhere, results, number * size_of::<Bytes>()));
         let (to, ends, is_escaped, place) = (f.uninitialized(), f.uninitialized(), f.uninitialized(), f.uninitialized());
         let mut texts = Texts { f, input, left, out, work, strings, count, results, to, at, end, ends, is_escaped, place, notes: None, around: None, output: None, after: None, checks: None, held: None, enough: None, missing: advance, unusual, in_lines, next, advance, done };
         if in_lines {
@@ -331,12 +331,12 @@ impl Texts {
         f.place(self.advance);
         if count > 1 {
             // Nobody looks at its first bytes.
-            let (len, zero) = (f.constant::<X>((count * size_of::<Text>()) as u64), f.constant::<P>(0));
+            let (len, zero) = (f.constant::<X>((count * size_of::<Bytes>()) as u64), f.constant::<P>(0));
             let address = f.distance(results, zero);
             f.stp_x(len, address, out, 0);
         }
         for pointer in [input, out] {
-            let after = f.add_p_imm(pointer, size_of::<Text>());
+            let after = f.add_p_imm(pointer, size_of::<Bytes>());
             f.set(pointer, after);
         }
         let fewer = f.sub_x_imm(left, 1);
@@ -365,7 +365,7 @@ impl Texts {
 
     /// The next value is for this function.
     pub fn set_result(&mut self, number: usize) {
-        let to = self.f.add_p_imm(self.results, number * size_of::<Text>());
+        let to = self.f.add_p_imm(self.results, number * size_of::<Bytes>());
         self.f.set(self.to, to);
     }
 
@@ -1306,11 +1306,11 @@ const NEGATIVE: u8 = 6;
 const NUMBER: u8 = 7;
 
 /// Names of types in DuckDB. All of them are short enough to be part of the two numbers of a text.
-static KINDS: LazyLock<[Text; 9]> = LazyLock::new(|| ["", "NULL", "BOOLEAN", "VARCHAR", "ARRAY", "OBJECT", "BIGINT", "UBIGINT", "DOUBLE"].map(|name| Text::new(name.as_bytes())));
+static KINDS: LazyLock<[Bytes; 9]> = LazyLock::new(|| ["", "NULL", "BOOLEAN", "VARCHAR", "ARRAY", "OBJECT", "BIGINT", "UBIGINT", "DOUBLE"].map(|name| Bytes::new(name.as_bytes())));
 const FLOAT: u64 = 8;
 
 /// The same for [`Form::PlainKind`].
-static PLAIN_KINDS: LazyLock<[Text; 8]> = LazyLock::new(|| [b' ', b'n', b't', b'"', b'[', b'{', b'-', b'0'].map(|first| Text::new(plain_kind(first).as_bytes())));
+static PLAIN_KINDS: LazyLock<[Bytes; 8]> = LazyLock::new(|| [b' ', b'n', b't', b'"', b'[', b'{', b'-', b'0'].map(|first| Bytes::new(plain_kind(first).as_bytes())));
 
 /// What the kernel for [`Form::Kind`] reads.
 pub fn memory() -> Vec<Range<usize>> {

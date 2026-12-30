@@ -1,6 +1,6 @@
 # Joins and subqueries
 
-`sqlasm --record "<query>"` shows what happens in which order.
+`asmsql --record "<query>"` shows what happens in which order.
 
 ## The main idea
 
@@ -128,7 +128,7 @@ Those in `FROM` also become tables in the join, or one of their own.
 
 ## What's compiled at runtime
 
-Planning only makes pipelines, which are lists of loops. The first thread with a batch generates the code, and all others wait. `sqlasm --timing` counts 24 kernels for the example, in about 1 ms.
+Planning only makes pipelines, which are lists of loops. The first thread with a batch generates the code, and all others wait. `asmsql --timing` counts 24 kernels for the example, in about 1 ms.
 
 **Shared by all queries:**
 

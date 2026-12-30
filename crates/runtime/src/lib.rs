@@ -82,7 +82,7 @@ pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
 pub use spill::{Disk, Folder, Place, SpillOptions, UseZstd};
-pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
+pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 
 #[cfg(test)]
 #[global_allocator]

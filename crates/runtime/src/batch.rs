@@ -15,7 +15,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, Text, TextFn, TextFunction,
+    Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
     TextWork, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
 };
@@ -141,7 +141,7 @@ impl<'a> TextKernels<'a> {
 
     /// Calculates a function of these strings, or of what another function makes of them. If the column has none, that's the strings
     /// themselves. `results` are those of the batch, by column.
-    pub fn calculate(&self, results: &mut [Results], column: usize, texts: *const Text, count: usize) -> Result<*const u8> {
+    pub fn calculate(&self, results: &mut [Results], column: usize, texts: *const Bytes, count: usize) -> Result<*const u8> {
         let Some(function) = self.get(column) else { return Ok(texts.cast()) };
         // Several functions can need the same one first.
         if let Some(results) = results[column].get(count) {
@@ -230,10 +230,10 @@ impl<'a> TextKernel<'a> {
     ///
     /// # Safety
     /// The strings have to be there, with some room after the last one, see [`TextFn`]. The same goes for the results.
-    pub unsafe fn run(self, texts: *const Text, count: usize, results: *mut u8, buffers: &mut WorkBuffers) -> Result<()> {
+    pub unsafe fn run(self, texts: *const Bytes, count: usize, results: *mut u8, buffers: &mut WorkBuffers) -> Result<()> {
         let texts = unsafe { from_raw_parts(texts, count) };
-        let size = if self.function.needs_work() { self.function.work_size(texts.iter().map(Text::len)) } else { WorkSize::default() };
-        let is_too_long = |text: &Text| self.function.work_size([text.len()].into_iter()).strings > LONGEST_TEXT;
+        let size = if self.function.needs_work() { self.function.work_size(texts.iter().map(Bytes::len)) } else { WorkSize::default() };
+        let is_too_long = |text: &Bytes| self.function.work_size([text.len()].into_iter()).strings > LONGEST_TEXT;
         if size.strings > LONGEST_TEXT && matches!(self.function, TextFunction::List(_)) && texts.iter().any(is_too_long) {
             return Err(Error::ListTooLong);
         }
@@ -618,7 +618,7 @@ impl Picked {
         self.values.resize((BATCH + ROWS_PER_STEP) * WIDTH, 0);
         let kernel = kernel.get_or_init(|| compile(|| compare_columns(*op)));
         let compare = unsafe { kernel.function::<CompareFn>() };
-        let texts = sides.map(|side| side.values.cast::<Text>());
+        let texts = sides.map(|side| side.values.cast::<Bytes>());
         if sides.iter().all(|side| side.valid.is_null()) {
             unsafe { compare(texts[0], texts[1], rows, self.values.as_mut_ptr()) };
             return ColumnBatch { values: self.values.as_ptr(), valid: null() };
@@ -631,7 +631,7 @@ impl Picked {
             self.valid.iter_mut().zip(valid).for_each(|(all, valid)| *all &= valid);
         }
         let present: Vec<usize> = (0..rows).filter(|row| self.valid[row / 8] >> (row % 8) & 1 == 1).collect();
-        let texts = texts.map(|texts| present.iter().map(|row| unsafe { *texts.add(*row) }).collect::<Vec<Text>>());
+        let texts = texts.map(|texts| present.iter().map(|row| unsafe { *texts.add(*row) }).collect::<Vec<Bytes>>());
         let mut results = vec![[0; WIDTH]; present.len()];
         unsafe { compare(texts[0].as_ptr(), texts[1].as_ptr(), present.len(), results.as_mut_ptr().cast()) };
         let values = self.values.as_chunks_mut::<WIDTH>().0;
@@ -1123,7 +1123,7 @@ impl<'a> Batch<'a> {
                 let len = |of: usize, row: usize| {
                     let ColumnBatch { values, valid } = columns[of];
                     let is_valid = valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
-                    if is_valid { unsafe { &*values.cast::<Text>().add(row) }.len() } else { 0 }
+                    if is_valid { unsafe { &*values.cast::<Bytes>().add(row) }.len() } else { 0 }
                 };
                 let part = |of: &Vec<usize>, rows: Range<usize>| match of[..] {
                     [only] => rows.map(|row| len(only, row)).sum::<usize>(),

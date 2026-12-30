@@ -4,7 +4,7 @@ use super::{LineFile, search::count};
 use crate::{
     Error, Result,
     decompress::Kind,
-    storage::{BoxFuture, Bytes, End, Storage},
+    storage::{BoxFuture, End, FileBytes, Storage},
 };
 use std::{io, ops::Range, sync::Arc};
 
@@ -82,7 +82,7 @@ impl Storage for Skipped {
         self.storage.read(ranges.into_iter().map(later).collect())
     }
 
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
         self.storage.cached(range.start + self.start..range.end + self.start, padding)
     }
 }

@@ -80,7 +80,7 @@ fn run(command: &mut Command, input: &str) -> String {
 }
 
 fn ours(files: &str, sql: &str) -> String {
-    run(Command::new(env!("CARGO_BIN_EXE_sqlasm")).arg(sql.replace("{}", &format!("'{files}'"))), "")
+    run(Command::new(env!("CARGO_BIN_EXE_asmsql")).arg(sql.replace("{}", &format!("'{files}'"))), "")
 }
 
 fn duckdb(bucket: &str, files: &str, sql: &str, settings: &str) -> String {

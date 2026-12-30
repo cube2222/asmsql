@@ -18,7 +18,7 @@ use crate::{
     decompress::{Decompressor, Frames, Kind},
     limit::{Counted, QueryMemory, ReadMemory},
     schedule::{Budget, BufferPool, Fetch, Fetched, Reservation, Stop},
-    storage::Bytes,
+    storage::FileBytes,
 };
 use compiler::LINES_SLACK;
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
@@ -115,7 +115,7 @@ fn chunk(bytes: &[u8], pool: &Arc<BufferPool>, reservation: Option<Reservation>)
     let mut buffer = pool.take(bytes.len() + LINES_SLACK);
     buffer[..bytes.len()].copy_from_slice(bytes);
     buffer[bytes.len()..].fill(0);
-    Fetched::new(Bytes::Buffer(buffer, bytes.len()), pool.clone(), reservation)
+    Fetched::new(FileBytes::Buffer(buffer, bytes.len()), pool.clone(), reservation)
 }
 
 impl More {

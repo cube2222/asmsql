@@ -1,7 +1,7 @@
 //! Kernels for what's in the columns of a CSV file.
 
 use super::mark_after;
-use crate::{Text, lines::Fields, text::text_at};
+use crate::{Bytes, lines::Fields, text::text_at};
 use backend::{BitRange, Builder, Cond, Function, Mask, P, Var, X};
 use std::mem::offset_of;
 
@@ -67,7 +67,7 @@ pub fn texts(quote: Option<u8>) -> Function {
     f.str_w_at(row, unusual, unusual_count);
     let more = f.add_x(unusual_count, is_unusual);
     f.set(unusual_count, more);
-    let after = f.add_p_imm(out, size_of::<Text>());
+    let after = f.add_p_imm(out, size_of::<Bytes>());
     f.set(out, after);
     let after = f.add_x_imm(row, 1);
     f.set(row, after);

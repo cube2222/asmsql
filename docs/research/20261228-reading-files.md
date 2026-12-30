@@ -60,7 +60,7 @@ Until 2026-12-30, opening 100 files of ClickBench took 15 to 18 ms, for only abo
 | Next to 8 others that do nothing | 24.6 ms, with four waits of 2 to 12 ms |
 | The same, if there was room for more files before these started | 0.7 ms |
 
-So `sqlasm` makes room for 16,384 files at its start, which takes 8 µs. Connections to S3 count as open files, too.
+So `asmsql` makes room for 16,384 files at its start, which takes 8 µs. Connections to S3 count as open files, too.
 
 **The rest was many small steps.** Best times of `EXPLAIN` in ms, for whole processes in turns, with nothing else on the 8 cores:
 

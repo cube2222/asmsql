@@ -8,7 +8,7 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, StoredStage, Text};
+use compiler::{Bytes, ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, StoredStage};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// What all threads share.
@@ -79,7 +79,7 @@ pub struct Chunk<'a> {
     /// The numbers that the rows with the same key can be sorted by, each with a value for every row. See [`StoredStage::orders`].
     pub numbers: Vec<Vec<i64>>,
     /// The same for those that are text. They only have numbers once [all rows are there](super::texts).
-    pub texts: Vec<Vec<Text>>,
+    pub texts: Vec<Vec<Bytes>>,
     /// The one that they are sorted by, if they are, and their [ends](super::ends). These are only there once it's known [which ones](super::ends::choose) that are.
     pub order: Vec<i64>,
     pub end: Vec<i64>,
@@ -160,14 +160,14 @@ impl<'a> Chunk<'a> {
 /// Strings of a batch that were copied already, each one with its copy. Many columns only have a few different ones, which come from
 /// a dictionary, and then have the same address. In the next batch, something else can be there.
 struct Copied {
-    texts: [(Text, Text); 1 << COPIED_BITS],
+    texts: [(Bytes, Bytes); 1 << COPIED_BITS],
     /// How many batches of the column to go without this, because most strings weren't in there.
     pause: usize,
 }
 
 const COPIED_BITS: usize = 8;
 const PAUSE: usize = 32;
-const NO_TEXT: Text = Text { first: 0, rest: 0 };
+const NO_TEXT: Bytes = Bytes { first: 0, rest: 0 };
 
 impl Copied {
     fn new() -> Copied {
@@ -178,7 +178,7 @@ impl Copied {
     ///
     /// # Safety
     /// There have to be strings at their addresses.
-    unsafe fn keep_all(&mut self, all: &mut [Text], texts: &mut Texts) -> Result<()> {
+    unsafe fn keep_all(&mut self, all: &mut [Bytes], texts: &mut Texts) -> Result<()> {
         self.texts.fill((NO_TEXT, NO_TEXT));
         let mut new = 0;
         for text in all.iter_mut().filter(|text| text.has_address()) {
@@ -229,7 +229,7 @@ impl Values {
     }
 }
 
-fn numbers_of(texts: &mut [Text]) -> &mut [i64] {
+fn numbers_of(texts: &mut [Bytes]) -> &mut [i64] {
     unsafe { from_raw_parts_mut(texts.as_mut_ptr().cast(), 2 * texts.len()) }
 }
 
@@ -300,7 +300,7 @@ impl<'a, 'm> Worker<'a, 'm> {
             width -= shared.width_of_orders + shared.equal;
             for (((at, is_text), numbers), texts) in shared.orders.iter().zip(of_rows).zip(texts_of_rows) {
                 if *is_text {
-                    texts.extend(keys.chunks_exact(all).map(|key| Text { first: key[*at] as u64, rest: key[at + 1] as u64 }));
+                    texts.extend(keys.chunks_exact(all).map(|key| Bytes { first: key[*at] as u64, rest: key[at + 1] as u64 }));
                 } else {
                     numbers.extend(keys.iter().skip(*at).step_by(all));
                 }
@@ -345,14 +345,14 @@ mod tests {
     #[test]
     fn nulls_with_an_address() {
         let (memory, bytes) = (QueryMemory::new(1 << 30), b"a text that doesn't fit into 16 bytes");
-        let text = Text::new(bytes);
-        let (values, valid) = ([text, Text { first: text.first, rest: 8 }], [0b01]);
+        let text = Bytes::new(bytes);
+        let (values, valid) = ([text, Bytes { first: text.first, rest: 8 }], [0b01]);
         let column = ColumnBatch { values: values.as_ptr().cast(), valid: valid.as_ptr() };
         // Once looking for copies that are there already, and once without that.
         for pause in [0, 1] {
             let (mut own, mut texts) = (Values { kept: Kept::Column(0, Type::Text), values: vec![], present: vec![] }, Texts::new(&memory));
             own.add(column, 2, 0, 2, &mut texts, Some(&mut Copied { pause, ..Copied::new() })).unwrap();
-            let stored: &[Text] = unsafe { from_raw_parts(own.values.as_ptr().cast(), 2) };
+            let stored: &[Bytes] = unsafe { from_raw_parts(own.values.as_ptr().cast(), 2) };
             assert_eq!((unsafe { stored[0].bytes() }, stored[1] == NO_TEXT, &own.present[..]), (&bytes[..], true, &[1, 0][..]));
         }
     }

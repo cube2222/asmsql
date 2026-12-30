@@ -10,7 +10,7 @@ use super::{
     places::Places,
 };
 use crate::{Result, kernels::key_finder, sink::BATCH};
-use compiler::{BUCKET, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, Text, hash_key};
+use compiler::{BUCKET, Bytes, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, hash_key};
 use std::sync::{
     OnceLock,
     atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -289,7 +289,7 @@ impl HashTable<'_, '_> {
 /// # Safety
 /// The strings have to be there.
 unsafe fn is_same_text(a: &[i64], b: &[i64], texts: &[usize]) -> bool {
-    let text = |key: &[i64], at: usize| Text { first: key[at] as u64, rest: key[at + 1] as u64 };
+    let text = |key: &[i64], at: usize| Bytes { first: key[at] as u64, rest: key[at + 1] as u64 };
     (0..a.len()).all(|at| {
         let is_address = at > 0 && texts.contains(&(at - 1)) && a[at - 1] == b[at - 1] && text(a, at - 1).has_address();
         a[at] == b[at] || is_address && unsafe { text(a, at - 1).bytes() == text(b, at - 1).bytes() }

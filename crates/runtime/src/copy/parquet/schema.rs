@@ -256,7 +256,7 @@ pub fn end(fields: &[Field], are_texts: &[bool], mut row_groups: Vec<RowGroup>, 
         .structures(2, schema)
         .long(3, rows as i64)
         .structures(4, groups)
-        .binary(6, concat!("sqlasm version ", env!("CARGO_PKG_VERSION"), " (build 1)").as_bytes())
+        .binary(6, concat!("asmsql version ", env!("CARGO_PKG_VERSION"), " (build 1)").as_bytes())
         .structures(7, orders)
         .finish();
     let len = (footer.len() as u32).to_le_bytes();

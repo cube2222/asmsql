@@ -1,6 +1,6 @@
 //! Comparing strings with constants: whether they are within a range, or in a list.
 
-use super::{SHORT_TEXT, Text, TextVars, compare_texts, equals, length};
+use super::{Bytes, SHORT_TEXT, TextVars, compare_texts, equals, length};
 use crate::Comparison;
 use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{
@@ -86,7 +86,7 @@ impl TextRange {
         let longest = ends.iter().map(|(end, _)| end.text.len()).max().unwrap_or(0);
         let results: Vec<Var<X>> = if longest > SHORT_TEXT {
             let results = ends.into_iter().map(|(end, is_start)| {
-                let constant = Text::new(&end.text);
+                let constant = Bytes::new(&end.text);
                 let constant = [constant.first, constant.rest].map(|number| f.constant::<X>(number));
                 let constant = constant.map(|number| f.variable(number));
                 let order = compare_texts(f, [text.first, text.rest], constant);
@@ -182,10 +182,10 @@ fn number(f: &mut Builder, first: Var<X>, more: Val<X>) -> [Val<X>; 2] {
 pub struct TextList {
     /// Sorted, and all of them are different.
     texts: Vec<Arc<[u8]>>,
-    slots: Vec<Text>,
+    slots: Vec<Bytes>,
 }
 
-const EMPTY: Text = Text::UNKNOWN;
+const EMPTY: Bytes = Bytes::UNKNOWN;
 
 impl TextList {
     pub fn new(mut texts: Vec<Arc<[u8]>>) -> TextList {
@@ -193,14 +193,14 @@ impl TextList {
         texts.dedup();
         let mut slots = vec![EMPTY; (4 * texts.len()).next_power_of_two()];
         for text in &texts {
-            let Text { first, rest } = Text::new(text);
+            let Bytes { first, rest } = Bytes::new(text);
             let last = text.last_chunk().filter(|_| text.len() > SHORT_TEXT).map_or(rest, |last| u64::from_le_bytes(*last));
             let hash = (last.wrapping_mul(HASH_MULTIPLIER) ^ first).wrapping_mul(HASH_MULTIPLIER);
             let mut slot = (hash >> (64 - slots.len().ilog2())) as usize;
             while slots[slot] != EMPTY {
                 slot = (slot + 1) % slots.len();
             }
-            slots[slot] = Text { first, rest };
+            slots[slot] = Bytes { first, rest };
         }
         TextList { texts, slots }
     }
@@ -360,7 +360,7 @@ pub fn compare_with(f: &mut Builder, op: Comparison, left: [Var<X>; 2], right: [
 
 /// Takes two columns with strings, how many rows there are, and where to write the results, which have 32 bits.
 /// Always returns 0.
-pub type CompareFn = unsafe extern "C" fn(*const Text, *const Text, usize, *mut u8) -> u64;
+pub type CompareFn = unsafe extern "C" fn(*const Bytes, *const Bytes, usize, *mut u8) -> u64;
 
 /// The kernel that compares two columns.
 pub fn compare_columns(op: Comparison) -> Function {
@@ -376,7 +376,7 @@ pub fn compare_columns(op: Comparison) -> Function {
     });
     let result = compare_with(&mut f, op, a, b);
     f.str_w(result, out, 0);
-    for (pointer, by) in [(inputs[0], size_of::<Text>()), (inputs[1], size_of::<Text>()), (out, 4)] {
+    for (pointer, by) in [(inputs[0], size_of::<Bytes>()), (inputs[1], size_of::<Bytes>()), (out, 4)] {
         let next = f.add_p_imm(pointer, by);
         f.set(pointer, next);
     }

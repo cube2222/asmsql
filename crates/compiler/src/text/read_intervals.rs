@@ -9,7 +9,7 @@
 //! Everything is read in steps of 8 bytes. The names of units are looked up in a hash table without any collisions, which also has how long each of them is.
 
 use super::{
-    Text, TextWork, WorkSize,
+    Bytes, TextWork, WorkSize,
     intervals::{MONTH, length_of, pack, simple_pack},
     new::NEW_TEXT_SLACK,
     parse::{AROUND, InTexts, MOST_SHOWN, error, no_result},
@@ -82,12 +82,12 @@ pub fn simple(text: &[u8], explains: bool, can_be_cut: bool) -> Vec<u8> {
 }
 
 /// What the kernel leaves out.
-pub fn read_unusual(texts: &[Text], explains: bool, can_be_cut: bool, results: *mut Text, work: &mut TextWork) {
+pub fn read_unusual(texts: &[Bytes], explains: bool, can_be_cut: bool, results: *mut Bytes, work: &mut TextWork) {
     for (number, text) in texts.iter().enumerate() {
         unsafe {
             let result = simple(text.bytes(), explains, can_be_cut);
             work.strings.copy_from_nonoverlapping(result.as_ptr(), result.len());
-            results.add(number).write_unaligned(Text::new(std::slice::from_raw_parts(work.strings, result.len())));
+            results.add(number).write_unaligned(Bytes::new(std::slice::from_raw_parts(work.strings, result.len())));
             work.strings = work.strings.add(result.len());
         }
     }
@@ -134,7 +134,7 @@ fn first_byte(f: &mut Builder, bits: Val<X>, most: Val<X>) -> Val<X> {
 pub fn kernel(explains: bool) -> Function {
     static EMPTY: LazyLock<Vec<u8>> = LazyLock::new(|| simple(b"", true, false));
     let (mut texts, at) = InTexts::new();
-    let empty = if explains { Text::new(&EMPTY) } else { Text::default() };
+    let empty = if explains { Bytes::new(&EMPTY) } else { Bytes::default() };
     texts.empty = [empty.first, empty.rest];
     let (end, out, work, unusual) = (texts.end(), texts.out(), texts.work(), texts.unusual());
     let f = texts.f();

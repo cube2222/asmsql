@@ -21,7 +21,7 @@ use crate::{
     text::Texts,
 };
 use backend::Kernel;
-use compiler::{KeyEnd, LeftOfGroup, Order, SortedGroups, Text, TextGroupState, TextGroups, TextGroupsFn, text_of};
+use compiler::{Bytes, KeyEnd, LeftOfGroup, Order, SortedGroups, TextGroupState, TextGroups, TextGroupsFn, text_of};
 
 /// The code, and what's the same for all threads.
 struct Joining<'a> {
@@ -71,7 +71,7 @@ pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroup
     for group in edges.chunk_by_mut(|a, b| joining.groups.same(&a.row, &b.row)) {
         pairs.extend([group[0].row[0], group[0].row.as_ptr() as i64]);
         if group.len() > 1 {
-            let pieces: Vec<Text> = group.iter_mut().map(|edge| *unsafe { text_of(edge.row.as_mut_ptr(), joining.at) }).collect();
+            let pieces: Vec<Bytes> = group.iter_mut().map(|edge| *unsafe { text_of(edge.row.as_mut_ptr(), joining.at) }).collect();
             wholes.push((&mut group[0].row, put_together(&pieces, joining.separator, &mut last, large_len, &mut large)?));
         }
     }
@@ -81,7 +81,7 @@ pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroup
         Ok(())
     })?;
     for (row, (start, len)) in wholes {
-        *unsafe { text_of(row.as_mut_ptr(), joining.at) } = Text::new(unsafe { std::slice::from_raw_parts(start, len) });
+        *unsafe { text_of(row.as_mut_ptr(), joining.at) } = Bytes::new(unsafe { std::slice::from_raw_parts(start, len) });
     }
     if !pairs.is_empty() {
         rows.push(output(shared, &joining.output, Sorted::Pairs(&pairs), joining.words, 0..usize::MAX)?);
@@ -92,8 +92,8 @@ pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroup
 
 /// Makes room for a single text from some neighboring pieces of it, and returns where it is, and its length. `large` gets the addresses of all parts with
 /// `large_len` bytes that still have to be copied there, from and to.
-fn put_together(pieces: &[Text], separator: &[u8], texts: &mut Texts, large_len: usize, large: &mut Vec<(usize, usize)>) -> Result<(*const u8, usize)> {
-    let len = pieces.iter().map(Text::len).sum::<usize>() + (pieces.len() - 1) * separator.len();
+fn put_together(pieces: &[Bytes], separator: &[u8], texts: &mut Texts, large_len: usize, large: &mut Vec<(usize, usize)>) -> Result<(*const u8, usize)> {
+    let len = pieces.iter().map(Bytes::len).sum::<usize>() + (pieces.len() - 1) * separator.len();
     let start = texts.allocate(checked(len)?)?;
     let mut to = start;
     for (number, piece) in pieces.iter().enumerate() {

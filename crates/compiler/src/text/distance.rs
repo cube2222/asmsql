@@ -12,7 +12,7 @@
 //!
 //! The kernel takes texts with only ASCII, of which the shorter one has at most 64 characters. All others go to the same in plain Rust, with as many times 64 characters as needed.
 
-use super::{Text, TextVars, length, substring::branch_if_not_ascii};
+use super::{Bytes, TextVars, length, substring::branch_if_not_ascii};
 use backend::{B16, BitRange, Builder, Cond, Function, Mask, P, Val, X};
 
 /// How many characters fit in the bits of a number.
@@ -28,7 +28,7 @@ pub fn kernel() -> Function {
     f.branch_zero(left, end);
     let next = f.place_here();
     let texts = [0, 1].map(|text| {
-        let place = f.add_p_imm(values, text * size_of::<Text>());
+        let place = f.add_p_imm(values, text * size_of::<Bytes>());
         let (first, rest) = f.ldp_x(place, 0);
         TextVars { first: f.variable(first), rest: f.variable(rest), place: f.variable(place) }
     });
@@ -106,7 +106,7 @@ pub fn kernel() -> Function {
     }
     f.place(done);
     f.str_x(result, out, 0);
-    for (pointer, by) in [(values, 2 * size_of::<Text>()), (out, size_of::<i64>())] {
+    for (pointer, by) in [(values, 2 * size_of::<Bytes>()), (out, size_of::<i64>())] {
         let after = f.add_p_imm(pointer, by);
         f.set(pointer, after);
     }

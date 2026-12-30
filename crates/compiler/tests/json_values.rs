@@ -2,7 +2,7 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    JsonFunction, JsonRecord, RowFunction, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
+    Bytes, JsonFunction, JsonRecord, RowFunction, TEXT_SLACK, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
     json_values::{Filter, Form, Found, InLine, JsonChange, Path, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
     lists::{Item, list_of},
     run_text,
@@ -196,15 +196,15 @@ fn some_path(nodes: &[Node], random: &mut Random) -> Vec<Step> {
 /// Strings, each at the end of its own memory, with something after it that looks like more of it.
 struct Views {
     memory: Vec<Vec<u8>>,
-    views: Vec<Text>,
+    views: Vec<Bytes>,
 }
 
 impl Views {
     fn new(strings: &[Vec<u8>], random: &mut Random) -> Views {
         let mut slack = |len: usize| random.pick(&[&b"\"a\":1,"[..], b"}", b"]", b"\"", b"\\", b"\n", b" ", b"{\"key\":", b"5", b",", b":", b".", b"e5"]).iter().cycle().take(len).copied().collect::<Vec<u8>>();
         let memory: Vec<Vec<u8>> = strings.iter().map(|text| [&text[..], &slack(TEXT_SLACK)].concat()).collect();
-        let mut views: Vec<Text> = memory.iter().zip(strings).map(|(memory, text)| Text::new(&memory[..text.len()])).collect();
-        views.extend(slack(TEXT_SLACK).as_chunks::<16>().0.iter().map(|bytes| Text { first: u64::from_le_bytes(bytes[..8].try_into().unwrap()), rest: u64::from_le_bytes(bytes[8..].try_into().unwrap()) }));
+        let mut views: Vec<Bytes> = memory.iter().zip(strings).map(|(memory, text)| Bytes::new(&memory[..text.len()])).collect();
+        views.extend(slack(TEXT_SLACK).as_chunks::<16>().0.iter().map(|bytes| Bytes { first: u64::from_le_bytes(bytes[..8].try_into().unwrap()), rest: u64::from_le_bytes(bytes[8..].try_into().unwrap()) }));
         Views { memory, views }
     }
 
@@ -233,14 +233,14 @@ impl Compiled {
 
     /// Runs the kernel for all strings that are in there, and the interpreter as well, which checks what they read and write. `read` turns the
     /// two numbers of a result into something else while its strings exist. Also returns how many strings the kernel left out.
-    fn run<R: PartialEq + Debug>(&self, strings: &[Vec<u8>], interpreted: bool, random: &mut Random, read: impl Fn(&Reader, Text) -> R) -> (Vec<R>, usize) {
+    fn run<R: PartialEq + Debug>(&self, strings: &[Vec<u8>], interpreted: bool, random: &mut Random, read: impl Fn(&Reader, Bytes) -> R) -> (Vec<R>, usize) {
         let views = Views::new(strings, random);
         let run = |interpreted: bool| {
             // Exactly as much as it says, with something in there from before.
             let size = self.function.work_size(strings.iter().map(Vec::len));
             let (mut memory, mut stack) = (vec![0xa5u8; size.strings], vec![0xa5u8; size.stack]);
             let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() }];
-            let mut results = vec![Text { first: 7, rest: 7 }; strings.len()];
+            let mut results = vec![Bytes { first: 7, rest: 7 }; strings.len()];
             let mut left_out = 0;
             if interpreted {
                 let ranges = [views.ranges(), self.function.memory(), vec![range(&results), range(&work), range(&memory), range(&stack)]].concat();
@@ -289,9 +289,9 @@ impl Compiled {
     }
 }
 
-fn text(bytes: &[u8; 16]) -> Text {
+fn text(bytes: &[u8; 16]) -> Bytes {
     let [first, rest] = [&bytes[..8], &bytes[8..]].map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()));
-    Text { first, rest }
+    Bytes { first, rest }
 }
 
 /// Reads results, which have to be in this memory if they have an address.
@@ -300,18 +300,18 @@ struct Reader {
 }
 
 impl Reader {
-    fn bytes(&self, text: Text) -> &[u8] {
+    fn bytes(&self, text: Bytes) -> &[u8] {
         let bytes = text.rest as usize..text.rest as usize + text.len();
         assert!(self.memory.iter().any(|range| range.start <= bytes.start && bytes.end <= range.end), "a result is somewhere else");
         unsafe { std::slice::from_raw_parts(text.rest as *const u8, text.len()) }
     }
 
-    fn found(&self, function: &JsonFunction, result: Text) -> Found {
+    fn found(&self, function: &JsonFunction, result: Bytes) -> Found {
         match (result.rest, result.first) {
             (MISSING, 0) => Found::Nothing,
             _ if function.ty().is_text() => {
                 let bytes = if result.has_address() { self.bytes(result).to_vec() } else { unsafe { result.bytes().to_vec() } };
-                assert!(result.has_address() || result == Text::new(&bytes), "short strings have zeros after them");
+                assert!(result.has_address() || result == Bytes::new(&bytes), "short strings have zeros after them");
                 Found::Text(bytes)
             }
             (0, number) => Found::Number(number as i64),
@@ -321,7 +321,7 @@ impl Reader {
 }
 
 /// A kernel that can't do anything.
-unsafe extern "C" fn leaves_all_out(_: *const Text, count: usize, _: *mut u8, _: *mut TextWork) -> usize {
+unsafe extern "C" fn leaves_all_out(_: *const Bytes, count: usize, _: *mut u8, _: *mut TextWork) -> usize {
     count
 }
 
@@ -862,7 +862,7 @@ fn rows_of(items: &JsonItems, strings: &[Vec<u8>], most: usize, interpreted: boo
     let views = Views::new(strings, random);
     let (functions, with_items) = if let JsonItems::All { functions, with_items } = items { (&functions[..], *with_items) } else { (&[][..], true) };
     let of_items = JsonFunction { path: [].into(), form: if let JsonItems::Found { form, .. } = items { *form } else { Form::Json } };
-    let (mut parents, mut values, mut records) = (vec![0u32; most], vec![Text::default(); if with_items { most } else { 0 }], vec![Text::default(); most * functions.len()]);
+    let (mut parents, mut values, mut records) = (vec![0u32; most], vec![Bytes::default(); if with_items { most } else { 0 }], vec![Bytes::default(); most * functions.len()]);
     let mut memory = vec![0xa5u8; items.strings(strings.iter().map(Vec::len).sum(), most)];
     let mut state = ItemsState {
         texts: views.views.as_ptr(), rows: strings.len(), row: 0, at: null(), most, parents: parents.as_mut_ptr(), items: values.as_mut_ptr(), records: records.as_mut_ptr(), has_nulls: 0,
@@ -939,13 +939,13 @@ impl InLines {
     /// Runs the kernel for several functions, and also in the interpreter. Returns `None` for each text that they leave out.
     fn find(&self, functions: &[JsonFunction], interpreted: bool) -> Vec<Option<Vec<Found>>> {
         let function = if let [function] = functions { TextFunction::Json(function.clone()) } else { TextFunction::JsonRecord(JsonRecord { functions: functions.into() }) };
-        let (code, width) = (find_kernel(functions, true), size_of::<Text>());
+        let (code, width) = (find_kernel(functions, true), size_of::<Bytes>());
         let kernel = Kernel::new(&code.allocate(Pool::ALL));
         let run = |interpreted: bool| {
             let size = function.work_size(self.texts.iter().map(|text| text.end as usize - text.start as usize));
             let (mut memory, mut stack) = (vec![0xa5u8; size.strings], vec![0xa5u8; size.stack]);
             let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() }];
-            let mut results = vec![Text { first: 7, rest: 7 }; self.texts.len()];
+            let mut results = vec![Bytes { first: 7, rest: 7 }; self.texts.len()];
             let ranges = [vec![range(&self.memory), range(&self.texts), range(&results), range(&work), range(&memory), range(&stack)], function.memory()].concat();
             let (mut start, mut left_out) = (0, vec![]);
             while start < self.texts.len() {
@@ -964,7 +964,7 @@ impl InLines {
             }
             assert!(work[0].strings as usize <= range(&memory).end);
             let reader = Reader { memory: vec![range(&self.memory[..self.memory.len() - TEXT_SLACK]), range(&memory)] };
-            let read = |result: &Text| {
+            let read = |result: &Bytes| {
                 let entries = if let [_] = functions { [result.first.to_le_bytes(), result.rest.to_le_bytes()].concat() } else { reader.bytes(*result).to_vec() };
                 assert_eq!(entries.len(), functions.len() * width);
                 functions.iter().zip(entries.as_chunks::<16>().0).map(|(function, entry)| reader.found(function, text(entry))).collect()
@@ -1189,11 +1189,11 @@ fn texts_at_the_end_of_memory() {
                 bytes[start..][..text.len()].copy_from_slice(&text);
                 bytes[PAGE - TEXT_SLACK..].fill(after[0]);
                 // Longer than what's in the view itself, so that it has an address.
-                let views = [Text::new(&bytes[start..][..text.len()]); 5];
+                let views = [Bytes::new(&bytes[start..][..text.len()]); 5];
                 let size = compiled.function.work_size([text.len()].into_iter());
                 let (mut new, mut stack) = (vec![0u8; size.strings], vec![0u8; size.stack]);
                 let mut work = TextWork { strings: new.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() };
-                let mut results = [Text::default(); 1];
+                let mut results = [Bytes::default(); 1];
                 unsafe { run_text(&compiled.function, compiled.kernel.function::<TextFn>(), || unreachable!("there's no other kernel"), &views[..1], results.as_mut_ptr().cast(), &mut work) };
             }
         }

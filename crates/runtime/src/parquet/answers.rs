@@ -23,7 +23,7 @@ use crate::{
     limit::ReadMemory,
     sink::BATCH,
 };
-use compiler::{ColumnBatch, ColumnType, Comparison, Decoder, ROWS_PER_STEP, TEXT_SLACK, Text, TextFunction, Type, lists::{ConstantItem, ListKind}};
+use compiler::{Bytes, ColumnBatch, ColumnType, Comparison, Decoder, ROWS_PER_STEP, TEXT_SLACK, TextFunction, Type, lists::{ConstantItem, ListKind}};
 use std::{ops::Range, ptr::null, slice::from_raw_parts_mut};
 
 /// Something about a list. All of these are null without one.
@@ -121,7 +121,7 @@ impl Item {
             match ty {
                 ColumnType::Int32 => to.cast::<u32>().write(value.cast::<u32>().read()),
                 ColumnType::Int64 => to.cast::<u64>().write(value.cast::<u64>().read()),
-                ColumnType::Text => to.cast::<Text>().write(value.cast::<Text>().read()),
+                ColumnType::Text => to.cast::<Bytes>().write(value.cast::<Bytes>().read()),
             }
         }
     }
@@ -552,7 +552,7 @@ impl<'b> Look<'b> {
                 Places::ByRow(places) => unsafe { from.copy(self.of.stored(), |row| places[number][row], item) },
             }
             if self.of.is_text() && !nest.source.keeps_texts() {
-                let texts = unsafe { from_raw_parts_mut(item.values.as_mut_ptr().cast::<Text>(), rows.end) };
+                let texts = unsafe { from_raw_parts_mut(item.values.as_mut_ptr().cast::<Bytes>(), rows.end) };
                 texts[rows.start..].iter_mut().filter(|text| text.has_address()).for_each(|text| *text = unsafe { self.picks.texts.copy(text, self.memory) });
             }
         }
@@ -625,7 +625,7 @@ impl<'b> Look<'b> {
             unsafe {
                 if ty == ColumnType::Text {
                     // Its memory is used again for the next list.
-                    let text = self.picks.texts.copy(&*value.cast::<Text>(), self.memory);
+                    let text = self.picks.texts.copy(&*value.cast::<Bytes>(), self.memory);
                     self.items[item].set(ty, row, (&raw const text).cast());
                 } else {
                     self.items[item].set(ty, row, value);
@@ -685,7 +685,7 @@ impl<'b> Look<'b> {
                 let item = &mut self.items[*item as usize];
                 unsafe {
                     if ty == ColumnType::Text && !are_kept {
-                        let text = texts.copy(&*value.cast::<Text>(), self.memory);
+                        let text = texts.copy(&*value.cast::<Bytes>(), self.memory);
                         item.set(ty, *row as usize, (&raw const text).cast());
                     } else {
                         item.set(ty, *row as usize, value);

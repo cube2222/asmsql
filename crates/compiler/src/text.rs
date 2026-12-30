@@ -72,7 +72,7 @@ use std::{array::from_fn, fmt, mem::offset_of, ops::Range, sync::Arc};
 /// It must be possible to read [`TEXT_SLACK`] bytes after the end of a string.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Text {
+pub struct Bytes {
     pub first: u64,
     pub rest: u64,
 }
@@ -82,19 +82,19 @@ pub const SHORT_TEXT: usize = 12;
 
 pub const TEXT_SLACK: usize = 64;
 
-impl Text {
+impl Bytes {
     /// Stands for something that isn't known. No string is as long as that.
-    pub const UNKNOWN: Text = Text { first: u64::MAX, rest: 0 };
+    pub const UNKNOWN: Bytes = Bytes { first: u64::MAX, rest: 0 };
 
     /// It's only valid as long as the bytes are, if there are more than [`SHORT_TEXT`].
-    pub fn new(bytes: &[u8]) -> Text {
+    pub fn new(bytes: &[u8]) -> Bytes {
         let number = |from: usize, to: usize| {
             let bytes = &bytes[from.min(bytes.len())..to.min(bytes.len())];
             bytes.iter().rev().fold(0, |number, byte| number << 8 | *byte as u64)
         };
         let len = u32::try_from(bytes.len()).expect("a string has less than 4 GB");
         let rest = if bytes.len() <= SHORT_TEXT { number(4, SHORT_TEXT) } else { bytes.as_ptr() as u64 };
-        Text { first: number(0, 4) << 32 | len as u64, rest }
+        Bytes { first: number(0, 4) << 32 | len as u64, rest }
     }
 
     pub fn len(&self) -> usize {
@@ -133,8 +133,8 @@ impl ConstantText {
         &self.padded[..self.padded.len() - TEXT_SLACK]
     }
 
-    pub fn text(&self) -> Text {
-        Text::new(self.bytes())
+    pub fn text(&self) -> Bytes {
+        Bytes::new(self.bytes())
     }
 
     /// Everything that can be read.
@@ -241,17 +241,17 @@ pub enum TextFunction {
 }
 
 /// Takes strings, how many there are, and where to write the results. It must be possible to read [`TEXT_SLACK`] bytes after the
-/// last [`Text`]. Returns how many strings are left, which is more than 0 if it can't do the next one. See [`run_text`].
+/// last [`Bytes`]. Returns how many strings are left, which is more than 0 if it can't do the next one. See [`run_text`].
 ///
 /// The last one is only for functions that [need it](TextFunction::needs_work). The memory has to be as large as
 /// [`TextFunction::work_size`] says. New strings are somewhere in it, and this moves on to where more of them can go.
-pub type TextFn = unsafe extern "C" fn(*const Text, usize, *mut u8, *mut TextWork) -> usize;
+pub type TextFn = unsafe extern "C" fn(*const Bytes, usize, *mut u8, *mut TextWork) -> usize;
 
 /// Calculates a function for some strings. `other` returns the kernel for those that the first one can't do, if there is one.
 ///
 /// # Safety
 /// See [`TextFn`].
-pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn() -> TextFn, texts: &[Text], results: *mut u8, work: &mut TextWork) {
+pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn() -> TextFn, texts: &[Bytes], results: *mut u8, work: &mut TextWork) {
     let width = function.stored().width();
     let run = |start: usize, work: &mut TextWork| unsafe { kernel(texts[start..].as_ptr(), texts.len() - start, results.add(start * width), work) };
     let mut left = run(0, work);
@@ -474,7 +474,7 @@ impl TextFunction {
             let result = self.emit(&mut f, text);
             if self.stored() == ColumnType::Int32 { f.str_w(result, out, 0) } else { f.str_x(result, out, 0) }
         }
-        for (pointer, by) in [(input, size_of::<Text>()), (out, self.stored().width())] {
+        for (pointer, by) in [(input, size_of::<Bytes>()), (out, self.stored().width())] {
             let next = f.add_p_imm(pointer, by);
             f.set(pointer, next);
         }
@@ -565,7 +565,7 @@ impl TextFunction {
             TextFunction::IntervalLength => intervals::length_of_large(f, text),
             TextFunction::JsonEntry(number) => {
                 let record = address(f, text.rest);
-                let (first, rest) = f.ldp_x(record, number * size_of::<Text>());
+                let (first, rest) = f.ldp_x(record, number * size_of::<Bytes>());
                 [first, rest]
             }
             TextFunction::List(function) => function.emit_text(f, text),
@@ -649,7 +649,7 @@ impl TextFunction {
     }
 }
 
-/// A string in generated code, as the two numbers of a [`Text`].
+/// A string in generated code, as the two numbers of a [`Bytes`].
 #[derive(Clone, Copy)]
 pub struct TextVars {
     pub first: Var<X>,
@@ -796,7 +796,7 @@ pub fn compare_texts(f: &mut Builder, left: [Var<X>; 2], right: [Var<X>; 2]) -> 
 /// Without any branches. If the length or the first 4 bytes differ, the string is replaced by the constant, so that the
 /// rest doesn't have to be loaded. The constant has to exist for as long as the code does.
 pub(crate) fn equals(f: &mut Builder, first: Var<X>, rest: Var<X>, text: &[u8]) -> Val<X> {
-    let expected = Text::new(text);
+    let expected = Bytes::new(text);
     let same = f.constant::<X>(expected.first);
     let mut different = f.eor_x(first, same);
     if !expected.has_address() {

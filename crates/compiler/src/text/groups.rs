@@ -8,7 +8,7 @@
 //! First, [`TextGroups::Measure`] says how long all of this can get. So nothing ever has to grow, and the new texts come right after each other. The first row of
 //! each group then gets the new text in place of its own.
 
-use super::{ConstantText, Text, TextVars, new::NewString};
+use super::{Bytes, ConstantText, TextVars, new::NewString};
 use crate::{KeyEnd, generate::branch_if_different};
 use backend::{Builder, Cond, Function, P, Var, X};
 use std::mem::offset_of;
@@ -164,6 +164,6 @@ fn finish_group(f: &mut Builder, at: usize, separator: &ConstantText, new: NewSt
 ///
 /// # Safety
 /// There has to be one, and only this can use it at the time.
-pub unsafe fn text_of<'a>(row: *mut i64, at: usize) -> &'a mut Text {
+pub unsafe fn text_of<'a>(row: *mut i64, at: usize) -> &'a mut Bytes {
     unsafe { &mut *row.add(at).cast() }
 }

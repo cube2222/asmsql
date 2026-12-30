@@ -45,12 +45,17 @@ def main():
     # Nothing to compare with if we failed, or everybody else did.
     speedup = lambda times: fastest(times) / times["sqlasm"] if ran(times, ["sqlasm"]) and fastest(times) else None
 
-    out = ["Added up over the queries that all four engines can run:\n"]
+    out = ["Added up over all queries. If an engine doesn't finish some of them, it has no total, and there's a second row without these queries:\n"]
     rows = []
     for name, queries in full.items():
-        common = [times for times in queries.values() if ran(times)]
-        rows.append([TITLES[name], f"{len(common)} of {len(queries)}", *(f"{sum(times[engine] for times in common) / 1000:.2f} s" for engine in ENGINES)])
-    out.append(table(["", "Queries", *(NAMES[engine] for engine in ENGINES)], rows))
+        everything = list(queries.values())
+        missing = [query for query, times in queries.items() if not ran(times)]
+        total = lambda times, engine: f"{sum(time[engine] for time in times) / 1000:.2f} s"
+        rows.append([f"{TITLES[name]}, all {len(everything)}", *(total(everything, engine) if all(ran(times, [engine]) for times in everything) else "-" for engine in ENGINES)])
+        if missing:
+            rest = [times for times in everything if ran(times)]
+            rows.append([f"{TITLES[name]}, without {', '.join(query.upper() for query in missing)}", *(total(rest, engine) for engine in ENGINES)])
+    out.append(table(["Queries", *(NAMES[engine] for engine in ENGINES)], rows))
 
     out.append("How many times as fast we are, as a geometric average over each query that both can run, and in how many queries we're faster or slower than the fastest of the others:\n")
     rows = []

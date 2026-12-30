@@ -7,8 +7,9 @@ Designed on 2026-12-29.
 | 1. Groups | Built, see [below](#step-1-groups-built). [How it works](../architecture/grouping-and-sorting.md#groups-on-disk) is in the architecture |
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
-| Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
-| 4. Joins | Not started |
+| 4. Joins | Started, see [below](#step-4-joins) |
+| 5. Results between parts | Not started, see [below](#results-between-parts) |
+| 6. Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
 
 **To continue,** start with what's left open in [step 1](#what-step-1-leaves-open) and [step 3](#what-step-3-leaves-open). `runtime/src/spill/` knows nothing about groups or sorting, so joins can use it as it is: it writes rows with their texts, reads them again, waits for the disk, and chooses what goes there (`Chosen`).
 
@@ -31,7 +32,7 @@ Designed on 2026-12-29.
 - **We group more before anything is written.** If memory gets scarce, each thread [merges its partitions](../architecture/grouping-and-sorting.md) today, and only keeps groups. Only if that doesn't free enough, it's worth writing. DuckDB and Umami write what a small table in the cache had, so the same group can be written many times.
 - **Sorts split by ranges, and the footers say which ones.** That's how we [sort in memory](../architecture/grouping-and-sorting.md#how-sorting-runs) already. Ranges that fit stay in memory and are never written, nothing has to be merged, and a `LIMIT` or `OFFSET` only reads its own ranges.
 - **Rows without a match are never written.** The Bloom filter of a stored table knows all of its keys, also of the partitions on disk. In DuckDB's paper, each row is written whose partition isn't there.
-- **Each pair of partitions chooses its own side.** Once both are on disk, their exact sizes are known. So the smaller one is stored, whichever table it's from. We can already store either side of all joins.
+- **Several tables on disk don't mean that rows are written several times.** Rows can be sorted by the partitions of all tables at once, if that moves fewer bytes.
 - **Rows are narrow before they're compressed,** because the statistics say how many bits each value needs. [Blocks get even smaller](#step-2-smaller-blocks-built) before they're written, with our own code.
 
 ## Blocks
@@ -186,17 +187,51 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 ## Step 4: joins
 
-1. A table that's stored and doesn't fit is split by the hash of the key by which others find it. The first partitions stay in memory.
-2. The next table is read as usual. If a row's partition isn't there, but the Bloom filter has its key, the row is written with everything that's still needed of it, also with the numbers of its matches in other tables, which stay in memory. If the filter doesn't have the key, there's certainly no match, so the row is left out, or goes on without one in a `LEFT JOIN`.
-3. Then come further rounds, each with as many partitions as fit. For groups and everything else after the join, they're like further tables of a `UNION ALL`, which works today.
+**What fails today** (TPC-H and TPC-DS at scale factor 5, with `--spill`, 2026-12-30):
 
-**Only one table of a stage is split.** All others stay in memory, so their row numbers stay valid. If two don't fit, the planner runs the first join on its own, and stores its result on disk, split by the key of the second one. It already plans again after each part, with exact sizes.
+| | Limit | Queries that fail in ours | In DuckDB |
+|---|---|---|---|
+| TPC-H | 200 MB | Q10 | Q10 and Q13 |
+| | 100 MB | Q9 and Q10 | 11 of 22, among them both of these |
+| | 50 MB | Q9, Q10 and Q21 | All but Q1 and Q6 |
+| TPC-DS | 400 MB | Q78 | Q78 |
+| | 100 MB | Q4, Q11, Q14, Q51, Q64, Q67, Q74, Q75, Q78, Q87, Q95 and Q97 | 28 of 99, among them all of these but Q97 |
 
-**If a single key has too many rows,** splitting by more bits never helps. So if a partition doesn't get smaller, the other side is stored. If that one doesn't fit either, it's an error. That isn't worth more work: with 1 GB and rows of 16 bytes, both sides have over 60M rows with this key, which is 4 quadrillion pairs. `EXISTS` and `IN` only store each key once, so they don't have the problem unless there's another condition.
+- **About half of ours fail because of stored tables:** TPC-H Q9, Q10 and Q21, TPC-DS Q4, Q11, Q64 and Q95. In none of the four whose order we looked at (Q9, Q10, Q21, Q95), it's the last table that looks up the one that doesn't fit. In Q9 and Q10, that table is stored itself. In Q21 and Q95, it marks rows, which are then read again.
+- **The other half fails because of [results that are stored between parts](#results-between-parts):** Q14, Q51, Q74, Q75, Q87 and Q97. Q78 needs both. Q67 fails in a grouping.
 
-**That works for all joins with an equality,** also outer ones, `EXISTS`, and joins by time, because everything about a key is in one partition. Without an equality, tables still have to fit.
+**Which tables go to disk, and when:** while a table is stored, once all stored tables together take about half of the limit. The other half is for groups, sorts and writing. Tables that are finished stay in memory. Each one is split by its own key, by which the next table finds its rows. So several tables can be on disk, each split in its own way. As with groups, only as many partitions as needed are written, the last ones first.
 
-**Later:** results that are stored between the parts of a statement, such as a `WITH` that's used twice. They'd be blocks as well.
+**The table that looks them up** goes on right away with all rows whose partitions are in memory. The others are written, unless the Bloom filter rules them out. Then partitions are loaded, and the rows go through the same generated code.
+
+**With several tables on disk,** there are two ways to do that:
+
+- **Combinations:** rows are written once, sorted by the partitions of all tables. But the partitions of the second table are read again for each one of the first, and there can be too many combinations. So there's a limit for their number.
+- **One after the other:** rows are written again for each table, and each partition is only read once.
+
+All sizes are known by then, so it can be calculated which one moves fewer bytes.
+
+**If the table that looks them up is stored as well,** its rows get the columns of the one on disk, because its partitions are gone after that. Row numbers only ever point to tables in memory.
+
+**What's known about a stored table** decides how the query goes on: how many rows it has, the bounds of its columns, and the most matches of a key. The first two are easy to put together over all partitions. For the third, an upper limit is enough: rows are counted by some more bits of their hash while they're written, and no key can have more than the largest of these counters. If that's too coarse, sums have 128 bits.
+
+**If a single key has too many rows:**
+
+- **In the table that looks up,** that's no problem, because its rows are read block by block.
+- **In the stored table,** a partition that's too large is split by more bits, before the other table is read. If that doesn't help, it's loaded in pieces, and the rows of the other table are read again for each piece. All of these pairs have to be made anyway, so that hardly matters. It only works for inner joins.
+
+**Which joins can do that:** inner and outer joins, `EXISTS`, `NOT EXISTS` and `IN`, and also inequalities, `ASOF` and periods if there's an equality as well, because everything about a key is in one partition. Inner joins without an equality are loaded in pieces.
+
+**Which can't:** other joins without an equality, totals over ranges without pairs, recursions, and queries where the order of the last table matters, such as `string_agg` without `ORDER BY`. They fail with the usual message, which says so.
+
+**What's turned off once a table is on disk:** grouping by row numbers, grouping before the lookups, and stopping at too many pairs.
+
+**In this order,** each as a commit of its own, with its part of a random test: one table on disk with an inner join, several tables, the other kinds of joins, and keys that don't fit.
+
+<a id="results-between-parts"></a>
+## Step 5: results between parts
+
+A result that another part reads, such as a subquery with groups or a `WITH` that's used twice, goes to disk in blocks, and is read as a table again. Today, it's even in memory twice for a moment: as rows, and as the columns that are made from them. That's needed for as many queries as the joins.
 
 ## Tests
 

@@ -14,6 +14,7 @@
 mod chosen;
 mod disk;
 mod packed;
+pub mod parts;
 #[cfg(test)]
 mod tests;
 

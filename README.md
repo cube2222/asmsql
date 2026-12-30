@@ -45,11 +45,8 @@ While the project tries to avoid benchmaxxing, and there's many heavily optimize
 
 ## Usage Examples
 
-Files are tables, and their columns are found out automatically:
-
 ```
-~> asmsql "
-SELECT year(o_orderdate) AS year, count(*) AS orders, median(o_totalprice) AS median_price
+~> asmsql "SELECT year(o_orderdate) AS year, count(*) AS orders, median(o_totalprice) AS median_price
 FROM 'orders.parquet'
 WHERE o_orderpriority = '1-URGENT'
 GROUP BY ALL ORDER BY year LIMIT 5"
@@ -64,8 +61,7 @@ year	orders	median_price
 Queries are planned further while they run, so `EXPLAIN ANALYZE` first shows the query, and then what was done and when:
 
 ```
-~> asmsql "
-EXPLAIN ANALYZE
+~> asmsql "EXPLAIN ANALYZE
 SELECT n_name AS nation, count(*) AS orders, sum(o_totalprice) AS total
 FROM 'orders.parquet'
 JOIN 'customer.parquet' ON o_custkey = c_custkey

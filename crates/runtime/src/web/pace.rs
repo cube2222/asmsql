@@ -17,7 +17,11 @@ use tokio::{
 /// A small request mostly waits for its first byte, while a large one receives data most of the time. So
 /// each takes permits for the share of the time in which it receives data. With too few requests, the
 /// network isn't busy. With too many, it loses packets, and S3 takes a while to send them again.
-pub struct Limit(Semaphore);
+pub struct Limit {
+    permits: Semaphore,
+    /// The fewest that a request takes.
+    least: usize,
+}
 
 /// Permits for a connection that receives data all the time.
 const FULL: usize = 1024;
@@ -32,8 +36,8 @@ const LEAST: usize = 16;
 /// What a connection could receive in the time that it takes until the first byte.
 const LATENCY_BYTES: usize = 3 << 20;
 
-fn permits(bytes: usize) -> usize {
-    (FULL * bytes / (bytes + LATENCY_BYTES)).max(LEAST)
+fn permits(bytes: usize, least: usize) -> usize {
+    (FULL * bytes / (bytes + LATENCY_BYTES)).max(least)
 }
 
 fn all_permits() -> usize {
@@ -43,16 +47,21 @@ fn all_permits() -> usize {
 
 /// How many requests of this size run at once.
 pub fn at_once(bytes: usize) -> usize {
-    all_permits() / permits(bytes)
+    all_permits() / permits(bytes, LEAST)
 }
 
 impl Limit {
     pub fn new() -> Self {
-        Limit(Semaphore::new(all_permits()))
+        Limit { permits: Semaphore::new(all_permits()), least: LEAST }
+    }
+
+    /// So many at once, however large they are.
+    pub fn of(count: usize) -> Self {
+        Limit { permits: Semaphore::new(count * FULL), least: FULL }
     }
 
     pub async fn acquire(&self, bytes: usize) -> SemaphorePermit<'_> {
-        self.0.acquire_many(permits(bytes) as u32).await.expect("it's never closed")
+        self.permits.acquire_many(permits(bytes, self.least) as u32).await.expect("it's never closed")
     }
 }
 

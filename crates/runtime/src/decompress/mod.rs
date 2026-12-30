@@ -12,6 +12,7 @@ mod inflate;
 mod stream;
 
 use crate::{broken::require, limit::{Counted, ReadMemory}};
+use compiler::without_query;
 use gzip::Gzip;
 use std::cell::RefCell;
 use stream::Zstd;
@@ -50,11 +51,13 @@ pub const MOST_IN_GZIP: usize = 1032;
 
 /// Whether the name of a file says that it's compressed.
 pub fn is_compressed(name: &str) -> bool {
+    let name = without_query(name);
     without_ending(name) != name
 }
 
 /// The name without `.gz` or `.zst`.
 pub fn without_ending(name: &str) -> &str {
+    let name = without_query(name);
     match name.rsplit_once('.') {
         Some((without, ending)) if ["gz", "zst"].iter().any(|other| ending.eq_ignore_ascii_case(other)) => without,
         _ => name,

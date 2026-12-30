@@ -729,6 +729,7 @@ With `union_by_name = true`, or `--union-by-name` for all files, all of them say
 - **`filename = true`** adds the column at the end. In DuckDB, it's before the folders.
 - **`skip`** is an error for compressed files, and `escape` has to be the same as `quote`.
 - **All paths in a list have to match a file,** as in DuckDB.
+- **URLs** such as `'https://example.com/x.csv'` work wherever a file does, also in lists. There are no wildcards, because servers can't say which files they have. If the name says nothing about the kind of file, its first bytes do. In DuckDB, that's an error without `read_csv` or another function. A server that says that the file is somewhere else is followed, but never from `https://` to `http://`.
 - **Pipes and `/dev/stdin`** are read into memory, once for each path, so a query can use them twice. In DuckDB, the second use gets nothing. Without `read_csv`, the first bytes say what's in there.
 
 ## Windows and groups

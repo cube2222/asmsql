@@ -86,6 +86,8 @@ mod text;
 mod tpcds;
 mod typical;
 mod union_by_name;
+mod web;
+mod web_server;
 mod windows;
 mod zones;
 

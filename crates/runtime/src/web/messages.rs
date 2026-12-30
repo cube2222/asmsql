@@ -1,4 +1,4 @@
-//! HTTP/1.1, as far as S3 needs it: one request at a time per connection.
+//! HTTP/1.1, as far as reading and writing files needs it: one request at a time per connection.
 //!
 //! The body of a response can be read right into the buffers where it's needed in the end.
 
@@ -149,9 +149,16 @@ impl Connection {
 
     /// Reads a whole body.
     pub async fn body(&mut self, length: Length) -> io::Result<Vec<u8>> {
+        self.body_up_to(length, usize::MAX).await
+    }
+
+    /// The same, but it's an error if it's larger than this.
+    pub async fn body_up_to(&mut self, length: Length, most: usize) -> io::Result<Vec<u8>> {
         let mut body = vec![];
+        let check = |len: usize| if len <= most { Ok(()) } else { Err(io::Error::from(io::ErrorKind::FileTooLarge)) };
         match length {
             Length::Known(len) => {
+                check(len)?;
                 // With room for some padding, so that adding it doesn't need another copy.
                 body.reserve_exact(len + 64);
                 body.resize(len, 0);
@@ -165,14 +172,22 @@ impl Connection {
                     while !self.line().await?.is_empty() {}
                     break;
                 }
+                check(start.saturating_add(len))?;
                 body.resize(start + len, 0);
                 self.read_exact(&mut body[start..]).await?;
                 self.line().await?;
             },
             Length::UntilClosed => {
-                body.extend(&self.received[self.start..self.end]);
-                self.stream.read_to_end(&mut body).await?;
                 self.reusable = false;
+                let mut some = vec![0; 64 << 10];
+                loop {
+                    match self.read(&mut some).await {
+                        Ok(len) => body.extend(&some[..len]),
+                        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                        Err(error) => return Err(error),
+                    }
+                    check(body.len())?;
+                }
             }
         }
         Ok(body)

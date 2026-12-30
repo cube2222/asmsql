@@ -3,11 +3,11 @@
 //! Large ranges are split, because a single connection only gets about 100 MB/s from S3. Ranges that are
 //! close together share a request. The sizes are measured in `docs/research/20261228-s3.md`.
 
-use super::http::Connection;
+use super::messages::Connection;
 use std::{collections::VecDeque, io, ops::Range};
 
 /// The most bytes to read with one request.
-const PART: usize = 2 << 20;
+pub const PART: usize = 2 << 20;
 
 /// Reading this many bytes that nobody needs costs less than another request.
 const GAP: u64 = 128 << 10;
@@ -44,6 +44,18 @@ impl<'a> Part<'a> {
             self.advance(n);
         }
         Ok(())
+    }
+
+    /// The same with bytes that are there already. These have to be the whole rest.
+    pub fn fill_from(&mut self, mut bytes: &[u8]) {
+        let mut unused = [0; 8 << 10];
+        while !self.range.is_empty() {
+            let target = self.next(&mut unused);
+            let n = target.len().min(bytes.len());
+            target[..n].copy_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            self.advance(n);
+        }
     }
 
     /// Where the next bytes go. It's empty once there are none left. Bytes that aren't needed go into

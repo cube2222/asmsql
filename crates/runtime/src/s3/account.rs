@@ -4,7 +4,8 @@
 //! `reqsign` knows these places: environment variables, `~/.aws` with single sign-on and assumed roles,
 //! containers and EC2 instances. It does its requests with our HTTP client.
 
-use super::{S3Options, connections::Connections};
+use super::S3Options;
+use crate::web::connections::Connections;
 use aws_lc_rs::{digest, hmac};
 use bytes::Bytes;
 use http::{Request, Response, request::Parts};

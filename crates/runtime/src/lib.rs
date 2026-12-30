@@ -53,6 +53,7 @@ mod text;
 mod totals;
 mod union;
 mod unnest;
+mod web;
 mod zstd;
 
 pub use batch::Filtering;
@@ -95,6 +96,7 @@ use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
 use s3::S3;
+use web::files::Web;
 use schedule::{Budget, BufferPool, Fetched, Helpers, Stop};
 use sink::Sink;
 use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
@@ -245,6 +247,16 @@ impl Table {
             Table::Parquet(table) => table.folders(),
             Table::Lines(table) => table.folders(),
             _ => Folders::default(),
+        }
+    }
+
+    /// See [`Storage::held`].
+    fn held(&self) -> usize {
+        match self {
+            Table::Parquet(table) => table.files().map(|file| file.held()).sum(),
+            Table::Lines(table) => table.files().map(|file| file.held()).sum(),
+            Table::Growing(table) => table.first().held(),
+            _ => 0,
         }
     }
 
@@ -425,6 +437,7 @@ pub struct Engine {
     options: Options,
     io: tokio::runtime::Runtime,
     s3: S3,
+    web: Arc<Web>,
     tables: HashMap<String, Arc<Table>>,
     /// What was read from pipes, by their paths, because nobody can read it again.
     pipes: Mutex<HashMap<String, pipes::Pipe>>,
@@ -450,7 +463,8 @@ impl Engine {
         io.enable_all().worker_threads((options.threads / 4).max(2)).max_blocking_threads(options.threads);
         let io = io.build().expect("the operating system can start threads");
         let s3 = S3::new(options.s3.clone());
-        Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
+        let web = Web::new(options.s3.patience, options.query_memory);
+        Engine { options, io, s3, web, tables: HashMap::new(), read_buffers: Default::default(), pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
     /// As in other engines, it makes no difference how the letters of its name are written.
@@ -577,7 +591,7 @@ impl Engine {
         } else {
             tables = self.tables_of(&statement, opened, cancel)?;
         }
-        let _in_pipes = memory.reserve(self.bytes_in_pipes(tables.iter().flat_map(|table| table.names_of_files())))?;
+        let _held = memory.reserve(tables.iter().map(|table| table.held()).sum())?;
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
         let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
         self.keep_memory(memory.most());

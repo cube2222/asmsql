@@ -8,7 +8,7 @@
 
 use super::{expression::constant_text, statement::parsed_expr, walk::{walk, walk_mut}};
 use sqlparser::ast::{self, CaseWhen, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Ident, SelectItem, Value, Visitor, VisitorMut, WindowType};
-use std::{collections::{HashMap, HashSet}, ops::ControlFlow, sync::LazyLock};
+use std::{collections::{HashMap, HashSet}, ops::ControlFlow, sync::{LazyLock, OnceLock}};
 
 /// How to write each of them, where `unit` is a word such as `month`, with or without quotes.
 const NAMES: &[(&str, &str)] = &[
@@ -142,23 +142,24 @@ const OF_MYSQL: [(char, &str); 11] =
     [('i', "%M"), ('s', "%S"), ('h', "%I"), ('M', "%B"), ('W', "%A"), ('c', "%-m"), ('e', "%-d"), ('k', "%-H"), ('l', "%-I"), ('r', "%I:%M:%S %p"), ('T', "%H:%M:%S")];
 
 struct Template {
-    parameters: Vec<String>,
+    parameters: Vec<&'static str>,
+    sql: &'static str,
+    /// The first statement that needs it parses it. Doing that for all of them takes longer than many statements.
+    parsed: OnceLock<Parsed>,
+}
+
+struct Parsed {
     result: Expr,
     /// Whether one of the parameters is in there several times.
     repeats: bool,
 }
 
 /// By name and number of arguments.
-static TEMPLATES: LazyLock<HashMap<(String, usize), Template>> = LazyLock::new(|| {
-    NAMES.iter().map(|(from, to)| {
-        let from = parsed_expr(from);
-        let Expr::Function(function) = &from else { unreachable!("`{from}` is a call") };
-        let parameters: Vec<String> = arguments(function).expect("it has nothing else").into_iter().map(Expr::to_string).collect();
-        let mut names = Names::default();
-        let result = parsed_expr(to);
-        _ = walk(&result, &mut names);
-        let repeats = names.all.iter().collect::<HashSet<_>>().len() < names.all.len();
-        ((function.name.to_string(), parameters.len()), Template { parameters, result, repeats })
+static TEMPLATES: LazyLock<HashMap<(&str, usize), Template>> = LazyLock::new(|| {
+    NAMES.iter().map(|(call, sql)| {
+        let (name, parameters) = call.trim_end_matches(')').split_once('(').expect("it's a call");
+        let parameters: Vec<&str> = parameters.split(", ").filter(|parameter| !parameter.is_empty()).collect();
+        ((name, parameters.len()), Template { parameters, sql, parsed: OnceLock::new() })
     }).collect()
 });
 
@@ -200,7 +201,7 @@ fn is_simple(expr: &Expr) -> bool {
 
 /// Puts arguments into a template.
 struct Put<'a> {
-    parameters: &'a [String],
+    parameters: &'a [&'a str],
     arguments: Vec<Expr>,
     unit: Option<String>,
 }
@@ -242,11 +243,21 @@ fn has_more(call: &Function) -> bool {
 }
 
 impl Template {
+    fn parsed(&self) -> &Parsed {
+        self.parsed.get_or_init(|| {
+            let mut names = Names::default();
+            let result = parsed_expr(self.sql);
+            _ = walk(&result, &mut names);
+            let repeats = names.all.iter().collect::<HashSet<_>>().len() < names.all.len();
+            Parsed { result, repeats }
+        })
+    }
+
     fn applied(&self, call: &Function, arguments: Vec<&Expr>) -> Option<Expr> {
-        let has_unit = self.parameters.first().is_some_and(|name| name == "unit");
+        let has_unit = self.parameters.first() == Some(&"unit");
         let unit = if has_unit { Some(unit(arguments[0])?) } else { None };
         let arguments = arguments.into_iter().map(|argument| if is_simple(argument) { argument.clone() } else { Expr::Nested(Box::new(argument.clone())) }).collect();
-        let mut result = self.result.clone();
+        let mut result = self.parsed().result.clone();
         let is_aggregate = !matches!(result, Expr::Function(_)) && (call.over.is_some() || call.filter.is_some());
         if is_aggregate {
             // Before there are any arguments, because these can have aggregates of their own.
@@ -318,7 +329,7 @@ fn in_format(arguments: &[&Expr]) -> Option<Expr> {
     }
     let mut call = parsed_expr("strftime(a, b)");
     let format = Expr::value(Value::SingleQuotedString(new));
-    _ = walk_mut(&mut call, &mut Put { parameters: &["a".into(), "b".into()], arguments: vec![arguments[0].clone(), format], unit: None });
+    _ = walk_mut(&mut call, &mut Put { parameters: &["a", "b"], arguments: vec![arguments[0].clone(), format], unit: None });
     Some(call)
 }
 
@@ -340,7 +351,7 @@ fn other(expr: &Expr, copies: bool) -> Option<Expr> {
                 return Some(Expr::Function(function));
             }
             (_, count) => {
-                let new = TEMPLATES.get(&(name, count)).filter(|template| template.repeats == copies)?.applied(function, arguments)?;
+                let new = TEMPLATES.get(&(&name[..], count)).filter(|template| template.parsed().repeats == copies)?.applied(function, arguments)?;
                 return Some(new).filter(|new| new != expr);
             }
         }
@@ -387,5 +398,21 @@ impl VisitorMut for Replace {
             *expr = new;
         }
         ControlFlow::Continue(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever adds one that can't be parsed should find out right away, and not only once a statement uses it.
+    #[test]
+    fn all_of_them_can_be_parsed() {
+        assert_eq!(TEMPLATES.len(), NAMES.len());
+        for ((name, _), template) in &*TEMPLATES {
+            let mut names = Names::default();
+            _ = walk(&template.parsed().result, &mut names);
+            assert!(template.parameters.iter().all(|parameter| *parameter == "unit" || names.all.iter().any(|name| name == parameter)), "{name}");
+        }
     }
 }

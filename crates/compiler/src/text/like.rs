@@ -1,5 +1,6 @@
 //! Patterns of `LIKE` and `ILIKE`.
 
+use super::case::with_cases;
 use std::{collections::BTreeMap, fmt, iter::once, sync::LazyLock};
 
 /// The parts of a pattern between each `%`. The first one has to be at the start of a string, and the last one at its
@@ -130,7 +131,7 @@ fn cases(char: char) -> Vec<char> {
     }
     static OTHERS: LazyLock<BTreeMap<char, Vec<char>>> = LazyLock::new(|| {
         let mut others: BTreeMap<char, Vec<char>> = BTreeMap::new();
-        for upper in '\u{80}'..='\u{1ffff}' {
+        for upper in with_cases().filter(|char| !char.is_ascii()) {
             let lower = self::lower(upper);
             if lower != upper {
                 others.entry(lower).or_default().push(upper);

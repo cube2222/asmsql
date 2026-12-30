@@ -6,7 +6,9 @@
 use super::{
     Case, SHORT_TEXT, TextVars, address,
     case::{Character, LAST},
-    length, text_at,
+    length,
+    regex::parse::{Set, unicode},
+    text_at,
 };
 use crate::generate::first_bytes;
 use backend::{B16, BitRange, Builder, Cond, D2, Mask, P, Q, Val, Var, X};
@@ -15,15 +17,21 @@ use std::{array::from_fn, ops::Range, sync::LazyLock};
 /// The bit that lowercase letters have.
 const LOWER: u8 = 0x20;
 
+/// Letters and digits, as in regular expressions. Rust's own list can be from another version of Unicode, and asking it for each character takes longer than most queries.
+static LETTERS_AND_DIGITS: LazyLock<Set> = LazyLock::new(|| unicode(r"[\p{Alphabetic}\p{N}]").expect("it exists"));
+
 /// All characters after the last one with a case are letters.
 fn is_in_word(char: char) -> bool {
-    char as u32 > LAST || char.is_alphanumeric()
+    char as u32 > LAST || LETTERS_AND_DIGITS.contains(char as u32)
 }
 
 /// The same with a bit for each character. The last word is for all after them.
 static IN_WORD: LazyLock<Vec<u64>> = LazyLock::new(|| {
-    let is_in_word = |number: u32| char::from_u32(number).is_some_and(is_in_word) as u64;
-    (0..=LAST >> 6).map(|page| (0..64).fold(0, |bits, last| bits | is_in_word(page << 6 | last) << last)).chain([u64::MAX]).collect()
+    let mut words = vec![0; (LAST as usize >> 6) + 1];
+    for (from, to) in LETTERS_AND_DIGITS.0.iter().filter(|(from, _)| *from <= LAST) {
+        (*from..=(*to).min(LAST)).for_each(|char| words[char as usize >> 6] |= 1 << (char & 63));
+    }
+    words.into_iter().chain([u64::MAX]).collect()
 });
 
 pub fn memory() -> Vec<Range<usize>> {
@@ -211,4 +219,15 @@ fn one_by_one(f: &mut Builder, from: Var<P>, len: Var<X>, strings: Var<P>) -> Va
     f.jump(next);
     f.place(done);
     to
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_table_has_all_letters_and_digits() {
+        let different = ('\0'..=char::from_u32(LAST).unwrap()).find(|char| (IN_WORD[*char as usize >> 6] >> (*char as usize & 63) & 1 == 1) != is_in_word(*char));
+        assert_eq!(different, None);
+    }
 }

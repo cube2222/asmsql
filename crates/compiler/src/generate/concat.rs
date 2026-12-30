@@ -16,7 +16,7 @@ use crate::{
     text::{address, length, numbers_at},
 };
 use backend::{B16, BitRange, Builder, Cond, D2, H8, Label, Mask, P, S4, Val, Var, X};
-use std::{array::from_fn, ops::Range, sync::LazyLock};
+use std::{array::from_fn, ops::Range};
 
 /// How much is written after the end of a text.
 pub const CONCAT_SLACK: usize = 64;
@@ -969,49 +969,60 @@ const SMALLEST_POWER: i32 = -292;
 const LARGEST_POWER: i32 = 324;
 
 /// For each of them, the first 128 bits, first the high half. They are rounded up, and the very first bit is 1.
-static LARGE_POWERS: LazyLock<Vec<[u64; 2]>> = LazyLock::new(|| (SMALLEST_POWER..=LARGEST_POWER).map(power_of_ten).collect());
+static LARGE_POWERS: [[u64; 2]; (LARGEST_POWER - SMALLEST_POWER + 1) as usize] = {
+    let mut powers = [[0; 2]; (LARGEST_POWER - SMALLEST_POWER + 1) as usize];
+    // One after the other, with 256 bits. What's cut off after that never changes the first 128.
+    let mut power = [0, 0, 0, 1 << 63];
+    let mut exponent = 0;
+    while exponent <= LARGEST_POWER {
+        powers[(exponent - SMALLEST_POWER) as usize] = rounded_up(power);
+        (power, exponent) = (times_ten(power), exponent + 1);
+    }
+    (power, exponent) = ([0, 0, 0, 1 << 63], 0);
+    while exponent > SMALLEST_POWER {
+        (power, exponent) = (divided_by_ten(power), exponent - 1);
+        powers[(exponent - SMALLEST_POWER) as usize] = rounded_up(power);
+    }
+    powers
+};
 
-fn power_of_ten(exponent: i32) -> [u64; 2] {
-    // The largest digits come last, each of which has 32 bits.
-    let mut power = vec![1u32];
-    for _ in 0..exponent.unsigned_abs() {
-        let mut carry = 0;
-        for digit in &mut power {
-            let product = *digit as u64 * 10 + carry;
-            (*digit, carry) = (product as u32, product >> 32);
-        }
-        power.extend((carry > 0).then_some(carry as u32));
+/// The first 128 of 256 bits, whose lowest ones come first.
+const fn rounded_up([lowest, low, high, highest]: [u64; 4]) -> [u64; 2] {
+    let first = ((highest as u128) << 64 | high as u128) + ((low | lowest) > 0) as u128;
+    [(first >> 64) as u64, first as u64]
+}
+
+/// As floats do it: the very first bit is 1 again afterwards.
+const fn times_ten(mut power: [u64; 4]) -> [u64; 4] {
+    let (mut carry, mut i) = (0u64, 0);
+    while i < 4 {
+        let product = power[i] as u128 * 10 + carry as u128;
+        (power[i], carry) = (product as u64, (product >> 64) as u64);
+        i += 1;
     }
-    let bit = |bit: usize| power.get(bit / 32).copied().unwrap_or(0) >> (bit % 32) & 1;
-    let bits = power.len() * 32 - power.last().expect("it isn't empty").leading_zeros() as usize;
-    let split = |number: u128| [(number >> 64) as u64, number as u64];
-    if exponent >= 0 {
-        let first = (0..128).fold(0u128, |number, i| number << 1 | if i < bits { bit(bits - 1 - i) as u128 } else { 0 });
-        let is_exact = bits <= 128 || (0..bits - 128).all(|i| bit(i) == 0);
-        return split(first + !is_exact as u128);
+    let bits = 64 - carry.leading_zeros();
+    i = 0;
+    while i < 4 {
+        power[i] = power[i] >> bits | (if i < 3 { power[i + 1] } else { carry }) << (64 - bits);
+        i += 1;
     }
-    // `1 / power`, one bit after the other. The rest is always smaller than the power, so the first bit is set right away once it's twice as
-    // large.
-    let mut rest = vec![0u32; power.len() + 1];
-    rest[(bits - 1) / 32] = 1 << ((bits - 1) % 32);
-    power.push(0);
-    let mut quotient = 0u128;
-    for _ in 0..128 {
-        let mut carry = 0;
-        for digit in &mut rest {
-            (*digit, carry) = (*digit << 1 | carry, *digit >> 31);
-        }
-        let is_larger = rest.iter().rev().cmp(power.iter().rev()).is_ge();
-        if is_larger {
-            let mut borrow = 0i64;
-            for (digit, other) in rest.iter_mut().zip(&power) {
-                let difference = *digit as i64 - *other as i64 + borrow;
-                (*digit, borrow) = (difference as u32, difference >> 32);
-            }
-        }
-        quotient = quotient << 1 | is_larger as u128;
+    power
+}
+
+const fn divided_by_ten(mut power: [u64; 4]) -> [u64; 4] {
+    let (mut rest, mut i) = (0u128, 4);
+    while i > 0 {
+        i -= 1;
+        let part = rest << 64 | power[i] as u128;
+        (power[i], rest) = ((part / 10) as u64, part % 10);
     }
-    split(quotient + 1)
+    let bits = power[3].leading_zeros();
+    i = 4;
+    while i > 0 {
+        i -= 1;
+        power[i] = power[i] << bits | (if i > 0 { power[i - 1] } else { 0 }) >> (64 - bits);
+    }
+    power
 }
 
 /// The number with the fewest digits that is closest to a float among all that are rounded to it, and the power of ten to multiply it
@@ -1095,4 +1106,60 @@ fn shortest(f: &mut Builder, size: Var<X>, Layout { fraction, exponent }: Layout
     let more = f.select_x(is_one, Cond::Ne, zero, is_up, is_closer_up);
     let longer = f.add_x(s, more);
     (f.select_x(is_shorter, Cond::Ne, zero, shorter, longer), f.add_x(k, is_shorter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first 128 bits, rounded up from the exact number.
+    fn power_of_ten(exponent: i32) -> [u64; 2] {
+        // The largest digits come last, each of which has 32 bits.
+        let mut power = vec![1u32];
+        for _ in 0..exponent.unsigned_abs() {
+            let mut carry = 0;
+            for digit in &mut power {
+                let product = *digit as u64 * 10 + carry;
+                (*digit, carry) = (product as u32, product >> 32);
+            }
+            power.extend((carry > 0).then_some(carry as u32));
+        }
+        let bit = |bit: usize| power.get(bit / 32).copied().unwrap_or(0) >> (bit % 32) & 1;
+        let bits = power.len() * 32 - power.last().expect("it isn't empty").leading_zeros() as usize;
+        let split = |number: u128| [(number >> 64) as u64, number as u64];
+        if exponent >= 0 {
+            let first = (0..128).fold(0u128, |number, i| number << 1 | if i < bits { bit(bits - 1 - i) as u128 } else { 0 });
+            let is_exact = bits <= 128 || (0..bits - 128).all(|i| bit(i) == 0);
+            return split(first + !is_exact as u128);
+        }
+        // `1 / power`, one bit after the other. The rest is always smaller than the power, so the first bit is set right away once it's twice as
+        // large.
+        let mut rest = vec![0u32; power.len() + 1];
+        rest[(bits - 1) / 32] = 1 << ((bits - 1) % 32);
+        power.push(0);
+        let mut quotient = 0u128;
+        for _ in 0..128 {
+            let mut carry = 0;
+            for digit in &mut rest {
+                (*digit, carry) = (*digit << 1 | carry, *digit >> 31);
+            }
+            let is_larger = rest.iter().rev().cmp(power.iter().rev()).is_ge();
+            if is_larger {
+                let mut borrow = 0i64;
+                for (digit, other) in rest.iter_mut().zip(&power) {
+                    let difference = *digit as i64 - *other as i64 + borrow;
+                    (*digit, borrow) = (difference as u32, difference >> 32);
+                }
+            }
+            quotient = quotient << 1 | is_larger as u128;
+        }
+        split(quotient + 1)
+    }
+
+    #[test]
+    fn powers_of_ten_are_exact() {
+        for (power, exponent) in LARGE_POWERS.iter().zip(SMALLEST_POWER..) {
+            assert_eq!(*power, power_of_ten(exponent), "10^{exponent}");
+        }
+    }
 }

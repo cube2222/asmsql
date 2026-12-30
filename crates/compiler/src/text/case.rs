@@ -10,7 +10,7 @@
 use super::{Bytes, SHORT_TEXT, TextWork, WorkSize, address, length, like::lower, regex::parse::{Set, unicode}, text_at};
 use crate::generate::first_bytes;
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, Q, Val, Var, X};
-use std::{collections::BTreeMap, mem::offset_of, ops::Range, sync::LazyLock};
+use std::{collections::{BTreeMap, BTreeSet}, mem::offset_of, ops::Range, sync::LazyLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Case {
@@ -25,6 +25,17 @@ const ACCENTS: &str = include_str!("accents.txt");
 
 /// No character after this one has another case, or an accent. Only some that choose between forms of others are later, and stay.
 pub const LAST: u32 = 0x1ffff;
+
+/// All characters that have another case are in here, in steps of 64. Going through every character to find them would take longer than most queries.
+const WITH_CASES: [Range<u32>; 23] = [
+    0x40..0x2c0, 0x340..0x5c0, 0x1080..0x1100, 0x1380..0x1400, 0x1c80..0x1cc0, 0x1d40..0x1dc0, 0x1e00..0x2000, 0x2100..0x21c0, 0x2480..0x2500, 0x2c00..0x2d40, 0xa640..0xa6c0, 0xa700..0xa800,
+    0xab40..0xabc0, 0xfb00..0xfb40, 0xff00..0xff80, 0x10400..0x10500, 0x10540..0x105c0, 0x10c80..0x10d00, 0x10d40..0x10dc0, 0x11880..0x11900, 0x16e40..0x16f00, 0x1df40..0x1dfc0, 0x1e900..0x1e980,
+];
+
+/// All characters that have another case, and a few others.
+pub fn with_cases() -> impl Iterator<Item = char> {
+    WITH_CASES.into_iter().flatten().filter_map(char::from_u32)
+}
 
 /// How much can be written after the last new string.
 const SLACK: usize = 64;
@@ -88,7 +99,7 @@ static LETTERS: LazyLock<BTreeMap<char, char>> = LazyLock::new(|| {
 
 /// The uppercase of characters where Rust knows more than one.
 static UNUSUAL: LazyLock<BTreeMap<char, char>> = LazyLock::new(|| {
-    let all = ('\0'..=char::from_u32(LAST).expect("it's one")).filter(|upper| lower(*upper) != *upper);
+    let all = with_cases().filter(|upper| lower(*upper) != *upper);
     all.map(|upper| (lower(upper), upper)).filter(|(lower, _)| lower.to_uppercase().count() > 1).collect()
 });
 
@@ -99,27 +110,37 @@ pub struct Table {
     pub entries: Vec<u32>,
 }
 
-static TABLES: LazyLock<[Table; 3]> = LazyLock::new(|| {
-    [Case::Upper, Case::Lower, Case::WithoutAccents].map(|case| {
+static TABLES: [LazyLock<Table>; 3] = [LazyLock::new(|| Table::new(Case::Upper)), LazyLock::new(|| Table::new(Case::Lower)), LazyLock::new(|| Table::new(Case::WithoutAccents))];
+
+impl Table {
+    fn new(case: Case) -> Table {
         let bytes = |char: char| {
             let mut bytes = [0; 4];
             char.encode_utf8(&mut bytes);
             u32::from_le_bytes(bytes)
         };
         let entry = |number: u32| char::from_u32(number).map_or(0, |char| bytes(char) ^ case.changed(char).map_or(0, bytes));
-        let mut table = Table { pages: vec![], entries: vec![] };
-        // Everything after the last one is on its page, which has no changes.
-        for page in 0..=LAST >> 6 {
+        let of_chars = |chars: &mut dyn Iterator<Item = char>| chars.map(|char| char as u32 >> 6).collect::<BTreeSet<u32>>();
+        let with_changes = match case {
+            Case::Upper | Case::Lower => of_chars(&mut with_cases()),
+            Case::WithoutAccents => {
+                let marks = MARKS.0.iter().filter(|(from, _)| *from <= LAST).flat_map(|(from, to)| from >> 6..=(*to).min(LAST) >> 6);
+                of_chars(&mut LETTERS.keys().copied()).into_iter().chain(marks).collect()
+            }
+        };
+        // The first page is for all without any changes. Everything after the last one is on its page, which has none either.
+        let mut table = Table { pages: vec![0; (LAST >> 6) as usize + 1], entries: vec![0; 64] };
+        for page in with_changes {
             let entries: Vec<u32> = (0..64).map(|last| entry(page << 6 | last)).collect();
             let known = table.entries.chunks_exact(64).position(|known| *known == entries);
-            table.pages.push(known.unwrap_or(table.entries.len() / 64) as u16);
+            table.pages[page as usize] = known.unwrap_or(table.entries.len() / 64) as u16;
             if known.is_none() {
                 table.entries.extend(entries);
             }
         }
         table
-    })
-});
+    }
+}
 
 /// Changes the letters among some bytes, as far as they are ASCII.
 fn change_ascii(f: &mut Builder, case: Case, bytes: Val<B16>) -> Val<B16> {
@@ -338,5 +359,30 @@ impl Character {
         let three = f.constant::<X>(3);
         let page = f.select_x(size, Cond::Eq, three, without, page);
         Character { size, bytes, page, last }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// If this fails after an update of Rust, there are new letters.
+    #[test]
+    fn all_cases_are_known() {
+        let known: BTreeSet<char> = with_cases().collect();
+        let has_another = |char: &char| lower(*char) != *char || upper(*char) != *char || char.to_uppercase().count() > 1 || char.to_lowercase().count() > 1;
+        assert_eq!(('\0'..=char::MAX).filter(has_another).find(|char| !known.contains(char)), None);
+    }
+
+    /// Also for the characters that aren't looked at while making a table.
+    #[test]
+    fn tables_have_all_changes() {
+        for case in [Case::Upper, Case::Lower, Case::WithoutAccents] {
+            let Table { pages, entries } = case.table();
+            for char in '\0'..=char::from_u32(LAST).unwrap() {
+                let difference = entries[pages[char as usize >> 6] as usize * 64 + (char as usize & 63)];
+                assert_eq!(difference == 0, case.changed(char) == Some(char), "{case:?} of {char:?}");
+            }
+        }
     }
 }

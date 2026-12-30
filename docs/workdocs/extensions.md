@@ -86,9 +86,11 @@ The whole design is in [reading from PostgreSQL](postgresql.md).
 
 **Vortex**
 
-1. **Opening:** the end of the file has a tree of layouts, with the smallest and largest values of each part. That becomes the schema and its facts.
+1. **Opening:** the end of the file has a tree of layouts, and the smallest and largest value of each column. That becomes the schema and its facts. The bounds for each 8,192 rows are separate, and only read for columns with a condition.
 2. **Parts:** ranges of rows. Those without a possible match are left out.
 3. **Reading:** each encoding is a kernel, and nested ones become a single one. For example, a dictionary whose codes are packed with 6 bits. Columns with dictionaries pass them on as such.
+
+The whole design is in [reading Vortex files](vortex.md).
 
 **What this has shown:** both fit into `Table` and `TableScan`. PostgreSQL needs `takes` most, and Vortex kernels, dictionaries and reading only some rows. Neither needs anything that Parquet, CSV or JSON don't need as well, apart from `takes` for lists of keys.
 
@@ -101,6 +103,15 @@ The whole design is in [reading from PostgreSQL](postgresql.md).
 5. **Cleaning up can take a while,** such as cancelling a query on a server. So a source can start a task for it.
 6. **Conditions are a small type of their own:** a column, an operator and constants, with `AND`, `OR` and `NOT`.
 7. **A finished batch** can be passed on as well, and not only columns that are read when they're needed.
+
+**What the design for Vortex has added on 2026-12-30.** These belong into step 1 as well, and Parquet could use most of them. The reasons are in [that design](vortex.md#does-it-fit-into-the-interface):
+
+1. **Several parts can need the same bytes,** which are fetched once, and kept until the last of these parts is done.
+2. **Conditions that are answered for each batch,** because only then it's known how the values are stored. If the format can't do it, the engine gets the values.
+3. **Reading before there are parts,** such as bounds of the columns with conditions, with the engine's own fetching.
+4. **A place to keep something for a piece of a file,** which all threads share.
+5. **A number for each dictionary,** so that a function over its entries only runs once.
+6. **A single value for a whole batch,** next to values and dictionaries.
 
 ## What's in the way today
 

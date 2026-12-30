@@ -46,7 +46,7 @@
 use crate::{
     AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberForm, NumberSet, NumberTable, OffsetTable, Rank, RowFunction, TextCondition, TextKeyCondition, TextFunction,
     Type,
-    conversion_can_fail, Hashing};
+    conversion_can_fail, GroupHashing};
 use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
 
 /// All that a query needs to run.
@@ -1192,7 +1192,7 @@ pub enum Step {
     /// From here on, only the rows are active for which this is true. Not if it's null.
     Keep(Value),
     /// The [`hash`](crate::hash::hash) of several values. Null counts as 0.
-    Hash { out: Value, of: Vec<(Value, ColumnType)>, hashing: Hashing },
+    Hash { out: Value, of: Vec<(Value, ColumnType)>, hashing: GroupHashing },
     /// The bits of a float that's stored like this, as a signed integer with the same order. See
     /// [`ExprKind::FloatOrder`](crate::ExprKind::FloatOrder).
     FloatOrder { out: Value, value: Value, ty: ColumnType },

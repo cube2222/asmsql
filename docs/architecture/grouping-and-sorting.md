@@ -138,6 +138,7 @@ Mistakes here silently give wrong results, or worse:
 - **Generated code doesn't check for room** in tables and in the output. The runtime makes sure that any batch fits. Only partitions can be full: then the loop stops and says for which one and at which row, the runtime adds a chunk, and the same call goes on from there. So whatever comes before that in the loop may happen twice for this row.
 - **Places are exact,** also after filtering. Otherwise, other rows would be read for the best ones.
 - **Both versions of the hash agree,** with and without SIMD. Otherwise, a group ends up in two partitions.
+- **Every grouping has [hashes of its own](../../crates/compiler/src/hash.rs).** Groups come in the order of their hashes. A second grouping with the same hashes would then fill neighboring slots of its table one after the other, and need quadratic time: 27 s instead of 0.1 for 6 million groups. So a grouping gets its seed from its number, and the types don't allow anything else.
 - **Equal keys have equal bits,** also `NaN`s, and 0 and -0.
 - **Sorting is stable,** for window functions.
 

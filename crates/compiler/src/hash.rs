@@ -14,13 +14,21 @@ pub const MULTIPLIER: u32 = 0x9e37_79b1;
 pub const LAST_MULTIPLIER: u32 = 0x85eb_ca77;
 pub const SHIFT: usize = 15;
 
-/// How the hashes of a grouping are calculated.
+/// Where the hashes of a part of a statement start. Every grouping in there has [its own](Hashing::of_grouping).
 ///
 /// Hash tables are in the order of the hashes, and so are the rows that are made from them. If another grouping with the same hashes reads these rows, thousands of them in a row
 /// belong to neighboring slots of a table that's much smaller than all rows. Each of them then has to pass more and more of the others, so the time grows with the square of
-/// their number. That's why each part of a statement has a seed of its own.
+/// their number: grouping 6 million groups again took half a minute. That's why a grouping can't be made from this directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Hashing {
+    pub seed: u32,
+    /// Only these bits are used. Anything but all of them is for tests.
+    pub mask: u32,
+}
+
+/// How the hashes of a single grouping are calculated. The default is for everything that isn't one, and whose order doesn't matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GroupHashing {
     pub seed: u32,
     /// Only these bits are used. Anything but all of them is for tests.
     pub mask: u32,
@@ -32,10 +40,26 @@ impl Default for Hashing {
     }
 }
 
+impl Default for GroupHashing {
+    fn default() -> Self {
+        GroupHashing { seed: 0, mask: u32::MAX }
+    }
+}
+
 impl Hashing {
     /// For a part of a statement, by its number. See [`seed_for_file`] for `seed`.
     pub fn of_part(number: usize, seed: u32, mask: u32) -> Self {
         Hashing { seed: hash(seed, [number as u32]), mask }
+    }
+
+    /// For one of the groupings of a part, by its number.
+    pub fn of_grouping(self, number: usize) -> GroupHashing {
+        GroupHashing { seed: hash(self.seed, [number as u32 + 1]), mask: self.mask }
+    }
+
+    /// For groupings before all others of the same part, which are numbered on their own.
+    pub fn of_groups_before(self) -> Self {
+        Hashing { seed: hash(self.seed, [u32::MAX]), ..self }
     }
 }
 
@@ -263,13 +287,18 @@ mod tests {
 
     /// Rows in the order of their hashes, as they come from a grouping. For the next one, any few of them in a row have to be spread over the whole table.
     #[test]
-    fn parts_have_different_orders() {
+    fn groupings_have_different_orders() {
         const ROWS: u32 = 1 << 18;
         for words in [|i: u32| [i, 0], |i: u32| [i << 12, 0], |i: u32| [i % 500, i / 500], |i: u32| [i.wrapping_mul(0x9e37_79b1), i >> 3]] {
             let files = [&b"a"[..], b"b"].map(|version| seed_for_file([version.to_vec()]));
             let of_files = [((0, files[0]), (0, 0)), ((0, files[0]), (0, files[1])), ((2, files[1]), (0, 0))];
-            for (before, after) in [(0, 1), (1, 0), (1, 2), (3, 4), (3, 5), (6, 200)].map(|(before, after)| ((before, 0), (after, 0))).into_iter().chain(of_files) {
-                let [before, after] = [before, after].map(|(number, seed)| Hashing::of_part(number, seed, u32::MAX).seed);
+            let of_part = |number: usize, seed: u32| Hashing::of_part(number, seed, u32::MAX);
+            let of_parts = [(0, 1), (1, 0), (1, 2), (3, 4), (3, 5), (6, 200)].map(|(before, after)| ((before, 0), (after, 0)));
+            let pairs = of_parts.into_iter().chain(of_files).map(|(before, after)| [before, after].map(|(number, seed)| of_part(number, seed).of_grouping(0)));
+            // Several groupings of the same part.
+            let within = [0, 1, 7].map(|number| of_part(number, 0)).into_iter().flat_map(|part| [[part.of_grouping(0), part.of_grouping(1)], [part.of_grouping(2), part.of_grouping(5)], [part.of_groups_before().of_grouping(0), part.of_grouping(0)]]);
+            for [before, after] in pairs.chain(within) {
+                let [before, after] = [before, after].map(|hashing| hashing.seed);
                 let mut rows: Vec<u32> = (0..ROWS).collect();
                 rows.sort_by_cached_key(|row| hash(before, words(*row)));
                 for some in rows.chunks_exact(1 << 12) {

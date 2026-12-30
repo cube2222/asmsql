@@ -4,6 +4,37 @@
 
 use crate::{common::*, memory::table, subqueries::compare_fixed};
 use runtime::{Engine, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Type};
+use std::time::{Duration, Instant};
+
+/// Groups come in the order of their hashes. If the grouping after them had the same hashes, each group would have to pass more and more of the others in its table, and some of these
+/// would take minutes instead of a fraction of a second.
+#[test]
+fn groups_of_groups() {
+    const ROWS: i64 = 1_500_000;
+    // Then the first groups all come from the same table.
+    let mut engine = Engine::new(Options { threads: 1, groups: GroupOptions { table_size: 1 << 30, ..Default::default() }, ..Default::default() });
+    let column = |value: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..ROWS).map(value).collect::<Vec<_>>());
+    engine.add("t", MemoryTable::new(vec![("a".into(), column(&|row| row * 7919 % ROWS)), ("b".into(), column(&|row| row * 104_729 % ROWS)), ("c".into(), column(&|row| row % 2))]));
+    let groups = |sql: &str| {
+        let start = Instant::now();
+        let result = engine.query(&format!("SELECT count(*), max(n) FROM ({sql})")).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10), "{sql}: {:?}", start.elapsed());
+        rows(&result).concat().into_iter().map(|value| value.unwrap()).collect::<Vec<i128>>()
+    };
+    let all = ROWS as i128;
+    for (sql, expected) in [
+        ("SELECT a, b, count(*) AS n FROM (SELECT a, b, max(c) FROM t GROUP BY a, b) GROUP BY a, b", [all, 1]),
+        ("SELECT b, a, count(*) AS n FROM (SELECT DISTINCT a, b FROM t) GROUP BY b, a", [all, 1]),
+        ("SELECT a, sum(n) AS n FROM (SELECT a, count(*) AS n FROM t GROUP BY a HAVING count(*) > 0) GROUP BY a", [all, 1]),
+        ("SELECT a, count(DISTINCT a) AS n FROM t GROUP BY a", [all, 1]),
+        ("SELECT a, count(DISTINCT c * 0) AS n FROM t GROUP BY a", [all, 1]),
+        ("SELECT a, count(DISTINCT c) AS n, count(DISTINCT b) FROM t GROUP BY a", [all, 1]),
+        ("SELECT a, z, count(*) AS n FROM (SELECT a, c * 0 AS z FROM t) GROUP BY ROLLUP (a, z)", [2 * all + 1, all]),
+        ("SELECT a, z, count(*) AS n FROM (SELECT a, a AS z FROM t) GROUP BY CUBE (a, z)", [3 * all + 1, all]),
+    ] {
+        assert_eq!(groups(sql), expected, "{sql}");
+    }
+}
 
 #[test]
 fn on_their_own() {

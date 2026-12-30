@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, NumberForm, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, chance::emit_random_bits, sketch::emit_add, Hashing};
+    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, chance::emit_random_bits, sketch::emit_add, GroupHashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
 
@@ -1376,7 +1376,7 @@ impl Generator<'_> {
     }
 
     /// The same as [`hash::hash`].
-    fn hash(&mut self, of: &[(Val<X>, ColumnType)], Hashing { seed, mask }: Hashing) -> Val<X> {
+    fn hash(&mut self, of: &[(Val<X>, ColumnType)], GroupHashing { seed, mask }: GroupHashing) -> Val<X> {
         let f = &mut *self.f;
         let multiplier = f.constant::<X>(hash::MULTIPLIER as u64);
         let mut mixed: Option<Val<X>> = (seed != 0).then(|| f.constant::<X>(seed as u64));

@@ -106,7 +106,8 @@ impl Queue<'_, '_, '_> {
     /// here, before anything has changed.
     pub fn run_plan(&mut self, plan: &Plan) -> Result<bool> {
         let (engine, memory) = (self.execution.engine(), self.execution.memory());
-        let hashing = Hashing { mask: engine.options.groups.hash_mask, ..Hashing::default() };
+        // No other part has this number.
+        let hashing = Hashing::of_part(u32::MAX as usize, 0, engine.options.groups.hash_mask);
         let is_last = |(origin, _): &(&Origin, &Facts)| matches!(origin, Origin::LastRound(_));
         let last = plan.tables().iter().position(is_last).expect("it reads the last round");
         if let Plan::Join { .. } = plan.source() {

@@ -12,11 +12,13 @@ use crate::{
     found,
     growing::GrowingTable,
     lines::{FIRST_FILES, LineFile},
+    pipes::{START, kind_of},
     s3::search::Search,
+    web::files::is_url,
     parquet::{ColumnsOf, Opener, ParquetFile},
     storage::{Storage, in_background, open_all},
 };
-use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped};
+use compiler::{Command, Expr, Facts, FileKind, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, without_query};
 use futures_util::future::try_join_all;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -160,7 +162,7 @@ fn local_files(path: &str) -> Option<Vec<PathBuf>> {
 
 /// Whether a path can stand for several files.
 fn has_wildcard(path: &str) -> bool {
-    path.contains(['*', '?', '['])
+    !is_url(path) && path.contains(['*', '?', '['])
 }
 
 impl State {
@@ -488,7 +490,7 @@ impl Engine {
         let is_about_names = |files: &Files| statement.mentions(&[Folders::default().showing(files.source.options.file_name.as_deref()).file_name()]);
         let is_about_folders = |files: &Files| {
             // The names of the folders can be in the files that match.
-            let has_folders = |path: &String| path.rsplit_once('/').is_some_and(|(folders, _)| has_wildcard(folders) || folders.contains('='));
+            let has_folders = |path: &String| without_query(path).rsplit_once('/').is_some_and(|(folders, _)| has_wildcard(folders) || folders.contains('='));
             files.has_folders && files.source.paths.iter().any(has_folders)
         };
         statement.has_filters() && found.iter().any(|found| matches!(found, Found::Files(files) if files.can_be_several() && (is_about_names(files) || is_about_folders(files))))
@@ -605,15 +607,20 @@ impl Engine {
         if let Some(found) = opened.tables.get(name) {
             return Ok(found.clone());
         }
-        let mut source = match FileSource::of(name) {
-            Some(source) => source,
-            // The name of a pipe says nothing about what's in there.
-            None => match self.pipe(name)? {
-                Some(pipe) => FileSource { kind: pipe.kind, paths: vec![name.into()], options: FileOptions::default() },
-                None => return Err(Error::UnknownTable(name.into())),
-            },
+        let (mut source, known) = match FileSource::of(name) {
+            Some(source) => (source, None),
+            None => {
+                let (file, kind) = self.of_unknown_kind(name, cancel)?.ok_or_else(|| Error::UnknownTable(name.into()))?;
+                (FileSource { kind, paths: vec![name.into()], options: FileOptions::default() }, Some(file))
+            }
         };
         let search = |path: &String| {
+            if let Some(file) = &known {
+                return Ok(Matches::Local(vec![File::Remote(file.clone())]));
+            }
+            if is_url(path) {
+                return Ok(Matches::Local(vec![File::Remote(self.web.file(path)?)]));
+            }
             if path.starts_with("s3://") {
                 return self.wait_for(self.s3.search(path), cancel).map(|search| Matches::Remote(path.clone(), search));
             }
@@ -634,6 +641,20 @@ impl Engine {
         let found = Found::Files(Arc::new(Files { format: FileFormat::of(&source), source, has_folders, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
+    }
+
+    /// A file whose name doesn't say what's in there. Its first bytes do.
+    fn of_unknown_kind(&self, name: &str, cancel: &Cancel) -> Result<Option<(Arc<dyn Storage>, FileKind)>> {
+        if !is_url(name) {
+            return Ok(self.pipe(name)?.map(|pipe| (pipe.storage, pipe.kind)));
+        }
+        let file = self.web.file(name)?;
+        let start = async {
+            let size = file.size().await?.min(START as u64);
+            Ok(file.read(vec![(0..size, vec![0; size as usize])]).await?.swap_remove(0))
+        };
+        let start = self.wait_for(async { start.await.map_err(|source: std::io::Error| Error::Io { name: name.into(), source }) }, cancel)?;
+        Ok(Some((file, kind_of(&start))))
     }
 
     /// Opens files as a table, with their rows in this order.

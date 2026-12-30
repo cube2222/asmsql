@@ -2,7 +2,7 @@
 
 use super::{
     expression::{Scope, constant_text, integer, invalid, is_null, like, of_regex, of_text, text, unnamed_arguments, whole_number},
-    lists,
+    lists, patterns,
     running_texts::PART_OF_TEXT,
     types::{self, calculation, either, long, unless},
     unsupported,
@@ -23,6 +23,9 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("sha256", [value]) => of(TextFunction::Digest(DigestKind::Sha256), value, scope),
         ("sha384", [value]) => of(TextFunction::Digest(DigestKind::Sha384), value, scope),
         ("sha512", [value]) => of(TextFunction::Digest(DigestKind::Sha512), value, scope),
+        ("glob", [value, pattern]) if let Some(pattern) = constant_text(pattern) => text(expr, value, scope).and_then(|value| patterns::glob(expr, value, &pattern)),
+        ("glob", [_, pattern]) if is_null(pattern) => Ok(Expr::null(Type::Boolean)),
+        ("glob", [_, _]) => unsupported(format!("`{expr}`, because its pattern isn't a constant")),
         ("levenshtein", [first, second]) => [first, second].map(|value| text(expr, value, scope)).into_iter().collect::<Result<_>>().map(|texts| Expr::of_row(RowFunction::Levenshtein, texts)),
         ("encode", [value, encoding]) => encoding_of(expr, encoding).and_then(|encoding| encoded(expr, value, encoding, scope)),
         ("decode", [value, encoding]) => encoding_of(expr, encoding).and_then(|encoding| decoded(text(expr, value, scope)?, encoding)),

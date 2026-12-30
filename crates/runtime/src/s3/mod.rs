@@ -2,17 +2,14 @@
 
 mod account;
 mod bucket;
-mod connections;
-mod http;
 mod list;
-mod pace;
-mod requests;
 pub mod search;
 mod upload;
 
 use crate::{
     Error, Result,
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
+    web::requests,
 };
 use account::Account;
 use futures_util::future::try_join_all;
@@ -27,7 +24,6 @@ use std::{
 use tokio::sync::Mutex;
 
 pub use bucket::Bucket;
-pub use pace::at_once;
 pub use upload::{Upload, cancel, cancel_unfinished, part_size, put};
 
 /// How to reach S3. What isn't set here comes from the environment and `~/.aws`, as for AWS's own tools.

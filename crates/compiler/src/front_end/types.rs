@@ -228,6 +228,8 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         (Type::Date, Arithmetic::Add | Arithmetic::Subtract, Type::Int32 | Type::Int64) => Type::Date,
         (Type::Int32 | Type::Int64, Arithmetic::Add, Type::Date) => Type::Date,
         (Type::Date, Arithmetic::Subtract, Type::Date) => Type::Int64,
+        // Such as a `HUGEINT`.
+        (l, Arithmetic::Divide, r) if let (Some((a, 0)), Some((b, 0))) = (digits(l), digits(r)) => Type::Decimal { digits: a.max(b), scale: 0 },
         (l, _, r) => {
             if op == Arithmetic::Divide {
                 return unsupported(format!("`//` with {l} and {r}, as it's only for whole numbers"));

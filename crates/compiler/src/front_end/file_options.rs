@@ -176,10 +176,16 @@ fn as_table(table: &mut TableFactor) -> Result<()> {
     Ok(())
 }
 
+/// A URL without what comes after its path: `https://example.com/x.csv?token=123`. Anything else stays the same.
+pub fn without_query(name: &str) -> &str {
+    let is_url = name.starts_with("https://") || name.starts_with("http://");
+    name.split(['?', '#']).next().filter(|_| is_url).unwrap_or(name)
+}
+
 impl FileKind {
     /// Goes by the end of the name, which can also say how the file is compressed.
     pub fn of(path: &str) -> Option<FileKind> {
-        let path = path.to_lowercase();
+        let path = without_query(path).to_lowercase();
         let without = [".gz", ".zst"].iter().find_map(|ending| path.strip_suffix(ending));
         match without.unwrap_or(&path).rsplit_once('.')?.1 {
             "parquet" if without.is_none() => Some(FileKind::Parquet),

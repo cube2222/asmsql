@@ -18,7 +18,7 @@ use crate::{
     batch::{Results, TextKernels},
     sink::BATCH,
 };
-use compiler::{Bounds, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, Type, UnsupportedColumn, Zone, parse_value};
+use compiler::{Bounds, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Text, Type, UnsupportedColumn, Zone, parse_value, without_query};
 use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
 
 const FILE_NAME: &str = "filename";
@@ -82,7 +82,7 @@ pub enum Value {
 /// The keys and values in the folders of a file. If a key is there twice, only the first one counts, as in DuckDB.
 fn keys_and_values(file: &str) -> Vec<(&str, &str)> {
     let mut all: Vec<(&str, &str)> = vec![];
-    let folders = file.rsplit_once('/').map_or("", |(folders, _)| folders);
+    let folders = without_query(file).rsplit_once('/').map_or("", |(folders, _)| folders);
     for folder in folders.split('/') {
         if let Some((key, value)) = folder.split_once('=')
             && !key.is_empty()

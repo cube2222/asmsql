@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options, json_table, kept_order, lambda, names, other_names, outside, pivots, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -46,6 +46,10 @@ impl Statement {
         file_options::as_tables(&mut query)?;
         other_names::replace(&mut query, false);
         samples::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
+        change_each(&mut query, &mut |query| {
+            ties::as_condition(query, &mut || only_selects.new_place())?;
+            positional::as_full_joins(query, &mut || only_selects.new_place())
+        })?;
         let seed = random::next_seed(seed, random::number_calls(&mut query));
         other_names::replace(&mut query, true);
         _ = walk_mut(&mut query, &mut only_selects);
@@ -191,6 +195,9 @@ impl Dialect for QueryDialect {
     /// same as `LIKE`, unless there's nothing before them.
     fn get_next_precedence(&self, parser: &Parser) -> Option<std::result::Result<u8, ParserError>> {
         let of_sign = self.prec_value(Precedence::MulDivModOp);
+        if patterns::is_glob_next(parser) {
+            return Some(Ok(self.prec_value(Precedence::Like)));
+        }
         match parser.peek_token_ref().token {
             Token::Arrow | Token::LongArrow | Token::HashArrow | Token::HashLongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
             Token::Caret => Some(Ok(of_sign)),
@@ -215,8 +222,11 @@ impl Dialect for QueryDialect {
         is_flipped.then(|| Ok(ast::Expr::UnaryOp { op: ast::UnaryOperator::BitwiseNot, expr: Box::new(parser.parse_subexpr(self.of_bits())?) }))
     }
 
-    /// The parser only knows `#` and `^@` in PostgreSQL.
+    /// The parser only knows `#` and `^@` in PostgreSQL, and `GLOB` nowhere.
     fn parse_infix(&self, parser: &mut Parser, left: &ast::Expr, precedence: u8) -> Option<std::result::Result<ast::Expr, ParserError>> {
+        if let Some(glob) = patterns::parse_glob(parser, left, precedence) {
+            return Some(glob);
+        }
         let operators = [(Token::Sharp, ast::BinaryOperator::PGBitwiseXor), (Token::CaretAt, ast::BinaryOperator::PGStartsWith)];
         let (_, op) = operators.into_iter().find(|(token, _)| parser.consume_token(token))?;
         Some(parser.parse_subexpr(precedence).map(|right| ast::Expr::BinaryOp { left: Box::new(left.clone()), op, right: Box::new(right) }))
@@ -386,7 +396,7 @@ pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>>
     // The parser only knows `TABLE t` within a query.
     let is_table = tokens.iter().find(|token| !matches!(token.token, Token::Whitespace(_))).is_some_and(|token| matches!(&token.token, Token::Word(word) if word.keyword == Keyword::TABLE));
     let tokens = if is_table { [&[TokenWithSpan::wrap(Token::LParen)][..], &tokens, &[TokenWithSpan::wrap(Token::RParen)]].concat() } else { tokens };
-    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(pivots::with_marked_parts(lambda::with_lambdas(samples::with_simple_samples(samples::with_samples_of_tables(summary::with_calls(tokens))?))))))))?;
+    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(pivots::with_marked_parts(lambda::with_lambdas(samples::with_simple_samples(samples::with_samples_of_tables(summary::with_calls(positional::with_marks(tokens)))?))))))))?;
     let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
     // Within some expressions, the parser then tries something else, and has another error in the end.
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
@@ -535,6 +545,25 @@ struct OnlySelects {
     others: Vec<usize>,
     /// How many were added.
     added: u64,
+}
+
+/// Changes a query and everything in it that's a query, starting from the outside.
+fn change_each(query: &mut ast::Query, change: &mut dyn FnMut(&mut ast::Query) -> Result<()>) -> Result<()> {
+    struct Each<'a> {
+        change: &'a mut dyn FnMut(&mut ast::Query) -> Result<()>,
+        result: Result<()>,
+    }
+    impl VisitorMut for Each<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut ast::Query) -> ControlFlow<()> {
+            self.result = (self.change)(query);
+            if self.result.is_err() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }
+    }
+    let mut each = Each { change, result: Ok(()) };
+    _ = walk_mut(query, &mut each);
+    each.result
 }
 
 /// A query that is known to be valid.

@@ -130,7 +130,8 @@ A piece is a part of the compressed file, because only the number of these is kn
 
 - **Local files** are used in place if they're cached, and otherwise read into a buffer.
 - **A budget** limits how much is fetched but not processed yet, to 1 GB by default. It starts small and then grows, so a query that stops early doesn't read far ahead.
-- **On S3,** it's all there from the start, unless there's a `LIMIT`, to keep the network busy. How many requests run at once [depends on their size](../../crates/runtime/src/s3/pace.rs), because small ones mostly wait. If one takes unusually long, a second one races it.
+- **On S3,** it's all there from the start, unless there's a `LIMIT`, to keep the network busy. How many requests run at once [depends on their size](../../crates/runtime/src/web/pace.rs), because small ones mostly wait. If one takes unusually long, a second one races it.
+- **From other servers,** as in `'https://example.com/x.parquet'`, it works in the same way, but with at most 16 requests at once. Not all of them can send a part of a file. Then it's sent as a whole and kept in memory, which counts towards the query (`web/files.rs`).
 
 ## What's decided while the query runs, and from what
 
@@ -188,6 +189,6 @@ A piece is a part of the compressed file, because only the number of these is kn
 
 ## Where things are
 
-- `crates/runtime/src/`: `parquet/`, `broken.rs`, `lines/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
+- `crates/runtime/src/`: `parquet/`, `broken.rs`, `lines/`, `web/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
 - `crates/compiler/src/`: `decode.rs`, `decode_text.rs`, `levels.rs`, `snappy.rs`, `zstd/`, `lines/`
 - `crates/runtime/tests/broken/`: broken files

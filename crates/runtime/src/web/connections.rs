@@ -1,9 +1,9 @@
 //! Connections to one server, which are used again for later requests.
 
-use super::http::{Connection, Length};
+use super::messages::{Connection, Length};
 use http::{Request, Response, Uri};
 use std::{
-    io,
+    error, fmt, io,
     net::SocketAddr,
     sync::{
         Arc, LazyLock, Mutex,
@@ -29,6 +29,18 @@ static TLS: LazyLock<TlsConnector> = LazyLock::new(|| {
     let config = versions.expect("the provider supports these versions").with_root_certificates(roots).with_no_client_auth();
     TlsConnector::from(Arc::new(config))
 });
+
+/// There's no connection to the server, because it isn't there, or isn't who it says.
+#[derive(Debug)]
+pub struct NotConnected(io::Error);
+
+impl fmt::Display for NotConnected {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "there's no connection to the server: {}", self.0)
+    }
+}
+
+impl error::Error for NotConnected {}
 
 pub struct Connections {
     tls: bool,
@@ -68,7 +80,7 @@ impl Connections {
             }
         }
         let timed_out = |_| io::Error::new(io::ErrorKind::TimedOut, "connecting takes too long");
-        let mut connection = timeout(CONNECT_TIMEOUT, self.open()).await.map_err(timed_out)??;
+        let mut connection = timeout(CONNECT_TIMEOUT, self.open()).await.map_err(timed_out).flatten().map_err(|error| io::Error::new(error.kind(), NotConnected(error)))?;
         let response = connection.send(request).await?;
         Ok((connection, response))
     }

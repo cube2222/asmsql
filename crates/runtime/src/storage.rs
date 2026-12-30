@@ -42,6 +42,11 @@ pub trait Storage: Send + Sync {
         (0, 0)
     }
 
+    /// How much memory it takes for as long as the file is open, because it can't be read in parts.
+    fn held(&self) -> usize {
+        0
+    }
+
     /// Any bytes that are probably different once the file has changed. Only after asking for its size or its end.
     fn version(&self) -> Vec<u8> {
         vec![]
@@ -121,6 +126,10 @@ impl InMemory {
         bytes.resize(len + padding, 0);
         InMemory { name, len, bytes: Arc::new(bytes) }
     }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
 }
 
 impl Storage for InMemory {
@@ -171,6 +180,10 @@ impl Storage for WithEnd {
 
     fn is_repeatable(&self) -> bool {
         self.storage.is_repeatable()
+    }
+
+    fn held(&self) -> usize {
+        self.storage.held()
     }
 
     fn version(&self) -> Vec<u8> {

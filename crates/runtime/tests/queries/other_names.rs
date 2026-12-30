@@ -75,17 +75,17 @@ fn of_groups() {
 fn limits() {
     let engine = tables();
     for (sql, expected) in [
-        ("SELECT TOP 2 month FROM t ORDER BY month DESC", "4|3"), ("SELECT TOP (1 + 1) month FROM t ORDER BY month", "1|2"), ("SELECT DISTINCT TOP 1 n > 0 AS x FROM t WHERE n > 0", "true"), ("SELECT month FROM t ORDER BY month LIMIT 1, 2", "2|3"),
+        ("SELECT TOP 2 month FROM t ORDER BY month DESC", "4|3"), ("SELECT TOP (1 + 1) month FROM t ORDER BY month", "1|2"), ("SELECT TOP 1 WITH TIES month FROM t ORDER BY n", "3"), ("SELECT DISTINCT TOP 1 n > 0 AS x FROM t WHERE n > 0", "true"), ("SELECT month FROM t ORDER BY month LIMIT 1, 2", "2|3"),
         ("SELECT * FROM (SELECT TOP 1 month FROM t ORDER BY month DESC) AS a UNION ALL SELECT TOP 1 0 FROM t ORDER BY 1", "0|4"), ("SELECT count(*) FROM t WHERE month IN (SELECT TOP 3 month FROM t ORDER BY month)", "3"),
     ] {
         assert_eq!(rows(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}")).1.join("|"), expected, "{sql}");
     }
     assert_eq!(rows(&engine, "SELECT top, DISTINCT_top.top + 1 FROM (SELECT DISTINCT top FROM (SELECT 1 AS top) AS a) AS DISTINCT_top").unwrap().1, ["1 2"]);
     assert_eq!(rows(&engine, "SELECT 1 AS top, top.month, TOP.n AS m FROM t TOP JOIN (SELECT 1 AS top) AS x ON top.n = x.top").unwrap().1, ["1 1 1"]);
-    for (limit, expected) in [("2.5", "3"), ("(SELECT count(*) FROM t) / 2", "2"), ("CASE WHEN (SELECT max(n) FROM t) > 2 THEN 1 ELSE 3 END", "1"), ("NULL", "4"), ("9.0 / 4 OFFSET (SELECT 7) / 2.0", "0")] {
+    for (limit, expected) in [("2.5", "3"), ("'2'", "2"), ("(SELECT count(*) FROM t) / 2", "2"), ("CASE WHEN (SELECT max(n) FROM t) > 2 THEN 1 ELSE 3 END", "1"), ("NULL", "4"), ("9.0 / 4 OFFSET (SELECT 7) / 2.0", "0")] {
         assert_eq!(rows(&engine, &format!("SELECT count(*) FROM (SELECT * FROM t LIMIT {limit}) AS x")).unwrap_or_else(|error| panic!("{limit}: {error}")).1, [expected], "{limit}");
     }
     // However the letters of its name are written.
     assert_eq!(rows(&engine, "SELECT count(*), max(T.month) FROM T JOIN t AS U ON T.month = u.month").unwrap().1, ["4 4"]);
-    check_errors_of(&engine, &[("SELECT * FROM t LIMIT -1", "a number of rows"), ("SELECT * FROM t LIMIT 'x'", "a number of rows"), ("SELECT TOP 50 PERCENT month FROM t", "a clause"), ("SELECT TOP 1 WITH TIES month FROM t ORDER BY n", "a clause")]);
+    check_errors_of(&engine, &[("SELECT * FROM t LIMIT -1", "a number of rows"), ("SELECT * FROM t LIMIT 'x'", "a number of rows"), ("SELECT TOP 50 PERCENT month FROM t", "a clause")]);
 }

@@ -32,7 +32,9 @@ mod numbers;
 mod other_names;
 mod outside;
 mod pairs;
+mod patterns;
 mod pivots;
+mod positional;
 mod quantiles;
 mod random;
 mod recursion;
@@ -49,6 +51,8 @@ mod subqueries;
 mod summary;
 mod tables;
 mod texts;
+mod ties;
+mod tries;
 mod types;
 mod unnest;
 mod unsigned;
@@ -62,7 +66,7 @@ use expression::{AliasScope, GroupScope, NoColumns, Scope, exact, expression, in
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
 pub use depth::{DEEPEST, with_levels};
-pub use file_options::{ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, moment_format, type_named};
+pub use file_options::{ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, moment_format, type_named, without_query};
 pub use files::{can_convert, common_in_files};
 pub use script::{Command, commands};
 pub use statement::Statement;
@@ -599,6 +603,9 @@ fn number_of_rows(expr: &ast::Expr, around: Around) -> Result<Option<usize>> {
     if !value.find(|part| part.kind == ExprKind::Unknown).is_empty() {
         return Ok(None);
     }
+    // As in PostgreSQL and DuckDB, it can be in quotes.
+    let quoted = if let ExprKind::Text(text) = &value.kind { std::str::from_utf8(text.bytes()).ok().and_then(|text| text.trim().parse().ok()) } else { None };
+    let value = quoted.map_or(value, |rows: i64| Expr::constant(rows, Type::Int64));
     match types::cast(value, Type::Int64)?.kind {
         ExprKind::Null => Ok(None),
         ExprKind::Constant(rows @ 0..) => Ok(Some(rows as usize)),
@@ -1517,7 +1524,7 @@ mod tests {
             "select a from ints limit -1",
             "select a from ints limit 1 - 2",
             "select a from ints limit 2147483647 + 1",
-            "select a from ints limit '1'",
+            "select a from ints limit 'one'",
             "select a from ints limit 99999999999999999999",
             "select a from ints offset -1",
             "select a from ints fetch first 5 rows with ties",

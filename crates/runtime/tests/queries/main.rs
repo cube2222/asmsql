@@ -56,6 +56,7 @@ mod pairs;
 mod parquet;
 mod parquet_writer;
 mod parts;
+mod patterns;
 mod periods;
 mod pivots;
 mod quantiles;
@@ -87,6 +88,8 @@ mod text;
 mod tpcds;
 mod typical;
 mod union_by_name;
+mod web;
+mod web_server;
 mod windows;
 mod zones;
 

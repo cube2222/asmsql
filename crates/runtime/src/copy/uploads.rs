@@ -10,7 +10,8 @@
 use super::{CopyOptions, Files, partitions::Partitions};
 use crate::{
     Error, Result,
-    s3::{Bucket, S3, Upload, at_once, cancel, has_any, part_size, put},
+    s3::{Bucket, S3, Upload, cancel, has_any, part_size, put},
+    web::pace::at_once,
     schedule::Cancel,
 };
 use bytes::Bytes;

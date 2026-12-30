@@ -10,18 +10,19 @@ use crate::{
     Engine, Error, Result,
     decompress::{Decompressor, Kind},
     broken::catch,
-    storage::{InMemory, Storage},
+    storage::{BoxFuture, Bytes, End, InMemory, Storage},
 };
 use compiler::{FileKind, LINES_SLACK};
 use std::{
     fs::File,
-    io::Read,
+    io::{self, Read},
+    ops::Range,
     path::Path,
     sync::Arc,
 };
 
 /// How much to decompress for finding out what kind of file it is.
-const START: usize = 4096;
+pub const START: usize = 4096;
 
 /// What came out of one.
 #[derive(Clone)]
@@ -29,7 +30,35 @@ pub(crate) struct Pipe {
     pub storage: Arc<dyn Storage>,
     /// What kind of file it is, going by its first bytes.
     pub kind: FileKind,
-    size: usize,
+}
+
+/// Everything that came out.
+struct Contents(InMemory);
+
+impl Storage for Contents {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+
+    fn held(&self) -> usize {
+        self.0.len()
+    }
+
+    fn version(&self) -> Vec<u8> {
+        self.0.version()
+    }
+
+    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+        self.0.read_end(len)
+    }
+
+    fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        self.0.read(ranges)
+    }
+
+    fn cached(&self, range: Range<u64>, padding: usize) -> Option<Bytes> {
+        self.0.cached(range, padding)
+    }
 }
 
 /// Whether something is there, but isn't a normal file or a folder. With `sqlasm ... < x.csv`, `/dev/stdin` is a normal file, but its name doesn't say of which kind.
@@ -54,19 +83,14 @@ impl Engine {
         if bytes.len() > limit {
             return Err(Error::QueryMemory(limit));
         }
-        let pipe = Pipe { kind: kind_of(&bytes), size: bytes.len(), storage: Arc::new(InMemory::new(path.into(), bytes, LINES_SLACK)) };
+        let pipe = Pipe { kind: kind_of(&bytes), storage: Arc::new(Contents(InMemory::new(path.into(), bytes, LINES_SLACK))) };
         pipes.insert(path.into(), pipe.clone());
         Ok(Some(pipe))
     }
-
-    /// How much memory those among these files take.
-    pub(crate) fn bytes_in_pipes(&self, files: impl IntoIterator<Item = String>) -> usize {
-        let pipes = self.pipes.lock().unwrap();
-        files.into_iter().filter_map(|file| pipes.get(&file)).map(|pipe| pipe.size).sum()
-    }
 }
 
-fn kind_of(bytes: &[u8]) -> FileKind {
+/// What kind of file it is, going by its first bytes.
+pub fn kind_of(bytes: &[u8]) -> FileKind {
     let mut decompressor = Decompressor::default();
     let start = if Kind::of(bytes) == Kind::None {
         bytes

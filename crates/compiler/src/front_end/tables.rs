@@ -18,7 +18,7 @@ use super::{
     level::Level,
     numbers::{Unnests, values_of},
     outside::{self, is_name, names, seen_from_outside},
-    random,
+    positional, random,
     recursion::{self, Named, NamedRows, RoundOf},
     star::{Listed, Star},
     subqueries::{self, Around, Context, EarlyFilter, FromValues, Further, Outer, Part, Values},
@@ -1356,7 +1356,7 @@ impl Table {
     /// Those that `*` has if nothing is left out, with what they stand for there.
     fn shown_columns(&self, star: &Star) -> impl Iterator<Item = (&Output, &Expr)> {
         let is_only_one = star.table.is_some();
-        let columns = self.columns.supported.iter().enumerate().filter(move |(number, _)| is_only_one || !self.merged.contains(number));
+        let columns = self.columns.supported.iter().enumerate().filter(move |(number, column)| (is_only_one || !self.merged.contains(number)) && column.name != positional::POSITION);
         columns.map(move |(number, column)| (column, if is_only_one { &column.expr } else { self.shown(number) }))
     }
 }

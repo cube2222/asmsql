@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Precision, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -353,6 +353,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             let within = one_of(value, list, scope)?;
             Ok(if *negated { not(within) } else { within })
         }
+        ast::Expr::Like { .. } | ast::Expr::ILike { .. } if let Some(any) = patterns::any_like(expr, scope) => any,
         ast::Expr::Like { negated, any: false, expr: value, pattern, escape_char } => {
             let matches = like(expr, value, pattern, escape_char.as_deref(), false, scope)?;
             Ok(if *negated { not(matches) } else { matches })
@@ -605,6 +606,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             Ok(Expr::text(if types::is_null(&value) && !types::is_typed_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
         }
         ("setseed", [value]) => random::set_seed(expr, value),
+        ("try", [value]) => tries::value(expr, value, scope),
         (name, _) if random::is_internal(name) => random::value(name, &arguments, scope),
         ("hash", [_, ..]) => types::hash(arguments.iter().map(|value| expression(value, scope)).collect::<Result<_>>()?),
         ("strpos" | "instr", [text, needle]) => {
@@ -1292,6 +1294,8 @@ pub fn type_in(ty: &DataType, zone: Zone) -> Result<Type> {
     match ty {
         DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) | DataType::Int32 => Ok(Type::Int32),
         DataType::BigInt(None) | DataType::Int8(None) | DataType::Int64 => Ok(Type::Int64),
+        // The largest ones need 39 digits, and are an error.
+        DataType::HugeInt | DataType::Int128 => Ok(decimal(types::MAX_DIGITS, 0)),
         _ if integers::is_unsigned(ty) => Ok(Type::UInt64),
         _ if let Some(small) = integers::small(ty) => Ok(Type::Small(small)),
         DataType::Boolean | DataType::Bool => Ok(Type::Boolean),

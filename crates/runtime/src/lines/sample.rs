@@ -137,6 +137,10 @@ impl Storage for Started {
         self.storage.name()
     }
 
+    fn held(&self) -> usize {
+        self.storage.held()
+    }
+
     fn is_remote(&self) -> bool {
         self.storage.is_remote()
     }

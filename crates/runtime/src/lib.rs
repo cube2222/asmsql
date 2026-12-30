@@ -32,6 +32,7 @@ mod kernels;
 mod limit;
 mod lines;
 mod memory;
+mod opening;
 mod order;
 mod parquet;
 mod pipes;
@@ -88,7 +89,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
 
-use extension::Detailed;
+use extension::{Detailed, Opener};
 use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
@@ -96,13 +97,13 @@ use chosen::ChosenTable;
 use compiler::{Command, CopyTo, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
-use find::Opened;
-use futures_util::{future::try_join_all, stream};
+use find::{File, Opened};
+use futures_util::stream;
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
-use lines::{Failure, LineFile, OwnOr, Streams};
-use parquet::{ColumnsOf, Casts, Opener, Reading, Skipping, parts::Sharing};
-use storage::open_all;
+use lines::{Failure, LineFile, LineOpener, OwnOr, Streams};
+use opening::Opening;
+use parquet::{ColumnsOf, Casts, Footers, ParquetFile, Reading, Skipping, parts::Sharing};
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
@@ -112,10 +113,9 @@ use schedule::{Budget, BufferPool, Fetched, Helpers, Stop};
 use sink::Sink;
 use sort::on_disk::SortOnDisk;
 use spill::Spill;
-use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -175,7 +175,7 @@ impl From<extension::Error> for Error {
     fn from(error: extension::Error) -> Self {
         match error {
             extension::Error::Io { name, source } => Error::Io { name, source },
-            extension::Error::File(what) => Error::File(what),
+            extension::Error::Unreadable(what) => Error::File(what),
             extension::Error::Detailed(error) => Error::Detailed(error),
             extension::Error::Unsupported(what) => compiler::Error::Unsupported(what).into(),
             extension::Error::QueryMemory(limit) => Error::QueryMemory(limit),
@@ -189,7 +189,7 @@ impl From<Error> for extension::Error {
     fn from(error: Error) -> Self {
         match error {
             Error::Io { name, source } => extension::Error::Io { name, source },
-            Error::File(what) => extension::Error::File(what),
+            Error::File(what) => extension::Error::Unreadable(what),
             Error::Detailed(error) => extension::Error::Detailed(error),
             Error::QueryMemory(limit) => extension::Error::QueryMemory(limit),
             other => extension::Error::Engine(Box::new(other)),
@@ -401,6 +401,13 @@ impl FileFormat {
             FileKind::Csv => FileFormat::Lines(LineFormat::Csv { delimiter: decompress::without_ending(&source.paths[0]).to_lowercase().ends_with(".tsv").then_some(b'\t') }),
         }
     }
+
+    fn opener(self, options: &FileOptions) -> Arc<dyn Opener> {
+        match self {
+            FileFormat::Parquet => Arc::new(Footers::default()),
+            FileFormat::Lines(_) => Arc::new(LineOpener { skip: options.skip }),
+        }
+    }
 }
 
 pub struct Options {
@@ -523,21 +530,27 @@ impl Engine {
 
     /// Opens local Parquet files as a single table, with their rows in this order.
     pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<ParquetTable> {
-        let paths: Vec<PathBuf> = paths.iter().map(|path| path.as_ref().into()).collect();
-        let opener = Opener::new(0);
-        let files = self.io.block_on(open_all(paths, self.options.threads, move |path, buffer| opener.open_local(path, buffer)))?;
-        if files.is_empty() { Err(Error::NoFiles) } else { ParquetTable::of_files(files, self.columns_of(), self.folders(), 0, self.options.time_zone, self.options.parts.rows) }
+        self.open_parquet(paths.iter().map(|path| File::Local(path.as_ref().into())).collect())
     }
 
     pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<ParquetTable> {
-        self.io.block_on(ParquetTable::open(found(files), false, self.columns_of(), self.folders(), self.memory_for_files(), self.options.time_zone, self.options.parts.rows))
+        self.open_parquet(files.into_iter().map(File::Remote).collect())
+    }
+
+    fn open_parquet(&self, files: Vec<File>) -> Result<ParquetTable> {
+        let opening = Opening::new(FileFormat::Parquet.opener(&FileOptions::default()), self.memory_for_files());
+        let files = self.io.block_on(opening.open_all(files, self.options.threads))?;
+        let columns_of = if self.options.by_name { ColumnsOf::All } else { ColumnsOf::First };
+        if files.is_empty() { Err(Error::NoFiles) } else { ParquetTable::of_files(files.into_iter().map(ParquetFile::from).collect(), columns_of, self.folders(), self.memory_for_files() - opening.left(), self.options.time_zone, self.options.parts.rows) }
     }
 
     /// Opens files with JSON or CSV as a single table.
     pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<LineTable> {
+        let options = FileOptions { by_name: Some(self.options.by_name), ..Default::default() };
+        let opening = Opening::new(FileFormat::Lines(format).opener(&options), 0);
         self.io.block_on(async {
-            let files = try_join_all(files.into_iter().map(LineFile::open)).await?;
-            if files.is_empty() { Err(Error::NoFiles) } else { LineTable::of_files(files, self.folders(), format, &self.options.lines, &FileOptions { by_name: Some(self.options.by_name), ..Default::default() }, self.options.time_zone).await }
+            let files = opening.open_all(files.into_iter().map(File::Remote).collect(), self.options.threads).await?;
+            if files.is_empty() { Err(Error::NoFiles) } else { LineTable::of_files(files.into_iter().map(LineFile::from).collect(), self.folders(), format, &self.options.lines, &options, self.options.time_zone).await }
         })
     }
 
@@ -554,10 +567,6 @@ impl Engine {
                 () = cancel.cancelled() => Err(Error::Cancelled),
             }
         })
-    }
-
-    fn columns_of(&self) -> ColumnsOf {
-        if self.options.by_name { ColumnsOf::All } else { ColumnsOf::First }
     }
 
     /// The columns from folders, unless the names of the files say which ones there are.
@@ -1002,11 +1011,4 @@ impl Input for WholeTables<'_> {
         }
         Ok(sinks.into_inner().unwrap())
     }
-}
-
-/// Files that don't have to be searched for.
-fn found(files: Vec<Arc<dyn Storage>>) -> UnboundedReceiver<Arc<dyn Storage>> {
-    let (sender, found) = unbounded_channel();
-    files.into_iter().for_each(|file| sender.send(file).expect("the channel is open"));
-    found
 }

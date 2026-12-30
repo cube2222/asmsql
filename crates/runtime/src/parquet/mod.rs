@@ -17,6 +17,7 @@ mod text;
 pub mod thrift;
 mod wide;
 
+use extension::{OpenFile, Opener};
 use crate::{
     Bounds, Column, Error, Facts, Result, Schema, Type, Zone,
     batch::{Columns, ListValues, TextKernels, stored_columns},
@@ -29,7 +30,7 @@ use crate::{
     sample,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
-    storage::{End, InMemory, LocalFile, Storage, USUAL_FOOTER, WithEnd},
+    storage::{BoxFuture, End, Storage, USUAL_FOOTER},
     union::SideSink,
 };
 use answers::Questions;
@@ -51,7 +52,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
     ops::{Index, Range},
-    path::Path,
     ptr::null,
     sync::{
         Arc, OnceLock,
@@ -59,7 +59,6 @@ use std::{
     },
 };
 use text::{TextBuffers, TextReader, outputs_of};
-use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
 use wide::{WideKind, kind_of};
 
 /// Buffers for reading a column, which are reused for all morsels.
@@ -528,61 +527,30 @@ impl ParquetFile {
     }
 }
 
-/// Opens the files of a table.
-pub(crate) struct Opener {
-    /// How many bytes of small files can still be kept in memory.
-    left: AtomicUsize,
+/// Reads the footers of the files of a table.
+#[derive(Default)]
+pub(crate) struct Footers {
     schemas: Schemas,
 }
 
-impl Opener {
-    pub fn new(memory: usize) -> Arc<Self> {
-        Arc::new(Opener { left: AtomicUsize::new(memory), schemas: Schemas::default() })
-    }
-
-    /// Reads the footer. If that takes the whole file, it's kept in memory, as long as there's some left.
-    pub async fn open(self: Arc<Self>, mut storage: Arc<dyn Storage>) -> Result<ParquetFile> {
-        let error = |source| Error::Io { name: storage.name(), source };
-        let first = storage.first_read();
-        let keep = first > 0 && self.left.try_update(Relaxed, Relaxed, |left| left.checked_sub(first)).is_ok();
-        let first = if keep { first } else { USUAL_FOOTER };
-        let mut end = storage.read_end(first).await.map_err(error)?;
-        let footer_len = footer_len(&end.bytes)?;
-        if end.bytes.len() < footer_len + TAIL {
-            end = storage.read_end(footer_len + TAIL).await.map_err(error)?;
-        }
-        let End { size, bytes } = end;
-        let metadata = self.parse(&storage.name(), size, &bytes, footer_len)?;
-        if keep && bytes.len() as u64 == size {
-            storage = Arc::new(InMemory::new(storage.name(), bytes, PADDING));
-            return Ok(ParquetFile { metadata: Arc::new(metadata), storage });
-        }
-        if keep {
-            self.left.fetch_add(first, Relaxed);
-        }
-        // On S3, an index that was read together with the footer saves another request later.
-        let (start, index) = (size - bytes.len() as u64, metadata.indexes());
-        if storage.is_remote() && index.start >= start && !index.is_empty() {
-            let end = bytes[(index.start - start) as usize..].to_vec();
-            if self.left.try_update(Relaxed, Relaxed, |left| left.checked_sub(end.len())).is_ok() {
-                storage = Arc::new(WithEnd { storage, start: index.start, end: Arc::new(end) });
+impl Opener for Footers {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
+        Box::pin(async move {
+            let error = |source| Error::Io { name: file.name(), source };
+            let mut end = file.read_end(USUAL_FOOTER).await.map_err(error)?;
+            let footer_len = footer_len(&end.bytes)?;
+            if end.bytes.len() < footer_len + TAIL {
+                end = file.read_end(footer_len + TAIL).await.map_err(error)?;
             }
-        }
-        Ok(ParquetFile { metadata: Arc::new(metadata), storage })
+            let End { size, bytes } = end;
+            let metadata = self.parse(&file.name(), size, &bytes, footer_len)?;
+            let index = metadata.indexes();
+            Ok(OpenFile { file, size, content: Arc::new(metadata), again: (!index.is_empty()).then_some(index.start) })
+        })
     }
+}
 
-    /// The same for a local file, but it may wait for the disk.
-    pub fn open_local(&self, path: &Path, buffer: &mut Vec<u8>) -> Result<ParquetFile> {
-        let file = LocalFile::open(path)?;
-        let mut size = file.end(USUAL_FOOTER, buffer)?;
-        let footer_len = footer_len(buffer)?;
-        if buffer.len() < footer_len + TAIL {
-            size = file.end(footer_len + TAIL, buffer)?;
-        }
-        let metadata = self.parse(&file.name(), size, buffer, footer_len)?;
-        Ok(ParquetFile { metadata: Arc::new(metadata), storage: Arc::new(file) })
-    }
-
+impl Footers {
     fn parse(&self, name: &str, size: u64, bytes: &[u8], footer_len: usize) -> Result<Metadata> {
         reading(
             || name.into(),
@@ -594,43 +562,18 @@ impl Opener {
     }
 }
 
+impl From<OpenFile> for ParquetFile {
+    fn from(OpenFile { file, content, .. }: OpenFile) -> Self {
+        ParquetFile { storage: file, metadata: content.downcast().expect("these files are opened by `Footers`") }
+    }
+}
+
 impl ParquetTable {
     pub(crate) fn files(&self) -> impl Iterator<Item = &dyn Storage> {
         self.files.iter().map(|file| &*file.storage)
     }
 
-    /// Opens files while others are still being searched for. Small files may take the given number of
-    /// bytes in memory. The table has the rows in the order in which the files were found, or in the order of their names. Its moments are shown in this zone.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, are_sorted: bool, columns_of: ColumnsOf, folders: Option<Folders>, memory: usize, zone: Zone, rows_of_part: usize) -> Result<Self> {
-        let opener = Opener::new(memory);
-        // Dropping this stops opening the others, if one fails.
-        let mut opening = JoinSet::new();
-        let mut files: Vec<(usize, ParquetFile)> = vec![];
-        let mut count = 0;
-        while let Some(file) = found.recv().await {
-            let (number, opened) = (count, opener.clone().open(file));
-            opening.spawn(async move { opened.await.map(|file| (number, file)) });
-            count += 1;
-            while let Some(file) = opening.try_join_next() {
-                files.push(file.expect("opening doesn't panic")?);
-            }
-        }
-        while let Some(file) = opening.join_next().await {
-            files.push(file.expect("opening doesn't panic")?);
-        }
-        if files.is_empty() {
-            return Err(Error::NoFiles);
-        }
-        if are_sorted {
-            files.sort_by_cached_key(|(_, file)| file.storage.name());
-        } else {
-            files.sort_unstable_by_key(|(number, _)| *number);
-        }
-        let in_memory = memory - opener.left.load(Relaxed);
-        Self::of_files(files.into_iter().map(|(_, file)| file).collect(), columns_of, folders, in_memory, zone, rows_of_part)
-    }
-
-    /// The same with files that are open already, which take this much memory. There has to be at least one.
+    /// With files that are open already, of which this much is in memory. There has to be at least one. The table has the rows in their order, and its moments are shown in this zone.
     pub(crate) fn of_files(files: Vec<ParquetFile>, columns_of: ColumnsOf, folders: Option<Folders>, in_memory: usize, zone: Zone, rows_of_part: usize) -> Result<Self> {
         let (mut columns, mut names, mut composite, mut unsupported) = (vec![], vec![], BTreeMap::new(), vec![]);
         let (different, of_file) = schemas(&files);

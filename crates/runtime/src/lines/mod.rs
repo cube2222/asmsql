@@ -26,7 +26,7 @@ mod search;
 mod skipped;
 mod split;
 
-use extension::{BoxFuture, Detailed};
+use extension::{BoxFuture, Detailed, Opener, OpenFile};
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     batch::{TextKernels, stored_columns},
@@ -36,7 +36,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
     sink::Sink,
-    storage::{LocalFile, Storage},
+    storage::Storage,
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
@@ -53,7 +53,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     ops::{Deref, Range},
-    path::Path,
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
     time::Instant,
 };
@@ -179,10 +178,10 @@ impl BrokenLine {
     async fn with_number(self) -> extension::Error {
         if let Some(from) = self.from {
             let found = self.breaks_in_compressed(from).await;
-            return extension::Error::File(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
+            return extension::Error::Unreadable(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
         }
         let breaks = self.breaks_before().await;
-        extension::Error::File(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
+        extension::Error::Unreadable(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
     }
 
     /// The same for a compressed file, together with its place.
@@ -418,22 +417,26 @@ impl LineFile {
     pub fn name(&self) -> String {
         self.storage.name()
     }
+}
 
-    pub async fn open(storage: Arc<dyn Storage>) -> Result<Self> {
-        let size = storage.size().await.map_err(|source| Error::Io { name: storage.name(), source })?;
-        Ok(LineFile { storage, size })
+/// Finds out how large files are, and leaves out this many of their first lines.
+pub struct LineOpener {
+    pub skip: usize,
+}
+
+impl Opener for LineOpener {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
+        Box::pin(async move {
+            let size = file.size().await.map_err(|source| Error::Io { name: file.name(), source })?;
+            let LineFile { storage: file, size } = skipped::without_lines(LineFile { storage: file, size }, self.skip).await?;
+            Ok(OpenFile { file, size, content: Arc::new(()), again: None })
+        })
     }
+}
 
-    /// The same file without its first lines.
-    pub async fn without_lines(self, lines: usize) -> Result<Self> {
-        skipped::without_lines(self, lines).await
-    }
-
-    /// The same for a local file, but it may wait for the disk.
-    pub fn open_local(path: &Path, buffer: &mut Vec<u8>) -> Result<Self> {
-        let file = LocalFile::open(path)?;
-        let size = file.end(0, buffer)?;
-        Ok(LineFile { storage: Arc::new(file), size })
+impl From<OpenFile> for LineFile {
+    fn from(OpenFile { file, size, .. }: OpenFile) -> Self {
+        LineFile { storage: file, size }
     }
 }
 

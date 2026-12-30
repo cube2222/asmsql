@@ -50,7 +50,7 @@ impl Storage for Shared {
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let bytes = &self.0.bytes;
-        let end = End { size: bytes.len() as u64, bytes: bytes[bytes.len().saturating_sub(len)..].to_vec() };
+        let end = End { size: bytes.len() as u64, bytes: bytes[bytes.len().saturating_sub(len)..].to_vec().into() };
         Box::pin(async { Ok(end) })
     }
 

@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the crate for the interface of extensions (step 14). Next to it: the protocol of [PostgreSQL](workdocs/postgresql.md), which doesn't need the interface, [joins on disk](workdocs/spilling.md), and [small fixes](workdocs/small-fixes.md), of which `skewness` is the first.
+**Running now:** the interface of extensions, at the step where [formats become a `Table`](workdocs/extensions.md#steps) (step 14), and the structure of [Vortex](workdocs/vortex.md) files. Next to it: [joins on disk](workdocs/spilling.md), and what a new process does [before its query runs](research/20261230-where-the-time-goes.md). [PostgreSQL](workdocs/postgresql.md) goes on once the interface has tables.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-30, with 1,305 tests, after the crate for extensions, `skewness`, and the first part of PostgreSQL's protocol. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-31, with 1,312 tests, after files are opened in a single way, and PostgreSQL's protocol needs fewer round trips. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -73,6 +73,8 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - A second round is done: `SUMMARIZE`, `USING SAMPLE`, `max(x, 3)`, `LIKE ANY`, `GLOB`, `WITH TIES`, `POSITIONAL JOIN`, `format`, `histogram` and other rare aggregates, `median` and `count(DISTINCT x)` over sliding frames, and temporary tables within one call. (Kuba, 2026-12-30)
 11. **The missing types** are done: unsigned and small integers, large decimals, `STRUCT`, `MAP`, and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. (Kuba) Left are lists of large decimals, sums of lists beyond 64 bits, and rare ones.
 
+    **`BLOB` comes with the extensions,** because PostgreSQL's `bytea`, `binary` in Vortex, and bytes with a fixed length in Parquet need it. It's stored like a text. How it's shown and compared, and which functions take it, as in the other three where they agree: literals such as `'\x00ff'::BLOB`, `encode`, `decode`, `hex`, `length`, `||`, and hashes. It's also written to Parquet, CSV and JSON.
+
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. So do 233 more from other areas, also with names from other databases, such as `nvl` and `dateadd`.
 12. **Files in and out:**
     - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
@@ -89,6 +91,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - gzip is done: with kernels, and with several threads for one large file. The kernels take about half the CPU time, and with 8 threads for one CSV file with 773 MB, it's 120 ms instead of 391 on top of that. Files with zstd that only have a single frame still have one thread for decompressing.
     - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
     - Grouping before joins that multiply rows is done, for `count`, `sum`, `avg` and all aggregates where repeated rows make no difference. How it works is in [joins and subqueries](architecture/joins-and-subqueries.md).
+    - **An experiment, after the extensions: does it pay off to unpack values and use them in the same loop?** (Kuba, 2026-12-30) Today, one kernel unpacks up to 2,048 values, and another one filters and calculates. First a few loops by hand, for the packed columns of TPC-H Q1 and Q6, conditions on dictionary codes instead of values, and sums that count how often each code comes. It's only worth building if a whole query gets at least 5% faster. We expect 2 to 5% for merging alone, and more where work is left out.
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
     - [Spill to disk](workdocs/spilling.md) with `--spill <folder>`: groups and sorted rows are done. 30M groups take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Sorting 30M rows into a file takes 1.7 s with 250 MB, and 3.5 in DuckDB. Next are joins and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.

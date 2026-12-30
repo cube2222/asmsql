@@ -22,7 +22,8 @@ use crate::{
     find::{File, Files, Wanted},
     limit::{QueryMemory, ReadMemory},
     lines::{self, Failure, LineFile, OwnOr, Streams},
-    parquet::{self, ADVICE, Casts, DIFFERENT, Opener, ParquetFile, Reading, Skipping, parts::Sharing},
+    opening::Opening,
+    parquet::{self, ADVICE, Casts, DIFFERENT, ParquetFile, Reading, Skipping, parts::Sharing},
     schedule::{self, Budget, Fetched, Helpers, Stop},
     sink::Sink,
 };
@@ -210,7 +211,7 @@ struct Incoming<'a> {
     at_once: usize,
     memory: Arc<Semaphore>,
     most: usize,
-    opener: Arc<Opener>,
+    open: Opening,
 }
 
 impl Incoming<'_> {
@@ -261,12 +262,12 @@ impl Incoming<'_> {
             while self.opening.len() < self.at_once
                 && let Some(file) = self.waiting.pop_front()
             {
-                let (memory, most, opener) = (self.memory.clone(), self.most, self.opener.clone());
+                let (memory, most, open) = (self.memory.clone(), self.most, self.open.clone());
                 self.opening.spawn(async move {
                     let size = file.first_read().max(UNIT).div_ceil(UNIT).min(most);
                     let permit = memory.acquire_many_owned(size as u32).await.expect("it's never closed");
-                    let file = file.open_parquet(opener).await?;
-                    Ok((file, permit))
+                    let file = open.open(file).await?;
+                    Ok((file.into(), permit))
                 });
             }
             let needs_more = self.waiting.is_empty() && !state.has_all();
@@ -365,7 +366,7 @@ impl Engine {
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
         let first = table.first.names_of_files().into_iter().collect();
         let at_once = if scan.can_end_early { table.first.count_files() } else { usize::MAX };
-        let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, opener: Opener::new(usize::MAX) };
+        let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, open: Opening::new(table.files.opener.clone(), usize::MAX) };
         let given = &AtomicUsize::new(0);
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), Morsel(number, morsel), helpers: &Helpers, give: &dyn Fn(Morsel)| {
             let chunk = chunks.lock().unwrap()[&number].clone();

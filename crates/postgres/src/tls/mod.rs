@@ -32,11 +32,19 @@ const REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
 /// So that nobody can send us to a server for something else, with a certificate for the same name.
 const PROTOCOL: &[u8] = b"postgresql";
 
+/// The same for all hosts of some settings.
+pub struct Config {
+    client: Arc<ClientConfig>,
+    is_checked: bool,
+}
+
 /// How to encrypt connections to one host.
 #[derive(Clone)]
 pub struct Tls {
     config: Arc<ClientConfig>,
     name: ServerName<'static>,
+    /// Whether only somebody with a certificate from the right authority is fine.
+    pub is_checked: bool,
     /// Without asking first.
     pub is_direct: bool,
 }
@@ -51,39 +59,44 @@ impl fmt::Debug for Tls {
 pub struct Peer {
     /// A hash of its certificate that both sides know. `None` if there's none for this kind of certificate.
     pub hash: Option<Vec<u8>>,
+    pub certificate: CertificateDer<'static>,
+    /// Whether it has said that this is for PostgreSQL. So it's from version 17 on, and knows how to start [directly](crate::settings::Encryption::is_direct).
+    pub knows_protocol: bool,
 }
 
-/// The same for all hosts of some settings.
-pub fn config(encryption: &Encryption) -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(default_provider());
-    let algorithms = provider.signature_verification_algorithms;
-    let versions = [(encryption.versions.has_1_3, &TLS13), (encryption.versions.has_1_2, &TLS12)];
-    let versions: Vec<_> = versions.into_iter().filter(|(has, _)| *has).map(|(_, version)| version).collect();
-    let has_to_check = encryption.mode >= Mode::VerifyAuthority;
-    let mut roots = RootCertStore::empty();
-    let (mut trusted, mut from) = (vec![], None);
-    match &encryption.roots {
-        Roots::Public => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        Roots::File { path, is_given } if path.exists() || *is_given || has_to_check => {
-            trusted = authorities(path)?;
-            for certificate in &trusted {
-                if let Err(error) = roots.add(certificate.clone()) {
-                    return wrong(format!("a certificate in `{}` can't be used: {error}", path.display()));
+impl Config {
+    pub fn new(encryption: &Encryption) -> Result<Config> {
+        let provider = Arc::new(default_provider());
+        let algorithms = provider.signature_verification_algorithms;
+        let versions = [(encryption.versions.has_1_3, &TLS13), (encryption.versions.has_1_2, &TLS12)];
+        let versions: Vec<_> = versions.into_iter().filter(|(has, _)| *has).map(|(_, version)| version).collect();
+        let has_to_check = encryption.mode >= Mode::VerifyAuthority;
+        let mut roots = RootCertStore::empty();
+        let (mut trusted, mut from) = (vec![], None);
+        match &encryption.roots {
+            Roots::Public => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+            Roots::File { path, is_given } if path.exists() || *is_given || has_to_check => {
+                trusted = authorities(path)?;
+                for certificate in &trusted {
+                    if let Err(error) = roots.add(certificate.clone()) {
+                        return wrong(format!("a certificate in `{}` can't be used: {error}", path.display()));
+                    }
                 }
+                from = Some(path.clone());
             }
-            from = Some(path.clone());
+            Roots::None if has_to_check => return wrong("`sslmode` wants to know who the server is, and nothing says whose certificates are fine. There's `sslrootcert=system`, or `sslrootcert` with a file"),
+            _ => {}
         }
-        Roots::None if has_to_check => return wrong("`sslmode` wants to know who the server is, and nothing says whose certificates are fine. There's `sslrootcert=system`, or `sslrootcert` with a file"),
-        _ => {}
+        let roots = (!roots.is_empty()).then_some(roots);
+        let is_checked = roots.is_some();
+        let checker = Checker { roots, trusted, from, checks_name: encryption.mode == Mode::VerifyFull, algorithms };
+        let builder = ClientConfig::builder_with_provider(provider).with_protocol_versions(&versions).expect("there's at least one version, and we know all of them");
+        let mut config = builder.dangerous().with_custom_certificate_verifier(Arc::new(checker)).with_no_client_auth();
+        config.alpn_protocols = vec![PROTOCOL.to_vec()];
+        config.enable_sni = encryption.sends_name;
+        config.kx_selector = &AllUsual;
+        Ok(Config { client: Arc::new(config), is_checked })
     }
-    let roots = (!roots.is_empty()).then_some(roots);
-    let checker = Checker { roots, trusted, from, checks_name: encryption.mode == Mode::VerifyFull, algorithms };
-    let builder = ClientConfig::builder_with_provider(provider).with_protocol_versions(&versions).expect("there's at least one version, and we know all of them");
-    let mut config = builder.dangerous().with_custom_certificate_verifier(Arc::new(checker)).with_no_client_auth();
-    config.alpn_protocols = vec![PROTOCOL.to_vec()];
-    config.enable_sni = encryption.sends_name;
-    config.kx_selector = &AllUsual;
-    Ok(Arc::new(config))
 }
 
 fn authorities(path: &PathBuf) -> Result<Vec<CertificateDer<'static>>> {
@@ -97,9 +110,9 @@ fn authorities(path: &PathBuf) -> Result<Vec<CertificateDer<'static>>> {
 
 impl Tls {
     /// If the host isn't called like a host can be called, its address has to do. No certificate would be for such a name anyway.
-    pub fn new(config: Arc<ClientConfig>, host: &str, address: IpAddr, is_direct: bool) -> Tls {
+    pub fn new(config: &Config, host: &str, address: IpAddr, is_direct: bool) -> Tls {
         let name = ServerName::try_from(host.to_string()).unwrap_or(ServerName::IpAddress(address.into()));
-        Tls { config, name, is_direct }
+        Tls { config: config.client.clone(), name, is_checked: config.is_checked, is_direct }
     }
 
     /// Whether the server can do it. Without asking, it has to.
@@ -125,12 +138,13 @@ impl Tls {
         let connected = TlsConnector::from(self.config.clone()).connect(self.name.clone(), stream).await;
         let stream = connected.map_err(|error| io::Error::other(format!("there's no encryption: {}", why(&error))))?;
         let session = stream.get_ref().1;
-        let certificate = session.peer_certificates().and_then(|all| all.first()).expect("without a certificate, it fails");
-        if self.is_direct && session.alpn_protocol() != Some(PROTOCOL) {
+        let certificate = session.peer_certificates().and_then(|all| all.first()).expect("without a certificate, it fails").clone().into_owned();
+        let knows_protocol = session.alpn_protocol() == Some(PROTOCOL);
+        if self.is_direct && !knows_protocol {
             return Err(io::Error::other("the server doesn't say that it's PostgreSQL, as `sslnegotiation=direct` needs it. That's possible from version 17 on"));
         }
-        let hash = Certificate::new(certificate).and_then(Certificate::hash);
-        Ok((stream, Peer { hash }))
+        let hash = Certificate::new(&certificate).and_then(Certificate::hash);
+        Ok((stream, Peer { hash, certificate, knows_protocol }))
     }
 }
 
@@ -186,9 +200,16 @@ impl ServerCertVerifier for Checker {
         let checked = parsed.as_ref().map_err(Clone::clone).and_then(|parsed| verify_server_cert_signed_by_trust_anchor(parsed, roots, between, now, self.algorithms.all));
         match checked {
             Ok(()) => {}
-            // Somebody has made a certificate for only this server, and it's in the file. It's also its own authority then, which isn't how it should be, but nobody is trusted who isn't in there. It would be
-            // another error if it had expired.
-            Err(rustls::Error::InvalidCertificate(CertificateError::Other(_))) if self.trusted.contains(server) => {}
+            // Somebody has made a certificate for only this server, and it's in the file. It's also its own authority then, or of version 1, which isn't how it should be. But nobody is trusted who isn't
+            // in there, and only the dates are left to check.
+            Err(rustls::Error::InvalidCertificate(CertificateError::Other(_))) if self.trusted.contains(server) => {
+                let [start, end] = Certificate::new(server).and_then(Certificate::dates).ok_or(CertificateError::BadEncoding)?;
+                match now.as_secs() as i64 {
+                    now if now < start => return Err(CertificateError::NotValidYet.into()),
+                    now if now > end => return Err(CertificateError::Expired.into()),
+                    _ => {}
+                }
+            }
             Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
                 return Err(other(format!("the certificate of the server isn't from anybody in {from}")));
             }

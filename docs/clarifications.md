@@ -56,7 +56,7 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 
 Where SQL leaves room, we check PostgreSQL, DuckDB and DataFusion. PostgreSQL is the gold standard. If all three agree, we do the same. If not, we pick the more reasonable one, or something of our own. More details are in the [note on semantics](sql-semantics.md).
 
-Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BLOB`, `BIT` and `UNION`, `MATCH_RECOGNIZE`, full-text search, geographic functions, XML and Excel files.
+Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNION`, `MATCH_RECOGNIZE`, full-text search, geographic functions, XML and Excel files.
 
 ### Numbers
 
@@ -150,7 +150,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BLOB`, `BIT` a
 
 - Files can come from somebody that nobody trusts. A bad file may return wrong results or crash the query, though a clear error is better. But it must never make us read or write memory that isn't ours, or run foreign code.
 - That may cost up to 10% of the speed, but should cost much less. There's no option to turn it off. Files that another program changes while we read them are left out.
-- Byte columns that a file doesn't label as text are read as text anyway.
+- Byte columns that a file doesn't label as text are read as text anyway. Those with a fixed length are a `BLOB`.
 
 ### JSON and CSV
 

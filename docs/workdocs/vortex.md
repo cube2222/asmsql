@@ -93,7 +93,7 @@ In this order, and each one only for the rows that are left:
 |---|---|
 | Integers with and without a sign, `f32`, `f64`, `bool`, `utf8` | The same |
 | `f16` | `FLOAT` |
-| `binary` | Text, as in Parquet |
+| `binary` | `BLOB`, once we have it |
 | `decimal` with up to 38 digits | A decimal |
 | `vortex.date` in days or milliseconds | `DATE` |
 | `vortex.time`, `vortex.timestamp` | `TIME`, `TIMESTAMP`, or with nanoseconds `TIME_NS` and `TIMESTAMP_NS`. With a time zone, `TIMESTAMPTZ` |

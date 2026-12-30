@@ -6,6 +6,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
+- **There will be a type `BLOB` for bytes.** Kuba left that to Claude on 2026-12-30. It's for PostgreSQL's `bytea`, `binary` in Vortex, and bytes with a fixed length in Parquet. Other bytes in Parquet stay text, as Kuba has decided, because many old files don't label their texts. It's stored like a text, so it costs little, but functions for texts don't take it, and it's never shown as broken text.
 - **A few things don't work yet for intervals with several parts,** such as `1 month 2 hours`: `mode`, `sum(DISTINCT ...)`, `array_agg(DISTINCT ...)`, comparing lists of them, and `UNION` without `ALL` in a recursion. They're clear errors.
 - **An `ASOF JOIN` by null has no matches,** instead of being an error.
 - **`GROUP BY` with a `LIMIT` and no order returns the groups with the smallest keys,** and they come sorted. That's up to a limit of 10,000, and if one of the keys is a number, a date or the like. Otherwise, it's any groups, as before.
@@ -136,7 +137,6 @@ These are from the [design](postgresql.md). Only the ones about connecting are b
 - **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
 - **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.
 - **Enums are ordered by their text,** not in the order in which they were made.
-- **`bytea` is shown as PostgreSQL does it,** as in `\x00ff`. In Parquet files, we read bytes as text.
 - **No order is promised for rows from PostgreSQL** without an `ORDER BY`, also with a `LIMIT`. PostgreSQL doesn't promise one either, and an index returns them in another order than ranges of pages. For files, it stays as it is.
 - **A password is never sent as it is over a network without encryption,** and that's an error which says so. `psql` does it. It only matters for servers that ask for that, which is rare. With MD5 and SCRAM, nothing changes.
 - **Connecting takes 30 seconds at most,** unless `connect_timeout` says otherwise. `psql` waits as long as the system does, which can be minutes.
@@ -151,7 +151,6 @@ These are from the [design](vortex.md), and nothing of it is built yet either.
 - **Only frozen editions.** I'd refuse everything else, also `preview`, because an encoding could still change under the same name, and then we'd return wrong results without noticing. The error says so.
 - **Statistics are trusted as in Parquet.** So `min`, `max` and `count` can come from the footer, and a file with wrong ones gives wrong results. I'd do the same with sums of whole numbers, which Parquet doesn't have. Sums of floats are left out, because ours would differ in the last digits.
 - **Compact files come second.** I'd do zstd in step 6, and `pco` only if somebody has such files. It's a format of its own, and a lot of work.
-- **`binary` is text,** also if it's labelled as bytes. In Parquet, we do that because files often don't say that it's text. Vortex files do, so this is only about being the same everywhere, and because we have no type for bytes.
 - **No writing at first.** Later, `COPY TO 'x.vortex'` could be worth it, because the files are smaller and faster to read than Parquet. Then we'd also decide how they look.
 
 ## Waiting for Kuba

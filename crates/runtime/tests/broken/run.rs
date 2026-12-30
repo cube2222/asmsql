@@ -213,7 +213,7 @@ impl Storage for InMemory {
     }
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
-        let end = End { size: self.0.len() as u64, bytes: self.0[self.0.len().saturating_sub(len)..].to_vec() };
+        let end = End { size: self.0.len() as u64, bytes: self.0[self.0.len().saturating_sub(len)..].to_vec().into() };
         Box::pin(async { Ok(end) })
     }
 

@@ -34,7 +34,7 @@ impl Storage for File {
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let size = self.bytes.len();
-        let end = End { size: size as u64, bytes: self.bytes[size.saturating_sub(len)..].to_vec() };
+        let end = End { size: size as u64, bytes: self.bytes[size.saturating_sub(len)..].to_vec().into() };
         Box::pin(async { Ok(end) })
     }
 

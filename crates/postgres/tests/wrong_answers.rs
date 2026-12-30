@@ -2,9 +2,9 @@
 
 mod common;
 
-use common::{message, read_some, settings};
-use postgres::{Connection, Error, Event, Query, Result};
-use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell, path::PathBuf, time::Duration};
+use common::{connect, message, read_some, settings};
+use postgres::{Connection, Error, Event, Query, Result, Server};
+use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 use tokio::{io::AsyncWriteExt, net::UnixListener, time::timeout};
 
 /// Knows how much memory a thread uses, and what the most was. Each test runs in one of its own.
@@ -73,7 +73,7 @@ impl Script {
     }
 
     async fn open(&self) -> Result<Connection> {
-        Connection::open(&settings(&self.url)).await
+        connect(&self.url).await
     }
 }
 
@@ -197,10 +197,90 @@ async fn who_gets_the_password() {
             stream.write_all(&authentication(3, b"")).await.unwrap();
             tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await.unwrap()
         };
-        let settings = settings(&url);
-        let client = async { Connection::open(&settings).await.err().unwrap().to_string() };
+        let client = async { connect(&url).await.err().unwrap().to_string() };
         let (sent, error) = tokio::join!(server, client);
         assert!(sent == 0 && error.contains("the connection isn't encrypted"), "{sent}: {error}");
+    }).await;
+}
+
+/// What something in between does with everything that comes together with a message for logging in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Single {
+    Closes,
+    Forgets,
+}
+
+/// Something in between only expects one message at a time while somebody logs in. Nobody else sends more, so that isn't wrong, and it has to work.
+#[tokio::test]
+async fn one_message_at_a_time() {
+    locally(async {
+        for (single, queries, expected) in [
+            // Which connection is which: the first query comes together with the password, and then nobody tries that again.
+            (Single::Closes, true, [2, 1, 1]),
+            (Single::Forgets, true, [1, 1, 1]),
+            // Only the second connection does something early.
+            (Single::Closes, false, [1, 2, 1]),
+            (Single::Forgets, false, [1, 2, 1]),
+        ] {
+            let count = Rc::new(Cell::new(0));
+            let folder = std::env::temp_dir().join(format!("pg-broken-{single:?}-{queries}-{}", std::process::id()));
+            _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let listener = UnixListener::bind(folder.join(".s.PGSQL.5432")).unwrap();
+            let counter = count.clone();
+            tokio::task::spawn_local(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    counter.set(counter.get() + 1);
+                    tokio::task::spawn_local(async move {
+                        // The first message has no kind.
+                        let start = read_some(&mut stream).await;
+                        let has_more = start.len() != i32::from_be_bytes(start[..4].try_into().unwrap()) as usize;
+                        if has_more && single == Single::Closes {
+                            return;
+                        }
+                        stream.write_all(&authentication(3, b"")).await.unwrap();
+                        let password = read_some(&mut stream).await;
+                        let expected = message(b'p', b"hunter2\0");
+                        if !password.starts_with(&expected) || password != expected && single == Single::Closes {
+                            return;
+                        }
+                        stream.write_all(&accepted()).await.unwrap();
+                        // From here on, everything is answered: a query returns the first number in it, and `C` is there to find out whether something was lost.
+                        loop {
+                            let mut messages = &read_some(&mut stream).await[..];
+                            if messages.is_empty() {
+                                return;
+                            }
+                            while let [kind, a, b, c, d, rest @ ..] = messages {
+                                let (content, others) = rest.split_at(i32::from_be_bytes([*a, *b, *c, *d]) as usize - 4);
+                                messages = others;
+                                let digit = content.iter().find(|byte| byte.is_ascii_digit()).copied().unwrap_or(b'?');
+                                let answer = match kind {
+                                    b'P' => [message(b'1', b""), message(b'2', b""), columns(), message(b'D', &[b"\0\x02\0\0\0\x01", &[digit][..], b"\xff\xff\xff\xff"].concat()), message(b'C', b"SELECT 1\0")].concat(),
+                                    b'C' => message(b'3', b""),
+                                    b'S' => message(b'Z', b"I"),
+                                    _ => vec![],
+                                };
+                                stream.write_all(&answer).await.unwrap();
+                            }
+                        }
+                    });
+                }
+            });
+            let server = Server::new(settings(&format!("postgres://anna:hunter2@/x?host={}", folder.display()))).unwrap();
+            for expected in expected {
+                let before = count.get();
+                let first = [Query::new("SELECT 5"), Query::new("SELECT 6")];
+                let mut connection = server.connect(if queries { &first } else { &[] }).await.unwrap();
+                connection.send(&[Query::new("SELECT 7")]).unwrap();
+                let mut results = vec![];
+                while !connection.is_idle() {
+                    results.extend(connection.tables(1000).await.unwrap().into_iter().map(|table| table.rows[0][0].clone().unwrap()[0]));
+                }
+                assert_eq!((&results[..], count.get() - before), (if queries { &b"567"[..] } else { b"7" }, expected), "{single:?}, {queries}");
+            }
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
     }).await;
 }
 

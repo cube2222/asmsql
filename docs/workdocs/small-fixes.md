@@ -10,6 +10,16 @@
 
 - **`json_strip_nulls` and `json_merge_patch` take very long for values that are nested extremely deeply,** over 40 s for 300,000 levels, because each level is copied again for the one around it. Nobody has such values by chance.
 
+**What Parquet files can have, and we can't read** (Kuba agreed to all five on 2026-12-30). They come once Parquet has a crate of its own (step 14), most useful first:
+
+1. **Columns that are only null.** They have the logical type `UNKNOWN`. PyArrow writes them for columns without any value, as far as we know.
+2. **Plain bytes with a fixed length,** such as a hash, as a [`BLOB`](../current_status.md). Today, they're only read as a decimal, a UUID or an interval.
+3. **LZ4,** in both ways that it's stored: `LZ4_RAW`, and the older one from Hadoop.
+4. **`FLOAT16`,** as for embeddings. It becomes a `FLOAT`.
+5. **Brotli.**
+
+`VARIANT` can follow later, as our `JSON`. BSON, LZO and geographic types are left out. Whether something new was added to the format recently, such as ALP for floats, has to be checked.
+
 **Limits with hundreds of columns** (2026-12-30). 25 kinds of queries work with 200 columns, also if they have nulls, and most with 300 to 2,000. What doesn't:
 
 - **`DISTINCT`, `UNION` and `GROUP BY` with 300 or more keys that can be null** are an error, because the code for finding a group has all keys and pointers to their columns at the same time. It would have to compare them one after the other, or in several loops.
@@ -49,7 +59,6 @@
 
 - **Rare functions:** `jaro_winkler_similarity`, `sem`, `entropy` and `geomean` with `DISTINCT`, `histogram` of lists and structs, and in frames that slide over the rows `mode`, `sum(DISTINCT x)`, `median(DISTINCT x)` and quantiles of texts.
 - **`CREATE TABLE` with types, and `INSERT INTO`.** There are only temporary tables that are made from a query.
-- **Parquet files with LZ4 or Brotli.**
 - **In JSON:** `json_tree`, `json_structure`, `@>` and `?` with something that isn't a constant, `JSON_TABLE` with `ERROR ON ERROR`, defaults or nested columns, and in the conditions of paths, methods such as `@.size()` and calculations. `json_structure` is only useful with `from_json`, which needs `STRUCT`.
 - An aggregate in the `FROM` of a subquery that's about the query around it: `SELECT k, (SELECT count(*) FROM unnest(array_agg(x)) AS u (v)) FROM t GROUP BY k`. It works in the `SELECT` of another subquery in there: `FROM (SELECT unnest(array_agg(x)) AS v)`.
 - **Intervals with several parts in a few rare places,** such as `1 month` or `1 day 26:00:00`: `mode`, `sum(DISTINCT ...)` and `array_agg(DISTINCT ...)` of them, comparing or grouping lists of them, and `UNION` without `ALL` in a recursion. These compare all bytes, and 24 hours and 1 day have different ones. They'd have to compare the first 8 bytes, which are the length, as groups already do (`grouped` in `front_end/intervals.rs`), and return one of the values that are the same. A list would need a key with only the lengths, as `with_lengths` in `front_end/lists.rs` makes for constants. A recursion compares whole rows, so it would have to know for which columns only the start counts.

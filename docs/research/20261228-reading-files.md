@@ -30,6 +30,7 @@ Our guess is that copying takes memory bandwidth that the query needs as well, w
 
 - **So cached files are mapped, and all others are read by an IO thread.** `mincore` says which is the case. It takes about 0.6 µs per page, so we only ask for one in every 256 KB. A wrong answer only means a slow page fault.
 - **On Linux, `mincore` always says yes for files that the user can't write to.** They're always mapped, so threads may have to wait for the disk.
+- **Unmapping isn't free either.** It takes 4 to 12% of the time of whole benchmarks, because a single thread does it at the end. If each thread gave its pages back, [it would nearly be gone](20261230-where-the-time-goes.md#closing-files).
 - **Reading far ahead makes local queries up to 10% slower,** so they start with two row groups per thread, or 32 MB. For [files on S3](20261228-s3.md#what-made-it-faster), it's the other way around.
 
 ### How a file got into the page cache

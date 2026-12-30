@@ -1,0 +1,279 @@
+use crate::{
+    Connection, Error, Query, Result, Settings,
+    connection::{Early, Expected, encode},
+    login::{Haste, Login, log_in},
+    route::{Address, Link, Route},
+    settings::{Host, Mode, Place, Wanted},
+    tls::{self, Tls},
+    wire::Wire,
+};
+use std::{
+    collections::VecDeque,
+    io,
+    net::IpAddr,
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
+    time::Duration,
+};
+use tokio::{net::lookup_host, time::{Instant, timeout}};
+use tokio_rustls::rustls::pki_types::CertificateDer;
+
+/// A server that we connect to, usually several times.
+///
+/// The first connection finds out which address answers, whether that can encrypt, and how it lets us in. All others start with that right away, without waiting until the server asks for it. So
+/// with TLS and SCRAM, the first rows come after 3 round trips instead of 6, without counting the one for TCP. If that ever fails, it's done step by step.
+pub struct Server {
+    settings: Settings,
+    /// If there could be any encryption.
+    tls: Option<tls::Config>,
+    /// From the last connection.
+    known: Mutex<Option<Arc<Known>>>,
+    /// Being quick has failed. Some programs between us and the server only expect one message at a time.
+    is_careful: Arc<AtomicBool>,
+}
+
+/// What we know about a server that has let us in.
+struct Known {
+    /// Which of the [hosts](Settings::hosts) it is.
+    host: usize,
+    route: Route,
+    login: Login,
+    certificate: Option<CertificateDer<'static>>,
+    /// How long it took until it had let us in.
+    time: Duration,
+}
+
+/// Queries that are sent as soon as possible.
+struct First {
+    messages: Vec<u8>,
+    expected: VecDeque<Expected>,
+}
+
+/// Why an address doesn't lead to a connection.
+enum Failed {
+    /// Another one may still do.
+    Here(String),
+    /// It would be the same with all others.
+    Everywhere(Error),
+    /// Maybe only because we didn't wait for the server.
+    TooQuick(String),
+}
+
+type Attempt<T> = std::result::Result<T, Failed>;
+
+impl Server {
+    /// Only looks at files with certificates, and doesn't connect yet.
+    pub fn new(settings: Settings) -> Result<Server> {
+        let has_network = settings.hosts.iter().any(|host| matches!(host.place, Place::Network { .. }));
+        let tls = if has_network && settings.encryption.mode != Mode::Disable { Some(tls::Config::new(&settings.encryption)?) } else { None };
+        Ok(Server { settings, tls, known: Mutex::default(), is_careful: Arc::default() })
+    }
+
+    /// Connects to the first of the servers that answers, and logs in. The queries are sent as soon as that's possible, as if they were the first ones for [`Connection::send`]. Their results still
+    /// have to be read, also if they are errors.
+    pub async fn connect(&self, first: &[Query<'_>]) -> Result<Connection> {
+        let mut messages = First { messages: vec![], expected: VecDeque::new() };
+        encode(first, &mut messages.messages, &mut messages.expected)?;
+        let known = self.known.lock().unwrap().clone();
+        if let Some(known) = known {
+            // If this takes far longer than the last time, something in between has probably forgotten a part of what we've sent.
+            let patience = (5 * known.time).max(Duration::from_secs(1)).min(self.settings.patience.unwrap_or(Duration::MAX));
+            match timeout(patience, self.again(&known, &messages)).await.unwrap_or_else(|_| Err(Failed::TooQuick("no answer".into()))) {
+                Ok(connection) => return Ok(connection),
+                Err(Failed::Everywhere(error)) => return Err(error),
+                Err(Failed::Here(_)) => {}
+                Err(Failed::TooQuick(_)) => self.is_careful.store(true, Relaxed),
+            }
+            *self.known.lock().unwrap() = None;
+        }
+        self.search(&messages).await
+    }
+
+    /// Tries all addresses, one after the other.
+    async fn search(&self, first: &First) -> Result<Connection> {
+        let settings = &self.settings;
+        let mut hosts: Vec<usize> = (0..settings.hosts.len()).collect();
+        if settings.is_shuffled {
+            shuffle(&mut hosts);
+        }
+        // Only if there's no standby at all, any other one is fine.
+        let rounds = if settings.wanted == Wanted::PreferStandby { vec![Wanted::Standby, Wanted::Any] } else { vec![settings.wanted] };
+        let mut reasons: Vec<String> = vec![];
+        for wanted in rounds {
+            reasons.clear();
+            for &number in &hosts {
+                let host = &settings.hosts[number];
+                let mut addresses = match addresses(host, settings.patience).await {
+                    Ok(addresses) => addresses,
+                    Err(error) => {
+                        reasons.push(format!("{}: {error}", host.place));
+                        continue;
+                    }
+                };
+                if settings.is_shuffled {
+                    shuffle(&mut addresses);
+                }
+                for address in addresses {
+                    match self.in_time(self.attempt(number, &address, wanted, first)).await {
+                        Ok(connection) => return Ok(connection),
+                        Err(Failed::Everywhere(error)) => return Err(error),
+                        Err(Failed::Here(reason) | Failed::TooQuick(reason)) => {
+                            // The name says nothing about which of its addresses it was.
+                            let address = match (&host.place, &address) {
+                                (Place::Network { name, .. }, Address::Network(address)) if *name != address.ip().to_string() => format!(" ({})", address.ip()),
+                                _ => String::new(),
+                            };
+                            reasons.push(format!("{}{address}: {reason}", host.place));
+                        }
+                    }
+                }
+            }
+        }
+        Err(Error::NotConnected(reasons.join("; ")))
+    }
+
+    async fn in_time<T>(&self, attempt: impl Future<Output = Attempt<T>>) -> Attempt<T> {
+        let patience = self.settings.patience;
+        in_time(patience, attempt).await.unwrap_or_else(|| Err(Failed::Here(format!("no answer within {} s", patience.unwrap_or_default().as_secs()))))
+    }
+
+    /// One address, with and without encryption if both are fine. The server can also say after that that it only wants the other one from this user.
+    async fn attempt(&self, host: usize, address: &Address, wanted: Wanted, first: &First) -> Attempt<Connection> {
+        let encryption = &self.settings.encryption;
+        let tls = match (&self.settings.hosts[host].place, address, &self.tls) {
+            (Place::Network { name, .. }, Address::Network(address), Some(config)) => Some(Tls::new(config, name, address.ip(), encryption.is_direct)),
+            _ => None,
+        };
+        let ways = match tls {
+            None => vec![None],
+            tls if encryption.mode == Mode::Allow => vec![None, tls],
+            tls if encryption.mode == Mode::Prefer => vec![tls, None],
+            tls => vec![tls],
+        };
+        let mut failed = None;
+        for tls in ways {
+            let route = Route { address: address.clone(), tls, may_be_plain: encryption.mode == Mode::Prefer };
+            let mut result = self.open(host, &route, None, wanted, first).await;
+            if matches!(result, Err(Failed::TooQuick(_))) {
+                self.is_careful.store(true, Relaxed);
+                result = self.open(host, &route, None, wanted, first).await;
+            }
+            match result {
+                // That user can't log in from here in this way.
+                Err(Failed::Everywhere(Error::Server(error))) if error.code == "28000" => _ = failed.get_or_insert(Failed::Everywhere(Error::Server(error))),
+                Err(Failed::Here(reason)) => _ = failed.get_or_insert(Failed::Here(reason)),
+                result => return result,
+            }
+        }
+        Err(failed.expect("there's at least one way"))
+    }
+
+    /// In the same way as last time.
+    async fn again(&self, known: &Known, first: &First) -> Attempt<Connection> {
+        self.open(known.host, &known.route, Some(known), self.settings.wanted, first).await
+    }
+
+    async fn open(&self, host: usize, route: &Route, known: Option<&Known>, wanted: Wanted, first: &First) -> Attempt<Connection> {
+        let (is_careful, start) = (self.is_careful.load(Relaxed), Instant::now());
+        let Link { stream, safety } = route.connect().await.map_err(|error| if known.is_some() { Failed::TooQuick(error.to_string()) } else { Failed::Here(error.to_string()) })?;
+        let is_checked = route.tls.as_ref().is_some_and(|tls| tls.is_checked);
+        let mut wire = Wire::new(stream);
+
+        // Some servers have to be asked first what they are, and only the right one gets our queries.
+        let is_certain = known.is_some() || wanted == Wanted::Any;
+        let queries: &[u8] = if is_certain { &first.messages } else { &[] };
+        let certificate = safety.peer.as_ref().map(|peer| &peer.certificate);
+        let same = known.filter(|known| known.certificate.as_ref() == certificate);
+        // Without encryption, everybody can read them anyway. And whoever had this certificate the last time has got our queries then.
+        let is_proven = certificate.is_none() || is_checked || same.is_some();
+        let haste = Haste { login: same.map(|known| &known.login).filter(|_| !is_careful), is_early: !is_careful, is_proven };
+        let is_quick = haste.login.is_some() || haste.is_early && !queries.is_empty();
+        let (session, login, is_early) = log_in(&mut wire, &self.settings, &self.settings.hosts[host], &safety, haste, queries).await.map_err(|error| match error {
+            // It's starting, or stopping.
+            Error::Server(error) if error.code == "57P03" => Failed::Here(error.to_string()),
+            // A message that the server didn't expect.
+            Error::Server(error) if is_quick && error.code == "08P01" => Failed::TooQuick(error.to_string()),
+            Error::Broken(_) | Error::Lost(_) if is_quick => Failed::TooQuick(error.to_string()),
+            Error::Lost(error) => Failed::Here(error.to_string()),
+            error => Failed::Everywhere(error),
+        })?;
+
+        // Later connections go the same way, and so does cancelling. If the server knows how, encryption starts without asking.
+        let mut route = Route { may_be_plain: false, ..route.clone() };
+        match (&mut route.tls, &safety.peer) {
+            (Some(tls), Some(peer)) => tls.is_direct |= peer.knows_protocol && !is_careful,
+            (tls, _) => *tls = None,
+        }
+        let time = start.elapsed();
+        let expected = if is_certain { first.expected.clone() } else { VecDeque::new() };
+        let early = is_early.then(|| Early {
+            messages: first.messages.clone(),
+            ask_at: Instant::now() + (2 * time).max(Duration::from_millis(200)),
+            is_careful: self.is_careful.clone(),
+            has_asked: false,
+            held: vec![],
+            held_expected: VecDeque::new(),
+        });
+        let mut connection = Connection::new(wire, session, route.clone(), expected, early);
+        if !is_certain {
+            if !is_right(&mut connection, wanted).await.map_err(Failed::Everywhere)? {
+                connection.close().await;
+                return Err(Failed::Here("it isn't the kind of server that `target_session_attrs` wants".into()));
+            }
+            connection.send_encoded(&first.messages, &first.expected);
+        }
+        *self.known.lock().unwrap() = Some(Arc::new(Known { host, route, login, certificate: safety.peer.map(|peer| peer.certificate), time }));
+        Ok(connection)
+    }
+}
+
+async fn in_time<T>(patience: Option<Duration>, future: impl Future<Output = T>) -> Option<T> {
+    match patience {
+        Some(patience) => timeout(patience, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
+async fn addresses(host: &Host, patience: Option<Duration>) -> io::Result<Vec<Address>> {
+    let (name, port) = match &host.place {
+        Place::Socket(path) => return Ok(vec![Address::Socket(path.clone())]),
+        Place::Network { address: Some(address), port, .. } => return Ok(vec![Address::Network((*address, *port).into())]),
+        Place::Network { name, port, .. } => (name, *port),
+    };
+    // Brackets are only for URLs.
+    if let Ok(address) = name.parse::<IpAddr>() {
+        return Ok(vec![Address::Network((address, port).into())]);
+    }
+    let found = in_time(patience, lookup_host((&name[..], port))).await.ok_or(io::Error::new(io::ErrorKind::TimedOut, "looking up its address takes too long"))??;
+    let addresses: Vec<Address> = found.map(Address::Network).collect();
+    if addresses.is_empty() { Err(io::Error::new(io::ErrorKind::NotFound, "it has no address")) } else { Ok(addresses) }
+}
+
+/// Whether it's a server of this kind.
+async fn is_right(connection: &mut Connection, wanted: Wanted) -> Result<bool> {
+    let known = ["in_hot_standby", "default_transaction_read_only"].map(|name| connection.session().parameters.get(name).map(|value| value == "on"));
+    let [is_standby, is_read_only] = match known {
+        [Some(is_standby), Some(is_read_only)] => [is_standby, is_read_only],
+        // Before version 14, it only says that if it's asked.
+        _ => {
+            connection.send(&[Query::new("SELECT pg_is_in_recovery(), current_setting('default_transaction_read_only')::boolean").as_text()])?;
+            let tables = connection.tables(1000).await?;
+            let row = tables.first().and_then(|table| table.rows.first()).filter(|row| row.len() == 2).ok_or(Error::Broken("it doesn't say what kind of server it is".into()))?;
+            [0, 1].map(|column| row[column].as_deref() == Some(b"t"))
+        }
+    };
+    Ok(match wanted {
+        Wanted::Any | Wanted::PreferStandby => true,
+        Wanted::ReadWrite => !is_standby && !is_read_only,
+        Wanted::ReadOnly => is_standby || is_read_only,
+        Wanted::Primary => !is_standby,
+        Wanted::Standby => is_standby,
+    })
+}
+
+fn shuffle<T>(items: &mut [T]) {
+    for last in (1..items.len()).rev() {
+        let mut random = [0; 8];
+        aws_lc_rs::rand::fill(&mut random).expect("the system has random numbers");
+        items.swap(last, u64::from_le_bytes(random) as usize % (last + 1));
+    }
+}

@@ -1,6 +1,7 @@
 //! The protocol of PostgreSQL, from logging in to rows. This knows nothing about our engine, and only passes on what a server sends:
 //!
 //! - [`Settings`] come from a URL, and from all other places where `psql` looks as well.
+//! - [`Server`] connects, with as few round trips as possible.
 //! - [`Connection`] sends queries, several at once if that's possible, and returns [`Rows`] as whole buffers. Generated code reads their values later.
 //! - [`Canceller`] stops what a connection does.
 //!
@@ -8,14 +9,15 @@
 //! [`Secret`].
 
 mod cancel;
-mod connect;
 mod connection;
 mod environment;
 mod error;
 mod login;
 mod messages;
+mod route;
 mod rows;
 mod secret;
+mod server;
 pub mod settings;
 mod stream;
 mod tls;
@@ -26,6 +28,7 @@ pub use connection::{Connection, Event, Parameter, Query, Session, Table, Transa
 pub use environment::Environment;
 pub use error::{Error, Result, ServerError};
 pub use messages::{Column, Format};
-pub use rows::Rows;
+pub use rows::{Rows, SLACK};
 pub use secret::Secret;
+pub use server::Server;
 pub use settings::Settings;

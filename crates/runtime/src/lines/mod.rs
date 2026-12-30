@@ -26,6 +26,7 @@ mod search;
 mod skipped;
 mod split;
 
+use extension::{BoxFuture, Detailed};
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     batch::{TextKernels, stored_columns},
@@ -175,13 +176,13 @@ impl BrokenLine {
     const MOST_REMOTE: u64 = 64 << 20;
 
     /// The error that also says which line it is, counted from 1.
-    pub(crate) async fn with_number(self) -> Error {
+    async fn with_number(self) -> extension::Error {
         if let Some(from) = self.from {
             let found = self.breaks_in_compressed(from).await;
-            return Error::File(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
+            return extension::Error::File(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
         }
         let breaks = self.breaks_before().await;
-        Error::File(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
+        extension::Error::File(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
     }
 
     /// The same for a compressed file, together with its place.
@@ -246,6 +247,12 @@ impl BrokenLine {
 /// `before` has the lines and bytes that come before all of that.
 fn in_line(name: &str, (lines, bytes): (usize, u64), breaks: usize, at: u64, what: impl fmt::Display) -> String {
     format!("{name}, line {} (byte {}): {what}", lines + breaks + 1, bytes + at)
+}
+
+impl Detailed for BrokenLine {
+    fn with_details(self: Box<Self>) -> BoxFuture<extension::Error> {
+        Box::pin(self.with_number())
+    }
 }
 
 impl fmt::Display for BrokenLine {
@@ -1008,14 +1015,14 @@ impl<'a> Scan<'a> {
                 }
                 self.count_rows(rows);
                 match unsafe { sink.batch(&mut batch, rows) } {
-                    Err(Error::Line(_)) if rows > 1 && sink.ends_at_errors() => batch.repeat_carefully(),
+                    Err(Error::Detailed(_)) if rows > 1 && sink.ends_at_errors() => batch.repeat_carefully(),
                     result => result?,
                 }
             }
             Ok(())
         });
         match result {
-            Err(error @ Error::Line(_)) => {
+            Err(error @ Error::Detailed(_)) => {
                 if let Err(error) = sink.fail(error) {
                     self.failure.note(number, error, stop);
                 }
@@ -1049,6 +1056,6 @@ impl<'a> Scan<'a> {
             Some(None) => (at, Some(PieceStart::Frame(0))),
             Some(from) => (at & ((1 << BITS_IN_PIECE) - 1), from),
         };
-        Error::Line(Box::new(BrokenLine { file: self.table.files[file].storage.clone(), at, from, what: what.to_string() }))
+        Error::Detailed(Box::new(BrokenLine { file: self.table.files[file].storage.clone(), at, from, what: what.to_string() }))
     }
 }

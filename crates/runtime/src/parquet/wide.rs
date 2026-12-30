@@ -10,11 +10,7 @@ use super::{
     metadata::{Encoding, Page, Physical, wide},
     strings::{BatchMemory, StringBuffers},
 };
-use crate::{
-    broken::fail,
-    kernels::decode,
-    limit::{Buffer, ReadMemory},
-};
+use crate::{Error, broken::fail, kernels::decode, limit::{Buffer, ReadMemory}};
 use compiler::{
     Bytes, ColumnType, Conversion, Decoder, ROWS_PER_STEP, Type,
     intervals::{IN_FILE, LONG, is_cut},
@@ -112,7 +108,7 @@ impl<'a> WideNumbers<'a> {
             unsafe { decode(kernel)(start, all / ROWS_PER_STEP, long, to.as_mut_ptr().cast()) };
             if matches!(self.kind, WideKind::Intervals { needs_length: true }) && to[..count].iter().any(|interval| interval.len() == LONG && is_cut(unsafe { interval.bytes() })) {
                 // The planner takes [large ones](compiler::IntervalKind::Large) then. Short ones always fit, because their time has 32 bits in the file.
-                fail(compiler::Error::OutOfRange.into());
+                fail(Error::from(compiler::Error::OutOfRange));
             }
         } else {
             to[..count].fill_with(|| self.content.read(|r| unsafe { large::to_text(wide(with_length(r)), &mut long) }));

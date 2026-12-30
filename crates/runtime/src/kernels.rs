@@ -1,7 +1,6 @@
-//! Turns functions into kernels, and keeps the ones that all queries and threads share.
+//! The kernels that all queries and threads share.
 
-use crate::broken::fail;
-use backend::{Function, Kernel, Pool};
+use backend::Kernel;
 use compiler::{
     CompressFn, ConvertFn, Converter, CopyFn, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, Snappy, SnappyFn, SortFn, Sorter, TextDecodeFn, TextDecoder, copy_matches, csv,
     ColumnType, Type,
@@ -11,58 +10,9 @@ use compiler::{
     planes::{self, DifferencesFn, PlaneKernel, PlanesFn},
     deflate, zstd,
 };
-use std::{
-    cell::Cell,
-    hash::{DefaultHasher, Hash, Hasher},
-    sync::{
-        LazyLock, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-    },
-    time::{Duration, Instant},
-};
-
-/// How many kernels were generated, and how long that took, added up over all threads.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Compiled {
-    pub kernels: usize,
-    pub time: Duration,
-}
-
-static KERNELS: AtomicUsize = AtomicUsize::new(0);
-static NANOSECONDS: AtomicU64 = AtomicU64::new(0);
-
-impl Compiled {
-    /// Since the process started.
-    pub fn so_far() -> Self {
-        Compiled { kernels: KERNELS.load(Relaxed), time: Duration::from_nanos(NANOSECONDS.load(Relaxed)) }
-    }
-
-    pub fn since(self, before: Self) -> Self {
-        Compiled { kernels: self.kernels - before.kernels, time: self.time - before.time }
-    }
-}
-
-pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
-    let start = Instant::now();
-    let kernel = generate().try_allocate(Pool::ALL).and_then(|function| Kernel::try_new(&function));
-    // Nothing else can tell before that how much code there will be. It takes thousands of columns or conditions.
-    let kernel = kernel.unwrap_or_else(|| fail(compiler::Error::Unsupported("so many columns, conditions or calculations at once. The code for them would get too large".into()).into()));
-    let time = start.elapsed();
-    KERNELS.fetch_add(1, Relaxed);
-    NANOSECONDS.fetch_add(time.as_nanos() as u64, Relaxed);
-    COMPILED_HERE.set(COMPILED_HERE.get() + time);
-    kernel
-}
-
-thread_local! {
-    static COMPILED_HERE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
-}
-
-/// A clock that stands still while this thread generates code. For measuring how long something takes that happens many times.
-pub fn working_time() -> Duration {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().saturating_sub(COMPILED_HERE.get())
-}
+pub use extension::{Compiled, compile, working_time};
+use extension::SharedKernels;
+use std::sync::OnceLock;
 
 /// The kernel for a decoder. The first caller generates it. This runs several times for each batch and column. If it's
 /// inlined, most of finding the number happens while compiling.
@@ -80,13 +30,13 @@ pub fn decode_text(decoder: TextDecoder) -> TextDecodeFn {
 
 /// The kernel that converts fields of text files. The first caller generates it.
 pub fn converter(converter: Converter) -> ConvertFn {
-    static KERNELS: Shared<Converter> = Shared::new();
+    static KERNELS: SharedKernels<Converter> = SharedKernels::new();
     unsafe { KERNELS.get(converter, Converter::generate) }
 }
 
 /// The kernel that marks values, lines and quotes in CSV files. The first caller generates it, as for all of these.
 pub fn marker(marker: csv::Marker) -> csv::MarkFn {
-    static KERNELS: Shared<csv::Marker> = Shared::new();
+    static KERNELS: SharedKernels<csv::Marker> = SharedKernels::new();
     unsafe { KERNELS.get(marker, csv::Marker::generate) }
 }
 
@@ -104,19 +54,19 @@ pub fn lines(with_empty: bool) -> csv::LinesFn {
 
 /// The kernel that finds the nulls among the values that couldn't be converted, given how many bytes each one takes, and what quotes are.
 pub fn nulls(width: usize, quote: Option<u8>) -> NullsFn {
-    static KERNELS: Shared<(usize, Option<u8>)> = Shared::new();
+    static KERNELS: SharedKernels<(usize, Option<u8>)> = SharedKernels::new();
     unsafe { KERNELS.get((width, quote), csv::nulls) }
 }
 
 /// The same for JSON.
 pub fn json_nulls(width: usize) -> NullsFn {
-    static KERNELS: Shared<usize> = Shared::new();
+    static KERNELS: SharedKernels<usize> = SharedKernels::new();
     unsafe { KERNELS.get(width, json::nulls) }
 }
 
 /// The kernel that finds fields in lines of JSON.
 pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
-    static KERNELS: Shared<JsonFinder> = Shared::new();
+    static KERNELS: SharedKernels<JsonFinder> = SharedKernels::new();
     unsafe { KERNELS.get(finder, JsonFinder::generate) }
 }
 
@@ -224,7 +174,7 @@ pub fn level_rows() -> RowsFn {
 
 /// The kernel that finds the numbers of this type that are the same as another one.
 pub fn same_numbers(of: Type) -> SameFn {
-    static KERNELS: Shared<Type> = Shared::new();
+    static KERNELS: SharedKernels<Type> = SharedKernels::new();
     unsafe { KERNELS.get(number_like(of), lists::same) }
 }
 
@@ -240,19 +190,19 @@ pub fn number_like(of: Type) -> Type {
 
 /// The kernel that makes lists from the values of a column.
 pub fn make_lists(kind: RangesKind) -> RangesFn {
-    static KERNELS: Shared<RangesKind> = Shared::new();
+    static KERNELS: SharedKernels<RangesKind> = SharedKernels::new();
     unsafe { KERNELS.get(kind, lists::ranges) }
 }
 
 /// The kernel for a step of sorting. The first caller generates it.
 pub fn sorter(sorter: Sorter) -> SortFn {
-    static KERNELS: Shared<Sorter> = Shared::new();
+    static KERNELS: SharedKernels<Sorter> = SharedKernels::new();
     unsafe { KERNELS.get(sorter, Sorter::generate) }
 }
 
 /// The kernel that finds keys in the stored tables of joins. The first caller generates it.
 pub fn key_finder(finder: KeyFinder) -> KeyFindFn {
-    static KERNELS: Shared<KeyFinder> = Shared::new();
+    static KERNELS: SharedKernels<KeyFinder> = SharedKernels::new();
     unsafe { KERNELS.get(finder, |finder| finder.generate()) }
 }
 
@@ -260,79 +210,4 @@ pub fn key_finder(finder: KeyFinder) -> KeyFindFn {
 pub fn match_copier() -> CopyFn {
     static KERNEL: OnceLock<Kernel> = OnceLock::new();
     unsafe { KERNEL.get_or_init(|| compile(copy_matches)).function() }
-}
-
-/// Kernels for something that there can be many of, by what they are for. They are never dropped.
-///
-/// Threads look them up for each batch. So that mustn't write anything that others read: with 32 cores, even a lock that all of them only took for reading needed far more time than the
-/// query. Here, each entry is only written once, when it's added at the end of a list.
-struct Shared<K: 'static> {
-    lists: [Place<K>; LISTS],
-}
-
-type Place<K> = OnceLock<Box<Entry<K>>>;
-
-/// There are rarely more than a few dozen kernels of a kind, so nearly all lists have one entry at most.
-const LISTS: usize = 64;
-
-struct Entry<K: 'static> {
-    key: K,
-    kernel: Kernel,
-    next: Place<K>,
-}
-
-impl<K: Clone + Eq + Hash> Shared<K> {
-    const fn new() -> Self {
-        Shared { lists: [const { OnceLock::new() }; LISTS] }
-    }
-
-    /// The first caller generates the kernel, and others who need the same one wait for that.
-    ///
-    /// # Safety
-    /// See [`Kernel::function`].
-    unsafe fn get<F: Copy>(&self, key: K, generate: fn(K) -> Function) -> F {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let mut place = &self.lists[hasher.finish() as usize % LISTS];
-        loop {
-            let entry = place.get_or_init(|| Box::new(Entry { key: key.clone(), kernel: compile(|| generate(key.clone())), next: OnceLock::new() }));
-            if entry.key == key {
-                return unsafe { entry.kernel.function() };
-            }
-            place = &entry.next;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use backend::{Builder, X};
-
-    /// A function that returns a number.
-    fn number(number: u64) -> Function {
-        let mut f = Builder::new();
-        let result = f.constant::<X>(number);
-        f.ret(result);
-        f.finish()
-    }
-
-    /// With far more keys than lists, from several threads that start in different places.
-    #[test]
-    fn shared_kernels() {
-        static KERNELS: Shared<u64> = Shared::new();
-        std::thread::scope(|scope| {
-            for thread in 0..4 {
-                scope.spawn(move || {
-                    for i in 0..1000 {
-                        let key = (i + thread * 77) % 500;
-                        let kernel: unsafe extern "C" fn() -> u64 = unsafe { KERNELS.get(key, number) };
-                        assert_eq!(unsafe { kernel() }, key);
-                    }
-                });
-            }
-        });
-        let entries = |list: &Place<u64>| std::iter::successors(list.get(), |entry| entry.next.get()).count();
-        assert_eq!(KERNELS.lists.iter().map(entries).sum::<usize>(), 500);
-    }
 }

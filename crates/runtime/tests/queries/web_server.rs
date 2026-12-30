@@ -130,6 +130,7 @@ fn answer<'a>(path: &str, range: Option<&str>, number: usize, files: &'a BTreeMa
         "expires" => return moved(format!("../place-{number}/{name}")),
         "loop" => return moved(path.into()),
         "secret" => return error("403 Forbidden"),
+        "huge" => return Reply { headers: vec![format!("Content-Range: bytes 0-4/{}", u64::MAX)], ..error("206 Partial Content") },
         "confused" => return error("416 Range Not Satisfiable"),
         "busy" if number % 2 == 1 => return error("503 Service Unavailable"),
         "hangs" if number == 2 => std::thread::sleep(Duration::from_secs(1)),

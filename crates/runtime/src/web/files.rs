@@ -41,6 +41,9 @@ const FIRST: usize = 1 << 20;
 
 const MOST_REDIRECTS: usize = 10;
 
+/// No file is that large. The places in one are calculated with as many bits.
+const LARGEST: u64 = 1 << 50;
+
 /// How often to try if there isn't even a server.
 const MOST_WITHOUT_SERVER: usize = 3;
 
@@ -202,15 +205,14 @@ impl File {
             if let Some(range) = range {
                 request = request.header(header::RANGE, range);
             }
-            let mut answer = server.traffic.send(&server.connections, &request.body(Bytes::new()).map_err(permanent)?, true).await?;
+            let answer = server.traffic.send(&server.connections, &request.body(Bytes::new()).map_err(permanent)?, true).await?;
             let status = answer.response.status();
             if status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE {
                 *self.place.lock().unwrap() = place;
                 return Ok((server, answer));
             }
             let next = answer.header(header::LOCATION.as_str()).filter(|_| status.is_redirection()).map(|next| resolved(&place, next)).transpose()?;
-            let body = answer.body().await;
-            server.traffic.finish(answer, body)?;
+            answer.leave_out().await;
             if let Some(next) = next {
                 place = next;
                 continue;
@@ -276,7 +278,7 @@ impl File {
             // If it says how large it is, several of them can't take the same memory.
             let held = Held::new(&self.web, of_body.map_or(0, |size| usize::try_from(size).unwrap_or(usize::MAX / 2)))?;
             let most = if of_body.is_some() { usize::MAX } else { self.web.most.saturating_sub(self.web.held.load(Relaxed)) };
-            let received = answer.connection.body_up_to(*answer.response.body(), most).await;
+            let received = answer.body(most).await;
             if received.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::FileTooLarge) {
                 return Err(self.web.is_too_large());
             }
@@ -298,7 +300,7 @@ impl File {
         };
         self.note(Version::new(size, &answer))?;
         let len = (expected.end - expected.start) as usize;
-        let received = if start == expected.start { answer.connection.body_up_to(*answer.response.body(), len).await } else { return Err(permanent(ANOTHER_RANGE)) };
+        let received = if start == expected.start { answer.body(len).await } else { return Err(permanent(ANOTHER_RANGE)) };
         if received.as_ref().map_or_else(|error| error.kind() == io::ErrorKind::FileTooLarge, |bytes| bytes.len() != len) {
             return Err(permanent(ANOTHER_RANGE));
         }
@@ -308,6 +310,9 @@ impl File {
 
     /// Notes which version of the file it is. It's an error if there was another one before.
     fn note(&self, version: Version) -> Result<(), Failure> {
+        if version.size > LARGEST {
+            return Err(permanent(format!("the server says that the file has {} bytes", version.size)));
+        }
         if self.version.get_or_init(|| version.clone()).is_same(&version) { Ok(()) } else { Err(permanent("the file was replaced while reading it")) }
     }
 
@@ -341,7 +346,7 @@ impl File {
             Length::Known(_) => part.fill(&mut answer.connection).await,
             // It has to be put together first.
             _ => {
-                let bytes = answer.body().await?;
+                let bytes = answer.body(len).await?;
                 if bytes.len() != len {
                     return Err(permanent(ANOTHER_RANGE));
                 }

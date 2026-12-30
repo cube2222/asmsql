@@ -28,6 +28,9 @@ const ATTEMPTS: u32 = 10;
 const FIRST_WAIT: Duration = Duration::from_millis(50);
 const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
+/// More than any answer needs that isn't a file or a list.
+pub const SMALL_BODY: usize = 1 << 20;
+
 /// What's known about how fast a server answers, and how much it gets to do at once.
 pub struct Traffic {
     limit: Limit,
@@ -56,7 +59,8 @@ pub struct Failure {
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
-        Failure { error, temporary: true, overloaded: false }
+        // One that's too large will be the next time, too.
+        Failure { temporary: error.kind() != io::ErrorKind::FileTooLarge, error, overloaded: false }
     }
 }
 
@@ -69,8 +73,16 @@ impl Answer {
         self.response.headers().get(name)?.to_str().ok()
     }
 
-    pub async fn body(&mut self) -> io::Result<Vec<u8>> {
-        self.connection.body(*self.response.body()).await
+    /// The whole body, or an error if it's larger than this.
+    pub async fn body(&mut self, most: usize) -> io::Result<Vec<u8>> {
+        self.connection.body(*self.response.body(), most).await
+    }
+
+    /// Reads what nobody needs, so that the connection can be used again. If it's too much for that, opening another one is faster.
+    pub async fn leave_out(mut self) {
+        if self.body(SMALL_BODY).await.is_ok() {
+            self.connections.put_back(self.connection);
+        }
     }
 }
 

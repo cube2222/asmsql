@@ -46,6 +46,9 @@ pub enum Length {
 /// Up to this size, a body is copied to the end of the head.
 const SMALL_BODY: usize = 16 << 10;
 
+/// How long a head can be, or what comes after the last piece of a body. Servers usually don't take more than a few KB from others, and send much less.
+const LONGEST_HEAD: usize = 1 << 20;
+
 /// How many times longer to wait if a request has a larger one. That's a minute by default.
 const PATIENCE_FOR_BODIES: u32 = 12;
 
@@ -100,13 +103,21 @@ impl Connection {
 
     /// Waits for the head of a response.
     async fn head(&mut self) -> io::Result<Response<Length>> {
+        let mut before = 0;
         loop {
             if let Some((response, len)) = parse_head(&self.received[self.start..self.end])? {
                 self.start += len;
+                if response.status().is_informational() {
+                    // The real one comes later.
+                    before += len;
+                    check_head(before)?;
+                    continue;
+                }
                 self.paused = Duration::ZERO;
                 self.reusable = response.headers().get(CONNECTION).is_none_or(|value| !value.as_bytes().eq_ignore_ascii_case(b"close"));
                 return Ok(response);
             }
+            check_head(before + self.end - self.start)?;
             self.receive().await?;
         }
     }
@@ -147,13 +158,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Reads a whole body.
-    pub async fn body(&mut self, length: Length) -> io::Result<Vec<u8>> {
-        self.body_up_to(length, usize::MAX).await
-    }
-
-    /// The same, but it's an error if it's larger than this.
-    pub async fn body_up_to(&mut self, length: Length, most: usize) -> io::Result<Vec<u8>> {
+    /// Reads a whole body. If it's larger than this, that's an [error](io::ErrorKind::FileTooLarge), also if the server only says so.
+    pub async fn body(&mut self, length: Length, most: usize) -> io::Result<Vec<u8>> {
         let mut body = vec![];
         let check = |len: usize| if len <= most { Ok(()) } else { Err(io::Error::from(io::ErrorKind::FileTooLarge)) };
         match length {
@@ -169,8 +175,15 @@ impl Connection {
                 let len = line.split(';').next().and_then(|len| usize::from_str_radix(len.trim(), 16).ok());
                 let (len, start) = (len.ok_or_else(|| invalid("invalid length of a chunk"))?, body.len());
                 if len == 0 {
-                    while !self.line().await?.is_empty() {}
-                    break;
+                    // There can be more headers.
+                    let mut after = 0;
+                    loop {
+                        match self.line().await?.len() {
+                            0 => return Ok(body),
+                            len => after += len,
+                        }
+                        check_head(after)?;
+                    }
                 }
                 check(start.saturating_add(len))?;
                 body.resize(start + len, 0);
@@ -202,9 +215,14 @@ impl Connection {
                 self.start += len + 2;
                 return Ok(line);
             }
+            check_head(received.len())?;
             self.receive().await?;
         }
     }
+}
+
+fn check_head(len: usize) -> io::Result<()> {
+    if len <= LONGEST_HEAD { Ok(()) } else { Err(invalid("the head of the answer never ends")) }
 }
 
 /// Reads at least one byte.
@@ -236,7 +254,7 @@ fn encode(request: &Request<impl AsRef<[u8]>>) -> Vec<u8> {
 
 /// Returns `None` if it isn't complete yet, and otherwise also its length in bytes.
 fn parse_head(bytes: &[u8]) -> io::Result<Option<(Response<Length>, usize)>> {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut headers = [httparse::EMPTY_HEADER; 256];
     let mut head = httparse::Response::new(&mut headers);
     let httparse::Status::Complete(len) = head.parse(bytes).map_err(|_| invalid("invalid HTTP response"))? else {
         return Ok(None);
@@ -276,7 +294,7 @@ mod tests {
             let client = async {
                 let mut connection = Connection::new(client, Duration::from_millis(50));
                 let response = connection.send(&Request::get("http://host:80/a?b=c").body([0; 0]).unwrap()).await?;
-                let body = connection.body(*response.body()).await?;
+                let body = connection.body(*response.body(), 1000).await?;
                 Ok((response, body, connection.reusable))
             };
             tokio::join!(server, client).1
@@ -294,6 +312,57 @@ mod tests {
             assert_eq!((&body[..], reusable), (&b"hello, how are "[..], false));
             let (_, body, reusable) = answer(b"HTTP/1.1 200 OK\r\n\r\nhello", step).unwrap();
             assert_eq!((&body[..], reusable), (&b"hello"[..], false));
+        }
+    }
+
+    #[test]
+    fn answers_before_the_real_one() {
+        for step in [1, 1000] {
+            let (response, body, _) = answer(b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", step).unwrap();
+            assert_eq!((response.status().as_u16(), &body[..]), (200, &b"hi"[..]));
+        }
+    }
+
+    /// Whatever a server sends again and again, it's an error at some point, and never takes much memory.
+    #[test]
+    fn endless_answers() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for (start, again, kind) in [
+            ("HTTP/1.1 200 OK\r\n".to_string(), "X-Y: z\r\n", io::ErrorKind::InvalidData),
+            ("HTTP/1.1 200 OK\r\nX: ".into(), "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", io::ErrorKind::InvalidData),
+            ("".into(), "HTTP/1.1 103 Early Hints\r\n\r\n", io::ErrorKind::InvalidData),
+            // The length of a chunk, what comes after the last one, and chunks.
+            (head.into(), "0000000000000000000000000000000000", io::ErrorKind::InvalidData),
+            (format!("{head}0\r\n"), "X-Y: z\r\n", io::ErrorKind::InvalidData),
+            (head.into(), "2\r\nhi\r\n", io::ErrorKind::FileTooLarge),
+            (format!("{head}FFFFFFFFFFFFFFFF\r\n"), "hi", io::ErrorKind::FileTooLarge),
+            // It only has to say that.
+            ("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n".into(), "hi", io::ErrorKind::FileTooLarge),
+            ("HTTP/1.1 200 OK\r\n\r\n".into(), "hi", io::ErrorKind::FileTooLarge),
+        ] {
+            let (connection, error) = runtime.block_on(async {
+                let (client, mut server) = tokio::io::duplex(64 << 10);
+                let bytes = [start.as_bytes(), &again.as_bytes().repeat(1000)[..]];
+                let send = async {
+                    server.write_all(bytes[0]).await?;
+                    loop {
+                        server.write_all(bytes[1]).await?;
+                    }
+                };
+                let mut connection = Connection::new(client, Duration::from_secs(5));
+                let receive = async {
+                    let response = connection.send(&Request::get("http://host/").body([0; 0]).unwrap()).await?;
+                    connection.body(*response.body(), 100_000).await
+                };
+                let error = tokio::select! {
+                    received = receive => received.unwrap_err(),
+                    sent = send => { let _: io::Result<()> = sent; panic!("nobody reads it") }
+                };
+                (connection, error)
+            });
+            assert_eq!(error.kind(), kind, "{start}{again}: {error}");
+            assert!(connection.received.len() <= 4 * LONGEST_HEAD);
         }
     }
 

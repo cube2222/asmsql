@@ -71,9 +71,9 @@ impl Storage for Skipped {
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
         let (end, start) = (self.storage.read_end(len), self.start);
         Box::pin(async move {
-            let End { size, mut bytes } = end.await?;
-            bytes.drain(..bytes.len().saturating_sub((size - start) as usize));
-            Ok(End { size: size - start, bytes })
+            let End { size, bytes } = end.await?;
+            let left = bytes.len().min((size - start) as usize);
+            Ok(End { size: size - start, bytes: bytes[bytes.len() - left..].to_vec().into() })
         })
     }
 

@@ -436,7 +436,7 @@ impl Storage for WebFile {
         Box::pin(async move {
             if file.whole.get().is_none() && let Got::Part(bytes) = file.open(Wanted::Last(len)).await? {
                 let bytes = if len == 0 { vec![] } else { bytes };
-                return Ok(End { size: file.size(), bytes });
+                return Ok(End { size: file.size(), bytes: bytes.into() });
             }
             file.whole.get().expect("it's in memory").0.read_end(len).await
         })

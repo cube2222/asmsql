@@ -66,7 +66,7 @@ impl Storage for Shared {
         let size = self.0.bytes.len();
         let len = len.min(size);
         let read = self.read_one((size - len) as u64..size as u64, vec![0; len]);
-        Box::pin(async move { Ok(End { size: size as u64, bytes: read.await? }) })
+        Box::pin(async move { Ok(End { size: size as u64, bytes: read.await?.into() }) })
     }
 
     fn read(&self, ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {

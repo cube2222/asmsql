@@ -40,8 +40,7 @@ pub trait Storage: Send + Sync {
         vec![]
     }
 
-    /// How much to read from the end at first, before it's known how long the footer is. If every read
-    /// takes a while, it's worth reading more than necessary.
+    /// How much of its end is worth reading at once, if every read takes a while. The engine does that when somebody asks for less, and keeps it.
     fn first_read(&self) -> usize {
         0
     }
@@ -74,7 +73,7 @@ pub trait Storage: Send + Sync {
 pub struct End {
     /// The size of the whole file.
     pub size: u64,
-    pub bytes: Vec<u8>,
+    pub bytes: FileBytes,
 }
 
 /// The bytes of a range.
@@ -83,6 +82,26 @@ pub enum FileBytes {
     Buffer(Vec<u8>, usize),
     /// A part of something that's in memory anyway, such as a file that's mapped.
     Shared(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>),
+}
+
+impl FileBytes {
+    /// Copies them if somebody else has them as well.
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            FileBytes::Buffer(mut buffer, len) => {
+                buffer.truncate(len);
+                buffer
+            }
+            shared => shared.to_vec(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for FileBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        FileBytes::Buffer(bytes, len)
+    }
 }
 
 impl Deref for FileBytes {

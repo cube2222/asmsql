@@ -7,18 +7,19 @@
 //! Many queries don't have to wait until all files were found and opened, see `growing.rs`.
 
 use crate::{
-    Cancel, Engine, Error, FileFormat, LineTable, ParquetTable, Result, Table,
+    Cancel, Engine, Error, FileFormat, LineTable, Options, ParquetTable, Result, Table,
     file_columns::{self, Folders},
-    found,
     growing::GrowingTable,
     lines::{FIRST_FILES, LineFile},
     pipes::{START, kind_of},
     s3::search::Search,
     web::files::is_url,
-    parquet::{ColumnsOf, Opener, ParquetFile},
-    storage::{Storage, in_background, open_all},
+    opening::Opening,
+    parquet::{ColumnsOf, ParquetFile},
+    storage::Storage,
 };
 use compiler::{Command, Expr, Facts, FileKind, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, without_query};
+use extension::{OpenFile, Opener};
 use futures_util::future::try_join_all;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -75,31 +76,13 @@ impl File {
     pub fn first_read(&self) -> usize {
         if let File::Remote(file) = self { file.first_read() } else { 0 }
     }
-
-    pub(crate) async fn open_parquet(self, opener: Arc<Opener>) -> Result<ParquetFile> {
-        match self {
-            File::Local(path) => in_background(move || opener.open_local(&path, &mut vec![])).await,
-            File::Remote(file) => opener.open(file).await,
-        }
-    }
-
-    pub async fn open_lines(self) -> Result<LineFile> {
-        match self {
-            File::Local(path) => in_background(move || LineFile::open_local(&path, &mut vec![])).await,
-            File::Remote(file) => LineFile::open(file).await,
-        }
-    }
-}
-
-/// If all of them are local.
-fn local_paths(files: &[File]) -> Option<Vec<PathBuf>> {
-    files.iter().map(|file| if let File::Local(path) = file { Some(path.clone()) } else { None }).collect()
 }
 
 /// The files of a table, as far as they were found.
 pub struct Files {
     source: FileSource,
     pub(crate) format: FileFormat,
+    pub(crate) opener: Arc<dyn Opener>,
     /// Whether folders such as `year=2024` are columns.
     has_folders: bool,
     pub state: Mutex<State>,
@@ -282,11 +265,17 @@ impl Files {
 
     /// Opens files with lines, in this order.
     pub(crate) async fn open_lines(&self, engine: &Engine, files: Vec<File>) -> Result<Vec<LineFile>> {
-        let files = match local_paths(&files) {
-            Some(paths) => open_all(paths, engine.options.threads, LineFile::open_local).await?,
-            None => try_join_all(files.into_iter().map(File::open_lines)).await?,
-        };
-        try_join_all(files.into_iter().map(|file| file.without_lines(self.source.options.skip))).await
+        let files = Opening::new(self.opener.clone(), 0).open_all(files, engine.options.threads).await?;
+        Ok(files.into_iter().map(LineFile::from).collect())
+    }
+
+    /// A table of files that are open, of which this much is in memory.
+    async fn table(&self, engine: &Engine, files: Vec<OpenFile>, in_memory: usize, folders: Folders) -> Result<Table> {
+        let Options { time_zone, ref parts, ref lines, .. } = engine.options;
+        match self.format {
+            FileFormat::Parquet => Ok(ParquetTable::of_files(files.into_iter().map(ParquetFile::from).collect(), self.columns_of(), Some(folders), in_memory, time_zone, parts.rows)?.into()),
+            FileFormat::Lines(format) => Ok(LineTable::of_files(files.into_iter().map(LineFile::from).collect(), Some(folders), format, lines, &self.source.options, time_zone).await?.into()),
+        }
     }
 
     /// Opens enough files to know the columns: only the first one, or as many of those that a statement wants as it takes. With `ahead`, others are still being searched for meanwhile.
@@ -351,25 +340,27 @@ impl Files {
             && self.source.paths.len() == 1
         {
             let (sender, found) = unbounded_channel();
-            let folders = (!self.has_folders).then(Folders::default);
-            let open = ParquetTable::open(found, true, self.columns_of(), folders, engine.memory_for_files(), engine.options.time_zone, engine.options.parts.rows);
+            let opening = Opening::new(self.opener.clone(), engine.memory_for_files());
             // The others are done once this has dropped the sender.
             let search = async move {
                 // Some may have been found before.
                 let mut found = Some(0..state.files.len());
                 while let Some(more) = found {
-                    let remote = state.files[more].iter().filter_map(|file| if let File::Remote(file) = file { Some(file.clone()) } else { None });
                     // Nobody needs the others if opening one of them failed.
-                    if remote.map(|file| sender.send(file)).any(|sent| sent.is_err()) {
+                    if state.files[more].iter().any(|file| sender.send(file.clone()).is_err()) {
                         break;
                     }
                     found = state.more().await?;
                 }
                 Ok(())
             };
-            let (_, table) = tokio::try_join!(search, open).map_err(|error| if let Error::NoFiles = error { self.unknown() } else { error })?;
-            let shown = self.source.options.file_name.as_deref();
-            return Ok(Arc::new(if shown.is_some() { table.with_folders(table.folders().showing(shown)) } else { table }.into()));
+            let (_, mut files) = tokio::try_join!(search, opening.open_found(found))?;
+            if files.is_empty() {
+                return Err(self.unknown());
+            }
+            files.sort_by_cached_key(|file| file.file.name());
+            let folders = self.folders(&files.iter().map(|file| file.file.name()).collect::<Vec<_>>());
+            return Ok(Arc::new(self.table(engine, files, engine.memory_for_files() - opening.left(), folders).await?));
         }
         while state.more().await?.is_some() {}
         if state.files.is_empty() {
@@ -647,7 +638,8 @@ impl Engine {
         let state = State::new(source.paths.iter().map(search).collect::<Result<Vec<_>>>()?);
         let has_folders = source.options.folders.unwrap_or(self.options.folders);
         source.options.by_name.get_or_insert(self.options.by_name);
-        let found = Found::Files(Arc::new(Files { format: FileFormat::of(&source), source, has_folders, state: Mutex::new(state) }));
+        let format = FileFormat::of(&source);
+        let found = Found::Files(Arc::new(Files { format, opener: format.opener(&source.options), source, has_folders, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
     }
@@ -668,24 +660,9 @@ impl Engine {
 
     /// Opens files as a table, with their rows in this order.
     async fn open_files(&self, of: &Files, files: &[File], folders: Folders) -> Result<Table> {
-        let zone = self.options.time_zone;
-        if let FileFormat::Lines(format) = of.format {
-            let opened = of.open_lines(self, files.to_vec()).await?;
-            return Ok(LineTable::of_files(opened, Some(folders), format, &self.options.lines, &of.source.options, zone).await?.into());
-        }
-        if let Some(paths) = local_paths(files) {
-            let opener = Opener::new(0);
-            let files = open_all(paths, self.options.threads, move |path, buffer| opener.open_local(path, buffer)).await?;
-            return Ok(ParquetTable::of_files(files, of.columns_of(), Some(folders), 0, zone, self.options.parts.rows)?.into());
-        }
-        let remote: Vec<Arc<dyn Storage>> = files.iter().filter_map(|file| if let File::Remote(file) = file { Some(file.clone()) } else { None }).collect();
-        if remote.len() < files.len() {
-            let opener = Opener::new(self.memory_for_files());
-            let files = try_join_all(files.iter().map(|file| file.clone().open_parquet(opener.clone()))).await?;
-            return Ok(ParquetTable::of_files(files, of.columns_of(), Some(folders), 0, zone, self.options.parts.rows)?.into());
-        }
-        let files = found(remote);
-        Ok(ParquetTable::open(files, false, of.columns_of(), Some(folders), self.memory_for_files(), zone, self.options.parts.rows).await?.into())
+        let opening = Opening::new(of.opener.clone(), self.memory_for_files());
+        let files = opening.open_all(files.to_vec(), self.options.threads).await?;
+        of.table(self, files, self.memory_for_files() - opening.left(), folders).await
     }
 }
 

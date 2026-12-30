@@ -103,7 +103,7 @@ impl Bucket {
         }
         let etag = answer.header("etag").unwrap_or_default().to_string();
         let bytes = answer.body(len).await;
-        Ok((End { size, bytes: self.traffic.finish(answer, bytes)? }, etag))
+        Ok((End { size, bytes: self.traffic.finish(answer, bytes)?.into() }, etag))
     }
 
     /// Reads a part of an object. If it fails in the middle, it continues from there.

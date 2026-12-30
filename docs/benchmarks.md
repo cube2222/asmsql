@@ -74,7 +74,7 @@ On 1,000 random queries of [SQLStorm](https://github.com/SQL-Storm/SQLStorm), wh
 
 ## On other machines
 
-- **On a MacBook Air with an M4,** we were 2.4x as fast on average on 2026-12-28, over 418 queries: [benchmarks-m4.md](benchmarks-m4.md).
+- **On a MacBook Air with an M4,** we were 2.4x as fast on average on 2026-12-30, over 418 queries: [benchmarks-m4.md](benchmarks-m4.md).
 - **With 32 cores and up to 100 times as much data,** and with ClickHouse as well: [benchmarks-large.md](benchmarks-large.md).
 
 For these groups, the M4 was last measured on 2026-12-23 and 24, compared with the better of the other two:

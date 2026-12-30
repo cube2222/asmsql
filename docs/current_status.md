@@ -102,7 +102,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Later, without an order:**
 
-- On the M4: the groups that [weren't measured on 2026-12-28](benchmarks-m4.md#what-was-measured), and the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
+- On the M4: why sorting data that's already in order [got slower](benchmarks-m4.md#in-short), the groups that [weren't measured on 2026-12-30](benchmarks-m4.md#what-was-measured), and the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
 
 **Parked commits,** which nobody may abandon: `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 

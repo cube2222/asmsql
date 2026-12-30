@@ -249,7 +249,7 @@ impl Aggregate {
             }
             Aggregate::Product(value) => format!("product({})", of(value)),
             Aggregate::Bits { of: value, is_xor } => format!("{}({})", if *is_xor { "bit_xor" } else { "bit_or" }, of(value)),
-            Aggregate::Ranked { of: value, rank } => {
+            Aggregate::Ranked { of: value, rank, .. } => {
                 let (Rank::Below(fraction) | Rank::Above(fraction) | Rank::Between(fraction) | Rank::First(fraction) | Rank::Last(fraction)) = rank;
                 format!("quantile({}, {})", of(value), fraction.as_float())
             }
@@ -259,7 +259,8 @@ impl Aggregate {
                 let (value, is_list) = collected(&all.text);
                 let distinct = if all.is_distinct { "DISTINCT " } else { "" };
                 let order = if all.order.is_empty() { String::new() } else { format!(" ORDER BY {}", all.order.iter().map(|key| key.to_sql(column)).collect::<Vec<_>>().join(", ")) };
-                if is_list { format!("array_agg({distinct}{}{order})", of(value)) } else { format!("string_agg({distinct}{}, {}{order})", of(value), quoted(all.separator.bytes())) }
+                let limit = all.needed.map_or(String::new(), |needed| format!(" LIMIT {needed}"));
+                if is_list { format!("array_agg({distinct}{}{order}{limit})", of(value)) } else { format!("string_agg({distinct}{}, {}{order})", of(value), quoted(all.separator.bytes())) }
             }
             Aggregate::Best(best) => {
                 let order: Vec<String> = best.order.iter().filter(|key| key.expr.kind != ExprKind::Place).map(|key| key.to_sql(column)).collect();

@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** UUIDs in Parquet files, then files from `https://`, both with [options for files](workdocs/file-options.md) (step 12). The [gaps around queries](workdocs/query-gaps.md) (step 10). Grouping before joins that multiply rows, and other queries from SQLStorm that need too much memory (step 7). A hang when groups go to disk, then the rest of [spilling](workdocs/spilling.md) (step 13).
+**Running now:** the [gaps around queries](workdocs/query-gaps.md) (step 10). Grouping before joins that multiply rows, and other queries from SQLStorm that need too much memory (step 7). Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -47,7 +47,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-30, with 1,151 tests, after options for files and joins with a subquery about the other table. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-30, with 1,167 tests, after the fix for texts that came twice. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -75,7 +75,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. So do 233 more from other areas, also with names from other databases, such as `nvl` and `dateadd`.
 12. **Files in and out:**
     - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
-    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Queries over many files start with the first ones, so a `LIMIT` over 10,000 files on S3 takes 64 ms instead of 963. `read_csv` and the like have options, such as other delimiters, and pipes and `/dev/stdin` can be read. So can files with different columns, with `union_by_name`. Being built: columns with UUIDs in Parquet files, then files from `https://`, which can share most of the code with S3. (Kuba)
+    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Queries over many files start with the first ones, so a `LIMIT` over 10,000 files on S3 takes 64 ms instead of 963. `read_csv` and the like have options, such as other delimiters, and pipes and `/dev/stdin` can be read. So can files with different columns, with `union_by_name`, and files from `https://`. **That's all of this step.** What's left out is in the notes on more kinds of files. (Kuba)
 13. **Faster and larger.** What's being built now gets finished first. Then [extensions](#extensions) (step 14) come before the rest of this list:
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - Reading each array in JSON only once is done for `unnest` and everything that becomes one: three fields of each item take 100 ms instead of 150, and 552 in DuckDB. So is generated code for conditions in paths, such as `$[*] ? (@.price > 990)`: 45 ms instead of 713. The same goes for changing values: `jsonb_set` takes 45 ms instead of 361, and 158 in DuckDB.

@@ -60,7 +60,7 @@ use std::{
 };
 use text::{TextBuffers, TextReader, outputs_of};
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
-use wide::{WideKind, intervals_of};
+use wide::{WideKind, kind_of};
 
 /// Buffers for reading a column, which are reused for all morsels.
 #[derive(Default)]
@@ -1301,7 +1301,7 @@ impl ParquetTable {
                         let mut of_texts: Vec<_> = questions.iter().flat_map(|questions| questions.wanted.iter().map(is_same)).collect();
                         of_texts.push((None, None, ColumnType::Text));
                         let plain = of_texts.len() - 1;
-                        Values::Text(Box::new(TextReader::new(None, intervals_of(of), pages, text, of_texts, memory)), plain)
+                        Values::Text(Box::new(TextReader::new(None, kind_of(of, *conversion), pages, text, of_texts, memory)), plain)
                     } else {
                         Values::Numbers(Box::new(ColumnReader::new(of.stored(), *physical, *conversion, None, pages, numbers, memory)))
                     };
@@ -1312,7 +1312,7 @@ impl ParquetTable {
                     let pages = pages(HasLevels { repetition: false, definition: levels.is_some() }, morsel.is_sample)?;
                     let is_large = is_large(ty, outputs.iter().map(|output| &columns.columns[*output]));
                     if ty.is_text() || is_large {
-                        let wide = if is_large { Some(WideKind::Decimals(*physical)) } else { intervals_of(ty) };
+                        let wide = if is_large { Some(WideKind::Decimals(*physical)) } else { kind_of(ty, *conversion) };
                         ReaderKind::Text(Box::new(TextReader::new(levels, wide, pages, text, outputs_of(columns, outputs), memory)))
                     } else {
                         ReaderKind::Numbers(Box::new(ColumnReader::new(ty.stored(), *physical, *conversion, levels, pages, numbers, memory)))

@@ -612,7 +612,7 @@ impl Expressions<'_> {
             if !text.ty.is_text() || self.random.chance(30) {
                 text = Expr::of_row(RowFunction::List { of: text.ty, kind: lists::ListRow::Item }, vec![text]);
             }
-            return Aggregate::Concat(Box::new(TextOfRows { text, separator: ConstantText::new(SEPARATOR), is_distinct: false, order: vec![] }));
+            return Aggregate::Concat(Box::new(TextOfRows { text, separator: ConstantText::new(SEPARATOR), is_distinct: false, needed: None, order: vec![] }));
         }
         if self.random.chance(15) {
             return self.best_row();

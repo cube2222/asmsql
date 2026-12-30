@@ -72,7 +72,7 @@ impl WindowPlan<'_> {
 }
 
 /// With more, looking for them early isn't worth it.
-const MOST_BEST_ROWS: i64 = 1000;
+pub const MOST_BEST_ROWS: i64 = 1000;
 
 /// The first rows of each partition. See [`BestOfGroups`](crate::BestOfGroups).
 #[derive(Clone, Copy, Debug)]

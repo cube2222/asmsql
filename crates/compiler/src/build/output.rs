@@ -3,8 +3,8 @@
 
 use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, first::FirstKeys, order::Packing, sets::View, states::{self, Centered, Extreme, NULLS_IN_TAG, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
 use crate::{
-    Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, ConstantText, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
-    OfPairs, Pipeline, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways, products_of,
+    Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
+    OfPairs, Pipeline, Precision, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways, products_of,
 };
 use std::collections::BTreeMap;
 
@@ -68,22 +68,25 @@ struct ToSort<'a> {
     /// have it once.
     outputs: Vec<Expr>,
     text: Option<&'a Expr>,
+    /// If only the first rows of each group are needed.
+    needed: Option<usize>,
 }
 
 impl<'a> ToSort<'a> {
     /// For a value that decides about the order.
     fn by_value(keys: &[Expr], value: &Expr) -> Self {
         let outputs: Vec<Expr> = keys.iter().chain([value]).map(|expr| expr.clone().ordered()).collect();
-        ToSort { keys: keys.len(), sort: outputs.iter().map(ascending).collect(), outputs, text: None }
+        ToSort { keys: keys.len(), sort: outputs.iter().map(ascending).collect(), outputs, text: None, needed: None }
     }
 
-    fn with_text(keys: &[Expr], text: &'a Expr, order: impl IntoIterator<Item = SortKey>) -> Self {
+    fn with_text(keys: &[Expr], text: &'a Expr, order: impl IntoIterator<Item = SortKey>, needed: Option<usize>) -> Self {
         let outputs: Vec<Expr> = keys.iter().map(|expr| expr.clone().ordered()).collect();
-        ToSort { keys: keys.len(), sort: outputs.iter().map(ascending).chain(order).collect(), outputs, text: Some(text) }
+        ToSort { keys: keys.len(), sort: outputs.iter().map(ascending).chain(order).collect(), outputs, text: Some(text), needed }
     }
 
     fn ending(&self) -> Ending<'_> {
-        Ending { sort: &self.sort, first_of_each: None, offset: 0, limit: None, windows: None, outputs: &self.outputs, text: self.text }
+        let first_of_each = self.needed.map(|rows| FirstOfKeys { keys: self.keys, rows });
+        Ending { sort: &self.sort, first_of_each, offset: 0, limit: None, windows: None, outputs: &self.outputs, text: self.text }
     }
 
     /// Which part of a row belongs to the group.
@@ -139,7 +142,11 @@ pub fn ranks(keys: &[Expr], value: &Expr, ranks: &[Rank], is_distinct: bool, fac
 
 /// Puts the texts of all rows of a group together, for `string_agg`. See [`ranks`] for `then`.
 pub fn concat(keys: &[Expr], of: &TextOfRows, facts: &Facts, table: &mut Table, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> SortedGroups {
-    let to_sort = ToSort::with_text(keys, &of.text, of.order.iter().cloned().chain([ascending(&Expr::place())]));
+    let mut to_sort = ToSort::with_text(keys, &of.text, of.order.iter().cloned().chain([ascending(&Expr::place())]), of.needed);
+    if to_sort.ending().best_for_text().is_some() {
+        // They know their place already.
+        to_sort.sort.pop();
+    }
     let present = of.text.clone().is_present();
     let condition = Some(&present).filter(|_| facts.bounds(&of.text).nullable);
     let (Select { rows, output }, packing) = of_some_rows(&to_sort.ending(), condition, table);
@@ -150,13 +157,13 @@ pub fn concat(keys: &[Expr], of: &TextOfRows, facts: &Facts, table: &mut Table, 
 }
 
 /// The same if each text only counts once. Then the rows are groups by the keys and the text, and `order` is about their columns.
-pub fn concat_of_groups(from: usize, complete: Complete, separator: &ConstantText, order: Vec<SortKey>, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> SortedGroups {
+pub fn concat_of_groups(from: usize, complete: Complete, of: &TextOfRows, order: Vec<SortKey>, then: impl FnOnce(&mut Table) -> Ways<OverTable>) -> SortedGroups {
     let columns: Vec<Expr> = complete.query.keys.iter().enumerate().map(|(number, key)| Expr::column(number, key.ty)).collect();
     let (text, keys) = columns.split_last().expect("the text is the last one");
-    let to_sort = ToSort::with_text(keys, text, order);
+    let to_sort = ToSort::with_text(keys, text, order, of.needed);
     let (rows, output, packing) = of_passing_groups(complete, &to_sort.ending());
     let packing = packing.expect("the place is a key");
-    let left = LeftOfGroup::Text { at: packing.text.expect("there is one"), separator: separator.clone() };
+    let left = LeftOfGroup::Text { at: packing.text.expect("there is one"), separator: of.separator.clone() };
     let table = to_sort.left(&complete.facts(), &output, vec![], output.width, then);
     SortedGroups { to: 0, rows: RowsToSort::OfGroups { from, rows }, output, group: to_sort.group(Some(&packing)), left, table }
 }
@@ -369,6 +376,8 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
         // It can be a bit more than there are rows.
         Aggregate::ApproximateCount { .. } => Bounds::new(0, i64::MAX),
+        Aggregate::Ranked { rank: Rank::Between(_), precision: Precision::Sketched, .. } => Bounds { nullable: true, ..Bounds::ANY },
+        Aggregate::Ranked { of: expr, precision: Precision::Sketched, .. } => Bounds { nullable: true, ..facts.bounds(&expr.clone().ordered()) },
         Aggregate::Pairs { .. } => Bounds { nullable: true, ..Bounds::ANY },
         Aggregate::Product(expr) => of(expr, Bounds::ANY),
         Aggregate::Bits { of: expr, .. } => of(expr, bounds_of_bits(facts.bounds(expr))),
@@ -531,6 +540,11 @@ pub trait Kept {
         numbers[0]
     }
 
+    /// The size of a sample, and its value with this rank.
+    fn ranked(&self, _: &mut Steps, _: &Expr, _: Rank, _: Bounds) -> [Value; 2] {
+        unreachable!("only totals keep these")
+    }
+
     /// Something of the best row, see [`Stored::best_value`].
     fn best_value(&self, _: &mut Steps, _: &BestRow, _: &Facts, _can_be_empty: bool) -> [Value; 2] {
         unreachable!("only groups keep these")
@@ -641,6 +655,13 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             let count = if is_beyond { distance } else { count(steps, expr) };
             let result = steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value: result, count });
             from_order(steps, result)
+        }
+        Aggregate::Ranked { of, rank, precision: Precision::Sketched } => {
+            let expr = of.clone().ordered();
+            let bounds = if rank.is_value() { facts.bounds(&expr) } else { Bounds::ANY };
+            let [size, value] = stored.ranked(steps, &expr, *rank, bounds);
+            let value = null_if_none(steps, value, size);
+            if rank.is_value() && of.ty.is_float() { steps.float_with_order(value, of.ty) } else { value }
         }
         Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("only the first stages have them"),
         Aggregate::Concat(_) | Aggregate::Best(_) | Aggregate::LargeSum(_) => unreachable!("they can be text"),
@@ -809,6 +830,15 @@ impl Kept for Stored {
     fn read_all(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Vec<Value> {
         let fields = self.fields(state).unwrap_or_else(|| unreachable!("{state:?} is kept"));
         fields.map(|field| steps.add_bounded(bounds, |out| Step::Field { out, field })).collect()
+    }
+
+    fn ranked(&self, steps: &mut Steps, of: &Expr, rank: Rank, bounds: Bounds) -> [Value; 2] {
+        let place = |kept: &super::states::Kept| match &kept.state {
+            State::Sample { of: other, ranks } if other == of => ranks.iter().position(|other| *other == rank).map(|position| [kept.fields.start, kept.fields.start + 1 + position]),
+            _ => None,
+        };
+        let [size, value] = self.states.iter().find_map(place).expect("it's kept");
+        [(size, Bounds::new(0, i64::MAX)), (value, Bounds { nullable: false, ..bounds })].map(|(field, bounds)| steps.add_bounded(bounds, |out| Step::Field { out, field }))
     }
 
     fn best_value(&self, steps: &mut Steps, best: &BestRow, facts: &Facts, can_be_empty: bool) -> [Value; 2] {

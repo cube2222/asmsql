@@ -1,7 +1,7 @@
 //! What is kept for each group while going through its rows.
 
 use super::{Query, best::{self, BestOf}, order::Packing, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Result, Step, Type, Value};
+use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Precision, Rank, Result, Step, Type, Value};
 use std::{collections::BTreeSet, iter::repeat_n, ops::Range, rc::Rc};
 
 /// Something that is kept for each group. Most of these are a single number.
@@ -17,6 +17,8 @@ pub enum State {
     Spread(Vec<Expr>),
     /// See [`Sketch`](crate::Sketch).
     Sketch(Expr),
+    /// What has these ranks in a random sample of the values. The first number is how large the sample is, and the others come after it. See [`Sample`](crate::Sample).
+    Sample { of: Expr, ranks: Vec<Rank> },
     /// The product of floats with 64 bits, see [`Merge::MultiplyFloats`].
     Product(Expr),
     /// All values, combined bit by bit.
@@ -280,6 +282,8 @@ impl State {
             }
             State::Product(_) => vec![(FieldType::Int64, Merge::MultiplyFloats)],
             State::Sketch(_) => vec![(FieldType::Int64, Merge::Sketch)],
+            // The runtime writes them once all rows were read.
+            State::Sample { ranks, .. } => vec![(FieldType::Int64, Merge::Same); 1 + ranks.len()],
             State::Bits { is_xor, .. } => vec![(FieldType::Int64, if *is_xor { Merge::Xor } else { Merge::Or })],
             State::Extreme { value, largest } => {
                 let is_small = Extreme::new(facts.bounds(value), *largest).distance <= u32::MAX as u64;
@@ -297,7 +301,7 @@ impl State {
             State::Rows => vec![],
             State::Values(exprs) | State::Spread(exprs) => exprs.iter().collect(),
             State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Product(value) | State::Sketch(value) => vec![value],
-            State::Bits { value, .. } | State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } => vec![value],
+            State::Bits { value, .. } | State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } | State::Sample { of: value, .. } => vec![value],
             State::Best(of) => of.exprs(),
         }
     }
@@ -312,6 +316,7 @@ impl State {
             State::Spread(values) => State::Spread(values.iter().map(change).collect()),
             State::Product(value) => State::Product(change(value)),
             State::Sketch(value) => State::Sketch(change(value)),
+            State::Sample { of, ranks } => State::Sample { of: change(of), ranks: ranks.clone() },
             State::Bits { value, is_xor } => State::Bits { value: change(value), is_xor: *is_xor },
             State::Halves(value) => State::Halves(change(value)),
             State::Extreme { value, largest } => State::Extreme { value: change(value), largest: *largest },
@@ -350,6 +355,11 @@ pub fn states(query: &Query, facts: &Facts) -> Vec<State> {
             if let Some(position) = states.iter().position(is_same_row) {
                 let (State::Best(other), State::Best(of)) = (&mut states[position], state) else { unreachable!("both are about the same row") };
                 other.add(of);
+            } else if let State::Sample { of, ranks } = &state
+                && let Some(others) = states.iter_mut().find_map(|other| if let State::Sample { of: other, ranks } = other { (other == of).then_some(ranks) } else { None })
+            {
+                let new: Vec<Rank> = ranks.iter().filter(|rank| !others.contains(rank)).copied().collect();
+                others.extend(new);
             } else if !states.contains(&state) {
                 states.push(state);
             }
@@ -403,6 +413,7 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
         }
         Aggregate::Concat(of) => vec![State::Texts { value: of.text.clone(), separator: of.separator.clone() }],
         Aggregate::Best(best) => vec![State::Best(BestOf::new(best, facts))],
+        Aggregate::Ranked { of, rank, precision: Precision::Sketched } => vec![State::Sample { of: of.clone().ordered(), ranks: vec![*rank] }],
         Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) => unreachable!("these have become aggregates of values that are different already"),
     }
 }

@@ -1,7 +1,7 @@
 //! Whole queries over Parquet files from different writers, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, SkipOptions, Type};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -158,13 +158,12 @@ fn files_that_differ() {
 fn columns_that_cannot_be_read() {
     let directory = Directory::new("parquet-test-unsupported");
     let file = directory.0.join("t.parquet");
-    let columns = "[1::DECIMAL(19, 2)] AS large, 'x' AS text, '00000000-0000-0000-0000-000000000001'::UUID AS uuid, {'a': 1, 'b': [1::DECIMAL(19, 2)]} AS struct, {'a': [1::DECIMAL(19, 2)]} AS nothing, map {'a': 1::DECIMAL(19, 2)} AS map, 1::DECIMAL(18, 2) AS small";
+    let columns = "[1::DECIMAL(19, 2)] AS large, 'x' AS text, {'a': 1, 'b': [1::DECIMAL(19, 2)]} AS struct, {'a': [1::DECIMAL(19, 2)]} AS nothing, map {'a': 1::DECIMAL(19, 2)} AS map, 1::DECIMAL(18, 2) AS small";
     duckdb(&format!("COPY (SELECT {columns}) TO '{}' (FORMAT parquet);\n", file.display()));
     let mut engine = engine();
     engine.add("t", engine.open(&[&file]).unwrap());
     let error = |column: &str| engine.query(&format!("SELECT {column} FROM t GROUP BY {column}")).unwrap_err().to_string();
     assert_eq!(error("large"), "not supported: column `large`, which has decimals with more than 18 digits in lists");
-    assert_eq!(error("uuid"), "not supported: column `uuid`, whose type can't be read yet");
     // One of its fields works.
     assert_eq!(error("struct"), "not supported: a struct with the field `b`, which has decimals with more than 18 digits in lists");
     assert_eq!(error("struct.b"), "not supported: the field `b`, which has decimals with more than 18 digits in lists");
@@ -172,6 +171,49 @@ fn columns_that_cannot_be_read() {
     assert_eq!(rows(&engine.query("SELECT struct.a FROM t GROUP BY struct.a").unwrap()), [[Some(1)]]);
     assert_eq!(error("map"), "not supported: column `map`, which has decimals with more than 18 digits in lists");
     assert_eq!(engine.query("SELECT small FROM t GROUP BY small").unwrap().rows.len(), 1);
+}
+
+/// UUIDs are texts for us. In files, they are 16 bytes, so everything that compares constants with what's in there has to change them first.
+#[test]
+fn uuids() {
+    let directory = Directory::new("parquet-test-uuids");
+    let root = directory.0.display().to_string();
+    let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_uuids.py");
+    assert!(Command::new("uv").args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python"]).arg(python).arg(&directory.0).status().unwrap().success());
+    duckdb(&format!("COPY (FROM '{root}/default.parquet') TO '{root}/duckdb.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048); COPY (FROM '{root}/default.parquet') TO '{root}/duckdb_v2.parquet' (FORMAT parquet, PARQUET_VERSION v2)"));
+    let constants = expected("", &[format!("SELECT u::VARCHAR, s.u::VARCHAR FROM '{root}/default.parquet' WHERE id = 12345")]);
+    let [one, other] = [0, 1].map(|column| if let Some(Cell::Text(text)) = &constants[0][0][column] { text.clone() } else { panic!("there's one") });
+    let queries: Vec<String> = [
+        "SELECT * FROM t", "SELECT id FROM t WHERE u = 'ONE'", "SELECT id, su FROM t WHERE su = 'OTHER' OR u = 'ONE'", "SELECT id FROM t WHERE u IN ('ONE', 'OTHER', 'x')", "SELECT id FROM t WHERE upper(u) = upper('ONE')",
+        "SELECT count(*) FROM t WHERE u = upper('ONE')", "SELECT count(*) FROM t WHERE u = 'ONE '", "SELECT count(*), min(sorted), max(sorted) FROM t WHERE sorted > 'c'", "SELECT count(*), max(id) FROM t WHERE sorted BETWEEN '1' AND '12'",
+        "SELECT count(*) FROM t WHERE sorted < 'ONE'", "SELECT id FROM t WHERE sorted = 'OTHER'", "SELECT few, count(*), min(u) FROM t GROUP BY few", "SELECT count(u), min(u), max(u), count(DISTINCT u) FROM t", "SELECT id, u FROM t ORDER BY u LIMIT 20",
+        "SELECT id, u FROM t ORDER BY u DESC NULLS LAST LIMIT 20", "SELECT count(*) FROM t WHERE few = (SELECT few FROM t WHERE id = 7)", "SELECT a.id, b.id FROM t a JOIN t b ON a.u = b.su WHERE a.id < 100", "SELECT id, length(u), substring(u, 1, 8) FROM t WHERE u LIKE 'ab%'",
+        "SELECT count(*) FROM t WHERE l[1] = 'ONE'", "SELECT count(*) FROM t WHERE u IS NULL", "SELECT count(*) FROM t WHERE len(l) = 3 AND l[3] > '8'",
+    ].iter().map(|sql| sql.replace("ONE", &one).replace("OTHER", &other)).collect();
+    let with_table = |sql: &str, file: &str, text: &str| format!("WITH t AS (SELECT id, u{text} AS u, sorted{text} AS sorted, few{text} AS few, s.u{text} AS su, l{} AS l FROM '{root}/{file}.parquet') {sql}", if text.is_empty() { "" } else { "::VARCHAR[]" });
+    let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default", "::VARCHAR")).collect::<Vec<_>>());
+    for file in ["default", "index", "split", "delta", "nothing_known", "duckdb", "duckdb_v2"] {
+        for always in [false, true] {
+            let engine = Engine::new(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
+            for (sql, expected) in queries.iter().zip(&of_duckdb) {
+                check_any_order(&format!("{file}: {sql}"), &engine.query(&with_table(sql, file, "")).unwrap(), expected);
+            }
+        }
+    }
+    let notes = |file: &str, condition: &str| {
+        let result = Engine::new(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/{file}.parquet' WHERE {condition}")).unwrap();
+        (rows(&result).len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
+    };
+    let (count, record) = notes("index", &format!("u = '{one}'"));
+    assert!(count == 1 && record.contains("Bloom filters ruled out 2 of 3 row groups"), "{record}");
+    // The smallest and largest ones in the footer leave a single row group, and those of the page index most of its rows.
+    let (count, record) = notes("index", &format!("sorted = '{one}'"));
+    assert!(count == 1 && record.contains("1 of 3 row groups") && record.contains("page index"), "{record}");
+    // DuckDB writes Bloom filters for columns with a dictionary.
+    let smallest = &expected("", &[format!("SELECT min(few)::VARCHAR FROM '{root}/default.parquet'")])[0][0][0];
+    let Some(Cell::Text(smallest)) = smallest else { panic!("there's one") };
+    let (count, record) = notes("duckdb", &format!("few = '{}ffff-ffffffffffff'", &smallest[..19]));
+    assert!(count == 0 && record.contains("ruled out"), "{record}");
 }
 
 /// What the footer proves about the values has to hold for all row groups, not only the first ones.

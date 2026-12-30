@@ -56,10 +56,10 @@ pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, 
 pub use pipeline::{
     Best, BestFirst, BestText, Check, Code, ColumnSource, EachValue, ExtremeOfColumn, Field, FieldType, FirstGroups, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, LeftOfGroup, ListItem, Made, MadeOf, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeEnd, ReduceList, RangeFilter, RowFilter, RowValue, RowsToSort, RunningGroups, Scan, SecondEnd, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, has_only_digits, merge_spreads, multiplied, products_of,
+    Pipelines, RangeEnd, ReduceList, RangeFilter, RowFilter, RowValue, RowsToSort, RunningGroups, Sample, Scan, SecondEnd, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, has_only_digits, merge_spreads, multiplied, products_of,
 };
 pub use plan::{
-    Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Each, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Rank, Reduce, Schema, SmallInt, SortKey, Spread, StructFields, TextCondition, TextKeyCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
+    Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Each, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Precision, Rank, Reduce, Schema, SmallInt, SortKey, Spread, StructFields, TextCondition, TextKeyCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,
     conversion_can_fail, converted, float_order, from_float_order,
 };
 pub use print::{NumberForm, grouped, parts_of_interval, printed, unsigned, write_interval, write_value};
@@ -71,7 +71,7 @@ pub use snappy::{
     CompressFn, CompressorState, FIRST_CHUNK, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables, snappy_compressor,
 };
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
-pub use text::{intervals, json as json_values, list as lists, moments};
+pub use text::{intervals, json as json_values, list as lists, moments, uuid};
 pub use text::{
     TextForms, TextNumbers, start_of,
     CalculatedLike, CalculatedRegex, Case, CompareFn, ConstantText, CsvField, DigestKind, Encoding, End, Interpreter, JsonFunction, JsonRecord, ListFunction, MISSING, MomentFormat, NO_MATCH, NumberFormat, Pad, Pattern, Nulls, Regex, RegexBuffers, Replace, RowFn, RowFunction, SEPARATOR, SHORT_TEXT, Substring, TEXT_SLACK, Text, TextFn, TextGroupState, TextGroups, TextGroupsFn, TextFunction, TextList, TextRange, TextVars, TextWork,

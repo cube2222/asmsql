@@ -115,6 +115,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
   - `listagg(a)` has nothing between the values, as in Oracle, Snowflake and Redshift. DuckDB has a comma.
   - `date_format` takes MySQL's formats. Those of Spark, such as `yyyy-MM`, are an error.
 - **A view that's called `"orders.parquet"` comes before a file with this name, also without quotes.** In DuckDB, `FROM orders.parquet` is the file then, and `FROM 'orders.parquet'` the view.
+- **`SUMMARIZE` is approximate for large tables,** as in DuckDB: the number of different values, with a usual error of 0.81%, and the quantiles, which come from a random sample. So these can change a bit from run to run.
+- **`approx_quantile` without groups comes from a random sample from 134M rows on.** You had seen that it's always exact. That's still about as fast, but all values take 1 GB by then.
+- **`USING SAMPLE 10%` takes each row with a chance of 10%.** DuckDB takes or leaves 2,048 rows at once, so from a small table, you get all rows or none.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
 - **Rows of many files on S3 come in the order in which the files arrive,** so without an `ORDER BY`, it can change from run to run. Before, it was the order of the names, but that was never promised.
 - **If the first file has a `SMALLINT` and a later one an `INTEGER`,** the column is a `SMALLINT`, and larger values are an error, as in DuckDB. Before, it became an `INTEGER`.
@@ -123,6 +126,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **What comes out of a pipe or `/dev/stdin` is read into memory as a whole,** so that a query can use it twice. More than the memory limit of a query is an error.
 - **With `union_by_name`, types that have nothing in common become text,** such as a number and a date. DuckDB picks one of them, and then fails at the first value that doesn't fit.
 - **With `union_by_name`, `BIGINT` and `DECIMAL(10, 2)` become `DECIMAL(18, 2)`,** so an integer with more than 16 digits is an error there. In DuckDB, it's `DECIMAL(21, 2)`.
+- **UUIDs in Parquet files are texts with small letters,** because there's no type for them. So `id = 'ABCD...'` with capital letters finds nothing, and in DuckDB and PostgreSQL it does.
 
 ## Waiting for Kuba
 

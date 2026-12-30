@@ -699,9 +699,15 @@ pub fn between_rounded(lower: Expr, upper: Expr, distance: Expr) -> Expr {
         // Floats have all of these numbers exactly, so it's the same as casting the result.
         return between(left, right, distance).convert(Type::Int64).cast(ty);
     }
-    let whole = Expr::arithmetic(Arithmetic::Subtract, right, left.clone(), Type::Int64);
-    let part = Expr::float_arithmetic(Arithmetic::Multiply, whole.convert(Type::Float64), distance).convert(Type::Int64);
-    Expr::arithmetic(Arithmetic::Add, left, part, Type::Int64).cast(ty)
+    let whole = |op: Arithmetic, left: Expr, right: Expr| Expr::arithmetic(op, left, right, Type::Int64);
+    let part = |of: Expr| Expr::float_arithmetic(Arithmetic::Multiply, of.convert(Type::Float64), distance.clone()).convert(Type::Int64);
+    let near = whole(Arithmetic::Add, left.clone(), part(whole(Arithmetic::Subtract, right.clone(), left.clone())));
+    // Between numbers that are so far apart that their distance may not fit, the last digits don't matter.
+    let half = |value: Expr| whole(Arithmetic::Floor, value, Expr::constant(2, Type::Int64));
+    let half_way = whole(Arithmetic::Subtract, half(right), half(left.clone()));
+    let far = [(); 2].into_iter().fold(left, |sum, _| whole(Arithmetic::Add, sum, part(half_way.clone())));
+    let is_near = Expr::compare(Comparison::Lt, half_way, Expr::constant(1 << 61, Type::Int64));
+    Expr::case(is_near, near, far).cast(ty)
 }
 
 // ---- Dates and timestamps ----

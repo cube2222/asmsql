@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
 use super::{Ending, Query, Table, groups::text_and_present, order::Packing, output::{self, Complete}, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, Expr, ExtremeOfColumn, Facts, Input, Layout, OverTable, SortKey, Step, TextFunction, Totals, Type, Value, products_of, GroupHashing};
+use crate::{Aggregate, Arithmetic, Bounds, Expr, ExtremeOfColumn, Facts, Input, Layout, OverTable, Sample, SortKey, Step, TextFunction, Totals, Type, Value, products_of, GroupHashing};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -14,6 +14,7 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let (mut loops, mut room): (Vec<Vec<&Kept>>, usize) = (vec![], 0);
     let (texts, numbers): (Vec<&Kept>, Vec<&Kept>) = stored.states.iter().partition(|kept| matches!(kept.state, State::ExtremeText { .. }));
     let (sketches, numbers): (Vec<&Kept>, Vec<&Kept>) = numbers.into_iter().partition(|kept| matches!(kept.state, State::Sketch(_)));
+    let (samples, numbers): (Vec<&Kept>, Vec<&Kept>) = numbers.into_iter().partition(|kept| matches!(kept.state, State::Sample { .. }));
     for kept in numbers {
         if room < kept.fields.len() {
             loops.push(vec![]);
@@ -25,12 +26,13 @@ pub fn build(query: &Query, ending: &Ending, table: &mut Table) -> Totals {
     let aggregates: Vec<OverTable> = loops.iter().map(|states| table.over_table(&Layout::default(), |table| vec![aggregate(table, states)])).collect();
     let texts = (!texts.is_empty()).then(|| extreme_texts(table, &stored.layout, &texts));
     let sketches: Vec<OverTable> = sketches.into_iter().map(|kept| sketch(table, &stored.layout, kept)).collect();
+    let samples: Vec<Sample> = samples.into_iter().map(|kept| sample(table, kept)).collect();
     let passed = stored.fields(&State::Rows).filter(|_| !table.filter.is_empty()).map(|fields| fields.start);
     let halves = stored.states.iter().filter(|kept| matches!(kept.state, State::Halves(_))).map(|kept| [kept.fields.start, kept.fields.start + 1]).collect();
-    let can_fail = table.can_fail() || table.filter_can_fail() || aggregates.iter().chain(&texts).chain(&sketches).any(|pipeline| pipeline.all.can_fail());
+    let can_fail = table.can_fail() || table.filter_can_fail() || aggregates.iter().chain(&texts).chain(&sketches).chain(samples.iter().map(|sample| &sample.values)).any(|pipeline| pipeline.all.can_fail());
     let extremes = if can_fail { None } else { extremes(query, &facts, &stored) };
     let (rows, group_table, output) = output::of_groups(Complete { query, facts: &facts, stored: &stored, view: None, first: None }, ending);
-    Totals { aggregates, texts, sketches, passed, halves, extremes: extremes.unwrap_or_default(), rows, table: group_table, output }
+    Totals { aggregates, texts, sketches, samples, passed, halves, extremes: extremes.unwrap_or_default(), rows, table: group_table, output }
 }
 
 /// If the query is only about these. `None` if there's anything else.
@@ -101,6 +103,22 @@ fn sketch(table: &mut Table, layout: &Layout, Kept { state, fields, .. }: &Kept)
     })
 }
 
+/// Writes down the values of some rows, whose numbers the runtime chooses.
+fn sample(table: &mut Table, Kept { state, fields, .. }: &Kept) -> Sample {
+    let State::Sample { of, ranks } = state else { unreachable!("it's about these") };
+    let values = table.over_table(&Layout::default(), |table| {
+        let mut steps = Steps::default();
+        table.filter(&mut steps);
+        if table.bounds(of).nullable {
+            steps.keep(&of.clone().is_present(), &mut |steps, input| table.passing_input(steps, input));
+        }
+        let value = table.expression(&mut steps, of);
+        steps.push(Step::Output { cells: vec![value] });
+        vec![steps.build(Input::Buffer { filtered: true })]
+    });
+    Sample { values, field: fields.start, ranks: ranks.clone() }
+}
+
 /// The loop that calculates some of the states.
 fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
     let mut steps = Steps::default();
@@ -159,7 +177,7 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 let start = Extreme::new(table.bounds(expr), *largest).start;
                 steps.push(Step::Extreme { value, slot, start, largest: *largest });
             }
-            State::ExtremeText { .. } | State::Sketch(_) => unreachable!("these have loops of their own"),
+            State::ExtremeText { .. } | State::Sketch(_) | State::Sample { .. } => unreachable!("these have loops of their own"),
             State::Texts { .. } | State::Best(_) => unreachable!("queries with these have groups"),
         }
     }

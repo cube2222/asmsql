@@ -222,6 +222,19 @@ In ClickBench, with 10M rows, Q18 went from 150 to 17 ms of CPU time, and from 3
 - **Each group leaves a single row,** with the values at all places. It was one or two for a median before, which took as long.
 - **Fractions are exact.** With floats, 7% of 100 values are 7.000000000000001, so PostgreSQL returns the 8th one.
 
+### Summaries of a table
+
+`SUMMARIZE` asks for the smallest and largest value, the number of different values, the average, the spread and three quantiles of every column. As exact aggregates, these took 2.2 s of CPU time and 2.7 GB for the 16 columns of `lineitem`, because each column needs groups of its own. So counts always come from a sketch there, and quantiles from a random sample. Both have a fixed size, and nothing needs groups. On a Graviton5 with 8 cores, with debug builds and next to other jobs (2026-12-30):
+
+| | DuckDB, CPU time | Ours | DuckDB, elapsed | Ours |
+|---|---|---|---|---|
+| `lineitem`, 6M rows, 16 columns | 10.6 s | 0.6 s | 2.2 s | 0.18 s |
+| ClickBench, 1M rows, 105 columns | 9.5 s | 1.2 s | 5.3 s | 0.42 s |
+
+- **Each thread keeps between 8,192 and 131,072 values of a column.** Once there are more, it throws half of them away by chance, and only takes half of the rows from then on. So a large table hardly takes longer than the aggregates that need every row. ([code](../../crates/runtime/src/quantiles.rs))
+- **We take more memory for the second one,** 1.1 GB instead of 0.3, mostly for the pages of 105 columns that are read at the same time.
+- **`approx_quantile` on its own stays exact up to 134M rows,** because that's as fast as a sample.
+
 ## Window functions
 
 ### What queries use

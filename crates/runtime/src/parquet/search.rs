@@ -18,7 +18,7 @@ use crate::{
     parquet::thrift::{Field, Reader},
     storage::Storage,
 };
-use compiler::{Comparison, Conversion, Scan, TimeUnit};
+use compiler::{Comparison, Conversion, Scan, TimeUnit, uuid};
 use std::{
     ops::Range,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -97,7 +97,7 @@ impl Searches {
         let numbers = of_equal.chain(of_numbers).filter(|(_, numbers)| numbers.len() <= MOST_VALUES);
         let numbers = numbers.filter_map(|(column, numbers)| Search::new(table, column, |ty, physical, conversion| Values::of_numbers(numbers, ty, physical, conversion)));
         let texts = scan.text_key_conditions.iter().filter(|condition| condition.texts.len() <= MOST_VALUES);
-        let texts = texts.filter_map(|condition| Search::new(table, condition.column, |ty, physical, _| Values::of_texts(&condition.texts, ty, physical)));
+        let texts = texts.filter_map(|condition| Search::new(table, condition.column, |ty, physical, conversion| Values::of_texts(&condition.texts, ty, physical, conversion)));
         let all: Vec<Search> = numbers.chain(texts).collect();
         (!all.is_empty() && (options.filters || options.dictionaries)).then(|| Searches { all, options, filters: Success::default(), dictionaries: Success::default() })
     }
@@ -183,7 +183,13 @@ impl Values {
         Values { values, hashes }
     }
 
-    fn of_texts(texts: &[Arc<[u8]>], ty: Type, physical: Physical) -> Option<Values> {
+    fn of_texts(texts: &[Arc<[u8]>], ty: Type, physical: Physical, conversion: Option<Conversion>) -> Option<Values> {
+        if conversion == Some(Conversion::Uuid) {
+            // None of them is equal to a text that looks different.
+            let mut all: Vec<Vec<u8>> = texts.iter().filter_map(|text| Some(uuid::from_text(text)?.to_vec())).collect();
+            all.sort_unstable();
+            return Some(Values::new(Wanted::Bytes(all)));
+        }
         // Others look different in memory.
         let is_same = matches!(ty, Type::Text | Type::Json) && physical == Physical::Bytes;
         is_same.then(|| Values::new(Wanted::Bytes(texts.iter().map(|text| text.to_vec()).collect())))
@@ -200,7 +206,7 @@ impl Values {
             Some(Conversion::Time(TimeUnit::Milliseconds)) => (number % 1000 == 0).then_some(number / 1000),
             Some(Conversion::Unsigned32) => u32::try_from(number).ok().map(|number| number as i32 as i64),
             Some(Conversion::Unsigned64) => Some(number ^ i64::MIN),
-            Some(Conversion::Time(TimeUnit::Julian)) => unreachable!("they have another physical type"),
+            Some(Conversion::Time(TimeUnit::Julian) | Conversion::Uuid) => unreachable!("they have another physical type"),
         };
         match physical {
             Physical::Int32 => {

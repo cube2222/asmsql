@@ -11,8 +11,8 @@
 //!
 //! With a list of fractions, the result is a list as well.
 
-use super::{expression::{Scope, distinct_and_order, exact, expression, only_if, passes}, intervals, lists, sort_key, structs::Parts, types, unsupported};
-use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Rank, Result, SortKey, Type};
+use super::{expression::{Scope, distinct_and_order, exact, expression, only_if, passes}, intervals, lists, sort_key, structs::Parts, summary, types, unsupported};
+use crate::{Aggregate, Bounds, Expr, ExprKind, Fraction, Precision, Rank, Result, SortKey, Type};
 use sqlparser::ast::{self, FunctionArg, FunctionArgExpr};
 
 /// Which value it is.
@@ -24,6 +24,8 @@ pub enum Which {
     Continuous,
     /// The same, but of the same type as the values.
     Approximate,
+    /// The same, but a sample of the values is enough, see [`summary`].
+    Rough,
     /// Its fraction is a half.
     Median { is_approximate: bool },
     MostOften,
@@ -36,6 +38,7 @@ impl Which {
             "percentile_disc" | "quantile_disc" | "quantile" => Which::Discrete,
             "percentile_cont" | "quantile_cont" => Which::Continuous,
             "approx_quantile" | "approx_percentile" | "approx_percentile_cont" => Which::Approximate,
+            summary::ROUGH_QUANTILE => Which::Rough,
             "median" => Which::Median { is_approximate: false },
             "approx_median" => Which::Median { is_approximate: true },
             "mode" => Which::MostOften,
@@ -118,7 +121,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     } else {
         (value.without_small(), Parts::Itself)
     };
-    let is_rounded = matches!(which, Which::Approximate | Which::Median { is_approximate: true });
+    let is_rounded = matches!(which, Which::Approximate | Which::Rough | Which::Median { is_approximate: true });
     // Something between two values is a float, and that doesn't fail for numbers from 2^63 on. If it's approximate, it's one of the values.
     let is_unsigned = value.ty == Type::UInt64;
     let value = if is_unsigned && !is_rounded && !matches!(which, Which::Discrete | Which::MostOften) { types::converted_float(value, Type::Float64) } else { value };
@@ -140,7 +143,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         (Which::MostOften, []) if !is_distinct => {
             return Ok((vec![Aggregate::MostOften { of: value, largest: descending }], Quantiles { from: vec![From::Itself], is_list: false, parts: parts_of_value }));
         }
-        (Which::Discrete | Which::Continuous | Which::Approximate, [of]) => match without_parentheses(of) {
+        (Which::Discrete | Which::Continuous | Which::Approximate | Which::Rough, [of]) => match without_parentheses(of) {
             ast::Expr::Array(ast::Array { elem, .. }) => (elem.iter().map(|of| fraction(expr, of, scope)).collect::<Result<_>>()?, true),
             of => (vec![fraction(expr, of, scope)?], false),
         },
@@ -161,7 +164,8 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         } else {
             (vec![Rank::Below(ascending), Rank::Above(ascending), Rank::Between(ascending)], if is_rounded { From::Rounded } else { From::Between })
         };
-        let aggregate = |rank| Aggregate::Ranked { of: value.clone(), rank };
+        let precision = if which == Which::Rough { Precision::Rough } else if is_rounded && !is_distinct { Precision::Approximate } else { Precision::Exact };
+        let aggregate = |rank| Aggregate::Ranked { of: value.clone(), rank, precision };
         parts.extend(ranks.into_iter().map(|rank| if is_distinct { Aggregate::Distinct(Box::new(aggregate(rank))) } else { aggregate(rank) }));
         from.push(how);
     }

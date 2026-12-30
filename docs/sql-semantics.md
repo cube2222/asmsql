@@ -105,9 +105,11 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `mode`, two values that come equally often | The first one in its order | Any, without an order | - | Any. Today, it's the first one in its order, but that's no promise |
 | `corr`, if one side is always the same | Null | `NaN` | Null | Null |
 | `regr_r2`, if only `y` is always the same | 1 | 1 | Null | 1 |
-| `approx_quantile` | - | Approximate | Approximate, with another name | Exact |
+| `approx_quantile` | - | Approximate | Approximate, with another name | Exact with groups, or below 134M rows. Otherwise, it's from a random sample of at least 64,000 values |
 | `approx_count_distinct` | - | Approximate | Approximate, with another name | Exact with groups, or below 8M rows. Otherwise, the usual error is 0.81% |
 | `0x1F`, `0b101` | 31, 5 | 0, with the names `x1F` and `b101` | `1f`, 0 | 31, 5 |
+| `max(x, 3)`, `min(x, 3)`, `arg_max(a, x, 3)` and `arg_min(a, x, 3)` | Error | A list of the best values | Error | Like DuckDB |
+| `array_agg(x ORDER BY y LIMIT 3)`, from BigQuery | Error | Error | Error | The first three |
 | `true = 1` | Error | Works | Error | Error |
 | `sum` of true and false | Error | Counts what's true | Error | Counts what's true |
 
@@ -634,6 +636,8 @@ PostgreSQL has none. DataFusion can parse them, but not run them. We return the 
 | `uuid()` | - | Works | Works | Works, as text |
 | `uuidv7()` | Works | Works | - | Error |
 
+**UUIDs in Parquet files** are texts for us as well, always with small letters. So a comparison with a constant in capital letters finds nothing, while DuckDB and PostgreSQL have a type for them where that's the same UUID.
+
 - **There's no generator with a state.** A number is [calculated from the row](../crates/compiler/src/front_end/random.rs), the call and a seed for the statement. So nothing depends on which thread gets to a row first. That's only certain for rows of tables, though, and for joins and groups of these. The rows of something like `EXCEPT ALL` are numbered as they come.
 - `setseed` also counts for the other calls in its own statement, and for all statements after it.
 
@@ -646,9 +650,22 @@ PostgreSQL has none. DataFusion can parse them, but not run them. We return the 
 | `t TABLESAMPLE 10%`, `(10 PERCENT)`, `BERNOULLI (10%)` | Error | 10% | Error, or all rows | 10% |
 | `t TABLESAMPLE 10`, `(10 ROWS)`, `RESERVOIR (10)` | Error | 10 rows | Error, or all rows | 10 rows |
 | `REPEATABLE (42)` | Works | Works | Ignored | Works |
-| `FROM t USING SAMPLE 10%` | - | Works | - | Error |
+| `FROM t USING SAMPLE 10%` | - | Often all rows or none, if there are few | - | 10% of the rows |
+| `FROM t WHERE x = 3 USING SAMPLE 100` | - | A sample of 100 rows comes before `WHERE` | - | Like DuckDB |
+| `FROM a JOIN b ... USING SAMPLE 100` | - | Works | - | Error, unless it's a percentage |
 
 - **A number after `BERNOULLI` or `SYSTEM` is a percentage,** as in standard SQL. Both look at each row on its own.
+
+## Summaries
+
+`SUMMARIZE t`, `SUMMARIZE 'file.csv'` and `SUMMARIZE SELECT ...` return a row about each column, as in DuckDB. The others don't have it. In ours, it takes [a tenth of the CPU time](research/20261228-grouping-and-sorting.md#summaries-of-a-table).
+
+| | DuckDB | Ours |
+|---|---|---|
+| Names and types of the result | | The same |
+| `approx_unique` | Approximate, also for a few rows | Exact for up to 4,096 different values. Otherwise, the usual error is 0.81% |
+| `q25`, `q50` and `q75` | Approximate | Exact for up to 8,192 values, often more. Otherwise, they're from a random sample |
+| `SUMMARIZE t LIMIT 100`, `SUMMARIZE t WHERE x > 5` | Error | About these rows |
 
 ## Several statements, views and files
 

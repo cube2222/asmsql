@@ -396,14 +396,14 @@ impl Joins {
 
     /// The scan can skip rows whose key is smaller or larger than all of another table, going by what's known about whole tables.
     fn know_ranges(&self, scan: &mut Table, table: usize) {
-        for key in self.keys.iter().filter(|key| key.of.contains_key(&table)) {
+        for (number, key) in self.keys.iter().enumerate().filter(|(_, key)| key.of.contains_key(&table)) {
             let value = &key.of[&table];
             // Some files don't mention NaN in their statistics.
             if value.ty.is_text() || key.of.values().any(|value| matches!(value.kind, ExprKind::FloatOrder(_))) {
                 continue;
             }
             let bounds = |table: &usize| key.of[table].bounds(&|column| self.tables[*table].facts.of(column));
-            let (own, others) = (bounds(&table), key.of.keys().filter(|other| self.can_filter(**other, table)).map(bounds));
+            let (own, others) = (bounds(&table), key.of.keys().filter(|other| self.can_filter(**other, table, number)).map(bounds));
             let (min, max) = others.fold((own.min, own.max), |(min, max), other| (min.max(other.min), max.min(other.max)));
             if min > own.min || max < own.max {
                 let compare = |op, limit: i64| Expr::compare(op, value.clone(), Expr::constant(limit, value.ty));

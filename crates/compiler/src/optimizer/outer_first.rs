@@ -10,7 +10,7 @@
 //! Whether that pays off is only known once the first join has run. So it's only tried if it's far less work than the subqueries, and it stops if it returns too
 //! many rows. Then everything runs as before.
 
-use super::{Planner, SubqueryFilters, duplicates::Groups, narrow::FEW};
+use super::{Planner, SubqueryFilters, duplicates::Groups, narrow::{FEW, Narrowing}};
 use crate::{Aggregate, Bounds, Column, Expr, Facts, JoinInput, JoinTree, Origin, Plan, Query, Type, plan::{Numbering, conditions_of}};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -63,8 +63,13 @@ impl Planner<'_> {
         if core_tables.iter().any(|table| matches!(tables[*table].0, Origin::Table(source) if self.sources[*source].is_slow)) {
             return false;
         }
-        // Only those count that it could filter.
-        let filtered = subqueries.iter().filter(|subquery| core_tables.iter().any(|table| connections.can_narrow(*table, **subquery)));
+        // Only those count that it could filter. Not if they are made from the rows of that table, because then they only have what's needed.
+        let is_in_vain = |narrowing: &Narrowing| match (tables[narrowing.table].0, tables[narrowing.subquery].0) {
+            (Origin::Stored(part), Origin::Query(query)) => narrowing.keys.iter().all(|(outer, own)| self.is_made_from(*query, own, *part, outer, &mut HashSet::new())),
+            _ => false,
+        };
+        let narrowings: Vec<Narrowing> = connections.narrowings(&|table| subqueries.contains(&table)).into_iter().filter(|narrowing| core_tables.contains(&narrowing.table) && !is_in_vain(narrowing)).collect();
+        let filtered = subqueries.iter().filter(|subquery| narrowings.iter().any(|narrowing| narrowing.subquery == **subquery));
         let filtered: Vec<Work> = filtered.filter_map(|subquery| if let Origin::Query(query) = tables[*subquery].0 { Some(self.work_of(*query)) } else { None }).collect();
         let own = core_tables.iter().map(|table| self.rows_of(tables[*table].0, tables[*table].1)).sum::<usize>();
         let others = filtered.iter().map(|work| work.rows.saturating_mul(work.each)).sum::<usize>();
@@ -91,7 +96,7 @@ impl Planner<'_> {
 
     /// The tables around the subqueries of a query, if they should run first.
     pub(super) fn outer_first(&self, number: usize) -> Option<usize> {
-        self.program.queries[number].plan.queries().into_iter().find(|inner| self.states[*inner].most.is_some())
+        self.program.queries[number].plan.queries().into_iter().find(|inner| self.states[*inner].most.is_some() && self.states[*inner].groups_for.is_none())
     }
 
     /// For choosing what runs first: about how many rows a query may have to look at. Those that have filters often have few rows, or even none, and then others may

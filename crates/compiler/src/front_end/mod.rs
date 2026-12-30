@@ -56,7 +56,7 @@ mod template;
 mod texts;
 mod ties;
 mod tries;
-mod types;
+pub(crate) mod types;
 mod unnest;
 mod unsigned;
 mod values;

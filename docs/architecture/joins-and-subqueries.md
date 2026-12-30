@@ -39,6 +39,10 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 - **The right one:** the left one looks up its rows, and keeps those with a match, without one, or all.
 - **The left one:** the right one isn't stored, but marks the rows that it finds. Then the stored rows are read again. For outer joins, the right side can also come last, followed by the rows without a match.
 
+**In a chain of outer joins, few rows stay few.** In `few LEFT JOIN a ON a.k = few.k LEFT JOIN b ON b.k = a.j`, `few` filters `a`, and what's left of `a` filters `b`. A row without one of `a` has none of `b` either, so all others are never needed. The same goes if `b` is a subquery with groups: these are only made for what's left of `a`.
+
+**What a condition asks about the right side of an outer join is looked up before it,** as in `a LEFT JOIN b ON a.k = b.k WHERE b.x IN (SELECT y FROM c) OR b.x IS NULL`. That's one more column of `b`. After the join, all of its rows would have to be stored for that. And as null is as good as false in a condition, nobody has to find out which of both `IN` is. ([`joins/marks.rs`](../../crates/compiler/src/optimizer/joins/marks.rs))
+
 **`ASOF JOIN`** is a link where each row only gets its best match, such as the latest price before a trade. The rows of the right side that have the same key are sorted by time while they are stored, and a lookup finds the right one of them. From then on, it's like a key that nothing else has. ([`joins/best.rs`](../../crates/runtime/src/joins/best.rs))
 
 - **Rows are stored in the order of the table,** also within each key. So sorting them often only takes a look at whether they are in order.
@@ -58,6 +62,28 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 - **That works for `count`,** and for `sum` and `avg` of whole numbers and decimals. If there's only one inequality, as in running totals, nothing has to be subtracted, so all aggregates are possible.
 - **If the numbers are evenly spaced,** as in a calendar, the place of a minute is calculated, and not searched for.
 - **If a group is also about the sessions,** as in `GROUP BY s.country, m.minute`, all countries are looked for first, if a sample of the sessions says that they are long enough. Then each group is a row of a table with every minute for each country. ([`combined.rs`](../../crates/compiler/src/optimizer/combined.rs))
+
+## Grouping before the joins
+
+```sql
+SELECT s_nationkey, count(*), sum(s_acctbal), avg(c_acctbal) FROM supplier JOIN customer ON c_nationkey = s_nationkey GROUP BY s_nationkey
+```
+
+Each of the 10,000 suppliers has about 6,000 customers in its nation, so that's 60 million pairs. They are never made:
+
+```
+supplier: group by s_nationkey → 25 rows, with a count and the sum of s_acctbal
+customer: look up c_nationkey  → 150,000 rows → groups, where c_acctbal is multiplied with that count
+```
+
+- **It's decided right before a query runs,** when the size of each table is known. All [sets of tables](../../crates/compiler/src/optimizer/group_first.rs) that only share one key with the others are compared: how many pairs that saves, and how many rows have to be grouped for it. Smaller tables with a filter are read before that, because often, few of their rows are left. Here, both sides would save about as much, but there are fewer suppliers. After the groups have run, the same is tried again with what's left. So with three tables that share a key, two of them are grouped.
+- **The keys are everything that the others need of these tables,** such as other keys of the query, or something that's calculated for a condition about both sides.
+- **A count says how many rows a group stands for.** `count` and `sum` are multiplied with that, and an average is a sum divided by a count. Products and sums are taken apart, so `sum(a.x * b.y)` is `sum(sum(a.x) * b.y)`, and `sum(coalesce(a.x, 0) + coalesce(b.y, 0))` is one sum for each. For `min`, `max`, `count(DISTINCT x)` and `DISTINCT`, it makes no difference how often a row comes. Medians, variances and lists need all rows, so with these, nothing is grouped.
+- **It also works for either side of an outer join.** Then a missing count stands for one row, the one without a match.
+- **Nobody knows how many different texts there are,** or numbers from a wide range, or how many pairs pass a condition such as `a.x < b.x`. So the join counts its pairs while it runs. Once there are 32 million, and far more than rows, it stops if what's left will take at least 4 times as long as everything so far. Then the query is planned again, with the number of pairs that it would have made, and of different keys in all tables that are stored by then. If it's unknown how many groups there will be, they are an attempt that ends at half as many as there are rows. For example, each ticket may only belong to one customer.
+- **If a value fails in the groups or in what's multiplied, or if they need too much memory,** the query runs again without them. It may be about a row without a match, or a sum that gets smaller again.
+
+**That's not the same as grouping before the lookups,** which a thread can do with the rows of the last table, and which is measured while the query runs. It has the same groups at the end, but doesn't need an own query, and can't help if the other tables are what's repeated.
 
 ## How subqueries run
 
@@ -86,6 +112,7 @@ Those in `FROM` also become tables in the join, or one of their own.
 - **Order of filters and lookups:** measured time per removed row
 - **Bloom filter before a hash table:** share of keys found, then measured time
 - **Grouping before the lookups:** measured time
+- **Grouping some tables before the joins:** exact sizes, and how many pairs there are after the first 32 million
 - **Grouping by a stored row instead of its texts:** number of rows left
 - **Where to search for the best match:** measured time
 - **Reading small tables at once:** their sizes
@@ -135,7 +162,7 @@ Mistakes here silently give wrong results:
 ## Where things are
 
 - `crates/compiler/src/front_end/`: `subqueries.rs`, `numbers.rs`, `level.rs`, `tables.rs`
-- `crates/compiler/src/optimizer/`: `mod.rs`, `narrow.rs`, `outer_first.rs`
+- `crates/compiler/src/optimizer/`: `mod.rs`, `narrow.rs`, `outer_first.rs`, `group_first.rs`
 - `crates/compiler/src/optimizer/joins/`: `split.rs`, `rule.rs`, `progress.rs`
 - `crates/compiler/src/build/`: `joins.rs`, `links.rs`, `across.rs`
 - `crates/compiler/src/finder.rs` and `crates/runtime/src/kernels.rs`: shared kernels

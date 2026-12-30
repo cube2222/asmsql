@@ -186,7 +186,7 @@ impl<'a> Progress<'a> {
     /// Whether a stored table can filter another one.
     pub fn can_filter(&self, table: usize, filter: &Stage) -> bool {
         let is_constant = filter.keys.iter().all(|key| self.joins.keys[*key].is_constant);
-        filter.table != table && !is_constant && filter.keys.is_subset(&self.joins.keys_of(table)) && self.joins.can_filter(filter.table, table)
+        filter.table != table && !is_constant && filter.keys.is_subset(&self.joins.keys_of(table)) && filter.keys.iter().all(|key| self.joins.can_filter(filter.table, table, *key))
     }
 
     /// Whether a table has these keys, or can still get them.

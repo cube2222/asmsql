@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the [gaps around queries](workdocs/query-gaps.md) (step 10). Grouping before joins that multiply rows, and other queries from SQLStorm that need too much memory (step 7). Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13).
+**Running now:** the design for PostgreSQL as an extension (step 14). Why some queries got slower on 32 cores. Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). What it would cost to always use 128 bits for sums of decimals (main agent).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -47,7 +47,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-30, with 1,167 tests, after the fix for texts that came twice. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-30, with 1,208 tests, after grouping before joins and quantiles in sliding frames. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -69,7 +69,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - JSON is done: `unnest` for arrays, paths with wildcards and conditions, making and changing JSON, whole rows, `ARRAY(SELECT ...)`, and what people from PostgreSQL write, such as `jsonb_to_recordset`, `jsonb_set` and `@>`. Left are `json_structure` and `json_tree`. All of it has generated code, except for a few rare cases.
-    - **A second round,** which comes before step 13: `SUMMARIZE`, `max(x, 3)`, `LIKE ANY`, `WITHIN GROUP` and the like, rare aggregates, `median` and `count(DISTINCT x)` over sliding frames, and temporary tables within one call. The list is in [gaps around queries](workdocs/query-gaps.md). (Kuba, 2026-12-30)
+    - A second round is done: `SUMMARIZE`, `USING SAMPLE`, `max(x, 3)`, `LIKE ANY`, `GLOB`, `WITH TIES`, `POSITIONAL JOIN`, `format`, `histogram` and other rare aggregates, `median` and `count(DISTINCT x)` over sliding frames, and temporary tables within one call. (Kuba, 2026-12-30)
 11. **The missing types** are done: unsigned and small integers, large decimals, `STRUCT`, `MAP`, and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. (Kuba) Left are lists of large decimals, sums of lists beyond 64 bits, and rare ones.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. So do 233 more from other areas, also with names from other databases, such as `nvl` and `dateadd`.
@@ -87,15 +87,15 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Read a table only once for several subqueries.
     - gzip as a kernel, and with several threads for one large file. Decompressing is about 70% of the CPU time for CSV files with gzip.
     - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
-    - Count the rows of each side before a join, if only the groups by its key are needed: `SELECT k, count(*) FROM q JOIN q AS r USING (k) GROUP BY k` with 9 different keys has 44 billion pairs. It took over 60 s, and 0.07 in DuckDB. The same goes for sums.
+    - Grouping before joins that multiply rows is done, for `count`, `sum`, `avg` and all aggregates where repeated rows make no difference. How it works is in [joins and subqueries](architecture/joins-and-subqueries.md).
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
     - [Spill to disk](workdocs/spilling.md) behind a flag: groups first, then compression, sorts and joins. Groups are written, and take 1.2 s for 30M of them with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. But `grouping_sets::many_groups` hangs with them, so they aren't in `main` yet: `461373cc`. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
-    1. **[A design for the interface](workdocs/extensions.md)** is written. Kuba sees it before it's built, because others will depend on it. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
-    2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. If the project gets a new name, that's a good time as well.
+    1. **[A design for the interface](workdocs/extensions.md)** is written, and Kuba agreed to it on 2026-12-30. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
+    2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. The program `sqlasm` becomes `asmsql` at the same time, everywhere in the code, the scripts and the docs.
     3. **Move Parquet, CSV and JSON behind the interface.** Today, `Table` in `runtime/src/lib.rs` is an enum that 20 files know about. This has to come after step 12, which changes the same code.
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The rules for it are in the [notes on planning](research/20261228-planning.md#sources-that-arent-files).
     5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba)

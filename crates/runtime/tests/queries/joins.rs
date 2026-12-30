@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{AtOnce, ByRows, Cancel, ComparingPairs, Engine, Error, Filtering, GroupOptions, GroupsFirst, JoinOptions, JoinRule, Joins, KeyFilters, MemoryColumn, MemoryTable, MergeEarly, OptimizerOptions, Options, Stage, Strategy, Tables, Type};
+use runtime::{AtOnce, ByRows, Cancel, ComparingPairs, Engine, Error, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Joins, KeyFilters, ManyPairs, MemoryColumn, MemoryTable, MergeEarly, Optimization, OptimizerOptions, Options, Stage, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -65,8 +65,14 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         engines.push((format!("groups first, which {name}"), Engine::new(Options { threads: 3, joins, groups, ..Default::default() })));
     }
     // All pairs that a condition is about are compared first, but not all engines can store those that match.
-    for (name, most, joins) in [("pairs first", usize::MAX - 1, default.clone()), ("pairs first in random orders", usize::MAX - 1, JoinOptions { rule: random_rule(seed + 80), ..default.clone() }), ("pairs first, mostly in vain", 20, default)] {
+    for (name, most, joins) in [("pairs first", usize::MAX - 1, default.clone()), ("pairs first in random orders", usize::MAX - 1, JoinOptions { rule: random_rule(seed + 80), ..default.clone() }), ("pairs first, mostly in vain", 20, default.clone())] {
         let optimizer = OptimizerOptions { pairs: ComparingPairs::UpTo(most), ..Default::default() };
+        engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
+    }
+    // Tables are grouped before they are joined wherever that's possible. Or joins stop after some pairs, but these are too few to do anything about it.
+    let always = |seed: u64| OptimizerOptions { grouping: GroupingTables::Always(seed), ..Default::default() };
+    let stopping = JoinOptions { many_pairs: ManyPairs { enough: 100, far_more: 0, far_longer: 0.0 }, ..default.clone() };
+    for (name, optimizer, joins) in [("tables grouped first", always(seed), default.clone()), ("tables grouped first, in random orders", always(seed + 1), JoinOptions { rule: random_rule(seed + 90), ..default.clone() }), ("stops after some pairs", OptimizerOptions::default(), stopping)] {
         engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
     }
     random::some_of(seed, engines)
@@ -1139,7 +1145,7 @@ fn few_groups_of_many_pairs() {
     let query = "SELECT g, count(*), sum(x) FROM a JOIN b USING (k) GROUP BY g";
     let run = |merge_early: MergeEarly, query_memory: usize| {
         let groups = GroupOptions { strategy: Strategy::Partition, merge_early, ..Default::default() };
-        let mut engine = Engine::new(Options { threads: 3, groups, query_memory, ..Default::default() });
+        let mut engine = Engine::new(Options { threads: 3, groups, query_memory, optimizer: with_all_pairs(), ..Default::default() });
         let a = vec![("k".into(), numbers(2000, &|i| i % 2)), ("g".into(), numbers(2000, &|i| i))];
         let b = vec![("k".into(), numbers(20_000, &|i| i % 2)), ("x".into(), numbers(20_000, &|i| i * 7919 % 10_007))];
         engine.add("a", MemoryTable::new(a));
@@ -1548,25 +1554,40 @@ fn far_fewer_rows_than_possible() {
 fn billions_of_rows() {
     const ROWS: usize = 66_000;
     let column = |value| MemoryColumn::int32(&[value; ROWS]);
-    let mut engine = Engine::new(Options { threads: 4, ..Default::default() });
     // The sum of the last one, or already of its low halves, doesn't fit in 64 bits.
     let large = (1i64 << 40) - 1;
-    let columns = vec![("k".into(), column(1)), ("v".into(), column(2_000_000_000)), ("w".into(), MemoryColumn::int64(&vec![large; ROWS]))];
-    engine.add("a", MemoryTable::new(columns));
-    engine.add("b", MemoryTable::new(vec![("k".into(), column(1))]));
+    let [grouped, all_pairs] = [OptimizerOptions::default(), with_all_pairs()].map(|optimizer| {
+        let mut engine = Engine::new(Options { threads: 4, optimizer, ..Default::default() });
+        let columns = vec![("k".into(), column(1)), ("v".into(), column(2_000_000_000)), ("w".into(), MemoryColumn::int64(&vec![large; ROWS]))];
+        engine.add("a", MemoryTable::new(columns));
+        engine.add("b", MemoryTable::new(vec![("k".into(), column(1))]));
+        engine
+    });
     let count = (ROWS * ROWS) as i64;
-    let result = engine.query("SELECT count(*), sum(v), avg(w) FROM a JOIN b USING (k)").unwrap();
-    let row: Vec<_> = result.rows.iter().next().unwrap().map(|value| value.unwrap()).collect();
-    assert_eq!(row, [runtime::Value::Integer(count), runtime::Value::Integer(count * 2_000_000_000), runtime::Value::Float64(large as f64)]);
-    // In groups, there's only room for the sums of fewer rows.
-    let error = engine.query("SELECT k, avg(w) FROM a JOIN b USING (k) GROUP BY k").unwrap_err().to_string();
+    let check = |engine: &Engine, sql: &str, expected: &[runtime::Value]| {
+        let result = engine.query(sql).unwrap();
+        assert_eq!(result.rows.iter().next().unwrap().map(|value| value.unwrap()).collect::<Vec<_>>(), expected);
+    };
+    for engine in [&grouped, &all_pairs] {
+        let expected = [runtime::Value::Integer(count), runtime::Value::Integer(count * 2_000_000_000), runtime::Value::Float64(large as f64)];
+        check(engine, "SELECT count(*), sum(v), avg(w) FROM a JOIN b USING (k)", &expected);
+    }
+    // In groups of all pairs, there's only room for the sums of fewer rows.
+    let sql = "SELECT k, avg(w) FROM a JOIN b USING (k) GROUP BY k";
+    check(&grouped, sql, &[runtime::Value::Integer(1), runtime::Value::Float64(large as f64)]);
+    let error = all_pairs.query(sql).unwrap_err().to_string();
     assert_eq!(error, "not supported: this query if there are more than 4294967295 rows after joining");
+}
+
+/// Without groups before the joins, which would do without most of the pairs.
+fn with_all_pairs() -> OptimizerOptions {
+    OptimizerOptions { without: [Optimization::GroupingFirst].into(), ..Default::default() }
 }
 
 /// A single batch has two billion rows, which would take several seconds.
 #[test]
 fn copying_matches_can_stop() {
-    let mut engine = Engine::new(Options { threads: 3, joins: JoinOptions { rule: with_last(0), ..Default::default() }, ..Default::default() });
+    let mut engine = Engine::new(Options { threads: 3, optimizer: with_all_pairs(), joins: JoinOptions { rule: with_last(0), ..Default::default() }, ..Default::default() });
     engine.add("a", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 2000]))]));
     engine.add("b", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 1_000_000])), ("v".into(), MemoryColumn::int32(&[5; 1_000_000]))]));
     let start = Instant::now();

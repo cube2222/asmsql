@@ -65,6 +65,7 @@ Each rule is a function that looks at one query. `rules.rs` has two lists: `UP` 
 | `leaving out joins` | Outer joins that add nothing, or just the key of another one, and `DISTINCT` over different rows |
 | `only looking for first matches` | If duplicates don't matter |
 | `a table between others` | If a subquery is all that connects two tables, see [joins](joins-and-subqueries.md#how-subqueries-run) |
+| `grouping before joins` | Groups tables whose rows would come many times otherwise, see [joins](joins-and-subqueries.md#grouping-before-the-joins). It runs right before a query does, and isn't in these lists |
 | `a table without rows` | Doesn't read what would only be joined with it |
 | `using a single row as constants` | For tables and results with one row |
 | `reading a union in place` | Doesn't store the sides of a `UNION ALL` first |
@@ -94,6 +95,7 @@ Reading a table again [isn't always cheap, or even possible](../clarifications.m
 ## What's decided while the query runs, and from what
 
 - **What's left to do at all:** results without rows, or with a single one
+- **Whether some tables are grouped before a join:** exact numbers of rows, and the pairs that a join has made so far
 - **Whether a table filters a subquery:** its exact number of rows
 - **Whether a result from `WITH` is used again:** the rows and columns that it has
 - **When to stop planning each round of a recursion:** the time for the rounds so far

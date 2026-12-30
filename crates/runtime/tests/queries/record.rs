@@ -83,6 +83,38 @@ fn few_outer_rows_filter_a_subquery() {
     assert_eq!(rows(SubqueryFilters::Adaptive), rows(SubqueryFilters::Never));
 }
 
+/// Each `x` comes 4,000 times in `many`, so that's worth grouping. But not if few rows are left of another table, which is found out first.
+#[test]
+fn tables_are_only_grouped_for_many_rows() {
+    let engine = engine(|_| {});
+    let is_grouped = |tables: &str| {
+        let (parts, others) = parts(&engine, &format!("SELECT a.x, count(*) FROM many AS a JOIN many AS b ON a.x = b.x {tables} GROUP BY a.x"));
+        (others.contains("groups some tables"), parts.len())
+    };
+    assert_eq!(is_grouped(""), (true, 2));
+    assert_eq!(is_grouped("JOIN more ON more.x = a.x WHERE more.k >= 0"), (true, 3));
+    // None of these have a match, or only a few.
+    assert_eq!(is_grouped("JOIN more ON more.x = a.x WHERE more.k % 7 = 9"), (false, 2));
+    assert_eq!(is_grouped("JOIN few ON few.k = a.k"), (false, 1));
+    assert_eq!(is_grouped("WHERE a.k IN (SELECT k FROM few)"), (false, 1));
+}
+
+/// In a chain of outer joins, each table is only needed as far as the one before it has matches there. Otherwise, all four million rows would be stored.
+#[test]
+fn few_rows_filter_everything_to_their_right() {
+    let (parts, others) = parts(&engine(|_| {}), "SELECT few.k, max(a.x), max(b.x) FROM few LEFT JOIN many AS a ON a.k = few.k LEFT JOIN many AS b ON b.k = a.x GROUP BY few.k");
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert!(others.contains("filtered by many"), "{others}");
+    assert!(!others.contains("is stored, 4,000,000 rows"), "{others}");
+}
+
+/// What a condition says about the right side of an outer join is looked up before it. After it, all of these rows would be stored first.
+#[test]
+fn matches_are_looked_up_before_outer_joins() {
+    let (parts, _) = parts(&engine(|_| {}), "SELECT count(*) FROM few LEFT JOIN many ON many.k = few.k WHERE many.x IN (SELECT x FROM more WHERE k < 5) OR many.x IS NULL");
+    assert_eq!(parts.len(), 1, "{parts:?}");
+}
+
 /// A filtered table is tried first, also if the subquery isn't large either.
 #[test]
 fn few_rows_of_a_table_filter_a_small_subquery() {

@@ -243,7 +243,7 @@ impl Planner<'_> {
                     let rows = |part: usize| self.results[&part].stored.facts.most_rows;
                     let mut plan = self.program.queries[next].plan.clone();
                     plan.last_round_comes_last();
-                    let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, numbered: None, enough: None, then: Then::Repeat { all, done: rows(all) - rows(last), is_distinct, look_at: self.first_look(number), endless_after: self.endless_after(number) } };
+                    let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, then: Then::Repeat { all, done: rows(all) - rows(last), is_distinct, look_at: self.first_look(number), endless_after: self.endless_after(number) } };
                     return Some((part, Running { of: For::Rounds(number), columns: vec![], can_fail, rows: 0 }));
                 }
                 queries.sort_by_key(|query| self.likely_rows(*query));
@@ -504,7 +504,7 @@ impl Planner<'_> {
         let mut plan = self.program.queries[number].plan.clone();
         plan.tables_mut().into_iter().for_each(|(origin, facts)| self.stop_here(origin, facts));
         let columns = self.program.queries[number].outputs.clone();
-        let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, numbered: None, enough: Some(enough), then };
+        let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, numbered: None, enough: Some(enough), counts_pairs: false, then };
         Some((part, Running { of, columns, can_fail, rows }))
     }
 

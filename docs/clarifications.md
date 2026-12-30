@@ -33,6 +33,10 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 - They can do everything that our own sources can, including generated code. So our own sources use the same interface.
 - There are two kinds. A **source** gives tables, and knows what it can do itself, such as filtering or looking up keys. A **file format** only says how to read and write one file. S3, folders, many files and compression come from the engine. Parquet, CSV and JSON are file formats like any other.
 - The first two are PostgreSQL and the file format Vortex, with a reader of our own. Both are in the normal binary, and a few more can follow.
+- Nothing is promised about the interface for now. An extension may need changes for a new version.
+- PostgreSQL is attached with `ATTACH 'postgres://...' AS pg`, and its tables are `pg.public.orders`. A function in `FROM` sends a whole query there. Only reading is needed at first.
+- What should always be attached is in `~/.config/asmsql/init.sql`, as SQL that runs before each call. A connection is only opened once a query needs it.
+- Functions for single values can come from extensions later.
 
 ## Planning and running queries
 
@@ -108,6 +112,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BLOB`, `BIT` a
 - Whole numbers can be cast to dates.
 - Timestamps with a time zone are shown in the time zone of the machine.
 - Intervals keep what they were written with, as in PostgreSQL, DuckDB and DataFusion: `INTERVAL '26 hours'` is 26 hours, and not a day and 2 hours. So `extract(hour ...)` of it is 26.
+- Intervals can have up to 178 million years, as in PostgreSQL, DuckDB and DataFusion.
 - `date_diff('week', a, b)` counts how often seven days are over between the two dates, as in DuckDB.
 - Centuries start with 2001, as in PostgreSQL.
 - `UTC+2` and `+02:00` are time zones two hours ahead of UTC, as in DuckDB and DataFusion, and not behind it, as in PostgreSQL. Names such as `Europe/Warsaw` work as well.
@@ -201,6 +206,10 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 **Numbers, dates and series**
 
 - Decimal constants become the closest float.
+- Calculations with unsigned numbers can go below 0: `1::UINTEGER - 2::UINTEGER` is -1. With a `UBIGINT`, they give a `DECIMAL(20, 0)`.
+- Next to a constant, a `SMALLINT` becomes an `INTEGER`.
+- `<<` returns a `BIGINT`, and it's an error if bits get lost. `-8 >> 100` is -1. `&`, `|`, `<<` and `>>` have the same priority.
+- A product of two decimals has up to 38 digits, and constants with more become floats. A float keeps its exact value as a decimal. A `UNION` of decimals keeps the digits after the point.
 - Timestamps with `Z` or an offset in CSV and JSON files, and Parquet columns in UTC, have a time zone. But `'...+02'::TIMESTAMP` ignores the offset.
 - An offset is an error in a CSV or JSON column that has none in the sampled rows.
 - `10:20` without seconds stays text in CSV and JSON files. `'10:20+02'::TIME` is 10:20.
@@ -208,6 +217,9 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - `strptime`, `to_date` and `to_timestamp` need texts that fit the whole format. Except for `strptime`, they take formats as in C and as in PostgreSQL, like `to_char`.
 - In PostgreSQL's formats, the `T` in `DDTHH24` stands for itself.
 - `generate_series` over dates returns timestamps without a time zone.
+- `time_bucket(INTERVAL '6 hours', t, 'Europe/Warsaw')` starts at midnight there, also in summer. For steps back in time, days come before hours.
+- A list of days with a time zone that depends on the row only works in `FROM` and `unnest`.
+- A sum of differences between timestamps is a single number of hours and days. Averages of intervals are exact. If a group has several equal ones, such as 24 hours and 1 day, any of them can be shown.
 
 **Memory and speed**
 
@@ -215,6 +227,7 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - The process keeps at most 1 GB of freed memory, plus twice what the largest query has needed.
 - An `ASOF JOIN` stores the left table if the right one has at least 32 times as many rows. A constant counts as its time if it has a name.
 - Subqueries over lists number the different lists, and not the rows.
+- Joins with two inequalities take more time if nearly all pairs match, and more memory while the table is built. In return, nearly all others are much faster.
 - A subquery is also filtered by a table in a slow file, but gives up after a 20th of it if too many rows pass.
 - A subquery within a name from `WITH` that's used several times is stored. A `UNION ALL` is read again for each use, up to a limit.
 - `LIKE` patterns that are calculated don't get generated code of their own, even if they repeat.

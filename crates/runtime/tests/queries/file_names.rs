@@ -47,7 +47,7 @@ fn as_a_column() {
             format!("SELECT count(*) FROM (SELECT DISTINCT filename FROM {all}) a JOIN {one} b ON a.filename = b.filename"),
             format!("SELECT filename, row_number() OVER (PARTITION BY filename ORDER BY id) AS n FROM {all} QUALIFY n = 2"),
             // Only some of the files.
-            format!("SELECT count(*), sum(x) FROM {all} WHERE filename LIKE '%2021%'"),
+            format!("SELECT count(*), sum(x) FROM {all} WHERE filename LIKE '%2021.%'"),
             format!("SELECT id FROM {all} WHERE filename = (SELECT max(filename) FROM {all}) AND x = 9"),
             format!("SELECT count(*) FROM {all} WHERE filename IN (SELECT filename FROM {one})"),
             format!("SELECT count(*) FROM {all} WHERE filename > {one}"),
@@ -74,31 +74,31 @@ fn other_files_stay_closed() {
         let all = format!("'{}/{format}_*.{format}'", directory.0.display());
         let one = format!("'{}/{format}_2021.{format}'", directory.0.display());
         for (sql, files) in [
-            (format!("SELECT count(*) FROM {all} WHERE filename LIKE '%_202%'"), "4 of 5"),
+            (format!("SELECT count(*) FROM {all} WHERE filename LIKE '%/{format}_202%'"), "4 of 5"),
             (format!("SELECT sum(x) FROM {all} AS t WHERE t.filename = {one} AND x > 3"), "1 of 5"),
             (format!("SELECT sum(x) FROM {all} WHERE split_part(filename, '_', -1) < '2022'"), "2 of 5"),
-            (format!("SELECT sum(x) FROM {all} WHERE filename ~ '202[13]' AND filename NOT LIKE '%2023%'"), "1 of 5"),
+            (format!("SELECT sum(x) FROM {all} WHERE filename ~ '202[13][.]' AND filename NOT LIKE '%2023.%'"), "1 of 5"),
             // The filter is somewhere else.
-            (format!("SELECT count(*) FROM (SELECT *, filename AS name FROM {all}) WHERE name LIKE '%2020%'"), "1 of 5"),
+            (format!("SELECT count(*) FROM (SELECT *, filename AS name FROM {all}) WHERE name LIKE '%2020.%'"), "1 of 5"),
             (format!("WITH t AS (SELECT id, filename AS f FROM {all}), u AS (SELECT * FROM t WHERE id > 5) SELECT max(id) FROM u WHERE split_part(f, '_', -1) < '2022' AND f LIKE '%202%'"), "2 of 5"),
-            (format!("SELECT f, n FROM (SELECT filename AS f, count(*) AS n FROM {all} GROUP BY filename) WHERE f LIKE '%2023%'"), "1 of 5"),
-            (format!("SELECT count(*) FROM {all} a JOIN {one} b ON a.id = b.id WHERE a.filename LIKE '%2021%'"), "1 of 5"),
-            (format!("SELECT count(*) FROM {all} a LEFT JOIN {one} b ON a.id = b.id WHERE a.filename LIKE '%2021%'"), "1 of 5"),
+            (format!("SELECT f, n FROM (SELECT filename AS f, count(*) AS n FROM {all} GROUP BY filename) WHERE f LIKE '%2023.%'"), "1 of 5"),
+            (format!("SELECT count(*) FROM {all} a JOIN {one} b ON a.id = b.id WHERE a.filename LIKE '%2021.%'"), "1 of 5"),
+            (format!("SELECT count(*) FROM {all} a LEFT JOIN {one} b ON a.id = b.id WHERE a.filename LIKE '%2021.%'"), "1 of 5"),
             // Two uses of the same table need different ones.
-            (format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021%' UNION ALL SELECT count(*) FROM {all} WHERE filename LIKE '%2023%'"), "2 of 5"),
+            (format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021.%' UNION ALL SELECT count(*) FROM {all} WHERE filename LIKE '%2023.%'"), "2 of 5"),
             (format!("SELECT id FROM {all} WHERE filename = 'nothing'"), "0 of 5"),
             // A view is checked with the first file, also if nothing uses it.
-            (format!("CREATE VIEW v AS SELECT *, filename AS f FROM {all}; SELECT count(*) FROM v WHERE f LIKE '%2021%'"), "1 of 5"),
-            (format!("CREATE VIEW v AS SELECT * FROM {all}; SELECT count(*) FROM {all} WHERE filename LIKE '%_202%'"), "4 of 5"),
+            (format!("CREATE VIEW v AS SELECT *, filename AS f FROM {all}; SELECT count(*) FROM v WHERE f LIKE '%2021.%'"), "1 of 5"),
+            (format!("CREATE VIEW v AS SELECT * FROM {all}; SELECT count(*) FROM {all} WHERE filename LIKE '%/{format}_202%'"), "4 of 5"),
         ] {
             // Looking for the columns opens the first one, which isn't broken.
             assert_eq!(opened(&engine, &sql).as_deref(), Some(files), "{sql}");
         }
         for sql in [
             format!("SELECT count(*) FROM {all}"),
-            format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021%' OR id = 5"),
+            format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021.%' OR id = 5"),
             format!("SELECT count(*) FROM {one} b LEFT JOIN {all} a ON a.id = b.id WHERE a.filename IS NULL"),
-            format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021%' UNION ALL SELECT count(*) FROM {all}"),
+            format!("SELECT count(*) FROM {all} WHERE filename LIKE '%2021.%' UNION ALL SELECT count(*) FROM {all}"),
             format!("CREATE VIEW v AS SELECT filename AS f FROM {all}; SELECT count(*) FROM v"),
         ] {
             // The other formats only notice it if a query needs something of that line.

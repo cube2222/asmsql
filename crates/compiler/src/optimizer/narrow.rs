@@ -10,7 +10,7 @@
 //! where it's not worth it anymore. If the first ones show that there will be too many, it stops even earlier, because then the table has to be read again. The same
 //! goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
-use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::Connections};
+use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::{Connections, JoinKey}};
 use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering};
 use std::collections::HashSet;
 
@@ -66,7 +66,8 @@ pub struct Narrowing {
 impl Connections {
     /// Whether a table filters another one by a key that both have.
     pub(super) fn can_narrow(&self, table: usize, other: usize) -> bool {
-        self.can_filter(table, other) && self.keys.iter().any(|key| key.of.contains_key(&table) && key.of.get(&other).is_some_and(|other| !other.is_fallible()))
+        let can_filter = |(number, key): (usize, &JoinKey)| key.of.contains_key(&table) && key.of.get(&other).is_some_and(|other| !other.is_fallible()) && self.can_filter(table, other, number);
+        self.keys.iter().enumerate().any(can_filter)
     }
 
     /// All of them, given which tables are the results of subqueries.
@@ -74,10 +75,8 @@ impl Connections {
         let (subqueries, tables): (Vec<usize>, Vec<usize>) = (0..self.tables.len()).partition(|table| is_subquery(*table));
         let pairs = subqueries.iter().flat_map(|subquery| tables.iter().map(move |table| (*subquery, *table)));
         let narrowing = |(subquery, table): (usize, usize)| {
-            if !self.can_filter(table, subquery) {
-                return None;
-            }
-            let keys = self.keys.iter().filter_map(|key| Some((key.of.get(&table)?.clone(), key.of.get(&subquery)?.clone())));
+            let keys = self.keys.iter().enumerate().filter(|(number, _)| self.can_filter(table, subquery, *number));
+            let keys = keys.filter_map(|(_, key)| Some((key.of.get(&table)?.clone(), key.of.get(&subquery)?.clone())));
             // The subquery itself may rule out the rows for which one fails.
             let keys: Vec<(Expr, Expr)> = keys.filter(|(_, of_subquery)| !of_subquery.is_fallible()).collect();
             (!keys.is_empty()).then_some(Narrowing { table, subquery, keys })
@@ -93,6 +92,9 @@ impl Planner<'_> {
 
     /// What should run before anything that a query reads.
     pub(super) fn attempt(&self, number: usize) -> Option<First> {
+        if let Some(table) = self.states[number].reads_first {
+            return self.some_rows_of(number, table, None).map(First::Attempt);
+        }
         if !self.can_narrow() {
             return None;
         }
@@ -108,7 +110,7 @@ impl Planner<'_> {
         let (plan, connections) = (&self.program.queries[number].plan, self.states[number].connections.as_ref()?);
         let tables = plan.tables();
         for Narrowing { table, subquery, .. } in connections.narrowings(&self.are_subqueries(plan)) {
-            let ((origin @ Origin::Table(_), facts), (Origin::Query(query), of_subquery)) = (tables[table], tables[subquery]) else { continue };
+            let ((Origin::Table(_), facts), (Origin::Query(query), of_subquery)) = (tables[table], tables[subquery]) else { continue };
             // Nothing can be filtered before a single group.
             if of_subquery.most_rows <= 1 {
                 continue;
@@ -119,16 +121,23 @@ impl Planner<'_> {
             if is_adaptive && !is_worth_it {
                 continue;
             }
-            let range = plan.columns_of_tables().swap_remove(table);
-            let columns: Vec<usize> = plan.needed_columns().range(range.clone()).map(|column| column - range.start).collect();
             let most = is_adaptive.then_some((rows / FEW).min(work.most_filtering) + 1);
-            let some_rows = Plan::some_rows(origin.clone(), facts.clone(), conditions, &columns, most);
-            if !self.is_large(&some_rows) {
-                let types = facts.columns.iter().map(|column| column.ty).collect();
-                return Some(Attempt { reader: number, place: Place::Table(table), plan: some_rows, columns, types, most });
+            if let Some(attempt) = self.some_rows_of(number, table, most).filter(|attempt| !self.is_large(&attempt.plan)) {
+                return Some(attempt);
             }
         }
         None
+    }
+
+    /// The rows of a table that pass its own conditions, if there are fewer than `most`.
+    fn some_rows_of(&self, number: usize, table: usize, most: Option<usize>) -> Option<Attempt> {
+        let (plan, connections) = (&self.program.queries[number].plan, self.states[number].connections.as_ref()?);
+        let (origin, facts) = plan.tables()[table];
+        let range = plan.columns_of_tables().swap_remove(table);
+        let columns: Vec<usize> = plan.needed_columns().range(range.clone()).map(|column| column - range.start).collect();
+        let some_rows = Plan::some_rows(origin.clone(), facts.clone(), &connections.tables[table].filter, &columns, most);
+        let types = facts.columns.iter().map(|column| column.ty).collect();
+        Some(Attempt { reader: number, place: Place::Table(table), plan: some_rows, columns, types, most })
     }
 
     /// Which tables of a plan are the results of queries that only have to return the rows that are needed there.
@@ -217,7 +226,7 @@ impl Planner<'_> {
             }
             Place::Keys(_) | Place::Length => unreachable!("that's done already"),
         }
-        self.states[reader].connections = None;
+        (self.states[reader].connections, self.states[reader].reads_first) = (None, None);
     }
 
     /// If one side of `INTERSECT` or `EXCEPT` is stored, and has few rows, only those of the other side matter that are also there. If neither of them can have

@@ -22,7 +22,7 @@ How fast we are on a machine with 32 cores, compared with DuckDB, DataFusion and
 
 These aren't official results of TPC.
 
-The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results, because they don't comply with all of the TPC's rules.
+The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results: we only run their queries, and not the complete benchmarks as the TPC specifies them.
 
 ## Results
 

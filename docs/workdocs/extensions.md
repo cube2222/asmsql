@@ -1,6 +1,6 @@
 # The interface for extensions
 
-Step 14 of the [action plan](../current_status.md). **Kuba sees this before anything is built,** because others will depend on it. What's decided is in the [clarifications](../clarifications.md#extensions), and what others do in the [notes](../research/20261230-extensions.md).
+Step 14 of the [action plan](../current_status.md). Kuba agreed to it on 2026-12-30. What's decided is in the [clarifications](../clarifications.md#extensions), and what others do in the [notes](../research/20261230-extensions.md).
 
 **Goal:** PostgreSQL, Vortex and our own Parquet, CSV and JSON use the same interface, and it doesn't cost any speed. **The test for it:** the engine still compiles and runs without Parquet, by leaving out one line.
 
@@ -110,11 +110,22 @@ Each is merged on its own. After each one, the whole suite passes, and ClickBenc
 6. **A tiny format as a test and an example,** with a kernel of its own, as if it came from somebody else. It's also the documentation of how to write one.
 7. **PostgreSQL,** then **Vortex,** each with a design of its own.
 
-## Questions for Kuba
+## Decided by Kuba on 2026-12-30
 
-What we'd do without an answer is in front.
+1. **No promises about the interface for now.**
+2. **`ATTACH` for PostgreSQL,** and `postgres_query('pg', 'SELECT ...')` in `FROM` for a query that PostgreSQL runs itself. In addition, a file in the user's folder says what's always attached.
+3. **Functions for single values come later.** An extension would write their instructions right into the loop of a query.
+4. **Only reading at first.**
 
-1. **No promises about the interface for now.** An extension is made for one version of asmsql, and may need changes for the next one. With compiling, that's an error message and not a crash. Or would you like it to be stable early?
-2. **`ATTACH` for PostgreSQL,** as in DuckDB, and a function for a whole query that PostgreSQL runs itself. Or something shorter for a single table?
-3. **Functions come later.** An extension could also add SQL functions that write their instructions right into the loop of a query. That's easy to add, but the list of what they'd need isn't clear yet, so it would hold up the rest.
-4. **Reading first.** Writing to PostgreSQL isn't in here.
+**The file in the user's folder:** `~/.config/asmsql/init.sql`, or `$XDG_CONFIG_HOME/asmsql/init.sql`. It has SQL statements that run before each call:
+
+```sql
+ATTACH 'postgres://me@db.example.com/shop' AS shop;
+CREATE VIEW orders AS SELECT * FROM shop.public.orders;
+```
+
+- **There's no new format to learn,** and views work as well. DuckDB does the same with `~/.duckdbrc`.
+- **Attaching only remembers the address.** A connection is opened once a query needs one of the tables. So a file with ten databases costs nothing, and none of them has to be there.
+- **Only `ATTACH` and `CREATE VIEW` are allowed.** A mistake in the file is an error that says where it is, and `--no-init` leaves the file out.
+- **No file is read from the current folder.** Somebody else could have put it there.
+- **Passwords belong elsewhere:** `~/.pgpass`, `PGPASSWORD` and `pg_service.conf` work as for `psql`. If there's one in the file and others can read that, there's a warning.

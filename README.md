@@ -41,8 +41,6 @@ On a MacBook Air M4 16GB 512GB ([details](docs/benchmarks-m4.md))
 
 \* Some queries don't finish in reasonable times on some engines, so full results are shown without the respective engine, and partial results exclude the time from all engines.
 
-The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results, because they don't comply with all of the TPC's rules.
-
 While the project tries to avoid benchmaxxing, and there's many heavily optimized patterns that appear nowhere in the above benchmarks, the above **were** used to guide optimization work.
 
 ## Usage Examples

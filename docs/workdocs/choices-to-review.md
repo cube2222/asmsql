@@ -6,25 +6,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-- **`time_bucket(INTERVAL '6 hours', t, 'Europe/Warsaw')` starts at 00:00 and 06:00, also in summer.** In DuckDB, it's 01:00 and 07:00 in summer, because it counts the hours from a day in winter. Without a zone, buckets start in UTC, as in the others, and so does a start that's given, such as `time_bucket(INTERVAL '1 day', t, <start>)`.
-- **For steps back in time, days come before hours.** So in a series with `INTERVAL '-1 day -7 hours'` and a time zone, the day is subtracted first, as in PostgreSQL. DuckDB subtracts the hours first.
-- **A list of days with a time zone that depends on the row is an error,** such as `SELECT range(m, m + INTERVAL '2 days', INTERVAL '1 day')`. In `FROM` and `unnest`, it works.
-- **The sum of differences between timestamps is a single number,** so two times 1 day and 15 hours are `3 days 06:00:00`. PostgreSQL adds days and hours separately, and returns `2 days 30:00:00`. Both are equally long, and DuckDB can't sum intervals. That keeps such sums as fast as those of numbers.
-- **Joins with two inequalities got slower if nearly all pairs match:** 414 instead of 234 ms of CPU time for 250M pairs, where DuckDB takes 2,387. All others that we measured got faster, by 1.5 to 640 times. Avoiding this would cost all of them something.
-- **They also take more memory while the table is built:** 695 instead of 570 MB for 5M sessions.
-- **Calculating with unsigned numbers never fails below 0:** `1::UINTEGER - 2::UINTEGER` is -1, and `~5::UINTEGER` is -6. In DuckDB, the first one is an error, and in DataFusion 4294967295. Calculations with a `UBIGINT` give a `DECIMAL(20, 0)`.
-- **Next to a constant, a `SMALLINT` becomes an `INTEGER`,** as in PostgreSQL. So `32767::SMALLINT + 1` is 32768. In DuckDB, it's an error, and in DataFusion a `BIGINT`. Two `SMALLINT` are a `SMALLINT`, and it's an error if the result doesn't fit.
-- **`1 << 31` is 2147483648,** because `<<` always returns a `BIGINT`. Bits that get lost are an error. PostgreSQL wraps around.
-- **`-8 >> 100` is -1,** as when dividing by two again and again and rounding down. The others return -8 or 0.
-- **`&`, `|`, `<<` and `>>` have the same priority,** as in PostgreSQL and DuckDB. So `1 | 2 & 4` is 0. In DataFusion, `&` comes first, and it's 1.
-- **A query whose decimals don't fit in 64 bits may run a second time.** If the statistics say that a sum can get that large, it has 128 bits from the start, as in TPC-H Q1. But a join can return more rows than expected, and then it only shows at the end. That's rare, and such a query takes about twice as long.
-- **A product of two decimals has up to 38 digits,** as in PostgreSQL. In DuckDB, a `DECIMAL(16, 2)` times itself fails if it needs more than 18.
-- **Constants with more than 38 digits become floats.** DuckDB does the same if they have a point, and PostgreSQL keeps all digits.
-- **A float keeps its exact value as a decimal,** so 1e30 becomes 1000000000000000019884624838656, as in DuckDB and DataFusion. In PostgreSQL, it's 10^30.
-- **In a `UNION` of `DECIMAL(38, 4)` and `DECIMAL(38, 0)`, the digits after the point stay,** as in PostgreSQL and DataFusion. DuckDB rounds them away.
-- **Averages of intervals are exact.** PostgreSQL also rounds the days that are left of a month, so its averages can be a few hundredths of a second off.
-- **If a group has several equal intervals, such as 24 hours and 1 day,** any of them can be shown. The others show the first one.
-- **Intervals above 292,000 years are an error,** such as `INTERVAL '100000000 months'`. All three others can do that, so by your rule we should as well. It comes with the search for such differences after step 11, unless you want it earlier.
+- **A query whose decimals don't fit in 64 bits may run a second time.** If the statistics say that a sum can get that large, it has 128 bits from the start, as in TPC-H Q1. But a join can return more rows than expected, and then it only shows at the end. That's rare, and such a query takes about twice as long. (Kuba asked on 2026-12-30 what it would cost to always use 128 bits, as the others do. Being measured.)
 - **A few things don't work yet for intervals with several parts,** such as `1 month 2 hours`: `mode`, `sum(DISTINCT ...)`, `array_agg(DISTINCT ...)`, comparing lists of them, and `UNION` without `ALL` in a recursion. They're clear errors.
 - **An `ASOF JOIN` by null has no matches,** instead of being an error.
 - **`GROUP BY` with a `LIMIT` and no order returns the groups with the smallest keys,** and they come sorted. That's up to a limit of 10,000, and if one of the keys is a number, a date or the like. Otherwise, it's any groups, as before.
@@ -135,7 +117,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`http://` works as well as `https://`,** as in DuckDB. But if a server with `https://` says that the file is at an address with `http://`, that's an error.
 - **If a server can't send parts of a file, all of it is kept in memory.** More than the memory limit of a query is an error.
 - **`printf('%.2f', 2.675)` is 2.68,** because `2.675` is a decimal and gets rounded as one, like `round(2.675, 2)`. C and DuckDB first make a float of it, which is slightly smaller, and return 2.67.
+- **If a join makes far too many pairs of rows, it stops and the query starts again in another way,** once there are 32 million pairs and what's left would take at least four times as long as everything so far. Its files are read a second time then. If there's no better way after all, up to a fifth of the time was in vain.
+- **An average over a join can differ in the last digit from before,** if some tables are grouped before that. It's still calculated from the exact sum and count.
 
 ## Waiting for Kuba
 
-- **[The interface for extensions](extensions.md):** the design is there to be read before anything is built. It ends with four questions, and says what we'd do without an answer.
+Nothing yet.

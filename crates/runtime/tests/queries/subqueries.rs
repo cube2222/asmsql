@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, Filtering, GroupOptions, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SortOptions, Strategy, SubqueryFilters, Type};
+use runtime::{Engine, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SortOptions, Strategy, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -653,8 +653,8 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
     let options = [
         ("usual".to_string(), default.clone(), JoinOptions::default()),
         ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, first_rounds: Some(1), ..default.clone() }, JoinOptions::default()),
-        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, first_rounds: Some(2), ..default.clone() }, random(seed)),
-        ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, ..default.clone() }, random(seed + 1)),
+        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), first_rounds: Some(2), ..default.clone() }, random(seed)),
+        ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, grouping: GroupingTables::Always(seed + 1), ..default.clone() }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
         ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),
         ("without any optimization".into(), without(&Optimization::ALL), JoinOptions::default()),
@@ -1705,6 +1705,43 @@ fn between_two_tables() {
         "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT c.x FROM c WHERE c.k = a.k AND c.m = b.m UNION ALL SELECT d.x FROM d WHERE d.k = b.k AND d.m = a.m)",
         // It only fails for rows that nothing needs.
         "SELECT a.id, b.id FROM a, b WHERE EXISTS (SELECT * FROM c WHERE c.k = a.k AND c.id = b.id AND c.m = b.m AND (CASE WHEN c.x > 100 THEN 'no' ELSE '1' END)::INT = 1)",
+    ]);
+}
+
+/// Only few rows are left of the first table, and they filter the next one, which filters the one after it.
+#[test]
+fn chains_of_outer_joins() {
+    compare_fixed("chains", &[
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN c ON c.m = b.m",
+        "SELECT t.id, b.id, c.id, d.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k AND b.x > 0 LEFT JOIN c ON c.m = b.m AND c.x < 20 LEFT JOIN d ON d.id = c.id",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 3) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN c ON c.k = b.k AND c.k = t.k",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 3) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN c ON c.k = t.k AND c.m = b.m",
+        "SELECT t.id, b.id, g.n FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k LEFT JOIN (SELECT m, count(*) AS n FROM c GROUP BY m) AS g ON g.m = b.m",
+        "SELECT t.id, b.id, EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.s = b.s), (SELECT max(d.x) FROM d WHERE d.k = b.m) FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k FULL JOIN c ON c.m = b.m",
+        "SELECT t.id, b.id, c.id FROM (SELECT * FROM a ORDER BY id LIMIT 2) AS t LEFT JOIN b ON b.k = t.k AND b.m < 3 LEFT JOIN c ON c.m = b.m WHERE c.id IS NULL",
+    ]);
+}
+
+/// Whether there's a match is only about the right side of an outer join, so that's looked up before it.
+#[test]
+fn right_of_outer_joins() {
+    compare_fixed("right-of-outer", &[
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.m IN (SELECT m FROM c WHERE x > 5) OR b.m IS NULL",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.m IN (SELECT m FROM c WHERE x > 5) OR b.x > 20",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.m NOT IN (SELECT m FROM c WHERE x > 5) OR b.m IS NULL",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE NOT (b.m IN (SELECT m FROM c WHERE x > 5) AND b.x > 3)",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE b.id IS NULL OR EXISTS (SELECT * FROM c WHERE c.k = b.k AND c.x < b.x)",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE EXISTS (SELECT * FROM c WHERE c.m = b.m) = (a.x > 5)",
+        "SELECT a.id, b.id, EXISTS (SELECT * FROM c WHERE c.m = b.m AND c.x > 5) FROM a LEFT JOIN b ON b.k = a.k AND b.x > 0",
+        "SELECT a.id, b.id, b.m IN (SELECT m FROM c WHERE x > 5), b.m NOT IN (SELECT m FROM c WHERE m IS NOT NULL) FROM a LEFT JOIN b ON b.k = a.k",
+        "SELECT a.id, CASE WHEN b.m IN (SELECT m FROM c) THEN 'in' ELSE 'out' END, CASE WHEN b.m IN (SELECT m FROM c) IS NULL THEN 1 END FROM a LEFT JOIN b ON b.k = a.k",
+        "SELECT count(*), count(*) FILTER (WHERE b.m IN (SELECT m FROM c WHERE x > 5)), sum(b.x) FILTER (WHERE b.m NOT IN (SELECT m FROM c WHERE x > 5)) FROM a LEFT JOIN b ON b.k = a.k",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE EXISTS (SELECT * FROM c WHERE coalesce(b.m, 3) = c.m) OR a.x > 10",
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.k = a.k WHERE EXISTS (SELECT * FROM c WHERE c.x = 7 OR b.m IS NULL) OR a.x > 20",
+        "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.k = a.k LEFT JOIN c ON c.m = b.m WHERE c.x IN (SELECT x FROM d) OR b.x IN (SELECT x FROM d) OR c.x IS NULL",
+        "SELECT a.id, b.id FROM a FULL JOIN b ON b.k = a.k WHERE b.m IN (SELECT m FROM c WHERE x > 5) OR a.m IN (SELECT m FROM c WHERE x < 5)",
+        "SELECT a.id, (SELECT x FROM b WHERE b.id = a.id) IN (SELECT x FROM c) OR a.k = 3 FROM a",
     ]);
 }
 

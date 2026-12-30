@@ -439,7 +439,8 @@ fn files_with_lines() {
 
     // Listing says how large the small files are. The first ones are read at the same time, because one of them may not have enough rows for the sample.
     let first = |table: &str| {
-        server.answer(|_| NOW);
+        // If this machine is busy, the first answer could otherwise come before all requests were sent, and be enough.
+        server.answer(|_| Answer::After(Duration::from_millis(100)));
         let result = engine.query(&format!("SELECT n FROM 's3://bucket/{table}' LIMIT 3")).unwrap();
         assert_eq!(rows(&result), [[Some(0)], [Some(1)], [Some(2)]]);
         server.ranges().into_iter().map(|(_, range)| range).collect::<Vec<_>>()

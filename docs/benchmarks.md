@@ -4,7 +4,7 @@ How fast we are, compared with DuckDB 2.0.1, DataFusion 56.0.0, and OctoSQL 0.13
 
 **Measured on** 2026-12-27, on a Graviton5 with 4 cores and 16 GB of memory (`m9g.xlarge`), with nothing else running. All programs are compiled for this CPU. Times are the best of 9 runs in ms (3 for OctoSQL). "Speedup" always compares with the best of the others, and averages are geometric. DuckDB and DataFusion only print whole milliseconds, so very short queries are less certain.
 
-The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results, because they don't comply with all of the TPC's rules.
+The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren't comparable to published TPC-H and TPC-DS results: we only run their queries, and not the complete benchmarks as the TPC specifies them.
 
 ## In short
 

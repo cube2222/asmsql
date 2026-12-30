@@ -23,7 +23,7 @@
 //! That only pays off if other tables have several matches for the same pair, so it's [estimated](Sizes) from the number of rows. It can still turn out that too many
 //! pairs match. So storing them is an attempt, and if there are too many, everything runs together as before.
 
-use super::{ComparingPairs, Connections, Planner, duplicates::Groups, joins::{LinkKind, equal_sides, flat}, outer_first::{PART, STORED_ROW}};
+use super::{ComparingPairs, Connections, Planner, duplicates::Groups, group_first::KeyCount, joins::{JoinKey, LinkKind, equal_sides, flat}, outer_first::{PART, STORED_ROW}};
 use crate::{Comparison, Expr, ExprKind, JoinInput, JoinKind, JoinTree, Origin, Plan, plan::{Numbering, conditions_of}};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -110,46 +110,125 @@ impl Planner<'_> {
 }
 
 /// How many rows there are, as far as that's known before the joins. All tables are called by the numbers of their inputs.
-struct Sizes {
+pub(super) struct Sizes<'a> {
     /// About how many rows of each table are left after its own conditions, and how many there are.
-    rows: BTreeMap<usize, f64>,
-    all_rows: BTreeMap<usize, f64>,
-    /// For each key, about how many different values it has in each table.
+    pub(super) rows: BTreeMap<usize, f64>,
+    pub(super) all_rows: BTreeMap<usize, f64>,
+    /// For each key, about how many different values it has in each table, and how many of these can have a match in the others.
+    values: Vec<BTreeMap<usize, f64>>,
     keys: Vec<BTreeMap<usize, f64>>,
+    /// The tables that others need a match in, but nothing else.
+    matched: BTreeSet<usize>,
     /// The tables whose rows become a part of the result. Others only say whether there's a match.
-    copied: BTreeSet<usize>,
+    pub(super) copied: BTreeSet<usize>,
     /// Those with a condition of their own, where rows of others without a match are left out.
     reducing: BTreeSet<usize>,
     /// Those that are the right side of an outer join, all of whose rows are needed.
     whole: BTreeSet<usize>,
+    /// The input of each table, and what its keys are.
+    inputs: Vec<usize>,
+    of_keys: &'a [JoinKey],
 }
 
-impl Sizes {
-    fn new(plan: &Plan, connections: &Connections, tree: &JoinTree) -> Sizes {
+impl<'a> Sizes<'a> {
+    pub(super) fn new(plan: &Plan, connections: &'a Connections, tree: &JoinTree) -> Sizes<'a> {
         let Connections { tables, keys, links } = connections;
         let inputs = plan.numbers_of_tables();
         let all = |table: usize| tables[table].facts.estimated_rows.0.max(1) as f64;
-        let rows = |table: usize| if tables[table].is_filtered() { (all(table) * FILTERED).max(1.0) } else { all(table) };
+        // A stored result has passed its filter already, as far as that's possible.
+        let is_stored = |table: usize| matches!(plan.tables()[table].0, Origin::Stored(_));
+        let rows = |table: usize| if tables[table].is_filtered() && !is_stored(table) { (all(table) * FILTERED).max(1.0) } else { all(table) };
         let different = |(table, value): (&usize, &Expr)| {
             let bounds = value.bounds(&|column| tables[*table].facts.of(column));
             (inputs[*table], (bounds.max as f64 - bounds.min as f64 + 1.0).clamp(1.0, all(*table)))
         };
         let only_matched = tree.only_matched();
+        let values: Vec<BTreeMap<usize, f64>> = keys.iter().map(|key| key.of.iter().map(different).collect()).collect();
         let adds = |side: Option<usize>| std::iter::successors(side, |link| links[*link].outer).any(|link| links[link].kind.adds_right() || links[link].kind == LinkKind::Mark);
         let of = |is_wanted: &dyn Fn(usize) -> bool| (0..tables.len()).filter(|table| is_wanted(*table)).map(|table| inputs[table]).collect::<BTreeSet<_>>();
         Sizes {
             rows: (0..tables.len()).map(|table| (inputs[table], rows(table))).collect(),
             all_rows: (0..tables.len()).map(|table| (inputs[table], all(table))).collect(),
-            keys: keys.iter().map(|key| key.of.iter().map(different).collect()).collect(),
+            keys: values.clone(),
+            values,
+            matched: of(&|table| links.iter().any(|link| link.right == table && link.outer.is_none() && link.kind == LinkKind::Semi)),
             copied: tree.tables().into_iter().filter(|input| !only_matched.contains(input)).collect(),
             reducing: of(&|table| tables[table].is_filtered() && !adds(tables[table].side)),
             whole: of(&|table| !tables[table].is_filtered() && links.iter().any(|link| link.right == table && link.outer.is_none() && link.kind == LinkKind::Left)),
+            inputs,
+            of_keys: keys,
         }
+    }
+
+    /// Takes over what turned out to be the case for tables that were stored.
+    pub(super) fn counted(mut self, counted: &[KeyCount]) -> Self {
+        for KeyCount { table, keys, rows, different } in counted {
+            let input = self.inputs[*table];
+            self.rows.insert(input, (*rows).max(1) as f64);
+            let mut left = (*different).max(1) as f64;
+            for key in keys {
+                let values = self.values[*key].get(&input).copied().unwrap_or(left).min(left);
+                left = (left / values).max(1.0);
+                self.values[*key].insert(input, values);
+                // Whatever else the others have there has no match.
+                self.keys[*key].values_mut().for_each(|other| *other = other.min(values));
+            }
+        }
+        self
+    }
+
+    /// About how many different values a column of the inputs has, if it's a key.
+    pub(super) fn values_of(&self, column: usize, numbering: &Numbering) -> Option<f64> {
+        let input = numbering.owner(column);
+        let table = self.inputs.iter().position(|other| *other == input)?;
+        let own = ExprKind::Column(column - numbering.columns_of(input).start);
+        let of_key = self.of_keys.iter().zip(&self.values).filter(|(key, _)| key.of.get(&table).is_some_and(|value| value.kind == own));
+        of_key.filter_map(|(_, values)| values.get(&input).copied()).min_by(f64::total_cmp)
+    }
+
+    /// About how many rows all joins return, without conditions that aren't keys.
+    pub(super) fn pairs(&self) -> f64 {
+        self.joined(&self.copied, &self.rows, &self.matched)
+    }
+
+    /// The same as [`Self::rows`], also if several keys of a table belong together: then there are at most as many of them as rows. `rows` says how many each table has. Only rows
+    /// count that also have a match in all tables of `matched`.
+    pub(super) fn joined(&self, tables: &BTreeSet<usize>, rows: &BTreeMap<usize, f64>, matched: &BTreeSet<usize>) -> f64 {
+        let mut left = tables.clone();
+        let Some(first) = tables.iter().copied().max_by(|a, b| rows[a].total_cmp(&rows[b])) else { return 1.0 };
+        left.remove(&first);
+        let mut all = rows[&first];
+        let keys_of = |table: usize| self.keys.iter().enumerate().filter_map(move |(key, of)| Some((key, *of.get(&table)?)));
+        let mut known: BTreeMap<usize, f64> = keys_of(first).collect();
+        // Whether a table has no key in common with those before it, and how many different ones there are in both.
+        let shared = |table: usize, known: &BTreeMap<usize, f64>, all: f64| {
+            let shared: Vec<(f64, f64)> = keys_of(table).filter_map(|(key, values)| Some((values, *known.get(&key)?))).collect();
+            let own = shared.iter().map(|(own, _)| own).product::<f64>().min(rows[&table]);
+            (shared.is_empty(), own, shared.iter().map(|(_, other)| other).product::<f64>().min(all.max(1.0)))
+        };
+        while !left.is_empty() {
+            let matches = |table: usize| {
+                let (is_alone, own, others) = shared(table, &known, all);
+                (is_alone, rows[&table] / own.max(others))
+            };
+            let next = left.iter().map(|table| (matches(*table), *table)).min_by(|((a, few), _), ((b, more), _)| a.cmp(b).then(few.total_cmp(more)));
+            let ((_, matches), next) = next.expect("there are some left");
+            all *= matches;
+            for (key, values) in keys_of(next) {
+                known.entry(key).and_modify(|known| *known = known.min(values)).or_insert(values);
+            }
+            left.remove(&next);
+        }
+        for table in matched {
+            let (_, own, others) = shared(*table, &known, all);
+            all *= (own / others).min(1.0);
+        }
+        all.max(1.0)
     }
 
     /// About how many rows these tables have once they are joined, without all conditions that aren't keys. If a key has more different values in one table than in
     /// another one, that's how many of them have a match.
-    fn rows(&self, tables: &BTreeSet<usize>) -> f64 {
+    pub(super) fn rows(&self, tables: &BTreeSet<usize>) -> f64 {
         let all = tables.iter().map(|table| self.rows[table]).product::<f64>();
         let of_key = |key: &BTreeMap<usize, f64>| {
             let values: Vec<f64> = key.iter().filter(|(table, _)| tables.contains(table)).map(|(_, values)| *values).collect();

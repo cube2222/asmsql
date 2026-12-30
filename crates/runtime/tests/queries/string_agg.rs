@@ -214,6 +214,14 @@ fn in_the_order_of_the_table() {
             "SELECT string_agg(s, ',' ORDER BY n) FROM (SELECT s, min(id) AS n FROM (SELECT s, id FROM a UNION ALL SELECT s, id + 1000 FROM b) GROUP BY s)",
         ),
         ("SELECT id, (SELECT string_agg(DISTINCT s, ',') FROM b WHERE b.k = a.k) FROM a", "SELECT id, (SELECT string_agg(s, ',' ORDER BY n) FROM (SELECT s, min(id) AS n FROM b WHERE b.k = a.k GROUP BY s)) FROM a"),
+        (
+            "SELECT id, (SELECT string_agg(DISTINCT s, ',' ORDER BY length(s)) FROM b WHERE b.k = a.k), (SELECT string_agg(DISTINCT x, ',' ORDER BY x) FROM b WHERE b.k = a.k) FROM a",
+            "SELECT id, (SELECT string_agg(s, ',' ORDER BY length(s), n) FROM (SELECT s, min(id) AS n FROM b WHERE b.k = a.k GROUP BY s)), (SELECT string_agg(DISTINCT x, ',' ORDER BY x) FROM b WHERE b.k = a.k) FROM a",
+        ),
+        (
+            "SELECT id, (SELECT string_agg(s, ',') FROM b WHERE b.k = a.k), (SELECT first(s) FROM b WHERE b.k = a.k), (SELECT last(x) FROM b WHERE b.k = a.k), (SELECT any_value(x) FROM b WHERE b.k = a.k AND x > 0) FROM a",
+            "SELECT id, (SELECT string_agg(s, ',' ORDER BY id) FROM b WHERE b.k = a.k), (SELECT first(s ORDER BY id) FROM b WHERE b.k = a.k), (SELECT last(x ORDER BY id) FROM b WHERE b.k = a.k), (SELECT first(x ORDER BY id) FROM b WHERE b.k = a.k AND x > 0) FROM a",
+        ),
         // A separator that's null is an empty one, as in PostgreSQL.
         ("SELECT string_agg(s, NULL) FROM a", "SELECT string_agg(s, '') FROM a"),
         ("SELECT string_agg(s, ',' ORDER BY 1) FROM a", "SELECT string_agg(s, ',' ORDER BY id) FROM a"),

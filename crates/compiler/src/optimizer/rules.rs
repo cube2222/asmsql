@@ -21,6 +21,8 @@ pub enum Optimization {
     FirstMatches,
     /// A table with different pairs, if a subquery is all that connects two others.
     TablesBetween,
+    /// Tables that are grouped before they are joined, if their rows would come many times otherwise.
+    GroupingFirst,
     /// Outer joins that add nothing that's needed, or only the key of another one, and `DISTINCT` over rows that are different already.
     UnneededJoins,
     /// Conditions that are checked as early as possible.
@@ -34,7 +36,7 @@ pub enum Optimization {
 }
 
 impl Optimization {
-    pub const ALL: [Optimization; 13] = [
+    pub const ALL: [Optimization; 14] = [
         Optimization::Merging,
         Optimization::SingleRows,
         Optimization::ReadingInPlace,
@@ -43,6 +45,7 @@ impl Optimization {
         Optimization::NothingToDo,
         Optimization::FirstMatches,
         Optimization::TablesBetween,
+        Optimization::GroupingFirst,
         Optimization::UnneededJoins,
         Optimization::EarlyConditions,
         Optimization::Narrowing,
@@ -63,6 +66,7 @@ impl std::fmt::Display for Optimization {
             Optimization::NothingToDo => "a table without rows",
             Optimization::FirstMatches => "only looking for first matches",
             Optimization::TablesBetween => "a table between others",
+            Optimization::GroupingFirst => "grouping before joins",
             Optimization::UnneededJoins => "leaving out joins",
             Optimization::EarlyConditions => "moving conditions",
             Optimization::Narrowing => "filtering by a small table",
@@ -103,6 +107,7 @@ pub const DOWN: &[Rule] = &[
     Rule { of: Some(Optimization::FirstMatches), apply: |planner, query| planner.find_first_matches(query) },
     Rule { of: Some(Optimization::TablesBetween), apply: |planner, query| planner.join_between(query) },
     Rule { of: Some(Optimization::UnneededJoins), apply: |planner, query| planner.look_through_keys(query) },
+    Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.mark_early(query) },
     Rule { of: Some(Optimization::EarlyConditions), apply: |planner, query| planner.filter_before_pairs(query) },
     // Conditions can make a simpler join of another one.
     Rule { of: None, apply: |planner, query| planner.separate_joins(query) },

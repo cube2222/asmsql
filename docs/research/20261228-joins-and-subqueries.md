@@ -209,6 +209,44 @@ We now [put the different pairs](../architecture/joins-and-subqueries.md#how-sub
 
 (Graviton5 with 8 cores, 2026-12-30, next to other jobs)
 
+## Rows that come many times
+
+If a key has several rows on both sides, a join makes all pairs of them, even if only totals are needed. That's common by mistake: two `LEFT JOIN`s from the same customer, one with their orders and one with their payments, multiply each other. We [group one side first](../architecture/joins-and-subqueries.md#grouping-before-the-joins) then. Clock time in ms, over TPC-H at scale factor 1:
+
+| | DuckDB | Before | Now |
+|---|---|---|---|
+| `customer` with itself, by nation: `count(*)` | 30 | 796 | 4 |
+| Three times `customer`, by nation: `count`, `sum`, `avg` | 6,593 | Over 20 s | 7 |
+| `orders` with itself, by a text with 5 values | Over 20 s | Over 20 s | 52 |
+| All lines with their supplier, and all customers from the same nation | 76 | 3,786 | 34 |
+| The same with all orders of these customers | 87 | Too many rows | 40 |
+| The same without `GROUP BY` | Over 20 s | Over 20 s | 21 |
+| `sum(s_acctbal * c_acctbal)` for each nation | 415 | 66 | 7 |
+| `count(DISTINCT c_mktsegment)` for each nation | 976 | 84 | 6 |
+| Two `LEFT JOIN`s from `supplier`, with `count(DISTINCT x)`, `sum` and `avg` | 4,240 | 6,329 | 50 |
+| SQLStorm's `tpch/12622`, with 7 tables | 137 | Too many rows | 73 |
+
+(Graviton5 with 8 cores, 2026-12-30, next to other jobs, and with the time for starting the program)
+
+### What others do
+
+- **The idea is from 1995.** Yan and Larson called it [eager aggregation](https://www.vldb.org/conf/1995/P345.PDF), and counted the rows of the side that has nothing to add up. (We only know this from other pages)
+- **DuckDB has a [rule for it](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/partial_aggregate_pushdown.cpp).** It groups both sides of a single inner join if each has at least 2 or 8 times as many rows as different keys, by its estimates. With `DISTINCT`, a filter or an order in an aggregate, for a product of both sides, for more than one set of keys, or if a value could fail, it doesn't. For `LEFT JOIN`, there's only a way for a single `count`.
+- **With counts that go from table to table,** pairs are never made. In Spark, that made a benchmark with many-to-many joins 24 times faster, and TPC-H and TPC-DS hardly at all. All keys of the groups have to be in one table. ([Lanzinger et al.](https://arxiv.org/abs/2406.17076), Table 3)
+- **We found nothing like it in DataFusion.**
+
+### Where we go further
+
+- **It's decided with exact numbers,** one group after the other, and not by estimates for the whole query. So it can group two of three tables, or one side with several tables.
+- **A join that makes far too many pairs stops.** For the text with 5 values, no statistics say that there are only 5. The join finds that out after 32 million pairs, which take about 10 ms on 8 cores, and then knows it for certain. DuckDB goes on.
+- **More queries can do it:** products and sums of both sides, `count(DISTINCT x)`, `ROLLUP`, keys and conditions about both sides, no keys at all, and any aggregates next to a `LEFT` or `FULL JOIN`.
+- **It never makes a query fail.** DuckDB has to leave out everything that could, and doesn't notice if a sum needs more than 128 bits. We go back to the plan from before.
+
+### What it costs
+
+- **Queries that don't need it:** nothing that we can measure. In TPC-H, TPC-DS and the Join Order Benchmark, CPU time was 1.002, 0.995 and 0.997 times what it was before.
+- **Floats:** a sum is as exact as before or better, because `x * 6000` rounds once, and adding `x` up rounds 6,000 times. For `sum(a.x * b.y)`, infinity and zero need care: `inf * 0` is `NaN`, but `inf` times the sum of all `y` isn't. So groups also have the smallest and largest `y`.
+
 ## Joins by time
 
 How they run is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). All numbers are CPU time on Graviton5 with 8 cores, next to other jobs, from 2026-12-28 and 29. The queries are in the group `periods` of the benchmark, and in `local/experiments/asof/`.

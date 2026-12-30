@@ -20,7 +20,6 @@
     - **Joins:** at most one match for each key, a known number of matches that still fits, one that doesn't, and joins where it isn't known early enough. Also outer joins, several joins after each other, and grouping before a join.
     - **What's calculated from sums:** sums of sums, windows, `UNION ALL`, `GROUPING SETS`, and products within a sum.
     - **A random test** with values close to the limit, over all of these sources, against sums with 128 bits.
-- **An infinite date in a Parquet file is shown as `5881580-07-11`.** PostgreSQL and DuckDB have `infinity` and `-infinity` for dates and timestamps, and people use it, as in `valid_to = 'infinity'`.
 - **Grouping before a join is given up too early if there are many groups.** TPC-DS Q22 takes 12 times the CPU time for 5 times the data (`scripts/growth.py "tpcds q22"`). At scale factor 1, it groups `inventory` by item first, with 40 ns for each row. At 5, that was only tried with 32,426 rows for 54,000 items, so nearly every row was a new group, and it looked slow: 1,585 ns, against 174 for looking up each row. With 10M rows, it would have paid off. So a trial has to be long enough for the number of different keys, which is known here from the stored table, or it has to be tried again later. (`GroupsFirst` in `joins/`) Measured while the machine was busy, so the numbers are rough. Since every grouping has hashes of its own, on 2026-12-30, it takes 0.07 s of CPU time at scale factor 1 and 0.55 at 5. Before, it was 0.11 and 0.56. Whether the trial is still too short wasn't checked.
 
 

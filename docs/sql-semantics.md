@@ -366,6 +366,34 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 - **A zone can also be an offset,** such as `'+02:00'`, `'+02'`, `'UTC+2'` or `'GMT-05:30'`, and a plus is ahead of UTC. In PostgreSQL, it's the other way around, as in POSIX. That's also what the variable `TZ` means, and names such as `Etc/GMT-2` are 2 hours ahead for everybody.
 - **For years after the last entry in the files of the system,** the rule at their end counts, as for everybody else.
 
+### Infinite dates
+
+`'infinity'` and `'-infinity'` are after and before all other dates and timestamps, and usually stand for something that hasn't ended yet, as in `valid_to = 'infinity'`. PostgreSQL and DuckDB have them. DataFusion hasn't, and shows the ones in Parquet files as errors.
+
+| | PostgreSQL | DuckDB | Ours |
+|---|---|---|---|
+| As text, `min`, `max`, comparing, sorting, casts between dates and timestamps, time zones | `infinity` | The same | The same |
+| Plus or minus some days or an interval, `date_trunc`, `time_bucket` | `infinity` | The same | The same |
+| `isfinite(d)` | False | False | False |
+| `extract` of the month, the day or the hour | Null | Null | Null |
+| `extract` of the year, the century or `epoch` | `Infinity` | Null | Null |
+| `DATE 'infinity' - DATE '2024-01-01'` | Error | **2147463924** | Null |
+| `TIMESTAMP 'infinity' - TIMESTAMP '2024-01-01'`, `age` | An infinite interval | Error, but null for `age` | Null |
+| `date_diff`, `dayname` | - | Null | Null |
+| `to_char(d, 'YYYY')`, `strftime(d, '%Y')` | Null | `infinity` | Null |
+| `last_day(d)` | - | Null | `infinity` |
+| `TIMESTAMP 'infinity'::TIME` | Null | Error | Null |
+| `generate_series` up to infinity | Error | Error | Error |
+| `'+infinity'::DATE` | Works | Error | Works |
+| `'inf'::DATE` | Error | Works | Error |
+| `'epoch'::DATE` | 1970-01-01 | The same | The same |
+| A CSV column with `infinity` and dates | - | Dates | Dates |
+| A CSV column with only `infinity` | - | Dates | Floats |
+
+- **Whatever isn't a date or a timestamp is null if it's calculated from an infinite one,** because there's no number for it. Only a comparison knows more: `extract(year FROM d) > 2024` can be true, because it becomes a comparison of `d` with a day.
+- **Intervals can't be infinite,** as in DuckDB.
+- **They're stored like in DuckDB,** also in Parquet files: as the largest number of the type, and its negative.
+
 ## Intervals
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |

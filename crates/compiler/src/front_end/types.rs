@@ -47,8 +47,15 @@ fn common_float(left: Type, right: Type) -> Option<Type> {
     }
 }
 
+/// The number of a constant. An infinite date has none, because nothing can be calculated with it, see [`infinite`].
 pub fn constant(expr: &Expr) -> Option<i64> {
-    if let ExprKind::Constant(value) = expr.kind { Some(value) } else { None }
+    if let ExprKind::Constant(value) = expr.kind && !expr.ty.is_infinite(value) { Some(value) } else { None }
+}
+
+/// If it's a constant date or timestamp that's infinite: the same one as another type.
+pub fn infinite(expr: &Expr, ty: Type) -> Option<Expr> {
+    let ExprKind::Constant(value) = expr.kind else { return None };
+    ty.infinity().filter(|_| expr.ty.is_infinite(value)).map(|infinity| Expr::constant(if value > 0 { infinity } else { -infinity }, ty))
 }
 
 pub fn is_null(expr: &Expr) -> bool {
@@ -649,10 +656,13 @@ pub fn median(lower: Expr, upper: Expr) -> Expr {
         Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) => {
             // Always rounded down. The sum of two timestamps may not fit, but that of their halves does.
             let to = if ty == Type::Date { Type::Timestamp } else { ty };
-            let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day }).map(whole);
+            let moments = both().map(|day| if ty == Type::Date { moment(day, to) } else { day });
             let halves = add(moments.clone().map(|moment| Expr::arithmetic(Arithmetic::Floor, moment, number(2), Type::Int64)));
-            let rests = add(moments.map(|moment| Expr::arithmetic(Arithmetic::Modulo, moment, number(2), Type::Int64)));
-            add([halves, Expr::arithmetic(Arithmetic::Floor, rests, number(2), Type::Int64)]).cast(to)
+            let rests = add(moments.clone().map(|moment| Expr::arithmetic(Arithmetic::Modulo, moment, number(2), Type::Int64)));
+            let middle = add([halves, Expr::arithmetic(Arithmetic::Floor, rests, number(2), Type::Int64)]).cast(to);
+            // Next to an infinite one, there's no middle, but they can both be infinite.
+            let [lower, upper] = moments;
+            if to.infinity().is_some() { Expr::case(Expr::compare(Comparison::Eq, lower.clone(), upper), lower, middle) } else { middle }
         }
         _ => {
             // Without calculating anything if there's only one, so that it stays exactly the same.
@@ -769,6 +779,9 @@ pub(super) fn moment_or_date(value: Expr, ty: Type) -> Expr {
 
 /// The same moment with another type, or the last one before it that the type has. A date is midnight at its start. None of them has a time zone.
 pub(super) fn moment(value: Expr, ty: Type) -> Expr {
+    if let Some(infinite) = infinite(&value, ty) {
+        return infinite;
+    }
     match length_of_day(value.ty).cmp(&length_of_day(ty)) {
         Ordering::Less => { let unit = ratio(value.ty, ty); from_units(value, unit, ty) }
         Ordering::Equal => value,
@@ -835,6 +848,9 @@ fn without_digits(value: Expr, digits: u8) -> Expr {
 
 /// The same number as another type.
 pub(super) fn converted(value: Expr, ty: Type) -> Expr {
+    if let Some(infinite) = infinite(&value, ty) {
+        return infinite;
+    }
     // Then the calculation stays visible for whoever looks for one, such as comparisons with constants.
     let is_only_a_name = |from: Type| (from.stored(), from.limits()) == (ty.stored(), ty.limits());
     match (constant(&value), &value.kind) {
@@ -861,6 +877,13 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (Type::List(_), Type::List(_)) => return lists::compare(op, left, right),
         (Type::Time, Type::TimeNs) | (Type::TimeNs, Type::Time) => return compare(op, as_time(left, Type::TimeNs), as_time(right, Type::TimeNs)),
         (Type::Interval(a), Type::Interval(b)) if [a, b] != [IntervalKind::Days; 2] => return intervals::compare(op, left, right),
+        // Then nothing moves to the other side.
+        (left_ty, right_ty) if is_moment(left_ty) && is_moment(right_ty) && (infinite(&left, left_ty).is_some() || infinite(&right, right_ty).is_some()) => {
+            return Ok(match (infinite(&left, right_ty), infinite(&right, left_ty)) {
+                (Some(left), None) => Expr::compare(op.swapped(), right, left),
+                (_, right) => Expr::compare(op, left, right.expect("one of them is infinite")),
+            });
+        }
         _ => {}
     }
     if [left.ty, right.ty].contains(&Type::UInt64) && !left.ty.is_float() && !right.ty.is_float() {

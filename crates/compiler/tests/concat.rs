@@ -156,6 +156,9 @@ fn types() -> Vec<Type> {
 
 /// Any number of digits, and those around powers of ten and at the ends of what's possible.
 fn number(ty: Type, random: &mut Random) -> i64 {
+    if let Some(infinity) = ty.infinity().filter(|_| random.below(10) == 0) {
+        return if random.below(2) == 0 { infinity } else { -infinity };
+    }
     let mut limits = ty.limits();
     if ty.zone().is_some() {
         // At the very end, the local time doesn't fit anymore.
@@ -222,6 +225,9 @@ fn values(ty: Type, rows: usize, random: &mut Random) -> Vec<Option<i64>> {
     let (is_small, is_positive) = (random.below(2) == 0 && !ty.is_float(), random.below(2) == 0);
     let mut value = || {
         let number = number(ty, random);
+        if ty.is_infinite(number) {
+            return number;
+        }
         let number = if is_small { number % limit } else { number };
         if is_positive && !ty.is_float() { number.saturating_abs().min(ty.limits().max) } else { number }
     };
@@ -352,7 +358,8 @@ fn formats() {
             Type::Timestamp => 1000,
             _ => 1i128,
         };
-        let expected = |row: usize| data[0].values[row].map(|value| {
+        // There's no year for an infinite one.
+        let expected = |row: usize| data[0].values[row].filter(|value| !ty.is_infinite(*value)).map(|value| {
             let (mut text, mut rest) = (String::new(), &format[..]);
             while let Some((before, after)) = rest.split_once('%') {
                 let len = if after.starts_with('-') { 2 } else { 1 };

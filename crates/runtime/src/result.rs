@@ -505,7 +505,11 @@ mod tests {
             (-1, "1969-12-31 23:59:59.999999999"),
             (1_500_000_000, "1970-01-01 00:00:01.5"),
             (1_709_287_212_123_456_010, "2024-03-01 10:00:12.12345601"),
-            (i64::MIN, "1677-09-21 00:12:43.145224192"),
+            (i64::MIN + 2, "1677-09-21 00:12:43.145224194"),
+            // As DuckDB stores it, and then the smallest number, which is still before that.
+            (-i64::MAX, "-infinity"),
+            (i64::MIN, "-infinity"),
+            (i64::MAX, "infinity"),
         ] {
             assert_eq!(Value::TimestampNs(nanos).to_string(), text);
         }

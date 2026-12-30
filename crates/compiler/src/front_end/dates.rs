@@ -213,6 +213,16 @@ impl Interval {
     }
 }
 
+/// `infinity` and `-infinity`, for a date or a timestamp.
+pub fn infinite(text: &[u8], ty: Type) -> Option<i64> {
+    let (sign, word) = match text {
+        [b'-', word @ ..] => (-1, word),
+        [b'+', word @ ..] => (1, word),
+        word => (1, word),
+    };
+    ty.infinity().filter(|_| word.eq_ignore_ascii_case(b"infinity")).map(|infinity| sign * infinity)
+}
+
 /// The words of a text, where a unit can also come right after its number, and a number right after the unit before. There can be commas in between.
 fn words(text: &str) -> Vec<String> {
     let mut words: Vec<String> = vec![];

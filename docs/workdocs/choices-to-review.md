@@ -120,6 +120,11 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If a join makes far too many pairs of rows, it stops and the query starts again in another way,** once there are 32 million pairs and what's left would take at least four times as long as everything so far. Its files are read a second time then. If there's no better way after all, up to a fifth of the time was in vain.
 - **An average over a join can differ in the last digit from before,** if some tables are grouped before that. It's still calculated from the exact sum and count.
 
+- **What's calculated from an infinite date is null, unless it's a date or a timestamp itself.** So `valid_to - valid_from` is null for something that hasn't ended yet, and so is `extract(year FROM valid_to)`. In PostgreSQL, the first one is an error for dates and an infinite interval for timestamps, and the second one is `Infinity`. DuckDB returns a number without any meaning for two dates, and an error for two timestamps. If both timestamps are infinite in the same way, it's an error in both of them.
+- **`to_char` and `strftime` of an infinite date are null,** as in PostgreSQL. In DuckDB, they return `infinity`.
+- **A date plus a long interval is an error from the year 294247 on,** because there are no timestamps after that. In the others, it always is one, so they have the same limit. For intervals of up to 1,000 years, nothing checks it.
+- **A query with an interval above 292,000 years runs a second time from the start,** if that's only found out while it runs. Constants say it before. So it's only about intervals that are calculated, or come from a file or a text.
+
 <a id="reading-from-postgresql"></a>
 ## Reading from PostgreSQL
 

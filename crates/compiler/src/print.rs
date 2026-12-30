@@ -7,6 +7,7 @@ use std::fmt::{self, Write};
 /// Writes a value, given the number that stands for it. Not for text.
 pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
     match ty {
+        _ if ty.is_infinite(number) => f.write_str(if number > 0 { "infinity" } else { "-infinity" }),
         Type::Boolean => write!(f, "{}", number == 1),
         Type::Int32 | Type::Int64 | Type::Decimal { scale: 0, .. } => write!(f, "{number}"),
         Type::UInt64 => write!(f, "{}", unsigned(number)),

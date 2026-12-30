@@ -90,6 +90,9 @@ impl Series {
         if let Step::Fixed(step) = &step && types::constant(step) == Some(0) {
             return unsupported(format!("`{expr}`, because the step is 0"));
         }
+        if [&start, &stop].into_iter().any(|end| types::infinite(end, end.ty).is_some()) {
+            return Err(Error::NoResult(INFINITE.into()));
+        }
         let end = |end: Expr| -> Result<Expr> { Ok(known(if let Finish::FromUtc(_) = finish { zones::utc(end) } else { types::cast(end, ty)? })) };
         Ok(Series { ty, finish, start: end(start)?, stop: end(stop)?, step, has_stop: name == "generate_series" })
     }
@@ -174,7 +177,7 @@ impl Series {
                 let goes_up = step.goes_up();
                 let is_any = self.has_any(&start, &stop, goes_up)?;
                 let last = if self.has_stop { stop } else { limited_sum(if goes_up { Arithmetic::Subtract } else { Arithmetic::Add }, stop, 1) };
-                (Added::Months(self.ty, *step), vec![start, last, Expr::case(is_any, long(1), long(0))])
+                (Added::Months(self.ty, *step), vec![start, last, self.unless_infinite(Expr::case(is_any, long(1), long(0)))?])
             }
         })
     }
@@ -203,8 +206,19 @@ impl Series {
         Ok(Expr::of_row(RowFunction::List { of: self.ty, kind: ListRow::Series }, numbers))
     }
 
+    /// Something about the number of values. Fails if one of the ends is infinite.
+    fn unless_infinite(&self, count: Expr) -> Result<Expr> {
+        let ends = [&self.start, &self.stop].into_iter().filter(|end| end.ty.infinity().is_some() && types::constant(end).is_none());
+        let is_infinite = ends.map(|end| end.clone().is_infinite()).reduce(Expr::or);
+        is_infinite.map_or(Ok(count.clone()), |is_infinite| types::unless(is_infinite, INFINITE, count))
+    }
+
     /// How many values there are. If a part is null, that's 0, or null if `or_null`.
     fn count(&self, or_null: bool) -> Result<Expr> {
+        self.unless_infinite(self.count_without_end(or_null)?)
+    }
+
+    fn count_without_end(&self, or_null: bool) -> Result<Expr> {
         let Step::Fixed(step) = &self.step else { unreachable!("nobody knows how many there are with months") };
         let [start, stop] = [&self.start, &self.stop].map(|end| end.clone().cast(Type::Int64));
         if let (Some(start), Some(stop), Some(step)) = (types::constant(&self.start), types::constant(&self.stop), types::constant(step)) {
@@ -313,6 +327,9 @@ fn days_between(expr: &ast::Expr, ends: Type, step: &ast::Expr, scope: &mut dyn 
 fn per_micro(ty: Type) -> i64 {
     length_of_day(ty).expect("it's about days") / DAY
 }
+
+/// As in PostgreSQL and DuckDB, also with a `LIMIT`.
+const INFINITE: &str = "a series can't start or end with infinity";
 
 fn too_long() -> Error {
     Error::NoResult("the interval is too long".into())

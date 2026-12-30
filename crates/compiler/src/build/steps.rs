@@ -1,6 +1,6 @@
 //! Makes the steps of a loop.
 
-use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds}, GroupHashing};
+use crate::{Arithmetic, Bounds, Check, ColumnType, Comparison, ConstantText, DateFunction, Exact, Expr, ExprKind, Input, Loop, NumberSet, NumberTable, OffsetTable, Step, Text, TextFunction, Type, Value, ZoneFunction, ZoneKind, calendar::FAR, conversion_can_fail, from_float_order, plan::{either_bounds, extreme_bounds, infinities}, GroupHashing};
 use std::{collections::HashMap, hash::{DefaultHasher, Hash, Hasher}, sync::Arc};
 
 #[derive(Default)]
@@ -16,6 +16,8 @@ pub struct Steps {
     checks: usize,
     /// Set for the rest of a `CASE` that can't become a [table](Step::Lookup), so that nobody tries that again for each of its parts.
     has_no_table: bool,
+    /// Set if what comes next is a part of a calculation that has [looked for infinite values](Self::without_infinity) already.
+    is_part: bool,
 }
 
 #[derive(Clone)]
@@ -170,13 +172,14 @@ impl Steps {
 
     /// Adds the steps for an expression, unless it's known.
     pub fn expression(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+        let is_part = std::mem::take(&mut self.is_part);
         let key = key(expr);
         if let Some((value, can_fail)) = self.find_known(key).map(|known| (known.value, known.guard.is_some())) {
             self.checks += can_fail as usize;
             return value;
         }
         let checks = self.checks;
-        let value = self.calculate(expr, column);
+        let value = self.calculate(expr, is_part, column);
         let guard = (self.checks > checks).then_some(self.guards.current);
         self.known.insert(key, Known { value, guard, input: expr.is_input().then(|| expr.clone()) });
         value
@@ -207,8 +210,13 @@ impl Steps {
         value
     }
 
-    fn calculate(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+    fn calculate(&mut self, expr: &Expr, is_part: bool, column: &mut ColumnStep) -> Value {
+        if !is_part && let Some(value) = self.without_infinity(expr, column) {
+            return value;
+        }
         let has_no_table = std::mem::take(&mut self.has_no_table);
+        // Whatever else it's made of is a part of the same calculation.
+        let goes_on = expr.ty.infinity().is_none();
         match &expr.kind {
             ExprKind::Rest(text) if let ExprKind::Text(text) = &text.kind => self.text(text, true),
             ExprKind::Column(_) | ExprKind::Rest(_) | ExprKind::OfText { .. } | ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Place => column(self, expr),
@@ -233,7 +241,7 @@ impl Steps {
                 let [then, otherwise] = [(then, false), (otherwise, true)].map(|(value, negated)| {
                     self.guards.enter(condition, negated);
                     self.has_no_table = negated;
-                    let value = self.expression(value, column);
+                    let value = if goes_on && is_part { self.part(value, column) } else { self.expression(value, column) };
                     self.has_no_table = false;
                     self.guards.leave();
                     value
@@ -256,18 +264,24 @@ impl Steps {
                 self.add_bounded(Bounds::ANY, |out| Step::Arithmetic { out, op: Arithmetic::Add, left: high, right: low, check: None })
             }
             ExprKind::Extreme { largest, left, right } => {
-                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                let [left, right] = [left, right].map(|side| if goes_on && is_part { self.part(side, column) } else { self.expression(side, column) });
                 self.extreme(*largest, left, right, expr.ty)
             }
             ExprKind::Arithmetic { op, left, right } => {
-                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                let [left, right] = [left, right].map(|side| self.part(side, column));
                 let sides = [self.bounds(left), self.bounds(right)];
                 let check = self.check(op.range(sides[0], sides[1]), expr.ty);
+                if *op == Arithmetic::Add && check.is_none() && sides[1] == Bounds::constant(0) {
+                    return left;
+                }
                 let bounds = Bounds { nullable: self.any_nullable(&[left, right]), ..op.results(sides[0], sides[1]).within(expr.ty.limits()) };
                 self.add_bounded(bounds, |out| Step::Arithmetic { out, op: *op, left, right, check })
             }
+            ExprKind::Cast(value) if value.is_same_moment(expr.ty) => self.expression(value, column),
             ExprKind::Cast(value) => {
-                let value = self.expression(value, column);
+                // As a number, it's just what's stored.
+                let is_raw = goes_on && value.ty.infinity().is_some();
+                let value = if is_raw { self.expression(value, column) } else { self.part(value, column) };
                 let (bounds, exact) = (self.bounds(value), Exact::from(self.bounds(value)));
                 let Some(check) = self.check(exact, expr.ty) else { return value };
                 let bounds = Bounds { nullable: bounds.nullable, ..exact.within(expr.ty.limits()) };
@@ -284,7 +298,7 @@ impl Steps {
                 self.add_bounded(bounds, |out| Step::Random { out, value, key: *key })
             }
             ExprKind::Abs(value) => {
-                let mut value = self.expression(value, column);
+                let mut value = if is_part { self.part(value, column) } else { self.expression(value, column) };
                 let (nullable, Bounds { max, .. }) = (self.bounds(value).nullable, expr.ty.limits());
                 if !Exact::from(self.bounds(value)).abs().fits(expr.ty.limits()) {
                     let (before, check) = (value, Check { min: -max, max, when: self.when() });
@@ -295,7 +309,7 @@ impl Steps {
                 self.add_bounded(bounds, |out| Step::Abs { out, value })
             }
             ExprKind::OfDate { function, value } => {
-                let mut value = self.expression(value, column);
+                let mut value = self.part(value, column);
                 let bounds = self.bounds(value);
                 if !Exact::from(function.bounds(bounds)).fits(expr.ty.limits()) {
                     let possible = dates_with_result(*function, bounds, expr.ty.limits());
@@ -306,26 +320,28 @@ impl Steps {
                 self.add_bounded(bounds, |out| Step::OfDate { out, function: *function, value })
             }
             ExprKind::InZone { function, value } => {
-                let value = self.expression(value, column);
+                let value = self.part(value, column);
                 self.in_zone(*function, value, expr.ty)
             }
             ExprKind::FloatArithmetic { op, left, right } => {
-                let [left, right] = [left, right].map(|side| self.expression(side, column));
+                let [left, right] = [left, right].map(|side| if is_part { self.part(side, column) } else { self.expression(side, column) });
                 self.float_arithmetic(*op, left, right, expr.ty)
             }
             ExprKind::OfFloat { function, value } => {
-                let value = self.expression(value, column);
+                let value = if is_part { self.part(value, column) } else { self.expression(value, column) };
                 let bounds = Bounds { nullable: self.any_nullable(&[value]), ..expr.ty.limits() };
                 self.add_bounded(bounds, |out| Step::OfFloat { out, function: *function, value, ty: expr.ty.stored() })
             }
             ExprKind::Parsed { value, error } => {
                 let [value, error] = [value, error].map(|part| self.expression(part, column));
-                let bounds = Bounds { nullable: self.any_nullable(&[value]), ..expr.ty.limits() };
+                // Dates and timestamps are never checked again, so they can be infinite.
+                let all = if expr.ty.infinity().is_some() { self.bounds(value) } else { expr.ty.limits() };
+                let bounds = Bounds { nullable: self.any_nullable(&[value]), ..all };
                 let when = self.when();
                 self.add_bounded(bounds, |out| Step::Parsed { out, value, error, when })
             }
             ExprKind::Convert(from) => {
-                let value = self.expression(from, column);
+                let value = if is_part { self.part(from, column) } else { self.expression(from, column) };
                 self.convert(value, from.ty, expr.ty)
             }
             ExprKind::FloatOrder(value) => {
@@ -363,6 +379,83 @@ impl Steps {
                 self.boolean(&[], |out| Step::Not { out, value: present })
             }
         }
+    }
+
+    /// The same for a part of a calculation that has looked for infinite values already.
+    fn part(&mut self, expr: &Expr, column: &mut ColumnStep) -> Value {
+        self.is_part = true;
+        self.expression(expr, column)
+    }
+
+    /// A calculation with dates and timestamps of which some can be infinite. It's only done with the others. If the result is a date or a timestamp, it's as infinite as they are, and
+    /// anything else is null then. `None` if the bounds say that there are none.
+    fn without_infinity(&mut self, expr: &Expr, column: &mut ColumnStep) -> Option<Value> {
+        let mut infinite = vec![];
+        for moment in expr.moments() {
+            let value = self.expression(moment, column);
+            let possible = infinities(moment.ty, self.bounds(value));
+            if possible != [false; 2] {
+                infinite.push((moment, value, possible));
+            }
+        }
+        if infinite.is_empty() {
+            return None;
+        }
+        let null = self.add_bounded(Bounds::NULL, |out| Step::Null { out });
+        let (mut result, mut any) = (None, None);
+        // A date that's moved comes first. If something else is infinite, such as in `a + (b - c)`, the result is null.
+        let first_moment = expr.moments()[0];
+        for (moment, value, [before, after]) in infinite.iter().rev() {
+            let infinity = moment.ty.infinity().expect("it can be infinite");
+            let is = |steps: &mut Steps, op, number: i64| {
+                let number = steps.constant(number, moment.ty);
+                let is_there = steps.compare(op, *value, number);
+                if steps.bounds(is_there).nullable { steps.boolean(&[], |out| Step::OrZero { out, value: is_there }) } else { is_there }
+            };
+            let [first, last] = [(*before, Comparison::Le, -infinity), (*after, Comparison::Ge, infinity)].map(|(is_possible, op, number)| is_possible.then(|| is(self, op, number)));
+            let is_infinite = first.into_iter().chain(last).reduce(|left, right| self.boolean(&[], |out| Step::Or { out, left, right })).expect("one of them is possible");
+            if let Some(to) = expr.ty.infinity().filter(|_| *moment == first_moment) {
+                let [least, most] = [-to, to].map(|number| self.constant(number, expr.ty));
+                let own = match (first, last) {
+                    (Some(first), Some(_)) => self.add_bounded(expr.ty.values(), |out| Step::Select { out, condition: first, then: least, otherwise: most }),
+                    (Some(_), None) => least,
+                    _ => most,
+                };
+                result = Some(match any {
+                    None => own,
+                    Some(_) => self.add_bounded(Bounds { nullable: true, ..self.bounds(own) }, |out| Step::Select { out, condition: is_infinite, then: own, otherwise: null }),
+                });
+            }
+            any = Some(any.map_or(is_infinite, |any| self.boolean(&[], |out| Step::Or { out, left: any, right: is_infinite })));
+        }
+        let any = any.expect("there's at least one");
+        // In place of the infinite ones, there's a usual date. Nothing that's calculated from it is right anywhere else, and nothing in there can fail for it.
+        let known = self.known.clone();
+        self.guards.enter(any, true);
+        for (moment, value, _) in &infinite {
+            let zero = self.constant(0, moment.ty);
+            let limits = moment.ty.limits();
+            let bounds = self.bounds(*value);
+            let bounds = Bounds { min: bounds.min.clamp(limits.min, limits.max).min(0), max: bounds.max.clamp(limits.min, limits.max).max(0), nullable: bounds.nullable };
+            let finite = self.add_bounded(bounds, |out| Step::Select { out, condition: any, then: zero, otherwise: *value });
+            self.known.insert(key(moment), Known { value: finite, guard: None, input: None });
+        }
+        let value = self.calculate(expr, true, column);
+        self.guards.leave();
+        self.known = known;
+        // If something else that goes into it is null, so is the result.
+        let is_picked = if result.is_some() && self.bounds(value).nullable {
+            let present = self.boolean(&[], |out| Step::Present { out, value });
+            self.boolean(&[], |out| Step::And { out, left: any, right: present })
+        } else {
+            any
+        };
+        let other = self.bounds(value);
+        let bounds = match result.map(|result| self.bounds(result)) {
+            Some(own) => Bounds { min: own.min.min(other.min), max: own.max.max(other.max), nullable: own.nullable || other.nullable },
+            None => Bounds { nullable: true, ..other },
+        };
+        Some(self.add_bounded(bounds, |out| Step::Select { out, condition: is_picked, then: result.unwrap_or(null), otherwise: value }))
     }
 
     /// A time in another zone, or how far it is from there.

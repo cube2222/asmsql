@@ -609,6 +609,13 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             Ok(Expr::text(if types::is_null(&value) && !types::is_typed_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
         }
         ("setseed", [value]) => random::set_seed(expr, value),
+        ("isinf" | "isfinite", [value]) => {
+            let days = expression(value, scope)?;
+            if !types::is_moment(days.ty) {
+                return expression(&filled(if name == "isinf" { "abs(a) = 'inf'::DOUBLE" } else { "abs(a) < 'inf'::DOUBLE" }, &[("a", value)]), scope);
+            }
+            Ok(if name == "isinf" { days.is_infinite() } else { not(days.is_infinite()) })
+        }
         ("make_interval", [years, months, weeks, days, hours, minutes, seconds]) => {
             let values = [("a", years), ("b", months), ("c", weeks), ("d", days), ("e", hours), ("f", minutes), ("g", seconds)];
             expression(&filled("to_years(a) + to_months(b) + to_days(7 * c + d) + to_hours(e) + to_minutes(f) + to_seconds(g)", &values), scope)
@@ -1114,7 +1121,8 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     for expr in list {
         // Next to a moment, the value would have to become one as well.
         let is_known = |value: Expr| types::constant(&value).is_some() && (value.ty.zone().is_none() || known.ty.zone().is_some());
-        let is_constant = string(expr).is_some() || integer(expr).is_some() || is_known(expression(expr, scope)?);
+        let is_infinite = string(expr).is_some_and(|text| known.ty.infinity().is_some() && literal_of(text, known.ty).is_ok_and(|value| types::infinite(&value, known.ty).is_some()));
+        let is_constant = !is_infinite && (string(expr).is_some() || integer(expr).is_some() || is_known(expression(expr, scope)?));
         if is_constant { constants.push(expr) } else { others.push(expr) }
     }
     let mut any = if constants.is_empty() { None } else { Some(one_of_constants(known, &constants, scope)?) };
@@ -1166,6 +1174,9 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
+        if types::infinite(&constant, value.ty).is_some() {
+            return not_supported();
+        }
         let constant = intervals::key(constant);
         let comparable = constant.ty == value.ty || types::is_exact_number(constant.ty) && types::is_exact_number(value.ty);
         if comparable && let Some(number) = constant.large_constant() {

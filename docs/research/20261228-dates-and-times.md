@@ -56,6 +56,18 @@ Months and days have 32 bits each, as in the other engines. So an interval can h
 - **A large one has a length of 96 bits.** It comes first, with its most significant byte at the start, so everything that sorts or compares texts still works. What it's compared by is only these 12 bytes, which is a text without an address.
 - **Whatever only needs the parts never starts again,** such as `extract(year FROM i)` for a column of a file.
 - **All tests for intervals also run with large ones,** and have to return the same.
+- **Normal intervals take as long as before.** Only `TRY_CAST(s AS INTERVAL)` has one check more, which takes about 1 ns for each row.
+
+<a id="infinite-dates"></a>
+## Infinite dates
+
+They're the largest number of the type and its negative, as in DuckDB. For everything that only compares, sorts or moves values, that's enough. Calculating with them is what needs care: a day after the last number is an error, and a day before it a date in the year 5881580.
+
+- **Only calculations look for them, and only if there can be some.** The largest and smallest value of a column nearly always rule it out, and then the generated code is the same as before. They're missing for CSV, JSON, and a few Parquet files.
+- **What it costs,** as CPU time over 6M rows: nothing measurable for Parquet, in 14 queries. For CSV, seven queries take 0 to 5% longer, apart from groups by `date_trunc('month', t)`, with 165 instead of 150 ms.
+- **It's one check for a whole calculation, and not for each step of it.** `date_trunc('month', t) + INTERVAL '1 day'` has about ten steps. If `t` is infinite, so is the result, whatever is in between. If the result isn't a date or a timestamp, it's null.
+- **The check is added when the code is generated,** after all rules of the optimizer. So these still see `t::DATE = '2024-01-01'` as a condition about `t`, and skip row groups.
+- **Texts take the rare path** that's there for years after 9999 anyway, so printing a usual date takes as long as before.
 
 ## Functions of dates
 

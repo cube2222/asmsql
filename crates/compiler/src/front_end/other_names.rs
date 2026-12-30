@@ -77,8 +77,6 @@ const NAMES: &[(&str, &str)] = &[
     ("array_where(a, b)", "list_filter(a, lambda x, i: b[i])"),
     // Floats
     ("isnan(a)", "a = 'nan'::DOUBLE"),
-    ("isinf(a)", "abs(a) = 'inf'::DOUBLE"),
-    ("isfinite(a)", "abs(a) < 'inf'::DOUBLE"),
     // Aggregates
     ("max(a, b)", "array_agg(a ORDER BY a DESC LIMIT b) FILTER (WHERE a IS NOT NULL)"),
     ("min(a, b)", "array_agg(a ORDER BY a LIMIT b) FILTER (WHERE a IS NOT NULL)"),

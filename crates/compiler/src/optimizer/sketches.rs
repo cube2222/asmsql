@@ -37,7 +37,7 @@ impl Planner<'_> {
         let has_enough = |from: usize| rows >= self.options.sketch_from.unwrap_or(from);
         let known = self.known_values(number, &mut HashMap::new());
         let has_many = |of: &Expr| {
-            let Bounds { min, max, .. } = input.before_grouping(of.clone()).map_or(of.ty.limits(), |of| of.bounds(&|number| known[number]));
+            let Bounds { min, max, .. } = input.before_grouping(of.clone()).map_or(of.ty.values(), |of| of.bounds(&|number| known[number]));
             of.ty.is_text() || max as i128 - min as i128 >= FEW_VALUES
         };
         // Counting needs groups for all of them or for none.

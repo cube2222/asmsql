@@ -348,7 +348,9 @@ impl TextFunction {
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
             TextFunction::Number(numbers) => numbers.bounds(),
             TextFunction::List(function) => function.bounds(),
-            _ => self.ty().limits(),
+            // Unlike in a cast, there's always a day in a format.
+            TextFunction::ParseMoment { format, .. } => format.ty.limits(),
+            _ => self.ty().values(),
         }
     }
 

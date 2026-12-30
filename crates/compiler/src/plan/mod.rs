@@ -20,7 +20,7 @@ mod windows;
 
 pub use aggregates::{Aggregate, BestRow, OfCounts, OfPairs, Precision, Spread, TextOfRows, collected, with_sorted_texts};
 pub use change::{Copied, Kept, Numbering};
-pub use expr::{Each, Expr, ExprKind, PLACES_IN_MORSEL, Reduce, either_bounds, extreme_bounds};
+pub use expr::{Each, Expr, ExprKind, PLACES_IN_MORSEL, Reduce, either_bounds, extreme_bounds, infinities};
 pub use facts::{Column, Estimate, Facts, Schema, UnsupportedColumn};
 pub use joins::{BestMatch, JoinInput, JoinKind, JoinTree, conditions_of};
 pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition, NO_RESULT, TOO_LARGE, TextCondition, TextKeyCondition};

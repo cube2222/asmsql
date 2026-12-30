@@ -347,7 +347,7 @@ impl ListFunction {
     pub fn bounds(&self) -> Bounds {
         match self.kind {
             ListKind::Length | ListKind::Position(_) | ListKind::FirstNull | ListKind::FirstPresent | ListKind::LongestRun | ListKind::Fold(Fold::Count) => Bounds::new(0, i32::MAX as i64),
-            _ => self.ty().limits(),
+            _ => self.ty().values(),
         }
     }
 

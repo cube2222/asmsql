@@ -218,7 +218,7 @@ impl RowFunction {
         match self {
             RowFunction::Position | RowFunction::Levenshtein | RowFunction::List { kind: ListRow::Position | ListRow::CountCommon, .. } => Bounds::new(0, i32::MAX as i64),
             RowFunction::Large(function) => function.bounds(),
-            _ => self.ty().limits(),
+            _ => self.ty().values(),
         }
     }
 

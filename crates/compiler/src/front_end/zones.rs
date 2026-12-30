@@ -33,6 +33,9 @@ fn in_zone(zone: Zone, kind: ZoneKind, value: Expr, ty: Type) -> Expr {
     if is_null(&value) {
         return Expr::null(ty);
     }
+    if let Some(infinite) = types::infinite(&value, ty) {
+        return infinite;
+    }
     if let Some(result) = constant(&value).map(|time| function.apply(time)).filter(|result| ty.limits().contains(*result)) {
         return Expr::constant(result as i64, ty);
     }

@@ -11,10 +11,11 @@ use super::{calendar::SingleDate, division::{divide, rounded_down}};
 use crate::{
     Arithmetic, Bounds, ConstantText, DateFunction, IntervalKind, SHORT_TEXT, Type,
     calendar::DAY,
+    plan::infinities,
     decode_text::{AFTER, copy},
     text::{address, length, numbers_at},
 };
-use backend::{B16, BitRange, Builder, Cond, D2, H8, Mask, P, S4, Val, Var, X};
+use backend::{B16, BitRange, Builder, Cond, D2, H8, Label, Mask, P, S4, Val, Var, X};
 use std::{array::from_fn, ops::Range, sync::LazyLock};
 
 /// How much is written after the end of a text.
@@ -60,6 +61,14 @@ const fn lane(number: u32) -> u64 {
 pub enum FormPart<'a> {
     Text(&'a [u8]),
     Number(Var<X>, usize),
+}
+
+/// A date or a timestamp that can be infinite, and where to go on if it is.
+#[derive(Clone, Copy)]
+struct Infinite {
+    number: Var<X>,
+    infinity: i64,
+    done: Label,
 }
 
 /// Writes a text for each row, one after the other.
@@ -200,9 +209,17 @@ impl<'a> TextWriter<'a> {
                 let fraction = self.f.msub_x(whole, one, size);
                 self.fraction(fraction, scale as usize);
             }
-            Type::Date => self.date(number, bounds),
-            Type::Timestamp => self.timestamp(number, 6),
-            Type::TimestampNs => self.timestamp(number, 9),
+            Type::Date | Type::Timestamp | Type::TimestampNs => {
+                let infinite = (infinities(ty, bounds) != [false; 2]).then(|| Infinite { number, infinity: ty.infinity().expect("it can be infinite"), done: self.f.label() });
+                match ty {
+                    Type::Date => self.date(number, bounds, infinite),
+                    Type::Timestamp => self.timestamp(number, 6, infinite),
+                    _ => self.timestamp(number, 9, infinite),
+                }
+                if let Some(Infinite { done, .. }) = infinite {
+                    self.f.place(done);
+                }
+            }
             Type::Interval(IntervalKind::Time) => self.hours(number),
             Type::Interval(kind) if !kind.has_parts() => self.interval(number),
             Type::Time => self.time_of_day(number, 6),
@@ -439,7 +456,7 @@ impl<'a> TextWriter<'a> {
         self.write(bytes, count);
     }
 
-    fn date(&mut self, days: Var<X>, bounds: Bounds) {
+    fn date(&mut self, days: Var<X>, bounds: Bounds, infinite: Option<Infinite>) {
         let f = &mut *self.f;
         let date = SingleDate::new(f, days.fixed());
         let [year, month, day] = [DateFunction::Year, DateFunction::Month, DateFunction::Day].map(|function| date.apply(f, function).expect("there's one for these"));
@@ -465,6 +482,9 @@ impl<'a> TextWriter<'a> {
 
         let was_rare = self.f.set_rare(true);
         self.f.place(rare);
+        if let Some(infinite) = infinite {
+            self.infinity(infinite);
+        }
         // The year before 1 is 1 BC.
         let f = &mut *self.f;
         let zero = f.constant::<X>(0);
@@ -482,8 +502,28 @@ impl<'a> TextWriter<'a> {
         self.f.place(done);
     }
 
+    /// Writes `infinity` or `-infinity` if it is, and nothing else then.
+    fn infinity(&mut self, Infinite { number, infinity, done }: Infinite) {
+        self.is_empty = false;
+        let f = &mut *self.f;
+        let finite = f.label();
+        let (size, infinity) = (f.abs_x(number), f.constant::<X>(infinity as u64));
+        f.branch_x(size, Cond::Below, infinity, finite);
+        let is_negative = f.lsr_x(number, 63);
+        self.minus(is_negative);
+        let f = &mut *self.f;
+        let (word, len) = (f.constant::<B16>(from_fn(|i| b"infinity".get(i).copied().unwrap_or(0))), f.constant::<X>(8));
+        self.write(word, len);
+        self.f.jump(done);
+        self.f.place(finite);
+    }
+
     /// In a unit that is a second divided by a power of ten.
-    fn timestamp(&mut self, number: Var<X>, places: usize) {
+    fn timestamp(&mut self, number: Var<X>, places: usize, infinite: Option<Infinite>) {
+        // The first and the last days with nanoseconds aren't rare.
+        if let Some(infinite) = infinite.filter(|_| places == 9) {
+            self.infinity(infinite);
+        }
         let day = DAY as u64 * (POWERS[places] / POWERS[6]);
         let f = &mut *self.f;
         let days = rounded_down(f, Arithmetic::Floor, number.fixed(), day as i64);
@@ -491,7 +531,7 @@ impl<'a> TextWriter<'a> {
         let time = f.msub_x(days, one_day, number);
         let (days, time) = (f.variable(days), f.variable(time));
         let limits = if places == 6 { Type::Timestamp.limits() } else { Type::TimestampNs.limits() };
-        self.date(days, Bounds::new(limits.min.div_euclid(day as i64), limits.max.div_euclid(day as i64)));
+        self.date(days, Bounds::new(limits.min.div_euclid(day as i64), limits.max.div_euclid(day as i64)), infinite);
 
         self.clock(time.fixed(), places, b" 00:00:00.000000");
     }

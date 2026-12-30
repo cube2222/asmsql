@@ -14,7 +14,7 @@ use crate::{
     unnest::UnnestTable,
 };
 use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, Known, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing, seed_for_file};
-use std::{any::Any, collections::HashMap, sync::Arc, time::Instant};
+use std::{any::Any, cell::Cell, collections::HashMap, sync::Arc, time::Instant};
 
 /// What's written down while a statement runs.
 #[derive(Clone, Copy, PartialEq)]
@@ -113,7 +113,8 @@ impl<'a> Execution<'a> {
         // Without this one, others may get by with less memory.
         let is_attempt = matches!(part.then, Then::Store { unless: Some(_), .. });
         let needs_less = planner.can_need_less_memory(part.number);
-        let rows = match if is_attempt || needs_less { catch(|| self.rows_of(&part, &own_cancel)) } else { self.rows_of(&part, &own_cancel) } {
+        let is_large = Cell::new(false);
+        let rows = match if is_attempt || needs_less { catch(|| self.rows_of(&part, &is_large, &own_cancel)) } else { self.rows_of(&part, &is_large, &own_cancel) } {
             Ok(rows) => rows,
             Err(error) if matches!(error, crate::Error::TooMany) || is_attempt && matches!(error, crate::Error::QueryMemory(_)) => {
                 planner.finished(part.number, Outcome::TooMany);
@@ -131,7 +132,10 @@ impl<'a> Execution<'a> {
             Err(error) => return Err(error),
         };
         cancel.note(|| format!("part {} has {} row{}, after {}", part.number, grouped(rows.len()), if rows.len() == 1 { "" } else { "s" }, in_ms(start.elapsed())));
-        let outcome = match part.then {
+        // With too many rows, it becomes a part of another query again, as it was before.
+        let has_too_many = matches!(part.then, Then::Store { unless: Some(many), .. } if rows.len() >= many);
+        let then = if is_large.get() && !has_too_many { planner.has_large_decimals(part.number, &part.then) } else { part.then };
+        let outcome = match then {
             _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
             Then::Return(columns) => {
                 let (names, types) = columns.into_iter().unzip();
@@ -143,7 +147,7 @@ impl<'a> Execution<'a> {
                 Ok(value) => Outcome::Constant(value),
                 Err(error) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             },
-            Then::Store { unless: Some(many), .. } if rows.len() >= many => Outcome::TooMany,
+            _ if has_too_many => Outcome::TooMany,
             Then::Store { types, columns, adds_to, .. } => match self.store(part.number, rows, &columns, &types, adds_to, part.numbered) {
                 Err(crate::Error::QueryMemory(_)) if is_attempt => Outcome::TooMany,
                 stored => Outcome::Stored(stored?),
@@ -211,13 +215,24 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    fn rows_of(&self, part: &Part, cancel: &Cancel) -> Result<Rows> {
-        let (Some(copy), Then::Return(columns)) = (self.copy, &part.then) else { return self.collected(part, None, cancel) };
-        let to = copy.start(columns)?;
-        // If the part fails, it may run again in another way. Aggregates do that if a sum needs more than 64 bits.
+    /// Sets `is_large` if it ran with its [large plan](Part::large).
+    fn rows_of(&self, part: &Part, is_large: &Cell<bool>, cancel: &Cancel) -> Result<Rows> {
+        let (Some(copy), Then::Return(columns)) = (self.copy, &part.then) else { return self.collected(part, is_large, None, cancel) };
+        // If the part fails, it may run again in another way.
         let can_fail = || part.plan.operators().iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) || part.plan.exprs().iter().any(|expr| expr.is_fallible());
-        let goes_on = copy.can_start_again() || !can_fail();
-        let rows = self.collected(part, Some(&*to).filter(|_| goes_on), cancel)?;
+        let (to, rows) = match &part.large {
+            // The types of its columns aren't known before.
+            Some(large) => {
+                let rows = self.collected(part, is_large, None, cancel)?;
+                (copy.start(if is_large.get() { &large.result } else { columns })?, rows)
+            }
+            None => {
+                let to = copy.start(columns)?;
+                let goes_on = copy.can_start_again() || !can_fail();
+                let rows = self.collected(part, is_large, Some(&*to).filter(|_| goes_on), cancel)?;
+                (to, rows)
+            }
+        };
         copy.add_rows(&*to, &rows, cancel)?;
         let count = to.finish(cancel)?;
         cancel.note(|| format!("wrote {} row{}", grouped(count), if count == 1 { "" } else { "s" }));
@@ -225,10 +240,14 @@ impl<'a> Execution<'a> {
     }
 
     /// With `to`, there are none if they can go to the file while the part runs.
-    fn collected(&self, Part { number, plan, first_of_each, is_repeated, counts_pairs, then, .. }: &Part, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+    fn collected(&self, part: &Part, is_large: &Cell<bool>, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+        let Part { number, plan, first_of_each, is_repeated, then, .. } = part;
         let hashing = Hashing::of_part(*number, self.seed, self.engine.options.groups.hash_mask);
         let to = to.filter(|_| first_of_each.is_none() && !is_repeated);
-        let rows = self.rows(plan, hashing, matches!(then, Then::Store { unless: Some(_), .. }), *counts_pairs, to, cancel)?;
+        let rows = match plan.source() {
+            Plan::Join { .. } => self.joined_rows(part, hashing, is_large, to, cancel)?,
+            _ => self.rows(plan, hashing, matches!(then, Then::Store { unless: Some(_), .. }), to, cancel)?,
+        };
         Ok(match *first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if *is_repeated => rows.repeated(),
@@ -236,9 +255,9 @@ impl<'a> Execution<'a> {
         })
     }
 
-    /// Runs a plan that only reads tables and stored results. With `only_if_few`, nobody needs the rows if there are as many as its limit allows. If that's clear
+    /// Runs a plan that only reads a single table or a stored result. With `only_if_few`, nobody needs the rows if there are as many as its limit allows. If that's clear
     /// before, this returns [`Error::TooMany`](crate::Error::TooMany).
-    fn rows(&self, plan: &Plan, hashing: Hashing, only_if_few: bool, counts_pairs: bool, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+    fn rows(&self, plan: &Plan, hashing: Hashing, only_if_few: bool, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory) = (self.engine, self.memory);
         Ok(match plan.source() {
             Plan::Scan { origin: Origin::Union { sides, .. }, .. } => {
@@ -262,7 +281,7 @@ impl<'a> Execution<'a> {
                     }
                 }
             }
-            _ => self.joined_rows(plan, hashing, counts_pairs, to, cancel)?,
+            _ => unreachable!("joins run in another way"),
         })
     }
 
@@ -278,20 +297,32 @@ impl<'a> Execution<'a> {
         plan.tables_mut().into_iter().map(table).unzip()
     }
 
-    fn joined_rows(&self, plan: &Plan, hashing: Hashing, counts_pairs: bool, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
-        let (engine, memory) = (self.engine, self.memory);
-        let mut plan = plan.clone();
-        let (tables, names) = self.tables_of(&mut plan);
-        let joins = |filters_early: bool| Joins::new(&plan, hashing, filters_early).map(|joins| joins.expect("it has a join").counting(counts_pairs));
-        let first = joins(engine.options.joins.filters_early)?;
+    fn joined_rows(&self, Part { plan, counts_pairs, large, .. }: &Part, hashing: Hashing, is_large: &Cell<bool>, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+        let engine = self.engine;
+        let mut known = plan.clone();
+        let (tables, names) = self.tables_of(&mut known);
+        let joins = |plan: &Plan, filters_early: bool| Joins::new(plan, hashing, filters_early).map(|joins| joins.expect("it has a join").counting(*counts_pairs));
+        let run = |joined: &Joins, cancel: &Cancel| {
+            let with_large = |rows: usize| -> Result<Option<Joins>> {
+                let Some(large) = large.as_ref().filter(|large| large.is_needed(plan, rows)) else { return Ok(None) };
+                cancel.note(|| format!("  up to {} rows are possible, so decimals have 128 bits", grouped(rows)));
+                is_large.set(true);
+                let mut known = large.plan.clone();
+                self.tables_of(&mut known);
+                Ok(Some(joins(&known, joined.filters_early)?))
+            };
+            engine.run_joins(&tables, &names, joined, &with_large, to, self.memory, cancel)
+        };
+        let first = joins(&known, engine.options.joins.filters_early)?;
         if !first.filters_early || first.tables.iter().all(|table| table.then.is_empty()) {
-            return engine.run_joins(&tables, &names, &first, to, memory, cancel);
+            return run(&first, cancel);
         }
         // Its error must not stop the second try, which decides whether the row with it matters.
-        match engine.run_joins(&tables, &names, &first, to, memory, &cancel.inner()) {
+        match run(&first, &cancel.inner()) {
             Err(crate::Error::Compiler(error)) if error.is_about_row() => {
                 to.map_or(Ok(()), |to| to.start_again())?;
-                engine.run_joins(&tables, &names, &joins(false)?, to, memory, cancel)
+                is_large.set(false);
+                run(&joins(&known, false)?, cancel)
             }
             rows => rows,
         }

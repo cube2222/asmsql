@@ -2,12 +2,9 @@
 
 use crate::{Result, batch::Columns, kernels::compile};
 use backend::Kernel;
+pub use extension::BATCH;
 use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, NOT_FULL, OUT_OF_RANGE, PLACES_IN_MORSEL, Pipeline, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, error_at};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
-
-/// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
-/// words of a bitmap.
-pub const BATCH: usize = 2048;
 
 /// A thread's end of a scan.
 pub trait Sink {
@@ -38,7 +35,7 @@ pub trait Sink {
     fn end_morsel(&mut self) {}
 }
 
-impl<S: Sink> Sink for &mut S {
+impl<S: Sink + ?Sized> Sink for &mut S {
     fn start_table(&mut self, number: usize) {
         (**self).start_table(number);
     }

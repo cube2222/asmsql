@@ -111,7 +111,7 @@ impl OfMorsel<'_> {
     ///
     /// # Safety
     /// See [`Sink::batch`].
-    pub unsafe fn batch(&mut self, place: Range<usize>, columns: &mut dyn Columns, sink: &mut impl Sink) -> Result<()> {
+    pub unsafe fn batch(&mut self, place: Range<usize>, columns: &mut dyn Columns, sink: &mut dyn Sink) -> Result<()> {
         debug_assert!(place.start.is_multiple_of(64) && place.len() <= BATCH);
         self.rows.clear();
         let words = self.bits.iter().enumerate().take(place.end.div_ceil(64)).skip(place.start / 64);

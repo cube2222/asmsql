@@ -2,3 +2,7 @@
 name = "extension"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+backend = { path = "../backend" }
+thiserror = "2.0.21"

@@ -1,9 +1,8 @@
 //! The limit for the memory of a query.
 
 use crate::{Error, Result, broken::fail, schedule::Cancel};
+pub use extension::{Buffer, Counted, Memory, ReadMemory};
 use std::{
-    cell::Cell,
-    ops::{Deref, DerefMut},
     sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}},
     time::Duration,
 };
@@ -258,102 +257,13 @@ impl Drop for Later {
     }
 }
 
-/// What a thread needs for reading a table, apart from what's in the file. It's given back once the thread is done. If it's too much, the query fails, see
-/// [`QueryMemory::keep`].
-pub struct ReadMemory<'a> {
-    memory: &'a QueryMemory,
-    bytes: Cell<usize>,
-    /// How much of it is for decompressing zstd. A thread has a single decoder for all columns, which keeps its memory.
-    decoder: Cell<usize>,
-    /// No other one has the same.
-    number: usize,
-}
-
-impl<'a> ReadMemory<'a> {
-    pub fn new(memory: &'a QueryMemory) -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(1);
-        ReadMemory { memory, bytes: Cell::new(0), decoder: Cell::new(0), number: NEXT.fetch_add(1, Relaxed) }
+impl Memory for QueryMemory {
+    fn take(&self, bytes: usize) -> extension::Result<()> {
+        Ok(QueryMemory::take(self, bytes, self.limit_without_writing())?)
     }
 
-    pub fn add(&self, bytes: usize) {
-        self.memory.keep(bytes);
-        self.bytes.set(self.bytes.get() + bytes);
-    }
-
-    /// Before a page with this many bytes is decompressed from zstd.
-    pub fn count_decoder(&self, bytes: usize) {
-        self.add(bytes.saturating_sub(self.decoder.get()));
-        self.decoder.set(bytes.max(self.decoder.get()));
-    }
-}
-
-impl Drop for ReadMemory<'_> {
-    fn drop(&mut self) {
-        self.memory.counter.used.fetch_sub(self.bytes.get(), Relaxed);
-    }
-}
-
-/// How many bytes of a buffer count for whoever uses it at the moment. The engine keeps buffers for the next query, and one that needs less than the query
-/// before shouldn't fail because of what's still there.
-#[derive(Default)]
-pub struct Counted {
-    bytes: usize,
-    by: usize,
-}
-
-impl Counted {
-    /// Has to be called before there's more in the buffer.
-    #[inline(always)]
-    pub fn grow_to(&mut self, bytes: usize, memory: &ReadMemory) {
-        if bytes > self.bytes || self.by != memory.number {
-            self.grow(bytes, memory);
-        }
-    }
-
-    #[cold]
-    fn grow(&mut self, bytes: usize, memory: &ReadMemory) {
-        let before = if self.by == memory.number { self.bytes } else { 0 };
-        *self = Counted { bytes, by: memory.number };
-        memory.add(bytes - before);
-    }
-}
-
-/// Values that are used again for the next page or batch, where a file decides how many there are.
-pub struct Buffer<T> {
-    values: Vec<T>,
-    pub counted: Counted,
-}
-
-impl<T> Default for Buffer<T> {
-    fn default() -> Self {
-        Buffer { values: vec![], counted: Counted::default() }
-    }
-}
-
-impl<T> Buffer<T> {
-    /// Makes room for this many values. Has to be called before they are added.
-    pub fn make_room(&mut self, len: usize, memory: &ReadMemory) {
-        let before = self.values.capacity();
-        // It should rarely have to grow.
-        let room = if len > before { len.max(2 * before) } else { len };
-        self.counted.grow_to(room * size_of::<T>(), memory);
-        if len > before {
-            self.values.reserve_exact(room - self.values.len());
-        }
-    }
-}
-
-impl<T> Deref for Buffer<T> {
-    type Target = Vec<T>;
-
-    fn deref(&self) -> &Vec<T> {
-        &self.values
-    }
-}
-
-impl<T> DerefMut for Buffer<T> {
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        &mut self.values
+    fn give_back(&self, bytes: usize) {
+        self.counter.used.fetch_sub(bytes, Relaxed);
     }
 }
 

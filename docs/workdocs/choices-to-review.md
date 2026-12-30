@@ -130,7 +130,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 <a id="reading-from-postgresql"></a>
 ## Reading from PostgreSQL
 
-These are from the [design](postgresql.md), and nothing of it is built yet. So changing them costs nothing now.
+These are from the [design](postgresql.md). Only the ones about connecting are built, so changing the others costs nothing now.
 
 - **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
 - **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
@@ -138,6 +138,9 @@ These are from the [design](postgresql.md), and nothing of it is built yet. So c
 - **Enums are ordered by their text,** not in the order in which they were made.
 - **`bytea` is shown as PostgreSQL does it,** as in `\x00ff`. In Parquet files, we read bytes as text.
 - **No order is promised for rows from PostgreSQL** without an `ORDER BY`, also with a `LIMIT`. PostgreSQL doesn't promise one either, and an index returns them in another order than ranges of pages. For files, it stays as it is.
+- **A password is never sent as it is over a network without encryption,** and that's an error which says so. `psql` does it. It only matters for servers that ask for that, which is rare. With MD5 and SCRAM, nothing changes.
+- **Connecting takes 30 seconds at most,** unless `connect_timeout` says otherwise. `psql` waits as long as the system does, which can be minutes.
+- **Settings that we don't have** are an error if they're in the URL or a service, such as certificates of the client. In a variable, they're ignored, unless the connection would be less safe without them, such as `PGSSLCRL`.
 
 <a id="reading-vortex-files"></a>
 ## Reading Vortex files

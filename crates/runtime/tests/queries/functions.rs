@@ -651,24 +651,37 @@ fn errors_of_sorted_rows() {
     }
 }
 
-const SPREADS: [&str; 4] = ["stddev", "stddev_pop", "variance", "var_pop"];
+const SPREADS: [&str; 7] = ["stddev", "stddev_pop", "variance", "var_pop", "skewness", "kurtosis", "kurtosis_pop"];
 
-/// What these are for whole numbers, each of which stands for `unit`. The sums are exact.
-fn exact_spreads(numbers: &[i64], unit: f64) -> [Option<f64>; 4] {
+/// What these are for whole numbers, each of which stands for `unit`, and which size an error has to be compared with. The sums are exact, or for the last three, about the exact distances from
+/// the average.
+fn exact_spreads(numbers: &[i64], unit: f64) -> [Option<[f64; 2]>; 7] {
     let count = numbers.len() as i128;
     let distances = || numbers.iter().map(|number| *number as i128 - numbers[0] as i128);
     let squares = count * distances().map(|distance| distance * distance).sum::<i128>() - distances().sum::<i128>().pow(2);
     let variance = |least: i128, by: i128| (count >= least).then(|| squares as f64 / (count * by) as f64 * unit * unit);
     let [sample, all] = [variance(2, count - 1), variance(1, count)];
-    [sample.map(f64::sqrt), all.map(f64::sqrt), sample, all]
+    let sum = distances().sum::<i128>();
+    let average = |of: &dyn Fn(f64) -> f64| distances().map(|distance| of((distance * count - sum) as f64)).sum::<f64>() / count as f64;
+    let (n, square) = (count as f64, average(&|distance| distance.powi(2)));
+    let shape = |least: i128, result: &dyn Fn() -> [f64; 2]| (count >= least && squares > 0).then(result);
+    let [cube, size] = [average(&|distance| distance.powi(3)), average(&|distance| distance.abs().powi(3))].map(|cube| cube / square.powf(1.5));
+    let skewness = shape(3, &|| [cube, size].map(|cube| cube * (n * (n - 1.0)).sqrt() / (n - 2.0)));
+    let fourth = average(&|distance| distance.powi(4)) / square.powi(2);
+    let kurtosis = shape(4, &|| [(n + 1.0) * fourth - 3.0 * (n - 1.0), (n + 1.0) * fourth].map(|distance| (n - 1.0) / ((n - 2.0) * (n - 3.0)) * distance));
+    let [sample_root, root] = [sample, all].map(|variance| variance.map(f64::sqrt));
+    let [sample_root, root, sample, all] = [sample_root, root, sample, all].map(|result| result.map(|result| [result; 2]));
+    [sample_root, root, sample, all, skewness, kurtosis, shape(2, &|| [fourth - 3.0, fourth])]
 }
 
-fn check_spreads(context: &str, ours: &[Option<Value>], expected: [Option<f64>; 4], error: f64) {
-    for ((ours, expected), name) in ours.iter().zip(expected).zip(SPREADS) {
+/// The first error is for those with squares, and the second one for the others.
+fn check_spreads(context: &str, ours: &[Option<Value>], expected: [Option<[f64; 2]>; 7], errors: [f64; 2]) {
+    for (number, ((ours, expected), name)) in ours.iter().zip(expected).zip(SPREADS).enumerate() {
+        let error = errors[(number >= 4) as usize];
         let ours = ours.as_ref().map(|value| if let Value::Float64(float) = value { *float } else { panic!("{value} is not a float") });
         let is_close = match (ours, expected) {
             // If all values are the same, the result is exactly 0.
-            (Some(ours), Some(expected)) => (ours - expected).abs() <= error * expected,
+            (Some(ours), Some([expected, size])) => (ours - expected).abs() <= error * size,
             (ours, expected) => ours.is_none() && expected.is_none(),
         };
         assert!(is_close, "{context}: {name} is {ours:?} instead of {expected:?}");
@@ -705,36 +718,38 @@ fn spreads() {
                     let values: Vec<Option<i64>> = numbers.iter().map(|number| number.map(bits)).collect();
                     columns.push((name.clone(), MemoryColumn::nullable(ty, &values)));
                     // The others have exact sums. Squares of floats all end with the same few bits here, so adding up many of them always rounds in the
-                    // same direction.
-                    all.push((name, numbers, unit, if ty.is_float() || distance > 1 << 32 { 1e-11 } else { 1e-14 }));
+                    // same direction. For the skewness and the kurtosis, all of them become floats.
+                    let error = if ty.is_float() || distance > 1 << 32 { 1e-11 } else { 1e-14 };
+                    all.push((name, numbers, unit, [error, if middle > 1 << 53 { 1e-4 } else { 1e-11 }]));
                 }
             }
-            for (engine_name, mut engine) in grouping_engines() {
-                engine.add("t", MemoryTable::new(columns.clone()));
-                for (name, numbers, unit, error) in &all {
-                    for (distinct, filter) in [("", 1), ("DISTINCT ", 1), ("", 3)] {
-                        let list = SPREADS.map(|function| format!("{function}({distinct}{name})")).join(", ");
-                        let passes = |row: usize| row.is_multiple_of(filter);
-                        let mut by_key: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-                        for (row, number) in numbers.iter().enumerate().filter(|(row, _)| passes(*row)) {
-                            by_key.entry(keys[row]).or_default().extend(number);
+            let mut engines = grouping_engines();
+            engines.iter_mut().for_each(|(_, engine)| engine.add("t", MemoryTable::new(columns.clone())));
+            for (name, numbers, unit, error) in &all {
+                for (distinct, filter) in [("", 1), ("DISTINCT ", 1), ("", 3)] {
+                    let list = SPREADS.map(|function| format!("{function}({distinct}{name})")).join(", ");
+                    let mut by_key: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+                    for (row, number) in numbers.iter().enumerate().step_by(filter) {
+                        by_key.entry(keys[row]).or_default().extend(number);
+                    }
+                    let mut everything: Vec<i64> = by_key.values().flatten().copied().collect();
+                    if !distinct.is_empty() {
+                        for values in by_key.values_mut().chain([&mut everything]) {
+                            values.sort();
+                            values.dedup();
                         }
-                        let mut everything: Vec<i64> = by_key.values().flatten().copied().collect();
-                        if !distinct.is_empty() {
-                            for values in by_key.values_mut().chain([&mut everything]) {
-                                values.sort();
-                                values.dedup();
-                            }
-                        }
+                    }
+                    let (in_total, by_key) = (exact_spreads(&everything, *unit), by_key.into_iter().map(|(key, values)| (key.to_string(), exact_spreads(&values, *unit))).collect::<Vec<_>>());
+                    for (engine_name, engine) in &engines {
                         let context = format!("{engine_name}, {rows} rows, {groups} groups, {list}, every {filter}. row");
                         let total = engine.query(&format!("SELECT {list} FROM t WHERE n % {filter} = 0")).unwrap();
-                        check_spreads(&context, &total.rows.iter().next().unwrap().collect::<Vec<_>>(), exact_spreads(&everything, *unit), *error);
+                        check_spreads(&context, &total.rows.iter().next().unwrap().collect::<Vec<_>>(), in_total, *error);
                         let result = engine.query(&format!("SELECT k, {list}, count(*) FROM t WHERE n % {filter} = 0 GROUP BY k ORDER BY k")).unwrap();
                         assert_eq!(result.rows.iter().count(), by_key.len(), "{context}");
-                        for (row, (key, values)) in result.rows.iter().zip(&by_key) {
+                        for (row, (key, expected)) in result.rows.iter().zip(&by_key) {
                             let row: Vec<Option<Value>> = row.collect();
-                            assert_eq!(row[0].as_ref().map(|key| key.to_string()), Some(key.to_string()), "{context}");
-                            check_spreads(&format!("{context}, group {key}"), &row[1..5], exact_spreads(values, *unit), *error);
+                            assert_eq!(row[0].as_ref().map(|key| key.to_string()).as_ref(), Some(key), "{context}");
+                            check_spreads(&format!("{context}, group {key}"), &row[1..8], *expected, *error);
                         }
                     }
                 }
@@ -765,6 +780,14 @@ fn unusual_spreads() {
         ("SELECT stddev(n) FROM t WHERE n > 9", "NULL"),
         ("SELECT stddev(CASE WHEN n > 3 THEN n + 5000000000 END) FROM t WHERE n < 6", "0.7071067811865476"),
         ("SELECT stddev(c) FROM (SELECT count(*) AS c FROM t GROUP BY n % 2)", "0.7071067811865476"),
+        // Python's fractions have the same results for 1, 2, 9 and 11.
+        ("SELECT round(skewness(x), 12), round(kurtosis(x), 12), round(kurtosis_pop(x), 12) FROM (VALUES (1), (2), (9), (11)) AS t (x)", "0.102512133295 -5.027192089574 -1.87029227861"),
+        ("SELECT round(skewness(1e12 + x), 12), round(kurtosis(1e12 + x), 12), round(kurtosis_pop(1e12 + x), 12) FROM (VALUES (1), (2), (9), (11)) AS t (x)", "0.102512133295 -5.027192089574 -1.87029227861"),
+        ("SELECT skewness(n), kurtosis(n), kurtosis_pop(n) FROM t WHERE n < 4", "0.0 NULL -1.5"),
+        ("SELECT skewness(n), kurtosis(n), kurtosis_pop(n) FROM t WHERE n < 3", "NULL NULL -2.0"),
+        ("SELECT skewness(n), kurtosis(n), kurtosis_pop(n) FROM t WHERE n < 2", "NULL NULL NULL"),
+        ("SELECT skewness(0.1 + n * 0), kurtosis(1e15 / 3), kurtosis_pop(0) FROM t", "NULL NULL NULL"),
+        ("SELECT skewness(f), kurtosis_pop(f) FROM t WHERE n <> 2", "nan nan"),
     ] {
         assert_eq!(row(sql), expected, "{sql}");
     }

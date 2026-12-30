@@ -3,7 +3,7 @@
 //! It keeps groups in a map instead of a hash table, so it doesn't depend on how those work.
 
 use crate::{
-    Arithmetic, BestText, Bounds, Bytes, Check, Code, ColumnType, Error, Input, Layout, Loop, Packed, Pipeline, Result, Step, TextFunction, TextPart, Value, converted,
+    Arithmetic, BestText, Bounds, Bytes, Check, Code, ColumnType, Error, Input, Layout, Loop, Merge, Packed, Pipeline, Result, Step, TextFunction, TextPart, Value, converted,
     Type, error_at, float_order, from_float_order, hash, large, lists::{Item, item}, merge_spreads, multiplied, pieces::{Piece, simple_piece}, plan::{NO_RESULT, TOO_LARGE}, print::printed, random_bits,
 };
 use std::{cmp::Ordering, collections::{BTreeMap, HashMap}, ptr::null};
@@ -380,10 +380,11 @@ impl Row<'_> {
                 }
                 Step::MergeSpread { field, count, starts, sums } => {
                     let group = results.table.get_mut(self.group.as_ref().unwrap()).unwrap();
-                    let fields = &mut group[field - self.layout.keys..][..self.layout.fields[*field].merge.fields()];
+                    let Merge::Spread(kind) = self.layout.fields[*field].merge else { unreachable!("it's a spread") };
+                    let fields = &mut group[field - self.layout.keys..][..kind.fields()];
                     let mut more: Vec<i64> = [count].into_iter().chain(starts).chain(sums).map(number).collect();
                     more.resize(fields.len(), 0);
-                    merge_spreads(fields, &more);
+                    merge_spreads(kind, fields, &more);
                     continue;
                 }
                 Step::MultiplyFloat { field, value } => {

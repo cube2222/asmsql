@@ -20,31 +20,17 @@ pub use number_set::NumberSet;
 pub use number_table::NumberTable;
 pub use offsets::OffsetTable;
 pub use pack::float_order;
-pub use rows::{Scalar, change_of_product};
+pub use rows::{Scalar, changes_of_products};
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 
-use crate::{Bytes, Comparison, Input, Pipeline, PipelineColumn, Step, TEXT_SLACK, WindowState, math, pieces::Piece};
+use crate::{Bytes, ColumnBatch, Comparison, Input, Pipeline, PipelineColumn, ROWS_PER_STEP, Step, TEXT_SLACK, WindowState, math, pieces::Piece};
 use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
 /// The memory that generated code reads apart from what it gets as arguments.
 pub fn constants() -> Vec<Range<usize>> {
     [vec![batch::constants()], math::memory().to_vec(), concat::memory()].concat()
-}
-
-pub const ROWS_PER_STEP: usize = 8;
-
-/// One column of a batch.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct ColumnBatch {
-    /// A value for each row, with anything in place of nulls. They don't have to be aligned, and
-    /// it must be possible to read up to the next multiple of [`ROWS_PER_STEP`].
-    pub values: *const u8,
-    /// A bit for each row, set if it isn't null. Only used by the code for batches with nulls. It must
-    /// be possible to read up to the next multiple of 64 rows.
-    pub valid: *const u8,
 }
 
 /// Memory that pipelines work with. Each one only uses some of it.

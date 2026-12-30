@@ -10,12 +10,6 @@
 
 - **`json_strip_nulls` and `json_merge_patch` take very long for values that are nested extremely deeply,** over 40 s for 300,000 levels, because each level is copied again for the one around it. Nobody has such values by chance.
 
-
-**`skewness` and `kurtosis` are wrong if the values are far from 0 but close to each other,** such as moments in the same hour. For 1,000 values between -6 and 6, `skewness` is 0.00139. Moved by 10^6, it's 340, and by 10^12, 2.7 * 10^20. DuckDB 2.0.1 still returns 0.00138 there (checked on 2026-12-30). They're templates in `front_end/other_names.rs`, with averages of powers.
-
-- **`var_pop`, `stddev`, `covar_pop` and `corr` are fine:** they add up distances from the first value, and at 10^12 they still have 5 or 6 right digits for the variances and 3 for `corr`, like DuckDB.
-- **The fix:** add up the third and fourth powers of these distances as well, in two more fields of `Merge::Spread`. If two groups have another first value, `merge_spreads` in `pipeline.rs` has to move them: `sum((d + m)^3) = s3 + 3 m s2 + 3 m^2 s1 + m^3 n`, and the same for the fourth power. The same calculation is in the generated code (`Step::MergeSpread`), in sliding frames (`compiler/src/windows.rs`), in `runtime/src/totals.rs` and in the interpreter.
-
 **Limits with hundreds of columns** (2026-12-30). 25 kinds of queries work with 200 columns, also if they have nulls, and most with 300 to 2,000. What doesn't:
 
 - **`DISTINCT`, `UNION` and `GROUP BY` with 300 or more keys that can be null** are an error, because the code for finding a group has all keys and pointers to their columns at the same time. It would have to compare them one after the other, or in several loops.
@@ -34,6 +28,7 @@
 
 **Seen in the code or in old notes, but not checked:**
 
+- **Marking rows of a join** (`joins/marks.rs`) is a loop in Rust, and takes up to 20% more or less time from build to build, although nothing in it has changed. TPC-DS Q95 took 98 ms of CPU time with one build, 109 with the next, and 99 with the one after that (2026-12-30). A kernel would always be the same, and probably faster.
 - Finding the order of very many joins takes too long: 60 joined subqueries take 330 ms with 10 rows each, and a chain of 100 joins 1.7 s. After each table that's stored, `smallest_first` in `optimizer/joins/rule.rs` decides about all that are left again. It could keep the order from before if the next table is the one that was expected.
 - Slower than in DuckDB, from SQLStorm: `tpcds/34955` (164 against 98 ms), `tpch/30216`, `tpch/34176` and `job/34468`.
 - With a value from a subquery on each of 100 levels, planning takes 3.7 s. Each value that's known makes a new program, and the front end goes through all levels again. Other subqueries within each other are fine: 300 levels take 0.1 to 1.6 s.
@@ -52,7 +47,7 @@
 - A subquery in `FROM` on the left of a `RIGHT` or `FULL JOIN` that uses the table before it, and also the query around it: `SELECT id, (SELECT count(*) FROM d JOIN LATERAL (SELECT x FROM b WHERE b.k = d.k AND b.x < a.x) AS t ON true FULL JOIN c ON d.k = c.k) FROM a`.
 - A `FULL JOIN` in a subquery that depends on others, if one side is a join whose condition is always false: `SELECT id, (SELECT 3 FROM (SELECT d.m FROM b JOIN d ON b.x = 5 AND false) AS t FULL JOIN (SELECT 6 AS n) AS u ON t.m = 1 WHERE u.n = c.k) FROM c`.
 
-- **Rare functions:** `jaro_winkler_similarity`, `sem`, aggregates such as `skewness` with `DISTINCT`, `histogram` of lists and structs, and in frames that slide over the rows `mode`, `sum(DISTINCT x)`, `median(DISTINCT x)` and quantiles of texts.
+- **Rare functions:** `jaro_winkler_similarity`, `sem`, `entropy` and `geomean` with `DISTINCT`, `histogram` of lists and structs, and in frames that slide over the rows `mode`, `sum(DISTINCT x)`, `median(DISTINCT x)` and quantiles of texts.
 - **`CREATE TABLE` with types, and `INSERT INTO`.** There are only temporary tables that are made from a query.
 - **Parquet files with LZ4 or Brotli.**
 - **In JSON:** `json_tree`, `json_structure`, `@>` and `?` with something that isn't a constant, `JSON_TABLE` with `ERROR ON ERROR`, defaults or nested columns, and in the conditions of paths, methods such as `@.size()` and calculations. `json_structure` is only useful with `from_json`, which needs `STRUCT`.

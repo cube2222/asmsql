@@ -2,6 +2,7 @@
 //!
 //! Each column gets a dictionary if that makes it smaller, and it's only compressed if that does as well.
 
+use extension::Error;
 use super::{
     super::texts::{Numbered, Texts},
     bloom,
@@ -155,7 +156,7 @@ impl Levels {
     /// Adds a value, which can be a list. `structs` says for each struct that's still around it whether it's there, or has lists of that. All have their type.
     fn add(&mut self, around: &[Around], (ty, item): (Type, Option<Item>), structs: &[(Type, Option<Item>)], place: Place) {
         let Place { definition, repetition, lists, is_optional } = place;
-        let is_wrong = |is_missing: bool, is_optional: bool| if is_missing && !is_optional { fail(compiler::Error::Unsupported("writing a map with a null as one of its keys to a Parquet file".into()).into()) };
+        let is_wrong = |is_missing: bool, is_optional: bool| if is_missing && !is_optional { fail(Error::Unsupported("writing a map with a null as one of its keys to a Parquet file".into())) };
         let mut push = |more: u8| {
             self.repetition.push(repetition);
             self.definition.push(definition + more);
@@ -458,7 +459,7 @@ fn stored(values: Values, ty: Type, physical: Physical) -> Values {
     let mut interval = |[months, days, micros]: [i64; 3]| {
         // If that's more milliseconds than there's room for, whole days of them are among the days.
         let (days, micros) = if micros / 1000 <= u32::MAX as i64 { (days, micros) } else { (days + micros / DAY, micros % DAY) };
-        let part = |number: i64| u32::try_from(number).map(u32::to_le_bytes).unwrap_or_else(|_| fail(compiler::Error::Unsupported("negative intervals in Parquet files. As text, they can be written".into()).into()));
+        let part = |number: i64| u32::try_from(number).map(u32::to_le_bytes).unwrap_or_else(|_| fail(Error::Unsupported("negative intervals in Parquet files. As text, they can be written".into())));
         fixed.push(&[months, days, micros / 1000].map(part).concat());
     };
     match (&values, ty) {
@@ -574,7 +575,7 @@ fn smaller(compression: Compression, body: &mut Vec<u8>) -> Option<usize> {
 
 /// How the format writes a length. Only a single text can be too long for that.
 fn length(bytes: usize) -> i32 {
-    i32::try_from(bytes).unwrap_or_else(|_| fail(compiler::Error::Unsupported("a text with more than 2 GB in a Parquet file".into()).into()))
+    i32::try_from(bytes).unwrap_or_else(|_| fail(Error::Unsupported("a text with more than 2 GB in a Parquet file".into())))
 }
 
 /// Puts all first bytes of numbers with so many bytes next to each other, then all second ones, and so on.

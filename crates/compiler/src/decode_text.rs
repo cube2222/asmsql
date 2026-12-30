@@ -1,7 +1,7 @@
 //! Generates the kernels that find the strings of a Parquet page. Long ones stay where they are, unless they have to be
 //! put together first.
 
-use crate::text::{Bytes, numbers_at, text_at};
+use crate::{Bytes, text::{numbers_at, text_at}};
 use backend::{B16, Builder, Cond, Function, P, Q, Val, Var, X};
 use std::mem::offset_of;
 

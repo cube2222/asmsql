@@ -103,9 +103,6 @@ const NAMES: &[(&str, &str)] = &[
     // Without the brackets, a filter would be one for `exp`.
     ("geomean(a)", "(exp(avg(ln(a::DOUBLE))))"),
     ("geometric_mean(a)", "(exp(avg(ln(a::DOUBLE))))"),
-    ("skewness(a)", SKEWNESS),
-    ("kurtosis(a)", KURTOSIS),
-    ("kurtosis_pop(a)", KURTOSIS_POP),
     // JSON
     ("json_extract_scalar(a, b)", "json_value(a, b)"),
     ("get_json_object(a, b)", "json_extract_string(a, b)"),
@@ -117,22 +114,6 @@ const NAMES: &[(&str, &str)] = &[
     ("uuid_generate_v4()", "gen_random_uuid()"),
     ("uuid_string()", "gen_random_uuid()"),
 ];
-
-/// The third power of the distance from the average, compared with the variance. A bit larger, as for a sample. Null if all values are the same, as in the others.
-const SKEWNESS: &str = "CASE WHEN count(a) > 2 AND var_pop(a) > 0 THEN
-    sqrt(count(a)::DOUBLE * (count(a) - 1)) / (count(a) - 2) * (avg(power(a::DOUBLE, 3)) - 3 * avg(a::DOUBLE) * avg(power(a::DOUBLE, 2)) + 2 * power(avg(a::DOUBLE), 3)) / power(var_pop(a), 1.5) END";
-
-/// The same with the fourth power, minus the 3 that a normal distribution has.
-const KURTOSIS_POP: &str = "CASE WHEN count(a) > 1 AND var_pop(a) > 0 THEN
-    (avg(power(a::DOUBLE, 4)) - 4 * avg(power(a::DOUBLE, 3)) * avg(a::DOUBLE) + 6 * avg(power(a::DOUBLE, 2)) * power(avg(a::DOUBLE), 2) - 3 * power(avg(a::DOUBLE), 4)) / power(var_pop(a), 2) - 3 END";
-
-const KURTOSIS: &str = "CASE WHEN count(a) > 3 AND var_pop(a) > 0 THEN
-    (count(a) - 1) / (count(a) - 2)::DOUBLE / (count(a) - 3) * ((count(a) + 1)
-    * (avg(power(a::DOUBLE, 4)) - 4 * avg(power(a::DOUBLE, 3)) * avg(a::DOUBLE) + 6 * avg(power(a::DOUBLE, 2)) * power(avg(a::DOUBLE), 2) - 3 * power(avg(a::DOUBLE), 4)) / power(var_pop(a), 2)
-    - 3 * (count(a) - 1)) END";
-
-/// The aggregates in templates that have several of them. Each one gets the `OVER` and the filter of the call.
-const AGGREGATES: [&str; 3] = ["avg", "count", "var_pop"];
 
 /// Other names for units in SQL Server and Snowflake.
 const UNITS: [(&str, &str); 9] = [("yy", "year"), ("yyyy", "year"), ("qq", "quarter"), ("mm", "month"), ("wk", "week"), ("dd", "day"), ("hh", "hour"), ("mi", "minute"), ("ss", "second")];
@@ -251,7 +232,7 @@ impl Template {
         if is_aggregate {
             // Before there are any arguments, because these can have aggregates of their own.
             _ = walk_mut(&mut result, &mut OfEach(&mut |function| {
-                if AGGREGATES.contains(&&function.name.to_string()[..]) {
+                if function.name.to_string() == "avg" {
                     function.over = Some(WindowType::NamedWindow(Ident::new(EACH)));
                 }
             }));

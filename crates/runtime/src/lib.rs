@@ -69,7 +69,7 @@ pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
 pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
-pub use lines::{BrokenLine, LineFormat, LineOptions, LineTable};
+pub use lines::{LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::{ParquetTable, SkipOptions, parts::PartOptions};
 /// For tests that write files.
@@ -88,6 +88,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
 
+use extension::Detailed;
 use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
@@ -136,10 +137,10 @@ pub enum Error {
     /// Something in a file that we can't read.
     #[error("{0}")]
     File(String),
-    /// The same in a file with lines. Before anybody sees it, it becomes a [`Error::File`] that says which line that is.
+    /// The same with details that take a while to find out. Before anybody sees it, it becomes an [`Error::File`] with these.
     #[doc(hidden)]
     #[error("{0}")]
-    Line(Box<BrokenLine>),
+    Detailed(Box<dyn Detailed>),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),
     #[error("a text has more than 4 GB")]
@@ -169,6 +170,32 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<extension::Error> for Error {
+    fn from(error: extension::Error) -> Self {
+        match error {
+            extension::Error::Io { name, source } => Error::Io { name, source },
+            extension::Error::File(what) => Error::File(what),
+            extension::Error::Detailed(error) => Error::Detailed(error),
+            extension::Error::Unsupported(what) => compiler::Error::Unsupported(what).into(),
+            extension::Error::QueryMemory(limit) => Error::QueryMemory(limit),
+            extension::Error::Engine(error) => *error.downcast().expect("it's one of these"),
+        }
+    }
+}
+
+/// For errors on their way through an extension.
+impl From<Error> for extension::Error {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Io { name, source } => extension::Error::Io { name, source },
+            Error::File(what) => extension::Error::File(what),
+            Error::Detailed(error) => extension::Error::Detailed(error),
+            Error::QueryMemory(limit) => extension::Error::QueryMemory(limit),
+            other => extension::Error::Engine(Box::new(other)),
+        }
+    }
+}
 
 pub enum Table {
     Memory(MemoryTable),
@@ -605,7 +632,7 @@ impl Engine {
             tables.push(Arc::new(Table::Growing(growing)));
             match catch(|| Execution::new(self, &tables, &memory, notes).run(&statement, cancel)) {
                 // If all files say what the columns are, nothing is wrong yet if a value doesn't fit, or if there's no such calculation for these types.
-                Err(error) if matches!(error, Error::NeedsAllFiles) || matches!((&error, &*tables[0]), (Error::Line(_) | Error::Compiler(_), Table::Growing(growing)) if growing.are_by_name()) => {
+                Err(error) if matches!(error, Error::NeedsAllFiles) || matches!((&error, &*tables[0]), (Error::Detailed(_) | Error::Compiler(_), Table::Growing(growing)) if growing.are_by_name()) => {
                     let Table::Growing(growing) = &*tables[0] else { unreachable!("it's this one") };
                     tables = vec![self.all_files(&statement, growing, cancel)?];
                 }
@@ -618,7 +645,7 @@ impl Engine {
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
         let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
         self.keep_memory(memory.most());
-        let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
+        let (rows, names) = result.map_err(|error| if let Error::Detailed(error) = error { self.io.block_on(error.with_details()).into() } else { error })?;
         if let Some(copy) = copy {
             copy.finish()?;
             // Later statements may read the new file.

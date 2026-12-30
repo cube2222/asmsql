@@ -1039,7 +1039,7 @@ impl<S: Source> Builder<'_, S> {
                 all.expect("something can be null")
             }
             State::Sum(expr) | State::FloatSum(expr) => self.value_or_zero(steps, expr),
-            State::Spread(exprs) => {
+            State::Spread { values: exprs, .. } => {
                 let nullable = exprs[0].bounds_in(&self.facts).nullable;
                 let values: Vec<Value> = exprs.iter().map(|expr| self.value(steps, expr)).collect();
                 let count = if nullable { steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value: values[0] }) } else { steps.constant(1, Type::Int64) };
@@ -1132,15 +1132,15 @@ impl Stored {
             let part = values.try_into().expect("they have three fields");
             return steps.push(Step::MergePieces { field: kept.fields.start, part, separator: separator.clone() });
         }
-        if let Merge::Spread { is_of_pairs } = self.layout.fields[kept.fields.start].merge {
-            let (starts, sums) = values[1..].split_at(1 + is_of_pairs as usize);
+        if let Merge::Spread(kind) = self.layout.fields[kept.fields.start].merge {
+            let (starts, sums) = values[1..].split_at(kind.values());
             // Those of a single row have no distance from where they start.
             let is_row = sums.iter().all(|value| steps.bounds(*value) == Bounds::constant(0));
             return steps.push(Step::MergeSpread { field: kept.fields.start, count: values[0], starts: starts.into(), sums: if is_row { vec![] } else { sums.into() } });
         }
         for (field, value) in kept.fields.clone().zip(values) {
             steps.push(match self.layout.fields[field].merge {
-                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Sketch | Merge::Rest | Merge::Spread { .. } | Merge::OfSpread | Merge::Best | Merge::OfBest | Merge::BestText => unreachable!("keys aren't merged, and the others are handled above"),
+                Merge::Same | Merge::Text { .. } | Merge::Pieces | Merge::Sketch | Merge::Rest | Merge::Spread(_) | Merge::OfSpread | Merge::Best | Merge::OfBest | Merge::BestText => unreachable!("keys aren't merged, and the others are handled above"),
                 Merge::Add => Step::Add { field, value },
                 Merge::Max => Step::Raise { field, value },
                 Merge::AddFloats => Step::AddFloat { field, value },

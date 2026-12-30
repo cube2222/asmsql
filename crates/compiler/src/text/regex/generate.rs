@@ -26,8 +26,9 @@ use super::{
     table::Table,
 };
 use crate::{
+    Bytes, SHORT_TEXT,
     decode_text::copy,
-    text::{Bytes, SHORT_TEXT, TextVars, TextWork, length, search::{differs, share_of_byte}, text_at},
+    text::{TextVars, TextWork, length, search::{differs, share_of_byte}, text_at},
 };
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, collections::HashSet, mem::offset_of};

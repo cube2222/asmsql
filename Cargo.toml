@@ -16,6 +16,9 @@ debug = 1
 [profile.release.package.runtime]
 overflow-checks = true
 
+[profile.release.package.extension]
+overflow-checks = true
+
 # Tests decompress a lot of data. Debug assertions stay on.
 [profile.dev]
 # Without the rest of the debug info, and with fewer parts for each crate, builds take about half of the CPU time. Many of them run at the

@@ -1,12 +1,12 @@
 //! The last pipeline of a query, which makes the rows of the result, and the one before it if they are
 //! sorted.
 
-use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, first::FirstKeys, order::Packing, sets::View, states::{self, Centered, Extreme, NULLS_IN_TAG, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
+use super::{Ending, Query, Table, columns, numbers, filter::conjuncts, first::FirstKeys, order::Packing, sets::View, states::{Centered, Extreme, NULLS_IN_TAG, State, Stored, Sum}, steps::{ColumnStep, Remembered, Steps}, windows::NumberedRows};
 use crate::{
-    Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
-    OfPairs, Pipeline, Precision, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways, products_of,
+    Aggregate, Arithmetic, BestRow, Bounds, Column, Comparison, Distances, Exact, Expr, ExprKind, Facts, FirstOfGroups, FirstOfKeys, FloatFunction, GroupTable, Input, KeyEnd, Layout, LeftOfGroup, Order, Output, OutputColumn, OverTable,
+    OfPairs, Pipeline, Precision, Rank, RowsToSort, Select, SortKey, SortedGroups, Spread, Step, TextOfRows, Type, Value, Ways,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, slice};
 
 /// For queries that aren't about groups. Goes straight from batches of the table to rows.
 pub fn of_rows(ending: &Ending, table: &mut Table) -> Select {
@@ -373,7 +373,10 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::LargeSum(expr) => of(expr, Bounds::ANY),
         Aggregate::Average(expr) => of(expr, Bounds::ANY),
         // A single value isn't enough for a sample.
-        Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
+        Aggregate::Spread { of: expr, kind } => {
+            let is_enough = matches!(kind, Spread::Variance { of_sample: false, .. }) && !query.can_be_empty(expr, facts);
+            Bounds { nullable: !is_enough, ..Bounds::ANY }
+        }
         // It can be a bit more than there are rows.
         Aggregate::ApproximateCount { .. } => Bounds::new(0, i64::MAX),
         Aggregate::Ranked { rank: Rank::Between(_), precision: Precision::Sketched | Precision::InFrame, .. } => Bounds { nullable: true, ..Bounds::ANY },
@@ -620,7 +623,8 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             let value = steps.add(|out| Step::Average { out, low, high, count, scale });
             if query.can_be_empty(expr, facts) { null_if_none(steps, value, count) } else { value }
         }
-        Aggregate::Spread { of, kind } => spread(steps, query, facts, stored, of, *kind),
+        Aggregate::Spread { of, kind: Spread::Variance { of_sample, is_root } } => variance(steps, query, facts, stored, of, *of_sample, *is_root),
+        Aggregate::Spread { of, kind } => shape(steps, facts, stored, of, *kind),
         Aggregate::ApproximateCount { of, precision: Precision::InFrame } => stored.read(steps, &State::Different(of.clone().ordered()), facts.count_bounds()),
         Aggregate::ApproximateCount { of, .. } => stored.read(steps, &State::Sketch(of.clone().ordered()), Bounds::new(0, i64::MAX)),
         Aggregate::Pairs { of, kind } => of_pairs(steps, facts, stored, of, *kind),
@@ -670,7 +674,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
 }
 
 /// The average square of the distance from the average, or the root of that.
-fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, of: &Expr, kind: Spread) -> Value {
+fn variance(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, of: &Expr, of_sample: bool, is_root: bool) -> Value {
     let float = Type::Float64;
     let as_float = |steps: &mut Steps, number| steps.convert(number, Type::Int64, float);
     let (count, squares, mut divisor);
@@ -684,7 +688,7 @@ fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, of
             divisor = steps.float_arithmetic(Arithmetic::Multiply, divisor, one, float);
         }
     } else {
-        let fields = stored.read_all(steps, &State::Spread(vec![states::as_float(of)]), Bounds::ANY);
+        let fields = stored.read_all(steps, &State::distances(Distances::Squares, slice::from_ref(of)), Bounds::ANY);
         count = steps.add_bounded(facts.count_bounds(), |out| Step::Assume { out, value: fields[0] });
         let divisor_here = as_float(steps, count);
         // The average is this far from where the distances start.
@@ -695,25 +699,97 @@ fn spread(steps: &mut Steps, query: &Query, facts: &Facts, stored: &dyn Kept, of
         squares = steps.add(|out| Step::OfFloat { out, function: FloatFunction::Abs, value: rest, ty: float.stored() });
         divisor = steps.constant(1f64.to_bits() as i64, float);
     }
-    let values = if kind.of_sample { calculate(steps, Arithmetic::Subtract, count, 1) } else { count };
+    let values = if of_sample { calculate(steps, Arithmetic::Subtract, count, 1) } else { count };
     let values = as_float(steps, values);
     divisor = steps.float_arithmetic(Arithmetic::Multiply, divisor, values, float);
     let mut result = steps.float_arithmetic(Arithmetic::Divide, squares, divisor, float);
-    if kind.is_root {
+    if is_root {
         result = steps.add(|out| Step::OfFloat { out, function: FloatFunction::SquareRoot, value: result, ty: float.stored() });
     }
-    if !kind.of_sample && !query.can_be_empty(of, facts) {
-        return result;
-    }
-    let least = steps.constant(if kind.of_sample { 2 } else { 1 }, Type::Int64);
-    let is_enough = steps.compare(Comparison::Ge, count, least);
-    steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value: result, count: is_enough })
+    if !of_sample && !query.can_be_empty(of, facts) { result } else { null_below(steps, result, &[(count, 1 + of_sample as i64)]) }
+}
+
+/// The skewness or the kurtosis, which are about the third or fourth powers of the distances from the average.
+fn shape(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, of: &Expr, kind: Spread) -> Value {
+    let float = Type::Float64;
+    let fields = stored.read_all(steps, &State::distances(Distances::Powers, slice::from_ref(of)), Bounds::ANY);
+    let count = steps.add_bounded(facts.count_bounds(), |out| Step::Assume { out, value: fields[0] });
+    let rows = steps.convert(count, Type::Int64, float);
+    let calculate = |steps: &mut Steps, op, left, right| steps.float_arithmetic(op, left, right, float);
+    let with_constant = |steps: &mut Steps, op, left, constant: f64| {
+        let constant = steps.constant(constant.to_bits() as i64, float);
+        calculate(steps, op, left, constant)
+    };
+    // `left * by - right`
+    let minus = |steps: &mut Steps, left, by, right| {
+        let product = with_constant(steps, Arithmetic::Multiply, left, by);
+        calculate(steps, Arithmetic::Subtract, product, right)
+    };
+    // The first one is how far the average is from where the distances start. The others are powers of distances from there.
+    let [average, squares, cubes, fourths] = [2, 3, 4, 5].map(|field| calculate(steps, Arithmetic::Divide, fields[field], rows));
+    let square = calculate(steps, Arithmetic::Multiply, average, average);
+    // What they are from the average instead. The variance can be a tiny bit below 0 because of rounding.
+    let variance = calculate(steps, Arithmetic::Subtract, squares, square);
+    let variance = steps.add(|out| Step::OfFloat { out, function: FloatFunction::Abs, value: variance, ty: float.stored() });
+    let before = with_constant(steps, Arithmetic::Subtract, rows, 1.0);
+    let result = if kind == Spread::Skewness {
+        // `cubes - average * (3 * squares - 2 * average^2)`
+        let twice = with_constant(steps, Arithmetic::Multiply, square, 2.0);
+        let factor = minus(steps, squares, 3.0, twice);
+        let change = calculate(steps, Arithmetic::Multiply, average, factor);
+        let cubes = calculate(steps, Arithmetic::Subtract, cubes, change);
+        let root = |steps: &mut Steps, value| steps.add(|out| Step::OfFloat { out, function: FloatFunction::SquareRoot, value, ty: float.stored() });
+        let deviation = root(steps, variance);
+        let unit = calculate(steps, Arithmetic::Multiply, variance, deviation);
+        let ratio = calculate(steps, Arithmetic::Divide, cubes, unit);
+        // For a sample, that's multiplied with `sqrt(n * (n - 1)) / (n - 2)`.
+        let pairs = calculate(steps, Arithmetic::Multiply, rows, before);
+        let pairs = root(steps, pairs);
+        let others = with_constant(steps, Arithmetic::Subtract, rows, 2.0);
+        let factor = calculate(steps, Arithmetic::Divide, pairs, others);
+        calculate(steps, Arithmetic::Multiply, factor, ratio)
+    } else {
+        // `fourths - average * (4 * cubes - average * (6 * squares - 3 * average^2))`
+        let thrice = with_constant(steps, Arithmetic::Multiply, square, 3.0);
+        let factor = minus(steps, squares, 6.0, thrice);
+        let change = calculate(steps, Arithmetic::Multiply, average, factor);
+        let factor = minus(steps, cubes, 4.0, change);
+        let change = calculate(steps, Arithmetic::Multiply, average, factor);
+        let fourths = calculate(steps, Arithmetic::Subtract, fourths, change);
+        let unit = calculate(steps, Arithmetic::Multiply, variance, variance);
+        let ratio = calculate(steps, Arithmetic::Divide, fourths, unit);
+        if kind == (Spread::Kurtosis { of_sample: false }) { with_constant(steps, Arithmetic::Subtract, ratio, 3.0) } else {
+            // For a sample, it's `((n + 1) * ratio - 3 * (n - 1)) * (n - 1) / ((n - 2) * (n - 3))`.
+            let after = with_constant(steps, Arithmetic::Add, rows, 1.0);
+            let ratio = calculate(steps, Arithmetic::Multiply, after, ratio);
+            let usual = with_constant(steps, Arithmetic::Multiply, before, 3.0);
+            let distance = calculate(steps, Arithmetic::Subtract, ratio, usual);
+            let distance = calculate(steps, Arithmetic::Multiply, distance, before);
+            let others = [2.0, 3.0].map(|less| with_constant(steps, Arithmetic::Subtract, rows, less));
+            let divisor = calculate(steps, Arithmetic::Multiply, others[0], others[1]);
+            calculate(steps, Arithmetic::Divide, distance, divisor)
+        }
+    };
+    null_below(steps, result, &[(count, kind.least()), (variance, SOME)])
+}
+
+/// The bits of the smallest float above 0. The others that aren't negative are in the same order as their bits.
+const SOME: i64 = 1;
+
+/// Null if one of these numbers is less than what it has to be.
+fn null_below(steps: &mut Steps, value: Value, numbers: &[(Value, i64)]) -> Value {
+    let conditions: Vec<Value> = numbers.iter().map(|&(number, least)| {
+        let least = steps.constant(least, Type::Int64);
+        steps.compare(Comparison::Ge, number, least)
+    }).collect();
+    let all = conditions.into_iter().reduce(|left, right| steps.add_bounded(Type::Boolean.limits(), |out| Step::And { out, left, right })).expect("there is one");
+    steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value, count: all })
 }
 
 /// Something about how two values change together, given the fields of a [`Merge::Spread`](crate::Merge::Spread) of `x` and `y`.
 fn of_pairs(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, of: &[Expr; 2], kind: OfPairs) -> Value {
     let float = Type::Float64;
-    let fields = stored.read_all(steps, &State::Spread(of.to_vec()), Bounds::ANY);
+    let fields = stored.read_all(steps, &State::distances(Distances::Pairs, &of[..]), Bounds::ANY);
     let count = steps.add_bounded(facts.count_bounds(), |out| Step::Assume { out, value: fields[0] });
     let rows = steps.convert(count, Type::Int64, float);
     let calculate = |steps: &mut Steps, op, left, right| steps.float_arithmetic(op, left, right, float);
@@ -721,32 +797,33 @@ fn of_pairs(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, of: &[Expr; 2],
     let averages = [0, 1].map(|value| calculate(steps, Arithmetic::Divide, fields[3 + value], rows));
     // The sum of the products of the distances from the averages.
     let products = |steps: &mut Steps, number: usize| {
-        let (a, b) = products_of(true)[number];
+        let (a, b) = Distances::Pairs.products()[number];
         let moved = calculate(steps, Arithmetic::Multiply, averages[a], fields[3 + b]);
         let sum = calculate(steps, Arithmetic::Subtract, fields[5 + number], moved);
         // A sum of squares can be a tiny bit below 0 because of rounding.
         if a == b { steps.add(|out| Step::OfFloat { out, function: FloatFunction::Abs, value: sum, ty: float.stored() }) } else { sum }
     };
-    let (mut least, mut different) = (1, vec![]);
+    // How many pairs there have to be, and which sums have to be more than 0.
+    let mut needed = vec![(count, 1)];
     let result = match kind {
         OfPairs::Products(number) => products(steps, number),
         OfPairs::Covariance { of_sample } => {
             let sum = products(steps, 1);
-            least += of_sample as i64;
+            needed[0].1 += of_sample as i64;
             let divisor = if of_sample { self::calculate(steps, Arithmetic::Subtract, count, 1) } else { count };
             let divisor = steps.convert(divisor, Type::Int64, float);
             calculate(steps, Arithmetic::Divide, sum, divisor)
         }
         OfPairs::Correlation => {
             let [xx, xy, yy] = [0, 1, 2].map(|number| products(steps, number));
-            different.extend([xx, yy]);
+            needed.extend([(xx, SOME), (yy, SOME)]);
             let square = calculate(steps, Arithmetic::Multiply, xx, yy);
             let root = steps.add(|out| Step::OfFloat { out, function: FloatFunction::SquareRoot, value: square, ty: float.stored() });
             calculate(steps, Arithmetic::Divide, xy, root)
         }
         OfPairs::Slope | OfPairs::Intercept => {
             let [xx, xy] = [0, 1].map(|number| products(steps, number));
-            different.push(xx);
+            needed.push((xx, SOME));
             let slope = calculate(steps, Arithmetic::Divide, xy, xx);
             if kind == OfPairs::Slope { slope } else {
                 let [x, y] = [0, 1].map(|value| calculate(steps, Arithmetic::Add, fields[1 + value], averages[value]));
@@ -756,7 +833,7 @@ fn of_pairs(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, of: &[Expr; 2],
         }
         OfPairs::Determination => {
             let [xx, xy, yy] = [0, 1, 2].map(|number| products(steps, number));
-            different.push(xx);
+            needed.push((xx, SOME));
             // If `y` is always the same, the line goes through all of them.
             let (one, zero) = (steps.constant(1f64.to_bits() as i64, float), steps.constant(0, Type::Int64));
             let is_line = steps.compare(Comparison::Eq, yy, zero);
@@ -765,14 +842,7 @@ fn of_pairs(steps: &mut Steps, facts: &Facts, stored: &dyn Kept, of: &[Expr; 2],
             steps.add(|out| Step::Select { out, condition: is_line, then: one, otherwise: part })
         }
     };
-    // Floats that aren't negative have the same order as their bits.
-    let conditions = [(count, least)].into_iter().chain(different.into_iter().map(|sum| (sum, 1)));
-    let conditions: Vec<Value> = conditions.map(|(value, least)| {
-        let least = steps.constant(least, Type::Int64);
-        steps.compare(Comparison::Ge, value, least)
-    }).collect();
-    let all = conditions.into_iter().reduce(|left, right| steps.add_bounded(Type::Boolean.limits(), |out| Step::And { out, left, right })).expect("there is one");
-    steps.add_bounded(Bounds { nullable: true, ..Bounds::ANY }, |out| Step::NullIfNone { out, value: result, count: all })
+    null_below(steps, result, &needed)
 }
 
 /// The sum of an expression. If that may not fit in 64 bits, it has two halves, as in `Step::Whole`.

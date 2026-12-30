@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 backend = { path = "../backend" }
 compiler = { path = "../compiler" }
+extension = { path = "../extension" }
 aws-lc-rs = "1.18.1"
 bytes = "1.12.2"
 crossbeam-channel = "0.5.17"

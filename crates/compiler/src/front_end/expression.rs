@@ -1363,14 +1363,16 @@ pub fn type_in(ty: &DataType, zone: Zone) -> Result<Type> {
 
 /// If an aggregate with this name is about how far values are from their average.
 fn spread(name: &str) -> Option<Spread> {
-    let (of_sample, is_root) = match name {
-        "stddev" | "stddev_samp" => (true, true),
-        "stddev_pop" => (false, true),
-        "variance" | "var_samp" => (true, false),
-        "var_pop" => (false, false),
+    Some(match name {
+        "stddev" | "stddev_samp" => Spread::Variance { of_sample: true, is_root: true },
+        "stddev_pop" => Spread::Variance { of_sample: false, is_root: true },
+        "variance" | "var_samp" => Spread::Variance { of_sample: true, is_root: false },
+        "var_pop" => Spread::Variance { of_sample: false, is_root: false },
+        "skewness" => Spread::Skewness,
+        "kurtosis" => Spread::Kurtosis { of_sample: true },
+        "kurtosis_pop" => Spread::Kurtosis { of_sample: false },
         _ => return None,
-    };
-    Some(Spread { of_sample, is_root })
+    })
 }
 
 /// Whether an aggregate is 0 and not null if there are no values.

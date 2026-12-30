@@ -1,16 +1,28 @@
-//! What the engine and everything that gives it data have in common: types of values, what's known about columns, and conditions.
+//! What the engine and everything that gives it data have in common: types of values, what's known about columns, conditions, files, batches of rows, and generating code.
 //!
 //! File formats and other sources are written against this crate, our own ones as well. They don't have to know how a query is planned or run.
 
+mod batch;
 mod bounds;
+mod broken;
 pub mod calendar;
 mod conditions;
+mod error;
 mod facts;
+mod kernels;
+mod memory;
+mod storage;
 mod types;
 mod zones;
 
+pub use batch::{BATCH, Bytes, ColumnBatch, ROWS_PER_STEP, SHORT_TEXT, TEXT_SLACK};
 pub use bounds::{Bounds, Exact};
+pub use broken::{broken, catch, fail, reading, require};
 pub use conditions::{Comparison, Condition, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange};
+pub use error::{Detailed, Error, Result};
 pub use facts::{Column, Estimate, Facts, MomentPattern, ReadAs, Schema, UnsupportedColumn};
+pub use kernels::{Compiled, SharedKernels, compile, working_time};
+pub use memory::{Buffer, Counted, Memory, ReadMemory};
+pub use storage::{BoxFuture, End, FileBytes, Storage};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
 pub use zones::{CYCLE, Zone};

@@ -37,7 +37,7 @@ mod translate;
 mod trim;
 pub mod uuid;
 
-use crate::{Bounds, ColumnType, IntervalKind, TextRange, Type, hash, large, lines::Converter, memory_of};
+use crate::{Bounds, Bytes, ColumnType, IntervalKind, SHORT_TEXT, TEXT_SLACK, TextRange, Type, hash, large, lines::Converter, memory_of};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
@@ -65,58 +65,6 @@ pub use digest::DigestKind;
 pub use encode::Encoding;
 use new::NEW_TEXT_SLACK;
 use std::{array::from_fn, fmt, mem::offset_of, ops::Range, sync::Arc};
-
-/// A string the way generated code sees it: its length in 32 bits, and then all of its bytes with zeros after
-/// them, or the first 4 bytes and the address of all of them.
-///
-/// It must be possible to read [`TEXT_SLACK`] bytes after the end of a string.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Bytes {
-    pub first: u64,
-    pub rest: u64,
-}
-
-/// The most bytes that a string can have without an address.
-pub const SHORT_TEXT: usize = 12;
-
-pub const TEXT_SLACK: usize = 64;
-
-impl Bytes {
-    /// Stands for something that isn't known. No string is as long as that.
-    pub const UNKNOWN: Bytes = Bytes { first: u64::MAX, rest: 0 };
-
-    /// It's only valid as long as the bytes are, if there are more than [`SHORT_TEXT`].
-    pub fn new(bytes: &[u8]) -> Bytes {
-        let number = |from: usize, to: usize| {
-            let bytes = &bytes[from.min(bytes.len())..to.min(bytes.len())];
-            bytes.iter().rev().fold(0, |number, byte| number << 8 | *byte as u64)
-        };
-        let len = u32::try_from(bytes.len()).expect("a string has less than 4 GB");
-        let rest = if bytes.len() <= SHORT_TEXT { number(4, SHORT_TEXT) } else { bytes.as_ptr() as u64 };
-        Bytes { first: number(0, 4) << 32 | len as u64, rest }
-    }
-
-    pub fn len(&self) -> usize {
-        self.first as u32 as usize
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Whether the bytes are somewhere else.
-    pub fn has_address(&self) -> bool {
-        self.len() > SHORT_TEXT
-    }
-
-    /// # Safety
-    /// If it has an address, there must be a string, for as long as the result is used.
-    pub unsafe fn bytes(&self) -> &[u8] {
-        let start = if self.has_address() { self.rest as *const u8 } else { (&raw const *self).cast::<u8>().wrapping_add(4) };
-        unsafe { std::slice::from_raw_parts(start, self.len()) }
-    }
-}
 
 /// A string in a query. Generated code has the address of its bytes, which never move, and can also read what's after them.
 #[derive(Clone, PartialEq, Eq, Hash)]

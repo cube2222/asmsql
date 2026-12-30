@@ -20,7 +20,7 @@ use super::{
     branch_unless_end,
     tokens::{BLOCK, Block, bits, escapes, is, load},
 };
-use crate::text::{Bytes, text_at};
+use crate::{Bytes, text::text_at};
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
 

@@ -2,7 +2,7 @@
 //! subqueries, and of the end-to-end suite. This is about limits, and about disks with problems.
 
 use crate::common::*;
-use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Place, SpillOptions, Strategy, Type, Value};
+use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Place, SpillOptions, Strategy, Type, UseZstd, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
@@ -334,9 +334,10 @@ fn uneven_tables() {
                 from: *random.pick(&[0, 30, 75]),
                 least: *random.pick(&[1, 64 << 10, 4 << 20]),
                 block: block..=block * *random.pick(&[1, 8]),
+                zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
             };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 100, 1000]));
-            let what = format!("{threads} threads, {megabytes} MB, {groups:?}, from {}, at least {}, blocks of {:?}", spill.from, spill.least, spill.block);
+            let what = format!("{threads} threads, {megabytes} MB, {groups:?}, from {}, at least {}, blocks of {:?}, zstd {:?}", spill.from, spill.least, spill.block, spill.zstd);
             let mut engine: InTime = Engine::new(Options { threads, query_memory: megabytes << 20, groups, spill, record: true, ..options() }).into();
             engine.add("t", MemoryTable::new(columns.clone()));
             let which = random.below(3);

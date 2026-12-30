@@ -5,7 +5,7 @@ Designed on 2026-12-29.
 | Step | State |
 |---|---|
 | 1. Groups | Built, see [below](#step-1-groups-built). [How it works](../architecture/grouping-and-sorting.md#groups-on-disk) is in the architecture |
-| 2. Compressing blocks | Not started |
+| 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts and window functions | Not started |
 | 4. Joins | Not started |
 
@@ -31,7 +31,7 @@ Designed on 2026-12-29.
 - **Sorts split by ranges, and the footers say which ones.** That's how we [sort in memory](../architecture/grouping-and-sorting.md#how-sorting-runs) already. Ranges that fit stay in memory and are never written, nothing has to be merged, and a `LIMIT` or `OFFSET` only reads its own ranges.
 - **Rows without a match are never written.** The Bloom filter of a stored table knows all of its keys, also of the partitions on disk. In DuckDB's paper, each row is written whose partition isn't there.
 - **Each pair of partitions chooses its own side.** Once both are on disk, their exact sizes are known. So the smaller one is stored, whichever table it's from. We can already store either side of all joins.
-- **Rows are narrow before they're compressed,** because the statistics say how many bits each value needs. On slow disks, [blocks are compressed as well](#step-2-compressing-blocks), with our own code.
+- **Rows are narrow before they're compressed,** because the statistics say how many bits each value needs. [Blocks get even smaller](#step-2-smaller-blocks-built) before they're written, with our own code.
 
 ## Blocks
 
@@ -107,13 +107,41 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 - **When it starts** (75%), how much it frees (12%), and the shares in `on_disk.rs` are guesses. Only the whole was measured.
 - **On the M4,** nothing was tried: neither the speed nor punching holes.
 
-## Step 2: compressing blocks
+## Step 2: smaller blocks (built)
 
 **The disk of the Linux machine only does 130 MB/s,** no matter how many threads write, and reads 100 to 120. That's normal for a virtual machine in AWS that doesn't pay for more. A MacBook does several GB/s, and so do machines with their own SSDs. So how much is written decides about everything on some machines, and hardly matters on others.
 
-- **Each block is compressed as much as pays off at the moment.** Threads measure how long they wait for writes, and how long compressing takes. That goes from nothing to packed bits, Snappy, and zstd, as in Umami.
-- **We have all of these already,** for `COPY TO`. Our zstd makes about 200 MB/s for each core, and CSV files a third as large. So on this machine, eight cores could write as much as with a disk of 400 MB/s.
-- **Rows are turned into columns within a block first,** with a kernel for exactly their fields. Then equal bytes are next to each other, and numbers can be packed by the smallest and largest one of the block. Umami compresses rows as they are.
+1. **Rows are always split into their bytes,** and those that are the same in all rows of a block are left out. All first bytes of a number come first, then all second ones, and so on. Two kernels do that, for 16 rows at a time (`compiler/src/planes.rs`).
+2. **zstd comes on top if the disk is busy anyway** for at least as long as compressing takes. The threads know that from how fast both of them were in about the last second. Then it costs nothing, because the block would only wait. And if the disk is that slow, reading less helps as well. After a block that hardly got smaller, the next 30 don't try it. (`Spill::has_time`)
+
+**What that saves,** for blocks of three queries on TPC-H, in MB:
+
+| | As they are | Split | zstd, without splitting | Split and zstd |
+|---|---|---|---|---|
+| `l_orderkey, l_linenumber`, a count and a sum | 3.0 | 1.0 | 0.7 | 0.5 |
+| `l_comment`, a count and a maximum | 4.8 | 4.2 | 1.9 | 1.7 |
+| `l_partkey, l_suppkey, l_shipdate`, a date and two sums | 1.1 | 0.5 | 0.5 | 0.4 |
+
+**Splitting is worth it even without a slow disk.** It goes through 10 GB of rows in a second, and writing less to the page cache makes up for that. With 250 MB for 30M rows (2026-12-30):
+
+| | As they are | Split | zstd if busy | Always zstd |
+|---|---|---|---|---|
+| Numbers | 594 ms, 1,214 MB | 431 ms, 520 MB | 476 ms, 511 MB | 898 ms, 319 MB |
+| Texts | 1,466 ms, 3,180 MB | 1,110 ms, 2,829 MB | 1,088 ms, 2,711 MB | 2,982 ms, 1,306 MB |
+| Dates and sums | 998 ms, 2,207 MB | 605 ms, 987 MB | 618 ms, 1,004 MB | 984 ms, 932 MB |
+
+**With a slower disk,** simulated by waiting for each block, also when it's read, with the same limit of 250 MB:
+
+| Speed of the disk | | As they are | Split | zstd if busy | Always zstd |
+|---|---|---|---|---|---|
+| 130 MB/s | Numbers | 22.1 s | 9.3 s | 6.7 s | 6.3 s |
+| | Texts | 60.6 s | 52.4 s | 26.9 s | 24.4 s |
+| | Dates and sums | 38.8 s | 19.1 s | 19.4 s | 19.5 s |
+| 500 MB/s | Numbers | 7.4 s | 3.9 s | 3.7 s | 3.7 s |
+| | Texts | 19.0 s | 19.1 s | 11.1 s | 9.9 s |
+| | Dates and sums | 11.4 s | 5.9 s | 6.1 s | 5.9 s |
+
+**Left out:** packing numbers into bits, which would save a third more than splitting for the first query, but then zstd finds hardly anything. And Snappy, because both others are better.
 
 ## Step 3: sorts
 

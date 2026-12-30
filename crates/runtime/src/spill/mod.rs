@@ -1,16 +1,18 @@
 //! Writes rows that don't fit into memory to disk, and reads them again.
 //!
 //! ```text
-//! a thread fills a chunk → its long texts are copied next to it → an IO thread writes both as a block
+//! a thread fills a chunk → its long texts are copied next to each other → rows are split into bytes → zstd, if there's time → an IO thread writes the block
 //! ```
 //!
-//! Rows are on disk as they are in memory. Only the addresses of their texts are wrong after reading them again, because everything is somewhere else then. But all texts of a
-//! block are next to each other, so they have moved by the same number of bytes, which is added to each address. After that, generated code can use the rows as if they had never
-//! been away.
+//! After reading a block, its rows are the same as before. Only the addresses of their texts are wrong, because everything is somewhere else then. But all texts of a block are next to
+//! each other, so they have moved by the same number of bytes, which is added to each address. After that, generated code can use the rows as if they had never been away.
+//!
+//! How blocks get smaller is in [`packed`].
 //!
 //! What waits for being written still counts as the query's memory. If that's too much, threads wait until some of it is done.
 
 mod disk;
+mod packed;
 #[cfg(test)]
 mod tests;
 
@@ -29,8 +31,8 @@ use std::{
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
     slice::{from_raw_parts, from_raw_parts_mut},
-    sync::{Arc, Condvar, Mutex, MutexGuard, atomic::{AtomicU64, Ordering::Relaxed}},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, MutexGuard, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}},
+    time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
 
@@ -46,11 +48,21 @@ pub struct SpillOptions {
     pub least: usize,
     /// The fewest and the most bytes that a thread collects for a block. Smaller ones would be slow to read, and larger ones take more memory for nothing.
     pub block: RangeInclusive<usize>,
+    pub zstd: UseZstd,
+}
+
+/// When blocks are compressed with zstd.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UseZstd {
+    /// If the disk is busy with other blocks for at least as long as that takes. Then it costs nothing.
+    IfBusy,
+    Always,
+    Never,
 }
 
 impl Default for SpillOptions {
     fn default() -> Self {
-        SpillOptions { to: None, from: 75, least: 4 << 20, block: 64 << 10..=512 << 10 }
+        SpillOptions { to: None, from: 75, least: 4 << 20, block: 64 << 10..=512 << 10, zstd: UseZstd::IfBusy }
     }
 }
 
@@ -74,10 +86,16 @@ pub struct Spill<'a> {
     io: &'a Handle,
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
-    /// Where the next block goes, and how many bytes all of them have.
+    zstd: UseZstd,
+    /// Where the next block goes. How many bytes all of them had in memory, and how many were written.
     end: AtomicU64,
+    before: AtomicU64,
     written: AtomicU64,
     waiting: Arc<Waiting>,
+    /// How much was compressed with zstd, and how many nanoseconds that took.
+    compressed: [AtomicU64; 2],
+    /// How many of the next blocks don't try zstd, because it hardly helped before.
+    without: AtomicUsize,
 }
 
 /// What IO threads still have to do.
@@ -92,16 +110,60 @@ struct State {
     /// Where the blocks start that aren't written yet, and how many bytes IO threads have of these.
     blocks: HashSet<u64>,
     bytes: usize,
+    /// How many of them are being written, and since when that hasn't been counted in `disk`.
+    writing: usize,
+    since: Option<Instant>,
+    disk: Speed,
     /// The first error. Nothing else is written after that.
     error: Option<(io::ErrorKind, String)>,
     /// Nobody needs any of it anymore.
     is_over: bool,
 }
 
+/// How many bytes something can do in some time.
+#[derive(Clone, Copy, Default)]
+struct Speed {
+    bytes: f64,
+    seconds: f64,
+}
+
+impl Speed {
+    fn add(&mut self, bytes: usize, time: Duration) {
+        self.bytes += bytes as f64;
+        self.seconds += time.as_secs_f64();
+        // What happened some time ago counts less and less.
+        if self.seconds > 1.0 {
+            (self.bytes, self.seconds) = (self.bytes / 2.0, self.seconds / 2.0);
+        }
+    }
+
+    /// Whether so many bytes take it longer than it takes the other one to do its own. Without having done anything so far, it isn't slow.
+    fn is_busy_for(self, waiting: usize, other: Speed, bytes: usize) -> bool {
+        self.bytes > 0.0 && waiting as f64 / self.bytes * self.seconds > bytes as f64 / other.bytes * other.seconds
+    }
+}
+
+/// Our zstd makes about so much of a block in a second. That's what's expected before the first one was measured.
+const ZSTD_SPEED: u64 = 200 << 20;
+
+/// After a block that zstd hardly made smaller, this many don't try it.
+const SKIPPED_BLOCKS: usize = 30;
+
+/// How a block is on disk.
+#[derive(Clone, Copy, Debug)]
+struct Form {
+    /// How many bytes it has there, and before zstd, if that was used.
+    stored: usize,
+    before_zstd: Option<usize>,
+    /// Whether the rows are split, and come after the texts.
+    is_split: bool,
+}
+
 /// Some rows on disk.
 #[derive(Debug)]
 pub struct Block {
     start: u64,
+    form: Form,
     /// How many bytes the rows have, and their texts.
     rows: usize,
     texts: usize,
@@ -110,7 +172,7 @@ pub struct Block {
 }
 
 impl Block {
-    /// How many bytes it takes, with everything that comes after the rows.
+    /// How many bytes it takes in memory, with everything that comes after the rows.
     pub fn len(&self) -> usize {
         self.rows + self.texts + CHECKSUM
     }
@@ -127,10 +189,10 @@ pub struct Rows<'a> {
     pub reservation: Reservation<'a>,
 }
 
-/// How many 64-bit words a row has, and where the texts are among them. Without any, the size makes no difference.
+/// How many bytes a row has, and where the texts are, in 64-bit words.
 #[derive(Clone, Copy)]
 pub struct TextsAt<'b> {
-    pub words: usize,
+    pub size: usize,
     pub at: &'b [usize],
 }
 
@@ -140,7 +202,7 @@ impl TextsAt<'_> {
         if self.at.is_empty() {
             return;
         }
-        for row in rows.chunks_exact_mut(self.words) {
+        for row in rows.chunks_exact_mut(self.size / 8) {
             for at in self.at {
                 let [first, rest] = [row[*at], row[at + 1]];
                 let mut text = Text { first, rest };
@@ -154,15 +216,43 @@ impl TextsAt<'_> {
 }
 
 impl<'a> Spill<'a> {
-    pub fn new(place: &'a dyn Place, io: &'a Handle, memory: &'a QueryMemory, cancel: &'a Cancel) -> Self {
+    pub fn new(place: &'a dyn Place, zstd: UseZstd, io: &'a Handle, memory: &'a QueryMemory, cancel: &'a Cancel) -> Self {
         memory.cancel_waiting(Some(cancel));
         memory.keep_for_writing(memory.limit() / COPIES_SHARE);
-        Spill { place, disk: Mutex::new(None), io, memory, cancel, end: AtomicU64::new(0), written: AtomicU64::new(0), waiting: Arc::default() }
+        Spill {
+            place,
+            disk: Mutex::new(None),
+            io,
+            memory,
+            cancel,
+            zstd,
+            end: AtomicU64::new(0),
+            before: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            waiting: Arc::default(),
+            compressed: [ZSTD_SPEED / 100, 10_000_000].map(AtomicU64::new),
+            without: AtomicUsize::new(0),
+        }
     }
 
-    /// How many bytes were written so far.
-    pub fn written(&self) -> u64 {
-        self.written.load(Relaxed)
+    /// How many bytes were written so far, and how many these had in memory.
+    pub fn written(&self) -> [u64; 2] {
+        [&self.written, &self.before].map(|bytes| bytes.load(Relaxed))
+    }
+
+    /// Whether a block with this many bytes can be compressed before the disk is done with what it has to do already. If the disk is that slow, reading fewer bytes later helps as well.
+    /// Only a few blocks try it if it hardly makes them smaller.
+    fn has_time(&self, bytes: usize) -> bool {
+        match self.zstd {
+            UseZstd::Always => true,
+            UseZstd::Never => false,
+            UseZstd::IfBusy if self.without.try_update(Relaxed, Relaxed, |blocks| blocks.checked_sub(1)).is_ok() => false,
+            UseZstd::IfBusy => {
+                let [done, nanoseconds] = self.compressed.each_ref().map(|number| number.load(Relaxed) as f64);
+                let state = self.waiting.state.lock().unwrap();
+                state.disk.is_busy_for(state.bytes, Speed { bytes: done, seconds: nanoseconds / 1e9 }, bytes)
+            }
+        }
     }
 
     /// If at least so many percent of the memory are in use, waits until it's less, or until nothing is on its way to the disk anymore. Otherwise, a thread that has nothing to write
@@ -192,27 +282,67 @@ impl<'a> Spill<'a> {
             unsafe { from_raw_parts_mut(rows.memory.as_mut_ptr(), rows.bytes / 8) }
         };
         let disk = self.disk()?;
-        let mut size = 0;
-        pieces.iter_mut().for_each(|rows| texts.each(words(rows), |text| size += text.len()));
-        let mut reservation = self.memory.reserve_for_writing(size)?;
-        let mut copies: Vec<u8> = Vec::with_capacity(size);
+        let (mut of_texts, mut of_rows) = (0, 0);
+        for rows in &mut pieces {
+            of_rows += rows.bytes;
+            texts.each(words(rows), |text| of_texts += text.len());
+        }
+        // There's room for everything, so nothing in there moves.
+        let most = of_texts + packed::most_bytes(of_rows, texts.size);
+        let mut reservation = self.memory.reserve_for_writing(most)?;
+        let mut packed: Vec<u8> = Vec::with_capacity(most);
+        let address = packed.as_ptr() as u64;
+        // Texts come first, because rows are only split once they have the new addresses.
         for rows in &mut pieces {
             texts.each(words(rows), |text| {
-                let address = copies.as_ptr() as u64 + copies.len() as u64;
-                copies.extend_from_slice(unsafe { text.bytes() });
-                text.rest = address;
+                let next = address + packed.len() as u64;
+                packed.extend_from_slice(unsafe { text.bytes() });
+                text.rest = next;
             });
         }
+        let parts: Vec<(*const u8, usize)> = pieces.iter().filter(|rows| rows.bytes > 0).map(|rows| (rows.memory.as_ptr().cast(), rows.bytes)).collect();
+        let is_split = !parts.is_empty() && unsafe { packed::split(&parts, texts.size, &mut packed) };
+        let mut form = Form { stored: 0, before_zstd: None, is_split };
+        if self.has_time(packed.len() + if is_split { 0 } else { of_rows }) {
+            if !is_split {
+                parts.iter().for_each(|(rows, bytes)| packed.extend_from_slice(unsafe { from_raw_parts(*rows, *bytes) }));
+            }
+            // That's only worth it if there's memory for both at the same time.
+            if let Ok(_for_both) = self.memory.reserve_for_writing(packed.len() / 2) {
+                let start = Instant::now();
+                let smaller = packed::compress(&packed);
+                self.compressed[0].fetch_add(packed.len() as u64, Relaxed);
+                self.compressed[1].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+                match smaller {
+                    Some(smaller) => {
+                        form.before_zstd = Some(packed.len());
+                        packed = smaller;
+                    }
+                    None => self.without.store(SKIPPED_BLOCKS, Relaxed),
+                }
+            }
+            if !is_split && form.before_zstd.is_none() {
+                packed.truncate(of_texts);
+            }
+        }
+        // If the rows are still needed, they come first, so that they can be read right to where they belong.
+        let mut rows = vec![];
+        if is_split || form.before_zstd.is_some() {
+            drop(pieces);
+        } else {
+            for Rows { memory, bytes, reservation: own } in pieces {
+                reservation.join(own);
+                rows.push((memory, bytes));
+            }
+        }
+        packed.shrink_to_fit();
+        reservation.shrink_to(packed.capacity() + rows.iter().map(|(memory, _)| memory.capacity() * 8).sum::<usize>());
 
-        let block = Block { rows: pieces.iter().map(|rows| rows.bytes).sum(), texts: copies.len(), address: copies.as_ptr() as u64, start: 0 };
-        let without_reservation = |Rows { memory, bytes, reservation: own }| {
-            reservation.join(own);
-            (memory, bytes)
-        };
-        let pieces: Vec<(Vec<u64>, usize)> = pieces.into_iter().map(without_reservation).collect();
-        let start = self.end.fetch_add((block.len() as u64).next_multiple_of(ALIGNMENT), Relaxed);
-        self.written.fetch_add(block.len() as u64, Relaxed);
-        let (bytes, waiting) = (block.len(), self.waiting.clone());
+        form.stored = packed.len() + rows.iter().map(|(_, bytes)| bytes).sum::<usize>() + CHECKSUM;
+        let block = Block { rows: of_rows, texts: of_texts, address, start: self.end.fetch_add((form.stored as u64).next_multiple_of(ALIGNMENT), Relaxed), form };
+        self.before.fetch_add(block.len() as u64, Relaxed);
+        self.written.fetch_add(form.stored as u64, Relaxed);
+        let (start, bytes, waiting) = (block.start, form.stored, self.waiting.clone());
         // Even while it's waiting here, others can wait for its memory.
         let reservation = reservation.for_later();
         let mut state = self.wait_until(|state| state.bytes == 0 || state.bytes + bytes <= self.memory.limit() / WAITING_SHARE)?;
@@ -221,11 +351,13 @@ impl<'a> Spill<'a> {
         drop(state);
         self.io.spawn_blocking(move || {
             let is_needed = {
-                let state = waiting.state.lock().unwrap();
+                let mut state = waiting.state.lock().unwrap();
+                state.writing += 1;
+                state.since.get_or_insert_with(Instant::now);
                 state.error.is_none() && !state.is_over
             };
-            let mut parts: Vec<&[u8]> = pieces.iter().map(|(memory, bytes)| unsafe { from_raw_parts(memory.as_ptr().cast::<u8>(), *bytes) }).collect();
-            parts.push(&copies);
+            let mut parts: Vec<&[u8]> = rows.iter().map(|(memory, bytes)| unsafe { from_raw_parts(memory.as_ptr().cast::<u8>(), *bytes) }).collect();
+            parts.push(&packed);
             let checksum = checksum(start, &parts);
             parts.push(&checksum);
             // Whatever happens, others have to know that it's done.
@@ -233,35 +365,71 @@ impl<'a> Spill<'a> {
             if is_needed && let Err(error) = write() {
                 waiting.state.lock().unwrap().error.get_or_insert((error.kind(), error.to_string()));
             }
-            drop((pieces, copies));
+            drop((rows, packed));
             drop(reservation);
             let mut state = waiting.state.lock().unwrap();
             state.blocks.remove(&start);
             state.bytes -= bytes;
+            // Several can be written at the same time, so this is how long the disk was busy since the last one was done.
+            let now = Instant::now();
+            state.writing -= 1;
+            let next = (state.writing > 0).then_some(now);
+            if let Some(since) = std::mem::replace(&mut state.since, next) {
+                state.disk.add(bytes, now - since);
+            }
             drop(state);
             waiting.changed.notify_all();
         });
-        Ok(Block { start, ..block })
+        Ok(block)
     }
 
     /// Reads a block, and gives back its space on the disk. `texts` has to be the same as before.
     pub fn read(&self, block: Block, texts: TextsAt) -> Result<Rows<'a>> {
         drop(self.wait_until(|state| !state.blocks.contains(&block.start))?);
-        let words = block.len().div_ceil(8) + TEXT_SLACK / 8;
+        let Block { start, form, rows: of_rows, texts: of_texts, address } = block;
+        let len = of_rows + of_texts;
+        // What generated code reads after a text, and what zstd writes after its end.
+        let words = len.div_ceil(8) + TEXT_SLACK.max(packed::SLACK) / 8;
         let reservation = self.memory.reserve(words * 8)?;
         let mut memory: Vec<u64> = vec![0; words];
-        let all = unsafe { from_raw_parts_mut(memory.as_mut_ptr().cast::<u8>(), block.len()) };
+        let all = memory.as_mut_ptr().cast::<u8>();
         let disk = self.disk()?;
-        disk.read(block.start, all).map_err(|error| self.error(error))?;
-        let (rows, rest) = all.split_at(block.rows);
-        let (own_texts, sum) = rest.split_at(block.texts);
-        if checksum(block.start, &[rows, own_texts]) != sum {
-            return Err(self.error(io::Error::new(io::ErrorKind::InvalidData, "the disk returned something else than what was written")));
+        let read = |bytes: &mut [u8]| {
+            disk.read(start, bytes).map_err(|error| self.error(error))?;
+            let (content, sum) = bytes.split_at(form.stored - CHECKSUM);
+            if checksum(start, &[content]) != sum {
+                return Err(self.error(io::Error::new(io::ErrorKind::InvalidData, "the disk returned something else than what was written")));
+            }
+            disk.free(start..start + (form.stored as u64).next_multiple_of(ALIGNMENT));
+            Ok(())
+        };
+        if form.is_split || form.before_zstd.is_some() {
+            let _for_both = self.memory.reserve(form.stored + form.before_zstd.unwrap_or(0) + 2 * packed::SLACK)?;
+            let mut packed = vec![0; form.stored + packed::SLACK];
+            read(&mut packed[..form.stored])?;
+            if let Some(len) = form.before_zstd {
+                let mut larger = Vec::with_capacity(len + packed::SLACK);
+                unsafe {
+                    packed::decompress(&packed[..form.stored - CHECKSUM], larger.as_mut_ptr(), len);
+                    larger.set_len(len);
+                }
+                packed = larger;
+            }
+            unsafe {
+                let of_rest = packed.as_ptr().add(of_texts);
+                if form.is_split {
+                    packed::join(of_rest, texts.size, of_rows / texts.size, all);
+                } else {
+                    of_rest.copy_to_nonoverlapping(all, of_rows);
+                }
+                packed.as_ptr().copy_to_nonoverlapping(all.add(of_rows), of_texts);
+            }
+        } else {
+            read(unsafe { from_raw_parts_mut(all, form.stored) })?;
         }
-        disk.free(block.start..block.start + (block.len() as u64).next_multiple_of(ALIGNMENT));
-        let moved = (own_texts.as_ptr() as u64).wrapping_sub(block.address);
-        texts.each(&mut memory[..block.rows / 8], |text| text.rest = text.rest.wrapping_add(moved));
-        Ok(Rows { memory, bytes: block.rows, reservation })
+        let moved = (all as u64 + of_rows as u64).wrapping_sub(address);
+        texts.each(&mut memory[..of_rows / 8], |text| text.rest = text.rest.wrapping_add(moved));
+        Ok(Rows { memory, bytes: of_rows, reservation })
     }
 
     fn disk(&self) -> Result<Arc<dyn Disk>> {

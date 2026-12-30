@@ -1,7 +1,7 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
-use runtime::{Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Strategy, Type, Value, Zone};
+use runtime::{Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value, Zone};
 use std::{
     io::Write,
     ops::{Deref, DerefMut},
@@ -114,7 +114,7 @@ pub fn all_grouping_engines() -> Vec<(&'static str, InTime)> {
     let mut engines: Vec<_> = options.into_iter().zip(filtering).map(|((name, options), filtering)| (name, engine(options, filtering))).collect();
     engines.push(("only large decimals", with_large_decimals().into()));
     // With all groups on disk. The parts that are read again fit into the share of a thread, or are split some more, sometimes without any use because of bad hashes.
-    let on_disk = [("on disk", large, all, 4 << 20), ("on disk, split again", 1, all, 1), ("bad hashes, on disk", large, 0xc0fc_0000, 1)];
+    let on_disk = [("on disk", large, all, 4 << 20), ("on disk, split again", 1, all, 2), ("bad hashes, on disk", large, 0xc0fc_0000, 2)];
     for (number, (name, merge_size, hash_mask, least)) in on_disk.into_iter().enumerate() {
         let strategy = [Strategy::Partition, Strategy::Adaptive][number % 2];
         engines.push((name, Engine::new(Options { groups: groups(strategy, merge_size, hash_mask), spill: all_on_disk(least), ..self::options() }).into()));
@@ -125,9 +125,10 @@ pub fn all_grouping_engines() -> Vec<(&'static str, InTime)> {
     engines
 }
 
-/// Everything goes to disk that can. A thread takes at least so much memory for what it reads again, in bytes.
+/// Everything goes to disk that can. A thread takes at least so much memory for what it reads again, in bytes. If that's tiny, blocks are also compressed as much as possible.
 pub fn all_on_disk(least: usize) -> SpillOptions {
-    SpillOptions { to: Some(Arc::new(Folder(std::env::temp_dir()))), from: 0, least, block: 1..=1 }
+    let zstd = if least == 1 { UseZstd::Always } else { UseZstd::IfBusy };
+    SpillOptions { to: Some(Arc::new(Folder(std::env::temp_dir()))), from: 0, least, block: 1..=1, zstd }
 }
 
 /// One where all decimals with more than 18 digits have 128 bits, also if they're small.

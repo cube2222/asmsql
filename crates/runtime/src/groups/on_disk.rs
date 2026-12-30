@@ -66,7 +66,8 @@ pub(super) struct OnDisk<'a> {
     pub largest_chunk: usize,
     pub largest_table: usize,
     choosing: Mutex<()>,
-    words: usize,
+    /// How many bytes a group has.
+    size: usize,
     /// Where texts are in a group, in 64-bit words, and those of them that have a [room](compiler::Merge::has_room) of their own.
     texts: Vec<usize>,
     with_room: Vec<usize>,
@@ -88,7 +89,7 @@ impl<'a> OnDisk<'a> {
             largest_chunk: (memory.limit() / CHUNKS_SHARE / (options.threads << bits)).clamp(LEAST_CHUNK, LARGEST_CHUNK),
             largest_table: memory.limit() / TABLES_SHARE / options.threads,
             choosing: Mutex::default(),
-            words: layout.size / 8,
+            size: layout.size,
             texts: layout.texts.iter().map(words).collect(),
             with_room: layout.texts.iter().filter(|field| layout.fields[**field].merge.has_room()).map(words).collect(),
         }
@@ -125,7 +126,7 @@ impl<'a> OnDisk<'a> {
     }
 
     fn texts_at(&self) -> TextsAt<'_> {
-        TextsAt { words: self.words, at: &self.texts }
+        TextsAt { size: self.size, at: &self.texts }
     }
 
     /// Writes some groups with everything that they need.
@@ -143,7 +144,7 @@ impl<'a> OnDisk<'a> {
         let Rows { mut memory, bytes, reservation } = self.spill.read(block, self.texts_at())?;
         if !self.with_room.is_empty() {
             // A text that could be replaced had a room for that, which isn't there anymore. 1 stands for none.
-            for group in memory[..bytes / 8].chunks_exact_mut(self.words) {
+            for group in memory[..bytes / 8].chunks_exact_mut(self.size / 8) {
                 self.with_room.iter().for_each(|at| group[at + 2] = group[at + 2].min(1));
             }
         }
@@ -492,9 +493,10 @@ pub(super) fn note(stage: &[Shared], cancel: &Cancel) {
         if first < all {
             let megabytes = |bytes: usize| bytes.div_ceil(1 << 20);
             let limit = on_disk.memory.limit();
+            let [written, before] = on_disk.spill.written().map(|bytes| megabytes(bytes as usize));
             cancel.note(|| format!(
-                "  {} of {all} partitions went to disk, {} MB so far, because more than {} of {} MB were in use",
-                all - first, megabytes(on_disk.spill.written() as usize), megabytes(limit / 100 * on_disk.options.spill.from), megabytes(limit)
+                "  {} of {all} partitions went to disk, {before} MB so far, and {written} after compressing them, because more than {} of {} MB were in use",
+                all - first, megabytes(limit / 100 * on_disk.options.spill.from), megabytes(limit)
             ));
         }
     }

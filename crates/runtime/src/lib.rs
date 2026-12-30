@@ -81,7 +81,7 @@ pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
-pub use spill::{Disk, Folder, Place, SpillOptions};
+pub use spill::{Disk, Folder, Place, SpillOptions, UseZstd};
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 #[cfg(test)]
@@ -713,7 +713,7 @@ impl Engine {
                     OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let spill = self.options.spill.to.as_ref().map(|place| Spill::new(&**place, self.io.handle(), memory, cancel));
+                let spill = self.options.spill.to.as_ref().map(|place| Spill::new(&**place, self.options.spill.zstd, self.io.handle(), memory, cancel));
                 let numbered = input.running().last().map_or(0, |groups| *groups as usize);
                 let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), spill.as_ref());
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;

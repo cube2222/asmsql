@@ -52,7 +52,7 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 **With `--spill <folder>`,** groups can take more memory than a query may have. Without it, such a query fails. (`runtime/src/groups/on_disk.rs`, `runtime/src/spill/`)
 
 1. **At three quarters of the limit,** some partitions are chosen, the last ones first, and the same for all threads. Only as many as needed go to disk. All others stay in memory.
-2. **Threads write blocks** of 64 to 512 KB: the groups of one partition as they are in memory, then their texts, and a checksum. IO tasks do the writing, and generated code doesn't know about it. If the disk can't keep up, threads wait for it. A sixteenth of the limit is only for that.
+2. **Threads write blocks** of 64 to 512 KB in memory: the groups of one partition, their texts, and a checksum. Groups are split into their bytes, and those that are the same in all of them are left out. If the disk is busy for longer than that takes, zstd makes blocks even smaller. IO tasks do the writing, and generated code doesn't know about it. If the disk can't keep up, threads wait for it. A sixteenth of the limit is only for that.
 3. **Partitions in memory are merged first,** which makes room. Then each thread takes one from disk, all at once if it fits into its share of the memory.
 4. **Otherwise it's merged block by block,** so only its different groups need memory. If even these are too many, they're split by more bits of the hash, and written again.
 

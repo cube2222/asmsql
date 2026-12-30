@@ -36,7 +36,7 @@ use crate::{
     rows::{self, Results, Writer, collect},
     schedule::{Cancel, Stop, in_parallel, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
-    sort,
+    sort::{self, on_disk::SortOnDisk},
     spill::{Block, Spill},
     text::{GroupTexts, OldTexts, Texts},
 };
@@ -271,7 +271,7 @@ impl<'a> Shared<'a> {
             rows: grouping.rows.iter().map(GroupKernel::new).collect(),
             running: grouping.running.as_ref().map(|running| (GroupKernel::new(&running.add), running)),
             most_groups: 0,
-            bits: on_disk.as_ref().map_or(PARTITION_BITS, |on_disk| on_disk.in_memory.len().ilog2() as usize),
+            bits: on_disk.as_ref().map_or(PARTITION_BITS, |on_disk| on_disk.chosen.parts().ilog2() as usize),
             on_disk,
         }
     }
@@ -280,7 +280,7 @@ impl<'a> Shared<'a> {
     fn partitions(&self) -> Partitions<'_> {
         let partitions = Partitions::new(0, self.bits);
         match &self.on_disk {
-            Some(on_disk) => Partitions { in_memory: Some(&on_disk.in_memory), largest_chunk: on_disk.largest_chunk, ..partitions },
+            Some(on_disk) => Partitions { in_memory: Some(&on_disk.chosen.in_memory), largest_chunk: on_disk.largest_chunk, ..partitions },
             None => partitions,
         }
     }
@@ -1347,7 +1347,7 @@ fn merge_all<'a, T: Send>(
     let mut parts = vec![];
     for (number, collectors) in collectors.into_iter().enumerate() {
         let most_bits = stage[number].bits;
-        let is_scarce = stage[number].on_disk.as_ref().is_some_and(OnDisk::is_in_use);
+        let is_scarce = stage[number].on_disk.as_ref().is_some_and(|on_disk| on_disk.chosen.is_in_use());
         let mut chunks: Vec<(Vec<Chunk>, Vec<Block>, Vec<OldTexts>)> = (0..1 << most_bits).map(|_| Default::default()).collect();
         let (mut tables, mut is_partitioned, mut text) = (vec![], false, 0);
         for mut collector in collectors {
@@ -1479,10 +1479,10 @@ fn next_thread<'a>(shared: &'a Groups<'a>, waiting: &Mutex<Vec<Thread<'a>>>, tar
 }
 
 /// Merges what all threads have, and returns the result. For `running`, see [`Input::running`](crate::Input::running).
-pub fn finish(shared: &Groups, workers: Vec<Worker>, running: &[u32], to: Option<&dyn copy::Target>, cancel: &Cancel) -> Result<Rows> {
+pub fn finish<'a>(shared: &'a Groups<'a>, workers: Vec<Worker<'a>>, running: &[u32], (to, on_disk): (Option<&'a dyn copy::Target>, Option<&'a SortOnDisk<'a>>), cancel: &Cancel) -> Result<Rows> {
     let stop = Stop::new(cancel);
-    let results = Results::of_groups(shared.output, shared.memory, &stop, true).going_to(to);
-    let table = shared.table.map(|table| group_table::Ending::new(table, shared.output, shared.memory, &stop, to));
+    let results = Results::of_groups(shared.output, shared.memory, &stop, true).going_to(to).with_disk(on_disk);
+    let table = shared.table.map(|table| group_table::Ending::new(table, shared.output, shared.memory, &stop, to, on_disk));
     finish_with(shared, workers, running, (&results, table.as_ref()), &stop, cancel)
 }
 
@@ -1519,7 +1519,7 @@ fn finish_with<'a>(
         }
         for (number, collectors) in numbers.clone().zip(&mut collectors) {
             // If there's little memory, texts go away together with their partition, unless other groupings have some of its groups already.
-            let is_scarce = shared.groupings[number].on_disk.as_ref().is_some_and(OnDisk::is_in_use);
+            let is_scarce = shared.groupings[number].on_disk.as_ref().is_some_and(|on_disk| on_disk.chosen.is_in_use());
             let go_early = is_scarce && collectors.iter().all(|collector| collector.next.is_empty());
             let taken = collectors.iter_mut().map(|collector| if go_early { collector.texts.take_mixed() } else { std::mem::replace(&mut collector.texts, GroupTexts::new(&Layout::default(), None, shared.memory)) });
             texts.extend(taken);

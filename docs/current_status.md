@@ -91,7 +91,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Grouping before joins that multiply rows is done, for `count`, `sum`, `avg` and all aggregates where repeated rows make no difference. How it works is in [joins and subqueries](architecture/joins-and-subqueries.md).
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
-    - [Spill to disk](workdocs/spilling.md) behind a flag: groups are done, with `--spill <folder>`. 30M of them take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. What's written is split into bytes, and takes about half the space for numbers. Next are sorts and joins. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+    - [Spill to disk](workdocs/spilling.md) with `--spill <folder>`: groups and sorted rows are done. 30M groups take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Sorting 30M rows into a file takes 1.7 s with 250 MB, and 3.5 in DuckDB. Next are joins and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).

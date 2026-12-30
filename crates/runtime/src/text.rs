@@ -48,6 +48,11 @@ impl<'a> Texts<'a> {
         Texts::with_rooms(1, LARGEST_CHUNK, memory)
     }
 
+    /// With another size for the largest chunk.
+    pub fn with_chunks(largest: Option<usize>, memory: &'a QueryMemory) -> Self {
+        Texts::with_rooms(1, largest.unwrap_or(LARGEST_CHUNK), memory)
+    }
+
     fn with_rooms(rooms: usize, largest: usize, memory: &'a QueryMemory) -> Self {
         let none = TextRoom { next: null_mut(), end: null_mut() };
         Texts { memory, rooms: vec![none; rooms], bytes: vec![0; rooms], largest, chunks: vec![] }
@@ -207,7 +212,7 @@ impl<'a> GroupTexts<'a> {
         // Generated code always writes to the next place, and only sometimes moves on.
         let len = if layout.texts.is_empty() { 0 } else { layout.texts.len() * BATCH + 1 };
         let new = vec![NewText { text: null_mut(), room: null_mut() }; len];
-        let texts = Texts::with_rooms(1, largest.unwrap_or(LARGEST_CHUNK), memory);
+        let texts = Texts::with_chunks(largest, memory);
         GroupTexts { texts, by_partition: None, new, better: vec![null_mut(); len] }
     }
 

@@ -92,7 +92,7 @@ use batch::{OfTable, TableKernel, TextKernels};
 use bound::Start;
 use broken::catch;
 use chosen::ChosenTable;
-use compiler::{Command, CopyTo, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use compiler::{Command, CopyTo, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
 use find::Opened;
@@ -109,6 +109,7 @@ use s3::S3;
 use web::files::Web;
 use schedule::{Budget, BufferPool, Fetched, Helpers, Stop};
 use sink::Sink;
+use sort::on_disk::SortOnDisk;
 use spill::Spill;
 use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
@@ -679,6 +680,17 @@ impl Engine {
         Ok(rows.with_constants(tables.iter().flat_map(|(pipelines, _)| pipelines.constant_texts()).collect()))
     }
 
+    /// For what doesn't fit into memory, if there's a place for it.
+    fn spill<'a>(&'a self, memory: &'a QueryMemory, cancel: &'a Cancel) -> Option<Spill<'a>> {
+        let SpillOptions { to, zstd, .. } = &self.options.spill;
+        to.as_ref().map(|place| Spill::new(&**place, *zstd, self.io.handle(), memory, cancel))
+    }
+
+    /// The same for the rows of a result that's sorted.
+    fn sort_on_disk<'a>(&'a self, output: &'a Output, spill: Option<&'a Spill<'a>>, memory: &'a QueryMemory) -> Option<SortOnDisk<'a>> {
+        SortOnDisk::new(spill?, output, &self.options, memory)
+    }
+
     fn run_kind(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let kind = &tables[0].0.kind;
         if kind.output().limit == Some(0) {
@@ -692,7 +704,9 @@ impl Engine {
                     OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let shared = rows::Results::new(&select.output, memory, &stop, input.rows_if_few()).going_to(to);
+                let spill = self.spill(memory, cancel);
+                let on_disk = self.sort_on_disk(&select.output, spill.as_ref(), memory);
+                let shared = rows::Results::new(&select.output, memory, &stop, input.rows_if_few()).going_to(to).with_disk(on_disk.as_ref());
                 let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &tables)))?;
                 rows::finish(&shared, workers, &self.options, cancel)
             }
@@ -712,11 +726,12 @@ impl Engine {
                     OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let spill = self.options.spill.to.as_ref().map(|place| Spill::new(&**place, self.options.spill.zstd, self.io.handle(), memory, cancel));
+                let spill = self.spill(memory, cancel);
                 let numbered = input.running().last().map_or(0, |groups| *groups as usize);
                 let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), spill.as_ref());
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;
-                groups::finish(&shared, workers, input.running(), to, cancel)
+                let on_disk = self.sort_on_disk(&grouped.output, spill.as_ref(), memory);
+                groups::finish(&shared, workers, input.running(), (to, on_disk.as_ref()), cancel)
             }
         }
     }

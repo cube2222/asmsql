@@ -91,7 +91,7 @@ pub fn ranks<'a>(shared: &Results<'a>, order: &Order, of: &Quantiles, options: &
             return found.iter().map(|found| finder.finish(found, false)).collect();
         }
     }
-    with_tasks(shared, order, options, chunks, threads, cancel, |tasks| finder.find(tasks))
+    with_tasks(shared, order, options, (chunks, None), threads, cancel, |tasks| finder.find(tasks))
 }
 
 impl<'m> Finder<'_, 'm> {
@@ -252,7 +252,7 @@ impl Finder<'_, '_> {
             HashMap::new()
         } else {
             let some = |start: usize, rows: usize| places.iter().copied().filter(move |place| (start..start + rows).contains(place)).collect::<Vec<_>>();
-            with_tasks(shared, self.order, options, vec![chunk], self.threads, self.cancel, |tasks| {
+            with_tasks(shared, self.order, options, (vec![chunk], None), self.threads, self.cancel, |tasks| {
                 self.sorted(tasks.into_iter().map(|task| (some(task.start, task.rows.len()), task)).filter(|(places, _)| !places.is_empty()).collect())
             })?
         };

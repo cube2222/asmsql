@@ -11,11 +11,13 @@
 //!
 //! What waits for being written still counts as the query's memory. If that's too much, threads wait until some of it is done.
 
+mod chosen;
 mod disk;
 mod packed;
 #[cfg(test)]
 mod tests;
 
+pub use chosen::Chosen;
 pub use disk::{Disk, Folder, Place};
 
 use crate::{

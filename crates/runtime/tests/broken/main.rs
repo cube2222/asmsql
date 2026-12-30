@@ -17,6 +17,7 @@ mod changes;
 #[path = "../queries/common.rs"]
 #[allow(dead_code)]
 mod common;
+#[allow(dead_code)]
 mod guard;
 mod handmade;
 #[path = "../queries/parquet_writer.rs"]

@@ -41,7 +41,7 @@ pub type CopyFn = unsafe extern "C" fn(*mut CopyState, count: usize) -> u64;
 pub const COPY_SLACK: usize = 64;
 
 /// For each distance below 16, the positions that repeat that many bytes.
-static REPEAT: [[u8; 32]; 16] = {
+pub static REPEAT: [[u8; 32]; 16] = {
     let mut table = [[0; 32]; 16];
     let mut distance = 1;
     while distance < 16 {
@@ -56,7 +56,7 @@ static REPEAT: [[u8; 32]; 16] = {
 };
 
 /// How many of these 32 bytes to use, so that the next ones start at the first position again. There's no distance of 0.
-static STEP: [u64; 16] = {
+pub static STEP: [u64; 16] = {
     let mut table = [32; 16];
     let mut distance = 1;
     while distance < 16 {

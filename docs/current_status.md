@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** intervals as long as in the others, and infinite dates. Why some queries got slower on 32 cores. Smaller blocks on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
+**Running now:** intervals as long as in the others, and infinite dates. Threads without work that wait for nothing, which is one reason why short joins got slower. Smaller blocks on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -38,11 +38,12 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
   | | On 32 cores | On 8 cores | Why |
   |---|---|---|---|
-  | ClickBench Q32 | 65% longer | 5% | The small pieces of partitions in `41163dcf`. Being fixed. Whether that's all of it on 32 cores is open |
+  | ClickBench Q32 | 65% longer | 5% | The small pieces of partitions in `41163dcf`. Fixed since. Whether that's all of it on 32 cores is open |
   | ClickBench Q5 and Q16 | 11, 14% | 4 to 6% | The same |
-  | TPC-DS Q72 | 29% | 3% at scale factor 10 | Not known. It needs a comparison on 32 cores |
-  | TPC-DS Q11 | 16% | 8% at scale factor 10 | Several small steps |
-  | Join Order Benchmark | 7% | 3% | Several steps of about 1%, of which the largest came between 17:24 and 20:29 on 2026-12-29. It's neither the Bloom filters nor the page index |
+  | TPC-DS Q72 | 29% | 1 to 2% at scale factor 10, on one core | Not known. It's not another plan, and not how row groups are handed out |
+  | TPC-DS Q11 | 16% | 1 to 2% at scale factor 10, on one core | Not known |
+  | Join Order Benchmark | 7% | 4%, but not in CPU time | Since threads can share a row group (`6481787f`), those with nothing to do wait until the end of each step. That's about 1.3%, and is being fixed. Starting the program takes 0.3 to 0.5 ms longer, because it has grown. For the rest, there's no single cause |
+- **To measure the next time that the large machine runs:** Q72 and Q11 at scale factor 100, in turns with `13832b0b`, `76afffce`, `08f2ed4c`, `6481787f`, `e84cca5e`, `41163dcf` and `235fdd31`. If one of them stands out, then `PERF=1 scripts/scaling.py` for that one and the one before.
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**

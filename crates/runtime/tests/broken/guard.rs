@@ -1,10 +1,11 @@
 //! An allocator that finds accesses outside of buffers, also those of generated code: larger buffers are right before or right after memory
 //! that can't be accessed, and so is everything that was freed. New memory is full of a pattern.
 //!
-//! It does nothing until [`protect`] is called.
+//! It does nothing until [`protect`] is called, or [`protect_here`] for a single thread.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     ptr::null_mut,
     sync::{
         OnceLock,
@@ -41,6 +42,10 @@ pub struct Guard;
 
 static SIDE: AtomicU8 = AtomicU8::new(0);
 static PATTERN: AtomicU8 = AtomicU8::new(0);
+thread_local! {
+    /// The same as `SIDE`, for one thread.
+    static OWN_SIDE: Cell<u8> = const { Cell::new(0) };
+}
 static START: OnceLock<usize> = OnceLock::new();
 /// How much of the address space was used so far, and how much memory is in use.
 static USED: AtomicUsize = AtomicUsize::new(0);
@@ -48,6 +53,26 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// Protects all buffers from now on, on one side, and fills new ones with this byte.
 pub fn protect(side: Side, pattern: u8) {
+    prepare(pattern);
+    SIDE.store(side as u8, SeqCst);
+}
+
+/// The same for what this thread allocates while a function runs.
+pub fn protect_here<T>(side: Side, pattern: u8, run: impl FnOnce() -> T) -> T {
+    /// Also after a panic.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OWN_SIDE.set(0);
+        }
+    }
+    prepare(pattern);
+    let _reset = Reset;
+    OWN_SIDE.set(side as u8);
+    run()
+}
+
+fn prepare(pattern: u8) {
     START.get_or_init(|| {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
         let start = unsafe { libc::mmap(null_mut(), SPACE, libc::PROT_NONE, flags, -1, 0) };
@@ -55,7 +80,10 @@ pub fn protect(side: Side, pattern: u8) {
         start as usize
     });
     PATTERN.store(pattern, Relaxed);
-    SIDE.store(side as u8, SeqCst);
+}
+
+fn side() -> u8 {
+    SIDE.load(Relaxed) | OWN_SIDE.get()
 }
 
 pub fn stop_protecting() {
@@ -103,7 +131,7 @@ unsafe fn fill(at: *mut u8, len: usize) {
 
 /// `None` if this one doesn't have to be protected.
 unsafe fn protected(layout: Layout) -> Option<*mut u8> {
-    let side = SIDE.load(Relaxed);
+    let side = side();
     if side == 0 || layout.size() < SMALLEST {
         return None;
     }
@@ -130,7 +158,7 @@ unsafe impl GlobalAlloc for Guard {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe {
             let at = protected(layout).unwrap_or_else(|| System.alloc(layout));
-            if SIDE.load(Relaxed) != 0 && !at.is_null() {
+            if side() != 0 && !at.is_null() {
                 fill(at, layout.size());
             }
             at
@@ -145,7 +173,7 @@ unsafe impl GlobalAlloc for Guard {
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         if !is_protected(at as usize) {
             return unsafe {
-                if SIDE.load(Relaxed) != 0 {
+                if side() != 0 {
                     fill(at, layout.size());
                 }
                 System.dealloc(at, layout)
@@ -163,7 +191,7 @@ unsafe impl GlobalAlloc for Guard {
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         unsafe {
-            if SIDE.load(Relaxed) == 0 && !is_protected(at as usize) {
+            if side() == 0 && !is_protected(at as usize) {
                 return System.realloc(at, layout, size);
             }
             let new = self.alloc(Layout::from_size_align_unchecked(size, layout.align()));

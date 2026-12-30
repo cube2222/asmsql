@@ -337,6 +337,8 @@ instructions! { cpu;
     /// `n + (m >> by)`
     add_x_lsr(n: X, m: X, by: Shift64) -> (d: X)
         "add x{d}, x{n}, x{m}, lsr #{by}" [0x8b400000 | m << 16 | by << 10 | n << 5 | d] { n.wrapping_add(m >> by) }
+    /// Only adds the lowest byte of `m`.
+    add_x_byte(n: X, m: X) -> (d: X) "add x{d}, x{n}, w{m}, uxtb" [0x8b200000 | m << 16 | n << 5 | d] { n.wrapping_add(m & 0xff) }
     add_x_imm(n: X, imm: U12) -> (d: X) "add x{d}, x{n}, #{imm}" [0x91000000 | imm << 10 | n << 5 | d] { n.wrapping_add(imm) }
     sub_x(n: X, m: X) -> (d: X) "sub x{d}, x{n}, x{m}" [0xcb000000 | m << 16 | n << 5 | d] { n.wrapping_sub(m) }
     sub_x_imm(n: X, imm: U12) -> (d: X) "sub x{d}, x{n}, #{imm}" [0xd1000000 | imm << 10 | n << 5 | d] { n.wrapping_sub(imm) }
@@ -374,6 +376,10 @@ instructions! { cpu;
     orr_x(n: X, m: X) -> (d: X) "orr x{d}, x{n}, x{m}" [0xaa000000 | m << 16 | n << 5 | d] { n | m }
     orr_x_imm(n: X, mask: Mask) -> (d: X) "orr x{d}, x{n}, #{mask}" [0xb2400000 | mask | n << 5 | d] { n | mask }
     eor_x(n: X, m: X) -> (d: X) "eor x{d}, x{n}, x{m}" [0xca000000 | m << 16 | n << 5 | d] { n ^ m }
+    /// `a` with the lowest 11 bits of `n` as its highest ones.
+    with_high_11_x(a: X, n: X) -> (d: X = a) "bfi x{d}, x{n}, #53, #11" [0xb34b2800 | n << 5 | d] { a & ((1 << 53) - 1) | n << 53 }
+    /// `a` with the lowest 17 bits of `n` instead of its own.
+    with_low_17_x(a: X, n: X) -> (d: X = a) "bfi x{d}, x{n}, #0, #17" [0xb3404000 | n << 5 | d] { a & !0x1ffff | n & 0x1ffff }
     lsl_x(n: X, by: Shift64) -> (d: X)
         "lsl x{d}, x{n}, #{by}" [0xd3400000 | ((64 - by) % 64) << 16 | (63 - by) << 10 | n << 5 | d] { n << by }
     lsr_x(n: X, by: Shift64) -> (d: X) "lsr x{d}, x{n}, #{by}" [0xd340fc00 | by << 16 | n << 5 | d] { n >> by }
@@ -508,6 +514,16 @@ instructions! { cpu;
         "cmp x{a}, #{imm}\nb.{cond} {to}"
         [0xf100001f | imm << 10 | a << 5, 0x54000000 | near(to.wrapping_sub(1)) | cond]
         { if cond.holds(a, imm) { cpu.jump(to) } }
+    /// Jumps if any of these bits is set.
+    branch_any_x(a: X, mask: Mask, to: Label) -> ()
+        "tst x{a}, #{mask}\nb.ne {to}"
+        [0xf240001f | mask | a << 5, 0x54000001 | near(to.wrapping_sub(1))]
+        { if a & mask != 0 { cpu.jump(to) } }
+    /// Jumps if `a` is larger than its limit, or `b` is smaller than its own, which is at most 31.
+    branch_above_or_below_x(a: X, most: U12, b: X, least: Lane<31>, to: Label) -> ()
+        "cmp x{a}, #{most}\nccmp x{b}, #{least}, #0, ls\nb.lo {to}"
+        [0xf100001f | most << 10 | a << 5, 0xfa409800 | least << 16 | b << 5, 0x54000003 | near(to.wrapping_sub(2))]
+        { if a > most || b < least { cpu.jump(to) } }
     branch_zero(a: X, to: Label) -> () "cbz x{a}, {to}" [0xb4000000 | near(to) | a] { if a == 0 { cpu.jump(to) } }
     branch_not_zero(a: X, to: Label) -> () "cbnz x{a}, {to}" [0xb5000000 | near(to) | a] { if a != 0 { cpu.jump(to) } }
     /// Returns `v`. The allocator makes sure that it's in `x0`.

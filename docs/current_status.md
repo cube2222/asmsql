@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** `union_by_name` and options for `read_csv` and the like, then [opening many files](workdocs/more-files.md) faster (step 12). Fixes from SQLStorm (step 7), then the [gaps around queries](workdocs/query-gaps.md) (step 10). Subqueries in `ON` about the other table (step 7), then generated code for [changing JSON](workdocs/json-arrays.md). Large groupings as fast as on 2026-12-28, then [spilling to disk](workdocs/spilling.md) (step 13).
+**Running now:** [`union_by_name`](workdocs/more-files.md) and options for `read_csv` and the like (step 12). Fixes from SQLStorm (step 7), then the [gaps around queries](workdocs/query-gaps.md) (step 10). Subqueries in `ON` about the other table (step 7), then generated code for [changing JSON](workdocs/json-arrays.md). Large groupings as fast as on 2026-12-28, then [spilling to disk](workdocs/spilling.md) (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `89c9abde` was on 2026-12-29, and nothing fails anymore.
 
@@ -42,7 +42,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | ClickBench Q5 and Q16 | 11, 14% | 4 to 6% | The same |
   | TPC-DS Q72 | 29% | 3% at scale factor 10 | Not known. It needs a comparison on 32 cores |
   | TPC-DS Q11 | 16% | 8% at scale factor 10 | Several small steps |
-  | Join Order Benchmark | 7% | 3% | Several steps of about 1%, of which the largest came with the page index or `MAP`. Not the Bloom filters |
+  | Join Order Benchmark | 7% | 3% | Several steps of about 1%, of which the largest came between 17:24 and 20:29 on 2026-12-29. It's neither the Bloom filters nor the page index |
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
@@ -80,7 +80,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - Reading each array in JSON only once is done for `unnest` and everything that becomes one: three fields of each item take 100 ms instead of 150, and 552 in DuckDB. So is generated code for conditions in paths, such as `$[*] ? (@.price > 990)`: 45 ms instead of 713. Being built: [the same](workdocs/json-arrays.md) for changing values, which is plain Rust so far, and parked as `77908d1c` until its tests are done.
     - Queries that find few rows are done: Bloom filters, dictionaries and the page index leave out what nobody needs, and several threads share a row group if others have nothing to do. How it works is in [reading files](architecture/reading-files.md), and what's left is in the [notes](research/20261228-reading-files.md), such as passing on decompressed pages for files from DuckDB.
-    - **Opening many local files faster:** 100 Parquet files take 18 ms before a query starts, mostly waiting. That's most of ClickBench Q18 when the tool is started for each query.
+    - Opening many local files is done: 100 Parquet files take 3 ms instead of 11.5 before a query starts, and 1,000 take 14 instead of 98. It isn't measured on 32 cores yet.
     - **Grouping many different values on many cores:** from 16 to 32, it hardly gets faster, because [each access to memory takes three times as long](workdocs/many-cores-profile.md#counters-on-32-cores-2026-12-29). So less data has to be moved: smaller rows in partitions, whole cache lines that are written without reading them, and fewer passes.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
@@ -94,11 +94,11 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
-    1. **A design for the interface,** which Kuba sees before it's built, because others will depend on it. It's tried on paper with PostgreSQL and with a file format that needs kernels, such as Vortex or Lance.
+    1. **A design for the interface,** which Kuba sees before it's built, because others will depend on it. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
     2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. If the project gets a new name, that's a good time as well.
     3. **Move Parquet, CSV and JSON behind the interface.** Today, `Table` in `runtime/src/lib.rs` is an enum that 20 files know about. This has to come after step 12, which changes the same code.
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The rules for it are in the [notes on planning](research/20261228-planning.md#sources-that-arent-files).
-    5. **A second one that needs kernels,** to see whether the interface really fits both.
+    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba)
 
 **Later, without an order:**
 

@@ -31,7 +31,8 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 
 - Extensions are Rust crates that are compiled into the binary, as in Caddy. Whoever wants others makes a build of their own, or embeds the engine together with them.
 - They can do everything that our own sources can, including generated code. So our own sources use the same interface.
-- PostgreSQL is an extension that the normal binary includes. A few more can follow.
+- There are two kinds. A **source** gives tables, and knows what it can do itself, such as filtering or looking up keys. A **file format** only says how to read and write one file. S3, folders, many files and compression come from the engine. Parquet, CSV and JSON are file formats like any other.
+- The first two are PostgreSQL and the file format Vortex, with a reader of our own. Both are in the normal binary, and a few more can follow.
 
 ## Planning and running queries
 

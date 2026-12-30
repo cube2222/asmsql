@@ -145,6 +145,7 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Extending Caddy](https://caddyserver.com/docs/extending-caddy) and [`xcaddy`](https://github.com/caddyserver/xcaddy), by an agent. Plugins that are compiled in, and a tool for custom builds.
 - DuckDB on [versions of extensions](https://duckdb.org/docs/2.0/extensions/versioning_of_extensions.html), and its [template for Rust](https://github.com/duckdb/extension-template-rs), by an agent. Shared libraries for exactly one version.
 - [`datafusion-ffi`](https://github.com/apache/datafusion/blob/main/datafusion/ffi/README.md), by an agent. Shared libraries in Rust, for the same major version.
+- Vortex's [file format](https://docs.vortex.dev/specs/file-format), and [DuckDB's extension for it](https://duckdb.org/2026/01/23/duckdb-vortex-extension) (2026), from a search. Which files stay readable, and how it compares with Parquet.
 - PostgreSQL on [extensions and its JIT](https://www.postgresql.org/docs/18/jit-extensibility.html), from a search. Functions come with bitcode that can be inlined.
 
 ## Memory and safety

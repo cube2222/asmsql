@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     Arithmetic, BestText, Bounds, Bytes, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, NumberForm, Pipeline, Step, TextPart, TextVars, Type, Value, compare_texts,
-    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, chance::emit_random_bits, sketch::emit_add, GroupHashing};
+    WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, Distances, Merge, chance::emit_random_bits, sketch::emit_add, GroupHashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, mem::offset_of};
 
@@ -892,7 +892,8 @@ impl Generator<'_> {
                 let starts: Vec<Val<X>> = starts.iter().map(|start| get(start).number).collect();
                 let sums: Vec<Val<X>> = sums.iter().map(|sum| get(sum).number).collect();
                 // See `merge_spreads`.
-                let values = starts.len();
+                let Merge::Spread(kind) = self.made.fields[*field].merge else { unreachable!("it's a spread") };
+                let values = kind.values();
                 let at = |field: usize| offset + field * 8;
                 let (before, zero) = (f.ldr_x(group, at(0)), f.constant::<X>(0));
                 let float = |f: &mut Builder, bits: Val<X>| f.fmov_d_x(bits).cast::<D2>();
@@ -910,28 +911,25 @@ impl Generator<'_> {
                 let count = f.add_x(before, more);
                 f.str_x(count, group, at(0));
                 let sums: Vec<Val<D2>> = sums.into_iter().map(|bits| float(f, bits)).collect();
-                let mut moved = distances.clone();
-                if !sums.is_empty() {
+                // What's added to the sums of the distances and their products, besides those of the others.
+                let mut changes = distances.clone();
+                if sums.is_empty() {
+                    for (a, b) in kind.products() {
+                        changes.push(f.fmul_2d(changes[*a], changes[*b]));
+                    }
+                } else {
                     let more = f.scvtf_d(more).cast();
-                    moved = distances.iter().map(|distance| f.fmul_2d(more, *distance)).collect();
+                    changes = distances.iter().map(|distance| f.fmul_2d(more, *distance)).collect();
+                    changes.extend(changes_of_products(f, kind, &sums, &changes, &distances));
                 }
-                for value in 0..values {
-                    let mut sum = f.ldr_d(group, at(1 + values + value)).cast::<D2>();
-                    if let Some(more) = sums.get(value) {
+                for (number, change) in changes.into_iter().enumerate() {
+                    let field = at(1 + values + number);
+                    let mut sum = f.ldr_d(group, field).cast::<D2>();
+                    if let Some(more) = sums.get(number) {
                         sum = f.fadd_2d(sum, *more);
                     }
-                    let sum = f.fadd_2d(sum, moved[value]);
-                    f.str_d(sum.cast::<D>(), group, at(1 + values + value));
-                }
-                for (number, &(a, b)) in products_of(values > 1).iter().enumerate() {
-                    let field = at(1 + 2 * values + number);
-                    let mut product = f.ldr_d(group, field).cast::<D2>();
-                    let change = if sums.is_empty() { f.fmul_2d(distances[a], distances[b]) } else {
-                        product = f.fadd_2d(product, sums[values + number]);
-                        change_of_product(f, [sums[a], sums[b]], [moved[a], moved[b]], [distances[a], distances[b]], a == b)
-                    };
-                    let product = f.fadd_2d(product, change);
-                    f.str_d(product.cast::<D>(), group, field);
+                    let sum = f.fadd_2d(sum, change);
+                    f.str_d(sum.cast::<D>(), group, field);
                 }
                 return;
             }
@@ -1674,15 +1672,30 @@ impl Generator<'_> {
     }
 }
 
-/// What has to be added to a sum of products of distances if these are from other numbers than before, see [`merge_spreads`](crate::merge_spreads).
-pub fn change_of_product(f: &mut Builder, sums: [Val<D2>; 2], moved: [Val<D2>; 2], distances: [Val<D2>; 2], is_square: bool) -> Val<D2> {
-    if is_square {
-        let twice = f.fadd_2d(sums[0], sums[0]);
-        let factor = f.fadd_2d(twice, moved[0]);
-        return f.fmul_2d(factor, distances[0]);
+/// What has to be added to the sums of products of distances if these are from other numbers than before, see [`merge_spreads`](crate::merge_spreads). `sums` are those of
+/// the distances and their products, and `moved` is how much the first ones change.
+pub fn changes_of_products(f: &mut Builder, kind: Distances, sums: &[Val<D2>], moved: &[Val<D2>], distances: &[Val<D2>]) -> Vec<Val<D2>> {
+    // `(factors[0] + moved) * distance`, plus the next factor, times `distance`, and so on.
+    let nested = |f: &mut Builder, value: usize, factors: &[Val<D2>]| {
+        factors.iter().fold(moved[value], |sum, factor| {
+            let sum = f.fadd_2d(*factor, sum);
+            f.fmul_2d(sum, distances[value])
+        })
+    };
+    let twice: Vec<Val<D2>> = sums.iter().map(|sum| f.fadd_2d(*sum, *sum)).collect();
+    match kind {
+        Distances::Squares => vec![nested(f, 0, &[twice[0]])],
+        Distances::Powers => {
+            let three = [0, 1].map(|number| f.fadd_2d(twice[number], sums[number]));
+            let four = [0, 2].map(|number| f.fadd_2d(twice[number], twice[number]));
+            let six = f.fadd_2d(three[1], three[1]);
+            vec![nested(f, 0, &[twice[0]]), nested(f, 0, &three), nested(f, 0, &[four[0], six, four[1]])]
+        }
+        Distances::Pairs => {
+            let one = f.fmul_2d(sums[0], distances[1]);
+            let factor = f.fadd_2d(sums[1], moved[1]);
+            let other = f.fmul_2d(factor, distances[0]);
+            vec![nested(f, 0, &[twice[0]]), f.fadd_2d(one, other), nested(f, 1, &[twice[1]])]
+        }
     }
-    let one = f.fmul_2d(sums[0], distances[1]);
-    let factor = f.fadd_2d(sums[1], moved[1]);
-    let other = f.fmul_2d(factor, distances[0]);
-    f.fadd_2d(one, other)
 }

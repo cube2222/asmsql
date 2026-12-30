@@ -233,7 +233,18 @@ impl Aggregate {
             Aggregate::Average(value) => format!("avg({})", of(value)),
             Aggregate::Min(value) => format!("min({})", of(value)),
             Aggregate::Max(value) => format!("max({})", of(value)),
-            Aggregate::Spread { of: value, kind: Spread { of_sample, is_root } } => format!("{}_{}({})", if *is_root { "stddev" } else { "var" }, if *of_sample { "samp" } else { "pop" }, of(value)),
+            Aggregate::Spread { of: value, kind } => {
+                let name = match kind {
+                    Spread::Variance { of_sample: true, is_root: true } => "stddev_samp",
+                    Spread::Variance { of_sample: false, is_root: true } => "stddev_pop",
+                    Spread::Variance { of_sample: true, is_root: false } => "var_samp",
+                    Spread::Variance { of_sample: false, is_root: false } => "var_pop",
+                    Spread::Skewness => "skewness",
+                    Spread::Kurtosis { of_sample: true } => "kurtosis",
+                    Spread::Kurtosis { of_sample: false } => "kurtosis_pop",
+                };
+                format!("{name}({})", of(value))
+            }
             Aggregate::Pairs { of: pair, kind } => {
                 let name = match kind {
                     OfPairs::Products(0) => "regr_sxx",

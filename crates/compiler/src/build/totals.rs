@@ -1,7 +1,7 @@
 //! Pipelines for queries without groups.
 
 use super::{Ending, Query, Table, groups::text_and_present, order::Packing, output::{self, Complete}, states::{Extreme, Kept, State, Stored}, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, Expr, ExtremeOfColumn, Facts, Input, Layout, OverTable, Sample, SortKey, Step, TextFunction, Totals, Type, Value, products_of, GroupHashing};
+use crate::{Aggregate, Arithmetic, Bounds, Expr, ExtremeOfColumn, Facts, Input, Layout, OverTable, Sample, SortKey, Step, TextFunction, Totals, Type, Value, GroupHashing};
 
 /// How many numbers a loop keeps at most, so that all of them stay in registers. More of them get another
 /// loop, although each one filters the rows again. With 60 sums, everything from 8 to 20 is about equally fast,
@@ -142,9 +142,10 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 let value = table.expression(&mut steps, expr);
                 steps.push(Step::SumFloats { value, slot });
             }
-            State::Spread(exprs) => {
+            State::Spread { kind, values: exprs } => {
                 let values: Vec<Value> = exprs.iter().map(|expr| table.expression(&mut steps, expr)).collect();
                 steps.push(Step::CountValues { values: values.clone(), slot });
+                // The distances, and then their products.
                 let mut distances = vec![];
                 for (number, value) in values.iter().enumerate() {
                     let start = steps.add(|out| Step::Slot { out, slot: slot + 1 + number });
@@ -152,9 +153,10 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                     steps.push(Step::SumFloats { value: distance, slot: slot + 1 + values.len() + number });
                     distances.push(distance);
                 }
-                for (number, (a, b)) in products_of(values.len() > 1).iter().enumerate() {
+                for (a, b) in kind.products() {
                     let product = steps.float_arithmetic(Arithmetic::Multiply, distances[*a], distances[*b], Type::Float64);
-                    steps.push(Step::SumFloats { value: product, slot: slot + 1 + 2 * values.len() + number });
+                    steps.push(Step::SumFloats { value: product, slot: slot + 1 + values.len() + distances.len() });
+                    distances.push(product);
                 }
             }
             State::Product(expr) => {

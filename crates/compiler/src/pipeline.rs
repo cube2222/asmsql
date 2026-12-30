@@ -953,9 +953,9 @@ pub enum Merge {
     /// to them, the sum of their distances from it, and the sum of the squares of these. The last three are 64-bit floats. See
     /// [`merge_spreads`].
     ///
-    /// For pairs of values, there are eight of them: how many pairs there are, then two such numbers, two sums, and three sums of products: of the first distance with
-    /// itself, of both, and of the second one with itself.
-    Spread { is_of_pairs: bool },
+    /// There can be more sums of powers, see [`Distances`]. For pairs of values, there are eight fields: how many pairs there are, then two such numbers, two sums,
+    /// and three sums of products: of the first distance with itself, of both, and of the second one with itself.
+    Spread(Distances),
     /// The other ones.
     OfSpread,
     /// The first of several fields, which stay together: the words of the best row, see [`IfBetter`](Step::IfBetter). It's 0 if there's none, and nothing else says
@@ -970,15 +970,14 @@ pub enum Merge {
 
 impl Merge {
     pub fn is_spread(self) -> bool {
-        matches!(self, Merge::Spread { .. })
+        matches!(self, Merge::Spread(_))
     }
 
     /// How many fields stay together, starting with this one.
     pub fn fields(self) -> usize {
         match self {
             Merge::Text { .. } | Merge::Pieces | Merge::BestText => 3,
-            Merge::Spread { is_of_pairs: false } => 4,
-            Merge::Spread { is_of_pairs: true } => 8,
+            Merge::Spread(kind) => kind.fields(),
             _ => 1,
         }
     }
@@ -989,15 +988,45 @@ impl Merge {
     }
 }
 
-/// The pairs of values whose products are in the last fields of a [`Merge::Spread`].
-pub fn products_of(is_of_pairs: bool) -> &'static [(usize, usize)] {
-    if is_of_pairs { &[(0, 0), (0, 1), (1, 1)] } else { &[(0, 0)] }
+/// Which products of distances are added up in a [`Merge::Spread`].
+///
+/// All distances are from a number that's close to the values, so what's lost by rounding doesn't depend on how far these are from 0. It doesn't have to be the
+/// average, and any value of the group will do: of `n` values, none is more than `sqrt(n)` standard deviations away from the average. So even the fourth powers
+/// only get about `n` times as large as their result needs, and adding up `n` numbers one after the other can cost as much anyway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Distances {
+    /// Their squares.
+    Squares,
+    /// Their second, third and fourth powers.
+    Powers,
+    /// Of pairs, the squares of both, and in between the products of both.
+    Pairs,
+}
+
+impl Distances {
+    /// How many values belong together.
+    pub fn values(self) -> usize {
+        if self == Distances::Pairs { 2 } else { 1 }
+    }
+
+    /// What's multiplied for each of these products. After the distances come the products before it, so for powers, 1 is the square. [`merge_spreads`] rounds in the same places.
+    pub fn products(self) -> &'static [(usize, usize)] {
+        match self {
+            Distances::Squares => &[(0, 0)],
+            Distances::Powers => &[(0, 0), (0, 1), (0, 2)],
+            Distances::Pairs => &[(0, 0), (0, 1), (1, 1)],
+        }
+    }
+
+    /// How many there are of a [`Merge::Spread`].
+    pub fn fields(self) -> usize {
+        1 + 2 * self.values() + self.products().len()
+    }
 }
 
 /// Adds the second part of a [`Merge::Spread`] to the first one. Distances from different numbers can be converted exactly, up to rounding.
-pub fn merge_spreads(fields: &mut [i64], more: &[i64]) {
-    let is_of_pairs = fields.len() == Merge::Spread { is_of_pairs: true }.fields();
-    let values = 1 + is_of_pairs as usize;
+pub fn merge_spreads(kind: Distances, fields: &mut [i64], more: &[i64]) {
+    let values = kind.values();
     let float = |numbers: &[i64], field: usize| f64::from_bits(numbers[field] as u64);
     let (mut distances, mut moved) = ([0.0; 2], [0.0; 2]);
     for value in 0..values {
@@ -1006,10 +1035,18 @@ pub fn merge_spreads(fields: &mut [i64], more: &[i64]) {
         moved[value] = more[0] as f64 * distances[value];
         fields[1 + value] = start.to_bits() as i64;
     }
-    for (number, &(a, b)) in products_of(is_of_pairs).iter().enumerate() {
+    // The sums of the distances and their products.
+    let sum = |number: usize| float(more, 1 + values + number);
+    // `(factors[0] + moved) * distance`, plus the next factor, times `distance`, and so on.
+    let nested = |value: usize, factors: &[f64]| factors.iter().fold(moved[value], |sum, factor| (factor + sum) * distances[value]);
+    let changes = match kind {
+        Distances::Squares => vec![nested(0, &[2.0 * sum(0)])],
+        // The powers of `d + m`, multiplied out: `d^3 + 3 m d^2 + 3 m^2 d + m^3`, and the same for the fourth. The first part is there already.
+        Distances::Powers => vec![nested(0, &[2.0 * sum(0)]), nested(0, &[3.0 * sum(0), 3.0 * sum(1)]), nested(0, &[4.0 * sum(0), 6.0 * sum(1), 4.0 * sum(2)])],
+        Distances::Pairs => vec![nested(0, &[2.0 * sum(0)]), sum(0) * distances[1] + (sum(1) + moved[1]) * distances[0], nested(1, &[2.0 * sum(1)])],
+    };
+    for (number, change) in changes.into_iter().enumerate() {
         let field = 1 + 2 * values + number;
-        let [sum, other] = [a, b].map(|value| float(more, 1 + values + value));
-        let change = if a == b { (sum + sum + moved[a]) * distances[a] } else { sum * distances[b] + (other + moved[b]) * distances[a] };
         fields[field] = (float(fields, field) + float(more, field) + change).to_bits() as i64;
     }
     for value in 0..values {

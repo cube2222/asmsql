@@ -54,12 +54,20 @@ fn moments_and_entropy() {
         "SELECT entropy(1), entropy(NULL::INTEGER), round(skewness(1), 6), round(kurtosis(2), 6) FROM a",
         "SELECT id, (SELECT entropy(b.m) FROM b WHERE b.k = a.k), (SELECT round(skewness(b.x), 6) FROM b WHERE b.k = a.k) FROM a",
         "SELECT entropy([x, m]), entropy({'a': x}) FROM a WHERE x IS NOT NULL",
+        "SELECT round(skewness(DISTINCT x), 6), round(kurtosis(DISTINCT m), 6) FROM a",
+        "SELECT k, round(skewness(DISTINCT x), 6), round(kurtosis_pop(DISTINCT y), 6), count(DISTINCT x) FROM a GROUP BY k",
+        // Values that are close to each other, but not to 0.
+        "SELECT o, k, round(skewness(o + y), 3), round(kurtosis(o + y), 3), round(kurtosis_pop(o + x) FILTER (WHERE m > 1), 3) FROM a, (VALUES (0::DOUBLE), (1e6), (1e9), (-1e12)) AS v (o) GROUP BY ALL",
+        "SELECT round(skewness(1e9 + y), 3), round(kurtosis(1e12 - y), 3), round(kurtosis_pop(x - 1e12), 3) FROM a",
+        "SELECT id, round(skewness(1e9 + y) OVER w, 3), round(kurtosis(1e9 + y) OVER w, 3) FROM a WINDOW w AS (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 10 FOLLOWING)",
+        "SELECT id, round(skewness(1e9 + y) OVER w, 3), round(kurtosis(1e9 + y) OVER w, 3) FROM a WINDOW w AS (PARTITION BY k ORDER BY id)",
+        // All the same.
+        "SELECT skewness(0.1::DOUBLE), kurtosis(0.1::DOUBLE), kurtosis_pop(1e15 + 0.3::DOUBLE), count(*) FROM a",
     ]);
     // Exactly 0 for a single value, however many there are.
     assert_eq!(run("SELECT entropy(5), entropy('a'), entropy(i // 100) FROM generate_series(1, 77) AS t (i)"), "0.0 0.0 0.0");
     assert_eq!(run("SELECT round(geomean(x) FILTER (WHERE x > 1), 9), round(geomean(x) OVER (), 9) FROM (VALUES (2), (8), (1)) AS t (x) GROUP BY x HAVING x = 8"), "8.0 8.0");
     check_errors_of(&Engine::new(Options { threads: 1, ..Default::default() }), &[
-        ("SELECT skewness(DISTINCT x) FROM (VALUES (1)) AS t (x)", "skewness(DISTINCT x)"),
         ("SELECT approx_top_k(x, 0) FROM (VALUES (1)) AS t (x)", "a constant from 1 to 999,999"),
         ("SELECT histogram([x]) FROM (VALUES (1)) AS t (x)", "it's of INTEGER[]"),
         ("SELECT entropy(x) OVER (ORDER BY x) FROM (VALUES (1)) AS t (x)", "only possible for whole partitions"),

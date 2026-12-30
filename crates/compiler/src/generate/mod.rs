@@ -20,7 +20,7 @@ pub use number_set::NumberSet;
 pub use number_table::NumberTable;
 pub use offsets::OffsetTable;
 pub use pack::float_order;
-pub use rows::{Scalar, change_of_product};
+pub use rows::{Scalar, changes_of_products};
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 

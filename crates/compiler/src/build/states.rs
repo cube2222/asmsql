@@ -1,8 +1,8 @@
 //! What is kept for each group while going through its rows.
 
 use super::{Query, best::{self, BestOf}, order::Packing, steps::Steps};
-use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Precision, Rank, Result, Step, Type, Value};
-use std::{collections::BTreeSet, iter::repeat_n, ops::Range, rc::Rc};
+use crate::{Aggregate, Arithmetic, Bounds, ConstantText, Distances, Error, Exact, Expr, ExprKind, Facts, Field, FieldType, Layout, Merge, Precision, Rank, Result, Spread, Step, Type, Value};
+use std::{collections::BTreeSet, iter::repeat_n, ops::Range, rc::Rc, slice};
 
 /// Something that is kept for each group. Most of these are a single number.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,7 +14,7 @@ pub enum State {
     /// The sum of floats with 64 bits. The last digits depend on the order in which they are added.
     FloatSum(Expr),
     /// How far floats with 64 bits are from their average, see [`Merge::Spread`]. Of two of them, either both are null or none.
-    Spread(Vec<Expr>),
+    Spread { kind: Distances, values: Vec<Expr> },
     /// See [`Sketch`](crate::Sketch).
     Sketch(Expr),
     /// What has these ranks among the values of a frame, or in a random sample of all values. The first number is how many there are, and the others come after it. See
@@ -279,10 +279,7 @@ impl State {
             State::Sum(_) => vec![(FieldType::Int64, Merge::Add)],
             State::FloatSum(_) => vec![(FieldType::Int64, Merge::AddFloats)],
             State::Halves(_) => vec![(FieldType::Int64, Merge::Add); 2],
-            State::Spread(values) => {
-                let merge = Merge::Spread { is_of_pairs: values.len() > 1 };
-                [merge].into_iter().chain(repeat_n(Merge::OfSpread, merge.fields() - 1)).map(|merge| (FieldType::Int64, merge)).collect()
-            }
+            State::Spread { kind, .. } => [Merge::Spread(*kind)].into_iter().chain(repeat_n(Merge::OfSpread, kind.fields() - 1)).map(|merge| (FieldType::Int64, merge)).collect(),
             State::Product(_) => vec![(FieldType::Int64, Merge::MultiplyFloats)],
             State::Sketch(_) => vec![(FieldType::Int64, Merge::Sketch)],
             // The runtime writes them once all rows were read.
@@ -303,7 +300,7 @@ impl State {
     pub fn exprs(&self) -> Vec<&Expr> {
         match self {
             State::Rows => vec![],
-            State::Values(exprs) | State::Spread(exprs) => exprs.iter().collect(),
+            State::Values(exprs) | State::Spread { values: exprs, .. } => exprs.iter().collect(),
             State::Sum(value) | State::FloatSum(value) | State::Halves(value) | State::Product(value) | State::Sketch(value) | State::Different(value) => vec![value],
             State::Bits { value, .. } | State::Extreme { value, .. } | State::ExtremeText { value, .. } | State::Texts { value, .. } | State::Sample { of: value, .. } => vec![value],
             State::Best(of) => of.exprs(),
@@ -317,7 +314,7 @@ impl State {
             State::Values(values) => State::Values(values.iter().map(change).collect()),
             State::Sum(value) => State::Sum(change(value)),
             State::FloatSum(value) => State::FloatSum(change(value)),
-            State::Spread(values) => State::Spread(values.iter().map(change).collect()),
+            State::Spread { kind, values } => State::Spread { kind: *kind, values: values.iter().map(change).collect() },
             State::Product(value) => State::Product(change(value)),
             State::Sketch(value) => State::Sketch(change(value)),
             State::Different(value) => State::Different(change(value)),
@@ -350,6 +347,12 @@ impl State {
     /// The columns that it's about.
     pub fn columns(&self) -> BTreeSet<usize> {
         self.exprs().into_iter().flat_map(Expr::column_numbers).collect()
+    }
+
+    /// What's needed to know how far these are from their average.
+    pub fn distances(kind: Distances, of: &[Expr]) -> State {
+        let as_float = |expr: &Expr| if expr.ty == Type::Float64 { expr.clone() } else { expr.clone().convert(Type::Float64) };
+        State::Spread { kind, values: of.iter().map(as_float).collect() }
     }
 
     /// The number of rows where the expression isn't null.
@@ -417,14 +420,15 @@ fn aggregate_states(query: &Query, facts: &Facts, aggregate: &Aggregate) -> Vec<
             states.push(State::Extreme { value: value.clone(), largest });
             states
         }
-        Aggregate::Spread { of, .. } => match Centered::of(of, facts) {
+        Aggregate::Spread { of, kind: Spread::Skewness | Spread::Kurtosis { .. } } => vec![State::distances(Distances::Powers, slice::from_ref(of))],
+        Aggregate::Spread { of, kind: Spread::Variance { .. } } => match Centered::of(of, facts) {
             Some(Centered { value, square }) => {
                 let sums = [value, square].into_iter().filter_map(|value| Sum::of(&value, facts).state(facts));
                 [State::count(of, facts)].into_iter().chain(sums).collect()
             }
-            None => vec![State::Spread(vec![as_float(of)])],
+            None => vec![State::distances(Distances::Squares, slice::from_ref(of))],
         },
-        Aggregate::Pairs { of, .. } => vec![State::Spread(of.to_vec())],
+        Aggregate::Pairs { of, .. } => vec![State::distances(Distances::Pairs, &of[..])],
         Aggregate::ApproximateCount { of, precision: Precision::InFrame } => vec![State::Different(of.clone().ordered())],
         Aggregate::ApproximateCount { of, .. } => vec![State::Sketch(of.clone().ordered())],
         Aggregate::Product(of) => vec![State::count(of, facts), State::Product(of.clone())],
@@ -476,10 +480,6 @@ impl Centered {
         }
         Some(Centered { square: Expr::arithmetic(Arithmetic::Multiply, value.clone(), value.clone(), Type::Int64), value })
     }
-}
-
-pub fn as_float(expr: &Expr) -> Expr {
-    if expr.ty == Type::Float64 { expr.clone() } else { expr.clone().convert(Type::Float64) }
 }
 
 /// The largest offset of a [`Sum`]. Both halves of its product with the number of rows still fit in 64 bits.

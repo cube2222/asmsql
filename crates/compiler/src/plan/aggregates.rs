@@ -3,12 +3,28 @@
 use super::{Expr, ExprKind, KeySet, Rank, SortKey, Type};
 use crate::{ConstantText, RowFunction, lists::ListRow};
 
-/// The variance, or its square root, which is the standard deviation.
+/// Something about the distances from the average. With `of_sample`, the values are only some of those that it should be about. Then it's corrected a bit, and there have
+/// to be more of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Spread {
-    /// Whether the values are only some of those that it should be about. Then it's a bit larger, and there have to be two of them.
-    pub of_sample: bool,
-    pub is_root: bool,
+pub enum Spread {
+    /// The average of their squares, or the square root of that, which is the standard deviation.
+    Variance { of_sample: bool, is_root: bool },
+    /// The average of their third powers in standard deviations, always for a sample. It's above 0 if there are a few values that are far above the others. Null if all values are
+    /// the same.
+    Skewness,
+    /// The same with fourth powers, minus the 3 of a normal distribution. It's larger if there are values far away in any direction.
+    Kurtosis { of_sample: bool },
+}
+
+impl Spread {
+    /// How many values there have to be, or the result is null.
+    pub fn least(self) -> i64 {
+        match self {
+            Spread::Variance { of_sample, .. } => 1 + of_sample as i64,
+            Spread::Skewness => 3,
+            Spread::Kurtosis { of_sample } => if of_sample { 4 } else { 2 },
+        }
+    }
 }
 
 /// What's asked about pairs of numbers, `x` and `y`. All of these are floats with 64 bits, and null without any pairs.

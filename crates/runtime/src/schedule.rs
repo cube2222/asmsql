@@ -438,16 +438,24 @@ pub fn run_sharing<M: Send, S: Send>(
     std::thread::scope(|scope| {
         if first <= 1 {
             // The thread that asks for the result has nothing else to do.
-            crew.add_state(catch_unwind(AssertUnwindSafe(|| crew.work(scope))));
+            crew.run_thread(scope);
         } else {
             (0..first).for_each(|_| crew.start_thread(scope));
         }
     });
-    let mut states = vec![];
-    for state in crew.states.into_inner().unwrap() {
-        states.push(state.unwrap_or_else(|panic| resume_unwind(panic))?);
+    let (mut states, mut first) = (vec![], None);
+    for (state, done) in crew.states.into_inner().unwrap() {
+        match done.unwrap_or_else(|panic| resume_unwind(panic)) {
+            Ok(()) => states.extend(state),
+            // Threads that wait for something say that they were cancelled, but another one knows why.
+            Err(error) => first = first.filter(|first| !matches!(first, Error::Cancelled)).or(Some(error)),
+        }
     }
-    if stop.cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(states) }
+    match first {
+        Some(error) => Err(error),
+        None if stop.cancel.is_cancelled() => Err(Error::Cancelled),
+        None => Ok(states),
+    }
 }
 
 /// The threads of [`run_sharing`].
@@ -459,20 +467,27 @@ struct Crew<'a, M, S, A, P> {
     /// How many of them wait for the queue, and how many haven't started.
     waiting: AtomicUsize,
     left: AtomicUsize,
-    states: Mutex<Vec<std::thread::Result<Result<S>>>>,
+    /// What each thread has at the end, and whether it has failed. Others can still use what's in there, such as texts of groups that they got from it. So it stays until all of them are
+    /// done, also after an error.
+    states: Mutex<Vec<(Option<S>, std::thread::Result<Result<()>>)>>,
 }
 
 impl<'a, M: Send, S: Send, A: Fn() -> Result<S> + Sync, P: Fn(&mut S, M, &Helpers) -> Result<()> + Sync> Crew<'a, M, S, A, P> {
     fn start_thread<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
-        scope.spawn(move || self.add_state(catch_unwind(AssertUnwindSafe(|| self.work(scope)))));
+        scope.spawn(move || self.run_thread(scope));
     }
 
-    fn add_state(&self, state: std::thread::Result<Result<S>>) {
-        self.states.lock().unwrap().push(state);
+    fn run_thread<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
+        let mut state = None;
+        let done = catch_unwind(AssertUnwindSafe(|| self.work(scope, &mut state)));
+        if done.is_err() {
+            self.stop.cancel.cancel();
+        }
+        self.states.lock().unwrap().push((state, done));
     }
 
-    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) -> Result<S> {
-        let mut state = catch(&self.start).inspect_err(|_| self.stop.cancel.cancel())?;
+    fn work<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>, state: &mut Option<S>) -> Result<()> {
+        let state = state.insert(catch(&self.start).inspect_err(|_| self.stop.cancel.cancel())?);
         let queued = || self.ready.len();
         let start_thread = || self.start_thread(scope);
         let helpers = Helpers { waiting: &self.waiting, left: &self.left, queued: &queued, start_thread: &start_thread };
@@ -481,9 +496,9 @@ impl<'a, M: Send, S: Send, A: Fn() -> Result<S> + Sync, P: Fn(&mut S, M, &Helper
             if self.stop.is_stopped() {
                 break;
             }
-            morsel.and_then(|morsel| catch(|| (self.process)(&mut state, morsel, &helpers))).inspect_err(|_| self.stop.cancel.cancel())?;
+            morsel.and_then(|morsel| catch(|| (self.process)(state, morsel, &helpers))).inspect_err(|_| self.stop.cancel.cancel())?;
         }
-        Ok(state)
+        Ok(())
     }
 
     fn next(&self) -> Option<Result<M>> {
@@ -544,10 +559,42 @@ pub fn in_parallel<T: Send, S: Send>(
 mod tests {
     use super::*;
     use crate::storage::{BoxFuture, End};
-    use std::io;
+    use std::{io, time::Duration};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+    }
+
+    /// Others may still use what a thread has when it fails or panics.
+    #[test]
+    fn states_stay_until_all_threads_are_done() {
+        struct State<'a>(&'a AtomicUsize);
+        impl Drop for State<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        for panics in [false, true] {
+            let (cancel, dropped, seen) = (Cancel::new(), AtomicUsize::new(0), Mutex::new(vec![]));
+            let (sender, ready) = crossbeam_channel::unbounded();
+            // The first one waits for the second one, so they're in different threads.
+            [false, true].into_iter().for_each(|fails| sender.send(Ok(fails)).unwrap());
+            drop(sender);
+            let process = |_: &mut State, fails: bool| {
+                if fails {
+                    if panics { resume_unwind(Box::new(())) } else { return Err(Error::QueryMemory(1)) }
+                }
+                while !cancel.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                seen.lock().unwrap().push(dropped.load(Relaxed));
+                Ok(())
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| run_workers(2, ready, &Stop::new(&cancel), || Ok(State(&dropped)), process).map(|states| states.len())));
+            assert!(if panics { result.is_err() } else { matches!(result, Ok(Err(Error::QueryMemory(1)))) });
+            assert_eq!((seen.into_inner().unwrap(), dropped.load(Relaxed)), (vec![0], 2));
+        }
     }
 
     #[test]

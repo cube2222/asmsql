@@ -121,6 +121,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If a query with a `LIMIT` finds nothing in the first files on S3, it asks for all others at once.** For a rare row among 10,000 files, that takes about half the time, 143 instead of 301 ms on a fake server. But it needs more requests, about 5,200 instead of 500, which cost $0.002.
 - **With `read_csv(..., nullstr = 'NA')`, empty values are null as well,** because you decided that they always are. In DuckDB and with PostgreSQL's `COPY`, they're empty texts then.
 - **What comes out of a pipe or `/dev/stdin` is read into memory as a whole,** so that a query can use it twice. More than the memory limit of a query is an error.
+- **If a join makes far too many pairs of rows, it stops and the query starts again in another way,** once there are 32 million pairs and what's left would take at least four times as long as everything so far. Its files are read a second time then. If there's no better way after all, up to a fifth of the time was in vain.
+- **An average over a join can differ in the last digit from before,** if some tables are grouped before that. It's still calculated from the exact sum and count.
 
 ## Waiting for Kuba
 

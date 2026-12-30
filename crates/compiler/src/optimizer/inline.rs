@@ -174,7 +174,7 @@ impl JoinTree {
     }
 
     /// Whether there can be rows without a row of a table, as far as something after the joins is about that.
-    fn can_miss(&self, table: usize) -> bool {
+    pub(super) fn can_miss(&self, table: usize) -> bool {
         match self {
             JoinTree::Table(_) => false,
             JoinTree::Inner { parts, .. } => parts.iter().any(|part| part.can_miss(table)),

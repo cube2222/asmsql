@@ -81,7 +81,7 @@ impl Planner<'_> {
         self.unique_of(origin, facts).iter().any(|unique| unique.iter().all(|column| is_same(*column)))
     }
 
-    fn unique_of(&self, origin: &Origin, facts: &Facts) -> Vec<Unique> {
+    pub(super) fn unique_of(&self, origin: &Origin, facts: &Facts) -> Vec<Unique> {
         match origin {
             _ if facts.most_rows <= 1 => vec![Unique::new()],
             Origin::Query(query) => self.unique_columns(*query),
@@ -145,7 +145,7 @@ impl Plan {
 }
 
 impl Aggregate {
-    fn counts_rows(&self) -> bool {
+    pub(super) fn counts_rows(&self) -> bool {
         match self {
             Aggregate::Min(_) | Aggregate::Max(_) | Aggregate::Bits { is_xor: false, .. } | Aggregate::ApproximateCount { .. } | Aggregate::Distinct(_) => false,
             Aggregate::Concat(texts) => !texts.is_distinct,

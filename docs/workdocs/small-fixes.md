@@ -15,35 +15,9 @@
 
 - **`coalesce((SELECT max(n) FROM t WHERE ...), '2') + 1` fails if `n` is an `INTEGER`, and it's known while planning that there are no rows.** The null looks like a plain `NULL` then, so `'2'` stays a text. With all other types, it works.
 
-**Larger ones, found with SQLStorm on 2026-12-30.** All queries are our own, over TPC-H at scale factor 1, and were measured next to other jobs:
+**Found with SQLStorm on 2026-12-30:**
 
-- **A. A join whose condition is a subquery about the other table.** This one is for the agent that works on subqueries:
-
-  ```sql
-  SELECT s_name, count(*) FROM supplier JOIN orders ON o_orderkey IN (SELECT l_orderkey FROM lineitem WHERE l_suppkey = s_suppkey) WHERE s_suppkey <= 100 GROUP BY s_name
-  ```
-
-  We make all pairs of the 100 suppliers and all orders first, and only then look for matches. That takes over 6 GB and fails, and DuckDB needs 0.5 s. The same goes for `EXISTS`, for `FROM supplier, orders WHERE ...`, and for a `LEFT JOIN`, which works, but takes 4 s and 5.7 GB. With all 10,000 suppliers, DuckDB takes about 50 s. The different pairs of `l_suppkey` and `l_orderkey` could be one more table in the join, and then nothing makes all pairs. In a random sample of 1,000 queries, 10 needed too much memory only in ours, and 6 of these have this shape.
-- **B. Few rows with large tables to the right of `LEFT JOIN`s.** For an inner join, the few rows filter the other tables before they are stored. For a `LEFT JOIN`, they could do the same, but `part` is stored with all of its 200,000 rows here:
-
-  ```sql
-  SELECT k, count(l_partkey), max(p_name) FROM (SELECT o_orderkey AS k FROM orders ORDER BY o_totalprice DESC LIMIT 100) LEFT JOIN lineitem ON l_orderkey = k LEFT JOIN part ON p_partkey = l_partkey GROUP BY k
-  ```
-
-  At this size, we're still about as fast as DuckDB. In `tpcds/8075`, where such a table has 1.9 million rows, we took 117 ms and DuckDB 41.
-- **C. Grouping before a join that multiplies rows.** Each supplier has about 6,000 customers in the same nation, so 10,300 lines become 62 million rows. DuckDB adds the lines of each nation up first, and joins these totals with the number of customers. It takes 33 ms, and we take 270. With all lines, there are too many rows for us:
-
-  ```sql
-  SELECT n_name, sum(l_extendedprice), count(*) FROM lineitem JOIN supplier ON l_suppkey = s_suppkey JOIN customer ON c_nationkey = s_nationkey JOIN nation ON n_nationkey = s_nationkey
-  WHERE l_shipdate >= DATE '1998-11-01' GROUP BY n_name
-  ```
-- **D. `x IN (SELECT ...) OR x IS NULL` after a `LEFT JOIN`.** The condition is only about `lineitem`, but it's checked for the joined rows, and all of these are stored before that. That takes 2.3 GB for this one:
-
-  ```sql
-  SELECT count(*), max(o_comment), max(c_comment) FROM customer JOIN orders ON c_custkey = o_custkey LEFT JOIN lineitem ON l_orderkey = o_orderkey
-  WHERE l_shipdate IN (SELECT o_orderdate FROM orders WHERE o_orderkey < 100) OR l_shipdate IS NULL
-  ```
-- **E. Rounding a quotient of decimals that's exactly in the middle.** `round(3250.05 / 6, 2)` is 541.67 here, and 541.68 in PostgreSQL and DuckDB, because 541.675 as a float is a bit less. For `round(2495.85 / 6, 2)`, we return 415.98 like PostgreSQL, and DuckDB 415.97. `/` returns a float by Kuba's decision. So an exact result is only possible where the planner sees `round(a / b, n)` over decimals and whole numbers.
+- **Rounding a quotient of decimals that's exactly in the middle.** `round(3250.05 / 6, 2)` is 541.67 here, and 541.68 in PostgreSQL and DuckDB, because 541.675 as a float is a bit less. For `round(2495.85 / 6, 2)`, we return 415.98 like PostgreSQL, and DuckDB 415.97. `/` returns a float by Kuba's decision. So an exact result is only possible where the planner sees `round(a / b, n)` over decimals and whole numbers.
 
 **To measure when nothing else runs:**
 

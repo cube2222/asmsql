@@ -47,7 +47,7 @@ mod structs;
 mod subqueries;
 mod tables;
 mod texts;
-mod types;
+pub(crate) mod types;
 mod unnest;
 mod unsigned;
 mod values;

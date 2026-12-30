@@ -50,6 +50,7 @@ mod tests;
 
 pub use search::RangeSearch;
 pub use filter::KeyFilters;
+pub use copies::ManyPairs;
 pub use index::Tables;
 pub use lookup::{KeyKernel, Lookup, LookupBuffers};
 pub use ways::GroupsFirst;
@@ -67,14 +68,17 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
-use copies::Copies;
+use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
+use copies::{Copies, PairCount};
 use ends::Ends;
 use estimates::{Asked, Samples};
 use marks::{Marking, Marks};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering::Relaxed},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Instant,
 };
 use slots::Slots;
 use store::Kept;
@@ -105,6 +109,8 @@ pub struct JoinOptions {
     pub at_once: AtOnce,
     pub by_row: ByRows,
     pub groups_first: GroupsFirst,
+    /// When a join [stops](compiler::Outcome::ManyPairs) because it makes far too many pairs.
+    pub many_pairs: ManyPairs,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
@@ -125,6 +131,7 @@ impl Default for JoinOptions {
             at_once: AtOnce::default(),
             by_row: ByRows::default(),
             groups_first: GroupsFirst::default(),
+            many_pairs: ManyPairs::default(),
             hash_mask: u64::MAX,
         }
     }
@@ -171,7 +178,7 @@ fn position(scan: &Scan, source: ColumnSource) -> usize {
 impl Engine {
     /// `tables` are in the order of the query.
     pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let mut run = Run { engine: self, tables, names, joins, to, memory, cancel, finished: vec![], stored: vec![] };
+        let mut run = Run { engine: self, tables, names, joins, to, memory, cancel, started: Instant::now(), finished: vec![], stored: vec![] };
         let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], to, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
@@ -228,7 +235,7 @@ impl Engine {
     /// if that's not possible, because that table would have to be stored as well.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn feed_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, last: usize, memory: &QueryMemory, cancel: &Cancel, rows: &mut impl Feeds) -> Result<bool> {
-        let mut run = Run { engine: self, tables, names, joins, to: None, memory, cancel, finished: vec![], stored: vec![] };
+        let mut run = Run { engine: self, tables, names, joins, to: None, memory, cancel, started: Instant::now(), finished: vec![], stored: vec![] };
         let samples = Samples::default();
         let rule: JoinRule = Arc::new(move |joins, finished, estimates| joins.smallest_first(finished, Some(last), estimates));
         let choosing = Choosing { rule: &rule, at_once: self.options.joins.at_once, by_row: ByRows::Never };
@@ -272,6 +279,7 @@ struct Run<'a> {
     to: Option<&'a dyn Target>,
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
+    started: Instant,
     /// What's known about the tables that are stored, and the tables themselves.
     finished: Vec<Finished>,
     stored: Stored<'a>,
@@ -294,9 +302,26 @@ impl Run<'_> {
         let input = LastTable { run: self, stage, last, early: early.as_ref().zip(shared.as_ref()) };
         // Groups by rows still need the others of their columns.
         let to = self.to.filter(|_| by_row.is_none());
-        let rows = self.engine.run(&input, &pipelines, to, self.memory, self.cancel)?;
+        let rows = self.engine.run(&input, &pipelines, to, self.memory, self.cancel).map_err(|error| match error {
+            Error::ManyPairs(pairs) => Error::ManyPairs(compiler::ManyPairs { counted: self.count_keys(), ..pairs }),
+            error => error,
+        })?;
         shared.iter().for_each(|shared| shared.choice.note(self.cancel));
         Ok(rows)
+    }
+
+    /// What's known about the tables that are stored.
+    fn count_keys(&self) -> Vec<KeyCount> {
+        let stored = self.finished.iter().filter(|finished| finished.is_stored && !finished.stage.keys.is_empty());
+        stored.map(|Finished { stage, rows, .. }| KeyCount { table: stage.table, keys: stage.keys.clone(), rows: *rows, different: find(&self.stored, stage.table).index.keys }).collect()
+    }
+
+    /// If the pairs of the last stage should be counted.
+    fn pairs(&self, stage: &Stage, last: &LastStage) -> Option<PairCount> {
+        let is_counted = self.joins.counts_pairs && last.running.is_none();
+        // If it's stored already, it's read from there.
+        let rows = || if stage.again { find(&self.stored, stage.table).rows } else { self.tables[stage.table].needed_rows(&last.scan) };
+        is_counted.then(|| PairCount::new(self.engine.options.joins.many_pairs, rows(), self.started))
     }
 
     /// Runs the last stage over rows that come from somewhere else. See [`Engine::feed_joins`].
@@ -557,7 +582,7 @@ impl LastTable<'_> {
             return Ok(vec![start()?]);
         }
         let functions = TextKernels::new(&self.last.pipelines.scan.columns, run.memory);
-        let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?;
+        let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?.counting(run.pairs(self.stage, self.last));
         let across = JoinedColumns::new(&self.last.scan.joined, &run.stored, run.memory)?;
         let filters = run.filters(&self.last.scan, &across, copies.reads())?;
         let ways = [&early.ways.aggregate, &early.ways.partition_rows];
@@ -603,7 +628,7 @@ impl Input for LastTable<'_> {
         }
         let (run, LastStage { scan, pipelines, rest_of, running, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns, run.memory);
-        let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?;
+        let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?.counting(run.pairs(self.stage, self.last));
         let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
         let filters = run.filters(scan, &across, copies.reads())?;
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));

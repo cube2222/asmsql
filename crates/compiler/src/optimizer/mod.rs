@@ -28,6 +28,7 @@ mod endless;
 mod explain;
 pub mod extremes;
 mod file_filters;
+mod group_first;
 pub mod joins;
 mod inline;
 mod large_decimals;
@@ -48,6 +49,7 @@ mod through;
 
 pub use explain::explain;
 pub use file_filters::filters_of_files;
+pub use group_first::{GroupingTables, KeyCount, ManyPairs};
 pub use rules::Optimization;
 pub use source::Source;
 
@@ -69,6 +71,7 @@ pub struct OptimizerOptions {
     pub filters: SubqueryFilters,
     pub pairs: ComparingPairs,
     pub between: Linking,
+    pub grouping: GroupingTables,
     /// Whether subqueries that depend on the query around them always run for just the values that the outer rows have, instead of all of their
     /// own keys.
     pub only_outer_values: bool,
@@ -130,6 +133,8 @@ pub struct Part {
     pub numbered: Option<usize>,
     /// If it only reads some of the rows that a table will have. With fewer rows than this, the result isn't complete, and it has to run again with more of them.
     pub enough: Option<usize>,
+    /// Whether its joins should count their pairs, because there's [another way](Outcome::ManyPairs) if there are too many.
+    pub counts_pairs: bool,
     pub then: Then,
 }
 
@@ -163,6 +168,8 @@ pub enum Outcome {
     Repeated,
     /// Its rounds can't run at once, so each one has to be planned. Nothing has changed yet.
     NotAtOnce,
+    /// Its joins would make far more pairs than there are rows.
+    ManyPairs(ManyPairs),
     /// Nobody needs it anymore.
     Unneeded,
     Constant(Expr),
@@ -237,6 +244,18 @@ struct State {
     compares_together: bool,
     /// Whether subqueries have become [tables between others](Optimization::TablesBetween).
     has_between: bool,
+    /// If it only has the groups of some tables, the query that joins these with others, what that was before, and its inputs that are grouped here.
+    groups_for: Option<(usize, group_first::Before, Vec<usize>)>,
+    /// What that one was before there were any groups, and whether it has gone back to that because a value failed.
+    before_groups: Option<group_first::Before>,
+    has_failed_groups: bool,
+    /// A table with a filter whose rows are needed before it's decided about groups.
+    reads_first: Option<usize>,
+    /// The inputs that turned out to have too many groups.
+    failed_groups: Vec<Vec<usize>>,
+    /// If its joins would make far too many pairs, what they found out. And whether there's nothing better.
+    pairs: Option<ManyPairs>,
+    has_many_pairs: bool,
     /// With how many rows of recursions it has been tried in vain.
     tried: usize,
     /// Whether a number didn't fit in 64 bits, see [`Planner::enlarge_decimals`].
@@ -256,7 +275,7 @@ struct State {
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, tried: 0, overflowed: Overflowed::Nothing, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, groups_for: None, before_groups: None, has_failed_groups: false, reads_first: None, failed_groups: vec![], pairs: None, has_many_pairs: false, tried: 0, overflowed: Overflowed::Nothing, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
     }
 }
 
@@ -363,16 +382,18 @@ impl<'a> Planner<'a> {
                 None if self.is_outdated => None,
                 None => self.find(self.program.root, For::Result, Then::Return(self.program.queries[self.program.root].result()), None, &RefCell::default()),
             };
-            let Some((part, running)) = found else {
+            let Some((mut part, running)) = found else {
                 self.take_failure()?;
                 if self.avoid_endless()? {
                     continue;
                 }
                 return Ok(None);
             };
-            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query) || self.enlarge_decimals(query)) {
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.group_first(query) || self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query) || self.enlarge_decimals(query)) {
                 continue;
             }
+            // Whether that can lead to something better is only known by now.
+            part.counts_pairs = matches!(running.of, For::Result | For::Query(_) | For::Constant(_)) && self.query_of(&running.of).is_some_and(|query| self.counts_pairs(query));
             #[cfg(debug_assertions)]
             part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
             if self.options.explains {
@@ -411,7 +432,7 @@ impl<'a> Planner<'a> {
             Some(narrow::First::Attempt(attempt)) => {
                 let Attempt { plan, columns, types, most, .. } = &attempt;
                 let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None };
-                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, then };
+                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, then };
                 return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail, rows: 0 }));
             }
             Some(narrow::First::Query(query)) => return inner(query),
@@ -433,7 +454,7 @@ impl<'a> Planner<'a> {
         if let Then::Store { unless: Some(most), .. } = then {
             plan = plan.with_at_most(most);
         }
-        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, then }, Running { of, columns, can_fail, rows: 0 }))
+        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, counts_pairs: false, then }, Running { of, columns, can_fail, rows: 0 }))
     }
 
     /// Whether something that runs right now has to be finished before anything else can be done for a query.
@@ -475,6 +496,12 @@ impl<'a> Planner<'a> {
                     self.states[query].tried = rows;
                 }
             }
+            (of, Outcome::ManyPairs(pairs)) => {
+                self.note(|_| format!("part {part} would make far too many pairs of rows, so it stops"));
+                if let Some(query) = self.query_of(&of) {
+                    self.states[query].pairs = Some(pairs);
+                }
+            }
             (For::Constant(subquery), Outcome::Constant(value)) => {
                 self.known.values.insert(subquery, value.for_front_end());
                 self.program.first.retain(|first| first.subquery != subquery);
@@ -489,6 +516,7 @@ impl<'a> Planner<'a> {
             (For::Check, Outcome::Stored(stored)) => self.finish_check(stored.facts.most_rows > 0),
             (For::Query(query), Outcome::Stored(mut stored)) => {
                 let all = stored.all.take();
+                self.has_groups(query);
                 self.results.insert(part, Finished { stored, columns, unique: self.unique_columns(query) });
                 self.finish_query(query, part);
                 self.finish_round(query, part, all);
@@ -496,6 +524,10 @@ impl<'a> Planner<'a> {
             (For::Attempt(attempt), Outcome::Stored(stored)) => {
                 self.results.insert(part, Finished { stored, columns, unique: vec![] });
                 self.succeeded(attempt, part);
+            }
+            (For::Query(query), Outcome::TooMany) if self.states[query].groups_for.is_some() => {
+                self.note(|_| format!("part {part} has too many groups, so its tables are joined with the others as they are"));
+                self.join_as_before(query);
             }
             (For::Query(query), Outcome::TooMany) => {
                 self.note(|_| format!("part {part} has too many rows to filter anything, so its tables are joined with the others"));
@@ -561,6 +593,10 @@ impl<'a> Planner<'a> {
             return Ok(());
         }
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
+        if is_about_values && let Some(query) = self.query_of(&of) && self.join_without_groups(query) {
+            self.note(|_| format!("part {part} failed: {error}. That may not happen without the groups before the joins, so it runs without them"));
+            return Ok(());
+        }
         if let For::Query(query) = of && self.states[query].most.is_some() && is_about_values {
             // That could be about a row that nobody needs once it's joined with the others.
             self.note(|_| format!("part {part} failed: {error}. That may not matter, so its tables are joined with the others"));
@@ -578,6 +614,19 @@ impl<'a> Planner<'a> {
         self.note(|_| format!("part {part} failed: {error}. The subquery runs again for fewer rows"));
         self.run_where_needed(subquery);
         Ok(())
+    }
+
+    /// Whether there's a way for a part that could need less memory.
+    pub fn can_need_less_memory(&self, part: usize) -> bool {
+        self.query_of(&self.running[&part].of).is_some_and(|query| self.with_groups(query).is_some())
+    }
+
+    /// If it needed too much, that's how it runs then.
+    pub fn needs_less_memory(&mut self, part: usize) {
+        let query = self.query_of(&self.running[&part].of).expect("there's another way for it");
+        self.running.remove(&part);
+        self.join_without_groups(query);
+        self.note(|_| format!("part {part} needs too much memory, so it runs without groups before the joins"));
     }
 
     /// Runs a subquery again, only for the rows for which the query around it needs a value.
@@ -606,6 +655,8 @@ impl<'a> Planner<'a> {
         let queries = self.order().into_iter().map(|query| &self.program.queries[query].plan);
         let mut needed: HashSet<usize> = queries.flat_map(|plan| plan.tables()).flat_map(|(origin, _)| origin.stored()).collect();
         needed.extend(self.named.values().map(|result| result.part));
+        let before = self.states.iter().flat_map(|state| state.before_groups.iter().chain(state.groups_for.iter().map(|(_, before, _)| before)));
+        needed.extend(before.flat_map(|before| before.results()));
         needed.extend(self.states.iter().filter_map(|state| if let Some(combined::Length::Sampled(part)) = state.length_of_periods { Some(part) } else { None }));
         self.results.retain(|part, _| needed.contains(part));
         let is_there = |plan: &Plan| plan.tables().iter().flat_map(|(origin, _)| origin.stored()).all(|part| self.results.contains_key(&part));

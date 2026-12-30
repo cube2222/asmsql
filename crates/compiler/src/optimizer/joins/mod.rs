@@ -101,6 +101,8 @@ pub struct Joins {
     /// Whether conditions of single tables that can fail run before the joins. That's only right if none of them fails, because a row without a
     /// match must not cause an error. If one does, everything has to run again without this.
     pub filters_early: bool,
+    /// Whether to [stop](crate::Outcome::ManyPairs) if there will be far too many pairs.
+    pub counts_pairs: bool,
     pub(crate) hashing: Hashing,
 }
 
@@ -282,6 +284,10 @@ pub enum KeyValues {
 pub type JoinRule = Arc<dyn Fn(&Joins, &[Finished], &dyn Estimates) -> Vec<Stage> + Send + Sync>;
 
 impl Joins {
+    pub fn counting(self, counts_pairs: bool) -> Self {
+        Joins { counts_pairs, ..self }
+    }
+
     /// The numbers of the keys that a table has.
     pub fn keys_of(&self, table: usize) -> BTreeSet<usize> {
         (0..self.keys.len()).filter(|key| self.keys[*key].of.contains_key(&table)).collect()

@@ -14,7 +14,7 @@ use super::{
     table::{StoredColumn, StoredTable},
 };
 use crate::{
-    Result,
+    Error, Result,
     batch::{Batch, Columns, Picked, TextKernels},
     limit::QueryMemory,
     recursion::MakesRows,
@@ -25,6 +25,7 @@ use compiler::{CopiedLink, LastStage, RunningStage};
 use std::{
     slice::from_raw_parts,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Instant,
 };
 
 /// What all threads share.
@@ -42,6 +43,63 @@ pub struct Copies<'a> {
     count: AtomicUsize,
     /// The number of the largest morsel so far.
     last_morsel: AtomicUsize,
+    /// If it stops once it's clear that there will be far too many pairs.
+    pairs: Option<PairCount>,
+}
+
+/// When a join has so many pairs that something else may be faster.
+#[derive(Clone, Copy, Debug)]
+pub struct ManyPairs {
+    /// With fewer pairs than this, it doesn't look.
+    pub enough: usize,
+    /// There have to be this many times as many pairs as rows of the last table.
+    pub far_more: usize,
+    /// What's left has to take this many times as long as everything so far, because all of that was in vain then. That includes storing the other tables, and waiting for slow
+    /// files.
+    pub far_longer: f64,
+}
+
+impl Default for ManyPairs {
+    fn default() -> Self {
+        ManyPairs { enough: 1 << 25, far_more: 8, far_longer: 4.0 }
+    }
+}
+
+/// How many pairs a thread has before it tells the others.
+const PAIRS_AT_ONCE: usize = 1 << 17;
+
+/// How many pairs there were so far, and for how many rows of the last table.
+pub struct PairCount {
+    options: ManyPairs,
+    /// About how many rows the table has.
+    all_rows: usize,
+    pairs: AtomicUsize,
+    rows: AtomicUsize,
+    /// When all of the joins have started, and when the last table has.
+    started: Instant,
+    last_started: Instant,
+}
+
+impl PairCount {
+    pub fn new(options: ManyPairs, all_rows: usize, started: Instant) -> Self {
+        PairCount { options, all_rows, pairs: AtomicUsize::new(0), rows: AtomicUsize::new(0), started, last_started: Instant::now() }
+    }
+
+    fn add(&self, pairs: usize, rows: usize) -> Result<()> {
+        // The rows that threads are at count as a whole, so there can only be more than expected.
+        let rows = self.rows.fetch_add(rows, Relaxed) + rows;
+        let pairs = self.pairs.fetch_add(pairs, Relaxed) + pairs;
+        let ManyPairs { enough, far_more, far_longer } = self.options;
+        if pairs < enough || pairs < rows.saturating_mul(far_more) {
+            return Ok(());
+        }
+        // How many times as much as so far is left.
+        let times = self.all_rows.saturating_sub(rows) as f64 / rows.max(1) as f64;
+        if self.last_started.elapsed().as_secs_f64() * times < far_longer * self.started.elapsed().as_secs_f64() {
+            return Ok(());
+        }
+        Err(Error::ManyPairs(compiler::ManyPairs { all: pairs as f64 * (1.0 + times), counted: vec![] }))
+    }
 }
 
 struct Branch<'a> {
@@ -102,7 +160,11 @@ impl<'a> Copies<'a> {
         let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
         let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.as_ref(), memory)).transpose()?;
         let seen = branches.first().filter(|_| *once).map(|branch| Marks::new(branch.table, None, memory)).transpose()?;
-        Ok(Copies { branches, sources, marks, seen, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0) })
+        Ok(Copies { branches, sources, marks, seen, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0), pairs: None })
+    }
+
+    pub fn counting(self, pairs: Option<PairCount>) -> Self {
+        Copies { pairs, ..self }
     }
 
     /// What is needed after all filters, by its position in the scan.
@@ -130,6 +192,9 @@ pub struct Worker<'a, S> {
     branches: Vec<BranchBuffers<'a>>,
     picked: Vec<Picked>,
     positions: Vec<u32>,
+    /// Pairs and rows that the others don't know about yet.
+    pairs: usize,
+    rows: usize,
     pub inner: S,
 }
 
@@ -172,7 +237,7 @@ impl<'a, S: Sink> Worker<'a, S> {
             left: vec![],
             unused: vec![],
         };
-        Worker { shared, batch, stop, morsel: 0, steps, branches: shared.branches.iter().map(buffers).collect(), picked, positions: vec![], inner }
+        Worker { shared, batch, stop, morsel: 0, steps, branches: shared.branches.iter().map(buffers).collect(), picked, positions: vec![], pairs: 0, rows: 0, inner }
     }
 
     /// Adds rows of a stored table without one of the table that was scanned. They are a morsel of their own. If they are alone, it's about
@@ -405,6 +470,10 @@ impl<'a, S: Sink> Worker<'a, S> {
     fn pass_on(&mut self, source: &mut dyn Columns) -> Result<()> {
         let Worker { shared, batch, steps, picked, positions, inner, .. } = self;
         let rows = steps.last().expect("there's always one");
+        self.pairs += rows.count;
+        if let Some(pairs) = &shared.pairs && self.pairs >= PAIRS_AT_ONCE.min(pairs.options.enough) {
+            pairs.add(std::mem::take(&mut self.pairs), std::mem::take(&mut self.rows))?;
+        }
         if let Some(most) = shared.most_rows
             && shared.count.fetch_add(rows.count, Relaxed) + rows.count > most
         {
@@ -438,6 +507,7 @@ impl<S: Sink> Sink for Worker<'_, S> {
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
+        self.rows += rows;
         if left > 0 {
             let first = &mut self.steps[0];
             (first.count, first.scanned, first.without_scanned) = (left, None, false);

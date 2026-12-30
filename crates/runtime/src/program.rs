@@ -112,10 +112,19 @@ impl<'a> Execution<'a> {
         }
         // Without this one, others may get by with less memory.
         let is_attempt = matches!(part.then, Then::Store { unless: Some(_), .. });
-        let rows = match if is_attempt { catch(|| self.rows_of(&part, &own_cancel)) } else { self.rows_of(&part, &own_cancel) } {
+        let needs_less = planner.can_need_less_memory(part.number);
+        let rows = match if is_attempt || needs_less { catch(|| self.rows_of(&part, &own_cancel)) } else { self.rows_of(&part, &own_cancel) } {
             Ok(rows) => rows,
             Err(error) if matches!(error, crate::Error::TooMany) || is_attempt && matches!(error, crate::Error::QueryMemory(_)) => {
                 planner.finished(part.number, Outcome::TooMany);
+                return Ok(None);
+            }
+            Err(crate::Error::ManyPairs(pairs)) => {
+                planner.finished(part.number, Outcome::ManyPairs(pairs));
+                return Ok(None);
+            }
+            Err(crate::Error::QueryMemory(_)) if needs_less => {
+                planner.needs_less_memory(part.number);
                 return Ok(None);
             }
             Err(crate::Error::Compiler(error)) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
@@ -216,10 +225,10 @@ impl<'a> Execution<'a> {
     }
 
     /// With `to`, there are none if they can go to the file while the part runs.
-    fn collected(&self, Part { number, plan, first_of_each, is_repeated, then, .. }: &Part, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+    fn collected(&self, Part { number, plan, first_of_each, is_repeated, counts_pairs, then, .. }: &Part, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
         let hashing = Hashing::of_part(*number, self.seed, self.engine.options.groups.hash_mask);
         let to = to.filter(|_| first_of_each.is_none() && !is_repeated);
-        let rows = self.rows(plan, hashing, matches!(then, Then::Store { unless: Some(_), .. }), to, cancel)?;
+        let rows = self.rows(plan, hashing, matches!(then, Then::Store { unless: Some(_), .. }), *counts_pairs, to, cancel)?;
         Ok(match *first_of_each {
             Some(FirstOfEach { columns, offset, rows: most }) => rows.first_of_each(columns, offset, most),
             None if *is_repeated => rows.repeated(),
@@ -229,7 +238,7 @@ impl<'a> Execution<'a> {
 
     /// Runs a plan that only reads tables and stored results. With `only_if_few`, nobody needs the rows if there are as many as its limit allows. If that's clear
     /// before, this returns [`Error::TooMany`](crate::Error::TooMany).
-    fn rows(&self, plan: &Plan, hashing: Hashing, only_if_few: bool, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+    fn rows(&self, plan: &Plan, hashing: Hashing, only_if_few: bool, counts_pairs: bool, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory) = (self.engine, self.memory);
         Ok(match plan.source() {
             Plan::Scan { origin: Origin::Union { sides, .. }, .. } => {
@@ -253,7 +262,7 @@ impl<'a> Execution<'a> {
                     }
                 }
             }
-            _ => self.joined_rows(plan, hashing, to, cancel)?,
+            _ => self.joined_rows(plan, hashing, counts_pairs, to, cancel)?,
         })
     }
 
@@ -269,11 +278,11 @@ impl<'a> Execution<'a> {
         plan.tables_mut().into_iter().map(table).unzip()
     }
 
-    fn joined_rows(&self, plan: &Plan, hashing: Hashing, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+    fn joined_rows(&self, plan: &Plan, hashing: Hashing, counts_pairs: bool, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
         let (engine, memory) = (self.engine, self.memory);
         let mut plan = plan.clone();
         let (tables, names) = self.tables_of(&mut plan);
-        let joins = |filters_early: bool| Joins::new(&plan, hashing, filters_early).map(|joins| joins.expect("it has a join"));
+        let joins = |filters_early: bool| Joins::new(&plan, hashing, filters_early).map(|joins| joins.expect("it has a join").counting(counts_pairs));
         let first = joins(engine.options.joins.filters_early)?;
         if !first.filters_early || first.tables.iter().all(|table| table.then.is_empty()) {
             return engine.run_joins(&tables, &names, &first, to, memory, cancel);

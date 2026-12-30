@@ -91,7 +91,7 @@ impl Planner<'_> {
 
     /// The tables around the subqueries of a query, if they should run first.
     pub(super) fn outer_first(&self, number: usize) -> Option<usize> {
-        self.program.queries[number].plan.queries().into_iter().find(|inner| self.states[*inner].most.is_some())
+        self.program.queries[number].plan.queries().into_iter().find(|inner| self.states[*inner].most.is_some() && self.states[*inner].groups_for.is_none())
     }
 
     /// For choosing what runs first: about how many rows a query may have to look at. Those that have filters often have few rows, or even none, and then others may

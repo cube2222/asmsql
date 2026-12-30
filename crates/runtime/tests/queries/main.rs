@@ -24,6 +24,7 @@ mod file_options;
 mod first_groups;
 mod folders;
 mod functions;
+mod grouped_first;
 mod grouping_sets;
 #[path = "../broken/handmade.rs"]
 #[allow(dead_code)]

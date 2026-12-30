@@ -56,11 +56,11 @@ mod unnest;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, FileKind, FileOptions, FileSource, Linking, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, FileKind, FileOptions, FileSource, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
-pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, Tables};
+pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
 pub use lines::{BrokenLine, LineFormat, LineOptions, LineTable};
 pub use memory::{MemoryColumn, MemoryTable};
@@ -148,6 +148,10 @@ pub enum Error {
     #[doc(hidden)]
     #[error("there are too many rows")]
     TooMany,
+    /// See [`compiler::Outcome::ManyPairs`]. That never gets there either.
+    #[doc(hidden)]
+    #[error("a join makes too many pairs of rows")]
+    ManyPairs(compiler::ManyPairs),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

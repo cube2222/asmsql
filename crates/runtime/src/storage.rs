@@ -37,6 +37,11 @@ pub trait Storage: Send + Sync {
         true
     }
 
+    /// How many lines and bytes of the file come before what this reads.
+    fn before(&self) -> (usize, u64) {
+        (0, 0)
+    }
+
     /// Any bytes that are probably different once the file has changed. Only after asking for its size or its end.
     fn version(&self) -> Vec<u8> {
         vec![]

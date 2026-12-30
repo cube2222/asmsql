@@ -298,6 +298,10 @@ impl Type {
         }
     }
 
+    pub fn is_timestamp(self) -> bool {
+        matches!(self.without_zone(), Type::Timestamp | Type::TimestampNs)
+    }
+
     pub fn has_nanos(self) -> bool {
         matches!(self, Type::TimestampNs | Type::TimestampTzNs(_) | Type::TimeNs)
     }

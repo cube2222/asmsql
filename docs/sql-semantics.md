@@ -699,6 +699,18 @@ Tried on 2026-12-29 with DuckDB 2.0.1 and DataFusion 56:
 - **With a `LIMIT` that the first files satisfy,** nobody looks at the others, so there's no error. DuckDB does that, too.
 - **Folders:** if we start before all files are known, a later one with `k=x` is an error where all before had numbers, but only if the query needs `k`. If all of them are known, `k` is text.
 
+### Options of files
+
+`read_csv`, `read_json`, `read_ndjson` and `read_parquet` have the syntax of DuckDB, and all options that people use most. Tried on 2026-12-30 with DuckDB 2.0.1:
+
+- **An option that we don't have is an error** that names the others. So is one that's there twice, also under another name.
+- **`nullstr`** also counts in quotes, and also for texts, as in DuckDB. Empty values are still null as well, so numbers stay numbers. In DuckDB, they become empty texts then, unless it's `nullstr = ['NA', '']`.
+- **With `dateformat` or `timestampformat`,** other columns with dates in the usual format, such as `2024-05-06`, are still dates. In DuckDB, they become timestamps, some of them with a time zone.
+- **`ignore_errors`** leaves out rows where a value doesn't fit, but only if the query needs that value. So `count(*)` can be larger than the number of rows from `SELECT *`. DuckDB does the same. It also leaves out rows with too many or too few values. We ignore the ones that are too many, and missing ones are null.
+- **`filename = true`** adds the column at the end. In DuckDB, it's before the folders.
+- **`skip`** is an error for compressed files, and `escape` has to be the same as `quote`.
+- **All paths in a list have to match a file,** as in DuckDB.
+
 ## Windows and groups
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |

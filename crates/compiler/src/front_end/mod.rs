@@ -9,6 +9,7 @@ mod copy;
 mod days;
 mod depth;
 mod expression;
+mod file_options;
 mod files;
 mod formats;
 mod grouping;
@@ -57,6 +58,7 @@ use expression::{AliasScope, GroupScope, NoColumns, Scope, exact, expression, in
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy};
 pub use depth::{DEEPEST, with_levels};
+pub use file_options::{ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, moment_format, type_named};
 pub use files::can_convert;
 pub use script::{Command, commands};
 pub use statement::Statement;

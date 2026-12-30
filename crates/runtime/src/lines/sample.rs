@@ -17,6 +17,8 @@ use tokio::task::JoinSet;
 /// The start of a file.
 pub struct Sample {
     pub name: String,
+    /// See [`Storage::before`].
+    before: (usize, u64),
     /// Ends with a line break, unless it's empty, and has [`LINES_SLACK`] more bytes after that.
     bytes: Arc<Vec<u8>>,
     /// If the file is compressed, how much of it was read, with [`LINES_SLACK`] more bytes, and how many of these are in `bytes`.
@@ -60,7 +62,7 @@ impl Sample {
             None => (&self.bytes, at),
             Some(Apart { file, added, .. }) => (file, at - added.partition_point(|added| *added < at)),
         };
-        Error::File(in_line(&self.name, count(&bytes[..at], b'\n'), at as u64, what))
+        Error::File(in_line(&self.name, self.before, count(&bytes[..at], b'\n'), at as u64, what))
     }
 }
 
@@ -129,6 +131,10 @@ impl Storage for Started {
 
     fn version(&self) -> Vec<u8> {
         self.storage.version()
+    }
+
+    fn before(&self) -> (usize, u64) {
+        self.storage.before()
     }
 
     fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
@@ -287,7 +293,7 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, is_compr
         let used = file.len() - decompressor.left();
         (Arc::new(with_slack(file)), used)
     });
-    Ok(Sample { name: storage.name(), bytes: Arc::new(with_slack(bytes)), compressed, apart: apart.map(Apart::finish), is_whole, lines })
+    Ok(Sample { name: storage.name(), before: storage.before(), bytes: Arc::new(with_slack(bytes)), compressed, apart: apart.map(Apart::finish), is_whole, lines })
 }
 
 /// How many lines to read in each of many places, and how many bytes that may take.

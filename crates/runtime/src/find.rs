@@ -16,7 +16,7 @@ use crate::{
     parquet::{Opener, ParquetFile},
     storage::{Storage, in_background, open_all},
 };
-use compiler::{Command, Expr, Facts, Known, Schema, Statement, filters_of_files, grouped};
+use compiler::{Command, Expr, Facts, FileSource, Known, Schema, Statement, filters_of_files, grouped};
 use futures_util::future::try_join_all;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -87,9 +87,10 @@ fn local_paths(files: &[File]) -> Option<Vec<PathBuf>> {
     files.iter().map(|file| if let File::Local(path) = file { Some(path.clone()) } else { None }).collect()
 }
 
-/// The files that a path matches, as far as they were found.
+/// The files of a table, as far as they were found.
 pub struct Files {
     name: String,
+    source: FileSource,
     pub(crate) format: FileFormat,
     /// Whether folders such as `year=2024` are columns.
     has_folders: bool,
@@ -97,14 +98,23 @@ pub struct Files {
 }
 
 pub struct State {
-    /// `None` once all files were found.
-    search: Option<Search>,
-    /// First come the first ones by their names. Once all were found, they are in that order.
+    /// The paths that have to be searched for, in their order.
+    searches: VecDeque<Matches>,
+    /// First come the first ones by their names, for each path. Once all were found, they are in that order.
     pub files: Vec<File>,
+    /// Where those of each path start.
+    starts: Vec<usize>,
     /// Some of the first ones as a table.
     first: Option<Arc<Table>>,
     /// The first file of all, if others are being searched for since then. It says what the columns are if there are none.
     before: Option<File>,
+}
+
+/// What a path stands for.
+enum Matches {
+    /// Files on this machine are found at once.
+    Local(Vec<File>),
+    Remote(String, Search),
 }
 
 /// Which files a statement needs, by their names.
@@ -155,33 +165,83 @@ fn has_wildcard(path: &str) -> bool {
 }
 
 impl State {
+    fn new(searches: impl IntoIterator<Item = Matches>) -> State {
+        let mut state = State { searches: searches.into_iter().collect(), files: vec![], starts: vec![0], first: None, before: None };
+        state.add_local();
+        state
+    }
+
+    /// Adds the files of the next paths, up to one that has to be searched for.
+    fn add_local(&mut self) {
+        while let Some(Matches::Local(files)) = self.searches.front_mut() {
+            self.files.append(files);
+            self.next_path();
+        }
+    }
+
+    fn has_one_path(&self) -> bool {
+        self.searches.len() + self.starts.len() == 2
+    }
+
+    fn next_path(&mut self) {
+        self.searches.pop_front();
+        self.starts.push(self.files.len());
+    }
+
     /// Some more files, or `None` if there are no others. If nobody waits for this until it's done, nothing gets lost.
     pub async fn more(&mut self) -> Result<Option<Range<usize>>> {
-        let Some(search) = &mut self.search else { return Ok(None) };
-        let start = self.files.len();
-        match search.next().await? {
-            Some(more) => self.files.extend(more.into_iter().map(File::Remote)),
-            None => self.search = None,
+        let (start, is_only) = (self.files.len(), self.has_one_path());
+        while let Some(Matches::Remote(path, search)) = self.searches.front_mut() {
+            let more = search.next().await?;
+            // Without waiting, that's known sooner.
+            let is_over = more.is_none() || search.is_over();
+            self.files.extend(more.into_iter().flatten().map(File::Remote));
+            if is_over {
+                let is_empty = self.starts.last() == Some(&self.files.len());
+                // A path on its own may find something elsewhere.
+                if is_empty && !is_only {
+                    return Err(Error::File(format!("there are no files like `{path}`")));
+                }
+                self.next_path();
+                self.add_local();
+            }
+            if self.files.len() > start {
+                return Ok(Some(start..self.files.len()));
+            }
         }
-        // Without waiting, that's known sooner.
-        if self.search.as_ref().is_some_and(|search| search.is_over()) {
-            self.search = None;
-        }
-        Ok(if self.search.is_none() && self.files.len() == start { None } else { Some(start..self.files.len()) })
+        Ok(None)
     }
 
     pub fn has_all(&self) -> bool {
-        self.search.is_none()
+        self.searches.is_empty()
+    }
+
+    fn remote(&mut self) -> impl Iterator<Item = &mut Search> {
+        self.searches.iter_mut().filter_map(|search| if let Matches::Remote(_, search) = search { Some(search) } else { None })
     }
 
     /// From now on, all files are searched for as fast as possible, because all of them are needed.
     pub fn hurry(&mut self) {
-        self.search.iter_mut().for_each(Search::hurry);
+        self.remote().for_each(Search::hurry);
     }
 
     /// Searches for some more files, although nobody needs them yet.
     pub fn look_ahead(&mut self) {
-        self.search.iter_mut().for_each(Search::look_ahead);
+        self.remote().take(1).for_each(Search::look_ahead);
+    }
+
+    /// If there's a single path with folders, whoever searches for it can leave out some of these.
+    fn search_of_folders(&mut self) -> Option<&mut Search> {
+        let is_only = self.has_one_path();
+        self.remote().next().filter(|search| is_only && search.has_folders())
+    }
+
+    /// Puts the files of each path in the order of their names. All of them have to be there.
+    fn sort(&mut self) {
+        let ends = self.starts[1..].iter().copied().chain([self.files.len()]);
+        for (start, end) in self.starts.iter().copied().zip(ends) {
+            self.files[start..end].sort_by_cached_key(File::name);
+        }
     }
 
     fn names(&self) -> Vec<String> {
@@ -191,11 +251,25 @@ impl State {
 
 impl Files {
     fn unknown(&self) -> Error {
-        Error::UnknownTable(self.name.clone())
+        nothing(&self.name, &self.source)
+    }
+
+    fn can_be_several(&self) -> bool {
+        self.source.paths.len() > 1 || has_wildcard(&self.source.paths[0])
     }
 
     fn folders(&self, names: &[String]) -> Folders {
-        if self.has_folders { Folders::of(names.iter().map(|name| &name[..])) } else { Folders::default() }
+        let folders = if self.has_folders { Folders::of(names.iter().map(|name| &name[..])) } else { Folders::default() };
+        folders.showing(self.source.options.file_name.as_deref())
+    }
+
+    /// Opens files with lines, in this order.
+    pub(crate) async fn open_lines(&self, engine: &Engine, files: Vec<File>) -> Result<Vec<LineFile>> {
+        let files = match local_paths(&files) {
+            Some(paths) => open_all(paths, engine.options.threads, LineFile::open_local).await?,
+            None => try_join_all(files.into_iter().map(File::open_lines)).await?,
+        };
+        try_join_all(files.into_iter().map(|file| file.without_lines(self.source.options.skip))).await
     }
 
     /// Opens enough files to know the columns: only the first one, or as many of those that a statement wants as it takes. With `ahead`, others are still being searched for meanwhile.
@@ -211,7 +285,7 @@ impl Files {
         if files.is_empty() && !state.has_all() {
             state.hurry();
             while state.more().await?.is_some() {}
-            state.files.sort_by_cached_key(File::name);
+            state.sort();
             files = first(state);
         }
         // Even without any rows, it has columns.
@@ -224,19 +298,19 @@ impl Files {
             return Ok(table.clone());
         }
         // If a filter is about folders, the search may start again with only some of them.
-        let by_folder = wanted.is_none() && state.search.as_ref().is_some_and(Search::has_folders);
+        let by_folder = wanted.is_none() && state.search_of_folders().is_some();
         let ahead = ahead && !by_folder;
         if ahead {
             state.hurry();
         }
         let folders = self.folders(&state.names());
-        if by_folder && let Some(search) = &mut state.search {
-            let (table, ()) = tokio::try_join!(engine.open_files(self.format, &files, folders), search.find_first_folders())?;
+        if by_folder && let Some(search) = state.search_of_folders() {
+            let (table, ()) = tokio::try_join!(engine.open_files(self, &files, folders), search.find_first_folders())?;
             let table = Arc::new(table);
             state.first = Some(table.clone());
             return Ok(table);
         }
-        let mut opening = std::pin::pin!(engine.open_files(self.format, &files, folders));
+        let mut opening = std::pin::pin!(engine.open_files(self, &files, folders));
         let table = loop {
             tokio::select! {
                 biased;
@@ -257,6 +331,7 @@ impl Files {
             && state.first.is_none()
             && !state.has_all()
             && wanted.is_all()
+            && self.source.paths.len() == 1
         {
             let (sender, found) = unbounded_channel();
             let folders = (!self.has_folders).then(Folders::default);
@@ -276,7 +351,8 @@ impl Files {
                 Ok(())
             };
             let (_, table) = tokio::try_join!(search, open).map_err(|error| if let Error::NoFiles = error { self.unknown() } else { error })?;
-            return Ok(Arc::new(table.into()));
+            let shown = self.source.options.file_name.as_deref();
+            return Ok(Arc::new(if shown.is_some() { table.with_folders(table.folders().showing(shown)) } else { table }.into()));
         }
         while state.more().await?.is_some() {}
         if state.files.is_empty() {
@@ -285,7 +361,7 @@ impl Files {
         if state.files.is_empty() {
             return Err(self.unknown());
         }
-        state.files.sort_by_cached_key(File::name);
+        state.sort();
         let names = state.names();
         let folders = self.folders(&names);
         if !wanted.is_all() && wanted.folders != folders {
@@ -302,22 +378,20 @@ impl Files {
             }
             if let Table::Lines(first) = &**first {
                 let known: HashMap<String, &LineFile> = first.line_files().map(|file| (file.name(), file)).collect();
-                let open = |file: &File| {
-                    let (known, file) = (known.get(&file.name()).copied(), file.clone());
-                    async move { if let Some(known) = known { Ok(known.clone()) } else { file.open_lines().await } }
-                };
-                let opened = try_join_all(files.iter().map(open)).await?;
+                let others = files.iter().filter(|file| !known.contains_key(&file.name())).cloned().collect();
+                let mut others = self.open_lines(engine, others).await?.into_iter();
+                let opened = files.iter().map(|file| known.get(&file.name()).map_or_else(|| others.next().expect("the others were opened"), |known| (*known).clone())).collect();
                 return Ok(Arc::new(first.with_files(opened, Some(folders)).into()));
             }
         }
-        Ok(Arc::new(engine.open_files(self.format, &files, folders).await?))
+        Ok(Arc::new(engine.open_files(self, &files, folders).await?))
     }
 
     /// Finds out which files a statement needs, given the ones that were found first. On S3, folders without any of them aren't listed. Can only be called once, and then, the files are only for
     /// this statement.
     async fn restrict(&self, wanted: &mut Wanted, mut filters: impl FnMut(&Folders) -> Vec<Vec<Expr>>) -> Result<()> {
         let state = &mut *self.state.lock().await;
-        let Some(search) = state.search.as_mut().filter(|search| search.has_folders() && !wanted.is_all()) else { return Ok(()) };
+        let Some(search) = state.search_of_folders().filter(|_| !wanted.is_all()) else { return Ok(()) };
         let are_needed = |names: &[String]| {
             // Now more is known about the types of the columns.
             let folders = wanted.folders.with(names.iter().map(|name| &name[..]));
@@ -401,20 +475,20 @@ impl Engine {
 
     /// Whether a filter can say that some files aren't needed.
     fn may_leave_out(&self, statement: &Statement, found: &[Found]) -> bool {
-        let is_about_names = statement.mentions(&["filename"]);
+        let is_about_names = |files: &Files| statement.mentions(&[Folders::default().showing(files.source.options.file_name.as_deref()).file_name()]);
         let is_about_folders = |files: &Files| {
             // The names of the folders can be in the files that match.
-            let folders = files.name.rsplit_once('/').map_or("", |(folders, _)| folders);
-            files.has_folders && (has_wildcard(folders) || folders.contains('='))
+            let has_folders = |path: &String| path.rsplit_once('/').is_some_and(|(folders, _)| has_wildcard(folders) || folders.contains('='));
+            files.has_folders && files.source.paths.iter().any(has_folders)
         };
-        statement.has_filters() && found.iter().any(|found| matches!(found, Found::Files(files) if has_wildcard(&files.name) && (is_about_names || is_about_folders(files))))
+        statement.has_filters() && found.iter().any(|found| matches!(found, Found::Files(files) if files.can_be_several() && (is_about_names(files) || is_about_folders(files))))
     }
 
     /// What a statement needs of one of its tables. If there's a mistake in the statement, that's everything, and it comes up again later.
     fn wanted(&self, statement: &Statement, tables: &[Arc<Table>], number: usize) -> Wanted {
         let folders = tables[number].folders();
         let first = tables[number].schema().from_names().start;
-        let is_about_files = statement.mentions(&["filename"]) || statement.mentions(&folders.names().collect::<Vec<_>>());
+        let is_about_files = statement.mentions(&[folders.file_name()]) || statement.mentions(&folders.names().collect::<Vec<_>>());
         let uses = if is_about_files { self.filters_with(statement, tables, number, &folders) } else { vec![vec![]] };
         Wanted { folders, first, uses }
     }
@@ -515,41 +589,55 @@ impl Engine {
         if let Some(found) = opened.tables.get(name) {
             return Ok(found.clone());
         }
-        let unknown = || Error::UnknownTable(name.into());
-        let format = FileFormat::of(name).ok_or_else(unknown)?;
-        let (search, files) = if name.starts_with("s3://") {
-            (Some(self.wait_for(self.s3.search(name), cancel)?), vec![])
-        } else {
-            let mut files: Vec<File> = local_files(name).ok_or_else(unknown)?.into_iter().map(File::Local).collect();
+        let source = FileSource::of(name).ok_or_else(|| Error::UnknownTable(name.into()))?;
+        let search = |path: &String| {
+            if path.starts_with("s3://") {
+                return self.wait_for(self.s3.search(path), cancel).map(|search| Matches::Remote(path.clone(), search));
+            }
+            let mut files: Vec<File> = local_files(path).unwrap_or_default().into_iter().map(File::Local).collect();
+            // All paths in a list have to be there.
             if files.is_empty() {
-                return Err(unknown());
+                return Err(nothing(name, &FileSource { paths: vec![path.clone()], ..source.clone() }));
             }
             files.sort_by_cached_key(File::name);
-            (None, files)
+            Ok(Matches::Local(files))
         };
-        let found = Found::Files(Arc::new(Files { name: name.into(), format, has_folders: self.options.folders, state: Mutex::new(State { search, files, first: None, before: None }) }));
+        let state = State::new(source.paths.iter().map(search).collect::<Result<Vec<_>>>()?);
+        let has_folders = source.options.folders.unwrap_or(self.options.folders);
+        let found = Found::Files(Arc::new(Files { name: name.into(), format: FileFormat::of(&source), source, has_folders, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
     }
 
     /// Opens files as a table, with their rows in this order.
-    async fn open_files(&self, format: FileFormat, files: &[File], folders: Folders) -> Result<Table> {
-        let (zone, lines, threads) = (self.options.time_zone, &self.options.lines, self.options.threads);
-        if let Some(paths) = local_paths(files) {
-            return Ok(match format {
-                FileFormat::Parquet => {
-                    let opener = Opener::new(0);
-                    let files = open_all(paths, threads, move |path, buffer| opener.open_local(path, buffer)).await?;
-                    ParquetTable::of_files(files, Some(folders), 0, zone, self.options.parts.rows)?.into()
-                }
-                FileFormat::Lines(format) => LineTable::of_files(open_all(paths, threads, LineFile::open_local).await?, Some(folders), format, lines, zone).await?.into(),
-            });
+    async fn open_files(&self, of: &Files, files: &[File], folders: Folders) -> Result<Table> {
+        let zone = self.options.time_zone;
+        if let FileFormat::Lines(format) = of.format {
+            let opened = of.open_lines(self, files.to_vec()).await?;
+            return Ok(LineTable::of_files(opened, Some(folders), format, &self.options.lines, &of.source.options, zone).await?.into());
         }
-        let files = found(files.iter().filter_map(|file| if let File::Remote(file) = file { Some(file.clone()) } else { None }).collect());
-        Ok(match format {
-            FileFormat::Parquet => ParquetTable::open(files, false, Some(folders), self.memory_for_files(), zone, self.options.parts.rows).await?.into(),
-            FileFormat::Lines(format) => LineTable::open(files, false, Some(folders), format, lines, zone).await?.into(),
-        })
+        if let Some(paths) = local_paths(files) {
+            let opener = Opener::new(0);
+            let files = open_all(paths, self.options.threads, move |path, buffer| opener.open_local(path, buffer)).await?;
+            return Ok(ParquetTable::of_files(files, Some(folders), 0, zone, self.options.parts.rows)?.into());
+        }
+        let remote: Vec<Arc<dyn Storage>> = files.iter().filter_map(|file| if let File::Remote(file) = file { Some(file.clone()) } else { None }).collect();
+        if remote.len() < files.len() {
+            let opener = Opener::new(self.memory_for_files());
+            let files = try_join_all(files.iter().map(|file| file.clone().open_parquet(opener.clone()))).await?;
+            return Ok(ParquetTable::of_files(files, Some(folders), 0, zone, self.options.parts.rows)?.into());
+        }
+        let files = found(remote);
+        Ok(ParquetTable::open(files, false, Some(folders), self.memory_for_files(), zone, self.options.parts.rows).await?.into())
+    }
+}
+
+/// The error if no file matches.
+fn nothing(name: &str, source: &FileSource) -> Error {
+    match &source.paths[..] {
+        [path] if path != name => Error::File(format!("there's no file `{path}`")),
+        [_] => Error::UnknownTable(name.into()),
+        paths => Error::File(format!("there are no files like {}", paths.iter().map(|path| format!("`{path}`")).collect::<Vec<_>>().join(", "))),
     }
 }
 

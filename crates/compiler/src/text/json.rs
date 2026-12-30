@@ -35,6 +35,7 @@ pub use condition::Filter;
 pub use contains::Contains;
 pub use find::{InLine, MOST_TOGETHER, kernel as find_kernel};
 pub use parse::is_valid;
+pub use string::escaped;
 
 /// A step on the way to a value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

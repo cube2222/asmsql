@@ -46,7 +46,7 @@ pub use chance::random_bits;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use math::Trigonometric;
-pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, can_convert, commands, with_levels};
+pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, can_convert, commands, moment_format, type_named, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NOT_FULL, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PartitionRoom, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };

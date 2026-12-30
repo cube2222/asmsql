@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_options, json_table, kept_order, lambda, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -43,6 +43,7 @@ impl Statement {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
         let mut only_selects = OnlySelects::default();
+        file_options::as_tables(&mut query)?;
         other_names::replace(&mut query, false);
         random::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
         let seed = random::next_seed(seed, random::number_calls(&mut query));

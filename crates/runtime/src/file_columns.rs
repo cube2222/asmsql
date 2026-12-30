@@ -28,7 +28,11 @@ const NO_VALUE: &[u8] = b"__HIVE_DEFAULT_PARTITION__";
 
 /// The columns that the folders of a table make. That goes by the names of all files, also if only some of them are read.
 #[derive(Clone, Default, PartialEq)]
-pub struct Folders(Arc<[Folder]>);
+pub struct Folders {
+    all: Arc<[Folder]>,
+    /// What the column with the name of the file is called, if it's a part of `*`.
+    shown: Option<Arc<str>>,
+}
 
 #[derive(PartialEq)]
 struct Folder {
@@ -124,27 +128,27 @@ impl Folders {
                 return Folders::default();
             }
         }
-        Folders(first.iter().map(|(key, _)| Folder { name: (*key).into(), ty: None }).collect()).with(files)
+        Folders { all: first.iter().map(|(key, _)| Folder { name: (*key).into(), ty: None }).collect(), shown: None }.with(files)
     }
 
     /// The same if there are also other files. These can be only the start of a name, up to some folder.
     pub fn with<'a>(&self, files: impl Iterator<Item = &'a str>) -> Folders {
-        let mut types: Vec<Option<Type>> = self.0.iter().map(|folder| folder.ty).collect();
+        let mut types: Vec<Option<Type>> = self.all.iter().map(|folder| folder.ty).collect();
         for file in files {
             for (key, value) in keys_and_values(file) {
-                if let Some(at) = self.0.iter().position(|folder| folder.name == key)
+                if let Some(at) = self.all.iter().position(|folder| folder.name == key)
                     && let Some(guess) = guess(&decoded(value))
                 {
                     types[at] = Some(if types[at].is_none_or(|ty| ty == guess) { guess } else { Type::Text });
                 }
             }
         }
-        Folders(self.0.iter().zip(types).map(|(folder, ty)| Folder { name: folder.name.clone(), ty }).collect())
+        Folders { all: self.all.iter().zip(types).map(|(folder, ty)| Folder { name: folder.name.clone(), ty }).collect(), shown: self.shown.clone() }
     }
 
     /// Whether the values in the name of a file, or of a folder, have these types.
     pub fn can_be_in(&self, file: &str) -> bool {
-        let is_fine = |(key, value): (&str, &str)| self.0.iter().find(|folder| folder.name == key).is_none_or(|folder| folder.ty() == Type::Text || guess(&decoded(value)).is_none_or(|guess| guess == folder.ty()));
+        let is_fine = |(key, value): (&str, &str)| self.all.iter().find(|folder| folder.name == key).is_none_or(|folder| folder.ty() == Type::Text || guess(&decoded(value)).is_none_or(|guess| guess == folder.ty()));
         keys_and_values(file).into_iter().all(is_fine)
     }
 
@@ -158,15 +162,25 @@ impl Folders {
                 (!is_same).then(|| format!("it's `{value}` in {file}"))
             }
         };
-        self.0.iter().find_map(|folder| Some((&folder.name[..], different(folder)?)))
+        self.all.iter().find_map(|folder| Some((&folder.name[..], different(folder)?)))
     }
 
     pub fn type_of(&self, name: &str) -> Type {
-        self.0.iter().find(|folder| folder.name == name).expect("it's one of them").ty()
+        self.all.iter().find(|folder| folder.name == name).expect("it's one of them").ty()
+    }
+
+    /// The same with a column for the name of the file, that's a part of `*`.
+    pub fn showing(self, name: Option<&str>) -> Folders {
+        Folders { shown: name.map(Into::into), ..self }
+    }
+
+    /// What the column with the name of the file is called.
+    pub fn file_name(&self) -> &str {
+        self.shown.as_deref().unwrap_or(FILE_NAME)
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(|folder| &folder.name[..])
+        self.all.iter().map(|folder| &folder.name[..])
     }
 
     /// The value of each of them for a file. `None` if it's null, or if it has another type, and then nobody needs it.
@@ -181,7 +195,7 @@ impl Folders {
                 ty => parse_value(&value, ty).map(Value::Number),
             }
         };
-        self.0.iter().map(value).collect()
+        self.all.iter().map(value).collect()
     }
 }
 
@@ -200,8 +214,9 @@ impl FileColumns {
     /// Given how many columns the files have, what these are called, and the names of the files. Without `folders`, these are the ones of these files.
     pub fn new<'a>(first: usize, columns: impl Iterator<Item = &'a str> + Clone, unsupported: &'a [UnsupportedColumn], folders: Option<Folders>, files: &[String]) -> FileColumns {
         let folders = folders.unwrap_or_else(|| Folders::of(files.iter().map(|file| &file[..])));
-        let is_name = |name: &str| name.eq_ignore_ascii_case(FILE_NAME);
-        let has_name = !columns.chain(unsupported.iter().map(|column| &column.name[..])).any(is_name) && !folders.names().any(is_name);
+        let is_name = |name: &str| name.eq_ignore_ascii_case(folders.file_name());
+        // If the query wants it, it takes the place of a column with that name.
+        let has_name = folders.shown.is_some() || !columns.chain(unsupported.iter().map(|column| &column.name[..])).any(is_name) && !folders.names().any(is_name);
         FileColumns { first, has_name, files: files.iter().map(|file| of_file(&folders, has_name, file)).collect(), folders }
     }
 
@@ -214,18 +229,19 @@ impl FileColumns {
         self.folders.clone()
     }
 
+    /// The names of those that are a part of `*`.
     pub fn folders(&self) -> Vec<String> {
-        self.folders.names().map(Into::into).collect()
+        self.folders.names().chain(self.folders.shown.as_deref()).map(Into::into).collect()
     }
 
     /// Whether it comes from a folder.
     pub fn is_folder(&self, column: usize) -> bool {
-        self.has(column) && column < self.first + self.folders.0.len()
+        self.has(column) && column < self.first + self.folders.all.len()
     }
 
     /// The names of those that aren't a part of `*`.
     pub fn hidden(&self) -> Vec<String> {
-        self.has_name.then(|| FILE_NAME.into()).into_iter().collect()
+        (self.has_name && self.folders.shown.is_none()).then(|| FILE_NAME.into()).into_iter().collect()
     }
 
     /// Whether it isn't a column of the files.
@@ -235,7 +251,7 @@ impl FileColumns {
 
     /// Whether it's the one that numbers the rows.
     pub fn numbers_rows(&self, column: usize) -> bool {
-        column == self.first + self.folders.0.len() + self.has_name as usize
+        column == self.first + self.folders.all.len() + self.has_name as usize
     }
 
     fn is_same_for_file(&self, column: usize) -> bool {
@@ -244,12 +260,12 @@ impl FileColumns {
 
     pub fn type_of(&self, column: usize) -> Type {
         let other = if self.numbers_rows(column) { Type::Int64 } else { Type::Text };
-        self.folders.0.get(column - self.first).map_or(other, |folder| folder.ty())
+        self.folders.all.get(column - self.first).map_or(other, |folder| folder.ty())
     }
 
     /// What's known about each of them, without the numbers of the rows.
     pub fn facts(&self) -> impl Iterator<Item = Column> {
-        (0..self.folders.0.len() + self.has_name as usize).map(|number| {
+        (0..self.folders.all.len() + self.has_name as usize).map(|number| {
             let ty = self.type_of(self.first + number);
             let nullable = self.files.iter().any(|values| values[number].is_none());
             let numbers = self.files.iter().filter_map(|values| if let Some(Value::Number(number)) = values[number] { Some(number) } else { None });
@@ -345,7 +361,7 @@ pub fn is_needed(folders: &Folders, first: usize, file: &str, filters: &[Expr]) 
     let values = of_file(folders, true, file);
     let known = keys_and_values(file);
     let value = |column: usize| {
-        let folder = folders.0.get(column - first);
+        let folder = folders.all.get(column - first);
         let ty = folder.map_or(Type::Text, |folder| folder.ty());
         let is_known = !file.ends_with('/') || folder.is_some_and(|folder| known.iter().any(|(key, _)| *key == folder.name));
         if is_known { as_constant(values[column - first].as_ref(), ty) } else { Expr::column(column, ty) }
@@ -402,7 +418,7 @@ mod tests {
     use super::*;
 
     fn types(files: &[&str]) -> Vec<(String, Type)> {
-        Folders::of(files.iter().copied()).0.iter().map(|folder| (folder.name.clone(), folder.ty())).collect()
+        Folders::of(files.iter().copied()).all.iter().map(|folder| (folder.name.clone(), folder.ty())).collect()
     }
 
     /// The same as in DuckDB, apart from the order.

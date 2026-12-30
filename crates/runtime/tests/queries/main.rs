@@ -20,6 +20,7 @@ mod csv;
 mod dates;
 mod expressions;
 mod file_names;
+mod file_options;
 mod first_groups;
 mod folders;
 mod functions;

@@ -1102,7 +1102,7 @@ pub struct Inputs {
 impl Inputs {
     /// Returns its columns, and a tree with nothing else.
     pub fn add_table(&mut self, origin: Origin, schema: Schema) -> (Columns, JoinTree) {
-        let Schema { facts, names, composite, mut unsupported, folders, hidden, numbers_rows } = schema;
+        let Schema { facts, names, composite, mut unsupported, folders, hidden, numbers_rows, read_as } = schema;
         let types: Vec<Type> = facts.columns.iter().map(|column| column.ty).collect();
         let (input, columns) = self.add(JoinInput::Table { origin, facts, keeps_order: false });
         let (count, from_folders) = (names.len(), folders.len());
@@ -1110,6 +1110,7 @@ impl Inputs {
         let mut next = || columns.next().expect("there's one for each name, and each part of a struct");
         let column = |(number, name): (usize, String)| {
             let expr = if let Some(ty) = composite.get(&number) { Expr::each_stored(*ty, &mut |_| next()) } else { next() };
+            let expr = read_as.get(&number).map_or(expr.clone(), |read_as| read_as.value(expr).expect("this was checked"));
             Output { expr, name }
         };
         let mut supported: Vec<Output> = names.into_iter().chain(folders).chain(hidden).enumerate().map(column).collect();

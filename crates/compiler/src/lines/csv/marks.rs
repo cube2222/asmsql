@@ -24,6 +24,8 @@ pub struct Marker {
     pub delimiter: u8,
     /// Whether it needs the separators, or only the line breaks. From the first quote on, there are always all marks.
     pub separators: bool,
+    /// `None` if there are no quotes. Then nothing can hide a delimiter or a line break.
+    pub quote: Option<u8>,
 }
 
 /// Some bytes, and where their marks go. All of them have room for whole steps of [`MARKED_AT_ONCE`] bytes.
@@ -51,7 +53,7 @@ impl Marker {
         });
         let zero = f.mov_x_imm(0);
         let (step, first) = (f.variable(zero), f.variable(steps.fixed()));
-        let (quoted, done) = (f.label(), f.label());
+        let with_quotes = self.quote.map(|quote| (quote, f.label(), f.label()));
         let advance = |f: &mut Builder| {
             for (pointer, by) in [(bytes, MARKED_AT_ONCE), (separators, 16), (breaks, 16), (quotes, 16)] {
                 let after = f.add_p_imm(pointer, by);
@@ -65,11 +67,17 @@ impl Marker {
         let next = f.place_here();
         let loaded = load(&mut f, bytes);
         self.store(&mut f, &loaded, breaks, self.separators.then_some(separators));
-        let any = compare(&mut f, &loaded, b'"').into_iter().reduce(|a, b| f.orr(a, b)).unwrap();
-        let any = nibbles(&mut f, any);
-        f.branch_not_zero(any, quoted);
+        if let Some((quote, quoted, _)) = with_quotes {
+            let any = compare(&mut f, &loaded, quote).into_iter().reduce(|a, b| f.orr(a, b)).unwrap();
+            let any = nibbles(&mut f, any);
+            f.branch_not_zero(any, quoted);
+        }
         advance(&mut f);
         f.branch_x(step, Cond::Ne, steps, next);
+        let Some((quote, quoted, done)) = with_quotes else {
+            f.ret(first.fixed());
+            return f.finish();
+        };
         f.jump(done);
 
         // The same with quotes, starting with the step that has the first one.
@@ -78,7 +86,7 @@ impl Marker {
         let next = f.place_here();
         let loaded = load(&mut f, bytes);
         self.store(&mut f, &loaded, breaks, Some(separators));
-        let hits = compare(&mut f, &loaded, b'"');
+        let hits = compare(&mut f, &loaded, quote);
         let bits = pack(&mut f, hits);
         f.str_q(bits, quotes, 0);
         advance(&mut f);

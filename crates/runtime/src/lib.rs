@@ -55,7 +55,7 @@ mod unnest;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, FileKind, FileOptions, FileSource, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
@@ -84,10 +84,10 @@ use copy::{Copy, Remote, Target};
 use crossbeam_channel::Sender;
 use file_columns::Folders;
 use find::Opened;
-use futures_util::stream;
+use futures_util::{future::try_join_all, stream};
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
-use lines::{Failure, OwnOr, Streams};
+use lines::{Failure, LineFile, OwnOr, Streams};
 use parquet::{Casts, Opener, Reading, Skipping, parts::Sharing};
 use storage::open_all;
 use program::{Execution, Notes};
@@ -331,15 +331,11 @@ enum FileFormat {
 }
 
 impl FileFormat {
-    /// Goes by the end of the name.
-    fn of(name: &str) -> Option<Self> {
-        let without = decompress::without_ending(name);
-        match without.rsplit_once('.')?.1 {
-            "parquet" if without == name => Some(FileFormat::Parquet),
-            "json" | "jsonl" | "ndjson" => Some(FileFormat::Lines(LineFormat::Json)),
-            "csv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: None })),
-            "tsv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: Some(b'\t') })),
-            _ => None,
+    fn of(source: &FileSource) -> Self {
+        match source.kind {
+            FileKind::Parquet => FileFormat::Parquet,
+            FileKind::Json => FileFormat::Lines(LineFormat::Json),
+            FileKind::Csv => FileFormat::Lines(LineFormat::Csv { delimiter: decompress::without_ending(&source.paths[0]).ends_with(".tsv").then_some(b'\t') }),
         }
     }
 }
@@ -462,7 +458,10 @@ impl Engine {
 
     /// Opens files with JSON or CSV as a single table.
     pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<LineTable> {
-        self.io.block_on(LineTable::open(found(files), false, self.folders(), format, &self.options.lines, self.options.time_zone))
+        self.io.block_on(async {
+            let files = try_join_all(files.into_iter().map(LineFile::open)).await?;
+            if files.is_empty() { Err(Error::NoFiles) } else { LineTable::of_files(files, self.folders(), format, &self.options.lines, &FileOptions::default(), self.options.time_zone).await }
+        })
     }
 
     /// Opens all files that match a URL such as `s3://bucket/path/*.parquet` as a single table.

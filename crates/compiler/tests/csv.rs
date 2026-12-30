@@ -116,7 +116,7 @@ fn simple_marks(file: &[u8], mut state: State) -> (Vec<bool>, Vec<bool>, Vec<Sta
 #[test]
 fn marks() {
     let random = &mut Random(1);
-    let markers = [false, true].map(|separators| (separators, Runner::both(|| Marker { delimiter: DELIMITER, separators }.generate())));
+    let markers = [false, true].map(|separators| (separators, Runner::both(|| Marker { delimiter: DELIMITER, separators, quote: Some(b'"') }.generate())));
     let unquoters = Runner::both(unquote);
     for round in 0..600 {
         let steps = random.pick(&[1, 2, 5, 30]);
@@ -171,6 +171,35 @@ fn marks() {
                         let state = states[file.len() - 1 - back];
                         assert!(state == State::Quoted || before.ends >> (63 - back) & 1 == state.before().ends >> 63, "{back} in {}", context());
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Other quotes work in the same way, and without any, nothing is one.
+#[test]
+fn other_quotes() {
+    let random = &mut Random(9);
+    let marker = |quote: Option<u8>| Runner::both(|| Marker { delimiter: DELIMITER, separators: true, quote }.generate());
+    let markers = [Some(b'\''), None].map(|quote| (quote, marker(quote)));
+    for _ in 0..100 {
+        let steps = random.pick(&[1, 3]);
+        let mut file = file(random, steps * MARKED_AT_ONCE);
+        file.iter_mut().filter(|byte| **byte == b'"').for_each(|byte| *byte = random.pick(b"\"'"));
+        file.shrink_to_fit();
+        for (quote, marker) in &markers {
+            let first_quote = file.iter().position(|byte| Some(*byte) == *quote).map_or(steps, |at| at / MARKED_AT_ONCE);
+            for marker in marker {
+                let mut marks = [(); 3].map(|()| vec![u64::MAX; 2 * steps]);
+                let [separators, breaks, quotes] = &mut marks;
+                let marked = Marked { bytes: file.as_ptr(), separators: separators.as_mut_ptr(), breaks: breaks.as_mut_ptr(), quotes: quotes.as_mut_ptr() };
+                let memory = [range(&file), range(separators), range(breaks), range(quotes), one(&marked)];
+                let first = marker.run::<MarkFn>(|mark| unsafe { mark(&marked, steps) }, &[&raw const marked as u64, steps as u64], &memory);
+                assert_eq!(first as usize, first_quote);
+                for (at, byte) in file.iter().enumerate() {
+                    assert_eq!((is_set(breaks, at), is_set(separators, at)), (*byte == b'\n', matches!(*byte, DELIMITER | b'\n')));
+                    assert!(is_set(quotes, at) == (Some(*byte) == *quote) || at / MARKED_AT_ONCE < first_quote);
                 }
             }
         }
@@ -301,14 +330,70 @@ fn value(random: &mut Random) -> (String, Option<Option<String>>) {
     }
 }
 
+/// If a file has no quotes, they're a part of the text.
+#[test]
+fn texts_without_quotes() {
+    let random = &mut Random(6);
+    let (kernels, null_kernels) = (Runner::both(|| texts(None)), Runner::both(|| nulls((size_of::<Text>(), None))));
+    const ENDS: [u8; 256] = ends(b",\r\n", false);
+    for _ in 0..100 {
+        let (mut file, mut places, mut values, mut marks) = (vec![], vec![], vec![], vec![]);
+        for _ in 0..1 + random.below(200) {
+            let most = random.pick(&[1, 5, 14, 70]);
+            let text: String = (0..random.below(most + 1)).map(|_| random.pick(&["a", "\"", "ß", "'", "1"])).collect();
+            places.push(file.len() as u32);
+            marks.resize(file.len() + text.len(), false);
+            file.extend(text.as_bytes());
+            let end = random.pick(&[&b","[..], b"\n", b"\r\n"]);
+            marks.extend(end.iter().map(|byte| *byte != b'\r'));
+            file.extend(end);
+            values.push(text);
+        }
+        let (separators, quotes) = (bits(marks.into_iter(), 1), vec![0u64; file.len() / 64 + 2]);
+        file.extend([b'"'; LINES_SLACK]);
+        file.shrink_to_fit();
+        for i in 0..2 {
+            let (mut texts, mut unusual, mut valid) = (vec![Text::UNKNOWN; places.len()], vec![u32::MAX; places.len()], vec![u64::MAX; places.len().div_ceil(64)]);
+            let fields = Fields {
+                start: file.as_ptr(),
+                places: places.as_ptr(),
+                ends: &ENDS,
+                separators: separators.as_ptr(),
+                quotes: quotes.as_ptr(),
+                string_ends: std::ptr::null(),
+                unusual: unusual.as_mut_ptr(),
+            };
+            let mut memory = compiler::Converter::memory();
+            memory.extend([range(&file), range(&places), range(&separators), range(&quotes), range(&texts), range(&unusual), range(&ENDS), range(&valid), one(&fields)]);
+            let (out, to) = (texts.as_mut_ptr().cast::<u8>(), valid.as_mut_ptr().cast::<u8>());
+            let arguments = [&raw const fields as u64, places.len() as u64, out as u64];
+            let left = kernels[i].run::<compiler::ConvertFn>(|texts| unsafe { texts(&fields, places.len(), out) }, &arguments, &memory) as usize;
+            let empty: Vec<u32> = (0..places.len() as u32).filter(|row| values[*row as usize].is_empty()).collect();
+            assert_eq!(unusual[..left], empty);
+            if left > 0 {
+                let arguments = [&raw const fields as u64, left as u64, out as u64, to as u64];
+                assert_eq!(null_kernels[i].run::<NullsFn>(|nulls| unsafe { nulls(&fields, left, out, to) }, &arguments, &memory), 0);
+            }
+            for (row, value) in values.iter().enumerate() {
+                assert_eq!(is_set(&valid, row), !value.is_empty());
+                assert!(value.is_empty() || unsafe { texts[row].bytes() } == value.as_bytes());
+            }
+        }
+    }
+}
+
 #[test]
 fn texts_and_nulls() {
     let random = &mut Random(4);
-    let kernels = Runner::both(texts);
-    let null_kernels = Runner::both(|| nulls(size_of::<Text>()));
-    let other_null_kernels = [4, 8].map(|width| (width, Runner::both(|| nulls(width))));
+    const QUOTES: [u8; 2] = [b'"', b'\''];
+    let all = QUOTES.map(|quote| {
+        let kernels = Runner::both(|| texts(Some(quote)));
+        (kernels, Runner::both(|| nulls((size_of::<Text>(), Some(quote)))), [4, 8].map(|width| (width, Runner::both(|| nulls((width, Some(quote)))))))
+    });
     const ENDS: [u8; 256] = ends(b",\r\n", true);
     for round in 0..500 {
+        let quote = QUOTES[round % 2];
+        let (kernels, null_kernels, other_null_kernels) = &all[round % 2];
         let (mut file, mut places, mut values) = (vec![], vec![], vec![]);
         for _ in 0..1 + random.below(200) {
             let (text, value) = value(random);
@@ -319,6 +404,11 @@ fn texts_and_nulls() {
         let len = file.len();
         let (separators, _, _) = simple_marks(&file, State::Start);
         let (separators, quotes) = (bits(separators.into_iter(), 1), bits(file.iter().map(|byte| *byte == b'"').chain([false; 128]), 0));
+        // For other quotes, both just trade places.
+        let traded = |text: &mut [u8]| text.iter_mut().filter(|byte| QUOTES.contains(byte)).for_each(|byte| *byte = if *byte == quote { b'"' } else { quote });
+        if quote != b'"' {
+            traded(&mut file);
+        }
         file.extend((0..LINES_SLACK).map(|_| random.pick(b"\",\na")));
         file.shrink_to_fit();
         for i in 0..if round < 50 { 2 } else { 1 } {
@@ -361,14 +451,18 @@ fn texts_and_nulls() {
                 }
             };
             find_nulls(size_of::<Text>(), &null_kernels[i], out, range(&texts));
-            for (width, kernels) in &other_null_kernels {
+            for (width, kernels) in other_null_kernels {
                 let mut numbers = vec![7u64; places.len()];
                 find_nulls(*width, &kernels[i], numbers.as_mut_ptr().cast(), range(&numbers));
             }
             for (row, value) in values.iter().enumerate() {
                 if let Some(Some(value)) = value {
-                    assert_eq!(unsafe { texts[row].bytes() }, value.as_bytes());
-                    assert!(texts[row].has_address() || texts[row] == Text::new(value.as_bytes()), "zeros have to come after short strings");
+                    let mut value = value.clone().into_bytes();
+                    if quote != b'"' {
+                        traded(&mut value);
+                    }
+                    assert_eq!(unsafe { texts[row].bytes() }, value);
+                    assert!(texts[row].has_address() || texts[row] == Text::new(&value), "zeros have to come after short strings");
                 }
             }
         }

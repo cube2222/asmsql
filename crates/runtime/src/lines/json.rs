@@ -6,13 +6,14 @@
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     objects::{AFTER_ARRAY, NO_COMMA},
+    reading::{Reading, given_types, moment_formats},
     sample::Sample,
     search::{count, find, find_far},
     split::{After, Before, STATES, State},
 };
 use crate::{Result, Type, kernels, schedule::{BufferPool, Fetched}};
 use compiler::{
-    Converter, Fields, Guess, NullsFn, Text, Zone, ends,
+    Converter, Fields, FileOptions, Guess, MomentFormat, NullsFn, ReadAs, Text, Zone, ends, type_named,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
     json_values::InLine,
 };
@@ -53,6 +54,8 @@ struct Column {
     bytes: usize,
     /// The one that usually comes after it.
     next: Option<usize>,
+    /// Whether all of its strings have the format for dates, and the one for timestamps.
+    has_format: [bool; 2],
 }
 
 /// What the values of a field in the sample have in common, apart from nulls.
@@ -121,17 +124,46 @@ const EXCERPTS: usize = 4;
 const EXCERPT: usize = 4 << 10;
 
 impl Json {
-    /// Also returns the names and types of the columns.
-    pub fn new(samples: &[Sample], are_apart: bool, zone: Zone) -> Result<(Json, Vec<(String, Type)>)> {
-        let mut known = Known::default();
+    /// Also returns the names of the columns, and how to read them.
+    pub fn new(samples: &[Sample], are_apart: bool, options: &FileOptions, zone: Zone) -> Result<(Json, Vec<(String, Reading)>)> {
+        let mut known = Known { formats: moment_formats(options, zone)?, ..Known::default() };
         for sample in samples {
             known.read(sample, zone).map_err(|Broken { at, what }| sample.error(at, what))?;
         }
-        let order = std::iter::successors(known.first, |number| known.columns[*number].next).collect();
+        let mut order: Vec<usize> = std::iter::successors(known.first, |number| known.columns[*number].next).collect();
+        if !options.columns.is_empty() {
+            known.keep(options.columns.iter().map(|(name, _)| &name[..]), &mut order);
+        }
         let bytes = samples[0].bytes();
         let excerpts = (0..EXCERPTS).map(|i| i * (bytes.len() / EXCERPTS)).flat_map(|at| &bytes[at..bytes.len().min(at + EXCERPT)]);
-        let types = known.columns.iter().map(|column| (column.name.clone(), column.kind.ty())).collect();
-        Ok((Json { columns: known.columns, rows: known.lines, order, excerpt: excerpts.copied().collect(), are_apart }, types))
+        let names: Vec<String> = known.columns.iter().map(|column| column.name.clone()).collect();
+        let types = if options.columns.is_empty() { given_types(options, &names, zone)? } else { options.columns.iter().map(|(_, ty)| type_named(ty, zone).map(Some)).collect::<compiler::Result<_>>()? };
+        let columns = known.columns.iter_mut().zip(names).zip(types).map(|((column, name), ty)| Ok((name, column.reading(ty, &known.formats)?))).collect::<Result<_>>()?;
+        Ok((Json { columns: known.columns, rows: known.lines, order, excerpt: excerpts.copied().collect(), are_apart }, columns))
+    }
+}
+
+impl Column {
+    /// How to read it, if the query wants this type. That can change what's looked for in the file.
+    fn reading(&mut self, given: Option<Type>, formats: &[Option<Arc<MomentFormat>>; 2]) -> Result<Reading> {
+        let has_format = [0, 1].map(|kind| matches!(self.kind, Kind::Strings(_)) && self.has_format[kind] && formats[kind].is_some());
+        let ty = match given {
+            Some(ty) => ty,
+            None if has_format[0] => Type::Date,
+            None if has_format[1] => formats[1].as_ref().expect("there's one").ty,
+            None => return Ok(Reading::plain(self.kind.ty())),
+        };
+        let format = if ty == Type::Date { &formats[0] } else if ty.is_timestamp() { &formats[1] } else { &None };
+        let stored = Reading::parsed(ty);
+        self.kind = match self.kind {
+            Kind::Strings(_) if format.is_some() || ty == Type::Text => Kind::Strings(Type::Text),
+            Kind::Plain(_) if stored == Some(Type::Float64) => Kind::Plain(Guess::Is(Type::Float64)),
+            kind if format.is_none() && stored == Some(kind.ty()) => kind,
+            // The query calculates it from what's in the file.
+            _ => Kind::Raw,
+        };
+        let format = format.clone().filter(|_| self.kind != Kind::Raw);
+        Reading::of(self.kind.ty(), ReadAs { nulls: vec![], format, ty })
     }
 }
 
@@ -155,6 +187,8 @@ struct Known {
     by_name: HashMap<Vec<u8>, usize>,
     /// How many lines there were.
     lines: usize,
+    /// Those for dates and for timestamps, if the query has any.
+    formats: [Option<Arc<MomentFormat>>; 2],
 }
 
 impl Known {
@@ -183,12 +217,42 @@ impl Known {
             // If a key comes twice, the first one counts.
             if std::mem::replace(&mut column.last, self.lines) != self.lines {
                 column.kind = column.kind.with_value(bytes, place, zone)?;
+                if bytes[place] == b'"' && self.formats.iter().any(|format| format.is_some()) {
+                    let mut memory = Unescaped::default();
+                    memory.start(string_end(bytes, place + 1)?.0 - place);
+                    let text = string(bytes, place, &mut memory)?;
+                    for (has_format, format) in column.has_format.iter_mut().zip(&self.formats) {
+                        *has_format &= format.as_ref().is_some_and(|format| format.read(text).is_some());
+                    }
+                }
             }
         }
         if let Some(before) = before {
             self.columns[before].bytes += object.at - last_place;
         }
         Ok(())
+    }
+
+    /// Only keeps the columns with these names, in this order, and adds those that aren't in the sample. `order` says in which one they are in the file.
+    fn keep<'n>(&mut self, names: impl Iterator<Item = &'n str>, order: &mut Vec<usize>) {
+        let mut all: Vec<Option<Column>> = std::mem::take(&mut self.columns).into_iter().map(Some).collect();
+        let mut new = vec![None; all.len()];
+        for name in names {
+            let number = all.iter().position(|column| column.as_ref().is_some_and(|column| column.name.eq_ignore_ascii_case(name)));
+            if let Some(number) = number {
+                new[number] = Some(self.columns.len());
+            }
+            let missing = || {
+                // The way it's probably written.
+                let key = compiler::json_values::escaped(name.as_bytes());
+                Column { name: name.into(), kind: Kind::Nothing, keys: vec![key], last: 0, bytes: 0, next: None, has_format: [true; 2] }
+            };
+            let column = number.and_then(|number| all[number].take()).unwrap_or_else(missing);
+            self.columns.push(Column { name: name.into(), ..column });
+        }
+        *order = order.iter().filter_map(|number| new[*number]).collect();
+        let others: Vec<usize> = (0..self.columns.len()).filter(|number| !order.contains(number)).collect();
+        order.extend(others);
     }
 
     /// The number of a column, given its key and the column before it. Keys usually come in the same order, so this first tries
@@ -206,7 +270,7 @@ impl Known {
         let name = name(key, &mut memory);
         let number = *self.by_name.entry(name.to_vec()).or_insert(self.columns.len());
         if number == self.columns.len() {
-            self.columns.push(Column { name: String::from_utf8_lossy(name).into(), kind: Kind::Nothing, keys: vec![], last: 0, bytes: 0, next });
+            self.columns.push(Column { name: String::from_utf8_lossy(name).into(), kind: Kind::Nothing, keys: vec![], last: 0, bytes: 0, next, has_format: [true; 2] });
             *before.map_or(&mut self.first, |before| &mut self.columns[before].next) = Some(number);
         }
         self.columns[number].keys.push(key.to_vec());

@@ -1,7 +1,7 @@
 //! `string_agg`: with any order, with each text only once, and within all kinds of queries.
 
 use crate::{common::*, memory::table, subqueries::{compare_fixed, compare_rewritten}};
-use runtime::{Engine, Error, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Type};
+use runtime::{Engine, Error, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Type};
 use std::collections::BTreeMap;
 
 /// The rows of a table that has texts of one kind.
@@ -295,6 +295,59 @@ fn many_groups_in_the_order_of_a_file() {
         engine.add("t", engine.open(&[&path]).unwrap());
         for (sql, expected) in queries("").iter().zip(&expected) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);
+        }
+    }
+}
+
+/// However rows are grouped, the texts of a group come in the order of the table. Different parts of the table have other groups, and more or fewer of them, so that threads change what
+/// they do in the middle of a morsel.
+#[test]
+fn order_of_the_table() {
+    let mut random = Random(11);
+    for round in 0..12 {
+        let rows = 150_000 + random.below(400_000);
+        let mut keys: Vec<i64> = vec![];
+        while keys.len() < rows {
+            let (first, groups) = (random.below(4) as i64 * 1000, *random.pick(&[3, 40, 700, 5000, 60_000]));
+            let most = *random.pick(&[3000, 40_000, 200_000]);
+            let count = 500 + random.below(most);
+            keys.extend((0..count).map(|_| first + random.below(groups) as i64));
+        }
+        keys.truncate(rows);
+        let texts: Vec<Option<String>> = (0..rows).map(|row| Some(if row % 50 == 0 { format!("{row}, which is a longer text") } else { row.to_string() })).collect();
+        let mut expected: BTreeMap<i64, String> = BTreeMap::new();
+        for (key, text) in keys.iter().zip(&texts) {
+            let all = expected.entry(*key).or_default();
+            all.push_str(if all.is_empty() { "" } else { "," });
+            all.push_str(text.as_ref().unwrap());
+        }
+        let table = || MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&keys)), ("s".into(), MemoryColumn::text(&texts))]);
+        for _ in 0..12 {
+            let groups = GroupOptions {
+                strategy: *random.pick(&[Strategy::Adaptive, Strategy::Adaptive, Strategy::Adaptive, Strategy::Aggregate]),
+                table_size: 1 << (14 + random.below(6)),
+                merge_size: 1 << (13 + random.below(7)),
+                merge_early: *random.pick(&[MergeEarly::Always, MergeEarly::IfNeeded]),
+                many_groups: *random.pick(&[GroupOptions::default().many_groups, 100, usize::MAX]),
+                ..GroupOptions::default()
+            };
+            let threads = 1 + random.below(3);
+            let ways = format!("round {round}, {threads} threads, {groups:?}");
+            let mut engine = Engine::new(Options { threads, groups, ..Default::default() });
+            engine.add("t", table());
+            let result = engine.query("SELECT k, string_agg(s, ',') FROM t GROUP BY k").unwrap();
+            let mut found = 0;
+            for row in result.rows.iter() {
+                let [key, text] = row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>().try_into().unwrap();
+                let right = &expected[&key.parse().unwrap()];
+                if text != *right {
+                    let at = text.split(',').zip(right.split(',')).position(|(a, b)| a != b).unwrap_or(0);
+                    let some = |text: &str| text.split(',').skip(at.saturating_sub(1)).take(4).collect::<Vec<_>>().join(",");
+                    panic!("{ways}: group {key} has {} instead of {}", some(&text), some(right));
+                }
+                found += 1;
+            }
+            assert_eq!(found, expected.len(), "{ways}");
         }
     }
 }

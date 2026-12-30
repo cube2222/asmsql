@@ -991,7 +991,9 @@ impl<'a> Merger<'a> {
         let (groups, is_known) = in_order(&chunks);
         let in_order_of_table = is_known && tables.iter().all(|table| table.used == 0);
         let tries = !can_split || table_size(self.expected(part, &groups, tables)) <= limit;
-        if tries && self.merge(part, &groups, tables, in_order_of_table, if can_split { limit } else { usize::MAX })? {
+        // Merging appends to the pieces of texts, so that can't be done again.
+        let most = if can_split && self.shared.grouping.texts.is_empty() { limit } else { usize::MAX };
+        if tries && self.merge(part, &groups, tables, in_order_of_table, most)? {
             return self.finish(part, take);
         }
 
@@ -1034,7 +1036,8 @@ impl<'a> Merger<'a> {
         let from_tables = ranges.filter(|(_, range)| !range.is_empty()).map(|(table, range)| (table.pointer(range.start), range.len()));
         let from_chunks = groups.iter().map(|(groups, bytes)| (*groups, bytes / size));
         let (all, mut merged) = (groups.iter().map(|(_, bytes)| bytes / size).sum::<usize>(), 0);
-        for (groups, count) in from_tables.chain(from_chunks) {
+        // What's in a table comes after everything that its thread moved to partitions before. A text is appended to those of the same morsel without looking for a place among them.
+        for (groups, count) in from_chunks.chain(from_tables) {
             for start in (0..count).step_by(BATCH) {
                 let count = BATCH.min(count - start);
                 while !self.table.has_room(count) {

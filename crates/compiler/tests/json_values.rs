@@ -2,12 +2,15 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{
-    JsonFunction, JsonRecord, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
-    json_values::{Filter, Form, Found, InLine, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
+    JsonFunction, JsonRecord, RowFunction, TEXT_SLACK, Text, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
+    json_values::{Filter, Form, Found, InLine, JsonChange, Path, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
     lists::{Item, list_of},
     run_text,
 };
+use kernels::{Row, applied, check_rows};
 use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::{null, null_mut}};
+
+mod kernels;
 
 struct Random(u64);
 
@@ -576,6 +579,104 @@ fn conditions() {
         }
     }
     assert!(found > 2000 && left_out * 2 < all, "{found} found, and {left_out} of {all} left out");
+}
+
+/// The other texts for a change of these values.
+fn others_for(change: JsonChange, nodes: &[Node], random: &mut Random) -> Vec<Vec<u8>> {
+    let texts = |texts: Vec<String>| list_of_texts(Type::Text, &texts.into_iter().map(Some).collect::<Vec<_>>());
+    match change {
+        JsonChange::WithoutNulls | JsonChange::Pretty => vec![],
+        JsonChange::Join | JsonChange::Patch => {
+            // Mostly a small object.
+            let value = match random.below(4) {
+                0 => node(2, false, random).text,
+                1 => nodes[random.below(nodes.len())].text.clone(),
+                _ => {
+                    let members: Vec<String> = (0..random.below(5)).map(|_| format!("{}{}:{}{}{}", string(random.pick(&KEYS), false, random), space(random), space(random), node(random.below(2), false, random).text, space(random))).collect();
+                    format!("{{{}{}}}", space(random), members.join(","))
+                }
+            };
+            vec![value.into_bytes()]
+        }
+        JsonChange::WithoutKeys => {
+            let keys = |random: &mut Random| match &nodes[random.below(nodes.len())].values {
+                Values::Object(values) if !values.is_empty() => values[random.below(values.len())].0.clone(),
+                Values::Array(values) if !values.is_empty() => values[random.below(values.len())].plain.clone().unwrap_or_default(),
+                _ => random.pick(&KEYS).to_string(),
+            };
+            vec![texts((0..random.pick(&[1, 1, 1, 0, 2, 5])).map(|_| keys(random)).collect())]
+        }
+        JsonChange::Without(how) | JsonChange::With { path: how, .. } => {
+            let mut steps = some_path(nodes, random);
+            if random.below(3) == 0 {
+                steps.truncate(random.below(3));
+                steps.push(if random.below(2) == 0 { Step::Key(random.pick(&KEYS).into()) } else { Step::Position(random.below(12) as i64 - 4) });
+            }
+            let step = |step: &Step, random: &mut Random| match (step, how) {
+                (Step::Key(key), Path::Texts) => key.to_string(),
+                (Step::Key(key), Path::Marked) => format!("{}{key}", random.pick(&[".", ".", "/"])),
+                (Step::Position(place), Path::Texts) => place.to_string(),
+                (Step::Position(place), Path::Marked) => if random.below(6) == 0 { "[#".into() } else { format!("{}{place}", random.pick(&["[", "[", "/"])) },
+                _ => unreachable!("each one leads to a single value"),
+            };
+            let path = texts(steps.iter().map(|part| step(part, random)).collect());
+            let new = node(1, false, random).text.into_bytes();
+            if let JsonChange::Without(_) = change { vec![path] } else { vec![path, new] }
+        }
+        JsonChange::Insert { .. } => others_for(JsonChange::With { path: Path::Texts, replaces: true, adds: true }, nodes, random),
+    }
+}
+
+/// Kernels that change values, compared with the simple version. That one is compared with other engines in the tests of whole queries.
+#[test]
+fn changes() {
+    let mut random = Random(13);
+    let mut counts = std::collections::BTreeMap::<String, [usize; 3]>::new();
+    for round in 0..6000 {
+        let escapes = round % 4 == 0;
+        // Mostly objects and arrays that aren't empty.
+        let nodes: Vec<Node> = (0..1 + random.below(20)).map(|_| {
+            let mut one = || node(random.pick(&[1, 2, 2, 3, 5]), escapes, &mut random);
+            (0..3).map(|_| one()).find(|node| !node.parts(Shape::Either).is_empty()).unwrap_or_else(one)
+        }).collect();
+        let how = random.pick(&[Path::Texts, Path::Marked]);
+        let change = match random.below(9) {
+            0 | 1 => JsonChange::With { path: how, replaces: random.below(4) > 0, adds: random.below(3) > 0 },
+            2 => JsonChange::Without(how),
+            3 => JsonChange::Insert { is_after: random.below(2) == 0 },
+            4 => JsonChange::WithoutKeys,
+            5 | 6 => JsonChange::Join,
+            7 => JsonChange::Patch,
+            _ => JsonChange::WithoutNulls,
+        };
+        let is_constant = random.below(3) == 0;
+        let others = others_for(change, &nodes, &mut random);
+        let rows: Vec<Row> = nodes.iter().map(|node| {
+            let text = if random.below(30) == 0 { String::new() } else { format!("{}{}{}", space(&mut random), node.text, space(&mut random)) };
+            let others = if is_constant { others.clone() } else { others_for(change, std::slice::from_ref(node), &mut random) };
+            Row { texts: [vec![text.into_bytes()], others].concat(), ..Row::default() }
+        }).collect();
+        let function = RowFunction::Json(change);
+        let mut others = kernels::Random(random.next());
+        let interpreted = round % 3 == 0;
+        let left_out = check_rows(function, &rows, interpreted, &mut others, &|row| Some(applied(function, row)));
+        if interpreted && !escapes {
+            let count = counts.entry(format!("{change:?}").chars().take_while(|char| char.is_alphabetic()).collect()).or_default();
+            let changed = rows.iter().filter(|row| applied(function, row) != JsonChange::WithoutKeys.apply(&[&row.texts[0], b""])).count();
+            (count[0], count[1], count[2]) = (count[0] + left_out, count[1] + changed, count[2] + rows.len());
+        }
+
+        // Whatever is broken can only have another result.
+        let broken: Vec<Row> = rows.iter().map(|row| {
+            let mut texts = row.texts.clone();
+            let number = if let JsonChange::Join | JsonChange::Patch = change { random.below(2) } else { 0 };
+            texts[number] = damage(&texts[number], &mut random);
+            Row { texts, ..Row::default() }
+        }).collect();
+        kernels::interpret_rows(function, &broken, &mut others);
+    }
+    // Each with how many the kernel left out, how many were changed, and how many there were.
+    assert!(counts.values().all(|[left_out, changed, all]| left_out * 3 < all * 2 && changed * 20 > *all), "{counts:?}");
 }
 
 /// The same right in the lines of a file, also if these are broken.

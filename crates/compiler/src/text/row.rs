@@ -8,9 +8,9 @@
 //! ```
 
 use super::{
-    CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, Translate, compare_texts, constants,
+    CalculatedLike, CalculatedRegex, ConstantText, NEW_TEXT_SLACK, Replace, Substring, Text, TextFunction, TextVars, TextWork, WorkSize, Translate, compare_texts, constants,
     find::{self, Needle, PartNumber, longest_replaced},
-    distance, divisor, intervals, json::JsonChange, length, list::{self, ListRow}, pad,
+    distance, divisor, intervals, json::{self, JsonChange}, length, list::{self, ListRow}, pad,
     substring::{branch_if_not_ascii, part, walk},
     translate, uuid,
 };
@@ -45,7 +45,7 @@ pub enum RowFunction {
     List { of: Type, kind: ListRow },
     /// Something that's calculated from decimals, of which some can need more than 64 bits. For a few rare functions, there's no kernel.
     Large(LargeFunction),
-    /// JSON that's changed. There's no kernel for that yet.
+    /// JSON that's changed.
     Json(JsonChange),
     /// An interval with all of its parts, from its length, its days and its months, see [`intervals`].
     Interval,
@@ -79,8 +79,8 @@ pub type RowFn = unsafe extern "C" fn(*const u64, usize, *mut u8, *mut TextWork)
 /// See [`RowFn`].
 pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], rows: usize, results: *mut u8, work: &mut TextWork) {
     let (width, size) = (function.width(), function.stored().width());
-    let mut run = |start: usize| unsafe { kernel(values[start * width..].as_ptr(), rows - start, results.add(start * size), work) };
-    let mut left = run(0);
+    let run = |start: usize, work: &mut TextWork| unsafe { kernel(values[start * width..].as_ptr(), rows - start, results.add(start * size), work) };
+    let mut left = run(0, work);
     if left == 0 {
         return;
     }
@@ -89,12 +89,6 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
         for (row, values) in values.chunks_exact(width).take(rows).enumerate() {
             let to = unsafe { results.add(row * size) };
             unsafe { run_large(function, values, to, work) };
-        }
-        return;
-    }
-    if let RowFunction::Json(change) = function {
-        for (row, values) in values[(rows - left) * width..].chunks_exact(width).enumerate() {
-            unsafe { write_new(&change.apply(&texts_of(values)), results.add((rows - left + row) * size), work) };
         }
         return;
     }
@@ -111,11 +105,12 @@ pub unsafe fn run_rows(function: RowFunction, kernel: RowFn, values: &[u64], row
                     unsafe { results.cast::<i32>().add(start + row).write(matches as i32) };
                 }
                 RowFunction::Levenshtein => unsafe { results.cast::<i64>().add(start + row).write(distance::simple(text(0), text(1))) },
+                RowFunction::Json(change) => unsafe { write_new(&change.apply(&texts_of(values)), results.add((start + row) * size), work) },
                 _ => unreachable!("all others do every row"),
             }
         }
         let before = left - now;
-        left = if before > 0 { run(rows - before) } else { 0 };
+        left = if before > 0 { run(rows - before, work) } else { 0 };
         most = if left == before { most * 2 } else { 1 };
     }
 }
@@ -229,8 +224,14 @@ impl RowFunction {
         self.ty().stored()
     }
 
-    /// How many bytes all of its new strings need, given the values of all rows.
-    pub fn work_size(self, values: &[u64]) -> usize {
+    /// The memory that it needs, given the values of all rows.
+    pub fn work_size(self, values: &[u64]) -> WorkSize {
+        let stack = if let RowFunction::Json(_) = self { json::STACK_OF_CHANGES } else { 0 };
+        WorkSize { strings: self.size_of_strings(values), stack, ..WorkSize::default() }
+    }
+
+    /// How many bytes all of its new strings need.
+    fn size_of_strings(self, values: &[u64]) -> usize {
         let len = |row: &[u64], text: usize| Text { first: row[2 * text], rest: 0 }.len();
         let rows = values.chunks_exact(self.width());
         match self {
@@ -263,7 +264,11 @@ impl RowFunction {
 
     /// The memory of the function itself that its code reads.
     pub fn memory(self) -> Vec<Range<usize>> {
-        let of_kernel = if let RowFunction::Large(_) = self { crate::generate::constants() } else { vec![] };
+        let of_kernel = match self {
+            RowFunction::Large(_) => crate::generate::constants(),
+            RowFunction::Json(_) => json::memory_of_changes(),
+            _ => vec![],
+        };
         [vec![constants()], of_kernel].concat()
     }
 
@@ -346,8 +351,8 @@ impl RowFunction {
         if self == RowFunction::Levenshtein {
             return distance::kernel();
         }
-        if let RowFunction::Json(_) = self {
-            return leaves_all_out();
+        if let RowFunction::Json(change) = self {
+            return json::change_kernel(change).unwrap_or_else(leaves_all_out);
         }
         if let RowFunction::Large(function) = self {
             return function.kernel().unwrap_or_else(leaves_all_out);

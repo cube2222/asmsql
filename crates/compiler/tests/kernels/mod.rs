@@ -145,6 +145,7 @@ pub fn check_results(function: &TextFunction, strings: &[Vec<u8>], results: &[u8
 }
 
 /// The values of a row for a function of several. If a null among them doesn't make the result null, `present` says which ones aren't.
+#[derive(Default)]
 pub struct Row {
     pub texts: Vec<Vec<u8>>,
     pub numbers: Vec<i64>,
@@ -162,8 +163,9 @@ unsafe extern "C" fn none(_: *const u64, rows: usize, _: *mut u8, _: *mut TextWo
     rows
 }
 
-/// Runs the kernel, and the interpreter as well if `interpreted`. `expected` can return `None` if the result doesn't matter.
-pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random: &mut Random, expected: &dyn Fn(&Row) -> Option<Vec<u8>>) {
+/// Runs the kernel, and the interpreter as well if `interpreted`. `expected` can return `None` if the result doesn't matter. Returns how many rows the interpreted kernel left out.
+pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random: &mut Random, expected: &dyn Fn(&Row) -> Option<Vec<u8>>) -> usize {
+    let mut left_out = 0;
     let views = Views::new(&rows.iter().flat_map(|row| row.texts.clone()).collect::<Vec<_>>(), random);
     let mut values: Vec<u64> = vec![];
     let mut texts = views.all().iter();
@@ -181,12 +183,12 @@ pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random
     let code = function.generate();
     let width = function.stored().width();
     for interpreted in [false, true].into_iter().filter(|other| interpreted || !other) {
-        let (mut results, mut memory) = (vec![0x55u8; rows.len() * width], vec![0xa5u8; size]);
-        let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() }];
+        let (mut results, mut memory, mut stack) = (vec![0x55u8; rows.len() * width], vec![0xa5u8; size.strings], vec![0xa5u8; size.stack]);
+        let mut work = [TextWork { strings: memory.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() }];
         if interpreted {
             let place = work.as_ptr_range();
             let numbers = values.as_ptr_range();
-            let ranges = [views.ranges(), function.memory(), vec![range(&results), range(&memory), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
+            let ranges = [views.ranges(), function.memory(), vec![range(&results), range(&memory), range(&stack), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
             let mut left = rows.len();
             while left > 0 {
                 let start = rows.len() - left;
@@ -195,7 +197,7 @@ pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random
                 if left > 0 {
                     let start = rows.len() - left;
                     unsafe { run_rows(function, none, &values[start * function.width()..], 1, results[start * width..].as_mut_ptr(), &mut work[0]) };
-                    left -= 1;
+                    (left, left_out) = (left - 1, left_out + 1);
                 }
             }
         } else {
@@ -211,7 +213,28 @@ pub fn check_rows(function: RowFunction, rows: &[Row], interpreted: bool, random
                 result == expected
             };
             let texts: Vec<_> = row.texts.iter().map(|text| String::from_utf8_lossy(text)).collect();
-            assert!(is_right, "{function:?} of {texts:?} and {:?}, {:?} isn't {expected:?}, interpreted: {interpreted}", row.numbers, row.present);
+            let show = |bytes: &[u8]| if function.ty().is_text() { String::from_utf8_lossy(bytes).to_string() } else { format!("{bytes:?}") };
+            let found = || if function.ty().is_text() { unsafe { text(result).bytes().to_vec() } } else { result.to_vec() };
+            assert!(is_right, "{function:?} of {texts:?} and {:?}, {:?} is\n{} instead of\n{}, interpreted: {interpreted}", row.numbers, row.present, show(&found()), show(&expected));
         }
+    }
+    left_out
+}
+
+/// Only interprets the kernel, which finds out if it reads or writes anything else. Rows that it can't do are left out.
+pub fn interpret_rows(function: RowFunction, rows: &[Row], random: &mut Random) {
+    let views = Views::new(&rows.iter().flat_map(|row| row.texts.clone()).collect::<Vec<_>>(), random);
+    let mut values: Vec<u64> = views.all()[..rows.len() * function.texts()].iter().flat_map(|text| [text.first, text.rest]).collect();
+    let size = function.work_size(&values);
+    values.extend([(); TEXT_SLACK / 8].map(|()| random.next()));
+    let (code, width) = (function.generate(), function.stored().width());
+    let (mut results, mut memory, mut stack) = (vec![0u8; rows.len() * width], vec![0xa5u8; size.strings], vec![0xa5u8; size.stack]);
+    let work = [TextWork { strings: memory.as_mut_ptr(), stack: stack.as_mut_ptr(), bitmap: null_mut() }];
+    let (place, numbers) = (work.as_ptr_range(), values.as_ptr_range());
+    let ranges = [views.ranges(), function.memory(), vec![range(&results), range(&memory), range(&stack), place.start as usize..place.end as usize, numbers.start as usize..numbers.end as usize]].concat();
+    let mut start = 0;
+    while start < rows.len() {
+        let arguments = [values[start * function.width()..].as_ptr() as u64, (rows.len() - start) as u64, results[start * width..].as_mut_ptr() as u64, work.as_ptr() as u64];
+        start = rows.len() - unsafe { code.interpret(&arguments, &ranges) as usize } + 1;
     }
 }

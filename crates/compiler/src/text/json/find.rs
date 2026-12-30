@@ -39,7 +39,7 @@ use backend::{B16, BitRange, Builder, Cond, D, Function, Label, Mask, P, Val, Va
 use std::{array::from_fn, mem::offset_of, ops::Range, sync::{Arc, LazyLock}};
 
 /// More than any array has values.
-const MANY: u64 = 1 << 62;
+pub const MANY: u64 = 1 << 62;
 
 /// The most functions that can share a kernel. Instructions can't reach more results.
 pub const MOST_TOGETHER: usize = 32;
@@ -230,10 +230,14 @@ impl Level {
 }
 
 /// What to look for in an object or an array. Everything ends at the bracket that closes it.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub enum Goal<'a> {
     /// Keys with these lengths, as they are written in the text.
     Keys(&'a [usize]),
+    /// Keys with a length that's only known when it runs, which is at most 60.
+    Key(Var<X>),
+    /// All strings. Whoever looks at them finds out which ones are keys.
+    Strings,
     Comma,
     /// Only the last bracket.
     End,
@@ -241,9 +245,22 @@ pub enum Goal<'a> {
 
 /// The strings that could be a key with one of these lengths, given where strings start, all quotes, and all commas and closing brackets. The next
 /// quote has to come right after the key, unless it's in the next block. If there's a comma or a bracket after that, it's a value.
-fn keys(f: &mut Builder, starts: Val<X>, quotes: Val<X>, ends: Val<X>, lens: &[usize]) -> Val<X> {
+fn keys(f: &mut Builder, starts: Val<X>, quotes: Val<X>, ends: Val<X>, goal: Goal) -> Val<X> {
     let after_values = f.lsr_x(ends, 1);
     let quotes = f.bic_x(quotes, after_values);
+    let lens = match goal {
+        Goal::Keys(lens) => lens,
+        Goal::Key(len) => {
+            let distance = f.add_x_imm(len, 1);
+            let next = f.lsr_x_by(quotes, distance);
+            let (last, ones) = (f.constant::<X>(BLOCK as u64), f.constant::<X>(u64::MAX));
+            let known = f.sub_x(last, distance);
+            let unknown = f.lsl_x_by(ones, known);
+            let ends = f.orr_x(next, unknown);
+            return f.and_x(starts, ends);
+        }
+        _ => return starts,
+    };
     let ends = lens.iter().map(|len| match len + 1 {
         distance @ ..BLOCK => {
             let next = f.lsr_x(quotes, distance);
@@ -580,7 +597,12 @@ impl Texts {
             f.jump(self.unusual);
             return;
         }
-        let bytes = if keys.iter().all(|(key, _)| key.is_ascii()) { &b"\\u0"[..] } else { b"\\u" };
+        self.look_for(level, if keys.iter().all(|(key, _)| key.is_ascii()) { b"\\u0" } else { b"\\u" });
+    }
+
+    /// Goes to the simple version if these bytes are anywhere between the start of an object and the current place, and otherwise on.
+    pub fn look_for(&mut self, level: &Level, bytes: &[u8]) {
+        let f = &mut self.f;
         let was_rare = f.set_rare(true);
         let block = f.place_here();
         let left = f.distance(level.place, level.start);
@@ -642,7 +664,7 @@ impl Texts {
     }
 
     /// Goes behind as many commas as are missing. There has to be at least one.
-    fn skip_commas(&mut self, level: &Level) {
+    pub fn skip_commas(&mut self, level: &Level) {
         let next_place = self.search(level, Goal::Comma, self.missing);
         let f = &mut self.f;
         f.branch_x_imm(level.depth, Cond::Ne, 1, next_place);
@@ -654,7 +676,7 @@ impl Texts {
     }
 
     /// Subtracts the number of all commas from [`MANY`], and jumps to `counted`.
-    fn count_commas(&mut self, level: &Level, counted: Label) {
+    pub fn count_commas(&mut self, level: &Level, counted: Label) {
         let many = self.f.constant::<X>(MANY);
         self.f.set(level.remaining, many);
         let next_place = self.search(level, Goal::Comma, counted);
@@ -669,13 +691,13 @@ impl Texts {
     ///
     /// What comes after this gets every place that could be one of the goals. Then it has to jump to the label that this returns, unless
     /// that's enough. For [`Goal::End`], there are no such places.
-    fn search(&mut self, level: &Level, goal: Goal, ended: Label) -> Label {
+    pub fn search(&mut self, level: &Level, goal: Goal, ended: Label) -> Label {
         let ([block, found, each, next_place, next_block], cut_off) = (from_fn(|_| self.f.label()), self.cut_off());
         let f = &mut self.f;
         // Blocks with backslashes, or in which something looks wrong.
         let is_unusual = f.label();
         let candidate = match goal {
-            Goal::Keys(_) => Some((b'"', f.label())),
+            Goal::Keys(_) | Goal::Key(_) | Goal::Strings => Some((b'"', f.label())),
             Goal::Comma => Some((b',', f.label())),
             Goal::End => None,
         };
@@ -712,7 +734,7 @@ impl Texts {
 
         let f = &mut self.f;
         // As long as this block can't be the one that matters, only the number of its brackets counts.
-        if goal == Goal::End {
+        if matches!(goal, Goal::End) {
             let closed = count(f, level.closing.fixed());
             f.branch_x(closed, Cond::AboveEq, level.depth, each);
         } else {
@@ -729,13 +751,13 @@ impl Texts {
 
         f.place(each);
         let brackets = f.orr_x(level.opening, level.closing);
-        if goal == Goal::End {
+        if matches!(goal, Goal::End) {
             f.set(level.places, brackets);
         } else {
             let all = f.orr_x(brackets, level.others);
             f.set(level.places, all);
         }
-        if goal == Goal::Comma {
+        if matches!(goal, Goal::Comma) {
             // Without any brackets, there's no need to look at each comma.
             f.branch_not_zero(brackets, next_place);
             let commas = count(f, level.others.fixed());
@@ -809,7 +831,7 @@ impl Texts {
             let hits = bits(f, hits);
             f.set(to, hits);
         }
-        if goal != Goal::End {
+        if !matches!(goal, Goal::End) {
             let hits = is(f, bytes, b',');
             let hits = bits(f, hits);
             f.set(level.others, hits);
@@ -840,11 +862,11 @@ impl Texts {
             f.set(of, hits);
         }
         let others = match goal {
-            Goal::Keys(lens) => {
+            Goal::Keys(_) | Goal::Key(_) | Goal::Strings => {
                 let starts = f.and_x(level.quotes, in_strings);
                 let starts = f.and_x(starts, inside);
                 let ends = f.orr_x(level.others, closing);
-                keys(f, starts, level.quotes.fixed(), ends, lens)
+                keys(f, starts, level.quotes.fixed(), ends, goal)
             }
             Goal::Comma => f.and_x(level.others, outside),
             Goal::End => return,
@@ -858,7 +880,7 @@ impl Texts {
         let inside = self.inside(level);
         let f = &mut self.f;
         let others = match goal {
-            Goal::Keys(lens) => Some(keys(f, tokens.strings, tokens.quotes, tokens.ends, lens)),
+            Goal::Keys(_) | Goal::Key(_) | Goal::Strings => Some(keys(f, tokens.strings, tokens.quotes, tokens.ends, goal)),
             Goal::Comma => Some(f.bic_x(tokens.ends, tokens.closing)),
             Goal::End => None,
         };
@@ -887,8 +909,31 @@ impl Texts {
         f.branch_not_zero(different, other);
         let after = f.add_bytes(level.place, key.len() + 2);
         f.set(self.at, after);
+        self.enter_value(next_place);
+    }
+
+    /// The same for a key that's only known when it runs, given where it starts and how long it is.
+    pub fn compare_with(&mut self, level: &Level, key: Var<P>, len: Var<X>, next_place: Label) {
+        let f = &mut self.f;
+        let (left, least) = (f.distance(self.end, level.place), f.add_x_imm(len, 3));
+        f.branch_x(left, Cond::Lt, least, next_place);
+        let inside = f.add_p_imm(level.place, 1);
+        let inside = f.variable(inside);
+        same_bytes(f, inside, key, len, next_place);
+        let quote = f.add_p(inside, len);
+        let quote = f.variable(quote);
+        let byte = f.ldrb(quote, 0);
+        f.branch_x_imm(byte, Cond::Ne, b'"' as usize, next_place);
+        let after = f.add_p_imm(quote, 1);
+        f.set(self.at, after);
+        self.enter_value(next_place);
+    }
+
+    /// Goes behind the colon after a key, or to `next_place` if there's none.
+    fn enter_value(&mut self, next_place: Label) {
+        let f = &mut self.f;
         let found = f.label();
-        let byte = f.ldrb(after, 0);
+        let byte = f.ldrb(self.at, 0);
         f.branch_x_imm(byte, Cond::Eq, b':' as usize, found);
 
         // There can be spaces in between.
@@ -1274,7 +1319,7 @@ pub fn memory() -> Vec<Range<usize>> {
 }
 
 /// As many bits as there are bytes left, which has to be at least one, and at most all 64 of a block.
-fn first_bits(f: &mut Builder, left: Val<X>) -> Val<X> {
+pub fn first_bits(f: &mut Builder, left: Val<X>) -> Val<X> {
     let (all, ones) = (f.constant::<X>(BLOCK as u64), f.constant::<X>(u64::MAX));
     let others = f.sub_or_zero_x(all, left);
     f.lsr_x_by(ones, others)
@@ -1306,6 +1351,36 @@ pub fn differs(f: &mut Builder, place: Var<P>, wanted: &[u8]) -> Val<X> {
         all = Some(all.map_or(bits, |all| f.orr(all, bits)));
     }
     any_bits(f, all.expect("it isn't empty"))
+}
+
+/// Jumps to `other` if so many bytes at these places aren't the same.
+pub fn same_bytes(f: &mut Builder, a: Var<P>, b: Var<P>, len: Var<X>, other: Label) {
+    let ([a, b], left, same) = ([a, b].map(|place| f.variable(place.fixed())), f.variable(len.fixed()), f.label());
+    let next = f.place_here();
+    let [x, y] = [a, b].map(|place| f.ldr_q(place, 0));
+    let different = f.eor(x.cast::<B16>(), y.cast());
+    let different = f.cmtst_16b(different, different);
+    let some = any_nibbles(f, different, left.fixed());
+    f.branch_not_zero(some, other);
+    f.branch_x_imm(left, Cond::BelowEq, 16, same);
+    for place in [a, b] {
+        let after = f.add_p_imm(place, 16);
+        f.set(place, after);
+    }
+    let fewer = f.sub_x_imm(left, 16);
+    f.set(left, fewer);
+    f.jump(next);
+    f.place(same);
+}
+
+/// Not 0 if there's a hit in the first bytes, of which there are so many. All 16 count if there are more.
+pub fn any_nibbles(f: &mut Builder, hits: Val<B16>, left: Val<X>) -> Val<X> {
+    let hits = f.nibbles_16b(hits);
+    let hits = f.fmov_x_d(hits);
+    let (bits, ones, zero, most) = (f.lsl_x(left, 2), f.constant::<X>(u64::MAX), f.constant::<X>(0), f.constant::<X>(16));
+    let after = f.lsl_x_by(ones, bits);
+    let after = f.select_x(left, Cond::AboveEq, most, zero, after);
+    f.bic_x(hits, after)
 }
 
 pub fn any_bits(f: &mut Builder, bytes: Val<B16>) -> Val<X> {

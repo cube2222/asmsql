@@ -55,7 +55,10 @@ pub fn is_compressed(name: &str) -> bool {
 
 /// The name without `.gz` or `.zst`.
 pub fn without_ending(name: &str) -> &str {
-    name.strip_suffix(".gz").or_else(|| name.strip_suffix(".zst")).unwrap_or(name)
+    match name.rsplit_once('.') {
+        Some((without, ending)) if ["gz", "zst"].iter().any(|other| ending.eq_ignore_ascii_case(other)) => without,
+        _ => name,
+    }
 }
 
 /// Decompresses one file after the other, and uses its memory again for the next one.

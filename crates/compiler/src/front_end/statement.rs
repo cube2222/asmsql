@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, names, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, json_table, kept_order, lambda, names, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -126,7 +126,7 @@ impl Statement {
 
 /// SQL as in DuckDB, with a few exceptions. Everything else that a query could need is the same as in [`DuckDbDialect`].
 #[derive(Debug)]
-struct QueryDialect;
+pub(super) struct QueryDialect;
 
 impl QueryDialect {
     /// The priority of all operators for bits.
@@ -357,7 +357,8 @@ pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>>
     // Within some expressions, the parser then tries something else, and has another error in the end.
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
     let mut statements = depth::while_parsing(nodes, || parser(tokens).parse_statements()).map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
-    let (Some(ast::Statement::Query(query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
+    let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
+    file_names::join_parts(&mut query);
     Ok(query)
 }
 

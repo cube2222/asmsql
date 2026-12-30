@@ -50,7 +50,7 @@ fn errors() {
     let hits = data("hits/hits_0.parquet");
     for (sql, message) in [
         ("SELECT count(*) FROM nothing", "error: there is no table `nothing`\n"),
-        ("SELECT count(*) FROM 'nothing.parquet'", "error: there is no table `nothing.parquet`\n"),
+        ("SELECT count(*) FROM 'nothing.parquet'", "error: there is no file `nothing.parquet`\n"),
         (&format!("SELECT sum(URL) FROM '{hits}'"), "error: not supported: `sum(URL)`, because it's of VARCHAR\n"),
         (&format!("SELECT sum(nope) FROM '{hits}'"), "error: there is no column `nope`\n"),
     ] {
@@ -105,6 +105,60 @@ fn files_with_lines() {
 }
 
 /// Each query prints its result, up to the first error.
+#[test]
+fn file_names_without_quotes() {
+    let folder = std::env::temp_dir().join(format!("cli-test-names-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("logs")).unwrap();
+    let run = |sql: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_sqlasm")).current_dir(&folder).arg(sql).output().unwrap();
+        String::from_utf8(if output.status.success() { output.stdout } else { output.stderr }).unwrap()
+    };
+    let files = ["orders.parquet", "items.json", "orders.csv", "orders.jsonl", "orders.ndjson", "orders.tsv", "orders.csv.gz", "orders.json.zst", "order.csv", "table.json", "my-file.csv", "2024.csv", "logs/a.csv"];
+    files.iter().for_each(|file| assert_eq!(run(&format!("COPY (SELECT 1 AS id, 5 AS price UNION ALL SELECT 2, 6) TO '{file}'")), "count\n2\n", "{file}"));
+    std::fs::rename(folder.join("orders.csv.gz"), folder.join("Upper.CSV.GZ")).unwrap();
+    for (sql, expected) in [
+        ("SELECT sum(price) AS p FROM orders.parquet", "p\n11\n"),
+        ("SELECT orders.price AS p FROM orders.parquet JOIN items.json ON orders.id = items.id WHERE items.price > 5", "p\n6\n"),
+        ("SELECT o.price AS p FROM orders.parquet o, items.json AS i (a, b) WHERE o.id = i.a AND b = 5", "p\n5\n"),
+        ("SELECT max(price) AS p FROM (orders.csv JOIN items.json USING (id, price))", "p\n6\n"),
+        ("SELECT count(*) AS n FROM (FROM orders.jsonl UNION ALL FROM orders.ndjson UNION ALL FROM orders.tsv UNION ALL FROM orders.json.zst UNION ALL TABLE orders.csv)", "n\n10\n"),
+        ("SELECT count(*) AS n FROM Upper.CSV.GZ", "n\n2\n"),
+        ("SELECT count(*) AS n FROM orders . \"parquet\"", "n\n2\n"),
+        ("SELECT sum(price) AS p FROM \"logs/a\".csv", "p\n11\n"),
+        ("FROM orders.parquet", "id\tprice\n1\t5\n2\t6\n"),
+        ("FROM orders.parquet SELECT price AS p WHERE id = 2", "p\n6\n"),
+        ("SELECT id FROM orders.parquet WHERE price IN (SELECT price FROM items.json WHERE items.id = orders.id AND id > 1)", "id\n2\n"),
+        // A statement couldn't go on with these words otherwise.
+        ("SELECT price FROM order.csv ORDER BY order.price DESC", "price\n6\n5\n"),
+        ("FROM order.csv SELECT price", "price\n5\n6\n"),
+        ("SELECT data.json + 1 FROM (SELECT 5 AS json) AS data", "data.json + 1\n6\n"),
+        ("SELECT sum(\"table\".price) AS p FROM table.json", "p\n11\n"),
+        ("DESCRIBE orders.parquet", "column_name\tcolumn_type\nid\tINTEGER\nprice\tINTEGER\n"),
+        ("DESCRIBE order.csv", "column_name\tcolumn_type\nid\tBIGINT\nprice\tBIGINT\n"),
+        ("PIVOT orders.parquet ON id USING sum(price)", "1\t2\n5\t6\n"),
+        ("COPY orders.parquet TO 'copy.csv'; COPY orders.csv (price) TO 'prices.csv'; SELECT count(*) AS n FROM copy.csv, prices.csv", "count\n2\n\ncount\n2\n\nn\n4\n"),
+        ("CREATE VIEW v AS FROM orders.parquet; SELECT sum(price) AS p FROM v", "p\n11\n"),
+        // The names of views and tables come first, but only the whole name counts.
+        ("CREATE VIEW orders AS SELECT 7 AS x; SELECT sum(price) AS p FROM orders.parquet", "p\n11\n"),
+        ("WITH orders AS (SELECT 7 AS x) SELECT sum(price) AS p FROM orders.parquet", "p\n11\n"),
+        ("WITH \"orders.parquet\" AS (SELECT 7 AS x) SELECT x FROM orders.parquet", "x\n7\n"),
+        ("CREATE VIEW \"orders.parquet\" AS SELECT 7 AS x; SELECT x FROM 'orders.parquet'", "x\n7\n"),
+        ("SELECT count(*) FROM nothing.parquet", "error: there is no file `nothing.parquet`\n"),
+        ("SELECT count(*) FROM 'no*.csv'", "error: there is no file `no*.csv`\n"),
+        ("SELECT count(*) FROM orders.xyz", "error: there is no table `orders.xyz`\n"),
+        ("SELECT count(*) FROM my-file.csv", "error: `my-file.csv` needs quotes, as in `FROM 'my-file.csv'`\n"),
+        ("SELECT count(*) FROM orders.csv JOIN 2024.csv USING (id)", "error: `2024.csv` needs quotes, as in `FROM '2024.csv'`\n"),
+        ("SELECT count(*) FROM (SELECT * FROM logs/a.csv)", "error: `logs/a.csv` needs quotes, as in `FROM 'logs/a.csv'`\n"),
+        ("SELECT count(*) FROM ../a-b/x.json.gz", "error: `../a-b/x.json.gz` needs quotes, as in `FROM '../a-b/x.json.gz'`\n"),
+        ("DESCRIBE s3://bucket/a.parquet", "error: `s3://bucket/a.parquet` needs quotes, as in `FROM 's3://bucket/a.parquet'`\n"),
+        ("SELECT count(*) FROM logs/*.csv", "error: a `/*` without quotes starts a comment, so paths such as `'folder/*.csv'` need them\n"),
+        ("SELECT 5 AS n /* never ends", "error: sql parser error: Unexpected EOF while in a multi-line comment at Line: 1, Column: 28\n"),
+    ] {
+        assert_eq!(run(sql), expected, "{sql}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn several_statements() {
     let run = |sql: &str| {

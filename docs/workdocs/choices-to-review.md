@@ -114,6 +114,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
   - `group_concat(a, b)` has `b` between the values, as in SQLite and DuckDB. MySQL joins both.
   - `listagg(a)` has nothing between the values, as in Oracle, Snowflake and Redshift. DuckDB has a comma.
   - `date_format` takes MySQL's formats. Those of Spark, such as `yyyy-MM`, are an error.
+- **A view that's called `"orders.parquet"` comes before a file with this name, also without quotes.** In DuckDB, `FROM orders.parquet` is the file then, and `FROM 'orders.parquet'` the view.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
 - **Rows of many files on S3 come in the order in which the files arrive,** so without an `ORDER BY`, it can change from run to run. Before, it was the order of the names, but that was never promised.
 - **If the first file has a `SMALLINT` and a later one an `INTEGER`,** the column is a `SMALLINT`, and larger values are an error, as in DuckDB. Before, it became an `INTEGER`.

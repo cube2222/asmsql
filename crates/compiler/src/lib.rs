@@ -85,6 +85,10 @@ pub use windows::{AddedUp, KeyEnd, MOST_LEVELS, WindowFn, WindowKernel, WindowSt
 pub enum Error {
     #[error(transparent)]
     Syntax(#[from] sqlparser::parser::ParserError),
+    #[error("`{0}` needs quotes, as in `FROM '{0}'`")]
+    NeedsQuotes(String),
+    #[error("a `/*` without quotes starts a comment, so paths such as `'folder/*.csv'` need them")]
+    StartsComment,
     #[error("not supported: {0}")]
     Unsupported(String),
     #[error("there is no view `{0}`")]

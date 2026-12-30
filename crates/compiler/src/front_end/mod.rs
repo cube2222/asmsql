@@ -9,6 +9,7 @@ mod copy;
 mod days;
 mod depth;
 mod expression;
+mod file_names;
 mod files;
 mod formats;
 mod grouping;
@@ -1531,7 +1532,6 @@ mod tests {
             "select a from ints where grouping(a) = 0 group by rollup (a)",
             "select sum(ints.a) from ints left join ints as b",
             "select sum(a) from ints as t (x, y)",
-            "select sum(a) from main.ints",
             "select * from (select * from ints)",
             "select sum(x) from (select * from ints) as t (x)",
             "select sum(url) from (select * from ints)",

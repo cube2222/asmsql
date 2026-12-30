@@ -147,7 +147,7 @@ fn errors() {
             (&format!("SELECT sum(x) FROM '{folder}/short.csv.gz'"), "short.csv.gz: the compressed file ends too early"),
             (&format!("SELECT sum(x) FROM '{folder}/short.csv.zst'"), "short.csv.zst: the compressed file ends too early"),
             (&format!("SELECT sum(x) FROM '{folder}/checksum.csv.gz'"), "checksum.csv.gz: the checksum of the data in gzip is wrong"),
-            (&format!("SELECT sum(x) FROM '{folder}/none.csv.gz'"), "there is no table"),
+            (&format!("SELECT sum(x) FROM '{folder}/none.csv.gz'"), "there is no file"),
         ]);
         // Only the end is broken.
         for name in ["short.csv.gz", "bad.csv.gz", "bad.csv.zst"] {

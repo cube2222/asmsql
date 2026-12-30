@@ -162,7 +162,7 @@ impl State {
 
 impl Files {
     fn unknown(&self) -> Error {
-        Error::UnknownTable(self.name.clone())
+        Error::UnknownFile(self.name.clone())
     }
 
     fn folders(&self, names: &[String]) -> Folders {
@@ -472,8 +472,8 @@ impl Engine {
         if let Some(found) = opened.tables.get(name) {
             return Ok(found.clone());
         }
-        let unknown = || Error::UnknownTable(name.into());
-        let format = FileFormat::of(name).ok_or_else(unknown)?;
+        let format = FileFormat::of(name).ok_or_else(|| Error::UnknownTable(name.into()))?;
+        let unknown = || Error::UnknownFile(name.into());
         let (search, files) = if name.starts_with("s3://") {
             (Some(self.wait_for(self.s3.search(name), cancel)?), vec![])
         } else {

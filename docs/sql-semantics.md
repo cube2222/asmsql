@@ -38,6 +38,8 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `SELECT a AS b, -a AS b`, what `b` is in the rest of the query | Error | The last one | Error | The last one |
 
 - **It makes no difference how the letters of a name are written,** also for tables that a program adds.
+- **File names don't need quotes if they're simple,** as in DuckDB: `FROM orders.parquet` is the same as `FROM 'orders.parquet'`, and its columns can be called `orders.price`. That also goes for `logs.csv.gz`, and for `order.csv`, which is an error in DuckDB. Names with a `-`, `/` or `*`, or with a digit at the start, need quotes.
+  - **A view or a name from `WITH` that's called `"orders.parquet"` comes before the file,** with and without quotes. In DuckDB, that's only so with quotes. One that's called `orders` is something else.
 - **Words such as `sort`, `start`, `view`, `values` and `interval` can be names,** also without `AS`, as in PostgreSQL and DuckDB.
 - **`LIMIT` and `OFFSET` can be calculated,** also from subqueries, and are rounded: `LIMIT (SELECT count(*) FROM t) / 10`, and `LIMIT 2.5` returns 3 rows, as in PostgreSQL and DuckDB.
 - **A column always comes before such a name,** because that's what it means in standard SQL. So a query from PostgreSQL returns the same with us.

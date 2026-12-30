@@ -108,6 +108,8 @@ pub enum Error {
     View { place: String, error: compiler::Error },
     #[error("there is no table `{0}`")]
     UnknownTable(String),
+    #[error("there is no file `{0}`")]
+    UnknownFile(String),
     #[error("there are no files")]
     NoFiles,
     #[error("{name}: {source}")]
@@ -333,7 +335,7 @@ impl FileFormat {
     /// Goes by the end of the name.
     fn of(name: &str) -> Option<Self> {
         let without = decompress::without_ending(name);
-        match without.rsplit_once('.')?.1 {
+        match &without.rsplit_once('.')?.1.to_lowercase()[..] {
             "parquet" if without == name => Some(FileFormat::Parquet),
             "json" | "jsonl" | "ndjson" => Some(FileFormat::Lines(LineFormat::Json)),
             "csv" => Some(FileFormat::Lines(LineFormat::Csv { delimiter: None })),

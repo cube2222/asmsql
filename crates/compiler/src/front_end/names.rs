@@ -1,7 +1,7 @@
 //! Words that the parser keeps for itself, although PostgreSQL and DuckDB allow them as names of tables and columns: `SELECT sort, start FROM t open`. They get quotes, so that the parser
 //! takes them for what they are.
 
-use super::statement::ends_value;
+use super::{file_names, statement::ends_value};
 use sqlparser::{keywords::Keyword, tokenizer::{Token, TokenWithSpan, Word}};
 
 /// Each of them, with the words before and after it that make it something else. A bracket after it always does, and so does the start of a statement.
@@ -38,6 +38,12 @@ const AFTER_VALUE: [Keyword; 19] = [
     Keyword::NULLS, Keyword::THEN, Keyword::ELSE, Keyword::END, Keyword::UNION,
 ];
 
+/// What can also be the name of a file, as in `FROM order.csv`.
+const BEFORE_ENDING: [Keyword; 20] = [
+    Keyword::ALL, Keyword::CREATE, Keyword::DISTINCT, Keyword::FROM, Keyword::GROUP, Keyword::HAVING, Keyword::JOIN, Keyword::LATERAL, Keyword::LIMIT, Keyword::OFFSET, Keyword::ORDER, Keyword::PIVOT, Keyword::SELECT,
+    Keyword::TABLE, Keyword::TO, Keyword::UNION, Keyword::UNPIVOT, Keyword::WHERE, Keyword::WINDOW, Keyword::WITH,
+];
+
 /// The words before the brackets of a type, such as `MAP(VARCHAR, INTERVAL)`.
 const TYPES: [&str; 4] = ["map", "struct", "row", "union"];
 
@@ -71,6 +77,7 @@ pub fn with_quotes(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         let after = tokens[at + 1..].iter().find(|token| !is_space(token)).map(|token| &token.token);
         let is_start = previous.is_none_or(|previous| *previous == Token::SemiColon);
         let is_name = match &tokens[at].token {
+            Token::Word(word) if word.quote_style.is_none() && BEFORE_ENDING.contains(&word.keyword) && file_names::is_ending(&tokens[at + 1..]) => true,
             Token::LParen => {
                 brackets.push(word(previous).is_some_and(|word| TYPES.iter().any(|ty| word.value.eq_ignore_ascii_case(ty))));
                 false

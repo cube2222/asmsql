@@ -18,7 +18,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Running now:** `union_by_name`, then files from `https://`, both with [options for files](workdocs/file-options.md) (step 12), the [gaps around queries](workdocs/query-gaps.md) (step 10), and [spilling to disk](workdocs/spilling.md) (step 13).
 
-**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `89c9abde` was on 2026-12-29, and nothing fails anymore.
+**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and everything that's calculated from them have up to 38 digits now.
@@ -31,14 +31,14 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | ClickBench Q18 | 210 | 298 | 15 | 81 | All groups were made, although only 10 are needed. Now rows of others are [skipped](architecture/grouping-and-sorting.md), also for `GROUP BY day ORDER BY day DESC LIMIT 7` |
   | TPC-DS Q87 | 502 | 515 | 745 | 1,600 | The result of a grouping was grouped again, and both used the same hashes. Fixed |
   | TPC-DS Q76 | 503 | 431 | 303 | 554 | All threads took a lock for each batch, to look up a kernel. Fixed |
-  | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Small pages aren't the reason: on this machine, 474 of 477 MB of a grouping are in pages of 2 MB already. Since `89c9abde`, groups take much less memory, which makes both 9% faster. What's left is in step 13 |
+  | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Small pages aren't the reason: on this machine, 474 of 477 MB of a grouping are in pages of 2 MB already. Since `41163dcf`, groups take much less memory, which makes both 9% faster. What's left is in step 13 |
   | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | If joins formed a cycle, a key was left out and only compared at the end. Fixed |
   | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so several threads share a row group now. On 8 cores, it takes half the time |
-- **Slower than on 2026-12-28, on 32 cores,** with `89c9abde` instead of `9329babc`. What versions in between showed on 8 cores, on 2026-12-30:
+- **Slower than on 2026-12-28, on 32 cores,** with `41163dcf` instead of `13832b0b`. What versions in between showed on 8 cores, on 2026-12-30:
 
   | | On 32 cores | On 8 cores | Why |
   |---|---|---|---|
-  | ClickBench Q32 | 65% longer | 5% | The small pieces of partitions in `89c9abde`. Being fixed. Whether that's all of it on 32 cores is open |
+  | ClickBench Q32 | 65% longer | 5% | The small pieces of partitions in `41163dcf`. Being fixed. Whether that's all of it on 32 cores is open |
   | ClickBench Q5 and Q16 | 11, 14% | 4 to 6% | The same |
   | TPC-DS Q72 | 29% | 3% at scale factor 10 | Not known. It needs a comparison on 32 cores |
   | TPC-DS Q11 | 16% | 8% at scale factor 10 | Several small steps |
@@ -50,11 +50,11 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 1. **The whole suite** passed on 2026-12-30, with 1,151 tests, after options for files and joins with a subquery about the other table. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
-4. **One more long run of all random tests** is done, on `34ac527c`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
-5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `498fd9c4` (constants in registers), `426fc2cc` (casting text to decimals) and `903423c6` (conditions with text functions over several tables).
+4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
+5. **Rename `Text` to `Bytes`,** the 16 bytes for a string, a list or JSON. That touches nearly everything, so nothing else should run meanwhile. The tests for three older fixes are a part of step 4 now: `0996ebf5` (constants in registers), `72664cac` (casting text to decimals) and `d940a126` (conditions with text functions over several tables).
 6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. These points are left for it:
    - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
-   - Does counting the reader's memory cost speed? Compare with `45a22871`, mainly for texts, many columns, very short queries, zstd and lists.
+   - Does counting the reader's memory cost speed? Compare with `427fb42f`, mainly for texts, many columns, very short queries, zstd and lists.
    - Did joins or `CASE` get slower because of step 2?
    - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
 7. **SQLStorm** with 1,000 random queries is done, on 2026-12-30. No result was wrong, and we're about 3.7 times as fast as DuckDB on average, though other jobs ran meanwhile. Only we have a result for 53, mostly because DuckDB runs out of memory. In 23, only DuckDB has one. It found a query that sometimes hangs, because groups before and after a join used the same hashes, and joins `ON x IN (SELECT ...)` about the other table, which needed far too much memory. Both are fixed. What's left is in the [small fixes](workdocs/small-fixes.md).
@@ -90,7 +90,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Count the rows of each side before a join, if only the groups by its key are needed: `SELECT k, count(*) FROM q JOIN q AS r USING (k) GROUP BY k` with 9 different keys has 44 billion pairs. It took over 60 s, and 0.07 in DuckDB. The same goes for sums.
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
-    - [Spill to disk](workdocs/spilling.md) behind a flag: groups first, then compression, sorts and joins. Groups are written, and take 1.2 s for 30M of them with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. But `grouping_sets::many_groups` hangs with them, so they aren't in `main` yet: `784388b0`. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+    - [Spill to disk](workdocs/spilling.md) behind a flag: groups first, then compression, sorts and joins. Groups are written, and take 1.2 s for 30M of them with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. But `grouping_sets::many_groups` hangs with them, so they aren't in `main` yet: `461373cc`. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
@@ -104,7 +104,9 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 - On the M4: why sorting data that's already in order [got slower](benchmarks-m4.md#in-short), the groups that [weren't measured on 2026-12-30](benchmarks-m4.md#what-was-measured), and the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
 
-**Parked commits,** which nobody may abandon: `6e4ed402` (reading stored results in batches, for step 8), `54e91c44` (moving conditions into queries that are used several times), and `58fa53db` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
+**The history was rewritten on 2026-12-30,** because three papers had to be removed. So all commits from before have other IDs now. `local/rewrite-20261230/ids.tsv` has the old and the new ones, and there is a backup on the remote machine.
+
+**Parked commits,** which nobody may abandon: `b74b4d57` (reading stored results in batches, for step 8), `60f8744c` (moving conditions into queries that are used several times), and `5f3a4afd` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

@@ -5,7 +5,7 @@ How fast we are on a MacBook Air, compared with DuckDB and DataFusion. The ones 
 | | |
 |---|---|
 | **Measured on** | 2026-12-30, all engines in the same run |
-| **Our version** | [`89c9abde`](https://github.com/cube2222/sql-asm-compiler/commit/89c9abde). That's the same version as in the [large benchmark](benchmarks-large.md) |
+| **Our version** | [`41163dcf`](https://github.com/cube2222/asmsql/commit/41163dcf). That's the same version as in the [large benchmark](benchmarks-large.md) |
 | **DuckDB** | 2.0.1 (`8d78114e90`), compiled for the M4 with `scripts/duckdb.sh` |
 | **DataFusion** | 56.0.0, compiled for the M4 with `target-cpu=native` |
 | **Compilers** | Rust 1.101.0 for DataFusion and ours, Apple clang 21.0.0 for DuckDB |
@@ -45,7 +45,7 @@ The first four are standard benchmarks. Added up over all of their queries, and 
 
 - **DataFusion's time for the Join Order Benchmark** mostly comes from the variants of Q16 and Q17, which take several seconds each.
 - **Window functions** are 6.1x without the two with frames of about 1,000 rows.
-- **Compared with 2026-12-28,** when `4404e9b7` was measured, hardly anything changed: on average, our queries take 2.6% longer, and those of the other two 1%. Q18 of ClickBench now takes 3.8 instead of 22 ms, because it stops as soon as it has enough groups.
+- **Compared with 2026-12-28,** when `7009a9d0` was measured, hardly anything changed: on average, our queries take 2.6% longer, and those of the other two 1%. Q18 of ClickBench now takes 3.8 instead of 22 ms, because it stops as soon as it has enough groups.
 - **Two sorting queries over data that's already in order got slower:** `sorted` takes 22.5 instead of 13.3 ms, and `reversed` 29.6 instead of 16.2. If they run again, some runs are as fast as before, but most aren't. On 2026-12-28, all were fast. We don't know why yet, and haven't compared both versions in turns.
 - **DataFusion can't read values within JSON,** so those are only compared with DuckDB.
 

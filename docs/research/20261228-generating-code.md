@@ -29,7 +29,7 @@ What papers say about compiling queries, what we measured, and what we tried and
 
 ## The shape of loops
 
-On the M4, on 2026-12-23, with queries written by hand before there was a compiler. (`jj file show -r 45a22871 poc/README.md`)
+On the M4, on 2026-12-23, with queries written by hand before there was a compiler. (`jj file show -r 427fb42f poc/README.md`)
 
 - **Rows per step hardly matter.** 4, 8 and 16 were within 3% with two sums. With five, 16 was 5% slower, because it ran out of registers.
 - **The size of a batch hardly matters either.** Between 256 and 4,096 rows, it was about 5%. With 16,384, it was up to 9% slower than the best.

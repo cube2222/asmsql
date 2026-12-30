@@ -64,7 +64,7 @@ The same query, best of 6 to 10 runs in ms on a quiet Graviton5 with 4 cores, wi
 
 - **It only helps with very large results,** by 24 to 27% for the two queries with 8.6M groups and 5 columns. Everything else is as fast or up to 2% slower, and texts are 4% slower.
 - **So it isn't in the engine.** Kuba's condition was a proper improvement. It could be limited to results of about 200 MB and more, but that would be a second form of tables for a rare case.
-- **The code is in the commit `6e4ed402`,** which nobody may abandon. It passed the tests for sets, subqueries, TPC-DS, windows and random joins. It still goes over all rows once to find the smallest and largest values.
+- **The code is in the commit `b74b4d57`,** which nobody may abandon. It passed the tests for sets, subqueries, TPC-DS, windows and random joins. It still goes over all rows once to find the smallest and largest values.
 
 ## The two experiments
 

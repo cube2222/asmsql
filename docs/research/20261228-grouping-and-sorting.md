@@ -37,7 +37,7 @@ On the M4, on 2026-12-23:
 
 ### Larger tables if all groups fit
 
-**Tried on 2026-12-27 and dropped.** The commit is parked as `58fa53db`, and the results are in `local/experiments/groups`.
+**Tried on 2026-12-27 and dropped.** The commit is parked as `5f3a4afd`, and the results are in `local/experiments/groups`.
 
 **The problem:** a thread's table has at most 1 MB. With slightly more groups than fit, it's filled and emptied hundreds of times. A table for all groups is much faster then, although it's larger than the cache. With 10M rows and evenly spread keys:
 

@@ -5,7 +5,7 @@ How fast we are on a machine with 32 cores, compared with DuckDB, DataFusion and
 | | |
 |---|---|
 | **Measured on** | 2026-12-29. The other engines on 2026-12-28, on the same machine. A sample of 17 queries still took the same time in them, within 0.5% on average |
-| **Our version** | [`89c9abde`](https://github.com/cube2222/sql-asm-compiler/commit/89c9abde) |
+| **Our version** | [`41163dcf`](https://github.com/cube2222/asmsql/commit/41163dcf) |
 | **DuckDB** | 2.0.1 (`8d78114e90`), compiled for this CPU |
 | **DataFusion** | 56.0.0, compiled for this CPU |
 | **ClickHouse** | 27.1.1.2591, as `clickhouse-local`. It's the official program for ARM64, so it isn't compiled for this CPU |
@@ -34,9 +34,9 @@ The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren
   - **TPC-H Q5 in ClickHouse.** With Parquet files, it doesn't know enough about the columns to find a good order for the joins. In its own tables, it does: with statistics, [the same query took 2.7 s instead of 3,904](https://clickhouse.com/blog/clickhouse-fast-joins), as ClickHouse measured itself at the same scale factor.
   - **TPC-DS Q72 in DataFusion,** which is an [open issue](https://github.com/apache/datafusion/issues/17494). One of its joins makes billions of pairs, of which few are left.
 
-**Compared with the run on 2026-12-28,** with `9329babc`:
+**Compared with the run on 2026-12-28,** with `13832b0b`:
 
-| | `9329babc` | `89c9abde` |
+| | `13832b0b` | `41163dcf` |
 |---|---|---|
 | TPC-H, Q1 | error, decimals only had 64 bits | 242 |
 | TPC-H, Q21 | longer than 120 s | 672 |
@@ -47,7 +47,7 @@ The results for TPC-H and TPC-DS are derived from these two benchmarks, and aren
 
 **But some queries got slower,** which we measured again with both versions in turns:
 
-| | `9329babc` | `89c9abde` | |
+| | `13832b0b` | `41163dcf` | |
 |---|---|---|---|
 | ClickBench, Q32 | 43 | 71 | 65% longer |
 | TPC-DS, Q72 | 376 | 483 | 29% |

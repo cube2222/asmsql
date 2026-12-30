@@ -66,7 +66,7 @@ So `sqlasm` makes room for 16,384 files at its start, which takes 8 µs. Connect
 
 | Files | 1 | 10 | 100 | 1,000 |
 |---|---|---|---|---|
-| Before, `89c9abde` | 1.9 | 2.4 | 11.5 | 98 |
+| Before, `41163dcf` | 1.9 | 2.4 | 11.5 | 98 |
 | Now | 1.8 | 2.0 | 3.2 | 14 |
 
 - **All threads open, read and parse files,** each of them one after the other. Before, every step of every file went to another thread and back, and only two threads parsed.

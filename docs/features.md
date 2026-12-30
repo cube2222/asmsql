@@ -12,7 +12,7 @@ Cy        8.99
 
 This page is about what works, and [what doesn't](#what-doesnt-work), as of 2026-12-30.
 
-<!-- For agents: only update this page when you're asked to. Then go through the commits since 8eebc66b, try what changed, and set the new date and commit. -->
+<!-- For agents: only update this page when you're asked to. Then go through the commits since 6fa577aa, try what changed, and set the new date and commit. -->
 
 ## Files
 

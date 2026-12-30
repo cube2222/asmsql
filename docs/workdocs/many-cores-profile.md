@@ -1,6 +1,6 @@
 # Where the CPU time goes with 16 and with 32 cores
 
-For d672fd5f on the m9g.8xlarge, on 2026-12-29. The first part is from `PERF=1 scripts/scaling.py`. The second has the slowest generated kernels with 32 cores as instructions, with their share of the time in that kernel. The processor usually puts the time for a slow instruction on the next one, or a few later. Delete this file once it's not needed anymore.
+For 86e0cd31 on the m9g.8xlarge, on 2026-12-29. The first part is from `PERF=1 scripts/scaling.py`. The second has the slowest generated kernels with 32 cores as instructions, with their share of the time in that kernel. The processor usually puts the time for a slow instruction on the next one, or a few later. Delete this file once it's not needed anymore.
 
 ## By function
 
@@ -724,7 +724,7 @@ CPU time in ms, by how much it grows
 
 ## Counters on 32 cores (2026-12-29)
 
-ClickBench 5 with `89c9abde`, from `perf stat -r 10` on the m9g.8xlarge, measured by Kuba's other session. The L2 misses and the cycles that wait are averages of two runs.
+ClickBench 5 with `41163dcf`, from `perf stat -r 10` on the m9g.8xlarge, measured by Kuba's other session. The L2 misses and the cycles that wait are averages of two runs.
 
 | | 16 cores | 32 cores |
 |---|---|---|
@@ -739,6 +739,6 @@ ClickBench 5 with `89c9abde`, from `perf stat -r 10` on the m9g.8xlarge, measure
 - **The work is the same, but each access to memory takes longer:** about 6 cycles of waiting for each L2 miss with 16 cores, and 18 with 32.
 - **It isn't the TLB, and not the size of pages.** Nearly all of the memory is in pages of 2 MB already.
 - **87M misses are 5.6 GB, or 56 bytes for each of the 100M rows,** although a user id has 8. So what should help is moving less data: smaller rows in partitions, such as leaving out the bits of the hash that the partition already says, writing whole cache lines without reading them first, and fewer passes.
-- **Taking less memory for groups** (`89c9abde`) made Q5 and Q16 9% faster with 32 cores, with half of the system time. From 16 to 32 cores, they only get 1.15 and 1.20 times as fast, instead of 1.10 and 1.15.
+- **Taking less memory for groups** (`41163dcf`) made Q5 and Q16 9% faster with 32 cores, with half of the system time. From 16 to 32 cores, they only get 1.15 and 1.20 times as fast, instead of 1.10 and 1.15.
 
 **A second reason: opening the files.** The process takes 78.5 ms, but the query itself 56. For Q18, it's 26 and 7.7 ms. The rest is mostly opening 100 Parquet files, which takes 18 ms on 8 cores as well (`EXPLAIN` with 1, 10 and 100 files: 2.5, 4.0 and 21.0 ms), with only about 7 ms of CPU time. So it mostly waits. That's a quarter of Q5, and more cores don't help.

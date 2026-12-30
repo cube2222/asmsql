@@ -1,5 +1,5 @@
 # m9g.8xlarge (Graviton5, 32 cores, 128 GB), Ubuntu 26.04
-# sqlasm 89c9abde, compiled for this CPU, measured on 2026-12-29
+# sqlasm 41163dcf, compiled for this CPU, measured on 2026-12-29
 # DuckDB 2.0.1 (8d78114e90) and DataFusion 56.0.0, compiled for this CPU, and ClickHouse 27.1.1.2591, the official program, measured on 2026-12-28
 # benchmark and size, cores, query, engine, best ms, median ms, runs, error
 clickbench 100 files	32	q1	duckdb	10.000	10.000	9	

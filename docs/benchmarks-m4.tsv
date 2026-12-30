@@ -1,5 +1,5 @@
 # measured on 2026-12-30, MacBook Air M4 (Mac16,12), 16 GB, macOS 27.0.1
-# sqlasm 89c9abde
+# sqlasm 41163dcf
 # DuckDB 2.0.1 (8d78114e90), compiled for the M4
 # DataFusion 56.0.0, compiled for the M4
 # milliseconds; empty if the engine cannot run the query

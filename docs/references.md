@@ -137,6 +137,16 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [`reqsign`](https://docs.rs/reqsign-aws-v4/4.0.0) (version 4.0.0, parts of the source). Finds AWS credentials and signs requests, with an HTTP client that we provide. Doesn't know `aws login` yet.
 - [`aws-config`](https://docs.rs/aws-config/1.15.0) (version 1.15.0, parts of the source). The AWS SDK's way to find credentials. Has more than twice as many dependencies as `reqsign`, so we didn't use it.
 
+## Extensions
+
+- [AnyBlox: A Framework for Self-Decoding Datasets](https://www.vldb.org/pvldb/vol18/p4017-gienieczko.pdf) (Gienieczko et al., 2025, parts). Decoders in WebAssembly that come with the data. What a boundary costs: another process, WebAssembly, or none.
+- [User-Defined Operators](https://www.vldb.org/pvldb/vol15/p1119-sichert.pdf) (Sichert and Neumann, 2022, parts). C++ that Umbra inlines into its generated code. The closest to what we want, but compiling takes 180 ms.
+- [Anarchy in the Database](https://www.vldb.org/pvldb/vol18/p1962-kim.pdf) (Kim et al., 2025, abstract). A survey of extensions in six systems. One in six of PostgreSQL's doesn't work together with another one.
+- [Extending Caddy](https://caddyserver.com/docs/extending-caddy) and [`xcaddy`](https://github.com/caddyserver/xcaddy), by an agent. Plugins that are compiled in, and a tool for custom builds.
+- DuckDB on [versions of extensions](https://duckdb.org/docs/2.0/extensions/versioning_of_extensions.html), and its [template for Rust](https://github.com/duckdb/extension-template-rs), by an agent. Shared libraries for exactly one version.
+- [`datafusion-ffi`](https://github.com/apache/datafusion/blob/main/datafusion/ffi/README.md), by an agent. Shared libraries in Rust, for the same major version.
+- PostgreSQL on [extensions and its JIT](https://www.postgresql.org/docs/18/jit-extensibility.html), from a search. Functions come with bitcode that can be inlined.
+
 ## Memory and safety
 
 - [mimalloc's options](https://github.com/microsoft/mimalloc/blob/v3.7.3/src/util/options.c) (version 3.7.3, parts). What it can be told about keeping memory and large pages. None of it made our first queries faster.

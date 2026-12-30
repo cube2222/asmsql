@@ -16,9 +16,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** `union_by_name` and options for `read_csv` and the like, then [opening many files](workdocs/more-files.md) faster (step 12), SQLStorm (step 7), generated code for [JSON](workdocs/json-arrays.md), and [spilling to disk](workdocs/spilling.md) (step 13). The main agent looks for what made some groupings slower on 32 cores since 2026-12-28.
+**Running now:** `union_by_name` and options for `read_csv` and the like, then [opening many files](workdocs/more-files.md) faster (step 12), SQLStorm (step 7), generated code for [JSON](workdocs/json-arrays.md), and [spilling to disk](workdocs/spilling.md) (step 13). After SQLStorm, its agent goes on with the [gaps around queries](workdocs/query-gaps.md) (step 10).
 
-**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
+**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `89c9abde` was on 2026-12-29, and nothing fails anymore.
 
 - **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
 - **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and everything that's calculated from them have up to 38 digits now.
@@ -34,11 +34,20 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Small pages aren't the reason: on this machine, 474 of 477 MB of a grouping are in pages of 2 MB already. Since `89c9abde`, groups take much less memory, which makes both 9% faster. What's left is in step 13 |
   | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | If joins formed a cycle, a key was left out and only compared at the end. Fixed |
   | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so several threads share a row group now. On 8 cores, it takes half the time |
+- **Slower than on 2026-12-28, on 32 cores,** with `89c9abde` instead of `9329babc`. What versions in between showed on 8 cores, on 2026-12-30:
+
+  | | On 32 cores | On 8 cores | Why |
+  |---|---|---|---|
+  | ClickBench Q32 | 65% longer | 5% | The small pieces of partitions in `89c9abde`. Being fixed. Whether that's all of it on 32 cores is open |
+  | ClickBench Q5 and Q16 | 11, 14% | 4 to 6% | The same |
+  | TPC-DS Q72 | 29% | 3% at scale factor 10 | Not known. It needs a comparison on 32 cores |
+  | TPC-DS Q11 | 16% | 8% at scale factor 10 | Several small steps |
+  | Join Order Benchmark | 7% | 3% | Several steps of about 1%, of which the largest came with the page index or `MAP`. Not the Bloom filters |
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-30, with 1,127 tests, for queries over many files. One of them still expected the old behavior for files that differ, and was changed. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-30, with 1,128 tests, for the fix of wrong texts with `GROUPING SETS`. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `34ac527c`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -60,12 +69,13 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
     - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
     - JSON is done: `unnest` for arrays, paths with wildcards and conditions, making and changing JSON, whole rows, `ARRAY(SELECT ...)`, and what people from PostgreSQL write, such as `jsonb_to_recordset`, `jsonb_set` and `@>`. Left are `json_structure` and `json_tree`. Changing values and conditions in paths are plain Rust so far, and their kernels wait for step 13, like reading each array [only once](workdocs/json-arrays.md).
+    - **A second round,** which comes before step 13: `SUMMARIZE`, `max(x, 3)`, `LIKE ANY`, `WITHIN GROUP` and the like, rare aggregates, `median` and `count(DISTINCT x)` over sliding frames, and temporary tables within one call. The list is in [gaps around queries](workdocs/query-gaps.md). (Kuba, 2026-12-30)
 11. **The missing types** are done: unsigned and small integers, large decimals, `STRUCT`, `MAP`, and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. (Kuba) Left are lists of large decimals, sums of lists beyond 64 bits, and rare ones.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. So do 233 more from other areas, also with names from other databases, such as `nvl` and `dateadd`. Being done: SQLStorm with 1,000 random queries (step 7).
 12. **Files in and out:**
     - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
-    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Queries over many files start with the first ones, so a `LIMIT` over 10,000 files on S3 takes 64 ms instead of 963. Being built: `union_by_name` for files with different columns. (Kuba)
+    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Queries over many files start with the first ones, so a `LIMIT` over 10,000 files on S3 takes 64 ms instead of 963. Being built: `union_by_name` for files with different columns, and options for `read_csv` and the like. Then files from `https://`, which can share most of the code with S3. (Kuba)
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - Reading each array in JSON only once is done for `unnest` and everything that becomes one: three fields of each item take 100 ms instead of 150, and 552 in DuckDB. Being built: [generated code](workdocs/json-arrays.md) for conditions in paths and for changing values, which are plain Rust so far. (Kuba agrees that this can wait until here.)
@@ -78,6 +88,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - gzip as a kernel, and with several threads for one large file. Decompressing is about 70% of the CPU time for CSV files with gzip.
     - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
     - Count the rows of each side before a join, if only the groups by its key are needed: `SELECT k, count(*) FROM q JOIN q AS r USING (k) GROUP BY k` with 9 different keys has 44 billion pairs. It took over 60 s, and 0.07 in DuckDB. The same goes for sums.
+    - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
     - [Spill to disk](workdocs/spilling.md) behind a flag: groups first, then compression, sorts and joins. Being built. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 

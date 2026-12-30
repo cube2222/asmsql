@@ -97,6 +97,10 @@ fn tables_are_only_grouped_for_many_rows() {
     assert_eq!(is_grouped("JOIN more ON more.x = a.x WHERE more.k % 7 = 9"), (false, 2));
     assert_eq!(is_grouped("JOIN few ON few.k = a.k"), (false, 1));
     assert_eq!(is_grouped("WHERE a.k IN (SELECT k FROM few)"), (false, 1));
+
+    // Joins promise no order for texts, so tables with these can be grouped as well.
+    let (parts, _) = parts(&engine, "SELECT a.k, string_agg(DISTINCT b.x % 7, ',') FROM more AS a JOIN many AS b ON a.k % 10 = b.k % 10 GROUP BY a.k");
+    assert!(parts[0].contains("many → group by 2"), "{parts:?}");
 }
 
 /// In a chain of outer joins, each table is only needed as far as the one before it has matches there. Otherwise, all four million rows would be stored.

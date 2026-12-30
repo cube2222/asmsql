@@ -151,7 +151,8 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         {
             self.table.check_place(function)?;
             let aggregates = aggregates(expr, function, &mut self.table)?;
-            let columns: Vec<Expr> = aggregates.parts.iter().map(|aggregate| self.aggregate(aggregate.clone())).collect();
+            let has_joins = self.table.has_joins();
+            let columns: Vec<Expr> = aggregates.parts.iter().cloned().map(|aggregate| self.aggregate(if has_joins { aggregate.of_join() } else { aggregate })).collect();
             return Ok(Some(aggregates.value(columns.into_iter())));
         }
         if let ast::Expr::Function(function) = expr
@@ -1717,5 +1718,5 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
             }
         }
     }
-    Ok((texts.map(|text| TextOfRows { text, separator: separator.clone(), is_distinct, order: order.clone() }).collect(), result))
+    Ok((texts.map(|text| TextOfRows { text, separator: separator.clone(), is_distinct, order: order.clone(), is_of_join: false }).collect(), result))
 }

@@ -81,6 +81,8 @@ pub struct TextOfRows {
     pub is_distinct: bool,
     /// Where that doesn't decide, they come in the order of the table. If each text only counts once, all of these are the same for the same text.
     pub order: Vec<SortKey>,
+    /// Whether the query joins several tables for it. Then there's no such order, and any other will do.
+    pub is_of_join: bool,
 }
 
 /// The value itself, if a text is what `array_agg` collects for one. Then it never has to be made on its own.
@@ -205,6 +207,11 @@ impl Aggregate {
             Aggregate::Distinct(aggregate) => aggregate.ranked().map(|(of, rank, _)| (of, rank, true)),
             _ => None,
         }
+    }
+
+    /// The same for the rows of a join, see [`TextOfRows::is_of_join`].
+    pub fn of_join(self) -> Aggregate {
+        if let Aggregate::Concat(of) = self { Aggregate::Concat(Box::new(TextOfRows { is_of_join: true, ..*of })) } else { self }
     }
 
     /// The same without anything that's only approximate.

@@ -92,6 +92,8 @@ pub struct KeyCount {
 pub(super) struct Before {
     plan: Plan,
     outputs: Vec<usize>,
+    /// What its joins found out, so that they don't have to do that again.
+    pairs: Option<ManyPairs>,
 }
 
 impl Before {
@@ -123,11 +125,11 @@ impl Planner<'_> {
         let groups = self.add(Query::new(groups, names));
         debug_assert!(self.states.iter().filter(|state| state.groups_for.is_some()).count() < 200, "grouping tables doesn't come to an end: {}", self.describe(&plan));
         debug_assert!(plan.queries().contains(&groups), "it reads the one that comes next");
-        let query = &mut self.program.queries[number];
-        let before = Before { plan: std::mem::replace(&mut query.plan, plan), outputs: query.outputs.clone() };
+        let (query, state) = (&mut self.program.queries[number], &mut self.states[number]);
+        let before = Before { plan: std::mem::replace(&mut query.plan, plan), outputs: query.outputs.clone(), pairs: state.pairs.take() };
+        state.connections = None;
         (self.states[groups].groups_for, self.states[groups].most) = (Some((number, before.clone(), tables)), most);
         let state = &mut self.states[number];
-        (state.connections, state.pairs) = (None, None);
         // If there's one already, that has none of the groups.
         state.before_groups.get_or_insert(before);
         self.note(|planner| format!("query {groups} groups some tables of query {number} before they are joined: {}", planner.describe(&planner.program.queries[number].plan)));
@@ -176,13 +178,15 @@ impl Planner<'_> {
                 continue;
             }
             let copied: BTreeSet<usize> = own.iter().copied().filter(|table| sizes.copied.contains(table)).collect();
-            let (rows, all_rows) = (sizes.joined(&copied, &sizes.rows, &BTreeSet::new()), sizes.joined(&copied, &sizes.all_rows, &BTreeSet::new()));
+            let rows = sizes.joined(&copied, &sizes.rows, &BTreeSet::new());
+            // For tables that were stored, it's certain by now how many rows are left.
+            let most_rows = if state.pairs.is_some() { rows } else { sizes.joined(&copied, &sizes.all_rows, &BTreeSet::new()) };
             let values: Vec<Values> = grouped.keys().iter().map(|key| Values::of(key, &known, &sizes, &numbering)).collect();
             let saved = |groups: f64, far_better: f64| pairs * (1.0 - groups.min(rows) / rows) * PAIR - far_better * (rows * ROW + PART as f64);
             let certain = saved(values.iter().map(|values| values.most).product(), FAR_BETTER);
             // Keys can belong together, such as an order and its customer. So there may only be as many groups as one of them has values.
             let by_guess = saved(values.iter().map(|values| values.likely).fold(1.0, f64::max), FAR_BETTER_BY_GUESS);
-            let most = (is_adaptive && certain <= 0.0).then_some((all_rows / ROWS_PER_GROUP) as usize + 1);
+            let most = (is_adaptive && certain <= 0.0).then_some((most_rows / ROWS_PER_GROUP) as usize + 1);
             all.push((certain.max(by_guess), most, own, grouped));
         }
         let (_, most, tables, grouped) = match self.options.grouping {
@@ -233,11 +237,11 @@ impl Planner<'_> {
 
     /// If a query has too many groups: its tables are joined with the others as before, and something else may be grouped.
     pub(super) fn join_as_before(&mut self, groups: usize) {
-        let (number, Before { plan, outputs }, tables) = self.states[groups].groups_for.take().expect("it's about groups");
-        let query = &mut self.program.queries[number];
+        let (number, Before { plan, outputs, pairs }, tables) = self.states[groups].groups_for.take().expect("it's about groups");
+        let (query, state) = (&mut self.program.queries[number], &mut self.states[number]);
         (query.plan, query.outputs) = (plan, outputs);
-        self.states[number].connections = None;
-        self.states[number].failed_groups.push(tables);
+        (state.connections, state.pairs) = (None, pairs);
+        state.failed_groups.push(tables);
     }
 
     /// Whether a query, or one that groups tables for it, can also run without groups like these.
@@ -249,7 +253,7 @@ impl Planner<'_> {
     /// If a value failed in a query with groups like these, or in the groups themselves: goes back to how the query was before. Returns whether that's possible.
     pub(super) fn join_without_groups(&mut self, number: usize) -> bool {
         let Some(number) = self.with_groups(number) else { return false };
-        let Before { plan, outputs } = self.states[number].before_groups.take().expect("it's there");
+        let Before { plan, outputs, .. } = self.states[number].before_groups.take().expect("it's there");
         let query = &mut self.program.queries[number];
         (query.plan, query.outputs) = (plan, outputs);
         (self.states[number].connections, self.states[number].has_failed_groups) = (None, true);
@@ -305,10 +309,13 @@ impl Plan {
 
 impl Aggregate {
     /// Whether the order of the rows can decide about the result. For texts that each count once, that's where they first come, or which one is first if their own order says that they
-    /// are the same. Subqueries about a single table promise that, and can be a join here.
+    /// are the same. Subqueries about a single table promise that, and can be a join here, but a join in the query itself doesn't.
     fn depends_on_order(&self) -> bool {
         let is_sorted = |of: &TextOfRows| of.order.iter().any(|key| key.expr == of.text || key.expr == *collected(&of.text).0);
-        matches!(self, Aggregate::Concat(of) if !is_sorted(of)) || self.needs_order_of_table()
+        match self {
+            Aggregate::Concat(of) if of.is_distinct => !of.is_of_join && !is_sorted(of),
+            _ => self.needs_order_of_table(),
+        }
     }
 }
 

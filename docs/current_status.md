@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** intervals as long as in the others, and infinite dates. Threads without work that wait for nothing, which is one reason why short joins got slower. Sorts on disk, then [joins](workdocs/spilling.md), and several threads for one large gzip file (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
+**Running now:** intervals as long as in the others, and infinite dates. Sums of decimals [without second runs](workdocs/small-fixes.md). Sorts on disk, then [joins](workdocs/spilling.md), and several threads for one large gzip file (step 13).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -42,13 +42,13 @@ The machine has 8 cores and 32 GB since 2026-12-28.
   | ClickBench Q5 and Q16 | 11, 14% | 4 to 6% | The same |
   | TPC-DS Q72 | 29% | 1 to 2% at scale factor 10, on one core | Not known. It's not another plan, and not how row groups are handed out |
   | TPC-DS Q11 | 16% | 1 to 2% at scale factor 10, on one core | Not known |
-  | Join Order Benchmark | 7% | 4%, but not in CPU time | Since threads can share a row group (`6481787f`), those with nothing to do wait until the end of each step. That's about 1.3%, and is being fixed. Starting the program takes 0.3 to 0.5 ms longer, because it has grown. For the rest, there's no single cause |
+  | Join Order Benchmark | 7% | 4%, but not in CPU time | Since threads can share a row group (`6481787f`), those with nothing to do waited until the end of each step. That was about 1.4%, and is fixed. Starting the program takes 0.3 to 0.5 ms longer, because it has grown. For the rest, there's no single cause |
 - **To measure the next time that the large machine runs:** Q72 and Q11 at scale factor 100, in turns with `13832b0b`, `76afffce`, `08f2ed4c`, `6481787f`, `e84cca5e`, `41163dcf` and `235fdd31`. These programs are in `local/experiments/large-machine/`, built for Graviton5. If one of them stands out, then `PERF=1 scripts/scaling.py` for that one and the one before.
 - **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-30, with 1,229 tests, after groups on disk. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-30, with 1,243 tests, after gzip as a kernel, smaller blocks on disk, and threads that end when they have nothing to do. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).

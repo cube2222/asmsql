@@ -94,7 +94,6 @@ use broken::catch;
 use chosen::ChosenTable;
 use compiler::{Command, CopyTo, Kind, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use copy::{Copy, Remote, Target};
-use crossbeam_channel::Sender;
 use file_columns::Folders;
 use find::Opened;
 use futures_util::{future::try_join_all, stream};
@@ -345,8 +344,8 @@ enum Morsel {
     /// With their numbers, because they can have any size.
     Memory(usize, Range<usize>),
     Progression(usize, Range<usize>),
-    /// With the end of the queue where parts of it can go, if other threads have nothing to do.
-    Parquet(parquet::Morsel, Arc<Fetched>, Sender<Result<Morsel>>),
+    /// Other threads can get parts of it, so they share its data.
+    Parquet(parquet::Morsel, Arc<Fetched>),
     Lines(lines::Morsel, Fetched),
 }
 
@@ -805,7 +804,7 @@ impl Engine {
                 // A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
                 skipping = Skipping::new(table, scan, part == Part::Sample || chosen.is_some(), self.options.skip);
                 let morsels = table.narrowed(morsels, scan, skipping.clone(), stop);
-                let fetch = schedule::fetch_all(morsels, |morsel, data, sender| Morsel::Parquet(morsel, Arc::new(data), sender), sender, budget, pool, stop.clone());
+                let fetch = schedule::fetch_all(morsels, |morsel, data| Morsel::Parquet(morsel, Arc::new(data)), sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
             Table::Lines(table) => {
@@ -838,7 +837,7 @@ impl Engine {
                     streams = Some((streamed, AtomicUsize::new(0), ahead, budget.clone()));
                     of_streams = Some(sender.clone());
                 }
-                let fetch = schedule::fetch_all(stream::iter(morsels), |morsel, data, _| Morsel::Lines(morsel, data), sender, budget, self.read_buffers.clone(), stop.clone());
+                let fetch = schedule::fetch_all(stream::iter(morsels), |morsel, data| Morsel::Lines(morsel, data), sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
             Table::Progression(table) => {
@@ -850,11 +849,11 @@ impl Engine {
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Growing(_) => unreachable!("only what they are made of is read here"),
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default(), ReadMemory::new(memory)));
-        let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel, helpers: &Helpers| match (table, morsel) {
+        let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel, helpers: &Helpers, give: &dyn Fn(Morsel)| match (table, morsel) {
             (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, kernels, sink, stop),
             (Table::Progression(table), Morsel::Progression(number, rows)) => table.run((number, rows), kernels, sink, stop),
-            (Table::Parquet(table), Morsel::Parquet(morsel, data, sender)) => {
-                let give = |morsel| sender.send(Ok(Morsel::Parquet(morsel, data.clone(), sender.clone()))).expect("this thread also takes from the queue");
+            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => {
+                let give = |morsel| give(Morsel::Parquet(morsel, data.clone()));
                 let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given: &given };
                 let reading = Reading { chosen, skipping: &skipping, columns: kernels, casts, stop };
                 table.run(morsel, &data, &reading, &mut buffers.parquet, memory, sink, &sharing)

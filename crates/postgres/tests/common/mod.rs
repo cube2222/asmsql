@@ -1,0 +1,234 @@
+//! Servers of our own, and somebody in between who counts how often we wait for them.
+
+#![allow(dead_code)]
+
+use postgres::{Connection, Environment, Query, Settings};
+use std::{
+    fs,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}},
+    time::{Duration, Instant},
+};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpStream, UnixStream}, sync::mpsc, time::{sleep, sleep_until}};
+
+/// The same PostgreSQL that other tests compare with.
+fn tools() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/tools/postgres/root/usr/lib")
+}
+
+fn tool(name: &str) -> Command {
+    let mut command = Command::new(tools().join("postgresql/18/bin").join(name));
+    command.env("LD_LIBRARY_PATH", tools().join("aarch64-linux-gnu")).stdin(Stdio::null());
+    command
+}
+
+/// A server with a folder and a port of its own. It ends together with the tests, whichever way they end.
+pub struct Server {
+    pub folder: PathBuf,
+    pub port: u16,
+    /// Waits until nobody can write to it anymore, and then stops the server and removes the folder.
+    _guard: Child,
+}
+
+/// Everybody has this password.
+pub const PASSWORD: &str = "p@ss:w/ord";
+/// The same in a URL.
+pub const ENCODED: &str = "p%40ss%3Aw%2ford";
+
+/// The name of a user says how they log in.
+const LOGINS: &str = "
+local all trusted trust
+local all all scram-sha-256
+host all trusted 127.0.0.1/32 trust
+host all scram 127.0.0.1/32 scram-sha-256
+host all md5 127.0.0.1/32 md5
+host all plain 127.0.0.1/32 password
+hostssl all encrypted 127.0.0.1/32 scram-sha-256
+hostnossl all open 127.0.0.1/32 scram-sha-256
+host all all 127.0.0.1/32 reject
+";
+
+impl Server {
+    /// `None` if PostgreSQL isn't there. `options` are more lines for its settings, and `prepare` can put files into its folder.
+    pub fn start(options: &str, prepare: impl FnOnce(&Path)) -> Option<Server> {
+        if !tools().exists() {
+            eprintln!("Left out, because there's no PostgreSQL in local/tools/postgres");
+            return None;
+        }
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        // The path of a socket can't have more than 107 bytes.
+        let folder = std::env::temp_dir().join(format!("pg-{}-{}", std::process::id(), COUNT.fetch_add(1, SeqCst)));
+        _ = fs::remove_dir_all(&folder);
+        let output = tool("initdb").args(["--no-sync", "-A", "trust", "-U", "trusted", "-E", "UTF8", "--locale=C", "-D"]).arg(&folder).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        fs::write(folder.join("pg_hba.conf"), LOGINS).unwrap();
+        prepare(&folder);
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let usual = format!("\nlisten_addresses = '127.0.0.1'\nport = {port}\nunix_socket_directories = '{}'\nfsync = off\nshared_buffers = 32MB\nmax_connections = 60\n{options}\n", folder.display());
+        let config = folder.join("postgresql.conf");
+        fs::write(&config, fs::read_to_string(&config).unwrap() + &usual).unwrap();
+
+        let mut shell = Command::new("sh");
+        shell.args(["-c", "\"$0\" -D \"$1\" > \"$1/log\" 2>&1 < /dev/null & read _; kill -QUIT $!; wait $!; rm -rf \"$1\""]).arg(tools().join("postgresql/18/bin/postgres")).arg(&folder);
+        let guard = shell.env("LD_LIBRARY_PATH", tools().join("aarch64-linux-gnu")).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let server = Server { folder, port, _guard: guard };
+        server.create_users();
+        Some(server)
+    }
+
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.folder.join("log")).unwrap_or_default()
+    }
+
+    fn create_users(&self) {
+        let user = |name: &str| format!("CREATE USER {name} PASSWORD '{PASSWORD}'");
+        let users = ["scram", "plain", "encrypted", "open"].map(user);
+        let sql = [&users[..], &["SET password_encryption = 'md5'".into(), user("md5")]].concat().join("; ");
+        let start = Instant::now();
+        loop {
+            let mut psql = tool("psql");
+            let output = psql.args(["-X", "-v", "ON_ERROR_STOP=1", "-U", "trusted", "-d", "postgres", "-p", &self.port.to_string(), "-c", &sql, "-h"]).arg(&self.folder).output().unwrap();
+            if output.status.success() {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{}\n{}", String::from_utf8_lossy(&output.stderr), self.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn url(&self, user: &str) -> String {
+        let password = if user == "trusted" { String::new() } else { format!(":{ENCODED}") };
+        format!("postgres://{user}{password}@127.0.0.1:{}/postgres", self.port)
+    }
+
+    /// Without the network.
+    pub fn local_url(&self, user: &str) -> String {
+        let password = if user == "trusted" { String::new() } else { format!(":{ENCODED}") };
+        format!("postgres://{user}{password}@/postgres?host={}&port={}", self.folder.display(), self.port)
+    }
+}
+
+/// Settings that only come from the URL.
+pub fn settings(url: &str) -> Settings {
+    let environment = Environment { user: Some("nobody".into()), ..Environment::default() };
+    Settings::new(url, "tests", &environment).unwrap_or_else(|error| panic!("{url}: {error}"))
+}
+
+pub async fn open(url: &str) -> Connection {
+    Connection::open(&settings(url)).await.unwrap_or_else(|error| panic!("{url}: {error}"))
+}
+
+/// The only result of some queries that has columns, as text.
+pub async fn ask(connection: &mut Connection, sql: &str) -> postgres::Result<Vec<Vec<Option<String>>>> {
+    connection.send(&[Query::new(sql).as_text()])?;
+    let tables = connection.tables(100 << 20).await?;
+    let rows = tables.into_iter().flat_map(|table| table.rows);
+    Ok(rows.map(|row| row.into_iter().map(|value| value.map(|value| String::from_utf8(value).unwrap())).collect()).collect())
+}
+
+/// The only value of a result.
+pub async fn value(connection: &mut Connection, sql: &str) -> String {
+    ask(connection, sql).await.unwrap_or_else(|error| panic!("{sql}: {error}")).concat().single()
+}
+
+trait One {
+    fn single(self) -> String;
+}
+
+impl One for Vec<Option<String>> {
+    fn single(mut self) -> String {
+        assert_eq!(self.len(), 1, "{self:?}");
+        self.pop().unwrap().unwrap_or("null".into())
+    }
+}
+
+/// Stands between us and the server. Whatever it gets, it passes on a bit later.
+pub struct Proxy {
+    pub port: u16,
+    pub seen: Arc<Seen>,
+}
+
+#[derive(Default)]
+pub struct Seen {
+    /// How many connections there were.
+    pub connections: AtomicUsize,
+    /// How often we have sent something after the server had sent something, or at the start. So that's how often we had to wait for it, without connecting itself.
+    pub trips: AtomicUsize,
+    /// Whether the last thing on a connection came from the server.
+    has_answered: AtomicBool,
+}
+
+impl Seen {
+    /// Connections and trips since the last time.
+    pub fn take(&self) -> (usize, usize) {
+        (self.connections.swap(0, SeqCst), self.trips.swap(0, SeqCst))
+    }
+}
+
+impl Proxy {
+    /// Only counts right if there's one connection at a time.
+    pub async fn start(port: u16, delay: Duration) -> Proxy {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (own, seen) = (listener.local_addr().unwrap().port(), Arc::new(Seen::default()));
+        let shared = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                [&client, &server].into_iter().for_each(|stream| stream.set_nodelay(true).unwrap());
+                shared.connections.fetch_add(1, SeqCst);
+                shared.has_answered.store(true, SeqCst);
+                let ((from_client, to_client), (from_server, to_server)) = (client.into_split(), server.into_split());
+                let (before, after) = (shared.clone(), shared.clone());
+                pass_on(from_client, to_server, delay, move || _ = before.has_answered.swap(false, SeqCst).then(|| before.trips.fetch_add(1, SeqCst)));
+                pass_on(from_server, to_client, delay, move || after.has_answered.store(true, SeqCst));
+            }
+        });
+        Proxy { port: own, seen }
+    }
+}
+
+/// `seen` is called as soon as something comes.
+fn pass_on(mut from: impl AsyncReadExt + Unpin + Send + 'static, mut to: impl AsyncWriteExt + Unpin + Send + 'static, delay: Duration, seen: impl Fn() + Send + 'static) {
+    let (sender, mut receiver) = mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(1000);
+    tokio::spawn(async move {
+        let mut buffer = vec![0; 64 << 10];
+        while let Ok(count @ 1..) = from.read(&mut buffer).await {
+            seen();
+            if sender.send((tokio::time::Instant::now() + delay, buffer[..count].to_vec())).await.is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((when, bytes)) = receiver.recv().await {
+            sleep_until(when).await;
+            if to.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+        _ = to.shutdown().await;
+    });
+}
+
+/// Waits until something is true, which it has to be soon.
+pub async fn until(what: &str, mut is_true: impl AsyncFnMut() -> bool) {
+    let start = Instant::now();
+    while !is_true().await {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// For servers that aren't real: a message.
+pub fn message(kind: u8, content: &[u8]) -> Vec<u8> {
+    [&[kind][..], &(content.len() as i32 + 4).to_be_bytes(), content].concat()
+}
+
+pub async fn read_some(stream: &mut UnixStream) -> Vec<u8> {
+    let mut buffer = vec![0; 64 << 10];
+    let count = stream.read(&mut buffer).await.unwrap_or(0);
+    buffer.truncate(count);
+    buffer
+}

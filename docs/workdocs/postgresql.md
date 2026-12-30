@@ -1,6 +1,6 @@
 # Reading from PostgreSQL
 
-The first extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md), so nothing can be built before that. What we measured, and where all numbers come from, is in the [notes](../research/20261230-postgresql.md).
+The first extension, for step 14 of the [action plan](../current_status.md). Except for [the protocol](#steps), it needs [the interface](extensions.md). What we measured, and where all numbers come from, is in the [notes](../research/20261230-postgresql.md).
 
 **Goal:** `FROM shop.public.orders` works like a file. It's as fast as the server allows, asks it for as little as possible, and always returns what the same query would return over a copy of the table.
 
@@ -162,7 +162,9 @@ For groups and joins, a source would have to take over a part of a plan, and ret
 
 ## Steps
 
-1. **The protocol:** connecting, logging in, TLS, queries and errors. Tests run against a server that's started for them, and against recorded answers, also broken ones.
+1. **The protocol,** in `crates/postgres`, which knows nothing about the engine. Tests run against servers that they start themselves, and against others that do something wrong.
+   - Done: all settings, logging in, several queries at once, rows as buffers of 256 KB, cancelling, and errors.
+   - Being built: TLS. Then fewer round trips for the second and all later connections.
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
 3. **Conditions, `LIMIT` and `count(*)`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.
 4. **Keys from joins.**
@@ -171,4 +173,4 @@ For groups and joins, a source would have to take over a part of a plan, and ret
 
 ## Choices
 
-They're in the [choices to review](choices-to-review.md#reading-from-postgresql), under "Reading from PostgreSQL". Nothing of it is built yet.
+They're in the [choices to review](choices-to-review.md#reading-from-postgresql), under "Reading from PostgreSQL".

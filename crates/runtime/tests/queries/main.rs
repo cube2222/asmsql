@@ -81,6 +81,7 @@ mod series;
 mod sets;
 mod sketches;
 mod slow_storage;
+mod spilling;
 mod stored;
 mod string_agg;
 mod structs;

@@ -1575,7 +1575,7 @@ fn ordered(random: &mut Random, columns: &[TestColumn], keys: usize) -> RowQuery
 }
 
 /// Runs something for each query and each engine, on several threads. It goes on after a failure, so that all of them are printed.
-fn for_each<Q: Sync>(queries: &[Q], engines: &[(&str, runtime::Engine)], run: impl Fn(usize, &str, &runtime::Engine) + Sync) {
+fn for_each<Q: Sync>(queries: &[Q], engines: &[(&str, InTime)], run: impl Fn(usize, &str, &InTime) + Sync) {
     let (next, wrong) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..6 {
@@ -1602,7 +1602,7 @@ fn without_decimal_limits(duckdb: &str) -> String {
 }
 
 /// Runs queries in several engines, and returns how many failed.
-fn compare(queries: &[Query], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
+fn compare(queries: &[Query], setup: &str, engines: &[(&str, InTime)]) -> usize {
     let theirs: Vec<String> = queries.iter().map(|query| query.duckdb.clone()).collect();
     let (expected, too_large) = (results(setup, &theirs), AtomicUsize::new(0));
     let is_large = |result: &Result<Vec<Row>, String>| result.as_ref().is_err_and(|error| error.contains("a decimal with"));
@@ -1635,7 +1635,7 @@ fn check_too_large(count: AtomicUsize, all: usize) {
 }
 
 /// Returns how many could fail for some row.
-fn compare_ordered(queries: &[RowQuery], setup: &str, engines: &[(&str, runtime::Engine)]) -> usize {
+fn compare_ordered(queries: &[RowQuery], setup: &str, engines: &[(&str, InTime)]) -> usize {
     let expected = expected_in_order(setup, queries);
     let again: Vec<RowQuery> = queries.iter().map(|query| RowQuery { all: without_decimal_limits(&query.all), ..query.clone() }).collect();
     let without_limits = expected_in_order(setup, &again);
@@ -1696,7 +1696,7 @@ fn files() {
         duckdb(&format!("{setup}COPY t TO '{}' (FORMAT parquet, PARQUET_VERSION {version}, ROW_GROUP_SIZE 2048);\n", path.display()));
         let mut engine = engine();
         engine.add("t", engine.open(&[&path]).unwrap());
-        (version, engine)
+        (version, engine.into())
     });
     let failed = compare(&queries, &setup, &engines);
     println!("{} queries over files, {failed} of them failed", queries.len());
@@ -1944,7 +1944,7 @@ fn failures_in_sides_with_limits() {
     let numbers: Vec<i64> = (0..ROWS).collect();
     let texts: Vec<Option<String>> = numbers.iter().map(|k| Some(if k % 1000 < 2 { "none".into() } else { k.to_string() })).collect();
     let mut engines = sorting_engines();
-    engines.push(("filters together", Engine::new(Options { threads: 3, filtering: Filtering::Together, ..Default::default() })));
+    engines.push(("filters together", Engine::new(Options { threads: 3, filtering: Filtering::Together, ..Default::default() }).into()));
     let columns = || vec![("k".to_string(), MemoryColumn::typed(Type::Int32, &numbers)), ("s".to_string(), MemoryColumn::text(&texts))];
     engines.iter_mut().for_each(|(_, engine)| engine.add("t", MemoryTable::new(columns())));
     // The first one fails where `k` is large, and the second one for two of 1,000 rows. The others do the same, but never fail.
@@ -2119,7 +2119,7 @@ fn names_and_positions_of_keys() {
     let directory = Directory::new("expressions-test-names");
     let mut engine = engine();
     engine.add("t", table(&columns));
-    assert_eq!(compare(&queries, &create_table(&columns, &directory.0), &[("default", engine)]), 0);
+    assert_eq!(compare(&queries, &create_table(&columns, &directory.0), &[("default", engine.into())]), 0);
 }
 
 /// `x IN (...)` with a few and with many constants of each type, close together and far apart. Some of them are values of the column.
@@ -2162,11 +2162,11 @@ fn long_lists() {
     let mut engines = [("in memory, together", Filtering::Together), ("in memory, filters first", Filtering::First)].map(|(name, filtering)| {
         let mut engine = Engine::new(Options { threads: 3, filtering, ..Default::default() });
         engine.add("t", table(&columns));
-        (name, engine)
-    }).into_iter().collect::<Vec<_>>();
+        (name, engine.into())
+    }).into_iter().collect::<Vec<(_, InTime)>>();
     let mut in_files = engine();
     in_files.add("t", in_files.open(&[&path]).unwrap());
-    engines.push(("in files", in_files));
+    engines.push(("in files", in_files.into()));
     assert_eq!(compare(&queries, &setup, &engines), 0);
 }
 

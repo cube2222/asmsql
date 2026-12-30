@@ -26,6 +26,11 @@ fn groups() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success() && text.starts_with("AdvEngineID\tcount(*)\n0\t") && text.lines().count() == 2, "{text}");
     let output = sqlasm(&["--query-memory", "0", &sql]);
+    let text = String::from_utf8(output.stderr).unwrap();
+    // With an idea what to do about it, but only if that isn't done already.
+    assert!(text.starts_with("error: the query needs more than the limit of 0 MB of memory\nWith `--spill <folder>`, "), "{text}");
+    let folder = std::env::temp_dir();
+    let output = sqlasm(&["--query-memory", "0", "--spill", folder.to_str().unwrap(), &sql]);
     assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: the query needs more than the limit of 0 MB of memory\n");
 }
 

@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** intervals as long as in the others, and infinite dates. Why some queries got slower on 32 cores. Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
+**Running now:** intervals as long as in the others, and infinite dates. Why some queries got slower on 32 cores. Smaller blocks on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -47,7 +47,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-30, with 1,208 tests, after grouping before joins and quantiles in sliding frames. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-30, with 1,229 tests, after groups on disk. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -90,7 +90,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Grouping before joins that multiply rows is done, for `count`, `sum`, `avg` and all aggregates where repeated rows make no difference. How it works is in [joins and subqueries](architecture/joins-and-subqueries.md).
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
-    - [Spill to disk](workdocs/spilling.md) behind a flag: groups first, then compression, sorts and joins. Groups are written, and take 1.2 s for 30M of them with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. But `grouping_sets::many_groups` hangs with them, so they aren't in `main` yet: `461373cc`. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+    - [Spill to disk](workdocs/spilling.md) behind a flag: groups are done, with `--spill <folder>`. 30M of them take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Next are smaller blocks, sorts and joins. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).

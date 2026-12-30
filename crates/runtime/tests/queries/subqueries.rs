@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SortOptions, Strategy, SubqueryFilters, Type};
+use runtime::{Engine, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, RoundOptions, SortOptions, SpillOptions, Strategy, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -697,7 +697,9 @@ impl Ways {
             };
             // Each partition reserves room for many groups, most of which it never uses.
             let query_memory = if i == 0 { 1 << 30 } else { 4 << 30 };
-            (name, Engine::new(Options { threads: 1 + i % 3, query_memory, optimizer, joins, rounds, groups, sort, filtering, ..Default::default() }))
+            // Some of them put everything on disk that they can.
+            let spill = if i > 0 && random.below(3) == 0 { all_on_disk(*random.pick(&[1, 4 << 20])) } else { SpillOptions::default() };
+            (name, Engine::new(Options { threads: 1 + i % 3, query_memory, optimizer, joins, rounds, groups, sort, filtering, spill, ..Default::default() }))
         };
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
         let (last, others) = engines.split_last_mut().unwrap();

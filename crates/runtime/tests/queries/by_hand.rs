@@ -10,10 +10,10 @@
 //!   the query belongs into one of the other tests, with the result that we expect.
 
 use super::{
-    common::{check_any_order, options},
+    common::{all_on_disk, check_any_order, options, query_in_time},
     stored::{stored_files, stored_results},
 };
-use runtime::{Engine, LineFormat, LocalFile, Options, Zone};
+use runtime::{Engine, GroupOptions, LineFormat, LocalFile, Options, SpillOptions, Zone};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -135,7 +135,7 @@ fn events(data: &Path) -> PathBuf {
 }
 
 /// Makes these tables ready for us, and returns how to do that in DuckDB, and the files.
-fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
+fn open(tables: &str, options: Options) -> (Engine, String, Vec<PathBuf>) {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/data").canonicalize().unwrap();
     let all_in = |folder: &str| std::fs::read_dir(data.join(folder)).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet"));
     let mut files: Vec<PathBuf> = match tables {
@@ -149,7 +149,7 @@ fn open(tables: &str) -> (Engine, String, Vec<PathBuf>) {
     files.sort();
     // Far enough from UTC to notice if somebody mixes them up.
     let zone = "Europe/Warsaw";
-    let mut engine = Engine::new(Options { time_zone: Zone::named(zone).unwrap(), ..options() });
+    let mut engine = Engine::new(Options { time_zone: Zone::named(zone).unwrap(), ..options });
     let mut setup = format!("SET TimeZone = '{zone}';\n");
     for file in &files {
         let name = if tables == "hits" { "hits" } else { file.file_stem().unwrap().to_str().unwrap() };
@@ -173,7 +173,7 @@ fn explained() {
     for file in std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/queries/by_hand")).unwrap().map(|file| file.unwrap().path()) {
         let text = std::fs::read_to_string(&file).unwrap();
         let tables = text.lines().find_map(|line| line.strip_prefix("-- Tables: ")).unwrap_or("tpch");
-        let (engine, _, _) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables));
+        let (engine, _, _) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables, options()));
         for [query, _] in text.split("\n;\n").map(for_both) {
             let plan = engine.query(&format!("EXPLAIN {query}")).unwrap_or_else(|error| panic!("{query}: {error}"));
             let lines: Vec<String> = plan.rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect();
@@ -182,9 +182,25 @@ fn explained() {
     }
 }
 
-/// With `BY_HAND=lists`, only one of the files.
 #[test]
 fn by_hand() {
+    compare(options);
+}
+
+/// The same with groups on disk as soon as a thread has more than fit into a tiny table.
+#[test]
+fn by_hand_on_disk() {
+    let on_disk = compare(|| {
+        let groups = GroupOptions { table_size: 64 << 10, ..GroupOptions::default() };
+        Options { groups, spill: SpillOptions { block: 16 << 10..=64 << 10, ..all_on_disk(1 << 20) }, record: true, ..options() }
+    });
+    println!("{on_disk} of them had groups on disk");
+    assert!(on_disk > 100 || std::env::var("BY_HAND").is_ok());
+}
+
+/// With `BY_HAND=lists`, only one of the files. Returns how many queries put something on disk, if there's a record of that.
+fn compare(options: fn() -> Options) -> usize {
+    let mut on_disk = 0;
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let only = std::env::var("BY_HAND").ok();
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder.join("tests/queries/by_hand")).unwrap().map(|file| file.unwrap().path()).collect();
@@ -195,12 +211,15 @@ fn by_hand() {
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let tables = text.lines().find_map(|line| line.strip_prefix("-- Tables: ")).unwrap_or("tpch");
-        let (engine, setup, files) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables));
+        let (engine, setup, files) = &*all.entry(tables.to_string()).or_insert_with(|| open(tables, options()));
         let queries: Vec<[String; 2]> = text.split("\n;\n").map(for_both).collect();
         let theirs: Vec<String> = queries.iter().map(|[_, theirs]| theirs.clone()).collect();
         for ([query, _], expected) in queries.iter().zip(stored_results(setup, files, &theirs)) {
-            let compare = || match (engine.query(query), expected) {
-                (Ok(ours), Ok(expected)) => check_any_order(query, &ours, &expected),
+            let compare = || match (query_in_time(engine, query, 120), expected) {
+                (Ok(ours), Ok(expected)) => {
+                    on_disk += ours.record.iter().any(|note| note.text.contains("went to disk")) as usize;
+                    check_any_order(query, &ours, &expected)
+                }
                 (ours, theirs) => panic!("{query}: ours: {:?}, DuckDB: {:?}", ours.err().map(|error| error.to_string()), theirs.err()),
             };
             if let Err(error) = catch_unwind(AssertUnwindSafe(compare)) {
@@ -211,4 +230,5 @@ fn by_hand() {
         println!("{}: {} queries", file.file_stem().unwrap().display(), queries.len());
     }
     assert!(wrong.is_empty(), "{} of them are wrong:\n{}", wrong.len(), wrong.join("\n"));
+    on_disk
 }

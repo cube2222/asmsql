@@ -49,6 +49,7 @@ mod seen;
 mod sink;
 mod snappy;
 mod sort;
+mod spill;
 mod storage;
 mod text;
 mod totals;
@@ -76,6 +77,7 @@ pub use result::{QueryResult, Rows, Value};
 pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
+pub use spill::{Disk, Folder, Place, SpillOptions};
 pub use storage::{BoxFuture, Bytes, End, LocalFile, Storage};
 
 use batch::{OfTable, TableKernel, TextKernels};
@@ -100,6 +102,7 @@ use s3::S3;
 use web::files::Web;
 use schedule::{Budget, BufferPool, Fetched, Helpers, Stop};
 use sink::Sink;
+use spill::Spill;
 use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
@@ -392,6 +395,7 @@ pub struct Options {
     pub s3: S3Options,
     pub lines: LineOptions,
     pub copy: CopyOptions,
+    pub spill: SpillOptions,
     /// Whether folders such as `year=2024` are columns, see [`file_columns`].
     pub folders: bool,
     /// Whether all files of a table say together what its columns are, and not the first one. A query can also say that, with `union_by_name`.
@@ -424,6 +428,7 @@ impl Default for Options {
             s3: S3Options::default(),
             lines: LineOptions::default(),
             copy: CopyOptions::default(),
+            spill: SpillOptions::default(),
             folders: true,
             by_name: false,
             // As for most programs, it's UTC if the machine has one that doesn't exist.
@@ -700,7 +705,9 @@ impl Engine {
                     OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, input.running().last().map_or(0, |groups| *groups as usize), input.expected_rows());
+                let spill = self.options.spill.to.as_ref().map(|place| Spill::new(&**place, self.io.handle(), memory, cancel));
+                let numbered = input.running().last().map_or(0, |groups| *groups as usize);
+                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), spill.as_ref());
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;
                 groups::finish(&shared, workers, input.running(), to, cancel)
             }

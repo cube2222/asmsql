@@ -1,30 +1,67 @@
 //! The limit for the memory of a query.
 
-use crate::{Error, Result, broken::fail};
+use crate::{Error, Result, broken::fail, schedule::Cancel};
 use std::{
     cell::Cell,
     ops::{Deref, DerefMut},
-    sync::{Mutex, atomic::{AtomicUsize, Ordering::Relaxed}},
+    sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}},
+    time::Duration,
 };
 
 /// How much memory a query takes for its groups, for rows that are sorted, for tables that are joined, for text that functions make, for reading
 /// files, and for its result, over all threads.
 pub struct QueryMemory {
-    used: AtomicUsize,
+    counter: Arc<Counter>,
     most: AtomicUsize,
     limit: usize,
+    /// How much of the limit is only for writing something to disk. Otherwise, there could be nothing left for that, although it gives back much more.
+    for_writing: AtomicUsize,
     /// What somebody has left for as long as the query needs it.
     left: Mutex<Vec<Vec<u8>>>,
 }
 
+/// How often a thread that waits looks if the query was cancelled.
+pub const LOOK: Duration = Duration::from_millis(20);
+
+/// What's in use. [IO threads](Later) can have it for longer than the query.
+#[derive(Default)]
+struct Counter {
+    used: AtomicUsize,
+    later: Mutex<AllLater>,
+    changed: Condvar,
+}
+
+/// Everything that comes back without anybody doing something for it.
+#[derive(Default)]
+struct AllLater {
+    count: usize,
+    bytes: usize,
+    /// See [`QueryMemory::cancel_waiting`].
+    cancel: Option<Cancel>,
+}
+
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { used: AtomicUsize::new(0), most: AtomicUsize::new(0), limit, left: Mutex::default() }
+        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default() }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// How much is in use.
+    pub fn used(&self) -> usize {
+        self.counter.used.load(Relaxed)
+    }
+
+    /// How much of that comes back [later](Later).
+    pub fn later(&self) -> usize {
+        self.counter.later.lock().unwrap().bytes
     }
 
     /// How much nobody has taken yet.
     pub fn left(&self) -> usize {
-        self.limit.saturating_sub(self.used.load(Relaxed))
+        self.limit_without_writing().saturating_sub(self.used())
     }
 
     /// The most that was in use at the same time.
@@ -34,27 +71,91 @@ impl QueryMemory {
 
     /// Returns how much is in use after that.
     fn add(&self, bytes: usize) -> usize {
-        let used = self.used.fetch_add(bytes, Relaxed) + bytes;
+        let used = self.counter.used.fetch_add(bytes, Relaxed) + bytes;
         self.most.fetch_max(used, Relaxed);
         used
     }
 
+    /// Whether at least so many percent of it are in use, without what's only for writing.
+    pub fn is_over(&self, percent: usize) -> bool {
+        self.used() >= self.limit_without_writing() / 100 * percent
+    }
+
     /// Whether more than half of it is in use.
     pub fn is_scarce(&self) -> bool {
-        self.used.load(Relaxed) > self.limit / 2
+        self.used() > self.limit / 2
     }
 
     /// Everything that was left so far. It doesn't count anymore.
     pub fn take_left(&self) -> Vec<Vec<u8>> {
         let left = std::mem::take(&mut *self.left.lock().unwrap());
-        self.used.fetch_sub(left.iter().map(Vec::capacity).sum::<usize>(), Relaxed);
+        self.counter.used.fetch_sub(left.iter().map(Vec::capacity).sum::<usize>(), Relaxed);
         left
     }
 
+    /// Threads that wait for memory give up once this is cancelled. Without it, they always wait for everything that comes back [later](Later).
+    pub fn cancel_waiting(&self, cancel: Option<&Cancel>) {
+        self.counter.later.lock().unwrap().cancel = cancel.cloned();
+    }
+
+    /// From now on, this many bytes are only for [`Self::reserve_for_writing`].
+    pub fn keep_for_writing(&self, bytes: usize) {
+        self.for_writing.store(bytes, Relaxed);
+    }
+
+    fn limit_without_writing(&self) -> usize {
+        self.limit - self.for_writing.load(Relaxed)
+    }
+
     pub fn reserve(&self, bytes: usize) -> Result<Reservation<'_>> {
-        let reservation = Reservation { memory: self, bytes };
-        let used = self.add(bytes);
-        if used > self.limit { Err(Error::QueryMemory(self.limit)) } else { Ok(reservation) }
+        self.take(bytes, self.limit_without_writing())?;
+        Ok(Reservation { memory: self, bytes })
+    }
+
+    /// Only for what's gone as soon as it's written.
+    pub fn reserve_for_writing(&self, bytes: usize) -> Result<Reservation<'_>> {
+        self.take(bytes, self.limit)?;
+        Ok(Reservation { memory: self, bytes })
+    }
+
+    fn take(&self, bytes: usize, limit: usize) -> Result<()> {
+        if self.add(bytes) <= limit {
+            return Ok(());
+        }
+        self.counter.used.fetch_sub(bytes, Relaxed);
+        self.take_later(bytes, limit)
+    }
+
+    /// If there's too little memory, but some comes back later, that's worth waiting for. It never takes forever, because whoever has that memory only waits for the disk.
+    #[cold]
+    fn take_later(&self, bytes: usize, limit: usize) -> Result<()> {
+        let mut is_there = false;
+        self.wait_until(|| {
+            is_there = self.add(bytes) <= limit;
+            if !is_there {
+                self.counter.used.fetch_sub(bytes, Relaxed);
+            }
+            is_there
+        })?;
+        if is_there { Ok(()) } else { Err(Error::QueryMemory(self.limit)) }
+    }
+
+    /// Waits until this is true, but only for as long as any memory comes back later.
+    fn wait_until(&self, mut is_enough: impl FnMut() -> bool) -> Result<()> {
+        let mut later = self.counter.later.lock().unwrap();
+        // The lock is there meanwhile, so nothing can come back between looking and waiting.
+        while !is_enough() && later.count > 0 {
+            if later.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
+                return Err(Error::Cancelled);
+            }
+            later = self.counter.changed.wait_timeout(later, LOOK).unwrap().0;
+        }
+        Ok(())
+    }
+
+    /// The same until less than so many percent of it are in use.
+    pub fn wait_below(&self, percent: usize) -> Result<()> {
+        if self.is_over(percent) { self.wait_until(|| !self.is_over(percent)) } else { Ok(()) }
     }
 
     /// For something that isn't there yet.
@@ -65,8 +166,8 @@ impl QueryMemory {
     /// For memory that stays for as long as the query runs, because it's used again for every batch. If that's too much, the query fails, but this
     /// doesn't return an error, see [`fail`].
     pub fn keep(&self, bytes: usize) {
-        if bytes > 0 && self.add(bytes) > self.limit {
-            fail(Error::QueryMemory(self.limit));
+        if bytes > 0 {
+            self.take(bytes, self.limit_without_writing()).unwrap_or_else(|error| fail(error));
         }
     }
 }
@@ -93,8 +194,25 @@ impl<'a> Reservation<'a> {
     /// Gives back a part of it, if it's more than this.
     pub fn shrink_to(&mut self, bytes: usize) {
         let less = self.bytes.saturating_sub(bytes);
-        self.memory.used.fetch_sub(less, Relaxed);
+        self.memory.counter.used.fetch_sub(less, Relaxed);
         self.bytes -= less;
+    }
+
+    /// Puts both together.
+    pub fn join(&mut self, other: Reservation<'a>) {
+        self.bytes += other.keep();
+    }
+
+    /// For somebody who gives it back without waiting for anything but a disk, because others can wait for this memory then. That may be after the end of the query.
+    pub fn for_later(self) -> Later {
+        let counter = self.memory.counter.clone();
+        let bytes = self.keep();
+        {
+            let mut later = counter.later.lock().unwrap();
+            later.count += 1;
+            later.bytes += bytes;
+        }
+        Later { counter, bytes }
     }
 
     /// Doesn't give it back on drop.
@@ -119,7 +237,24 @@ pub struct Reservation<'a> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.memory.used.fetch_sub(self.bytes, Relaxed);
+        self.memory.counter.used.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+/// A part of the memory that comes back without anybody doing something for it, such as rows on their way to the disk. It's given back on drop.
+pub struct Later {
+    counter: Arc<Counter>,
+    bytes: usize,
+}
+
+impl Drop for Later {
+    fn drop(&mut self) {
+        let mut later = self.counter.later.lock().unwrap();
+        later.count -= 1;
+        later.bytes -= self.bytes;
+        self.counter.used.fetch_sub(self.bytes, Relaxed);
+        drop(later);
+        self.counter.changed.notify_all();
     }
 }
 
@@ -141,8 +276,8 @@ impl<'a> ReadMemory<'a> {
     }
 
     pub fn add(&self, bytes: usize) {
-        self.bytes.set(self.bytes.get() + bytes);
         self.memory.keep(bytes);
+        self.bytes.set(self.bytes.get() + bytes);
     }
 
     /// Before a page with this many bytes is decompressed from zstd.
@@ -154,7 +289,7 @@ impl<'a> ReadMemory<'a> {
 
 impl Drop for ReadMemory<'_> {
     fn drop(&mut self) {
-        self.memory.used.fetch_sub(self.bytes.get(), Relaxed);
+        self.memory.counter.used.fetch_sub(self.bytes.get(), Relaxed);
     }
 }
 
@@ -236,7 +371,7 @@ mod tests {
     #[test]
     fn buffers_count_for_one_query_after_the_other() {
         let mut buffer = Buffer::<u32>::default();
-        let used = |memory: &QueryMemory| memory.used.load(Relaxed);
+        let used = |memory: &QueryMemory| memory.used();
         let first = QueryMemory::new(1000);
         {
             let reading = ReadMemory::new(&first);
@@ -261,5 +396,41 @@ mod tests {
             reading.count_decoder(bytes);
             assert_eq!(used(&second), expected);
         }
+    }
+
+    /// Whoever needs too much waits for what comes back, and fails once nothing does anymore.
+    #[test]
+    fn some_comes_back_later() {
+        let (memory, cancel) = (QueryMemory::new(1000), Cancel::new());
+        let mut first = memory.reserve(500).unwrap();
+        first.join(memory.reserve(200).unwrap());
+        let (first, second) = (first.for_later(), memory.reserve(200).unwrap().for_later());
+        memory.cancel_waiting(Some(&cancel));
+        assert_eq!((memory.used(), memory.later()), (900, 900));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| memory.reserve(400).map(Reservation::keep));
+            let too_much = scope.spawn(|| memory.reserve(1001).map(Reservation::keep));
+            let below = scope.spawn(|| memory.wait_below(50));
+            std::thread::sleep(Duration::from_millis(30));
+            // That isn't enough for the first one.
+            drop(second);
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!waiting.is_finished() && !too_much.is_finished());
+            drop(first);
+            assert!(matches!(waiting.join().unwrap(), Ok(400)));
+            assert!(matches!(too_much.join().unwrap(), Err(Error::QueryMemory(1000))));
+            below.join().unwrap().unwrap();
+        });
+        assert_eq!((memory.used(), memory.later()), (400, 0));
+        // A part of it can be only for writing.
+        memory.keep_for_writing(100);
+        assert!(memory.left() == 500 && memory.reserve(501).is_err() && memory.reserve_for_writing(600).is_ok() && memory.reserve_for_writing(601).is_err());
+        memory.keep_for_writing(0);
+        // Without anything that comes back, nobody waits.
+        assert!(matches!(memory.reserve(601), Err(Error::QueryMemory(1000))) && memory.wait_below(10).is_ok());
+        // And not if the query is cancelled.
+        let _never = memory.reserve(600).unwrap().for_later();
+        cancel.cancel();
+        assert!(matches!(memory.reserve(1), Err(Error::Cancelled)) && matches!(memory.wait_below(10), Err(Error::Cancelled)));
     }
 }

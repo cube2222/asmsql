@@ -1,0 +1,207 @@
+use super::*;
+use std::{collections::HashMap, ops::Range, time::Instant};
+
+/// A disk in memory, with its problems.
+#[derive(Clone, Copy, PartialEq)]
+enum Problem {
+    None,
+    /// It has no more room after this many bytes.
+    Full(usize),
+    /// Every write takes this long.
+    Slow(Duration),
+    /// Some bits change.
+    Broken,
+    /// Nothing can be read.
+    Unreadable,
+}
+
+struct Fake {
+    problem: Problem,
+    blocks: Mutex<HashMap<u64, Vec<u8>>>,
+    /// The most that was written at the same time.
+    most: Mutex<(usize, usize)>,
+}
+
+impl Disk for Fake {
+    fn write(&self, at: u64, parts: &[&[u8]]) -> io::Result<()> {
+        let bytes = parts.concat();
+        let len = bytes.len();
+        {
+            let mut most = self.most.lock().unwrap();
+            most.0 += len;
+            most.1 = most.1.max(most.0);
+        }
+        if let Problem::Slow(time) = self.problem {
+            std::thread::sleep(time);
+        }
+        let mut blocks = self.blocks.lock().unwrap();
+        let before: usize = blocks.values().map(Vec::len).sum();
+        self.most.lock().unwrap().0 -= len;
+        if matches!(self.problem, Problem::Full(room) if before + len > room) {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        blocks.insert(at, bytes);
+        Ok(())
+    }
+
+    fn read(&self, at: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if self.problem == Problem::Unreadable {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        bytes.copy_from_slice(&self.blocks.lock().unwrap()[&at]);
+        if self.problem == Problem::Broken {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 4;
+        }
+        Ok(())
+    }
+
+    fn free(&self, range: Range<u64>) {
+        let block = self.blocks.lock().unwrap().remove(&range.start).expect("it's only given back once");
+        assert_eq!((block.len() as u64).next_multiple_of(ALIGNMENT), range.end - range.start);
+    }
+}
+
+struct In(Arc<Fake>);
+
+impl Place for In {
+    fn name(&self) -> String {
+        "a fake".into()
+    }
+
+    fn open(&self) -> io::Result<Arc<dyn Disk>> {
+        Ok(self.0.clone())
+    }
+}
+
+fn fake(problem: Problem) -> In {
+    In(Arc::new(Fake { problem, blocks: Mutex::default(), most: Mutex::default() }))
+}
+
+/// Rows with a number and two texts, which can be long.
+const TEXTS: TextsAt = TextsAt { words: 5, at: &[1, 3] };
+
+fn texts(row: usize) -> [String; 2] {
+    let long = |salt: usize| format!("{row} {}", "-".repeat((row * 7919 + salt) % 61));
+    [long(1), if row.is_multiple_of(3) { String::new() } else { long(2) }]
+}
+
+fn rows(from: usize, count: usize, texts_of_rows: &[[String; 2]]) -> Vec<u64> {
+    let row = |number: usize| {
+        let [a, b] = texts_of_rows[number - from].each_ref().map(|text| Text::new(text.as_bytes()));
+        [number as u64, a.first, a.rest, b.first, b.rest]
+    };
+    (from..from + count).flat_map(row).collect()
+}
+
+/// Writes some rows, whose texts are gone after that.
+fn write<'a>(spill: &Spill<'a>, memory: &'a QueryMemory, from: usize, count: usize) -> Result<Block> {
+    let own: Vec<[String; 2]> = (from..from + count).map(texts).collect();
+    let rows = rows(from, count, &own);
+    // In several pieces.
+    let piece = |rows: &[u64]| Ok(Rows { memory: rows.to_vec(), bytes: size_of_val(rows), reservation: memory.reserve(size_of_val(rows))? });
+    let pieces = rows.chunks(TEXTS.words * (1 + count / 3)).map(piece).collect::<Result<_>>()?;
+    unsafe { spill.write(pieces, TEXTS) }
+}
+
+fn check(loaded: &Rows, from: usize, count: usize) {
+    assert_eq!(loaded.bytes, count * TEXTS.words * 8);
+    for (number, row) in (from..).zip(loaded.memory[..loaded.bytes / 8].chunks(TEXTS.words)) {
+        let texts_of_row = [1, 3].map(|at| unsafe { String::from_utf8(Text { first: row[at], rest: row[at + 1] }.bytes().to_vec()) }.unwrap());
+        assert_eq!((row[0], texts_of_row), (number as u64, texts(number)));
+    }
+}
+
+fn io() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap()
+}
+
+/// From several threads, in any order, on a real file and a slow one.
+#[test]
+fn rows_come_back() {
+    let (io, folder) = (io(), Folder(std::env::temp_dir()));
+    let slow = fake(Problem::Slow(Duration::from_micros(300)));
+    for place in [&folder as &dyn Place, &slow, &fake(Problem::None)] {
+        let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
+        let spill = Spill::new(place, io.handle(), &memory, &cancel);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (spill, memory) = (&spill, &memory);
+                scope.spawn(move || {
+                    // No rows, a single one, and many of them.
+                    let ranges: Vec<(usize, usize)> = (0..60).map(|i| ((thread * 100 + i) * 3000, [0, 1, 700, 3000][i % 4])).collect();
+                    let blocks: Vec<Block> = ranges.iter().map(|(from, count)| write(spill, memory, *from, *count).unwrap()).collect();
+                    for (block, (from, count)) in blocks.into_iter().zip(ranges).rev() {
+                        check(&spill.read(block, TEXTS).unwrap(), from, count);
+                    }
+                });
+            }
+        });
+        assert!(spill.written() > 4 * 15 * 3700 * 40);
+        drop(spill);
+        assert_eq!(memory.used(), 0);
+    }
+    assert!(slow.0.blocks.lock().unwrap().is_empty());
+}
+
+#[test]
+fn threads_wait_for_a_slow_disk() {
+    let (io, slow) = (io(), fake(Problem::Slow(Duration::from_millis(1))));
+    let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
+    let spill = Spill::new(&slow, io.handle(), &memory, &cancel);
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let (spill, memory) = (&spill, &memory);
+            scope.spawn(move || (0..30).for_each(|i| drop(write(spill, memory, thread * 1000 + i, 1000).unwrap())));
+        }
+    });
+    let (_, most) = *slow.0.most.lock().unwrap();
+    assert!((100_000..=memory.limit() / WAITING_SHARE).contains(&most), "{most}");
+}
+
+/// The time for a block must not depend on how many others wait for the disk.
+#[test]
+fn many_blocks_wait() {
+    // Until the first ones are written, all others wait.
+    let (io, slow) = (io(), fake(Problem::Slow(Duration::from_secs(3))));
+    let (memory, cancel, start) = (QueryMemory::new(1 << 30), Cancel::new(), Instant::now());
+    let spill = Spill::new(&slow, io.handle(), &memory, &cancel);
+    let blocks: Vec<Block> = (0..60_000).map(|i| write(&spill, &memory, i, 1).unwrap()).collect();
+    let (waited, time) = (memory.later() / (TEXTS.words * 8), start.elapsed());
+    drop((blocks, spill));
+    assert!(waited > 20_000 && time < Duration::from_secs(12), "{waited} of them, {time:?}");
+}
+
+#[test]
+fn errors() {
+    let io = io();
+    let message = |problem: Problem| {
+        let (place, memory, cancel) = (fake(problem), QueryMemory::new(4 << 20), Cancel::new());
+        let spill = Spill::new(&place, io.handle(), &memory, &cancel);
+        // It can take some more blocks until somebody knows about a failed write.
+        let blocks: Result<Vec<Block>> = (0..200).map(|i| write(&spill, &memory, i * 100, 100)).collect();
+        blocks.and_then(|blocks| blocks.into_iter().try_for_each(|block| spill.read(block, TEXTS).map(drop))).unwrap_err().to_string()
+    };
+    assert_eq!(message(Problem::Full(100_000)), "spilling to a fake: No space left on device (os error 28)");
+    assert_eq!(message(Problem::Unreadable), "spilling to a fake: Input/output error (os error 5)");
+    assert_eq!(message(Problem::Broken), "spilling to a fake: the disk returned something else than what was written");
+    let (nowhere, memory, cancel) = (Folder("/nothing/like/that".into()), QueryMemory::new(4 << 20), Cancel::new());
+    let error = write(&Spill::new(&nowhere, io.handle(), &memory, &cancel), &memory, 0, 10).unwrap_err();
+    assert_eq!(error.to_string(), "spilling to /nothing/like/that: No such file or directory (os error 2)");
+}
+
+/// A thread that waits for the disk notices that nobody needs the query anymore.
+#[test]
+fn cancelled_while_waiting() {
+    let (io, stuck) = (io(), fake(Problem::Slow(Duration::from_secs(2))));
+    let (memory, cancel) = (QueryMemory::new(1 << 20), Cancel::new());
+    let spill = Spill::new(&stuck, io.handle(), &memory, &cancel);
+    let start = Instant::now();
+    let error = std::thread::scope(|scope| {
+        let writes = scope.spawn(|| (0..10).try_for_each(|i| write(&spill, &memory, i * 1000, 1000).map(drop)).unwrap_err());
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.cancel();
+        writes.join().unwrap()
+    });
+    assert!(matches!(error, Error::Cancelled) && start.elapsed() < Duration::from_secs(1), "{error} after {:?}", start.elapsed());
+}

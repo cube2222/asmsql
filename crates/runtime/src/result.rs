@@ -130,12 +130,12 @@ impl Rows {
         Rows { _constants: constants, ..self }
     }
 
-    /// Makes sure that the strings of the rows stay. They are among those of so many groups, whose memory is `texts`.
+    /// Makes sure that the strings of the rows stay. They are among those of so many groups, whose memory is `texts`, or the rows have them already.
     pub(crate) fn keep_texts(self, groups: usize, texts: Vec<Vec<u8>>, memory: &QueryMemory) -> Result<Self> {
         let is_text = |column: &&OutputColumn| column.ty.is_text();
         // If that's most of them, it's better to take over the memory.
         if self.columns.iter().any(|column| is_text(&column)) && self.len() * 2 >= groups {
-            return Ok(Rows { _texts: texts, ..self });
+            return Ok(Rows { _texts: self._texts.into_iter().chain(texts).collect(), ..self });
         }
         let Rows { columns, types, width, mut parts, pieces, _constants, .. } = self;
         let mut copies = Texts::new(memory);

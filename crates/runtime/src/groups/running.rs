@@ -45,7 +45,7 @@ pub(super) fn complete_all<'a, T: Send>(
     let part = |first: usize| {
         let slots = PART.min(count - first);
         let words = (slots * layout.size).div_ceil(8);
-        Ok(Table { layout, memory: vec![0; words], slots, used: slots, _reservation: shared.memory.reserve(words * 8)? })
+        Ok(Table { layout, memory: vec![0; words], slots, used: slots, has_own_texts: false, _reservation: shared.memory.reserve(words * 8)? })
     };
     let mut tables = (0..count).step_by(PART).map(part).collect::<Result<Vec<Table>>>()?;
     let places = &Places { parts: tables.iter_mut().map(|table| table.memory.as_mut_ptr().cast()).collect(), size: layout.size };

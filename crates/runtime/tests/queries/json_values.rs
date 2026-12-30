@@ -205,7 +205,7 @@ fn random_values() {
         let data = Data::new(rows, &mut random);
         let queries = queries(&mut random);
         let expected = expected(&data.setup(&directory), &queries);
-        let mut engines: Vec<(&str, Engine)> = [Filtering::Adaptive, Filtering::First, Filtering::Together].map(|filtering| ("another way to filter", lines::engine_with(9999, filtering))).into();
+        let mut engines: Vec<(&str, InTime)> = [Filtering::Adaptive, Filtering::First, Filtering::Together].map(|filtering| ("another way to filter", lines::engine_with(9999, filtering).into())).into();
         engines.extend(grouping_engines());
         for (number, (name, open)) in data.tables(&directory).into_iter().enumerate() {
             for (kind, engine) in engines.iter_mut().skip((number + seed as usize) % 4).step_by(4) {

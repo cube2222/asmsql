@@ -6,7 +6,7 @@
 //! if no two rows share a group, all of this together doesn't move more than twice as much as there is in the end. And if there are only a
 //! few groups, its table can grow until it has all of them, and the partitions aren't needed anymore.
 
-use super::{Chunk, Collector, Merger, PARTITION_BITS, PATIENCE, Part, Strategy, in_order, next_chunk};
+use super::{Chunk, Collector, Merger, PATIENCE, Part, Strategy, in_order, next_chunk};
 use crate::Result;
 
 /// If it leaves less than one of this many groups, the next rows go to the table first, which may then get large enough for all of them.
@@ -40,6 +40,10 @@ impl Collector<'_> {
             return Ok(());
         }
         let before = bytes(partitions);
+        // Otherwise, some of them go to disk soon.
+        if !self.can_merge() {
+            return Ok(());
+        }
         self.merge_partitions()?;
         let partitions = self.partitions.as_ref().expect("it was there just now");
         let after = bytes(partitions);
@@ -53,15 +57,15 @@ impl Collector<'_> {
         Ok(())
     }
 
-    fn merge_partitions(&mut self) -> Result<()> {
+    pub(super) fn merge_partitions(&mut self) -> Result<()> {
         let Collector { shared, partitions: Some(partitions), texts, pieces, next: others, passed_on, .. } = self else { unreachable!("there's something to merge") };
         let (layout, mut merger) = (shared.layout(), Merger::new(shared)?);
         partitions.start_morsel(None);
         // Better texts and pieces of all partitions are in here.
         // Groups that were passed on have the same addresses.
-        let mut all_old = vec![texts.start_again(PARTITION_BITS), pieces.start_again().into()];
+        let mut all_old = vec![texts.start_again(shared.bits), pieces.start_again().into()];
         for number in 0..partitions.rooms.len() {
-            let (part, chunks) = (Part { number, bits: PARTITION_BITS }, partitions.take(number));
+            let (part, chunks) = (Part { number, bits: shared.bits }, partitions.take(number));
             if chunks.is_empty() {
                 continue;
             }
@@ -71,9 +75,9 @@ impl Collector<'_> {
             let table = &merger.table;
             let strings = texts.start_partition_again(number);
             let bytes = table.used * layout.size;
-            let capacity = bytes + next_chunk(bytes, partitions.to_come, layout.size);
+            let capacity = bytes + next_chunk(bytes, partitions.to_come, layout.size, partitions.largest_chunk);
             let reservation = shared.memory.reserve(capacity)?;
-            let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: bytes, morsels: vec![], _reservation: reservation };
+            let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: bytes, morsels: vec![], has_texts: false, reservation };
             let mut next = chunk.memory.as_mut_ptr().cast::<u8>();
             for group in (0..table.slots).filter(|slot| !table.is_empty(*slot)).map(|slot| table.pointer(slot)) {
                 unsafe {

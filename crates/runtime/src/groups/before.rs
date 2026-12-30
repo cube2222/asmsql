@@ -3,7 +3,7 @@
 //! They work like any other groups. If there are too many of them for a thread's table, they go on right away if a good part of the rows shared one. Otherwise,
 //! partitions collect them, and once all rows are read, all threads together merge these. So each group is only looked up once then.
 
-use super::{BATCH, Collector, Groups, Merger, PARTITION_BITS, Part, START_SLOTS, Shared, Table, merge_all, parts};
+use super::{BATCH, Collector, Groups, Merger, Part, START_SLOTS, Shared, Table, merge_all, parts};
 use crate::{
     Options, Result,
     batch::{Batch, Columns, Filters, TableKernel},
@@ -31,7 +31,7 @@ impl<'a> EarlyGroups<'a> {
             memory,
             tables: &[],
             sorted: vec![],
-            groupings: vec![Shared::new(&stage.grouping, options, memory)],
+            groupings: vec![Shared::new(&stage.grouping, options, memory, None)],
             enough: None,
             first: None,
             stop,
@@ -160,7 +160,7 @@ impl<'a> EarlyWorker<'a> {
             let tables = [std::mem::replace(&mut collector.table, of.table(START_SLOTS)?)];
             let mut merger = Merger::new(of)?;
             for (number, chunks) in partitions.finish().iter_mut().enumerate() {
-                merger.run(Part { number, bits: PARTITION_BITS }, std::mem::take(chunks), &tables, &mut |table| passing.pass_on(shared, table, take))?;
+                merger.run(Part { number, bits: shared.groups.groupings[0].bits }, std::mem::take(chunks), &tables, &mut |table| passing.pass_on(shared, table, take))?;
             }
         } else {
             passing.pass_on(shared, &collector.table, take)?;

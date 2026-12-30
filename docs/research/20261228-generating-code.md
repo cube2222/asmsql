@@ -17,6 +17,7 @@ What papers say about compiling queries, what we measured, and what we tried and
 **Tables with hundreds of columns need care.** Code that does something for each column gets a few variables for each of them. Ours never shared a place in the stack frame, which has 2,048, so `SUMMARIZE` failed with 40 columns of text, and `COPY` to CSV with 300. (2026-12-30) Now:
 
 - **Variables that are never alive in the same block share a place,** as they already did with registers.
+- **Numbers take 8 bytes of the frame,** and not 16 like vectors. So there's room for twice as many.
 - **Pointers to more than 100 columns are loaded for each row,** instead of being kept in the frame. They were in memory either way.
 - **Lists of more than 8 texts are written by a loop,** instead of code for each text.
 

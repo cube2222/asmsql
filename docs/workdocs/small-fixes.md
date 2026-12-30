@@ -16,6 +16,12 @@
 - **`var_pop`, `stddev`, `covar_pop` and `corr` are fine:** they add up distances from the first value, and at 10^12 they still have 5 or 6 right digits for the variances and 3 for `corr`, like DuckDB.
 - **The fix:** add up the third and fourth powers of these distances as well, in two more fields of `Merge::Spread`. If two groups have another first value, `merge_spreads` in `pipeline.rs` has to move them: `sum((d + m)^3) = s3 + 3 m s2 + 3 m^2 s1 + m^3 n`, and the same for the fourth power. The same calculation is in the generated code (`Step::MergeSpread`), in sliding frames (`compiler/src/windows.rs`), in `runtime/src/totals.rs` and in the interpreter.
 
+**Limits with hundreds of columns** (2026-12-30). 25 kinds of queries work with 200 columns, also if they have nulls, and most with 300 to 2,000. What doesn't:
+
+- **`DISTINCT`, `UNION` and `GROUP BY` with 300 or more keys that can be null** are an error, because the code for finding a group has all keys and pointers to their columns at the same time. It would have to compare them one after the other, or in several loops.
+- **`GROUP BY ALL ORDER BY ALL` with 100 mixed columns** is an error for the same reason. Either of the two alone works.
+- **Groups with more than 1,000 numbers** are an error, such as `min` and `max` of 200 texts with `GROUP BY`. A text takes three of them. Splitting them would mean several groupings with the same keys, whose results are joined.
+
 **Found with SQLStorm on 2026-12-30:**
 
 - **Rounding a quotient of decimals that's exactly in the middle.** `round(3250.05 / 6, 2)` is 541.67 here, and 541.68 in PostgreSQL and DuckDB, because 541.675 as a float is a bit less. For `round(2495.85 / 6, 2)`, we return 415.98 like PostgreSQL, and DuckDB 415.97. `/` returns a float by Kuba's decision. So an exact result is only possible where the planner sees `round(a / b, n)` over decimals and whole numbers.

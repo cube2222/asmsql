@@ -135,7 +135,7 @@ impl Set {
 const NEVER: u32 = u32::MAX;
 
 /// The largest stack frame, limited by how far loads and stores of 64 bits reach.
-pub const MAX_SLOTS: usize = 2048;
+pub const MAX_SLOTS: usize = 4096;
 
 /// What the backward pass found out about an instruction. Positions count all instructions.
 #[derive(Clone, Copy)]
@@ -314,6 +314,18 @@ fn analyze(function: &Function) -> Analysis {
     Analysis { notes, alive, weights, pressure, widest }
 }
 
+/// How many slots a value takes.
+fn width(class: Class) -> u32 {
+    if class == Class::Vector { 2 } else { 1 }
+}
+
+/// The next one that's free, if everything before `end` is taken.
+fn next_slot(end: &mut u32, class: Class) -> Slot {
+    let slot = end.next_multiple_of(width(class));
+    *end = slot + width(class);
+    Slot(slot)
+}
+
 /// Among how many of the last slots one is searched that's free where a variable is alive. Looking at all of them would take too long.
 const SHARED_SLOTS: usize = 64;
 
@@ -409,13 +421,12 @@ fn try_homes(function: &Function, analysis: &Analysis, pool: Pool, in_memory: [b
                     // They are stored when the function starts, also if nobody reads them.
                     taken.insert(0);
                 }
-                let last = slots.len().saturating_sub(SHARED_SLOTS);
-                let shared = (last..slots.len()).find(|slot| !slots[*slot].intersects(&taken));
-                let slot = shared.unwrap_or_else(|| {
-                    slots.push(Set::new(blocks));
-                    slots.len() - 1
-                });
-                slots[slot].add_all(&taken);
+                let width = width(info.class) as usize;
+                let first = slots.len().saturating_sub(SHARED_SLOTS).next_multiple_of(width);
+                let shared = (first..slots.len()).step_by(width).find(|slot| slots.get(*slot..slot + width).is_some_and(|all| all.iter().all(|slot| !slot.intersects(&taken))));
+                let slot = shared.unwrap_or(slots.len().next_multiple_of(width));
+                slots.resize(slots.len().max(slot + width), Set::new(blocks));
+                slots[slot..slot + width].iter_mut().for_each(|slot| slot.add_all(&taken));
                 Home::Slot(Slot(slot as u32))
             }
         };
@@ -468,8 +479,7 @@ impl Rewriter<'_> {
         let register = register.expect("an instruction doesn't need more registers than there are");
         let holder = self.holders[register.index()].take().unwrap();
         if self.places[holder.index()].slot.is_none() {
-            let slot = Slot(self.slots);
-            self.slots += 1;
+            let slot = next_slot(&mut self.slots, class);
             self.frame = self.frame.max(self.slots);
             self.insts.push(store(register, slot, class));
             self.places[holder.index()].slot = Some(slot);
@@ -660,8 +670,9 @@ impl Function {
     /// Adds what has to happen when entering and leaving the function.
     fn finish(&self, mut blocks: Vec<Block<Physical>>, homes: &[Home], analysis: &Analysis, frame: u32, touched: Pool) -> Option<Allocated> {
         let class = |r: Physical| if GENERAL.contains(r) { Class::General } else { Class::Vector };
-        let saved: Vec<(Physical, Slot)> = touched.and(SAVED).iter().zip((frame..).map(Slot)).collect();
-        let frame = Slot(frame + saved.len() as u32);
+        let mut frame = frame;
+        let saved: Vec<(Physical, Slot)> = touched.and(SAVED).iter().map(|r| (r, next_slot(&mut frame, class(r)))).collect();
+        let frame = Slot(frame.next_multiple_of(2));
         if frame.0 >= MAX_SLOTS as u32 {
             return None;
         }

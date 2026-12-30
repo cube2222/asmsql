@@ -5,6 +5,7 @@ pub use extension::{BoxFuture, End, FileBytes, Storage};
 use futures_util::future::try_join_all;
 use std::{
     cell::Cell,
+    collections::HashMap,
     ffi::c_void,
     fs::File,
     future::ready,
@@ -13,7 +14,10 @@ use std::{
     os::{fd::AsRawFd, unix::fs::{FileExt, MetadataExt}},
     path::Path,
     ptr::null_mut,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 /// Most footers of Parquet files are shorter than this.
@@ -89,6 +93,10 @@ impl Storage for WithEnd {
         self.storage.is_repeatable()
     }
 
+    fn will_be_read_again(&self, again: bool) {
+        self.storage.will_be_read_again(again);
+    }
+
     fn held(&self) -> usize {
         self.storage.held()
     }
@@ -124,6 +132,9 @@ impl Storage for WithEnd {
 struct Map {
     start: *mut c_void,
     len: usize,
+    /// How often the bytes from each of these places on were given back, see [`Pages`].
+    given_back: Mutex<HashMap<usize, usize>>,
+    is_read_again: Arc<AtomicBool>,
 }
 
 // It's only ever read.
@@ -131,10 +142,10 @@ unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 
 impl Map {
-    fn new(file: &File) -> io::Result<Self> {
+    fn new(file: &File, is_read_again: Arc<AtomicBool>) -> io::Result<Self> {
         let len = file.metadata()?.len() as usize;
         let start = unsafe { libc::mmap(null_mut(), len, libc::PROT_READ, libc::MAP_PRIVATE, file.as_raw_fd(), 0) };
-        if start == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Map { start, len }) }
+        if start == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Map { start, len, given_back: Mutex::default(), is_read_again }) }
     }
 
     /// Whether the range is probably in the page cache. It only looks at some of the pages, because
@@ -166,6 +177,52 @@ impl Drop for Map {
     }
 }
 
+/// From how many bytes on somebody who has read them gives the pages back. Below that, telling the kernel takes about as long as what it saves. But tests should get there with small files
+/// as well.
+const LEAST_PAGES: usize = if cfg!(debug_assertions) { 4 << 10 } else { 128 << 10 };
+
+/// How often the same bytes are given back. When statement after statement reads them, it's better if they stay.
+const MOST_TIMES: usize = 2;
+
+/// A part of a file that's mapped. Whoever has read it last gives its pages back, so that all threads do that at the same time. Otherwise, a single one has to do it for the whole
+/// file at the end, and nobody can go on before that. See `docs/research/20261228-reading-files.md`.
+///
+/// That's only about this process: the page cache still has them. So if somebody reads them again, they are mapped again, and nothing can go wrong.
+struct Pages {
+    map: Arc<Map>,
+    range: Range<usize>,
+    /// Many only ask whether it's there.
+    is_read: AtomicBool,
+}
+
+impl AsRef<[u8]> for Pages {
+    fn as_ref(&self) -> &[u8] {
+        if !self.is_read.load(Relaxed) {
+            self.is_read.store(true, Relaxed);
+        }
+        (*self.map).as_ref()
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // Elsewhere, this also says that the page cache doesn't have to keep them.
+        if !cfg!(target_os = "linux") || !*self.is_read.get_mut() || self.map.is_read_again.load(Relaxed) {
+            return;
+        }
+        let mut all = self.map.given_back.lock().unwrap();
+        let times = all.entry(self.range.start).or_default();
+        *times += 1;
+        let is_enough = *times > MOST_TIMES;
+        drop(all);
+        if !is_enough {
+            // The first and the last page can also belong to somebody else.
+            let (start, end) = (self.range.start.next_multiple_of(page_size()), self.range.end / page_size() * page_size());
+            unsafe { libc::madvise(self.map.start.add(start), end.saturating_sub(start), libc::MADV_DONTNEED) };
+        }
+    }
+}
+
 fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
@@ -180,13 +237,15 @@ pub struct LocalFile {
     file: Arc<File>,
     /// Only once somebody needs its data. `None` for empty files, which can't be mapped.
     map: OnceLock<Option<Arc<Map>>>,
+    /// Whether another part of the same statement needs its data as well.
+    is_read_again: Arc<AtomicBool>,
 }
 
 impl LocalFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let name = path.as_ref().display().to_string();
         match File::open(path) {
-            Ok(file) => Ok(LocalFile { name, file: Arc::new(file), map: OnceLock::new() }),
+            Ok(file) => Ok(LocalFile { name, file: Arc::new(file), map: OnceLock::new(), is_read_again: Arc::default() }),
             Err(source) => Err(Error::Io { name, source }),
         }
     }
@@ -208,6 +267,10 @@ fn end_of(file: &File, len: usize) -> io::Result<End> {
 impl Storage for LocalFile {
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    fn will_be_read_again(&self, again: bool) {
+        self.is_read_again.store(again, Relaxed);
     }
 
     fn version(&self) -> Vec<u8> {
@@ -234,11 +297,14 @@ impl Storage for LocalFile {
     }
 
     fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
-        let map = self.map.get_or_init(|| Map::new(&self.file).ok().map(Arc::new)).as_ref()?;
+        let map = self.map.get_or_init(|| Map::new(&self.file, self.is_read_again.clone()).ok().map(Arc::new)).as_ref()?;
         let range = range.start as usize..range.end as usize;
         // The rest of the last page is readable, and full of zeros.
         let fits = range.end + padding <= map.len.next_multiple_of(page_size());
-        (fits && map.is_resident(&range)).then(|| FileBytes::Shared(map.clone(), range))
+        (fits && map.is_resident(&range)).then(|| {
+            let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = if range.len() < LEAST_PAGES { map.clone() } else { Arc::new(Pages { map: map.clone(), range: range.clone(), is_read: AtomicBool::new(false) }) };
+            FileBytes::Shared(bytes, range)
+        })
     }
 }
 
@@ -306,6 +372,63 @@ mod tests {
         // Without any bytes, there's nothing to wait for.
         for at in [0, 10, end] {
             assert!(file.cached(at..at, 0).unwrap().is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    /// Of the pages of a map, how many this process has at the moment.
+    #[cfg(target_os = "linux")]
+    fn mapped_pages(map: &Map) -> usize {
+        let start = format!("{:x}-", map.start.addr());
+        let all = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let resident = all.lines().skip_while(|line| !line.starts_with(&start)).find_map(|line| line.strip_prefix("Rss:")).unwrap();
+        resident.trim().strip_suffix(" kB").unwrap().parse::<usize>().unwrap() * 1024 / page_size()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn whoever_has_read_bytes_gives_their_pages_back() {
+        const PART: usize = 256 << 10;
+        let path = Path::new("/var/tmp").join(format!("pages-test-{}", std::process::id()));
+        let page = page_size();
+        let bytes: Vec<u8> = (0..4 * PART).map(|i| (i / 1000) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = LocalFile::open(&path).unwrap();
+        let sum = |bytes: &[u8]| bytes.iter().map(|byte| *byte as usize).sum::<usize>();
+        // The second one starts in the middle of the last page of the first one, and the last one is too short.
+        let ranges = [10..PART + 100, PART + 100..3 * PART, 3 * PART..3 * PART + 1000];
+        let [first, second, short] = ranges.clone().map(|range| file.cached(range.start as u64..range.end as u64, 0).unwrap());
+        let map = file.map.get().unwrap().as_ref().unwrap();
+        for (read, range) in [&first, &second, &short].into_iter().zip(&ranges) {
+            assert_eq!(sum(read), sum(&bytes[range.clone()]));
+        }
+        let all = mapped_pages(map);
+        assert!(all > 3 * PART / page, "{all} pages");
+
+        // Somebody else still needs them.
+        let FileBytes::Shared(other, _) = &first else { panic!("it's mapped") };
+        let other = other.clone();
+        drop(first);
+        assert_eq!(mapped_pages(map), all);
+        drop(other);
+        // With each page, the kernel maps a few more next to it.
+        let left = mapped_pages(map);
+        assert!(left < all - PART / page / 2, "{left} of {all} pages");
+        assert_eq!(sum(&second), sum(&bytes[ranges[1].clone()]));
+        drop(second);
+        let left = mapped_pages(map);
+        assert!((1..PART / page).contains(&left), "{left} pages");
+        assert_eq!(sum(&short), sum(&bytes[ranges[2].clone()]));
+        // Asking whether they're there doesn't change anything.
+        drop(file.cached(0..3 * PART as u64, 0));
+        assert_eq!(mapped_pages(map), left);
+        file.will_be_read_again(true);
+        assert_eq!(sum(&file.cached(0..bytes.len() as u64, 0).unwrap()), sum(&bytes));
+        assert_eq!(mapped_pages(map), bytes.len() / page);
+        file.will_be_read_again(false);
+        for times in 1..4 {
+            assert_eq!(sum(&file.cached(0..bytes.len() as u64, 0).unwrap()), sum(&bytes));
+            // Somebody who reads them again and again keeps them.
+            assert_eq!(mapped_pages(map) == bytes.len() / page, times > MOST_TIMES, "after reading them {times} times");
         }
         std::fs::remove_file(path).unwrap();
     }

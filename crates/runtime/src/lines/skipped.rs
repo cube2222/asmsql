@@ -64,6 +64,10 @@ impl Storage for Skipped {
         self.storage.version()
     }
 
+    fn will_be_read_again(&self, again: bool) {
+        self.storage.will_be_read_again(again);
+    }
+
     fn before(&self) -> (usize, u64) {
         (self.lines, self.start)
     }

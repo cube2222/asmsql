@@ -25,6 +25,9 @@ pub trait Storage: Send + Sync {
         true
     }
 
+    /// Says whether something is going to read its data again after what's reading it now. Then it can be worth keeping what that needs. By default, that makes no difference.
+    fn will_be_read_again(&self, _again: bool) {}
+
     /// How many lines and bytes of the file come before what this reads.
     fn before(&self) -> (usize, u64) {
         (0, 0)

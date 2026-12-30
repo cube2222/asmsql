@@ -110,6 +110,12 @@ impl<'a> Execution<'a> {
         if let Then::Repeat { .. } = part.then {
             return self.repeat(&part, planner, &own_cancel);
         }
+        for (number, table) in self.tables.iter().enumerate() {
+            let reads = part.plan.count_reads(number);
+            if reads > 0 {
+                table.will_be_read_again(planner.count_reads(number) > reads);
+            }
+        }
         // Without this one, others may get by with less memory.
         let is_attempt = matches!(part.then, Then::Store { unless: Some(_), .. });
         let needs_less = planner.can_need_less_memory(part.number);

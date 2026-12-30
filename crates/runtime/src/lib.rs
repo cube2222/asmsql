@@ -303,6 +303,15 @@ impl Table {
         }
     }
 
+    /// See [`Storage::will_be_read_again`].
+    fn will_be_read_again(&self, again: bool) {
+        match self {
+            Table::Parquet(table) => table.files().for_each(|file| file.will_be_read_again(again)),
+            Table::Lines(table) => table.files().for_each(|file| file.will_be_read_again(again)),
+            _ => {}
+        }
+    }
+
     /// The names of its columns, but not of those where only other files can say what they are.
     fn certain_names(&self) -> Vec<String> {
         if let Table::Lines(table) = self { table.certain_names() } else { self.schema().stored_names() }

@@ -17,6 +17,7 @@ scripts/semantics/typical.py [--write]                             # queries as 
 scripts/semantics/accuracy.py                                      # how far sin, ln, power and so on are away from the exact results
 scripts/growth.py                                                  # which queries of TPC-H and TPC-DS get slower than their data grows, about a minute
 scripts/standard/run.py --scale 100 --hits 100                     # ClickBench, TPC-H, TPC-DS and JOB at any size, also in ClickHouse. See benchmarks-large.md
+scripts/new_process.py                                             # what a new process does before its query runs, by timing single functions
 scripts/scaling.py local/data/growth/tpcds "tpcds 59"                 # how well a query uses many cores, and when each of its steps is done
 scripts/sqlstorm.py                                                # random queries of SQLStorm. Needs 10 GB
 scripts/add_workspace.sh <name>                                    # a copy of the repository for a subagent, in local/workspaces
@@ -36,6 +37,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 - Short queries need a warm-up of about 0.1 s, and the first run of a query can take several times as long.
 - On Linux, how a file got into the page cache [matters a lot](research/20261228-reading-files.md#how-a-file-got-into-the-page-cache). `cargo bench` takes care of that, other scripts don't.
 - The MacBook Air gets up to 40% slower under sustained load. `cargo bench` waits until macOS doesn't slow down the CPU anymore, and says which queries got too hot anyway. Measure all engines in the same run there.
+- **A new process shouldn't make anything that few statements need,** such as a list of all characters with another case. `cargo bench` hides that, because it runs each query many times. `scripts/new_process.py` finds it: each function should take at most about 0.5 ms longer than `SELECT 1`.
 - Rust 1.95.0 crashes when it compiles `runtime` on the Mac. 1.101.0 works, such as with `cargo +1.101.0 bench`.
 - Evenly spaced numbers, such as `i * 7919 % 1000`, compress to almost nothing. DuckDB's `hash(i)` doesn't.
 - `perf` isn't allowed on the remote machine. `local/experiments/optimizer/profile.rs` samples itself instead.

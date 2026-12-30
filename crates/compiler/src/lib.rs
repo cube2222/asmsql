@@ -10,6 +10,7 @@ mod calendar;
 mod chance;
 mod decode;
 mod decode_text;
+pub mod deflate;
 mod finder;
 mod floats;
 mod frames;

@@ -11,7 +11,7 @@ mod copy;
 mod huffman;
 mod sequences;
 
-pub use copy::{COPY_SLACK, Copier, CopyFn, CopyState};
+pub use copy::{COPY_SLACK, Copier, CopyFn, CopyState, REPEAT, STEP};
 pub use huffman::{
     Huffman, HuffmanFn, MOST_IN_ROUND, PAIR_BITS, PairHuffman, PairHuffmanFn, PairStream, STRIDE, SYMBOLS, Stream, huffman, pair, pair_huffman,
 };

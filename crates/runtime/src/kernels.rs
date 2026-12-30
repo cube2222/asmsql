@@ -8,7 +8,7 @@ use compiler::{
     json::{self, BracketsFn, JsonFindFn, JsonFinder, UnescapeFn},
     levels::{self, MOST_LEVEL_BITS, ReachedFn, RowsFn, StartsFn, UnpackFn},
     lists::{self, RangesFn, RangesKind, SameFn},
-    zstd,
+    deflate, zstd,
 };
 use std::{
     cell::Cell,
@@ -141,6 +141,18 @@ pub fn snappy(variant: Snappy) -> SnappyFn {
 pub fn snappy_compressor() -> CompressFn {
     static KERNEL: OnceLock<Kernel> = OnceLock::new();
     unsafe { KERNEL.get_or_init(|| compile(compiler::snappy_compressor)).function() }
+}
+
+/// The kernel that decodes so many parts of data with gzip at once. The first caller generates it, as for the next one.
+pub fn deflate_decoder(parts: usize) -> deflate::DecodeFn {
+    static KERNELS: [OnceLock<Kernel>; deflate::PARTS] = [const { OnceLock::new() }; deflate::PARTS];
+    unsafe { KERNELS[parts - 1].get_or_init(|| compile(|| deflate::decoder(parts))).function() }
+}
+
+/// The kernel that makes bytes of what comes out of that.
+pub fn deflate_copier(copier: deflate::Copier) -> deflate::CopyFn {
+    static KERNELS: [OnceLock<Kernel>; deflate::Copier::COUNT] = [const { OnceLock::new() }; deflate::Copier::COUNT];
+    unsafe { KERNELS[copier.number()].get_or_init(|| compile(|| deflate::copier(copier))).function() }
 }
 
 /// The kernel that decodes literals of this many blocks at once, for zstd. The first caller generates it, as for the next two.

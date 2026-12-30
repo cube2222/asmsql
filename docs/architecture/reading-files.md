@@ -124,6 +124,13 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 - **A large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there.
 - **zstd files with many frames,** such as those from `COPY` and `pzstd`, are split at these. Finding them only takes a look at the header of each block.
 
+**gzip has two steps** ([`deflate.rs`](../../crates/compiler/src/deflate.rs)), also for pages of Parquet files:
+
+1. **Decoding** makes a token of 8 bytes in each step: up to three literals, and maybe a copy after them. It has no branches, because nobody can guess what comes next, and doesn't touch the output.
+2. **Copying** turns tokens into bytes.
+
+Decoding mostly waits for tables. So it works at five places of a block at once, although nobody knows where a code starts in the middle of it: whoever starts anywhere is wrong at first, but falls into step after 5 to 20 tokens. A part counts from the first place on that the one before it also gets to.
+
 A piece is a part of the compressed file, because only the number of these is known in advance. A few bytes can stand for very many, so what comes out of a piece is passed on in **chunks**, usually of up to 2 MB.
 
 ## IO next to processing
@@ -155,6 +162,7 @@ A piece is a part of the compressed file, because only the number of these is kn
 | Nulls, and picking values | Size of the values |
 | Snappy | Short, medium or long pieces, or sorted numbers |
 | zstd | Step, blocks at once, and kind of data |
+| gzip | Step, places at once, and whether most copies are long |
 | Lists | Bit width of the levels, and type of the values |
 | Keys in JSON | Length, and how to compare them, but not their names |
 | CSV | Delimiter, and quote |
@@ -167,7 +175,7 @@ A piece is a part of the compressed file, because only the number of these is kn
 
 `SELECT sum(l_quantity) FROM 'lineitem.parquet'` needs four, as `sqlasm --timing` shows: for Snappy, codes with 6 bits, the sum, and the result.
 
-**Plain Rust** decompresses gzip, and reads footers, page headers, repeated codes, which rows are null, and unusual values.
+**Plain Rust** makes the tables for zstd and gzip, and reads footers, page headers, repeated codes, which rows are null, and unusual values.
 
 ## What must never break
 

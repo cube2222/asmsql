@@ -7,13 +7,13 @@
 //!
 //! Neither of them has a size that's known in advance: a few bytes can stand for many megabytes. So a step also ends once there's enough output.
 
-mod gzip;
 mod inflate;
 mod stream;
 
 use crate::{broken::require, limit::{Counted, ReadMemory}};
 use compiler::without_query;
-use gzip::Gzip;
+use compiler::deflate::WINDOW;
+use inflate::Inflate;
 use std::cell::RefCell;
 use stream::Zstd;
 pub use stream::Frames;
@@ -70,7 +70,7 @@ pub struct Decompressor {
     kind: Option<Kind>,
     input: Input,
     output: Output,
-    gzip: Gzip,
+    gzip: Inflate,
     zstd: Zstd,
     counted: Counted,
 }
@@ -166,7 +166,13 @@ impl Decompressor {
             self.kind = Some(kind);
             match kind {
                 Kind::None => {}
-                Kind::Gzip => self.gzip.start(),
+                Kind::Gzip => {
+                    self.gzip.start();
+                    // Kernels read everything that a copy could be from, also if there's nothing yet.
+                    let room = self.output.bytes.len().max(WINDOW);
+                    self.output.bytes.resize(room, 0);
+                    self.output.at = WINDOW;
+                }
                 Kind::Zstd => self.zstd.start(),
             }
         }
@@ -183,14 +189,14 @@ impl Decompressor {
         &output.bytes[output.start..output.at]
     }
 
-    /// How many bytes weren't used yet.
+    /// About how many bytes weren't used yet.
     pub fn left(&self) -> usize {
-        self.input.end - self.input.at
+        self.input.end - self.input.at - if self.kind == Some(Kind::Gzip) { self.gzip.used() } else { 0 }
     }
 
     /// Counts its memory. Has to be called after each step, because that's when it can grow.
     pub fn count(&mut self, memory: &ReadMemory) {
-        self.counted.grow_to(self.input.bytes.len() + self.output.bytes.len(), memory);
+        self.counted.grow_to(self.input.bytes.len() + self.output.bytes.len() + if self.kind == Some(Kind::Gzip) { Inflate::MEMORY } else { 0 }, memory);
     }
 }
 
@@ -204,8 +210,8 @@ pub fn gzip_page(page: &[u8], out: &mut [u8], memory: &ReadMemory) {
     thread_local! {
         static DECOMPRESSOR: RefCell<Decompressor> = RefCell::default();
     }
-    // It also has the page, the last 32 KB that copies can refer to, and some room.
-    memory.count_decoder(page.len() + 4 * STEP);
+    // It also has the page, what's decoded of it, the last 32 KB that copies can refer to, and some room.
+    memory.count_decoder(page.len() + Inflate::MEMORY + 4 * STEP);
     DECOMPRESSOR.with_borrow_mut(|decompressor| {
         decompressor.start();
         decompressor.add(page, true);

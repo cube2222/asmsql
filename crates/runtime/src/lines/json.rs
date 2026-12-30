@@ -66,7 +66,7 @@ enum Kind {
     /// Numbers, or `true` and `false`.
     Plain(Guess),
     /// Strings. If all of them are dates, timestamps or times of a day, that's what the column has, and otherwise what the strings stand for.
-    Strings(Type),
+    Strings(Guess),
     /// Objects, lists, or a mix of several kinds. The column has the text of each value exactly as it is in the file, so
     /// strings keep their quotes.
     Raw,
@@ -77,14 +77,14 @@ impl Kind {
     fn with_value(self, bytes: &[u8], place: usize, zone: Zone) -> Read<Kind> {
         let kind = match (self, bytes[place]) {
             (Kind::Raw, _) | (_, b'{' | b'[') => Kind::Raw,
-            (Kind::Strings(Type::Text), b'"') => self,
+            (Kind::Strings(Guess::Is(Type::Text)), b'"') => self,
             // Numbers in quotes stay strings, because someone wanted them to be.
             (_, b'"') => {
                 let mut memory = Unescaped::default();
                 memory.start(string_end(bytes, place + 1)?.0 - place);
                 match Guess::new(string(bytes, place, &mut memory)?, zone) {
-                    Guess::Is(ty @ (Type::Date | Type::Time | Type::TimeNs | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_))) => Kind::Strings(ty),
-                    _ => Kind::Strings(Type::Text),
+                    guess @ (Guess::Infinite | Guess::Is(Type::Date | Type::Time | Type::TimeNs | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_))) => Kind::Strings(guess),
+                    _ => Kind::Strings(Guess::Is(Type::Text)),
                 }
             }
             _ => match raw(bytes, place)? {
@@ -103,7 +103,7 @@ impl Kind {
         match (self, other) {
             (Kind::Nothing, kind) | (kind, Kind::Nothing) => kind,
             (Kind::Plain(a), Kind::Plain(b)) if ![a, b].contains(&Guess::Is(Type::Boolean)) => Kind::Plain(a.or(b)),
-            (Kind::Strings(a), Kind::Strings(b)) => Kind::Strings(Guess::Is(a).or(Guess::Is(b)).ty()),
+            (Kind::Strings(a), Kind::Strings(b)) => Kind::Strings(a.or(b)),
             _ if self == other => self,
             _ => Kind::Raw,
         }
@@ -112,7 +112,7 @@ impl Kind {
     fn ty(self) -> Type {
         match self {
             Kind::Plain(guess) => guess.ty(),
-            Kind::Strings(ty) => ty,
+            Kind::Strings(guess) => guess.ty(),
             // Without any values, others may still come later, and could be anything.
             Kind::Nothing | Kind::Raw => Type::Json,
         }
@@ -130,6 +130,8 @@ impl Json {
         for sample in samples {
             known.read(sample, zone).map_err(|Broken { at, what }| sample.error(at, what))?;
         }
+        // Without any date next to it, nobody knows what this is about.
+        known.columns.iter_mut().filter(|column| column.kind == Kind::Strings(Guess::Infinite)).for_each(|column| column.kind = Kind::Strings(Guess::Is(Type::Text)));
         let mut order: Vec<usize> = std::iter::successors(known.first, |number| known.columns[*number].next).collect();
         if !options.columns.is_empty() {
             known.keep(options.columns.iter().map(|(name, _)| &name[..]), &mut order);
@@ -156,7 +158,7 @@ impl Column {
         let format = if ty == Type::Date { &formats[0] } else if ty.is_timestamp() { &formats[1] } else { &None };
         let stored = Reading::parsed(ty);
         self.kind = match self.kind {
-            Kind::Strings(_) if format.is_some() || ty == Type::Text => Kind::Strings(Type::Text),
+            Kind::Strings(_) if format.is_some() || ty == Type::Text => Kind::Strings(Guess::Is(Type::Text)),
             Kind::Plain(_) if stored == Some(Type::Float64) => Kind::Plain(Guess::Is(Type::Float64)),
             kind if format.is_none() && stored == Some(kind.ty()) => kind,
             // The query calculates it from what's in the file.
@@ -173,7 +175,7 @@ const LONG: usize = 100;
 
 impl Json {
     fn is_long(&self, column: &Column) -> bool {
-        column.kind == Kind::Strings(Type::Text) && column.bytes >= self.rows * LONG
+        column.kind == Kind::Strings(Guess::Is(Type::Text)) && column.bytes >= self.rows * LONG
     }
 }
 
@@ -326,8 +328,8 @@ impl Format for Json {
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]) {
         match self.columns[column].kind {
             Kind::Plain(guess) => (Converter::new(guess.ty()), &ENDS),
-            Kind::Strings(Type::Text) => (Some(if self.is_long(&self.columns[column]) { Converter::JsonLongText } else { Converter::JsonText }), &ENDS),
-            Kind::Strings(ty) => (Converter::new(ty), &STRING_ENDS),
+            Kind::Strings(Guess::Is(Type::Text)) => (Some(if self.is_long(&self.columns[column]) { Converter::JsonLongText } else { Converter::JsonText }), &ENDS),
+            Kind::Strings(guess) => (Converter::new(guess.ty()), &STRING_ENDS),
             Kind::Nothing | Kind::Raw => (Some(Converter::JsonRaw), &ENDS),
         }
     }

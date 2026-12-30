@@ -2,7 +2,8 @@
 
 use super::{expression::{Scope, expression, literal_of, string}, intervals, lambda::Items, maps, structs, types, unsupported};
 use crate::{
-    Comparison, ConstantText, Each, Expr, ExprKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
+    Comparison, ConstantText, Each, Expr, ExprKind, IntervalKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
+    intervals::{simple_length, simple_pack_large, unpacked},
     json_values::{Form, Shape, Step},
     lists::{Item, Joined, List, ListKind, ListOrder, ListRow, MOST_MADE, SplitItems, list_of, same_float},
 };
@@ -320,9 +321,14 @@ enum Wanted {
     Impossible,
 }
 
-/// A constant list of intervals with all of their parts, but only with their lengths. That's all that matters for comparing them.
-fn with_lengths(list: Expr) -> Expr {
-    let (ExprKind::Text(text), Some(intervals::PARTS)) = (&list.kind, values_of(list.ty)) else { return list };
+/// A constant list of intervals with all of their parts, but only with [what they're compared by](intervals::key). For large ones, that's a text.
+fn with_lengths(list: Expr, next_to_large: bool) -> Expr {
+    let (ExprKind::Text(text), Some(of @ (intervals::PARTS | intervals::LARGE))) = (&list.kind, values_of(list.ty)) else { return list };
+    if next_to_large || of == intervals::LARGE {
+        let lengths: Vec<Option<Vec<u8>>> = List::new(of, text.bytes()).iter().map(|item| item.map(|item| if let Item::Bytes(bytes) = item { simple_length(&simple_pack_large(unpacked(bytes))) } else { unreachable!("they have several parts") })).collect();
+        let lengths: Vec<Option<Item>> = lengths.iter().map(|length| length.as_deref().map(Item::Bytes)).collect();
+        return Expr::list(Type::Text, &lengths);
+    }
     let length = |item| if let Item::Bytes(bytes) = item { TextFunction::Prefix(64).apply(bytes) } else { unreachable!("they have several parts") };
     let lengths: Vec<Option<Item>> = List::new(intervals::PARTS, text.bytes()).iter().map(|item| item.map(length).map(Item::Number)).collect();
     Expr { ty: Type::list(intervals::LENGTH), ..Expr::text(&list_of(intervals::LENGTH, &lengths)) }
@@ -337,14 +343,18 @@ fn wanted(value: Expr, list: Expr) -> Result<(Wanted, Expr)> {
         let (value, list) = (both.next().expect("there are two")?, both.next().expect("there are two")?);
         return wanted(item(value, long(1)), list);
     }
-    let list = with_lengths(list);
+    let is_about_lengths = values_of(list.ty).is_some_and(intervals::is_interval) && intervals::is_interval(value.ty);
+    let list = with_lengths(list, value.ty == intervals::LARGE);
     let of = values_of(list.ty).expect("it's a list");
     if types::is_null(&value) {
         return Ok((Wanted::Value(Expr::null(of)), list));
     }
-    if intervals::is_interval(of) && of != intervals::PARTS && intervals::is_interval(value.ty) {
+    if intervals::is_interval(of) && !intervals::has_parts(of) && intervals::is_interval(value.ty) {
         // Those of the list are only their length.
         return Ok((Wanted::Value(types::converted(intervals::key(value), of)), list));
+    }
+    if of == Type::Text && is_about_lengths {
+        return Ok((Wanted::Value(intervals::key(intervals::as_kind(value, IntervalKind::Large)?)), list));
     }
     let common = types::common(value.ty, of)?;
     if common == of {
@@ -488,7 +498,7 @@ pub fn in_order(value: Expr) -> Expr {
 
 /// Whether [`in_order`] changes values of this type.
 pub fn has_other_order(ty: Type) -> bool {
-    ty == intervals::PARTS || values_of(ty).is_some()
+    intervals::has_parts(ty) || values_of(ty).is_some()
 }
 
 fn sort_key(list: Expr, with_list: bool) -> Expr {

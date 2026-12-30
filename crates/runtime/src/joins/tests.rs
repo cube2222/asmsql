@@ -70,7 +70,7 @@ fn run(plan: &Plan, tables: &[&[Row]], seed: u64) -> Result<Vec<Vec<Option<i64>>
         let joins = JoinOptions { rule, always_sorts: i % 2 == 1, ..Default::default() };
         let engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
         let query = Query::new(plan.clone(), vec![String::new(); count]);
-        let front_end = |_: &Known| Ok(Program { queries: vec![query.clone()], root: 0, first: vec![] });
+        let front_end = |_: &Known| Ok(Program { queries: vec![query.clone()], root: 0, first: vec![], has_intervals: false });
         let memory = QueryMemory::new(1 << 30);
         let (rows, _) = Execution::new(&engine, &tables, &memory, Notes::None).run_program(&front_end, &Cancel::new()).map_err(|error| error.to_string())?;
         let value = |value: Option<Value>| value.map(|value| match value {

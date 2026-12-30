@@ -455,14 +455,14 @@ impl Engine {
                         if !streamed.is_empty() {
                             // These threads are busy enough with one chunk.
                             streaming.drain(..).for_each(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-                            let (files, next) = (Arc::new(streamed), Arc::new(AtomicUsize::new(0)));
+                            let (files, progress) = (Arc::new(streamed), Arc::new(lines::Progress::default()));
                             for _ in 0..files.len().min(threads) {
-                                let (chunk, sender, files, next, budget) = (chunk.clone(), sender.clone(), files.clone(), next.clone(), budget.clone());
+                                let (chunk, sender, files, progress, budget) = (chunk.clone(), sender.clone(), files.clone(), progress.clone(), budget.clone());
                                 streaming.push(scope.spawn(move || {
                                     let RunningChunk::Lines(scan) = &chunk.of else { unreachable!("only these are decompressed like that") };
                                     let ahead = if threads == 1 { 0 } else { 2 };
                                     let send = |piece: Result<(lines::Morsel, Fetched)>| sender.send(piece.map(|(morsel, data)| Morsel(number, MorselOf::Lines(morsel, data)))).is_ok();
-                                    Streams { scan, files: &files, next: &next, ahead, io: &self.io, budget, memory, stop }.run(&send);
+                                    Streams { scan, files: &files, progress: &progress, threads, ahead, io: &self.io, budget, memory, stop }.run(&send);
                                 }));
                             }
                         }

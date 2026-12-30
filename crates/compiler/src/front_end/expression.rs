@@ -609,6 +609,13 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             Ok(Expr::text(if types::is_null(&value) && !types::is_typed_null(&value) { "\"NULL\"".into() } else { value.ty.name() }.as_bytes()))
         }
         ("setseed", [value]) => random::set_seed(expr, value),
+        ("isinf" | "isfinite", [value]) => {
+            let days = expression(value, scope)?;
+            if !types::is_moment(days.ty) {
+                return expression(&filled(if name == "isinf" { "abs(a) = 'inf'::DOUBLE" } else { "abs(a) < 'inf'::DOUBLE" }, &[("a", value)]), scope);
+            }
+            Ok(if name == "isinf" { days.is_infinite() } else { not(days.is_infinite()) })
+        }
         ("make_interval", [years, months, weeks, days, hours, minutes, seconds]) => {
             let values = [("a", years), ("b", months), ("c", weeks), ("d", days), ("e", hours), ("f", minutes), ("g", seconds)];
             expression(&filled("to_years(a) + to_months(b) + to_days(7 * c + d) + to_hours(e) + to_minutes(f) + to_seconds(g)", &values), scope)
@@ -1106,7 +1113,7 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     if known.ty == Type::Json {
         return json::one_of(known, list, scope);
     }
-    if known.is_composite() {
+    if known.is_composite() || known.ty == intervals::LARGE {
         let same = list.iter().map(|other| comparison(value, Comparison::Eq, other, scope)).collect::<Result<Vec<Expr>>>()?;
         return Ok(same.into_iter().reduce(types::or).expect("the list isn't empty"));
     }
@@ -1114,7 +1121,8 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     for expr in list {
         // Next to a moment, the value would have to become one as well.
         let is_known = |value: Expr| types::constant(&value).is_some() && (value.ty.zone().is_none() || known.ty.zone().is_some());
-        let is_constant = string(expr).is_some() || integer(expr).is_some() || is_known(expression(expr, scope)?);
+        let is_infinite = string(expr).is_some_and(|text| known.ty.infinity().is_some() && literal_of(text, known.ty).is_ok_and(|value| types::infinite(&value, known.ty).is_some()));
+        let is_constant = !is_infinite && (string(expr).is_some() || integer(expr).is_some() || is_known(expression(expr, scope)?));
         if is_constant { constants.push(expr) } else { others.push(expr) }
     }
     let mut any = if constants.is_empty() { None } else { Some(one_of_constants(known, &constants, scope)?) };
@@ -1166,6 +1174,9 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
             Side::Value(constant) => constant,
             _ => return not_supported(),
         };
+        if types::infinite(&constant, value.ty).is_some() {
+            return not_supported();
+        }
         let constant = intervals::key(constant);
         let comparable = constant.ty == value.ty || types::is_exact_number(constant.ty) && types::is_exact_number(value.ty);
         if comparable && let Some(number) = constant.large_constant() {
@@ -1299,7 +1310,9 @@ fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
 }
 
 fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
-    type_in(ty, scope.around().context.zone)
+    let context = scope.around().context;
+    let ty = type_in(ty, context.zone)?;
+    Ok(if ty == intervals::PARTS { context.type_of_intervals() } else { ty })
 }
 
 /// The type, in a session with this time zone.
@@ -1389,7 +1402,7 @@ enum ResultOf {
     /// It's a float, but stands for a value of this type.
     AverageOf(Type),
     /// The parts are the sums of the months, days and microseconds of an interval, and maybe how many there were.
-    Interval { is_average: bool },
+    Interval { is_average: bool, is_large: bool },
     /// The parts are the sum of the numbers that are stored for a `UBIGINT`, and how many there were.
     Stored { is_average: bool },
     Quantiles(Quantiles),
@@ -1447,8 +1460,8 @@ impl Aggregates {
         if let ResultOf::Quantiles(quantiles) = &self.result {
             return quantiles.value(columns);
         }
-        if let ResultOf::Interval { is_average } = self.result {
-            return intervals::of_sums(columns, is_average);
+        if let ResultOf::Interval { is_average, is_large } = self.result {
+            return intervals::of_sums(columns, is_average, is_large);
         }
         if let ResultOf::Struct(parts) = self.result {
             return parts.value(&mut columns);
@@ -1594,7 +1607,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let precision = if name == summary::ROUGH_COUNT { Precision::Rough } else { Precision::Approximate };
             return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: intervals::sortable(value.remove(0)), precision }]));
         }
-        "sum" | "avg" if let Ok(value) = &value && value.ty == intervals::PARTS => {
+        "sum" | "avg" if let Ok(value) = &value && intervals::has_parts(value.ty) => {
             if is_distinct {
                 return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
             }
@@ -1602,7 +1615,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let is_average = name == "avg";
             let count = is_average.then(|| Aggregate::Count(parts.micros.clone()));
             let sums = [parts.months, parts.days, parts.micros].map(Aggregate::Sum);
-            return Ok(Aggregates::with(sums.into_iter().chain(count).collect(), ResultOf::Interval { is_average }));
+            return Ok(Aggregates::with(sums.into_iter().chain(count).collect(), ResultOf::Interval { is_average, is_large: value.ty == intervals::LARGE }));
         }
         "product" => of_numbers(&|of| Aggregate::Product(if of.ty.is_float() { of } else { of.convert(Type::Float64) }), value?, &[])?,
         "bit_and" | "bit_or" | "bit_xor" => {
@@ -1728,7 +1741,7 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     let value = if has_json { making_json::value(value, scope)? } else { exact(value, scope)? };
     let ty = value.ty;
     let mut value = value.without_small();
-    if is_distinct && value.ty == intervals::PARTS {
+    if is_distinct && intervals::has_parts(value.ty) {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
     if joins == Joins::Values {

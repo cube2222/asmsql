@@ -11,13 +11,13 @@ use super::{
     strings::{BatchMemory, StringBuffers},
 };
 use crate::{
-    broken::require,
+    broken::fail,
     kernels::decode,
     limit::{Buffer, ReadMemory},
 };
 use compiler::{
     ColumnType, Conversion, Decoder, ROWS_PER_STEP, Text, Type,
-    intervals::{IN_FILE, LONG},
+    intervals::{IN_FILE, LONG, is_cut},
     large, uuid,
 };
 
@@ -39,7 +39,8 @@ pub struct WideBuffers {
 #[derive(Clone, Copy)]
 pub enum WideKind {
     Decimals(Physical),
-    Intervals,
+    /// Whether their lengths are needed, and not only the parts. Then they have to fit in 64 bits.
+    Intervals { needs_length: bool },
     Uuids,
 }
 
@@ -47,16 +48,16 @@ impl WideKind {
     pub fn physical(self) -> Physical {
         match self {
             WideKind::Decimals(physical) => physical,
-            WideKind::Intervals => Physical::FixedBytes(IN_FILE),
+            WideKind::Intervals { .. } => Physical::FixedBytes(IN_FILE),
             WideKind::Uuids => Physical::FixedBytes(uuid::IN_FILE),
         }
     }
 }
 
-/// If the values of a column are intervals or UUIDs.
-pub fn kind_of(ty: Type, conversion: Option<Conversion>) -> Option<WideKind> {
+/// If the values of a column are intervals or UUIDs. For intervals, `needs_length` says whether [their lengths matter](WideKind::Intervals).
+pub fn kind_of(ty: Type, conversion: Option<Conversion>, needs_length: bool) -> Option<WideKind> {
     match (ty, conversion) {
-        (Type::Interval(_), _) => Some(WideKind::Intervals),
+        (Type::Interval(_), _) => Some(WideKind::Intervals { needs_length }),
         (_, Some(Conversion::Uuid)) => Some(WideKind::Uuids),
         _ => None,
     }
@@ -104,12 +105,15 @@ impl<'a> WideNumbers<'a> {
         if let Physical::FixedBytes(size) = self.kind.physical() {
             let (start, bytes) = packed(&mut self.content, count, size, &mut self.stored);
             let kernel = match self.kind {
-                WideKind::Intervals => Decoder::Intervals,
+                WideKind::Intervals { .. } => Decoder::Intervals,
                 WideKind::Uuids => Decoder::Uuids,
                 WideKind::Decimals(_) => Decoder::BigEndian { ty: ColumnType::Text, bytes },
             };
             unsafe { decode(kernel)(start, all / ROWS_PER_STEP, long, to.as_mut_ptr().cast()) };
-            require(!matches!(self.kind, WideKind::Intervals) || to[..count].iter().all(|interval| interval.len() > 0), "an interval is too long");
+            if matches!(self.kind, WideKind::Intervals { needs_length: true }) && to[..count].iter().any(|interval| interval.len() == LONG && is_cut(unsafe { interval.bytes() })) {
+                // The planner takes [large ones](compiler::IntervalKind::Large) then. Short ones always fit, because their time has 32 bits in the file.
+                fail(compiler::Error::OutOfRange.into());
+            }
         } else {
             to[..count].fill_with(|| self.content.read(|r| unsafe { large::to_text(wide(with_length(r)), &mut long) }));
         }

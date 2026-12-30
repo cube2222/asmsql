@@ -1,16 +1,17 @@
 //! Reads compressed files with lines.
 //!
-//! Nobody can start in the middle of such a file. So there are three ways, and in each of them, the pieces that a file is split into are parts of the compressed file, because only their
+//! Nobody can start in the middle of such a file. So there are four ways, and in each of them, the pieces that a file is split into are parts of the compressed file, because only their
 //! number is known in advance:
 //!
 //! 1. **A small file** is a single piece. The thread that gets it decompresses it itself, and goes through the lines right after that. With many files, nothing has to wait for anything.
-//! 2. **A large file** gets a thread of its own, which decompresses one piece after the other, and passes on what comes out. All others look for lines and fields in there.
-//! 3. **If there are many frames** in a file with zstd, each of them can be decompressed on its own. Finding out where they start only takes a look at the header of each block. So
+//! 2. **If there are many frames** in a large file with zstd, each of them can be decompressed on its own. Finding out where they start only takes a look at the header of each block. So
 //!    each piece is the frames that start in it, and it's like a small file.
+//! 3. **A large file with gzip** has blocks. Where they start has to be guessed, and each of them can refer to what comes before it. How that works is in [`blocks`].
+//! 4. **Any other large file** gets a thread of its own, which decompresses one piece after the other, and passes on what comes out. All others look for lines and fields in there.
 //!
 //! A few bytes can stand for very many. So what comes out of a piece is passed on in several **chunks** if it's a lot, and nobody has to have all of it at once.
 
-use super::{LineFile, Morsel, Scan};
+use super::{LineFile, Morsel, Scan, blocks::{Links, Part}};
 use crate::{
     Error, Result,
     broken::reading,
@@ -24,7 +25,7 @@ use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
 
@@ -46,6 +47,17 @@ impl Pieces {
     }
 }
 
+/// Where a piece starts. Only errors need that, to say which line it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PieceStart {
+    /// With a file or a frame, at this byte.
+    Frame(u64),
+    /// With a block in a file with gzip, at this bit.
+    Block(u64),
+    /// Where the piece before it has ended, which nobody knows anymore.
+    Unknown,
+}
+
 /// How the bytes of a piece get to whoever goes through its lines.
 #[derive(Default)]
 pub enum More {
@@ -54,10 +66,12 @@ pub enum More {
     Nothing,
     /// They have to be decompressed first, in chunks of about this size.
     Compressed(usize),
+    /// The same for a part of a file with gzip.
+    Part(usize, Box<Part>),
     /// Another thread decompresses them, and more of them come here.
     Chunks(Receiver<Result<Fetched>>),
     /// Some of them were decompressed, and this has the rest. It can be another thread that goes on with it.
-    Started(usize, Box<Decompressor>),
+    Started(usize, Box<Decompressor>, Option<Box<Part>>),
 }
 
 /// What a thread needs for decompressing. It keeps it for the next file.
@@ -69,16 +83,30 @@ pub struct Decompressing {
 
 impl Decompressing {
     /// The next chunk of a piece, and how it goes on after that.
-    fn next(&mut self, most: usize, mut decompressor: Box<Decompressor>, reservation: Option<Reservation>, scan: &Scan, file: usize, memory: &ReadMemory) -> Result<(Fetched, More)> {
-        let output = reading(|| scan.table.files[file].storage.name(), || Ok(decompressor.next(most)))?;
-        let (chunk, has_more) = (chunk(output, scan.pool, reservation), output.len() >= most);
-        self.counted.grow_to(2 * most, memory);
-        decompressor.count(memory);
-        if has_more {
-            return Ok((chunk, More::Started(most, decompressor)));
+    #[allow(clippy::too_many_arguments)]
+    fn next(&mut self, most: usize, mut decompressor: Box<Decompressor>, part: Option<Box<Part>>, reservation: Option<Reservation>, scan: &Scan, file: usize, memory: &ReadMemory) -> Result<(Fetched, More)> {
+        let name = || scan.table.files[file].storage.name();
+        let now = Instant::now();
+        let output = reading(name, || Ok(decompressor.next(most)))?;
+        if let Some(part) = &part {
+            part.links.count_decompressing(now.elapsed());
         }
-        self.decompressor = Some(decompressor);
-        Ok((chunk, More::Nothing))
+        let (chunk, has_more) = (chunk(output, scan.pool, reservation), output.len() >= most);
+        // Counting can wait for memory, so everything that others wait for comes first.
+        if !has_more {
+            self.decompressor = match part {
+                Some(mut part) => reading(name, || Ok(part.finish(decompressor)))?,
+                None => Some(decompressor),
+            };
+            if let Some(decompressor) = &mut self.decompressor {
+                decompressor.count(memory);
+            }
+            self.counted.grow_to(2 * most, memory);
+            return Ok((chunk, More::Nothing));
+        }
+        decompressor.count(memory);
+        self.counted.grow_to(2 * most, memory);
+        Ok((chunk, More::Started(most, decompressor, part)))
     }
 }
 
@@ -91,30 +119,45 @@ fn chunk(bytes: &[u8], pool: &Arc<BufferPool>, reservation: Option<Reservation>)
 }
 
 impl More {
-    /// Decompresses the first chunk of a piece, if nobody has done that.
-    pub fn start(self, mut data: Fetched, scan: &Scan, file: usize, own: &mut Decompressing, memory: &ReadMemory) -> Result<(Fetched, More)> {
-        let More::Compressed(most) = self else { return Ok((data, self)) };
-        let mut decompressor = own.decompressor.take().unwrap_or_default();
-        decompressor.start();
-        decompressor.add(&data.ranges[0], true);
+    /// What the pieces of the file tell each other, if there's something.
+    pub fn links(&self) -> Option<Arc<Links>> {
+        if let More::Part(_, part) = self { Some(part.links.clone()) } else { None }
+    }
+
+    /// Decompresses the first chunk of a piece, if nobody has done that. Without a result, nobody needs it anymore.
+    pub fn start(self, mut data: Fetched, scan: &Scan, file: usize, own: &mut Decompressing, memory: &ReadMemory, is_needed: &dyn Fn() -> bool) -> Result<Option<(Fetched, More)>> {
+        let (most, decompressor, part) = match self {
+            More::Compressed(most) => {
+                let mut decompressor = own.decompressor.take().unwrap_or_default();
+                decompressor.start();
+                decompressor.add(&data.ranges[0], true);
+                (most, decompressor, None)
+            }
+            More::Part(most, mut part) => {
+                let Some(decompressor) = part.start(&mut own.decompressor, is_needed) else { return Ok(None) };
+                scan.files[file].starts.lock().unwrap()[part.piece] = part.start;
+                (most, decompressor, Some(part))
+            }
+            _ => return Ok(Some((data, self))),
+        };
         // As long as nobody has gone through the first chunk, the next file isn't read if there's only room for one. With a `LIMIT`, it may not be needed.
         let reservation = data.take_reservation();
         drop(data);
-        own.next(most, decompressor, reservation, scan, file, memory)
+        own.next(most, decompressor, part, reservation, scan, file, memory).map(Some)
     }
 
     /// The next chunk of the piece.
     pub fn next(&mut self, scan: &Scan, file: usize, own: &mut Decompressing, memory: &ReadMemory) -> Result<Option<Fetched>> {
         match std::mem::take(self) {
             More::Nothing => Ok(None),
-            More::Compressed(_) => unreachable!("it was started"),
+            More::Compressed(_) | More::Part(..) => unreachable!("it was started"),
             More::Chunks(chunks) => {
                 let next = chunks.recv().ok().transpose();
                 *self = More::Chunks(chunks);
                 next
             }
-            More::Started(most, decompressor) => {
-                let (next, more) = own.next(most, decompressor, None, scan, file, memory)?;
+            More::Started(most, decompressor, part) => {
+                let (next, more) = own.next(most, decompressor, part, None, scan, file, memory)?;
                 *self = more;
                 Ok(Some(next))
             }
@@ -122,12 +165,21 @@ impl More {
     }
 }
 
+/// How far all threads together are with the large files.
+#[derive(Default)]
+pub struct Progress {
+    next: AtomicUsize,
+    done: AtomicUsize,
+}
+
 /// What the threads that only decompress need.
 pub struct Streams<'a, 'q> {
     pub scan: &'a Scan<'q>,
     /// The files that they take, one after the other.
     pub files: &'a [usize],
-    pub next: &'a AtomicUsize,
+    pub progress: &'a Progress,
+    /// How many threads go through the lines.
+    pub threads: usize,
     /// How many pieces of a file to read ahead.
     pub ahead: usize,
     pub io: &'a Runtime,
@@ -140,7 +192,7 @@ pub struct Streams<'a, 'q> {
 const LARGEST_FRAME: u64 = 8 << 20;
 
 /// Why a thread stops early. Without an error, nobody needs more of the file.
-type Ended<T> = std::result::Result<T, Option<Error>>;
+pub type Ended<T> = std::result::Result<T, Option<Error>>;
 
 fn error(error: Error) -> Option<Error> {
     Some(error)
@@ -150,13 +202,14 @@ impl Streams<'_, '_> {
     /// Decompresses files until there are none left. They have more than one piece. `ready` passes on the pieces, and returns false if nobody needs them anymore.
     pub fn run(&self, ready: &dyn Fn(Result<(Morsel, Fetched)>) -> bool) {
         let mut decompressor = Decompressor::default();
-        while let Some(file) = self.files.get(self.next.fetch_add(1, Relaxed)) && !self.stop.is_stopped() {
+        while let Some(file) = self.files.get(self.progress.next.fetch_add(1, Relaxed)) && !self.stop.is_stopped() {
             // Each file counts its memory on its own, and the next one uses it again.
             let run = || self.file(*file, &mut decompressor, ready).err().flatten().map_or(Ok(()), Err);
             if let Err(error) = reading(|| self.scan.table.files[*file].storage.name(), run) {
                 ready(Err(error));
                 return;
             }
+            self.progress.done.fetch_add(1, Relaxed);
         }
     }
 
@@ -166,8 +219,16 @@ impl Streams<'_, '_> {
         let send = |morsel: Morsel, data: Fetched| if ready(Ok((morsel, data))) { Ok(()) } else { Err(None) };
         let mut held = VecDeque::new();
         // If only the first rows are needed, there's only room for one piece at a time.
-        if self.ahead > 0 && self.frames(file, &mut input, &mut held, &send)? {
-            return Ok(());
+        if self.ahead > 0 {
+            held.push_back(input.next(false)?);
+            let is_done = match Kind::of(&held[0].0.ranges[0]) {
+                Kind::Zstd => self.frames(file, &mut input, &mut held, &send)?,
+                Kind::Gzip => self.blocks(file, &mut input, &mut held, &send)?,
+                Kind::None => false,
+            };
+            if is_done {
+                return Ok(());
+            }
         }
         let memory = ReadMemory::new(self.memory);
         let most = self.scan.pieces.chunk;
@@ -228,14 +289,8 @@ impl Streams<'_, '_> {
         }
     }
 
-    /// If a file has many frames, passes on those that start in each piece, and returns true. Otherwise, the pieces that it has read are in `held`.
+    /// If a file has many frames, passes on those that start in each piece, and returns true. Otherwise, the pieces that it has read are in `held`, which already has the first one.
     fn frames(&self, file: usize, input: &mut Input, held: &mut VecDeque<(Fetched, Option<Reservation>)>, send: &dyn Fn(Morsel, Fetched) -> Ended<()>) -> Ended<bool> {
-        let (data, reservation) = input.next(false)?;
-        let is_zstd = Kind::of(&data.ranges[0]) == Kind::Zstd;
-        held.push_back((data, reservation));
-        if !is_zstd {
-            return Ok(false);
-        }
         // Most files have a single one, which only turns out once enough of it is there.
         let (mut frames, mut bytes, size) = (Frames::default(), held[0].0.ranges[0].to_vec(), input.file.size);
         let mut there = bytes.len() as u64;
@@ -283,15 +338,52 @@ impl Streams<'_, '_> {
                 };
                 len = (end - start) as usize;
             }
-            self.scan.files[file].starts.lock().unwrap().push(start);
+            self.scan.files[file].starts.lock().unwrap().push(PieceStart::Frame(start));
             let data = chunk(&bytes[..len], self.scan.pool, reservation);
             bytes.drain(..len);
             start += len as u64;
             // In CSV, others wait for the end of a piece if it has several chunks. So it's better to have only one.
-            let expected = (len as f64 * self.scan.table.ratio.expect("the file is compressed")) as usize;
-            let more = More::Compressed((2 * expected).clamp(self.scan.pieces.chunk, super::LARGEST_CHUNK.max(self.scan.pieces.chunk)));
+            let more = More::Compressed(self.single_chunk(len));
             // Where it starts in the output isn't known.
             send(Morsel { file, piece, start: (piece as u64) << super::BITS_IN_PIECE, more }, data)?;
+        }
+        Ok(true)
+    }
+}
+
+impl Streams<'_, '_> {
+    /// The most bytes of a chunk, so that a piece of this size probably only has one.
+    fn single_chunk(&self, len: usize) -> usize {
+        let expected = (len as f64 * self.scan.table.ratio.expect("the file is compressed")) as usize;
+        (2 * expected).clamp(self.scan.pieces.chunk, super::LARGEST_CHUNK.max(self.scan.pieces.chunk))
+    }
+
+    /// If a file with gzip has blocks that can be found, passes on its pieces, and returns true. Whoever gets one finds out where its blocks are. Otherwise, it's as for
+    /// [frames](Self::frames).
+    fn blocks(&self, file: usize, input: &mut Input, held: &mut VecDeque<(Fetched, Option<Reservation>)>, send: &dyn Fn(Morsel, Fetched) -> Ended<()>) -> Ended<bool> {
+        // Each file has a thread that decompresses it from start to end. With enough of them, all threads have something to do, and that costs less.
+        let threads = self.threads as f64 / (self.files.len() - self.progress.done.load(Relaxed)) as f64;
+        if input.pieces == 1 || threads <= 2.0 {
+            return Ok(false);
+        }
+        held.push_back(input.next(true)?);
+        if Part::find(&held[1].0.ranges[0]).is_none() {
+            // It's probably a single block.
+            return Ok(false);
+        }
+        *self.scan.files[file].starts.lock().unwrap() = vec![PieceStart::Unknown; input.pieces];
+        let links = Links::new(threads);
+        let mut held = held.drain(..).map(|(data, reservation)| (Arc::new(data), reservation)).collect::<VecDeque<_>>();
+        for piece in 0..input.pieces {
+            if piece > 0 && piece + 1 < input.pieces {
+                let (data, reservation) = input.next(true)?;
+                held.push_back((Arc::new(data), reservation));
+            }
+            let (own, reservation) = held.pop_front().expect("there's one for each piece");
+            let next = held.front().map(|(data, _)| data.clone());
+            let more = More::Part(self.single_chunk(own.ranges[0].len()), Box::new(Part::new(links.clone(), piece, (piece * self.scan.pieces.size) as u64, own, next, piece + 2 == input.pieces)));
+            // Where it starts in the output isn't known.
+            send(Morsel { file, piece, start: (piece as u64) << super::BITS_IN_PIECE, more }, Fetched::nothing(self.scan.pool.clone(), reservation))?;
         }
         Ok(true)
     }

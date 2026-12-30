@@ -13,7 +13,7 @@ All measurements are from the remote machine with 8 cores (Graviton5), next to m
 
 ## Intervals
 
-An interval has one of four kinds, which are a part of its type. They only depend on how it's written in the query:
+An interval has one of five kinds, which are a part of its type. They only depend on how it's written in the query:
 
 | Kind | Stored as | Examples |
 |---|---|---|
@@ -21,6 +21,7 @@ An interval has one of four kinds, which are a part of its type. They only depen
 | Passed | The same, but it's added as time that really passes | The difference of two timestamps with a time zone |
 | Time | One number, and all of it is time | `n * INTERVAL '1 hour'`, `INTERVAL '26 hours'` |
 | Parts | Like a text of 12 or 16 bytes | `age(a, b)`, `INTERVAL '1 month'`, `t - u + INTERVAL '26 hours'` |
+| Large | Like a text of 20 bytes | `INTERVAL '1000000 years'`, or everything with parts once a query needs more than 292,000 years |
 
 - **Parts look like a text to everything that moves or sorts values.** The text starts with the length, with its most significant byte first and the sign flipped, and the days and months come after it. So `max`, windows, lists and quantiles work without knowing about intervals, and the length alone is a single load.
 - **Comparing, joining, grouping and sorting go by the length.** A month has 30 days there, and a day 24 hours, as in PostgreSQL and DuckDB. Groups use the length as their key, and show the smallest value of each group.
@@ -45,6 +46,28 @@ As CPU time in ms for 5M timestamps `l`, where `d` is `l - TIMESTAMP '...'`:
 | Groups by `age` of a date | - | 146 | 244 |
 | `max(age(l, ...)::VARCHAR)` | - | 307 | 468 |
 | `max(l + i)`, where `i` is stored with parts | - | 259 | 315 |
+
+<a id="long-intervals"></a>
+### Long intervals
+
+Months and days have 32 bits each, as in the other engines. So an interval can have 178,956,970 years, but from about 292,000 on, its length in microseconds doesn't fit in 64 bits. Hardly any query has such intervals, and it should cost the others nothing:
+
+- **A constant says so while planning.** For everything that's calculated, cast from text or read from a file, nobody knows it before. There, the length is checked anyway, and if it doesn't fit, the planner starts the statement again with large intervals. This is also done if something else was out of range, because an error can't say what it was about.
+- **A large one has a length of 96 bits.** It comes first, with its most significant byte at the start, so everything that sorts or compares texts still works. What it's compared by is only these 12 bytes, which is a text without an address.
+- **Whatever only needs the parts never starts again,** such as `extract(year FROM i)` for a column of a file.
+- **All tests for intervals also run with large ones,** and have to return the same.
+- **Normal intervals take as long as before.** Only `TRY_CAST(s AS INTERVAL)` has one check more, which takes about 1 ns for each row.
+
+<a id="infinite-dates"></a>
+## Infinite dates
+
+They're the largest number of the type and its negative, as in DuckDB. For everything that only compares, sorts or moves values, that's enough. Calculating with them is what needs care: a day after the last number is an error, and a day before it a date in the year 5881580.
+
+- **Only calculations look for them, and only if there can be some.** The largest and smallest value of a column nearly always rule it out, and then the generated code is the same as before. They're missing for CSV, JSON, and a few Parquet files.
+- **What it costs,** as CPU time over 6M rows: nothing measurable for Parquet, in 14 queries. For CSV, seven queries take 0 to 5% longer, apart from groups by `date_trunc('month', t)`, with 165 instead of 150 ms.
+- **It's one check for a whole calculation, and not for each step of it.** `date_trunc('month', t) + INTERVAL '1 day'` has about ten steps. If `t` is infinite, so is the result, whatever is in between. If the result isn't a date or a timestamp, it's null.
+- **The check is added when the code is generated,** after all rules of the optimizer. So these still see `t::DATE = '2024-01-01'` as a condition about `t`, and skip row groups.
+- **Texts take the rare path** that's there for years after 9999 anyway, so printing a usual date takes as long as before.
 
 ## Functions of dates
 
@@ -133,5 +156,4 @@ With a dictionary, which most files have for dates, each text is only read once.
 - **Formats and time zones from a column.**
 - **`RANGE` frames of days or months over moments,** unless the zone always has the same offset. Around a change, the start of the frame would have to move back, which our loops can't do. A number of hours works.
 - **`TIMETZ`,** and types with fewer digits, such as `TIME(3)`.
-- **Casting a column of texts to an interval.** Constants work.
 - **Not tried:** keeping the date part of `strftime` for rows of the same day. That would only help if rows are in the order of time.

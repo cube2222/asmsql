@@ -32,6 +32,7 @@ mod grouping_sets;
 #[allow(dead_code)]
 mod handmade;
 mod integers;
+mod infinite_dates;
 mod intervals;
 mod join_order;
 mod joins;

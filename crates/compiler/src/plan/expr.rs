@@ -465,15 +465,15 @@ impl Expr {
         if zone.only_offset().is_some() {
             return first;
         }
-        let offset = Expr::in_zone(ZoneFunction { zone, kind: ZoneKind::Offset, units }, self, Type::Int64);
+        let offset = Expr::in_zone(ZoneFunction { zone, kind: ZoneKind::Offset, units }, self.clone(), Type::Int64);
         offsets.fold(first, |others, (known, text)| Expr::case(Expr::compare(Comparison::Eq, offset.clone(), Expr::constant(known, Type::Int64)), text, others))
     }
 
-    /// A moment is printed as its local time, and how far that's ahead of UTC.
+    /// A moment is printed as its local time, and how far that's ahead of UTC. An infinite one has no offset.
     fn printed_parts(self) -> Vec<Expr> {
         let Some(zone) = self.ty.zone().filter(|_| !matches!(self.kind, ExprKind::Null | ExprKind::Constant(_))) else { return vec![self] };
         let (units, ty) = (if self.ty.has_nanos() { 1000 } else { 1 }, self.ty.without_zone());
-        vec![Expr::in_zone(ZoneFunction { zone, kind: ZoneKind::ToLocal, units }, self.clone(), ty), self.offset_text()]
+        vec![Expr::in_zone(ZoneFunction { zone, kind: ZoneKind::ToLocal, units }, self.clone(), ty), Expr::case(self.clone().is_infinite(), Expr::text(b""), self.offset_text())]
     }
 
     /// Puts constants next to each other together, and leaves out what makes no difference.
@@ -741,6 +741,8 @@ impl Expr {
             ExprKind::And(parts) => return parts.iter().map(change).reduce(Expr::and).expect("there are at least two"),
             ExprKind::Or(parts) => return parts.iter().map(change).reduce(Expr::or).expect("there are at least two"),
             ExprKind::Hash(values) => return Expr::hash(values.iter().map(change).collect()),
+            // It can be a constant now.
+            ExprKind::OfText { function, value } => return Expr { ty: self.ty, ..Expr::of_text(function.clone(), change(value)) },
             ExprKind::Composite(parts) => return Expr { ty: self.ty, kind: ExprKind::Composite(parts.iter().map(change).collect()) },
             ExprKind::Extreme { largest, left, right } => return Expr::extreme(*largest, change(left), change(right)),
             ExprKind::Reduced { list, others, reduce } => return Expr::reduced(change(list), others.iter().map(change).collect(), (**reduce).clone()),
@@ -750,7 +752,7 @@ impl Expr {
         let mut change = |part: &Expr| Box::new(change(part));
         let kind = match &self.kind {
             ExprKind::Column(_) | ExprKind::Constant(_) | ExprKind::LargeConstant(_) | ExprKind::Text(_) | ExprKind::Null | ExprKind::Unknown | ExprKind::Place => self.kind.clone(),
-            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Composite(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => unreachable!("they are handled above"),
+            ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::OfText { .. } | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Hash(_) | ExprKind::Composite(_) | ExprKind::Extreme { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } => unreachable!("they are handled above"),
             ExprKind::Case { condition, then, otherwise } => {
                 ExprKind::Case { condition: change(condition), then: change(then), otherwise: change(otherwise) }
             }
@@ -770,7 +772,6 @@ impl Expr {
             ExprKind::Rest(value) => ExprKind::Rest(change(value)),
             ExprKind::InForm { value, form } => ExprKind::InForm { value: change(value), form: *form },
             ExprKind::Parsed { value, error } => ExprKind::Parsed { value: change(value), error: change(error) },
-            ExprKind::OfText { function, value } => ExprKind::OfText { function: function.clone(), value: change(value) },
             ExprKind::In { value, list } => ExprKind::In { value: change(value), list: list.clone() },
             ExprKind::Not(value) => ExprKind::Not(change(value)),
             ExprKind::IsNull(value) => ExprKind::IsNull(change(value)),
@@ -804,11 +805,13 @@ impl Expr {
             }
             ExprKind::Column(number) if self.ty.has_order() => input(*number),
             ExprKind::Column(number) => Bounds { nullable: input(*number).nullable, ..self.ty.limits() },
-            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::InForm { .. } | ExprKind::FromFloatOrder(_) | ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::Rest(_) | ExprKind::Concat(_) | ExprKind::InForm { .. } | ExprKind::FromFloatOrder(_) => Bounds { nullable, ..self.ty.limits() },
+            ExprKind::Parsed { .. } if self.ty.infinity().is_some() => Bounds { nullable, ..bounds[0] },
+            ExprKind::Parsed { .. } => Bounds { nullable, ..self.ty.limits() },
             ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } | ExprKind::Convert(_) => Bounds { nullable, ..self.ty.limits() },
-            ExprKind::Reduced { .. } => Bounds { nullable: true, ..self.ty.limits() },
+            ExprKind::Reduced { .. } => Bounds { nullable: true, ..self.ty.values() },
             // Whether one of the others is null has nothing to do with the list.
-            ExprKind::EachValue { .. } => Bounds { nullable: bounds[0].nullable, ..self.ty.limits() },
+            ExprKind::EachValue { .. } => Bounds { nullable: bounds[0].nullable, ..self.ty.values() },
             ExprKind::OfText { function, .. } => Bounds { nullable, ..function.bounds() },
             ExprKind::Hash(_) => Bounds::ANY,
             ExprKind::OfRow { function, .. } => {
@@ -825,15 +828,16 @@ impl Expr {
             ExprKind::Null => Bounds::NULL,
             ExprKind::Composite(_) => Bounds::UNKNOWN,
             ExprKind::Place => Bounds::new(0, LAST_PLACE),
-            ExprKind::Unknown => Bounds { nullable: true, ..self.ty.limits() },
+            ExprKind::Unknown => Bounds { nullable: true, ..self.ty.values() },
             ExprKind::Case { then, otherwise, .. } => either_bounds([then, otherwise], [bounds[1], bounds[2]]),
-            ExprKind::Arithmetic { op, left, right } => Bounds { nullable, ..op.results(bounds[0].of(left.ty), bounds[1].of(right.ty)).within(self.ty.limits()) },
+            ExprKind::Arithmetic { op, left, right } => self.with_infinity(input, bounds, Bounds { nullable, ..op.results(bounds[0].of(left.ty), bounds[1].of(right.ty)).within(self.ty.limits()) }),
             ExprKind::Abs(value) => Bounds { nullable, ..bounds[0].of(value.ty).abs().within(self.ty.limits()) },
             ExprKind::CountBits(_) => Bounds { nullable, ..Bounds::new(0, 64) },
             ExprKind::Random { .. } => Bounds { nullable, ..Bounds::ANY },
-            ExprKind::Cast(value) => Bounds { nullable, ..bounds[0].of(value.ty).within(self.ty.limits()) },
-            ExprKind::OfDate { function, .. } => Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) },
-            ExprKind::InZone { function, .. } => Bounds { nullable, ..function.bounds(bounds[0]).within(self.ty.limits()) },
+            ExprKind::Cast(value) if value.is_same_moment(self.ty) => bounds[0],
+            ExprKind::Cast(value) => self.with_infinity(input, bounds, Bounds { nullable, ..bounds[0].of(value.ty).within(self.ty.limits()) }),
+            ExprKind::OfDate { function, .. } => self.with_infinity(input, bounds, Bounds { nullable, ..Exact::from(function.bounds(bounds[0])).within(self.ty.limits()) }),
+            ExprKind::InZone { function, .. } => self.with_infinity(input, bounds, Bounds { nullable, ..function.bounds(bounds[0]).within(self.ty.limits()) }),
             ExprKind::FloatOrder(value) => {
                 let (min, max) = Column::widest(value.ty);
                 let known = if let ExprKind::Column(number) = value.kind { input(number) } else { Bounds::ANY };
@@ -855,10 +859,72 @@ impl Expr {
         }
     }
 
+    /// Whether a cast from this to another type only gives it another name.
+    pub fn is_same_moment(&self, ty: Type) -> bool {
+        self.ty.infinity().is_some() && self.ty.infinity() == ty.infinity()
+    }
+
+    /// The bounds of something that's calculated, given what they are without anything infinite.
+    fn with_infinity(&self, input: &dyn Fn(usize) -> Bounds, parts: &[Bounds], result: Bounds) -> Bounds {
+        let Some(infinity) = self.ty.infinity() else {
+            // As a number, it's just what's stored.
+            let is_missing = |(part, bounds): (&Expr, &Bounds)| infinities(part.ty, *bounds) != [false; 2];
+            return Bounds { nullable: result.nullable || !matches!(self.kind, ExprKind::Cast(_)) && self.parts().into_iter().zip(parts).any(is_missing), ..result };
+        };
+        let [before, after] = self.moments().into_iter().map(|moment| infinities(moment.ty, moment.bounds(input))).fold([false; 2], |all, one| [all[0] || one[0], all[1] || one[1]]);
+        Bounds { min: if before { -infinity } else { result.min }, max: if after { infinity } else { result.max }, ..result }
+    }
+
+    /// If it's a calculation, the dates and timestamps that go into it, each of them once. That's not about numbers that were made from one by a cast, because these are
+    /// just what's stored.
+    pub fn moments(&self) -> Vec<&Expr> {
+        let is_calculated = match &self.kind {
+            ExprKind::Arithmetic { .. } | ExprKind::OfDate { .. } | ExprKind::InZone { .. } => true,
+            ExprKind::Cast(value) => self.ty.infinity().is_some() && !value.is_same_moment(self.ty),
+            _ => false,
+        };
+        let mut found = vec![];
+        if is_calculated {
+            self.parts().into_iter().for_each(|part| part.add_moments(&mut found));
+        }
+        found
+    }
+
+    fn add_moments<'a>(&'a self, found: &mut Vec<&'a Expr>) {
+        let is_moment = self.ty.infinity().is_some();
+        match &self.kind {
+            ExprKind::Cast(value) if !is_moment && value.ty.infinity().is_some() => {}
+            ExprKind::Arithmetic { .. } | ExprKind::OfDate { .. } | ExprKind::InZone { .. } | ExprKind::Cast(_) => self.parts().into_iter().for_each(|part| part.add_moments(found)),
+            _ if is_moment => found.extend(Some(self).filter(|own| !found.contains(own))),
+            ExprKind::Case { then, otherwise, .. } => [then, otherwise].into_iter().for_each(|part| part.add_moments(found)),
+            ExprKind::Extreme { .. } | ExprKind::Abs(_) | ExprKind::Convert(_) | ExprKind::FloatArithmetic { .. } | ExprKind::OfFloat { .. } => self.parts().into_iter().for_each(|part| part.add_moments(found)),
+            _ => {}
+        }
+    }
+
+    /// Whether a date or a timestamp is infinite.
+    pub fn is_infinite(self) -> Expr {
+        let infinity = self.ty.infinity().expect("it's a date or a timestamp");
+        let ty = self.ty;
+        let is = |op, number: i64| Expr::compare(op, self.clone(), Expr::constant(number, ty));
+        is(Comparison::Ge, infinity).or(is(Comparison::Le, -infinity))
+    }
+
+    /// Whether something in it can be null because it's calculated from an infinite date, such as its year, given the columns of its input.
+    pub fn can_lose_infinity(&self, input: &dyn Fn(usize) -> Bounds) -> bool {
+        let can_be_infinite = |moment: &Expr| infinities(moment.ty, moment.bounds(input)) != [false; 2];
+        !self.find(|expr| expr.ty.infinity().is_none() && expr.moments().into_iter().any(can_be_infinite)).is_empty()
+    }
+
+    /// Whether it's null [exactly if one of its columns is](Self::is_strict), given these columns. What's calculated from something infinite is null as well.
+    pub fn is_strict_for(&self, input: &dyn Fn(usize) -> Bounds) -> bool {
+        self.is_strict() && !self.can_lose_infinity(input)
+    }
+
     /// Whether calculating it can fail for some row, given the columns of its input.
     pub fn can_fail(&self, input: &dyn Fn(usize) -> Bounds) -> bool {
         // This can be said without calculating the value. See `simplified`.
-        let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict());
+        let is_known = matches!(&self.kind, ExprKind::IsNull(value) if value.is_strict_for(input));
         !is_known && (self.can_fail_itself(input) || self.parts().iter().any(|part| part.can_fail(input)))
     }
 
@@ -866,7 +932,7 @@ impl Expr {
     fn can_fail_itself(&self, input: &dyn Fn(usize) -> Bounds) -> bool {
         match &self.kind {
             ExprKind::Arithmetic { op, left, right } => !op.range(left.bounds(input), right.bounds(input)).fits(self.ty.limits()),
-            ExprKind::Cast(value) => !Exact::from(value.bounds(input)).fits(self.ty.limits()),
+            ExprKind::Cast(value) => !value.is_same_moment(self.ty) && !Exact::from(value.bounds(input)).fits(self.ty.limits()),
             ExprKind::Abs(value) => !Exact::from(value.bounds(input)).abs().fits(self.ty.limits()),
             ExprKind::Convert(value) => conversion_can_fail(value.ty, self.ty) && !value.is_between(&|end| converted(end, value.ty, self.ty).is_some()),
             ExprKind::Parsed { .. } => true,
@@ -988,14 +1054,15 @@ impl Expr {
                 return with_bounds(Expr::compare_texts(*op, (**left).clone(), (**right).clone()));
             }
             // All that matters is whether one of the columns is null.
-            ExprKind::IsNull(value) if value.is_strict() && !matches!(value.kind, ExprKind::Column(_)) => {
+            ExprKind::IsNull(value) if !matches!(value.kind, ExprKind::Column(_)) && value.is_strict_for(input) => {
                 let nullable = value.columns().into_iter().filter(|column| column.bounds(input).nullable);
                 return nullable.map(|column| column.clone().is_null()).reduce(Expr::or).map_or(constant(0), with_bounds);
             }
             _ => {}
         }
         // These may have other parts by now.
-        let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. });
+        let has_changed = matches!(self.kind, ExprKind::Concat(_) | ExprKind::OfRow { .. } | ExprKind::EachValue { .. } | ExprKind::Reduced { .. } | ExprKind::Extreme { .. } | ExprKind::Arithmetic { op: Arithmetic::Floor, .. })
+            || matches!(self.kind, ExprKind::OfText { .. }) && !matches!(expr.kind, ExprKind::OfText { .. });
         let bounds = if has_changed { expr.bounds(input) } else { expr.bounds_over(&parts, input) };
         if bounds.min == bounds.max && !bounds.nullable && !expr.can_fail(input) { constant(bounds.min) } else { (expr, bounds) }
     }
@@ -1220,6 +1287,11 @@ fn against_text(op: Comparison, value: Expr, text: &[u8]) -> Expr {
             Expr::of_text(TextFunction::Within(range), value)
         }
     }
+}
+
+/// Whether a date or a timestamp with these bounds can be infinite, before everything else and after it. For all other types, it can't.
+pub fn infinities(ty: Type, bounds: Bounds) -> [bool; 2] {
+    ty.infinity().map_or([false; 2], |infinity| [bounds.min <= -infinity, bounds.max >= infinity])
 }
 
 /// The bounds of one of two values, given those of both. If one is always null, no number needs room for it.

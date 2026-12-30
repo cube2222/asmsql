@@ -570,9 +570,9 @@ fn casting_text() {
         let shown = if ty == "FLOAT" { "::FLOAT::DOUBLE" } else { "" };
         let theirs = duckdb(&format!("SELECT coalesce(TRY_CAST(s AS {ty}){shown}::VARCHAR, 'NULL') FROM (VALUES {}) t(s, n) ORDER BY n;\n", list.join(", ")));
         let ours = column(&columns, &format!("SELECT coalesce(TRY_CAST(s AS {ty}){shown}::VARCHAR, 'NULL') FROM t")).unwrap();
-        // We don't have dates that are infinitely far away.
+        // As in PostgreSQL, `inf` is only a number.
         let is_day = ty == "DATE" || ty.starts_with("TIMESTAMP");
-        let theirs = theirs.lines().map(|theirs| if is_day && theirs.contains("inf") { "NULL" } else { theirs });
+        let theirs = theirs.lines().zip(&values).map(|(theirs, text)| if is_day && text.is_some_and(|text| text.ends_with("inf")) { "NULL" } else { theirs });
         for (n, (ours, theirs)) in ours.iter().zip(theirs).enumerate() {
             assert_eq!(ours, theirs, "{:?} as {ty}", values[n]);
             if let Some(text) = values[n] {

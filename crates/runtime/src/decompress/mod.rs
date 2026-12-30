@@ -14,6 +14,7 @@ use crate::{broken::require, limit::{Counted, ReadMemory}};
 use compiler::without_query;
 use compiler::deflate::WINDOW;
 use inflate::Inflate;
+pub use inflate::{Checks, Start, WRONG_CHECKSUM, find as find_start};
 use std::cell::RefCell;
 use stream::Zstd;
 pub use stream::Frames;
@@ -115,6 +116,14 @@ struct Output {
 }
 
 impl Output {
+    /// Whatever comes next can refer to these bytes.
+    fn start_after(&mut self, before: &[u8]) {
+        let room = self.bytes.len().max(before.len());
+        self.bytes.resize(room, 0);
+        self.bytes[..before.len()].copy_from_slice(before);
+        self.at = before.len();
+    }
+
     /// Starts a step with room for this many bytes. The last `window` bytes stay, or as many as there are.
     fn start(&mut self, window: usize, room: usize) {
         if self.at + room > self.bytes.len() {
@@ -131,6 +140,92 @@ impl Output {
     }
 }
 
+/// The last 32 KB of some output, and how many of these bytes are from the current file. There can be several files with gzip in one.
+pub struct LastBytes {
+    bytes: Box<[u8]>,
+    own: usize,
+}
+
+impl Default for LastBytes {
+    fn default() -> Self {
+        LastBytes { bytes: vec![0; WINDOW].into(), own: 0 }
+    }
+}
+
+/// Where these come from, as long as nobody knows what was before.
+pub struct Traced(inflate::Traced);
+
+impl Traced {
+    pub fn resolve(&self, before: &LastBytes) -> LastBytes {
+        let (bytes, own) = self.0.resolve(&before.bytes, before.own);
+        LastBytes { bytes, own }
+    }
+}
+
+/// Decompressing only a part of a file with gzip.
+impl Decompressor {
+    /// These bytes have a part of a file, which starts there and ends with the first block at a certain bit or after it. What comes before the part is still missing.
+    pub fn start_at(&mut self, bytes: [&[u8]; 2], start: Start, until: Option<u64>, is_last: bool) {
+        self.start();
+        self.kind = Some(Kind::Gzip);
+        self.gzip.start_at(start);
+        self.gzip.end_at(until);
+        self.add_all(bytes, is_last);
+    }
+
+    /// Does everything that doesn't need what comes before. If something is broken, that's only noticed once somebody needs it.
+    pub fn decode_ahead(&mut self) {
+        self.gzip.decode_ahead(&self.input);
+    }
+
+    /// The same if some of the part was missing.
+    pub fn decode_more(&mut self, bytes: &[u8], is_last: bool) {
+        self.add(bytes, is_last);
+        self.gzip.decode_ahead(&self.input);
+    }
+
+    /// After that, finds out where the last bytes of the part come from.
+    pub fn trace(&mut self) -> Traced {
+        Traced(self.gzip.trace(&self.input))
+    }
+
+    /// Now it's known what comes before the part.
+    pub fn go_on_after(&mut self, before: &LastBytes) {
+        self.output.start_after(&before.bytes);
+        self.gzip.go_on_after(before.own);
+    }
+
+    /// Goes on with these bytes, up to the first block that starts at this bit of them or after it.
+    pub fn go_on_in(&mut self, bytes: &[u8], until: Option<u64>, is_last: bool) {
+        let before = 8 * self.unused() as u64;
+        self.add(bytes, is_last);
+        self.gzip.end_at(until.map(|until| before + until));
+    }
+
+    /// How many bytes of the input aren't used up. A place in there counts from the first of these.
+    pub fn unused(&self) -> usize {
+        self.input.end - self.input.at
+    }
+
+    /// Where the part has ended, if it has.
+    pub fn end(&self) -> Option<Start> {
+        self.gzip.end()
+    }
+
+    /// Whether there's something broken after what was decoded.
+    pub fn has_failed(&self) -> bool {
+        self.gzip.has_failed()
+    }
+
+    pub fn last_bytes(&self) -> LastBytes {
+        LastBytes { bytes: self.output.bytes[self.output.at - WINDOW..self.output.at].into(), own: self.gzip.own_bytes() }
+    }
+
+    pub fn take_checks(&mut self) -> Checks {
+        self.gzip.take_checks()
+    }
+}
+
 impl Decompressor {
     /// The next bytes are from the start of a file.
     pub fn start(&mut self) {
@@ -141,16 +236,23 @@ impl Decompressor {
 
     /// Adds the next bytes of a file.
     pub fn add(&mut self, bytes: &[u8], is_last: bool) {
+        self.add_all([bytes, &[]], is_last);
+    }
+
+    fn add_all(&mut self, all: [&[u8]; 2], is_last: bool) {
         let input = &mut self.input;
-        let left = input.end - input.at;
+        let (left, len) = (input.end - input.at, all[0].len() + all[1].len());
         // What a kernel can read before the input.
         const BEFORE: usize = 64;
-        if input.bytes.len() < BEFORE + left + bytes.len() + PADDING {
-            input.bytes.resize(BEFORE + left + bytes.len() + PADDING, 0);
+        if input.bytes.len() < BEFORE + left + len + PADDING {
+            input.bytes.resize(BEFORE + left + len + PADDING, 0);
         }
         input.bytes.copy_within(input.at..input.end, BEFORE);
-        (input.at, input.end) = (BEFORE, BEFORE + left + bytes.len());
-        input.bytes[BEFORE + left..input.end].copy_from_slice(bytes);
+        (input.at, input.end) = (BEFORE, BEFORE + left);
+        for bytes in all {
+            input.bytes[input.end..input.end + bytes.len()].copy_from_slice(bytes);
+            input.end += bytes.len();
+        }
         input.bytes[input.end..input.end + PADDING].fill(0);
         input.is_last = is_last;
     }
@@ -168,10 +270,7 @@ impl Decompressor {
                 Kind::None => {}
                 Kind::Gzip => {
                     self.gzip.start();
-                    // Kernels read everything that a copy could be from, also if there's nothing yet.
-                    let room = self.output.bytes.len().max(WINDOW);
-                    self.output.bytes.resize(room, 0);
-                    self.output.at = WINDOW;
+                    self.output.start_after(&[0; WINDOW]);
                 }
                 Kind::Zstd => self.zstd.start(),
             }
@@ -196,7 +295,7 @@ impl Decompressor {
 
     /// Counts its memory. Has to be called after each step, because that's when it can grow.
     pub fn count(&mut self, memory: &ReadMemory) {
-        self.counted.grow_to(self.input.bytes.len() + self.output.bytes.len() + if self.kind == Some(Kind::Gzip) { Inflate::MEMORY } else { 0 }, memory);
+        self.counted.grow_to(self.input.bytes.len() + self.output.bytes.len() + self.gzip.memory(), memory);
     }
 }
 
@@ -211,7 +310,7 @@ pub fn gzip_page(page: &[u8], out: &mut [u8], memory: &ReadMemory) {
         static DECOMPRESSOR: RefCell<Decompressor> = RefCell::default();
     }
     // It also has the page, what's decoded of it, the last 32 KB that copies can refer to, and some room.
-    memory.count_decoder(page.len() + Inflate::MEMORY + 4 * STEP);
+    memory.count_decoder(page.len() + inflate::TOKENS_SIZE + 4 * STEP);
     DECOMPRESSOR.with_borrow_mut(|decompressor| {
         decompressor.start();
         decompressor.add(page, true);
@@ -231,4 +330,4 @@ pub fn gzip_page(page: &[u8], out: &mut [u8], memory: &ReadMemory) {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

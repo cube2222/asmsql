@@ -324,6 +324,11 @@ impl Fetched {
         Fetched { ranges: vec![bytes], pool, _reservation }
     }
 
+    /// Only room in the budget, for something that others also have.
+    pub fn nothing(pool: Arc<BufferPool>, _reservation: Option<Reservation>) -> Fetched {
+        Fetched { ranges: vec![], pool, _reservation }
+    }
+
     /// Its room in the budget, for what's made from it.
     pub fn take_reservation(&mut self) -> Option<Reservation> {
         self._reservation.take()

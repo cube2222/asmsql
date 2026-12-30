@@ -156,6 +156,12 @@ pub fn deflate_copier(copier: deflate::Copier) -> deflate::CopyFn {
     unsafe { KERNELS[copier.number()].get_or_init(|| compile(|| deflate::copier(copier))).function() }
 }
 
+/// The kernel that finds out where bytes come from, if nobody knows yet what's before them. There's one for copies with more than 16 bytes.
+pub fn deflate_tracer(is_long: bool) -> deflate::TraceFn {
+    static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
+    unsafe { KERNELS[is_long as usize].get_or_init(|| compile(|| deflate::tracer(is_long))).function() }
+}
+
 /// The kernel that decodes literals of this many blocks at once, for zstd. The first caller generates it, as for the next two.
 pub fn zstd_huffman(blocks: usize) -> zstd::HuffmanFn {
     static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];

@@ -13,12 +13,16 @@
 //!    waiting for these lookups. So it goes through several places of a block at once. All but the first one are guesses, but codes fall into step on their own, usually after 5 to 20 of
 //!    them. From the first place on that the part before also gets to, everything is right.
 //! 2. **[Copying](copier)** is the only step that needs the output before.
+//! 3. **[Tracing](tracer)** does the same with 16 bits for each byte, if nobody knows yet what the output before is. That says where the last bytes come from, and that's all that the next
+//!    thread needs to go on.
 
 mod copy;
 mod decode;
+mod trace;
 
 pub use copy::{COPY_SLACK, Copier, CopyFn, Copying, copier};
 pub use decode::{DecodeFn, Decoding, PARTS, decoder};
+pub use trace::{TRACE_SLACK, TraceFn, Tracing, tracer};
 
 use backend::BitRange;
 

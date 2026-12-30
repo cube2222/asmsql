@@ -268,14 +268,22 @@ fn random_intervals() {
     }
 }
 
-/// Lengths have 64 bits, as in calculations. That's enough for 292,000 years.
+/// If the length of one doesn't fit in 64 bits, the query starts again with more room for them, unless it only needs their parts.
 #[test]
 fn long_intervals() {
     let directory = Directory::new("long-intervals");
     let path = |name: &str| directory.0.join(format!("{name}.parquet")).display().to_string();
     let write = |name: &str, months: i64| format!("COPY (SELECT to_months({months}) AS i FROM range(3)) TO '{}';\n", path(name));
     duckdb(&(write("fits", 3_500_000) + &write("too_long", 3_600_000)));
-    let ask = |name: &str| engine().query(&format!("SELECT i, i > INTERVAL '1 day' FROM '{}' LIMIT 1", path(name)));
-    assert_eq!(cells(&ask("fits").unwrap()), [["291666 years 8 months", "true"].map(|text| Some(Cell::Text(text.into())))]);
-    assert_eq!(ask("too_long").unwrap_err().to_string(), format!("{}, column `i`: an interval is too long", path("too_long")));
+    let ask = |sql: &str, name: &str| {
+        let result = engine().query(&sql.replace("{}", &format!("'{}'", path(name)))).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join("|")).collect::<Vec<_>>().join(", ")
+    };
+    for (name, text) in [("fits", "291666 years 8 months"), ("too_long", "300000 years")] {
+        assert_eq!(ask("SELECT * FROM {} LIMIT 1", name), text);
+        assert_eq!(ask("SELECT i, i > INTERVAL '1 day', extract(year FROM i) FROM {} LIMIT 1", name), format!("{text}|true|{}", &text[..6]));
+        assert_eq!(ask("SELECT i, count(*), max(a.i), sum(extract(month FROM a.i)) FROM {} AS a JOIN {} AS b USING (i) GROUP BY i", name), format!("{text}|9|{text}|{}", if name == "fits" { 72 } else { 0 }));
+        assert_eq!(ask("SELECT count(*) FROM {} WHERE extract(year FROM i) > 1000", name), "3");
+        assert_eq!(ask("SELECT count(*) FROM (SELECT * FROM {} UNION SELECT INTERVAL '1 day') AS t", name), "2");
+    }
 }

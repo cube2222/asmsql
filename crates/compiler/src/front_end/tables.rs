@@ -900,7 +900,7 @@ impl<'a> Source<'a> {
         let (columns, tree, open) = match &self.of {
             SourceKind::Table(name) => {
                 let (origin, schema) = context.table(name);
-                without_open(inputs.add_table(origin, schema.clone()))
+                without_open(inputs.add_table(origin, schema))
             }
             SourceKind::Subquery { query, body, .. } if context.depends(query, body, around)? && !(is_inner && can_merge_dependent(query, body, around)?) => {
                 context.dependent_table(query, body, inputs, around)?

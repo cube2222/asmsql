@@ -357,6 +357,10 @@ impl State {
         if !facts.bounds(expr).nullable {
             return State::Rows;
         }
+        // It can also be null for another reason than its columns.
+        if expr.can_lose_infinity(&|number| facts.of(number)) {
+            return State::Values(vec![expr.for_presence()]);
+        }
         if !expr.is_strict() {
             return State::Values(vec![without_constants(expr).for_presence()]);
         }
@@ -483,6 +487,10 @@ const LARGEST_OFFSET: u128 = 1 << 63;
 
 impl Sum {
     pub fn of(expr: &Expr, facts: &Facts) -> Sum {
+        // Such as `sum(d - DATE '2024-01-01')`. An infinite date isn't just a large number.
+        if expr.can_lose_infinity(&|number| facts.of(number)) {
+            return Sum { value: expr.clone(), factor: 1, offset: 0 };
+        }
         if !facts.can_fail(expr) && let Some(sum) = Sum::linear(expr).filter(|sum| sum.fits(facts)) {
             return sum;
         }

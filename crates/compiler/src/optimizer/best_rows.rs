@@ -187,7 +187,7 @@ impl<'a> BestOfPartitions<'a> {
             if value.ty.is_text() {
                 return BITS_OF_TEXT;
             }
-            let Bounds { min, max, nullable } = facts.as_ref().map_or(value.ty.limits(), |facts| value.bounds(&|number| facts.of(number)));
+            let Bounds { min, max, nullable } = facts.as_ref().map_or(value.ty.values(), |facts| value.bounds(&|number| facts.of(number)));
             (64 - (max.wrapping_sub(min) as u64).leading_zeros() as usize) + nullable as usize
         };
         // The order is there in any case.

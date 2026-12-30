@@ -125,7 +125,7 @@ fn errors() {
     let good = rows_of("csv", 0..100_000);
     let write = |name: &str, bytes: &[u8]| fs::write(directory.0.join(name), bytes).unwrap();
     let bad = format!("{good}100000,\"a\",no number\n{}", &good[7..]);
-    for (name, is_gzip, streams) in [("bad.csv.gz", true, 1), ("bad.csv.zst", false, 1), ("frames.csv.zst", false, 40)] {
+    for (name, is_gzip, streams) in [("bad.csv.gz", true, 1), ("files.csv.gz", true, 40), ("bad.csv.zst", false, 1), ("frames.csv.zst", false, 40)] {
         write(name, &lines::compressed(bad.as_bytes(), is_gzip, streams));
     }
     // A quarter of the texts have two lines.
@@ -140,7 +140,7 @@ fn errors() {
     write("short.csv.zst", &whole[..whole.len() * 2 / 3]);
     write("text.csv.gz", good.as_bytes());
     for engine in [engine(), Engine::new(Options { threads: 2, lines: LineOptions { piece: 30_000, ..Default::default() }, ..options() })] {
-        for name in ["bad.csv.gz", "bad.csv.zst", "frames.csv.zst"] {
+        for name in ["bad.csv.gz", "files.csv.gz", "bad.csv.zst", "frames.csv.zst"] {
             check_errors_of(&engine, &[(&format!("SELECT sum(x) FROM '{folder}/{name}'"), &format!("{name}, {place}"))]);
         }
         check_errors_of(&engine, &[

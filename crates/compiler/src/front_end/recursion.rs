@@ -12,7 +12,7 @@
 //!
 //! Here, both parts only become queries. How they run is up to the [`Planner`](crate::Planner).
 
-use super::{Body, Output, columns_of, intervals::PARTS, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::{Found, Inputs}, types, unsupported};
+use super::{Body, Output, columns_of, intervals::has_parts, sets::{SetOperation, Side}, statement::uses_itself, subqueries::{Context, Outer, Values, id}, tables::{Found, Inputs}, types, unsupported};
 use crate::{Error, Expr, Facts, Origin, Plan, Query, Recursion as AllRounds, Result, Rounds, Schema, SubqueryId, Type};
 use sqlparser::ast;
 use std::rc::Rc;
@@ -141,7 +141,7 @@ impl<'a> Recursion<'a> {
             side.set_outputs(outputs);
         }
         let is_all = self.first.is_all();
-        if !is_all && types.iter().any(|ty| ty.stored_types().contains(&PARTS)) {
+        if !is_all && types.iter().any(|ty| ty.stored_types().into_iter().any(has_parts)) {
             return unsupported(format!("`UNION` in `{}`, because it has intervals that can look different although they have the same length. `UNION ALL` works", self.of.0.alias.name));
         }
         let only = |part: &SetOperation, mut sides: Vec<Query>, can_repeat: bool| if can_repeat && sides.len() == 1 { sides.remove(0) } else { part.combined(context, sides) };
@@ -171,7 +171,7 @@ fn same_type(first: Type, next: Type) -> Option<Type> {
         (Type::Decimal { digits, scale }, Type::Decimal { digits: other, scale: other_scale }) if scale == other_scale => {
             Some(if other <= digits { first } else { Type::Decimal { digits: digits.max(MOST_DIGITS), scale } })
         }
-        (Type::Interval(_), Type::Interval(_)) => Some(PARTS),
+        (Type::Interval(_), Type::Interval(_)) => common,
         _ => None,
     }
 }

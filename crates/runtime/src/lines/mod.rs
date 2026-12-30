@@ -14,6 +14,7 @@
 //! Compressed files are decompressed on the way, in several threads if there are many files (`compressed.rs`).
 
 mod batch;
+mod blocks;
 mod compressed;
 mod csv;
 mod json;
@@ -38,8 +39,8 @@ use crate::{
 };
 pub use batch::Buffers;
 use batch::{Batch, Finders};
-pub use compressed::{Pieces, Streams};
-use compressed::More;
+pub use compressed::{Pieces, Progress, Streams};
+use compressed::{More, PieceStart};
 use compiler::{Converter, FileOptions, LINES_SLACK, NullsFn, PipelineColumn, ReadAs, Text, grouped};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
@@ -53,6 +54,7 @@ use std::{
     ops::{Deref, Range},
     path::Path,
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
+    time::Instant,
 };
 
 /// How to read files with lines.
@@ -134,9 +136,34 @@ pub struct BrokenLine {
     file: Arc<dyn Storage>,
     /// Where it is in the file.
     at: u64,
-    /// If the file is compressed, that's a place in what comes out of it from this byte of the file on.
-    from: Option<u64>,
+    /// If the file is compressed, that's a place in what comes out of it from here on.
+    from: Option<PieceStart>,
     what: String,
+}
+
+/// How much of a compressed file comes before something.
+#[derive(Default)]
+struct BreaksBefore {
+    breaks: usize,
+    bytes: u64,
+}
+
+impl BreaksBefore {
+    /// Goes on as far as there's input, or up to this byte of the output. That one is returned, with all breaks before it. The outer result is missing if the file is broken.
+    fn add(&mut self, decompressor: &mut Decompressor, until: u64) -> Option<Option<(usize, u64)>> {
+        loop {
+            let output = catch(|| Ok(decompressor.next(4 << 20))).ok()?;
+            let left = until - self.bytes;
+            if left <= output.len() as u64 {
+                return Some(Some((self.breaks + count(&output[..left as usize], b'\n'), until)));
+            }
+            if output.is_empty() {
+                return Some(None);
+            }
+            self.breaks += count(output, b'\n');
+            self.bytes += output.len() as u64;
+        }
+    }
 }
 
 /// If only the pieces of a compressed file know their places in what comes out of it, the number of the piece comes before these bits.
@@ -158,36 +185,42 @@ impl BrokenLine {
     }
 
     /// The same for a compressed file, together with its place.
-    async fn breaks_in_compressed(&self, from: u64) -> Option<(usize, u64)> {
+    async fn breaks_in_compressed(&self, from: PieceStart) -> Option<(usize, u64)> {
         const STEP: u64 = 4 << 20;
+        let (from, block) = match from {
+            PieceStart::Frame(byte) => (byte, None),
+            PieceStart::Block(bit) => (bit / 8, Some(bit % 8)),
+            PieceStart::Unknown => return None,
+        };
         if !self.file.is_repeatable() || self.file.is_remote() && from > Self::MOST_REMOTE {
             return None;
         }
         let size = self.file.size().await.ok()?;
         let mut decompressor = Decompressor::default();
         decompressor.start();
-        let (mut breaks, mut done, mut start) = (0, 0, 0);
+        let (mut before, mut start) = (BreaksBefore::default(), 0);
         // The place counts from the first output after this one.
         let mut first = (from == 0).then_some(0);
-        while start < size && done <= Self::MOST {
+        while start < size && before.bytes <= Self::MOST {
+            let is_block = first.is_none() && start == from;
             let end = if start < from { from.min(start + STEP) } else { size.min(start + STEP) };
             let read = self.file.read(vec![(start..end, vec![0; (end - start) as usize])]).await.ok()?;
-            decompressor.add(&read[0][..(end - start) as usize], end == size);
-            loop {
-                let output = catch(|| Ok(decompressor.next(STEP as usize))).ok()?;
-                let left = first.map_or(u64::MAX, |first: u64| first + self.at - done);
-                if left <= output.len() as u64 {
-                    return Some((breaks + count(&output[..left as usize], b'\n'), done + left));
-                }
-                if output.is_empty() {
-                    break;
-                }
-                breaks += count(output, b'\n');
-                done += output.len() as u64;
+            let bytes = &read[0][..(end - start) as usize];
+            if is_block {
+                // Up to there, and not further.
+                decompressor.go_on_in(bytes, block, end == size);
+                before.add(&mut decompressor, u64::MAX)?;
+                first = Some(before.bytes);
+                decompressor.go_on_in(&[], None, end == size);
+            } else {
+                decompressor.add(bytes, end == size);
+            }
+            if let Some(found) = before.add(&mut decompressor, first.map_or(u64::MAX, |first| first + self.at))? {
+                return Some(found);
             }
             start = end;
-            if start == from {
-                first = Some(done);
+            if start == from && block.is_none() {
+                first = Some(before.bytes);
             }
         }
         None
@@ -217,7 +250,7 @@ fn in_line(name: &str, (lines, bytes): (usize, u64), breaks: usize, at: u64, wha
 
 impl fmt::Display for BrokenLine {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if self.from.is_some_and(|from| from > 0) {
+        if self.from.is_some_and(|from| from != PieceStart::Frame(0)) {
             return write!(f, "{}: {}", self.file.name(), self.what);
         }
         write!(f, "{}, at byte {}: {}", self.file.name(), self.file.before().1 + self.at, self.what)
@@ -604,10 +637,14 @@ impl LineTable {
         let few = enough.map(|rows| self.usual_size(rows)).filter(|bytes| *bytes <= FEW);
         let (size, in_order) = few.map_or((self.piece, false), |bytes| (bytes.max(SMALLEST_PIECE).min(self.piece), true));
         let Some(ratio) = self.ratio else { return (Pieces { size, whole: 0, chunk: size }, in_order) };
-        let of_file = ((size as f64 / ratio) as usize).max(SMALLEST_PART);
         // Other threads can take other files, as long as none of them takes much longer than the rest.
         let all = self.files.iter().map(|file| file.size as usize).sum::<usize>();
-        let whole = if in_order { of_file } else { (all / (4 * threads)).min(LARGEST_WHOLE).max(of_file) };
+        let of_file = |size: usize| ((size as f64 / ratio) as usize).max(SMALLEST_PART);
+        let whole = |size: usize| if in_order { of_file(size) } else { (all / (4 * threads)).min(LARGEST_WHOLE).max(of_file(size)) };
+        // If several threads share a file, each piece takes some time on its own. So with enough of them for all threads, they're larger.
+        let large = self.files.iter().filter(|file| file.size as usize > whole(size)).count();
+        let size = if !in_order && large > 0 && 2 * large < threads { ((all as f64 * ratio) as usize / (8 * threads)).clamp(size, 4 * size) } else { size };
+        let (of_file, whole) = (of_file(size), whole(size));
         (Pieces { size: of_file, whole, chunk: (2 * size).min(LARGEST_CHUNK) }, in_order)
     }
 
@@ -724,8 +761,8 @@ struct FileScan<'a> {
     split: Split<'a>,
     /// The number of its first morsel.
     first: usize,
-    /// Where each piece starts, if that's the first one of some frames.
-    starts: Mutex<Vec<u64>>,
+    /// Where each piece starts, if a file isn't decompressed from start to end.
+    starts: Mutex<Vec<PieceStart>>,
     /// If the file has its own format, what finds the fields there. This is set before anything else of the file is processed, but
     /// only if there are formats for single files.
     finders: OnceLock<std::result::Result<Option<Arc<Finders>>, (usize, String)>>,
@@ -749,7 +786,13 @@ impl<'a> Scan<'a> {
             split.abandon();
             return Ok(());
         }
-        let (data, more) = more.start(data, self, file, &mut buffers.decompressing, memory)?;
+        let is_needed = || !stop.is_stopped() && stop.needs(first + 2 * piece);
+        let links = more.links();
+        let Some((data, more)) = more.start(data, self, file, &mut buffers.decompressing, memory, &is_needed)? else {
+            split.abandon();
+            return Ok(());
+        };
+        let now = Instant::now();
         let piece = Piece { file, number: piece, start, data, marks: self.spare_marks(), after: None, more };
         let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns, self.pool, memory, |line| self.see_first_line(file, line))?.into_iter();
         let mut next = done.next();
@@ -763,6 +806,9 @@ impl<'a> Scan<'a> {
                 self.ready.lock().unwrap().extend(others.into_iter().rev());
             }
             self.spare.lock().unwrap().push(piece.marks);
+        }
+        if let Some(links) = links {
+            links.count_lines(now.elapsed());
         }
         Ok(())
     }
@@ -1000,7 +1046,7 @@ impl<'a> Scan<'a> {
         let from = self.table.ratio.map(|_| self.files[file].starts.lock().unwrap().get((at >> BITS_IN_PIECE) as usize).copied());
         let (at, from) = match from {
             None => (at, None),
-            Some(None) => (at, Some(0)),
+            Some(None) => (at, Some(PieceStart::Frame(0))),
             Some(from) => (at & ((1 << BITS_IN_PIECE) - 1), from),
         };
         Error::Line(Box::new(BrokenLine { file: self.table.files[file].storage.clone(), at, from, what: what.to_string() }))

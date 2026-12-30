@@ -1,7 +1,7 @@
 //! Compares every decode kernel with a simple implementation.
 
 use backend::{Kernel, Pool};
-use compiler::{ColumnType, Conversion, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, Text, TimeUnit, intervals::{LONG, MONTH, simple_pack, unpacked}, large::{LARGEST, LONGEST, to_bytes as to_bytes_of_large}, uuid};
+use compiler::{ColumnType, Conversion, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, Text, TimeUnit, intervals::{LONG, MONTH, is_cut, simple_pack, unpacked}, large::{LARGEST, LONGEST, to_bytes as to_bytes_of_large}, uuid};
 use std::ops::Range;
 
 const TYPES: [ColumnType; 2] = [ColumnType::Int32, ColumnType::Int64];
@@ -198,9 +198,10 @@ fn stored_intervals() {
         let decoded = run(Decoder::Intervals, &input, &mut memory, None);
         for ([months, days, millis], text) in values.into_iter().zip(decoded.as_chunks::<16>().0) {
             let text = unsafe { text.as_ptr().cast::<Text>().read_unaligned() };
-            let length = (months * (MONTH / 1000) + days * (DAY / 1000) + millis).checked_mul(1000);
-            assert_eq!(unsafe { text.bytes() }, length.map_or(vec![], |length| simple_pack([length, days, months])), "{months} months, {days} days, {millis} ms");
-            assert!(length.is_none() || unpacked(unsafe { text.bytes() }) == [months, days, millis * 1000]);
+            let millis_together = months * (MONTH / 1000) + days * (DAY / 1000) + millis;
+            assert_eq!(unsafe { text.bytes() }, simple_pack([millis_together.wrapping_mul(1000), days, months]), "{months} months, {days} days, {millis} ms");
+            // The parts are right, also if the length has lost some bits.
+            assert_eq!((unpacked(unsafe { text.bytes() }), is_cut(unsafe { text.bytes() })), ([months, days, millis * 1000], millis_together.checked_mul(1000).is_none()));
         }
     }
 }

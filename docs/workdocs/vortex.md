@@ -1,6 +1,6 @@
 # Reading Vortex files
 
-The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md), so nothing can be built before that. What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md).
+The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md), so nothing can be built before that. What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md). The test programs, with a small reader and the kernels, are in `local/experiments/vortex/`.
 
 **Goal:** `FROM 'orders.vortex'` works like a Parquet file, also with many files, folders and S3. It's faster than the library that everybody else uses, and a broken file never makes us use memory that isn't ours.
 
@@ -165,11 +165,4 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 
 ## Choices
 
-What Kuba may want to look at. Nothing of it is built yet, so changing them costs nothing now.
-
-1. **Our own reader without the official library.** I'd do that, because our kernels need the encoded values, and because nobody can check 221 crates for broken files. The price: whenever an edition is frozen, somebody has to add what's new.
-2. **Only frozen editions.** I'd refuse everything else, also `preview`, because an encoding could still change under the same name, and then we'd return wrong results without noticing. The error says so.
-3. **Statistics are trusted as in Parquet.** So `min`, `max` and `count` can come from the footer, and a file with wrong ones gives wrong results. I'd do the same with sums of whole numbers, which Parquet doesn't have. Sums of floats are left out, because ours would differ in the last digits.
-4. **Compact files come second.** I'd do zstd in step 6, and `pco` only if somebody has such files. It's a format of its own, and a lot of work.
-5. **`binary` is text,** also if it's labelled as bytes. In Parquet, we do that because files often don't say that it's text. Vortex files do, so this is only about being the same everywhere, and because we have no type for bytes.
-6. **No writing at first.** Later, `COPY TO 'x.vortex'` could be worth it, because the files are smaller and faster to read than Parquet. Then we'd also decide how they look.
+They're in the [choices to review](choices-to-review.md#reading-vortex-files), under "Reading Vortex files". Nothing of it is built yet.

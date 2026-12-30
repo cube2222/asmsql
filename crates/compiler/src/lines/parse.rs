@@ -10,6 +10,9 @@ use crate::{
 /// Reads a value of a type other than text, without its quotes. `None` if it isn't one.
 pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     let text = text.trim_ascii();
+    if let Some(infinite) = dates::infinite(text, ty) {
+        return Some(infinite);
+    }
     match ty {
         Type::Int64 => whole_number(text, 0, true),
         // Large ones only without a point or an exponent.
@@ -140,6 +143,8 @@ pub enum Guess {
     Is(Type),
     /// Whole numbers, of which some are negative. For most purposes, that's a [`Type::Int64`] like any other, but not together with one that's too large for it.
     Negative,
+    /// Only `infinity`, which can be a number, a date or a timestamp.
+    Infinite,
 }
 
 impl Guess {
@@ -161,6 +166,7 @@ impl Guess {
             },
             // Without seconds, it could also be minutes and seconds, or the result of a game.
             b'0'..=b'9' if text.len() >= 8 && text[2] == b':' && text[5] == b':' && is(Type::Time) => if has_nanos(text) { Type::TimeNs } else { Type::Time },
+            b'-' | b'i' | b'I' if dates::infinite(text, Type::Date).is_some() => return Guess::Infinite,
             b'-' if Guess::number(text) == Type::Int64 => return Guess::Negative,
             b'-' | b'.' | b'0'..=b'9' => Guess::number(text),
             b'n' | b'N' | b'i' | b'I' if is(Type::Float64) => Type::Float64,
@@ -200,6 +206,8 @@ impl Guess {
             (Guess::Nothing, guess) | (guess, Guess::Nothing) => guess,
             (Guess::Is(a), Guess::Is(b)) if a == b => self,
             (Guess::Negative, Guess::Negative | Guess::Is(Type::Int64)) | (Guess::Is(Type::Int64), Guess::Negative) => Guess::Negative,
+            (Guess::Infinite, Guess::Infinite) => self,
+            (Guess::Infinite, other @ Guess::Is(ty)) | (other @ Guess::Is(ty), Guess::Infinite) if ty.infinity().is_some() => other,
             // No digit of these gets lost.
             (Guess::Is(Type::Int64 | Type::UInt64), Guess::Is(Type::Int64 | Type::UInt64)) => Guess::Is(Type::UInt64),
             _ if self.is_number() && other.is_number() => Guess::Is(Type::Float64),
@@ -213,7 +221,7 @@ impl Guess {
     }
 
     fn is_number(self) -> bool {
-        matches!(self, Guess::Negative | Guess::Is(Type::Int64 | Type::UInt64 | Type::Float64))
+        matches!(self, Guess::Negative | Guess::Infinite | Guess::Is(Type::Int64 | Type::UInt64 | Type::Float64))
     }
 
     /// Columns without any values are text.
@@ -221,6 +229,7 @@ impl Guess {
         match self {
             Guess::Is(ty) => ty,
             Guess::Negative => Type::Int64,
+            Guess::Infinite => Type::Float64,
             Guess::Nothing => Type::Text,
         }
     }
@@ -251,7 +260,7 @@ mod tests {
         let (with_zone, nanos_with_zone) = (Type::TimestampTz(utc), Type::TimestampTzNs(utc));
         for (text, ty) in [
             ("12", Type::Int64), ("0", Type::Int64), ("9223372036854775808", Type::UInt64), ("18446744073709551615", Type::UInt64), ("99999999999999999999", Type::Float64), ("-9223372036854775809", Type::Float64), ("1.5", Type::Float64), (".5", Type::Float64),
-            ("1e5", Type::Float64), ("nan", Type::Float64), ("-inf", Type::Float64), ("Infinity", Type::Float64), ("true", Type::Boolean), ("FALSE", Type::Boolean),
+            ("1e5", Type::Float64), ("nan", Type::Float64), ("-inf", Type::Float64), ("true", Type::Boolean), ("FALSE", Type::Boolean),
             ("2020-02-29", Type::Date), ("2021-02-29", Type::Text), ("2020-2-9", Type::Text), ("007", Type::Text), ("+5", Type::Text), ("5 ", Type::Text), ("t", Type::Text),
             ("-", Type::Text), ("", Type::Text), ("x", Type::Text), ("-007.5", Type::Text), ("infinite", Type::Text), ("1.2.3", Type::Text), ("0.5", Type::Float64),
             ("2020-01-31 10:20:30", Type::Timestamp), ("2020-01-31T10:20:30.5Z", with_zone), ("2020-01-31 10:20", Type::Timestamp),
@@ -261,6 +270,11 @@ mod tests {
             ("10:20:30", Type::Time), ("10:20:30.1234567", Type::TimeNs), ("23:59:59.999999", Type::Time), ("24:00:00", Type::Time), ("10:20", Type::Text), ("24:00:01", Type::Text), ("10:20:60", Type::Text), ("1:20:30", Type::Text), ("10:20:30Z", Type::Text),
         ] {
             assert_eq!(Guess::new(text.as_bytes(), utc), Guess::Is(ty), "{text}");
+        }
+        let infinite = Guess::new(b"-Infinity", utc);
+        assert_eq!((infinite, infinite.ty()), (Guess::Infinite, Type::Float64));
+        for (ty, both) in [(Type::Date, Type::Date), (Type::Timestamp, Type::Timestamp), (with_zone, with_zone), (Type::Int64, Type::Float64), (Type::Float64, Type::Float64), (Type::Text, Type::Text), (Type::Boolean, Type::Text), (Type::Time, Type::Text)] {
+            assert_eq!([infinite.or(Guess::Is(ty)), Guess::Is(ty).or(infinite)], [Guess::Is(both); 2], "{ty}");
         }
         let [int, float, date, large] = [Type::Int64, Type::Float64, Type::Date, Type::UInt64].map(Guess::Is);
         let negative = Guess::new(b"-5", utc);

@@ -197,6 +197,11 @@ impl Interval {
         Some(Interval { months: self.months.checked_add(other.months)?, days: self.days.checked_add(other.days)?, micros: self.micros.checked_add(other.micros)? })
     }
 
+    /// Whether there are 32 bits for its months and its days, as in PostgreSQL, DuckDB and DataFusion.
+    pub fn is_possible(self) -> bool {
+        [self.months, self.days].into_iter().all(|count| i32::try_from(count).is_ok())
+    }
+
     /// The length that it's compared by, where a month has 30 days. `None` if it's too long for that.
     pub fn compared(self) -> Option<i64> {
         self.months.checked_mul(DAYS_PER_MONTH)?.checked_add(self.days)?.checked_mul(DAY)?.checked_add(self.micros)
@@ -206,6 +211,16 @@ impl Interval {
     pub fn length(self) -> Option<i64> {
         if self.months == 0 { self.days.checked_mul(DAY)?.checked_add(self.micros) } else { None }
     }
+}
+
+/// `infinity` and `-infinity`, for a date or a timestamp.
+pub fn infinite(text: &[u8], ty: Type) -> Option<i64> {
+    let (sign, word) = match text {
+        [b'-', word @ ..] => (-1, word),
+        [b'+', word @ ..] => (1, word),
+        word => (1, word),
+    };
+    ty.infinity().filter(|_| word.eq_ignore_ascii_case(b"infinity")).map(|infinity| sign * infinity)
 }
 
 /// The words of a text, where a unit can also come right after its number, and a number right after the unit before. There can be commas in between.

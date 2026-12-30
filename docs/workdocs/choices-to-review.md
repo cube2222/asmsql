@@ -59,6 +59,8 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`regexp_count('aaa', 'a*')` is 1,** as in DataFusion. PostgreSQL says 2, because it also counts the empty text at the end.
 - **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`. `decode` returns text, because we have no type for bytes.
 - **`version()` returns `sqlasm 0.1.0`.**
+- **A large gzip file takes more CPU time than before if several threads share it.** A query that hardly does anything takes 120 instead of 390 ms with 8 threads, but 840 instead of 590 ms of CPU time. That's only done if there are fewer than half as many large files as threads, and if the query has little to do for each row. Otherwise, it costs what it did.
+- **If a gzip file has several mistakes, it can change which one the error is about.** Threads look for lines in one part while others are still checking the parts before. So a broken file can fail because of a line that isn't really there, instead of its checksum.
 - **The first bytes of a CSV or JSON file decide how it's compressed,** and not only its name. So an `x.csv.gz` that isn't compressed works, and so does gzip in a file called `x.csv`. DuckDB, DataFusion and ClickHouse fail for both.
 - **Zeros after the end of a gzip file are ignored,** as `gzip` itself does. A wrong checksum is an error, which DuckDB doesn't notice.
 - **With a `LIMIT`, a compressed file that's cut off is only an error** if the query gets that far.
@@ -121,6 +123,11 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If a join makes far too many pairs of rows, it stops and the query starts again in another way,** once there are 32 million pairs and what's left would take at least four times as long as everything so far. Its files are read a second time then. If there's no better way after all, up to a fifth of the time was in vain.
 - **An average over a join can differ in the last digit from before,** if some tables are grouped before that. It's still calculated from the exact sum and count.
 
+- **What's calculated from an infinite date is null, unless it's a date or a timestamp itself.** So `valid_to - valid_from` is null for something that hasn't ended yet, and so is `extract(year FROM valid_to)`. In PostgreSQL, the first one is an error for dates and an infinite interval for timestamps, and the second one is `Infinity`. DuckDB returns a number without any meaning for two dates, and an error for two timestamps. If both timestamps are infinite in the same way, it's an error in both of them.
+- **`to_char` and `strftime` of an infinite date are null,** as in PostgreSQL. In DuckDB, they return `infinity`.
+- **A date plus a long interval is an error from the year 294247 on,** because there are no timestamps after that. In the others, it always is one, so they have the same limit. For intervals of up to 1,000 years, nothing checks it.
+- **A query with an interval above 292,000 years runs a second time from the start,** if that's only found out while it runs. Constants say it before. So it's only about intervals that are calculated, or come from a file or a text.
+
 <a id="reading-from-postgresql"></a>
 ## Reading from PostgreSQL
 
@@ -132,6 +139,18 @@ These are from the [design](postgresql.md), and nothing of it is built yet. So c
 - **Enums are ordered by their text,** not in the order in which they were made.
 - **`bytea` is shown as PostgreSQL does it,** as in `\x00ff`. In Parquet files, we read bytes as text.
 - **No order is promised for rows from PostgreSQL** without an `ORDER BY`, also with a `LIMIT`. PostgreSQL doesn't promise one either, and an index returns them in another order than ranges of pages. For files, it stays as it is.
+
+<a id="reading-vortex-files"></a>
+## Reading Vortex files
+
+These are from the [design](vortex.md), and nothing of it is built yet either.
+
+- **Our own reader without the official library.** I'd do that, because our kernels need the encoded values, and because nobody can check 221 crates for broken files. The price: whenever an edition is frozen, somebody has to add what's new.
+- **Only frozen editions.** I'd refuse everything else, also `preview`, because an encoding could still change under the same name, and then we'd return wrong results without noticing. The error says so.
+- **Statistics are trusted as in Parquet.** So `min`, `max` and `count` can come from the footer, and a file with wrong ones gives wrong results. I'd do the same with sums of whole numbers, which Parquet doesn't have. Sums of floats are left out, because ours would differ in the last digits.
+- **Compact files come second.** I'd do zstd in step 6, and `pco` only if somebody has such files. It's a format of its own, and a lot of work.
+- **`binary` is text,** also if it's labelled as bytes. In Parquet, we do that because files often don't say that it's text. Vortex files do, so this is only about being the same everywhere, and because we have no type for bytes.
+- **No writing at first.** Later, `COPY TO 'x.vortex'` could be worth it, because the files are smaller and faster to read than Parquet. Then we'd also decide how they look.
 
 ## Waiting for Kuba
 

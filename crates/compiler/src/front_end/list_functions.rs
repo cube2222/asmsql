@@ -171,7 +171,7 @@ fn order(expr: &ast::Expr, name: &str, options: &[ast::Expr]) -> Result<ListOrde
 
 fn sorted(expr: &ast::Expr, list: Expr, order: ListOrder) -> Result<Expr> {
     let of = values_of(list.ty).expect("it's a list");
-    if of == intervals::PARTS {
+    if intervals::has_parts(of) {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
     let kind = ListKind::Sorted(order);
@@ -381,7 +381,7 @@ fn extreme(expr: &ast::Expr, list: Expr, largest: bool, if_there_are: &dyn Fn(i6
     }
     let kind = ListKind::Fold(Fold::Extreme { largest });
     if values_of(of).is_none() {
-        return if of == intervals::PARTS { unsupported(format!("`{expr}`, because intervals of the same length can look different")) } else { Ok(if_there_are(1, of_list(kind, list))) };
+        return if intervals::has_parts(of) { unsupported(format!("`{expr}`, because intervals of the same length can look different")) } else { Ok(if_there_are(1, of_list(kind, list))) };
     }
     intervals::check_key(of)?;
     let keys = lists::each_value(list, Type::Text, &|list| Ok(lists::sort_key_with_list(list)))?;

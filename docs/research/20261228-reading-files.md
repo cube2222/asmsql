@@ -196,10 +196,77 @@ The same query as [below](#compressed-csv-and-json) over 2M rows of `lineitem`, 
 | zstd, frames of 8 MB from `pzstd` | 1,130 | 2,210 | 240 | 910 |
 | JSON with gzip | 1,080 | 1,730 | 410 | 580 |
 
-- **Decompressing takes most of the CPU time now,** about 70 to 75% for CSV. Our plain Rust for gzip makes 0.9 GB per second, in one thread. `gzip -d` takes 2.1 s for this file, and zlib 1.7. For zstd, it's the kernels that Parquet files use as well, with about 1.2 GB per second, and `zstd -d` takes 0.87 s.
-- **For one large file, that single thread decides how long it takes.** The rest is only about 250 ms of CPU time, for all others together. So decompressing one gzip file with several threads would help more than a faster decoder. With many files, it's the other way round.
-- **Parquet files with gzip** use the same code. The same query takes 100 ms of CPU time, and DuckDB 170.
+- **Decompressing took 70 to 75% of the CPU time then.** `gzip -d` takes 2.1 s for this file, zlib 1.7, and `zstd -d` 0.87 s. For zstd, it's the kernels that Parquet files use as well, with about 1.2 GB per second.
 - **In CSV, frames have to be decompressed as a whole.** A piece only knows whether it starts within quotes once the one before it has been searched to its end. While frames of 8 MB came in chunks of 2 MB, all threads waited for each other.
+
+### gzip with kernels and several threads
+
+On 2026-12-30, gzip got kernels, and several threads for a large file. The same query on the same files, now on a quiet machine, before and after, in ms:
+
+| | Time before | After | CPU time before | After |
+|---|---|---|---|---|
+| CSV, one file, 8 threads | 900 | 120 | 1,100 | 840 |
+| With 4 threads | | 190 | | 730 |
+| With 2 threads | | 400 | | 590 |
+| JSON, one file, 8 threads | 420 | 83 | 590 | 560 |
+| CSV, 2 files | | 120 | | 810 |
+| CSV, 8 files | | 90 | | 590 |
+| CSV, 2,003 files | 310 | 110 | 1,160 | 690 |
+| Like from `bgzip`, half as large | | 66 | | 430 |
+| Parquet, 149 MB | 39 | 15 | 104 | 73 |
+
+The times before are from a busy machine, apart from CPU time.
+
+**What makes gzip slow is that nobody can guess what comes next.** In our files, 92 to 97% of all bytes come from copies of 8 to 22 bytes, also in the texts of book reviews. Two thirds of these come right after another copy, and the others after one to three literals. Each wrong guess costs about 13 cycles. So [ISA-L's](https://github.com/intel/isa-l) way of looking up several literals at once doesn't help: with its kernel for ARM, it's half as fast as [libdeflate](https://github.com/ebiggers/libdeflate).
+
+**One core,** in MB per second of output. Ours have the checksum in it, libdeflate's don't:
+
+| | libdeflate 1.25 | Ours before | Ours now |
+|---|---|---|---|
+| **Files like ours** | | | |
+| CSV, 40 files with 386 KB | 1,255 | 884 | 1,857 |
+| CSV, one file with 32 MB | 1,307 | 941 | 2,108 |
+| CSV with a hash in each line | 576 | 427 | 1,155 |
+| JSON | 2,848 | 1,972 | 3,221 |
+| Book reviews | 1,090 | 802 | 1,504 |
+| **Unusual ones** | | | |
+| Random letters (base64) | 502 | 429 | 562 |
+| Random digits (hex) | 606 | 450 | 1,256 |
+| CSV, only with literals | 503 | 441 | 469 |
+| CSV with the fixed codes | 1,331 | 942 | 1,229 |
+| Copies from 1 to 7 bytes before | 1,474 | 1,048 | 2,334 |
+| Zeros | 29,700 | 16,900 | 13,000 |
+| Random bytes, not compressed | 37,100 | 33,300 | 9,750 |
+| Blocks with 100 tokens | 374 | 241 | 308 |
+| Blocks with a single line | 1,146 | 50 | 549 |
+
+For zeros and random bytes, the difference is only the checksum, which takes 25 GB/s.
+
+- **Decoding without branches takes 5.8 cycles for each token,** which stands for 7.8 bytes in CSV. It's 25 instructions, so it hardly waits anymore. A single place at once takes about three times as long, because every lookup needs the result of the one before.
+- **Codes fall into step after 5 to 7 tokens** if someone starts anywhere in a block, and after about 50 at most. For base64, it's 29 and 153. So starting in the middle costs hardly anything. The first design searched for other blocks instead, which was a third slower.
+- **In base64, the code for the end of a block only has 7 bits.** A part that isn't in step yet often finds one by accident, so it has to go on after it.
+- **4 and 5 places at once are equally fast** on Graviton5, and 6 are slower. We take 5, because the M4 can do more at the same time. That isn't measured.
+- **Looking up the next symbol before loading more bits** makes it 8% faster. What's left of the bits before is always enough.
+- **A part can overtake the ones after it.** A search has found 48 bits that are one token from their start on, but 8 from nearly everywhere else, forever. So each part needs its own check for the end of the input. Without that, a prepared file made it read behind it.
+
+**Several threads:**
+
+- **A thread needs the last 32 KB before its piece.** [rapidgzip](https://arxiv.org/abs/2308.08955) writes 16 bits for each byte as long as these are missing, and replaces them later. We go through the tokens once with 16 bits in a small buffer, only to find out where the last 32 KB come from, and then once more for the real bytes. Both take about as long.
+- **Going back from the end sounded better, but was 5 times slower.** Only 7% of a piece's tokens have anything to do with its last 32 KB. But these have to be followed byte by byte, which took 1.7 ms for each MB.
+- **Searching for a block** goes through about 260 MB per second, and needs about 25 KB. In these files, no place was wrong.
+- **It takes 40% more CPU time,** so it isn't always worth it:
+
+  | | Before, time | CPU time | Now, time | CPU time |
+  |---|---|---|---|---|
+  | `md5`, `sha1` and `sha256` for each row, 8 threads | 420 | 2,780 | 380 | 2,870 |
+  | The same with 4 threads: no help needed | 713 | 2,800 | 714 | 2,790 |
+  | 4.5M groups, 8 threads | 411 | 790 | 148 | 1,050 |
+  | 8 files, 8 threads: each has its own | 92 | 595 | 90 | 591 |
+  | A filter that finds few rows, with `LIMIT 500` | 26 | 36 | 16 | 73 |
+
+- **Larger pieces of 4 MB** only help if threads share a file. One zstd file with a single frame takes 590 instead of 690 ms with them.
+
+**What's left:** a single zstd frame is still decompressed by one thread. And in files with many tiny blocks, making the tables takes half of the time.
 
 ## Filters about the names of files
 

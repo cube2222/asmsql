@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** intervals as long as in the others, and infinite dates. A design for [Vortex](https://docs.vortex.dev/specs/file-format) as an extension (step 14). Sorts on disk, then [joins](workdocs/spilling.md), and several threads for one large gzip file (step 13).
+**Running now:** sorts on disk (step 13). `SUMMARIZE` and `UNPIVOT` for very many text columns. A few [small fixes](workdocs/small-fixes.md). **Then nobody builds anything for a moment,** and everything gets renamed (steps 5 and 14). After that, the crate for the interface. [Joins on disk](workdocs/spilling.md) go on next to it.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -86,7 +86,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - Run independent parts of a statement at the same time. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. First measure how often threads have nothing to do because of that.
     - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
     - Read a table only once for several subqueries.
-    - gzip as a kernel is done, and about twice as fast as before. Several threads for one large file are being built.
+    - gzip is done: with kernels, and with several threads for one large file. The kernels take about half the CPU time, and with 8 threads for one CSV file with 773 MB, it's 120 ms instead of 391 on top of that. Files with zstd that only have a single frame still have one thread for decompressing.
     - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
     - Grouping before joins that multiply rows is done, for `count`, `sum`, `avg` and all aggregates where repeated rows make no difference. How it works is in [joins and subqueries](architecture/joins-and-subqueries.md).
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
@@ -99,7 +99,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. The program `sqlasm` becomes `asmsql` at the same time, everywhere in the code, the scripts and the docs.
     3. **Move Parquet, CSV and JSON behind the interface.** Today, `Table` in `runtime/src/lib.rs` is an enum that 20 files know about. This has to come after step 12, which changes the same code.
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
-    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba)
+    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts.
 
 15. **An interactive mode,** as in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
     - **Everything lasts for the session:** views, temporary tables, attached databases and their connections, generated code, and the footers of files, as long as these haven't changed. So macros and `SHOW TABLES` make sense then.

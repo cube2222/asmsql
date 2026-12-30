@@ -10,12 +10,12 @@
 
 use super::{
     Text, TextWork, WorkSize,
-    intervals::{LONG, MONTH, pack, simple_pack},
+    intervals::{MONTH, length_of, pack, simple_pack},
     new::NEW_TEXT_SLACK,
-    parse::{AROUND, InTexts, MOST_SHOWN, error},
+    parse::{AROUND, InTexts, MOST_SHOWN, error, no_result},
 };
 use crate::{
-    IntervalKind, Type,
+    Error, IntervalKind, Type,
     calendar::{DAY, HOUR, SECOND},
     front_end::dates::{Interval, unit_names},
     lines::{OfValues, Source, numbers::{self, POWERS}},
@@ -70,21 +70,22 @@ pub fn memory() -> Vec<Range<usize>> {
     [numbers::memory(), vec![table.start as usize..table.end as usize]].concat()
 }
 
-/// The stored interval that a text stands for. If there's none, or if it's too long, it's an [error](super::parse::error) that's always longer, or an empty text without `explains`.
-pub fn simple(text: &[u8], explains: bool) -> Vec<u8> {
+/// The stored interval that a text stands for. If there's none, it's an [error](super::parse::error) that's always longer, or an empty text without `explains`. If its length
+/// doesn't fit in 64 bits, it's either an error as well, so that the planner takes [large ones](IntervalKind::Large), or it's [cut](super::intervals::is_cut).
+pub fn simple(text: &[u8], explains: bool, can_be_cut: bool) -> Vec<u8> {
     let interval = || {
-        let interval = Interval::new(str::from_utf8(text).ok()?, None)?;
-        let [days, months] = [interval.days, interval.months].map(|count| i32::try_from(count).ok());
-        Some(simple_pack([interval.compared()?, days?.into(), months?.into()]))
+        let interval = Interval::new(str::from_utf8(text).ok()?, None).filter(|interval| interval.is_possible())?;
+        let length = interval.compared().or(can_be_cut.then(|| length_of([interval.months, interval.days, interval.micros]) as i64));
+        Some(length.map_or_else(|| no_result(&Error::OutOfRange.to_string()), |length| simple_pack([length, interval.days, interval.months])))
     };
     interval().unwrap_or_else(|| if explains { error(text, TY) } else { vec![] })
 }
 
 /// What the kernel leaves out.
-pub fn read_unusual(texts: &[Text], explains: bool, results: *mut Text, work: &mut TextWork) {
+pub fn read_unusual(texts: &[Text], explains: bool, can_be_cut: bool, results: *mut Text, work: &mut TextWork) {
     for (number, text) in texts.iter().enumerate() {
         unsafe {
-            let result = simple(text.bytes(), explains);
+            let result = simple(text.bytes(), explains, can_be_cut);
             work.strings.copy_from_nonoverlapping(result.as_ptr(), result.len());
             results.add(number).write_unaligned(Text::new(std::slice::from_raw_parts(work.strings, result.len())));
             work.strings = work.strings.add(result.len());
@@ -92,8 +93,9 @@ pub fn read_unusual(texts: &[Text], explains: bool, results: *mut Text, work: &m
     }
 }
 
-pub fn work_size(lens: impl Iterator<Item = usize>, explains: bool) -> WorkSize {
-    let longest = |len: usize| if explains { (3 * len.min(MOST_SHOWN) + AROUND).max(LONG) } else { LONG };
+pub fn work_size(lens: impl Iterator<Item = usize>) -> WorkSize {
+    // One that says that something is out of range is longer than the usual errors.
+    let longest = |len: usize| 3 * len.min(MOST_SHOWN) + 2 * AROUND;
     WorkSize { strings: lens.map(longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() }
 }
 
@@ -130,7 +132,7 @@ fn first_byte(f: &mut Builder, bits: Val<X>, most: Val<X>) -> Val<X> {
 
 /// See [`TextFn`](super::TextFn). Stops at the first text that isn't written in the usual way, or that has no result.
 pub fn kernel(explains: bool) -> Function {
-    static EMPTY: LazyLock<Vec<u8>> = LazyLock::new(|| simple(b"", true));
+    static EMPTY: LazyLock<Vec<u8>> = LazyLock::new(|| simple(b"", true, false));
     let (mut texts, at) = InTexts::new();
     let empty = if explains { Text::new(&EMPTY) } else { Text::default() };
     texts.empty = [empty.first, empty.rest];

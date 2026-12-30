@@ -39,11 +39,11 @@ WHOLE = ["SMALLINT", "INTEGER", "BIGINT"]
 OTHERS = {
     "VARCHAR": ["", "a", "Hello World", "  pad  ", "żółć", "👩🏽‍🚀x", "12", "-7.5", "a,b,,c", "50%_\\", "NULL", "2024-02-29", "true", "AbC", "ß", "x" * 300],
     "BOOLEAN": ["true", "false"],
-    "DATE": ["1970-01-01", "2024-02-29", "0001-01-01", "9999-12-31", "1582-10-10", "2000-12-31", "2021-01-03"],
-    "TIMESTAMP": ["1970-01-01 00:00:00", "2024-02-29 23:59:59.999999", "1969-12-31 23:59:59.5", "0001-01-01 00:00:00", "9999-12-31 23:59:59", "2024-12-30 12:00:00"],
-    "TIMESTAMP WITH TIME ZONE": ["1970-01-01 00:00:00+00", "2024-07-01 12:34:56.789+02", "1901-12-13 00:00:00+00"],
+    "DATE": ["1970-01-01", "2024-02-29", "0001-01-01", "9999-12-31", "1582-10-10", "2000-12-31", "2021-01-03", "infinity", "-infinity"],
+    "TIMESTAMP": ["1970-01-01 00:00:00", "2024-02-29 23:59:59.999999", "1969-12-31 23:59:59.5", "0001-01-01 00:00:00", "9999-12-31 23:59:59", "2024-12-30 12:00:00", "infinity", "-infinity"],
+    "TIMESTAMP WITH TIME ZONE": ["1970-01-01 00:00:00+00", "2024-07-01 12:34:56.789+02", "1901-12-13 00:00:00+00", "infinity"],
     "TIME": ["00:00:00", "23:59:59.999999", "12:34:56.5"],
-    "INTERVAL": ["0 seconds", "1 day", "1 month", "-1 day", "25 hours", "14 months 3 days 04:05:06.789", "-1 month 1 day"],
+    "INTERVAL": ["0 seconds", "1 day", "1 month", "-1 day", "25 hours", "14 months 3 days 04:05:06.789", "-1 month 1 day", "1000000 years 5 days", "-2147483647 days"],
 }
 VALUES = {**NUMBERS, **OTHERS}
 LISTS = {
@@ -306,6 +306,8 @@ ON_PURPOSE = [
     ("with columns", r"AS DATE\) [+-] (INTERVAL|CAST\(NULL AS INTERVAL)", "A date plus days is a date, but an interval from a column could also have hours, so it's a timestamp. docs/sql-semantics.md#dates-and-timestamps"),
     ("with columns", r"DECIMAL\((30,20|38,0)\)", "Both sides get as many digits after the point first, which can be more than 38 together. That's an error, as in DuckDB and DataFusion. docs/sql-semantics.md#numbers"),
     ("with columns", r"array_append.*VARCHAR.*NULL\)", "A null of no type fits anywhere"),
+    ("an error in all others", r"infinity' AS TIMESTAMP.* - CAST", "Without infinite intervals, any difference with an infinite timestamp is null. docs/sql-semantics.md#infinite-dates"),
+    ("with columns", r"NULL AS TIMESTAMP WITH TIME ZONE\) [+-] INTERVAL '-?2147483647 days", "That's too long for any timestamp, so it's an error before anybody looks for nulls"),
     ("not supported here", r"week.*NULL AS INTERVAL", "There's no `week` of an interval. The others return null for null"),
     ("another type", r"<< NULL", "`<<` always returns a BIGINT"),
     ("another order", r"", "Rows with the same key can come in any order, and others often agree about these anyway"),

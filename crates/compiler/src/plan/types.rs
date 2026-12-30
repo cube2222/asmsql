@@ -167,6 +167,15 @@ pub enum IntervalKind {
     Time,
     /// Months, days and time, which is stored [like a text](crate::intervals): `INTERVAL '1 month'`, or `1 day -02:00:00`.
     Parts,
+    /// The same if the length may not fit in 64 bits. Only queries that have intervals above 292,000 years [use it](crate::intervals).
+    Large,
+}
+
+impl IntervalKind {
+    /// Whether months, days and time are stored on their own.
+    pub fn has_parts(self) -> bool {
+        matches!(self, IntervalKind::Parts | IntervalKind::Large)
+    }
 }
 
 /// Types that are a part of others. There are only a few different ones, even if a process runs for a long time.
@@ -187,7 +196,7 @@ impl Type {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
             Type::Int64 | Type::UInt64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
-            Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
+            Type::Interval(kind) if !kind.has_parts() => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
             Type::Small(_) => unreachable!("another type stands for it"),
             Type::Struct(_) | Type::Map(_) => unreachable!("a struct is several values, and so is a map"),
@@ -334,13 +343,35 @@ impl Type {
         !self.is_float() && !self.is_text()
     }
 
-    /// The numbers that it can have.
+    /// The number that stands for infinity, if there's one: `valid_to = 'infinity'`. Its negative is before everything else. DuckDB stores them like this as well, also in Parquet files.
+    ///
+    /// Something that's infinite stays so if anything is added to it, and also as another date or timestamp. Whatever else is calculated from it is null. As long as the
+    /// [bounds](crate::Bounds) of a column rule it out, nothing has to check that.
+    pub fn infinity(self) -> Option<i64> {
+        match self.without_zone() {
+            Type::Date => Some(i32::MAX as i64),
+            Type::Timestamp | Type::TimestampNs => Some(i64::MAX),
+            _ => None,
+        }
+    }
+
+    /// Whether a number is one of these two, or beyond that. The smallest number is still before the negative one, and files can have it.
+    pub fn is_infinite(self, number: i64) -> bool {
+        self.infinity().is_some_and(|infinity| number >= infinity || number <= -infinity)
+    }
+
+    /// The numbers that it can have, also infinite ones.
+    pub fn values(self) -> Bounds {
+        self.infinity().map_or(self.limits(), |infinity| Bounds::new(-infinity, infinity))
+    }
+
+    /// The numbers that a calculation can have as its result.
     pub fn limits(self) -> Bounds {
         let symmetric = |max: i64| Bounds::new(-max, max);
         match self {
             Type::Boolean => Bounds::new(0, 1),
             Type::Small(small) => small.limits(),
-            // The two around it stand for infinity in DuckDB.
+            // The two around it are infinite.
             Type::Date => symmetric(i32::MAX as i64 - 1),
             // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.
             Type::Timestamp | Type::TimestampTz(_) => Bounds::new(-(i64::MAX / calendar::DAY) * calendar::DAY, i64::MAX - 1),

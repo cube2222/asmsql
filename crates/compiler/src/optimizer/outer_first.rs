@@ -202,7 +202,7 @@ impl Planner<'_> {
         if let Some(Plan::Aggregate { input, keys, aggregates, .. }) = operators.iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) {
             let known = self.known_values(number, known);
             let values = |key: &Expr| {
-                let Bounds { min, max, .. } = input.before_grouping(key.clone()).map_or(key.ty.limits(), |key| key.bounds(&|number| known[number]));
+                let Bounds { min, max, .. } = input.before_grouping(key.clone()).map_or(key.ty.values(), |key| key.bounds(&|number| known[number]));
                 if key.ty.is_text() { usize::MAX } else { usize::try_from(max as i128 - min as i128 + 2).unwrap_or(usize::MAX) }
             };
             let groups = keys.iter().map(values).fold(1, usize::saturating_mul).min(rows);

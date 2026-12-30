@@ -17,6 +17,7 @@
 use super::{
     AliasScope, Body, Clauses, Columns, NoColumns, Output, as_of,
     expression::{Results, Scope, aliased, exact, expression, is_count, not, passes, predicate},
+    intervals::{self, Interval},
     level::Level,
     numbers::{Number, Unnests, is_number, rows_of, values_of},
     outside::{is_name, known, name_outside, names, seen_from_outside},
@@ -25,7 +26,7 @@ use super::{
     tables::{Found, Inputs, inner},
     json, outputs_of, random, types, unnest, unsupported, walk::walk,
 };
-use crate::{BestMatch, Comparison, Error, Expr, ExprKind, Facts, First, JoinKind, JoinTree, Known, Named, Origin, Plan, Program, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted, Zone};
+use crate::{BestMatch, Column, Comparison, Error, Expr, ExprKind, Facts, First, IntervalKind, JoinKind, JoinTree, Known, Named, Origin, Plan, Program, Query, Result, Schema, SortKey, SubqueryId, Type, Wanted, Zone};
 use sqlparser::{
     ast::{self, InTarget, SetExpr, Visitor},
     tokenizer::Location,
@@ -901,6 +902,8 @@ pub struct Context<'a> {
     pub has_columns: bool,
     /// See [`Self::only_columns`].
     is_about_columns: Cell<bool>,
+    /// Whether there are any intervals.
+    pub has_intervals: Cell<bool>,
     state: RefCell<State>,
 }
 
@@ -980,7 +983,7 @@ pub struct EarlyFilter<'a> {
 
 impl<'a> Context<'a> {
     pub fn new(names: &'a [String], schemas: &'a [Schema], known: &'a Known, (now, zone): (i64, Zone), seed: i64, has_columns: bool) -> Self {
-        Context { names, schemas, known, now, seed, zone, has_columns, is_about_columns: Cell::new(false), state: RefCell::default() }
+        Context { names, schemas, known, now, seed, zone, has_columns, is_about_columns: Cell::new(false), has_intervals: Cell::new(false), state: RefCell::default() }
     }
 
     /// All queries that were made, and those that have to run first.
@@ -1011,7 +1014,7 @@ impl<'a> Context<'a> {
         let root = self.add(resolved?);
         let state = &mut *self.state.borrow_mut();
         let first = First { query: root, subquery: id(query), wanted: Wanted::Value };
-        let program = Program { queries: state.queries.clone(), root, first: [&state.first[..], &[first]].concat() };
+        let program = Program { queries: state.queries.clone(), root, first: [&state.first[..], &[first]].concat(), has_intervals: self.has_intervals.get() };
         state.change.get_or_insert(Change::Waits(program));
         Ok(None)
     }
@@ -1032,9 +1035,38 @@ impl<'a> Context<'a> {
         self.is_about_columns.get()
     }
 
-    pub fn table(&self, name: &str) -> (Origin, &'a Schema) {
+    pub fn table(&self, name: &str) -> (Origin, Schema) {
         let number = self.names.iter().position(|other| other == name).expect("all tables of the statement were found before");
-        (Origin::Table(number), &self.schemas[number])
+        let (origin, schema) = (Origin::Table(number), &self.schemas[number]);
+        if !schema.facts.columns.iter().any(|column| column.ty == intervals::PARTS) || self.type_of_intervals() == intervals::PARTS {
+            return (origin, schema.clone());
+        }
+        // From here on, all of its intervals can be large.
+        let large = |(number, column): (usize, &Column)| {
+            let value = Expr::column(number, column.ty);
+            if column.ty == intervals::PARTS { intervals::as_kind(value, IntervalKind::Large).expect("it's always possible") } else { value }
+        };
+        let columns = schema.facts.columns.iter().enumerate().map(large).collect();
+        let scan = Plan::Scan { origin, facts: schema.facts.clone() };
+        let query = self.add(Query::new(Plan::Project { input: Box::new(scan), columns }, schema.names.clone()));
+        (Origin::Query(query), self.schema_of(query))
+    }
+
+    /// Whether [some of them](Known::large_intervals) didn't fit.
+    pub fn has_large_intervals(&self) -> bool {
+        self.known.large_intervals
+    }
+
+    /// The type for an interval of which nothing is known. Whoever asks has one.
+    pub fn type_of_intervals(&self) -> Type {
+        self.has_intervals.set(true);
+        if self.has_large_intervals() { intervals::LARGE } else { intervals::PARTS }
+    }
+
+    /// An interval in this statement.
+    pub fn interval(&self, interval: Interval) -> Interval {
+        self.has_intervals.set(true);
+        if self.has_large_intervals() { interval.large() } else { interval }
     }
 
     pub fn add(&self, query: Query) -> usize {

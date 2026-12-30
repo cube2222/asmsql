@@ -37,10 +37,10 @@ fn decompress_guarded(side: Side, file: &[u8], part: usize, most: usize) -> Vec<
 /// How much more than what it should be a step can have.
 const LONGEST_STEP: usize = 512 << 10;
 
-struct Folder(PathBuf);
+pub struct Folder(pub PathBuf);
 
 impl Folder {
-    fn new(name: &str) -> Folder {
+    pub fn new(name: &str) -> Folder {
         let folder = std::env::temp_dir().join(format!("sqlasm-{name}-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         Folder(folder)

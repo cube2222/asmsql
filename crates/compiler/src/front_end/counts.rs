@@ -55,7 +55,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         }
         value = structs::packed(value)?;
     }
-    if value.ty == intervals::PARTS {
+    if intervals::has_parts(value.ty) {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;

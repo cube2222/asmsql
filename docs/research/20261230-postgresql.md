@@ -145,7 +145,7 @@ We compared all pairs of values at the limits of each type with `=`, `<`, `<=` a
 - **`uuid`** ignores how it's written: `'a0ee...'` and `'A0EE...'` are the same.
 - **Enums** are in the order in which they were made, and comparing one with something that it doesn't have is an error.
 - **`ORDER BY x DESC NULLS LAST`** doesn't use an index, and `ORDER BY x DESC` does. For the 10 last dates, `EXPLAIN` says a cost of 187,577 for the first, and 1.3 for the second. If a column has no nulls, both mean the same.
-- **Dates and timestamps can be infinite,** such as `valid_to = 'infinity'`. Ours has no such values: from a Parquet file, they look like dates in the year 5881580, and `'infinity'::DATE` is an error. DuckDB has them.
+- **Dates and timestamps can be infinite,** such as `valid_to = 'infinity'`. Ours can be, too, since later that day, and they're stored as the largest number and its negative. PostgreSQL also sends its largest and smallest number for them, so the smallest one has to be changed.
 - **`numeric` can be `NaN`,** also with a scale, which ours can't.
 
 **`postgres_fdw`** only passes on built-in functions that always return the same, and [asks for `REPEATABLE READ`](https://www.postgresql.org/docs/18/postgres-fdw.html), so that several scans see the same data. **Trino** passes on `=` and `IN` for text, but not `<`.

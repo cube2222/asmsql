@@ -113,7 +113,7 @@ impl Quiet {
                 let [left, right] = [Quiet::new(left)?, Quiet::new(right)?];
                 let (fails, is_null) = (either(left.fails, right.fails), left.is_null && right.is_null);
                 let (left, right) = (left.value, right.value);
-                let result = Expr::arithmetic(*op, left.clone(), right.clone(), Type::Int64);
+                let result = with_numbers(expr, *op, left.clone(), right.clone());
                 if !result.is_fallible() {
                     return Some(Quiet { value: result, fails, is_null });
                 }
@@ -199,6 +199,17 @@ fn has_other_unit(from: Type, to: Type) -> bool {
     from.scale() < to.scale() || is_day(from) && is_day(to) && from != to
 }
 
+/// A calculation with 64 bits, given the numbers of both sides. If it's about a date or a timestamp that's [infinite](Type::infinity), so is the result.
+fn with_numbers(expr: &Expr, op: Arithmetic, left: Expr, right: Expr) -> Expr {
+    let moment = expr.parts().into_iter().zip([&left, &right]).find(|(part, _)| part.ty.infinity().is_some() && part.ty == expr.ty).map(|(part, number)| (part.ty, number.clone()));
+    let result = Expr::arithmetic(op, left, right, Type::Int64);
+    let Some((ty, number)) = moment else { return result };
+    let infinity = ty.infinity().expect("it has one");
+    let is = |op, infinity: i64| Expr::compare(op, number.clone(), Expr::constant(infinity, number.ty));
+    let is_infinite = is(Comparison::Ge, infinity).or(is(Comparison::Le, -infinity));
+    Expr::case(is_infinite, if number.ty == Type::Int64 { number } else { number.cast(Type::Int64) }, result)
+}
+
 fn with_64_bits(expr: &Expr) -> Expr {
     if !expr.is_fallible() {
         return expr.clone();
@@ -206,7 +217,7 @@ fn with_64_bits(expr: &Expr) -> Expr {
     let kind = match &expr.kind {
         ExprKind::Cast(value) => ExprKind::Cast(Box::new(with_64_bits(value))),
         ExprKind::Arithmetic { op: op @ (Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Multiply), left, right } => {
-            return Expr::arithmetic(*op, with_64_bits(left), with_64_bits(right), Type::Int64);
+            return with_numbers(expr, *op, with_64_bits(left), with_64_bits(right));
         }
         _ => return expr.clone(),
     };

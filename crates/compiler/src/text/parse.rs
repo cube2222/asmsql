@@ -90,6 +90,12 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         // `20240131`, as in PostgreSQL. No other date starts like that.
         return parse(&[&day[..4], b"-", &day[4..6], b"-", &day[6..], rest].concat(), ty);
     }
+    if has_day && let Some(infinite) = dates::infinite(text, ty) {
+        return Some(infinite);
+    }
+    if has_day && text.eq_ignore_ascii_case(b"epoch") {
+        return Some(0);
+    }
     let readable = || str::from_utf8(text).ok();
     let value = match ty {
         Type::Time | Type::TimeNs => {

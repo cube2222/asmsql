@@ -128,7 +128,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     if lists::values_of(value.ty).is_some() {
         return unsupported(format!("`{expr}`, because it's of {}", value.ty));
     }
-    if value.ty == intervals::PARTS && matches!(which, Which::MostOften) {
+    if intervals::has_parts(value.ty) && matches!(which, Which::MostOften) {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
     // The order of its bytes is the one of its length, so an interval is a key itself.

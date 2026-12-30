@@ -25,10 +25,9 @@ impl Run<'_> {
         let Run { engine, joins, memory, cancel, .. } = *self;
         let options = &engine.options;
         for rows in by_row.tables.iter().filter(|rows| !rows.are_different) {
-            let table = &mut self.stored.iter_mut().find(|(number, _)| *number == rows.table).expect("it was stored before").1;
             let facts = &joins.tables[rows.table].facts;
             let columns: Vec<_> = rows.columns.iter().map(|number| (*number, facts.columns[*number].ty.stored())).collect();
-            table.find_same_rows(&columns, joins.can_be_missing(rows.table), options, memory, cancel)?;
+            self.table_mut(rows.table).find_same_rows(&columns, joins.can_be_missing(rows.table), options, memory, cancel)?;
         }
         let last = joins.last_stage(stage, &self.finished, false, Some(by_row))?;
         let groups = self.last(stage, &last, Some(by_row))?;

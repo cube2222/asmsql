@@ -911,7 +911,10 @@ fn compare(ways: &Ways, tables: &[Vec<TestColumn>], setup: &str, seed: u64, quer
                 // An aggregate that's only about a query further out belongs there, so that one is grouped. DuckDB doesn't always notice, but PostgreSQL does.
                 (Ok(_), Err(runtime::Error::Compiler(compiler::Error::NotGrouped(_)))) if in_postgres(tables, query).is_err() => outcome.not_grouped += 1,
                 // Without some of the optimizations, a few have billions of rows on the way. And random conditions can be so deep within each other that nobody plans them.
-                (Ok(_), Err(runtime::Error::QueryMemory(_) | runtime::Error::Compiler(compiler::Error::TooLarge))) => outcome.needs_too_much += 1,
+                (Ok(_), Err(error @ (runtime::Error::QueryMemory(_) | runtime::Error::Compiler(compiler::Error::TooLarge)))) => {
+                    println!("{named}\n-- {error}");
+                    outcome.needs_too_much += 1;
+                }
                 (Ok(rows), ours) => match catch_unwind(AssertUnwindSafe(|| {
                     let sorted = if is_sorted(query) { ours.as_ref().ok().map(cells) } else { None };
                     check(&named, ours, rows);

@@ -75,6 +75,14 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     for (name, optimizer, joins) in [("tables grouped first", always(seed), default.clone()), ("tables grouped first, in random orders", always(seed + 1), JoinOptions { rule: random_rule(seed + 90), ..default.clone() }), ("stops after some pairs", OptimizerOptions::default(), stopping)] {
         engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
     }
+    // All tables that can be are on disk, and loaded as a whole, or in several parts.
+    for (name, joins) in [
+        ("on disk", default.clone()), ("on disk, in random orders", JoinOptions { rule: random_rule(seed + 100), ..default.clone() }),
+        ("on disk, in small parts", JoinOptions { rule: random_rule(seed + 110), largest_round: 30_000, ..default.clone() }),
+        ("on disk, bad hashes", JoinOptions { rule: random_rule(seed + 120), largest_round: 100_000, hash_mask: 0xc000_0000_0000_001f, ..default }),
+    ] {
+        engines.push((name.into(), Engine::new(Options { threads: 3, joins, spill: all_on_disk(1 << 20), ..Default::default() })));
+    }
     random::some_of(seed, engines)
 }
 
@@ -835,8 +843,13 @@ fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Resu
         });
         let result = engine.query_with(sql, cancel);
         drop(done);
-        Some(result).filter(|result| !matches!(result, Err(Error::Cancelled)))
+        Some(result).filter(|result| !matches!(result, Err(Error::Cancelled)) && !is_impossible_on_disk(name, result))
     })
+}
+
+/// If two tables are on disk, nobody can look up a row in the second one by something from the first one.
+fn is_impossible_on_disk(name: &str, result: &runtime::Result<runtime::QueryResult>) -> bool {
+    name.starts_with("on disk") && matches!(result, Err(Error::QueryMemory(_)))
 }
 
 /// Those with at most 100,000 rows. The others take too long, and all of their rows would be in memory several times.
@@ -953,7 +966,10 @@ fn random_cycles() {
         for (name, mut engine) in joining_engines(seed).into_iter().chain([("random order, counted".to_string(), counted)]) {
             tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
             for (query, expected) in queries.iter().zip(&expected) {
-                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+                let result = engine.query(query);
+                if !is_impossible_on_disk(&name, &result) {
+                    check(&format!("{name}, seed {seed}: {query}"), result, expected);
+                }
             }
         }
     }

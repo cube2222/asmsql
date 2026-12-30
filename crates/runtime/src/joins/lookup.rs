@@ -113,7 +113,7 @@ impl<'a> Lookup<'a> {
         LOOKED_UP.fetch_add(count, Relaxed);
         let LookupBuffers { keys, found, matches, .. } = buffers;
         unsafe { self.key.run(columns, count, numbers, keys)? };
-        let kept = unsafe { self.table.index.find(keys, keys.len() / self.key.rows.width, found) };
+        let kept = unsafe { self.table.find(keys, keys.len() / self.key.rows.width, found) };
         matches.resize(BATCH + ROWS_PER_STEP, 0);
         if self.keeps != Keeps::Matched || self.check.is_some() || self.best.is_some() {
             return self.keep(columns, count, left, numbers, kept, buffers);

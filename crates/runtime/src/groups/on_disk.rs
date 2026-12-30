@@ -75,7 +75,7 @@ impl<'a> OnDisk<'a> {
             spill,
             memory,
             options,
-            chosen: Chosen::new(options.spill.from, 1 << bits),
+            chosen: Chosen::new(options.spill.from, usize::MAX, 1 << bits),
             block: (for_each_thread >> bits).clamp(*options.spill.block.start(), *options.spill.block.end()),
             unfinished: AtomicUsize::new(0),
             largest_chunk: (memory.limit() / CHUNKS_SHARE / (options.threads << bits)).clamp(LEAST_CHUNK, LARGEST_CHUNK),

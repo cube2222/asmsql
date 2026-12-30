@@ -80,11 +80,14 @@ pub struct Found {
     choice: Choice,
     /// Of each key, the part that is looked up.
     parts: Vec<i64>,
+    /// For keys that could be [on disk](super::on_disk).
+    pub other_hashes: Vec<u64>,
+    pub unused: Vec<u32>,
 }
 
 impl Default for Found {
     fn default() -> Self {
-        Found { hashes: vec![], matches: vec![], keys: vec![], choice: KeyFilter::choice(), parts: vec![] }
+        Found { hashes: vec![], matches: vec![], keys: vec![], choice: KeyFilter::choice(), parts: vec![], other_hashes: vec![], unused: vec![] }
     }
 }
 
@@ -216,6 +219,11 @@ impl<'m> Index<'m> {
         }
     }
 
+    /// If there's nothing to find.
+    pub fn nothing() -> Self {
+        Index { keys: 0, finder: Finder::Numbers(key_finder(KeyFinder::Range)), state: NO_KEYS, words: vec![], slots: vec![], buckets: vec![], stored: vec![], _reservations: vec![] }
+    }
+
     /// Looks up the first keys, but not more than a batch. Returns how many of them were found.
     ///
     /// # Safety
@@ -228,6 +236,9 @@ impl<'m> Index<'m> {
         found.hashes.resize(BATCH, 0);
         found.matches.resize(BATCH + ROWS_PER_STEP, 0);
         found.keys.resize(BATCH + ROWS_PER_STEP, 0);
+        if self.keys == 0 {
+            return 0;
+        }
         let mut state = KeyState {
             keys: keys.as_ptr(),
             hashes: found.hashes.as_mut_ptr(),

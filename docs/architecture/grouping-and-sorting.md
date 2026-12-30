@@ -58,7 +58,7 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 
 **Addresses of texts change** when a block is read into other memory. All of them move by the same distance, so one number is added to each.
 
-**`string_agg` and `array_agg` don't go to disk yet,** and neither do joins. How it works for sorted rows is [below](#sorted-rows-on-disk).
+**`string_agg` and `array_agg` don't go to disk yet.** How it works for sorted rows is [below](#sorted-rows-on-disk), and for joins [on their page](joins-and-subqueries.md#stored-tables-on-disk).
 
 ## The best row of each group
 
@@ -173,7 +173,7 @@ Mistakes here silently give wrong results, or worse:
 
 ## What it can't do well
 
-- **Everything has to fit into the memory limit,** by default half of what the machine has. Only groups and sorted rows can go to disk, and only with `--spill`.
+- **Everything has to fit into the memory limit,** by default half of what the machine has. Groups, sorted rows and stored tables can go to disk, but only with `--spill`.
 - **Slightly too many groups for a thread's table** fill it again and again.
 - **Windows with different orders** each sort and store all rows.
 

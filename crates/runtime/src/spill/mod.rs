@@ -197,6 +197,14 @@ pub struct Rows<'a> {
     pub reservation: Reservation<'a>,
 }
 
+impl Rows<'_> {
+    /// The rows as they are, without the texts.
+    pub fn words(&self) -> &[u64] {
+        assert!(self.bytes <= self.memory.capacity() * 8);
+        unsafe { from_raw_parts(self.memory.as_ptr(), self.bytes / 8) }
+    }
+}
+
 /// How many bytes a row has, and where the texts are, in 64-bit words.
 #[derive(Clone, Copy)]
 pub struct TextsAt<'b> {
@@ -393,8 +401,15 @@ impl<'a> Spill<'a> {
 
     /// Reads a block, and gives back its space on the disk. `texts` has to be the same as before.
     pub fn read(&self, block: Block, texts: TextsAt) -> Result<Rows<'a>> {
+        let rows = self.read_again(&block, texts)?;
+        self.disk()?.free(block.start..block.start + (block.form.stored as u64).next_multiple_of(ALIGNMENT));
+        Ok(rows)
+    }
+
+    /// The same for a block that somebody needs another time.
+    pub fn read_again(&self, block: &Block, texts: TextsAt) -> Result<Rows<'a>> {
         drop(self.wait_until(|state| !state.blocks.contains(&block.start))?);
-        let Block { start, form, rows: of_rows, texts: of_texts, address } = block;
+        let Block { start, form, rows: of_rows, texts: of_texts, address } = *block;
         let len = of_rows + of_texts;
         // What generated code reads after a text, and what zstd writes after its end.
         let words = len.div_ceil(8) + TEXT_SLACK.max(packed::SLACK) / 8;
@@ -408,7 +423,6 @@ impl<'a> Spill<'a> {
             if checksum(start, &[content]) != sum {
                 return Err(self.error(io::Error::new(io::ErrorKind::InvalidData, "the disk returned something else than what was written")));
             }
-            disk.free(start..start + (form.stored as u64).next_multiple_of(ALIGNMENT));
             Ok(())
         };
         if form.is_split || form.before_zstd.is_some() {

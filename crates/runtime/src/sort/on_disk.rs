@@ -93,7 +93,7 @@ impl<'a> SortOnDisk<'a> {
         } else {
             Splitters::with_texts(&pieces, self.order, Place::START, &options.sort, memory, count)
         };
-        Ok(Ranges { split: self.rows.split(splitters.parts.len(), from), splitters, _texts: texts.into_chunks(), _rows: numbers })
+        Ok(Ranges { split: self.rows.split(splitters.parts.len(), from, usize::MAX), splitters, _texts: texts.into_chunks(), _rows: numbers })
     }
 }
 
@@ -324,7 +324,8 @@ fn split_again<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, start: usize, ro
 }
 
 fn numbers_of<'r>(rows: &'r Rows) -> &'r [i64] {
-    unsafe { std::slice::from_raw_parts(rows.memory.as_ptr().cast(), rows.bytes / 8) }
+    let words = rows.words();
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len()) }
 }
 
 impl<'a> Done<'_, 'a> {

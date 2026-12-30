@@ -20,6 +20,8 @@
 //! For joins that aren't inner ones, a lookup can also keep the rows without a match, and there can be conditions about a row and its
 //! match (`check.rs`). If only the best match is needed, the lookup finds that right away (`best.rs`). Tables can also be read to mark the
 //! rows of a stored one that have a match (`marks.rs`). Then the stored one is read again.
+//!
+//! If a stored table doesn't fit into memory, a part of it can go to disk (`on_disk.rs`). Rows that could have a match there wait until that part is loaded (`deferred.rs`).
 
 mod across;
 mod best;
@@ -27,6 +29,7 @@ mod building;
 mod by_row;
 mod check;
 mod copies;
+mod deferred;
 mod ends;
 mod estimates;
 mod filter;
@@ -36,6 +39,8 @@ mod joined;
 mod largest;
 mod lookup;
 mod marks;
+mod on_disk;
+mod packed;
 mod parts;
 mod places;
 mod pyramid;
@@ -52,12 +57,13 @@ pub use search::RangeSearch;
 pub use filter::KeyFilters;
 pub use copies::ManyPairs;
 pub use index::Tables;
+pub use deferred::{Deferred, Deferring, Room};
 pub use lookup::{KeyKernel, Lookup, LookupBuffers};
 pub use ways::GroupsFirst;
 
 use crate::{
     ColumnType, groups, Engine, Error, Input, Part, Result, Rows, Table,
-    batch::{Batch, Filtering, Filters, OfTable, TableKernel, TextKernels},
+    batch::{Batch, Filtering, Filters, OfTable, Pass, TableKernel, TextKernels},
     copy::Target,
     limit::{QueryMemory, Reservation},
     memory::{self, StoredValues},
@@ -65,6 +71,7 @@ use crate::{
     rows,
     schedule::{self, Cancel, Stop, in_parallel},
     sink::{BATCH, Sink},
+    spill::Spill,
 };
 use across::JoinedColumns;
 use check::Check;
@@ -81,10 +88,12 @@ use std::{
     },
     time::Instant,
 };
+use deferred::{Waiting, combinations};
+use on_disk::{Collecting, TableOnDisk};
 use slots::Slots;
-use store::Kept;
+use store::{Carried, Collected, Kept};
 use ways::Lazy;
-use table::{Layout, StoredColumn, StoredTable};
+use table::{Carrying, Layout, StoredColumn, StoredTable};
 
 /// How queries with joins run. Anything but the default is only for tests and experiments.
 #[derive(Clone)]
@@ -112,6 +121,10 @@ pub struct JoinOptions {
     pub groups_first: GroupsFirst,
     /// When a join [stops](compiler::Outcome::ManyPairs) because it makes far too many pairs.
     pub many_pairs: ManyPairs,
+    /// How many percent of the memory limit all stored tables together may take, if they can go to disk.
+    pub most_stored: usize,
+    /// The most bytes of a stored table that are loaded from disk at once. It's always less if there's too little memory.
+    pub largest_round: usize,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
@@ -133,6 +146,8 @@ impl Default for JoinOptions {
             by_row: ByRows::default(),
             groups_first: GroupsFirst::default(),
             many_pairs: ManyPairs::default(),
+            most_stored: 50,
+            largest_round: usize::MAX,
             hash_mask: u64::MAX,
         }
     }
@@ -160,8 +175,12 @@ impl JoinedRows {
     }
 }
 
+/// If a table looks up rows in several others on disk, there can't be more combinations of their parts than this. Each has a block for each thread, and all but one of these tables are read
+/// again and again.
+const MOST_COMBINATIONS: usize = 256;
+
 /// Tables that are stored, by the number of each one in the query.
-type Stored<'a> = Vec<(usize, StoredTable<'a>)>;
+type Stored<'a> = Vec<(usize, Arc<StoredTable<'a>>)>;
 
 fn find<'s, 'a>(stored: &'s Stored<'a>, table: usize) -> &'s StoredTable<'a> {
     &stored.iter().find(|(number, _)| *number == table).expect("it was stored before").1
@@ -182,15 +201,17 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, large: &dyn Fn(usize) -> Result<Option<Joins>>, to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let with_large = OnceCell::new();
-        let mut run = Run { engine: self, tables, names, joins, to, memory, cancel, started: Instant::now(), finished: vec![], stored: vec![] };
+        let spill = self.spill(memory, cancel);
+        let mut run = Run { engine: self, tables, names, joins, to, memory, cancel, spill: spill.as_ref(), on_disk: vec![], started: Instant::now(), finished: vec![], stored: vec![] };
         let nothing = || self.run(&NoRows, &[(&joins.without_rows, self.options.filtering)], to, memory, cancel);
         if joins.without_rows.kind.output().limit == Some(0) {
             return nothing();
         }
         let samples = Samples::default();
         let JoinOptions { rule, at_once, by_row, running, .. } = &self.options.joins;
-        let choosing = Choosing { rule, at_once: *at_once, by_row: *by_row };
         loop {
+            // Rows of tables on disk don't have the same numbers all the time.
+            let choosing = Choosing { rule, at_once: *at_once, by_row: if run.is_split() { ByRows::Never } else { *by_row } };
             let step = run.joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
             if let Some(JoinStep::Last(stage) | JoinStep::ByRow(stage, _)) = &step
                 && with_large.get().is_none()
@@ -205,7 +226,7 @@ impl Engine {
                     return run.by_row(&stage, &by_row);
                 }
                 JoinStep::Last(stage) => {
-                    let last = run.joins.last_stage(&stage, &run.finished, *running, None)?;
+                    let last = run.joins.last_stage(&stage, &run.finished, *running && !run.is_split(), None)?;
                     let totals = last.running.map_or(String::new(), |RunningStage { table, is_between, .. }| {
                         let ends = if is_between { "from its first match to its last one" } else { "from one match on" };
                         format!(", without any pairs: each row counts for the rows of {} {ends}", names[table])
@@ -224,14 +245,15 @@ impl Engine {
                 }
                 // In the usual order, so that it's always the same one that counts if several fail or have no rows.
                 JoinStep::Store(stages) => for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
-                    let (finished, table) = stored?;
+                    let stored = stored?;
+                    let finished = &stored.finished;
                     let rows = finished.rows;
                     let sorted = finished.end.as_ref().map_or("", |end| match end.distance {
                         Some(0..) => ", sorted for periods that never overlap",
                         _ => ", sorted for two inequalities",
                     });
                     cancel.note(|| format!("  {} is stored, {} rows with at most {} for a key{sorted}", run.describe(stage), grouped(rows), grouped(finished.most_matches)));
-                    run.add(finished, table);
+                    run.add(stored);
                     if run.is_enough(stage.table, rows) {
                         return nothing();
                     }
@@ -246,7 +268,8 @@ impl Engine {
     /// if that's not possible, because that table would have to be stored as well.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn feed_joins(&self, tables: &[Arc<Table>], names: &[String], joins: &Joins, last: usize, memory: &QueryMemory, cancel: &Cancel, rows: &mut impl Feeds) -> Result<bool> {
-        let mut run = Run { engine: self, tables, names, joins, to: None, memory, cancel, started: Instant::now(), finished: vec![], stored: vec![] };
+        // Each round needs all of the tables again, so they have to stay in memory.
+        let mut run = Run { engine: self, tables, names, joins, to: None, memory, cancel, spill: None, on_disk: vec![], started: Instant::now(), finished: vec![], stored: vec![] };
         let samples = Samples::default();
         let rule: JoinRule = Arc::new(move |joins, finished, estimates| joins.smallest_first(finished, Some(last), estimates));
         let choosing = Choosing { rule: &rule, at_once: self.options.joins.at_once, by_row: ByRows::Never };
@@ -264,10 +287,11 @@ impl Engine {
                 }
                 Some(JoinStep::Store(stages)) if !stages.iter().any(is_about) => {
                     for (stage, stored) in stages.iter().zip(run.stored_at_once(&stages)?) {
-                        let (finished, table) = stored?;
+                        let stored = stored?;
+                        let finished = &stored.finished;
                         let left = finished.rows;
                         cancel.note(|| format!("  {} is stored for all rounds, {} rows with at most {} for a key", run.describe(stage), grouped(left), grouped(finished.most_matches)));
-                        run.add(finished, table);
+                        run.add(stored);
                         if run.is_enough(stage.table, left) {
                             return Ok(true);
                         }
@@ -290,10 +314,25 @@ struct Run<'a> {
     to: Option<&'a dyn Target>,
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
+    /// If tables can go to disk, where, and the parts that are there.
+    spill: Option<&'a Spill<'a>>,
+    on_disk: Vec<(usize, Mutex<TableOnDisk<'a>>)>,
     started: Instant,
     /// What's known about the tables that are stored, and the tables themselves.
     finished: Vec<Finished>,
     stored: Stored<'a>,
+}
+
+/// A table that was just stored.
+struct NewTable<'a> {
+    finished: Finished,
+    table: StoredTable<'a>,
+    /// The part of it that's on disk.
+    on_disk: Option<TableOnDisk<'a>>,
+    /// Tables that aren't needed anymore apart from the rows that the new one has matches with, which are in here.
+    carried: Vec<(usize, StoredTable<'a>)>,
+    /// The tables on disk that it has waited for. All of their parts were loaded.
+    waited_for: Vec<usize>,
 }
 
 impl Run<'_> {
@@ -302,6 +341,7 @@ impl Run<'_> {
         let options = &self.engine.options;
         let rows = self.joins.tables[stage.table].facts.estimated_rows.0;
         let early = match options.joins.groups_first {
+            _ if self.is_split() => None,
             GroupsFirst::Never => None,
             GroupsFirst::Adaptive if rows < ways::ENOUGH_ROWS => None,
             _ => self.joins.early_stage(stage, &self.finished, by_row, last),
@@ -329,7 +369,7 @@ impl Run<'_> {
 
     /// If the pairs of the last stage should be counted.
     fn pairs(&self, stage: &Stage, last: &LastStage) -> Option<PairCount> {
-        let is_counted = self.joins.counts_pairs && last.running.is_none();
+        let is_counted = self.joins.counts_pairs && last.running.is_none() && !self.is_split();
         // If it's stored already, it's read from there.
         let rows = || if stage.again { find(&self.stored, stage.table).rows } else { self.tables[stage.table].needed_rows(&last.scan) };
         is_counted.then(|| PairCount::new(self.engine.options.joins.many_pairs, rows(), self.started))
@@ -349,7 +389,7 @@ impl Run<'_> {
         let functions = TextKernels::new(&scan.columns, self.memory);
         let copies = Copies::new(&last, &functions, &self.stored, &self.engine.options.joins, self.memory)?;
         let across = JoinedColumns::new(&last.scan.joined, &self.stored, self.memory)?;
-        let filters = self.filters(&last.scan, &across, copies.reads())?;
+        let filters = self.filters(&last.scan, &self.stored, &across, copies.reads(), Pass::Only)?;
         let stop = Stop::new(self.cancel);
         let results = rows::Results::new(&select.output, self.memory, &stop, None);
         let tables = [OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], options.filtering, self.memory)];
@@ -359,7 +399,10 @@ impl Run<'_> {
 
     /// Whether nothing can have a match.
     fn is_impossible(&self, scan: &Scan) -> bool {
-        scan.lookups.iter().any(|lookup| lookup.keeps == Keeps::Matched && find(&self.stored, lookup.table).index.keys == 0)
+        scan.lookups.iter().any(|lookup| lookup.keeps == Keeps::Matched && {
+            let table = find(&self.stored, lookup.table);
+            table.index.keys == 0 && table.elsewhere.is_none()
+        })
     }
 
     fn names_of(&self, tables: impl IntoIterator<Item = usize>) -> String {
@@ -381,7 +424,7 @@ impl<'a> Run<'a> {
     /// Stores the tables of some stages that don't need each other. If the query ends with one of them, because it fails or has no rows, all
     /// after it stop. The ones before it still go on, because the first one decides what happens.
     #[allow(clippy::type_complexity)]
-    fn stored_at_once(&self, stages: &[Stage]) -> Result<Vec<Result<(Finished, StoredTable<'a>)>>> {
+    fn stored_at_once(&self, stages: &[Stage]) -> Result<Vec<Result<NewTable<'a>>>> {
         if let [stage] = stages {
             return Ok(vec![self.store(stage, self.cancel)]);
         }
@@ -389,7 +432,7 @@ impl<'a> Run<'a> {
         // Each has a thread that waits for it, also if there are fewer for the work.
         let results = in_parallel(stages.len(), stages.iter().enumerate(), self.cancel, || Ok(vec![]), |results, (number, stage)| {
             let result = self.store(stage, &cancels[number]);
-            if result.as_ref().map_or(true, |(finished, _)| self.is_enough(stage.table, finished.rows)) {
+            if result.as_ref().map_or(true, |new| self.is_enough(stage.table, new.finished.rows)) {
                 cancels[number + 1..].iter().for_each(Cancel::cancel);
             }
             results.push((number, result));
@@ -406,32 +449,179 @@ impl<'a> Run<'a> {
         rows == 0 && self.joins.is_essential(table)
     }
 
-    fn add(&mut self, finished: Finished, table: StoredTable<'a>) {
+    fn add(&mut self, NewTable { finished, table, on_disk, carried, waited_for }: NewTable<'a>) {
+        let number = finished.stage.table;
+        self.on_disk.retain(|(other, _)| !waited_for.contains(other));
+        for (other, table) in carried {
+            self.stored.retain(|(number, _)| *number != other);
+            // It has a row for each one of the new table now. But the plan still goes by how many matches there were before, because conditions wait for the end if there can be several.
+            self.stored.push((other, Arc::new(table)));
+        }
         // It may have been stored before.
-        self.stored.retain(|(number, _)| *number != finished.stage.table);
-        self.stored.push((finished.stage.table, table));
+        self.stored.retain(|(other, _)| *other != number);
+        self.on_disk.retain(|(other, _)| *other != number);
+        self.stored.push((number, Arc::new(table)));
+        self.on_disk.extend(on_disk.map(|table| (number, Mutex::new(table))));
         self.finished.push(finished);
     }
 
+    fn table_mut(&mut self, table: usize) -> &mut StoredTable<'a> {
+        let table = &mut self.stored.iter_mut().find(|(number, _)| *number == table).expect("it's stored").1;
+        Arc::get_mut(table).expect("nothing else has it")
+    }
+
+    /// Whether some rows of any table that's still looked up are on disk, or were.
+    fn is_split(&self) -> bool {
+        self.stored.iter().any(|(_, table)| table.elsewhere.is_some())
+    }
+
+    /// Whether the rows of a stage may go to disk if they don't fit. Then that has to be possible for everything that comes after it.
+    fn can_be_split(&self, stage: &Stage, plan: &StoredStage) -> bool {
+        let Joins { tables, links, keys, .. } = self.joins;
+        let has_key = !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
+        has_key && links.is_empty() && !tables.iter().any(|table| table.keeps_order) && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0
+    }
+
+    /// The tables on disk that a stage looks up, and in how many rounds each is loaded.
+    fn tables_on_disk(&self, stage: &Stage, scan: &Scan, cancel: &Cancel) -> Result<Vec<(usize, usize)>> {
+        let all: Vec<_> = self.on_disk.iter().filter(|(table, _)| stage.lookups.contains(table)).collect();
+        // If the key of one is from a match in another one, nobody can say in which round it is.
+        let has_all_keys = |lookup: &compiler::Lookup| lookup.key.pipeline.reads().iter().all(|read| *read < scan.columns.len());
+        if all.len() > 1 && !scan.lookups.iter().filter(|lookup| all.iter().any(|(table, _)| lookup.table == *table)).all(has_all_keys) {
+            return Err(Error::QueryMemory(self.memory.limit()));
+        }
+        let mut tables: Vec<_> = all.iter().map(|(table, on_disk)| (*table, on_disk.lock().unwrap())).collect();
+        let count = tables.len();
+        let mut rounds = tables.iter_mut().map(|(_, on_disk)| on_disk.split_large(count, cancel)).collect::<Result<Vec<usize>>>()?;
+        // With too many combinations, larger parts are loaded. If these don't fit, nothing else would, either.
+        while count > 1 && combinations(rounds.iter().copied()).1 > MOST_COMBINATIONS {
+            let most = (0..count).max_by_key(|number| rounds[*number]).expect("there are several");
+            rounds[most] = tables[most].1.load_more_at_once();
+        }
+        tables.iter_mut().for_each(|(_, on_disk)| on_disk.decide());
+        Ok(tables.iter().map(|(table, _)| *table).zip(rounds).collect())
+    }
+
+    /// How rows go through the filters of a stage for the first time, if they may have to wait for tables on disk.
+    fn first_pass(&self, scan: &Scan, waits_for: &[(usize, usize)]) -> Pass<'_> {
+        if waits_for.is_empty() {
+            return Pass::Only;
+        }
+        let lookup = |table: usize| scan.lookups.iter().position(|lookup| lookup.table == table).expect("it looks up rows there");
+        let lookups = waits_for.iter().map(|(table, rounds)| (lookup(*table), *rounds)).collect();
+        Pass::First { lookups, room: Room { spill: self.spill.expect("that's where they are"), options: &self.engine.options, memory: self.memory } }
+    }
+
+    /// Loads the tables on disk that a stage has to wait for, one part after the other. If there are several, that happens for each combination that some rows wait for. `run` gets the tables
+    /// as they are then, the number of the combination, and the rows that wait.
+    fn each_round(&self, waits_for: &[(usize, usize)], waiting: &mut Waiting, stop: &Stop, cancel: &Cancel, run: &mut dyn FnMut(&Stored, usize, &mut Waiting) -> Result<()>) -> Result<()> {
+        let on_disk = |table: usize| &self.on_disk.iter().find(|(number, _)| *number == table).expect("it's on disk").1;
+        cancel.note(|| {
+            let of_tables = waits_for.iter().map(|(table, rounds)| format!("{} in {rounds} parts", self.names[*table])).collect::<Vec<_>>().join(" and ");
+            format!("  {} rows wait for the rest of other tables, which are loaded: {of_tables}", grouped(waiting.count()))
+        });
+        let (steps, count) = combinations(waits_for.iter().map(|(_, rounds)| *rounds));
+        let round_of = |number: usize, combination: usize| combination / steps[number] % (waits_for[number].1 + 1);
+        // The first ones change the least. All parts of the others are loaded again for each part of these, so they should be the smaller ones.
+        let sizes: Vec<usize> = waits_for.iter().map(|(table, _)| on_disk(*table).lock().unwrap().size()).collect();
+        let mut order: Vec<usize> = (0..waits_for.len()).collect();
+        order.sort_by_key(|number| std::cmp::Reverse(sizes[*number]));
+        let mut all: Vec<usize> = (1..count).filter(|combination| !waiting.is_empty(*combination)).collect();
+        all.sort_by_key(|combination| order.iter().map(|number| round_of(*number, *combination)).collect::<Vec<_>>());
+        let mut loaded: Vec<Option<(usize, Stored)>> = waits_for.iter().map(|_| None).collect();
+        for (position, combination) in all.iter().enumerate() {
+            if stop.is_stopped() {
+                break;
+            }
+            // What isn't needed anymore has to be gone before anything else is loaded.
+            for (number, loaded) in loaded.iter_mut().enumerate() {
+                loaded.take_if(|(round, _)| *round != round_of(number, *combination));
+            }
+            for (number, (table, _)) in waits_for.iter().enumerate() {
+                let round = round_of(number, *combination);
+                if round > 0 && loaded[number].is_none() {
+                    // As long as it's needed, it stays loaded.
+                    let after = all[position..].iter().skip_while(|other| round_of(number, **other) == round);
+                    let is_last = !after.into_iter().any(|other| round_of(number, *other) == round);
+                    let (own, carried) = on_disk(*table).lock().unwrap().load(round - 1, is_last, cancel)?;
+                    loaded[number] = Some((round, [(*table, own)].into_iter().chain(carried).map(|(number, table)| (number, Arc::new(table))).collect()));
+                }
+            }
+            let mut stored: Stored = loaded.iter().flatten().flat_map(|(_, tables)| tables).cloned().collect();
+            let others: Stored = self.stored.iter().filter(|(number, _)| stored.iter().all(|(other, _)| other != number)).cloned().collect();
+            stored.extend(others);
+            run(&stored, *combination, waiting)?;
+        }
+        Ok(())
+    }
+
     /// Reads a table, and stores the rows that are left.
-    fn store(&self, stage: &Stage, cancel: &Cancel) -> Result<(Finished, StoredTable<'a>)> {
+    fn store(&self, stage: &Stage, cancel: &Cancel) -> Result<NewTable<'a>> {
         let Run { engine, joins, memory, .. } = *self;
         let plan = joins.stored_stage(stage, &self.finished);
-        let shared = store::Shared::new(&plan, &joins.tables[stage.table], &self.stored);
-        let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
-        let filters = self.filters(&plan.scan, &across, shared.reads())?;
-        let start = || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), memory));
-        let workers = self.scan(stage, &plan.scan, &Stop::new(cancel), start)?;
-        let rows = workers.into_iter().map(|worker| worker.rows).collect();
-        let columns = self.with_no_match(shared.columns.iter().map(|(_, kept)| *kept));
+        let waits_for = self.tables_on_disk(stage, &plan.scan, cancel)?;
+        let to_carry = waits_for.iter().map(|(table, _)| Carrying::new(*table, &self.stored, |table, number| joins.tables[table].facts.columns[number].ty)).collect();
+        let shared = store::Shared::new(&plan, &joins.tables[stage.table], &self.stored, to_carry);
+        let columns = self.with_no_match(shared.kept());
         let width = plan.key.width - plan.width_of_orders() - plan.equal;
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
         let texts = &plan.key.texts[..plan.key.texts.partition_point(|at| *at < width)];
         let layout = Layout { width, texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted };
-        let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
-        table.is_needed |= joins.needs_presence(stage.table);
-        Ok((self.finished_with(stage, &plan, &table), table))
+        let collecting = self.spill.filter(|_| self.can_be_split(stage, &plan)).map(|spill| {
+            let can_be_null = |kept: Kept| match kept {
+                Kept::Column(number, _) => joins.tables[stage.table].facts.columns[number].bounds.nullable,
+                Kept::Carried(table, Carried::Column(number, _)) => joins.tables[table].facts.columns[number].bounds.nullable,
+                _ => false,
+            };
+            let can_be_null: Vec<bool> = shared.kept().map(can_be_null).collect();
+            Collecting::new(spill, &engine.options, memory, &layout, &can_be_null, joins.tables[stage.table].facts.estimated_rows.0)
+        });
+        let stop = Stop::new(cancel);
+        let mut collected: Vec<Collected> = {
+            let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
+            let filters = self.filters(&plan.scan, &self.stored, &across, shared.reads(), self.first_pass(&plan.scan, &waits_for))?;
+            let start = || Ok(store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), &self.stored, Collected::new(collecting.as_ref(), memory), memory));
+            let mut workers = self.scan(stage, &plan.scan, &stop, start)?;
+            let waiting = filters.deferring().map(|deferring| deferring.waiting(workers.iter_mut().filter_map(|worker| worker.batch.take_deferred()).collect()));
+            let mut collected: Vec<_> = workers.into_iter().map(|worker| worker.done).collect();
+            if let Some(mut waiting) = waiting {
+                collected.resize_with(engine.options.threads, || Collected::new(collecting.as_ref(), memory));
+                self.each_round(&waits_for, &mut waiting, &stop, cancel, &mut |stored, round, waiting| {
+                    let across = JoinedColumns::new(&plan.scan.joined, stored, memory)?;
+                    let filters = self.filters(&plan.scan, stored, &across, shared.reads(), Pass::Again)?;
+                    let go_on = |done| store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), stored, done, memory);
+                    let mut workers: Vec<_> = std::mem::take(&mut collected).into_iter().map(go_on).collect();
+                    waiting.pass_on(round, 0, &stop, cancel, workers.iter_mut().map(|worker| worker as &mut (dyn Sink + Send)).collect())?;
+                    collected = workers.into_iter().map(|worker| worker.done).collect();
+                    Ok(())
+                })?;
+            }
+            collected
+        };
+        for Collected { rows, writer, .. } in &mut collected {
+            writer.iter_mut().for_each(|writer| writer.count(&rows.chunks, &rows.texts));
+        }
+        let in_partitions = match &collecting {
+            Some(collecting) if collecting.is_in_use() || collecting.is_too_large() => {
+                let writers = std::mem::take(&mut collected).into_iter().map(|collected| (collected.writer.expect("rows can go to disk"), collected.rows));
+                Some(collecting.partitioned(writers.collect(), cancel)?)
+            }
+            _ => None,
+        };
+        let rows = collected.into_iter().map(|collected| collected.rows).collect();
+        let (mut table, mut on_disk) = match collecting.zip(in_partitions) {
+            Some((collecting, rows)) => collecting.finish(rows, cancel)?,
+            None => (StoredTable::new(rows, &layout, &engine.options, memory, cancel)?, None),
+        };
+        table.is_needed |= joins.needs_presence(stage.table) || !plan.only_keys && table.most_matches() > 1;
+        let mut carried = vec![];
+        for (_, carrying) in &shared.carried {
+            carried.extend(table.split_carried(carrying, memory)?);
+            on_disk.iter_mut().for_each(|on_disk| on_disk.carries.push(carrying.clone()));
+        }
+        on_disk.iter_mut().for_each(|on_disk| on_disk.is_needed = table.is_needed);
+        Ok(NewTable { finished: self.finished_with(stage, &plan, &table), table, on_disk, carried, waited_for: waits_for.into_iter().map(|(table, _)| table).collect() })
     }
 
     /// What's stored in each column, with the value for the row that stands for no match.
@@ -442,8 +632,11 @@ impl<'a> Run<'a> {
 
     /// What's known about a stage whose rows are in this table now.
     fn finished_with(&self, stage: &Stage, plan: &StoredStage, table: &StoredTable) -> Finished {
-        let columns = table.columns.iter().map(|(number, column)| (*number, column.bounds)).collect();
-        STORED.fetch_add(table.rows, Relaxed);
+        // If some rows are on disk, it has to be about all of them.
+        let known = table.elsewhere.as_ref().map(|(elsewhere, _)| &elsewhere.known);
+        let columns = table.columns.iter().map(|(number, column)| (*number, known.map_or(column.bounds, |known| known.bounds(*number)))).collect();
+        let rows = known.map_or(table.rows, |known| known.rows);
+        STORED.fetch_add(rows, Relaxed);
         // Strings take two numbers.
         let places = stage.keys.iter().scan(0, |next, key| {
             let at = *next;
@@ -454,9 +647,9 @@ impl<'a> Run<'a> {
         Finished {
             stage: stage.clone(),
             is_stored: true,
-            rows: table.rows,
+            rows,
             marked: 0,
-            most_matches: table.most_matches,
+            most_matches: table.most_matches(),
             order: plan.orders.get(table.order_number).filter(|_| table.sorted().is_some()).map(|order| StoredOrder { has_ties: table.has_ties, numbers: table.numbers.clone(), ..order.clone() }),
             end: table.ends.as_ref().map(|Ends { number, distance, .. }| {
                 let StoredOrder { by, null, is_smaller, .. } = &plan.orders[*number];
@@ -479,7 +672,7 @@ impl<'a> Run<'a> {
         let (link, marks, rows, reservation) = self.marks(stage, stored)?;
         let nothing = Finished { stage: stage.clone(), is_stored: false, rows: 0, marked: rows, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
         self.finished.push(nothing);
-        self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1.add_marks(link, marks, reservation);
+        self.table_mut(stored).add_marks(link, marks, reservation);
         Ok(rows)
     }
 
@@ -492,7 +685,7 @@ impl<'a> Run<'a> {
         let slots = Slots::new(&plan, &joins.tables[stage.table], &self.stored, left.rows, memory);
         let rows = {
             let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
-            let filters = self.filters(&plan.scan, &across, slots.reads())?;
+            let filters = self.filters(&plan.scan, &self.stored, &across, slots.reads(), Pass::Only)?;
             let workers = self.scan(stage, &plan.scan, &Stop::new(cancel), || Ok(slots::Worker::new(&slots, Batch::new(&filters, &plan.scan.columns))))?;
             slots::best_rows(&slots, workers, engine.options.threads, cancel)?
         };
@@ -508,14 +701,14 @@ impl<'a> Run<'a> {
         let marks: Vec<u32> = matches.iter().map(|row| (*row != table.no_match()) as u32).collect();
         let rows = if joins.links[link].kind.needs_match() { marks.iter().sum::<u32>() as usize } else { left.rows };
         let finished = Finished { marked: rows, ..self.finished_with(stage, &plan, &table) };
-        let left = &mut self.stored.iter_mut().find(|(number, _)| *number == stored).expect("it's stored").1;
+        let left = self.table_mut(stored);
         left.add_marks(link, StoredColumn::of_numbers(&marks, Bounds::new(0, 1)), reservation);
         if table.is_needed {
             // From now on, it's as if these rows had looked up their matches themselves.
             left.matches.push((stage.table, StoredColumn::of_numbers(&matches, Bounds::new(0, table.rows as i64))));
             self.finished.iter_mut().rfind(|finished| finished.stage.table == stored && finished.is_stored).expect("it was stored before").matches.push(stage.table);
         }
-        self.add(finished, table);
+        self.add(NewTable { finished, table, on_disk: None, carried: vec![], waited_for: vec![] });
         Ok(rows)
     }
 
@@ -529,7 +722,7 @@ impl<'a> Run<'a> {
         {
             let marking = Marking { table, matches: scan.columns.len() + scan.lookups.len() - 1, check, marks: &marks };
             let across = JoinedColumns::new(&scan.joined, &self.stored, memory)?;
-            let filters = self.filters(scan, &across, marking.reads())?;
+            let filters = self.filters(scan, &self.stored, &across, marking.reads(), Pass::Only)?;
             self.scan(stage, scan, &Stop::new(cancel), || Ok(marks::Worker::new(&marking, Batch::new(&filters, &scan.columns))))?;
         }
         let (column, marked) = marks.column(table, self.engine.options.threads, cancel)?;
@@ -542,14 +735,14 @@ impl<'a> Run<'a> {
     }
 
     /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.
-    fn filters<'s>(&'s self, scan: &'s Scan, across: &'s JoinedColumns, needed_after: Vec<usize>) -> Result<Filters<'s>> {
+    fn filters<'s>(&'s self, scan: &'s Scan, stored: &'s Stored, across: &'s JoinedColumns, needed_after: Vec<usize>, pass: Pass<'s>) -> Result<Filters<'s>> {
         let lookup = |lookup: &'s compiler::Lookup| {
-            let check = lookup.condition.as_ref().map(|condition| Check::new(condition, find(&self.stored, lookup.table), scan, &[lookup.table], &self.stored, &self.engine.options.joins, self.memory)).transpose()?;
-            Ok(Lookup::new(lookup, find(&self.stored, lookup.table), check, &self.engine.options.joins, self.memory))
+            let check = lookup.condition.as_ref().map(|condition| Check::new(condition, find(stored, lookup.table), scan, &[lookup.table], stored, &self.engine.options.joins, self.memory)).transpose()?;
+            Ok(Lookup::new(lookup, find(stored, lookup.table), check, &self.engine.options.joins, self.memory))
         };
         let lookups = scan.lookups.iter().map(lookup).collect::<Result<_>>()?;
         let filtering = if self.engine.options.filtering == Filtering::AnyOrder { Filtering::AnyOrder } else { Filtering::First };
-        Ok(Filters::with_lookups(scan, lookups, &across.columns, needed_after, filtering, self.memory))
+        Ok(Filters::in_pass(scan, lookups, &across.columns, needed_after, filtering, pass, self.memory))
     }
 
     /// Reads the table of a stage, from where it's stored if it's read again.
@@ -577,15 +770,15 @@ impl<'a> Run<'a> {
 }
 
 /// The rows of the last table with all of their matches.
-struct LastTable<'a> {
-    run: &'a Run<'a>,
+struct LastTable<'a, 'r> {
+    run: &'a Run<'r>,
     stage: &'a Stage,
     last: &'a LastStage,
     /// If its rows can also be grouped before they are looked up.
     early: Option<(&'a EarlyStage, &'a ways::Early<'a>)>,
 }
 
-impl LastTable<'_> {
+impl LastTable<'_, '_> {
     /// Chooses between both ways for every few batches.
     fn read_both_ways<S: Sink + Send>(&self, early: &EarlyStage, shared: &ways::Early, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let run = self.run;
@@ -595,12 +788,12 @@ impl LastTable<'_> {
         let functions = TextKernels::new(&self.last.pipelines.scan.columns, run.memory);
         let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?.counting(run.pairs(self.stage, self.last));
         let across = JoinedColumns::new(&self.last.scan.joined, &run.stored, run.memory)?;
-        let filters = run.filters(&self.last.scan, &across, copies.reads())?;
+        let filters = run.filters(&self.last.scan, &run.stored, &across, copies.reads(), Pass::Only)?;
         let ways = [&early.ways.aggregate, &early.ways.partition_rows];
         let early_across = JoinedColumns::new(&early.scan.joined, &run.stored, run.memory)?;
         let early_filters = match &early.scan.lookups[..] {
             [] => Filters::new(&early.scan, ways, run.engine.options.filtering, run.memory),
-            _ => run.filters(&early.scan, &early_across, ways.iter().flat_map(|way| way.left.reads()).collect())?,
+            _ => run.filters(&early.scan, &run.stored, &early_across, ways.iter().flat_map(|way| way.left.reads()).collect(), Pass::Only)?,
         };
         // What the groups go through after that.
         let after_functions = TextKernels::new(&early.last.pipelines.scan.columns, run.memory);
@@ -608,7 +801,7 @@ impl LastTable<'_> {
         let new_after = || {
             let copies: &Copies = after_copies.get(|| Copies::new(&early.last, &after_functions, &run.stored, &run.engine.options.joins, run.memory))?;
             let across: &JoinedColumns = after_across.get(|| JoinedColumns::new(&early.last.scan.joined, &run.stored, run.memory))?;
-            let filters: &Filters = after_filters.get(|| run.filters(&early.last.scan, across, copies.reads()))?;
+            let filters: &Filters = after_filters.get(|| run.filters(&early.last.scan, &run.stored, across, copies.reads(), Pass::Only))?;
             Ok(copies::Worker::new(copies, Batch::new(filters, &early.last.scan.columns), stop, None))
         };
         let new_worker = || {
@@ -632,7 +825,7 @@ impl LastTable<'_> {
     }
 }
 
-impl Input for LastTable<'_> {
+impl Input for LastTable<'_, '_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         if let Some((early, shared)) = self.early {
             return self.read_both_ways(early, shared, stop, start);
@@ -641,9 +834,28 @@ impl Input for LastTable<'_> {
         let functions = TextKernels::new(&pipelines.scan.columns, run.memory);
         let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?.counting(run.pairs(self.stage, self.last));
         let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
-        let filters = run.filters(scan, &across, copies.reads())?;
-        let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start()?));
+        let waits_for = run.tables_on_disk(self.stage, scan, run.cancel)?;
+        let filters = run.filters(scan, &run.stored, &across, copies.reads(), run.first_pass(scan, &waits_for))?;
+        let start_rest = start;
+        let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start_rest()?));
         let mut workers = run.scan(self.stage, scan, stop, &start)?;
+        if let Some(deferring) = filters.deferring() {
+            let mut waiting = deferring.waiting(workers.iter_mut().filter_map(|worker| worker.batch.take_deferred()).collect());
+            let (mut all, mut morsel) = (workers.into_iter().map(|worker| worker.inner).collect::<Vec<_>>(), copies.next_morsel());
+            while all.len() < run.engine.options.threads {
+                all.push(start_rest()?);
+            }
+            run.each_round(&waits_for, &mut waiting, stop, run.cancel, &mut |stored, round, waiting| {
+                let copies = Copies::new(self.last, &functions, stored, &run.engine.options.joins, run.memory)?;
+                let across = JoinedColumns::new(&scan.joined, stored, run.memory)?;
+                let filters = run.filters(scan, stored, &across, copies.reads(), Pass::Again)?;
+                let mut workers: Vec<_> = std::mem::take(&mut all).into_iter().map(|rest| copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, rest)).collect();
+                morsel = waiting.pass_on(round, morsel, stop, run.cancel, workers.iter_mut().map(|worker| worker as &mut (dyn Sink + Send)).collect())?;
+                all = workers.into_iter().map(|worker| worker.inner).collect();
+                Ok(())
+            })?;
+            return Ok(all);
+        }
         // The rows that come after all others, and whether there's nothing to look up for them.
         let rest = match (rest_of, &copies.marks, running) {
             (Some(table), Some(marks), _) => Some((marks.missing(find(&run.stored, *table), run.engine.options.threads, run.cancel)?, false)),

@@ -53,10 +53,10 @@ impl<'a> RowsOnDisk<'a> {
         (self.for_each_thread() / self.options.spill.block.start()).clamp(FEWEST_PARTS, MOST_PARTS)
     }
 
-    /// Splits rows into so many parts. They go to disk once so many percent of the limit are in use.
-    pub fn split(&self, parts: usize, from: usize) -> Split {
+    /// Splits rows into so many parts. They go to disk once so many percent of the limit are in use, or if they have more than `most` bytes.
+    pub fn split(&self, parts: usize, from: usize, most: usize) -> Split {
         let block = (self.for_each_thread() / parts).clamp(*self.options.spill.block.start(), *self.options.spill.block.end());
-        Split { chosen: Chosen::new(from, parts), block }
+        Split { chosen: Chosen::new(from, most, parts), block }
     }
 
     fn for_each_thread(&self) -> usize {
@@ -77,6 +77,11 @@ impl<'a> RowsOnDisk<'a> {
     /// Reads them if they aren't in memory.
     pub fn rows_of(&self, piece: Piece<'a>) -> Result<Rows<'a>> {
         piece.or_else(|block| self.spill.read(block, self.texts_at()))
+    }
+
+    /// The same for a block that somebody needs another time.
+    pub fn read_again(&self, block: &Block) -> Result<Rows<'a>> {
+        self.spill.read_again(block, self.texts_at())
     }
 
     fn texts_at(&self) -> TextsAt<'_> {
@@ -162,9 +167,14 @@ impl<'r, 'a> PartWriter<'r, 'a> {
         self.on_disk.spill.wait_for_memory(NEARLY_FULL)
     }
 
+    /// Writes everything from some part on.
+    pub fn write_from(&mut self, first: usize) -> Result<()> {
+        (first..self.bytes.len()).filter(|part| self.bytes[*part] > 0).collect::<Vec<_>>().into_iter().try_for_each(|part| self.write(part))
+    }
+
     /// Writes everything, also of parts that aren't on disk otherwise. After that, nothing needs any of the texts.
     pub fn write_all(&mut self) -> Result<()> {
-        (0..self.bytes.len()).filter(|part| self.bytes[*part] > 0).collect::<Vec<_>>().into_iter().try_for_each(|part| self.write(part))
+        self.write_from(0)
     }
 
     /// Writes everything of a part that's in memory. The texts have to be there.

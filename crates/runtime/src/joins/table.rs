@@ -5,11 +5,15 @@
 //! 3. The values of all columns are moved to these places.
 
 use super::{
+    Stored,
     building::{Building, List},
+    deferred::match_in_round,
     ends::{self, Ends},
+    find,
     index::{Found, Index},
+    on_disk::Elsewhere,
     places::Places,
-    store::{Kept, Rows, Values},
+    store::{Carried, Kept, Rows, Values},
     texts,
     too_many_rows,
 };
@@ -18,16 +22,17 @@ use crate::{
     limit::{QueryMemory, Reservation},
     schedule::Cancel,
     sink::BATCH,
+    spill,
     text::Texts,
 };
-use compiler::{Best, Bounds, Bytes, Column, ColumnBatch, ColumnType, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, TextEnd, TextNumbers, TextRange, float_order};
+use compiler::{Best, Bounds, Bytes, Column, ColumnBatch, ColumnType, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, TextEnd, TextNumbers, TextRange, Type, float_order};
 use std::{collections::BTreeSet, ptr::null, sync::Arc};
 
 pub struct StoredTable<'a> {
     /// Without the one after the last, which stands for no match. Its columns are null, and it has no matches in other tables.
     pub rows: usize,
-    /// The most rows with the same key.
-    pub most_matches: usize,
+    /// The most rows with the same key, of those that are here.
+    most_matches: usize,
     /// Whether it makes a difference for the rest of the query which rows match, and not only whether there are some.
     pub is_needed: bool,
     /// See [`Places::has_ties`].
@@ -39,7 +44,13 @@ pub struct StoredTable<'a> {
     pub columns: Vec<(usize, StoredColumn)>,
     pub matches: Vec<(usize, StoredColumn)>,
     pub marks: Vec<(usize, StoredColumn)>,
+    /// What each row has of the matching one in another table, by the number of that table. See [`Kept::Carried`].
+    carried: Vec<(usize, Carried, StoredColumn)>,
+    /// The tables that were made from that. Their rows have the same numbers as here.
+    with: Vec<usize>,
     pub index: Index<'a>,
+    /// If more of its rows are on disk, which ones these are, and the first place there. All others are here.
+    pub elsewhere: Option<(Arc<Elsewhere>, usize)>,
     /// What's known about the values at each place in the keys.
     key_values: Vec<Option<KeyValues>>,
     /// See [`Places::starts`] and [`Places::order`].
@@ -54,6 +65,7 @@ pub struct StoredTable<'a> {
     pub numbers: Option<Arc<TextNumbers>>,
     /// What keys and columns have the addresses of.
     _texts: Vec<Texts<'a>>,
+    _rows: Vec<spill::Rows<'a>>,
     /// If some rows count as the same, the number of one of them for each row.
     pub same_rows: Option<StoredColumn>,
     _reservations: Vec<Reservation<'a>>,
@@ -180,23 +192,72 @@ impl<'a> StoredTable<'a> {
             reservations.push(reservation);
             order
         });
-        let (mut own, mut matches, mut marks) = (vec![], vec![], vec![]);
+        let (mut own, mut matches, mut marks, mut carried) = (vec![], vec![], vec![], vec![]);
         for (kept, values) in columns {
             match kept {
                 Kept::Column(number, _) => own.push((number, values)),
                 Kept::Match(other) => matches.push((other, values)),
                 Kept::Mark(link) => marks.push((link, values)),
+                Kept::Carried(table, what) => carried.push((table, what, values)),
             }
         }
         let rows = if only_keys { index.keys } else { all.rows };
-        let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || starts.is_some());
+        let is_needed = !only_keys && (!own.is_empty() || !matches.is_empty() || !marks.is_empty() || !carried.is_empty() || starts.is_some());
         let texts = parts.into_iter().map(|part| part.texts).collect();
         let most_matches = if best.is_some() { 1 } else { most_matches };
-        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, index, key_values, starts, order, order_number, order_range, numbers, ends, _texts: texts, same_rows: None, _reservations: reservations })
+        Ok(StoredTable { rows, most_matches, has_ties, best, is_needed, columns: own, matches, marks, carried, with: vec![], index, elsewhere: None, key_values, starts, order, order_number, order_range, numbers, ends, _texts: texts, _rows: vec![], same_rows: None, _reservations: reservations })
+    }
+
+    /// The most rows with the same key, wherever they are. That can also be a bit too much.
+    pub fn most_matches(&self) -> usize {
+        self.elsewhere.as_ref().map_or(self.most_matches, |(elsewhere, _)| elsewhere.known.most_matches.max(self.most_matches))
+    }
+
+    /// Rows that keys and columns have the addresses of.
+    pub fn keep_rows(&mut self, rows: Vec<spill::Rows<'a>>) {
+        self._rows = rows;
+    }
+
+    /// Its other rows are on disk, in all places from this one on.
+    pub fn has_more(&mut self, elsewhere: Arc<Elsewhere>, first: usize) {
+        for (at, known) in self.key_values.iter_mut().enumerate() {
+            let (min, max) = elsewhere.known.keys[at];
+            // For texts, it isn't known.
+            *known = known.take().filter(|known| matches!(known, KeyValues::Numbers { .. })).map(|_| KeyValues::Numbers { min, max, all: None });
+        }
+        self.elsewhere = Some((elsewhere, first));
+    }
+
+    /// What its rows carry becomes tables of their own again, where each row has the same number as here. Nobody can look up their rows, but it's still known which keys they had.
+    pub fn split_carried(&mut self, Carrying { tables, matches: between, .. }: &Carrying, memory: &'a QueryMemory) -> Result<Vec<(usize, StoredTable<'a>)>> {
+        // The one that stands for no match has none there, either.
+        let numbers: Vec<u32> = (0..=self.rows as u32).collect();
+        let same_number = || StoredColumn::of_numbers(&numbers, Bounds::new(0, self.rows as i64));
+        let mut carried = vec![];
+        for (table, elsewhere) in tables {
+            let (mut columns, mut matches, mut marks) = (vec![], vec![], vec![]);
+            for (_, what, values) in self.carried.extract_if(.., |(other, ..)| other == table) {
+                match what {
+                    Carried::Column(number, _) => columns.push((number, values)),
+                    Carried::Match(other) => matches.push((other, values)),
+                    Carried::Mark(link) => marks.push((link, values)),
+                }
+            }
+            matches.extend(between.iter().filter(|(from, _)| from == table).map(|(_, to)| (*to, same_number())));
+            carried.push((*table, StoredTable {
+                rows: self.rows, most_matches: 1, is_needed: true, has_ties: false, best: None, columns, matches, marks, carried: vec![], with: vec![], index: Index::nothing(),
+                key_values: vec![None; elsewhere.known.keys.len()], elsewhere: Some((elsewhere.clone(), 0)),
+                starts: None, order: None, order_number: 0, ends: None, order_range: None, numbers: None, _texts: vec![], _rows: vec![], same_rows: None, _reservations: vec![],
+            }));
+        }
+        self.matches.push((tables[0].0, same_number()));
+        self._reservations.push(memory.reserve((1 + between.len()) * size_of_values(numbers.len(), ColumnType::Int32))?);
+        self.with.extend(tables.iter().map(|(table, _)| *table));
+        Ok(carried)
     }
 
     /// Calls `found` with the number of each key that some rows have, and the number of the same key in this table. It's for keys that
-    /// aren't from a scan, such as those of a sample.
+    /// aren't from a scan, such as those of a sample. If a key could be on disk, that counts as well.
     ///
     /// # Safety
     /// The strings of the keys have to be there.
@@ -207,9 +268,27 @@ impl<'a> StoredTable<'a> {
         for (number, keys) in keys.chunks(BATCH * width).enumerate() {
             own.clear();
             own.extend_from_slice(keys);
-            let count = unsafe { self.index.find(&own, keys.len() / width, &mut batch) };
+            let count = unsafe { self.find(&own, keys.len() / width, &mut batch) };
             batch.keys[..count].iter().for_each(|key| found(number * BATCH + *key as usize, batch.matches[*key as usize]));
         }
+    }
+
+    /// Looks up the first keys, but not more than a batch. Returns how many of them were found. If one could be on disk, it counts as well, and has the [number](match_in_round) of
+    /// the round in which it's loaded.
+    ///
+    /// # Safety
+    /// The strings of the keys have to be there.
+    pub unsafe fn find(&self, keys: &[i64], count: usize, found: &mut Found) -> usize {
+        let kept = unsafe { self.index.find(keys, count, found) };
+        let Some((elsewhere, first)) = &self.elsewhere else { return kept };
+        let Found { matches, keys: found, other_hashes, unused, .. } = found;
+        let len = found.len();
+        found.truncate(kept);
+        let width = keys.len() / count.max(1);
+        unsafe { elsewhere.add_possible(*first, &keys[..count * width], found, other_hashes, unused, |key, round| matches[key as usize] = match_in_round(round)) };
+        let kept = found.len();
+        found.resize(len, 0);
+        kept
     }
 
     /// What's known about the values at a place in the keys, where either a number or a string starts.
@@ -258,6 +337,56 @@ impl<'a> StoredTable<'a> {
     pub fn column(&self, number: usize) -> &StoredColumn {
         let column = self.columns.iter().find(|(other, _)| *other == number);
         &column.expect("the last stage only needs columns that are stored").1
+    }
+}
+
+/// What rows carry of the ones that they match in a table which isn't in memory for long. That includes tables whose rows have the same numbers there, because they are from the
+/// time when that table was stored itself.
+#[derive(Clone)]
+pub struct Carrying {
+    /// That table comes first. All of them with what's known about them.
+    tables: Vec<(usize, Arc<Elsewhere>)>,
+    /// Which one has the matches in which other one.
+    matches: Vec<(usize, usize)>,
+    pub kept: Vec<Kept>,
+}
+
+impl Carrying {
+    /// The table that has the matches.
+    pub fn table(&self) -> usize {
+        self.tables[0].0
+    }
+
+    /// `ty` is the type of a column, given the number of its table.
+    pub fn new(table: usize, stored: &Stored, ty: impl Fn(usize, usize) -> Type) -> Self {
+        let all: Vec<usize> = [table].into_iter().chain(find(stored, table).with.iter().copied()).collect();
+        let mut carrying = Carrying { tables: vec![], matches: vec![], kept: vec![] };
+        for table in &all {
+            let StoredTable { columns, matches, marks, elsewhere, .. } = find(stored, *table);
+            carrying.tables.push((*table, elsewhere.as_ref().expect("it isn't in memory for long").0.clone()));
+            let (same, others): (Vec<usize>, Vec<usize>) = matches.iter().map(|(other, _)| *other).partition(|other| all.contains(other));
+            carrying.matches.extend(same.into_iter().map(|other| (*table, other)));
+            let columns = columns.iter().map(|(number, _)| Carried::Column(*number, ty(*table, *number)));
+            let what = columns.chain(others.into_iter().map(Carried::Match)).chain(marks.iter().map(|(link, _)| Carried::Mark(*link)));
+            carrying.kept.extend(what.map(|what| Kept::Carried(*table, what)));
+        }
+        carrying
+    }
+
+    /// The values of everything that's carried, as they are now.
+    pub fn values(&self, stored: &Stored) -> Vec<ColumnBatch> {
+        let number_of = |all: &[(usize, StoredColumn)], number: usize| all.iter().position(|(other, _)| *other == number).expect("each part has the same columns");
+        let value = |kept: &Kept| {
+            let Kept::Carried(table, what) = *kept else { unreachable!("it's from another table") };
+            let StoredTable { columns, matches, marks, .. } = find(stored, table);
+            let (all, number) = match what {
+                Carried::Column(number, _) => (columns, number),
+                Carried::Match(number) => (matches, number),
+                Carried::Mark(number) => (marks, number),
+            };
+            all[number_of(all, number)].1.all()
+        };
+        self.kept.iter().map(value).collect()
     }
 }
 
@@ -324,11 +453,11 @@ fn gather<'m>(building: &Building<'_, 'm>, places: Option<&List<u32>>, layout: &
 }
 
 /// The smallest and largest value, or `None` if there are only nulls.
-fn range(Values { kept, values, present }: &Values) -> Option<(i64, i64)> {
+pub fn range(Values { kept, values, present }: &Values) -> Option<(i64, i64)> {
     let ty = match kept {
-        Kept::Match(_) | Kept::Mark(_) => return Some((Bounds::ANY.min, Bounds::ANY.max)),
-        Kept::Column(_, ty) if ty.is_text() => return Some(Column::widest(*ty)),
-        Kept::Column(_, ty) => ty,
+        Kept::Match(_) | Kept::Mark(_) | Kept::Carried(_, Carried::Match(_) | Carried::Mark(_)) => return Some((Bounds::ANY.min, Bounds::ANY.max)),
+        Kept::Column(_, ty) | Kept::Carried(_, Carried::Column(_, ty)) if ty.is_text() => return Some(Column::widest(*ty)),
+        Kept::Column(_, ty) | Kept::Carried(_, Carried::Column(_, ty)) => ty,
     };
     fn reduce(numbers: impl Iterator<Item = i64>) -> Option<(i64, i64)> {
         numbers.fold(None, |range: Option<(i64, i64)>, number| {

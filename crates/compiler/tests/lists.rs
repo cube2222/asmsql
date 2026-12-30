@@ -5,7 +5,7 @@ mod kernels;
 use backend::{Kernel, Pool};
 use compiler::{
     ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, Text, TextFn, TextFunction, TextWork, Type, Zone, float_order,
-    lists::{ConstantItem, Fold, GatherFn, GatherState, Item, Joined, List, ListKind, ListOrder, ListRow, OfVectors, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, count_of, gather, gathered_size, item, list_of, ranges, ranges_size, same, same_float, write_list},
+    lists::{ConstantItem, Fold, GatherFn, GatherState, Item, Joined, List, ListKind, ListOrder, ListRow, MOST_MADE, OfVectors, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, count_of, gather, gathered_size, item, list_of, ranges, ranges_size, same, same_float, write_list},
     run_rows,
     unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
 };
@@ -179,7 +179,7 @@ fn new_lists() {
     let mut random = Random(4);
     for round in 0..200 {
         for of in types() {
-            let count = [1, 2, 3, 4, 8, 9, 64, 65, 200][if round < 40 { random.below(9) } else { random.below(6) }];
+            let count = if round == 41 { MOST_MADE } else { [1, 2, 3, 4, 8, 9, 64, 65, 200][if round < 40 { random.below(9) } else { random.below(6) }] };
             let nulls = [0, 1, 5, 10][random.below(4)];
             let rows: Vec<Row> = (0..random.below(20)).map(|_| {
                 let (mut texts, mut numbers) = (vec![], vec![]);

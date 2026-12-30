@@ -314,6 +314,9 @@ fn analyze(function: &Function) -> Analysis {
     Analysis { notes, alive, weights, pressure, widest }
 }
 
+/// Among how many of the last slots one is searched that's free where a variable is alive. Looking at all of them would take too long.
+const SHARED_SLOTS: usize = 64;
+
 /// Where a variable or constant always is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Home {
@@ -371,7 +374,8 @@ fn try_homes(function: &Function, analysis: &Analysis, pool: Pool, in_memory: [b
         }
     }
 
-    let mut slots = 0;
+    // Where each slot is in use.
+    let mut slots: Vec<Set> = vec![];
     let mut homes = vec![Home::None; function.registers.len()];
     for r in order {
         let info = function.registers[r];
@@ -398,12 +402,25 @@ fn try_homes(function: &Function, analysis: &Analysis, pool: Pool, in_memory: [b
             }
             (None, Lifetime::Constant(literal)) => Home::Literal(literal),
             (None, _) => {
-                slots += 1;
-                Home::Slot(Slot(slots - 1))
+                // Code that does the same for each of many columns has variables that are only alive for one of them, so these can share. The first slots are for those that are alive
+                // everywhere, which nothing can share.
+                let mut taken = alive.clone();
+                if parameter(r).is_some() {
+                    // They are stored when the function starts, also if nobody reads them.
+                    taken.insert(0);
+                }
+                let last = slots.len().saturating_sub(SHARED_SLOTS);
+                let shared = (last..slots.len()).find(|slot| !slots[*slot].intersects(&taken));
+                let slot = shared.unwrap_or_else(|| {
+                    slots.push(Set::new(blocks));
+                    slots.len() - 1
+                });
+                slots[slot].add_all(&taken);
+                Home::Slot(Slot(slot as u32))
             }
         };
     }
-    (homes, slots)
+    (homes, slots.len() as u32)
 }
 
 /// Where a temporary currently is.

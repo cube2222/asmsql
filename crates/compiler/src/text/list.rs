@@ -56,7 +56,7 @@ const START: usize = 4;
 const END_WIDTH: usize = 4;
 
 /// The most values that `ARRAY[...]` can have if some of them aren't constants, because each one has code of its own.
-pub const MOST_MADE: usize = 1000;
+pub const MOST_MADE: usize = 4000;
 
 /// A value of a list that isn't null.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

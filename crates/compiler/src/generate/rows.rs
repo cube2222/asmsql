@@ -3,7 +3,7 @@
 //! All numbers are extended to 64 bits, with their sign unless they don't have one.
 
 use super::{
-    Failures, GroupState, NewText, Parameters, PartitionRoom, address, advance, calendar::{self, SingleDate}, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
+    ColumnBatch, Failures, GroupState, NewText, Parameters, PartitionRoom, address, advance, calendar::{self, SingleDate}, column_pointers, concat::{FormPart, TextWriter}, condition, division, floats,
     pack,
     texts::{self, NewTexts},
 };
@@ -11,7 +11,7 @@ use crate::{
     Arithmetic, BestText, Bounds, Check, ColumnType, ConstantText, DateFunction, Exact, Field, FieldType, Input, Layout, Loop, NumberForm, Pipeline, Step, Text, TextPart, TextVars, Type, Value, compare_texts,
     WindowState, compare_with, conversion_can_fail, has_only_digits, hash, pieces::{Content, Pieces}, products_of, chance::emit_random_bits, sketch::emit_add, GroupHashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, Mask, P, S4, Val, Var, X};
-use std::{collections::{BTreeMap, HashMap}, mem::offset_of};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, mem::offset_of};
 
 #[derive(Clone, Copy)]
 pub struct Scalar {
@@ -20,10 +20,36 @@ pub struct Scalar {
     pub present: Option<Val<X>>,
 }
 
+#[derive(Clone, Copy)]
 struct Column {
     ty: ColumnType,
-    values: Var<P>,
-    valid: Option<Var<P>>,
+    pointers: Pointers,
+}
+
+/// Where the values of a column are, and which of them aren't null, if some can be.
+#[derive(Clone, Copy)]
+enum Pointers {
+    Kept(Var<P>, Option<Var<P>>),
+    /// If there are very many columns, both are loaded for each row, given the number of the column and whether it has nulls. They would be in memory anyway, and the stack has no room
+    /// for thousands of them.
+    Loaded(usize, bool),
+}
+
+/// Up to how many columns are [kept](Pointers::Kept).
+const MOST_KEPT: usize = 100;
+
+impl Pointers {
+    /// `columns` is the input of the function.
+    fn get(self, f: &mut Builder, columns: Var<P>) -> (Val<P>, Option<Val<P>>) {
+        let mut load = |column: usize, field: usize| {
+            let (at, offset) = address(f, columns, column * size_of::<ColumnBatch>() + field);
+            f.ldr_p(at, offset)
+        };
+        match self {
+            Pointers::Kept(values, valid) => (values.fixed(), valid.map(|valid| valid.fixed())),
+            Pointers::Loaded(column, has_nulls) => (load(column, offset_of!(ColumnBatch, values)), has_nulls.then(|| load(column, offset_of!(ColumnBatch, valid)))),
+        }
+    }
 }
 
 /// Which row the loop is at.
@@ -165,6 +191,8 @@ struct Generator<'a> {
     state: Var<P>,
     /// The ones that this loop reads, by number.
     columns: BTreeMap<usize, Column>,
+    /// Where the pointers to all of them are.
+    input: Var<P>,
     position: Position,
     numbered: Option<Numbered>,
     table: Option<Table>,
@@ -220,14 +248,17 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         f.variable(number)
     };
 
-    let mut columns = BTreeMap::new();
-    for step in steps {
-        if let Step::Column { column: number, .. } = *step {
-            let column = &pipeline.columns[number];
+    let read: BTreeSet<usize> = steps.iter().filter_map(|step| if let Step::Column { column, .. } = step { Some(*column) } else { None }).collect();
+    let are_many = read.len() > MOST_KEPT;
+    let columns = read.into_iter().map(|number| {
+        let column = &pipeline.columns[number];
+        let pointers = if are_many { Pointers::Loaded(number, nulls && column.nullable) } else {
             let (values, valid) = column_pointers(f, input, number, column, nulls);
-            columns.insert(number, Column { ty: column.ty, values, valid });
-        }
-    }
+            Pointers::Kept(values, valid)
+        };
+        (number, Column { ty: column.ty, pointers })
+    });
+    let columns = columns.collect();
     let table = uses(|s| matches!(s, Step::FindGroup { .. } | Step::OnlyGroup)).then(|| Table {
         slots: pointer(f, offset_of!(GroupState, slots)),
         end: pointer(f, offset_of!(GroupState, slots_end)),
@@ -382,7 +413,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, left: rows_left, pieces, strings, valid, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, input, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, left: rows_left, pieces, strings, valid, bound, cells, values,
         vectors: HashMap::new(), dates: HashMap::new(), next, after_if: None, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepFirst(_) | Step::KeepPartition { .. }));
@@ -1152,12 +1183,12 @@ impl Generator<'_> {
     /// there from a general purpose register. Only what's used of both stays in the code.
     fn load_vector(&mut self, out: Value, column: usize) {
         let Position::Batch { row, .. } = self.position else { unreachable!("groups have no columns") };
-        let Column { ty, values, .. } = self.columns[&column];
-        let vector = match ty {
-            ColumnType::Int32 => self.f.ldr_s_at(values, row).cast(),
-            ColumnType::Int64 => self.f.ldr_d_at(values, row).cast(),
-            ColumnType::Text => return,
-        };
+        let Column { ty, pointers } = self.columns[&column];
+        if ty == ColumnType::Text {
+            return;
+        }
+        let (values, _) = pointers.get(self.f, self.input);
+        let vector = if ty == ColumnType::Int32 { self.f.ldr_s_at(values, row).cast() } else { self.f.ldr_d_at(values, row).cast() };
         self.vectors.insert(out, vector);
     }
 
@@ -1348,8 +1379,8 @@ impl Generator<'_> {
 
     fn column(&mut self, column: usize, rest: bool) -> Scalar {
         let Position::Batch { row, .. } = self.position else { unreachable!("groups have no columns") };
-        let Column { ty, values, valid } = self.columns[&column];
-        let f = &mut *self.f;
+        let (Column { ty, pointers }, f) = (self.columns[&column], &mut *self.f);
+        let (values, valid) = pointers.get(f, self.input);
         let number = match ty {
             ColumnType::Int32 => f.ldrsw_at(values, row),
             ColumnType::Int64 => f.ldr_x_at(values, row),

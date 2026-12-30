@@ -14,6 +14,14 @@ What papers say about compiling queries, what we measured, and what we tried and
 
 **A simple register allocator is enough for queries.** Keeping values in registers was Umbra's most important optimization, with 32% less execution time. A better allocator (linear scan) only gained 1% more. (Kersten et al., section 5.5) That's not true for all code: ordinary programs from TPDE took 1.8 times as long as with LLVM's `-O1`. (Schwarz et al., section 5.2.3)
 
+**Tables with hundreds of columns need care.** Code that does something for each column gets a few variables for each of them. Ours never shared a place in the stack frame, which has 2,048, so `SUMMARIZE` failed with 40 columns of text, and `COPY` to CSV with 300. (2026-12-30) Now:
+
+- **Variables that are never alive in the same block share a place,** as they already did with registers.
+- **Pointers to more than 100 columns are loaded for each row,** instead of being kept in the frame. They were in memory either way.
+- **Lists of more than 8 texts are written by a loop,** instead of code for each text.
+
+With that, 2,000 columns work, which is the most that `UNPIVOT` allows.
+
 **What to look out for on ARM** (Gruber et al., section 4.2):
 
 - **A general IR hides useful instructions.** Umbra's has no multiply-add, so its ARM backend has to search for the pattern. Ours consists of ARM64 instructions.

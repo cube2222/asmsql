@@ -1055,17 +1055,21 @@ fn totals() {
             };
             assert_eq!(actual, status, "{}", context());
             done &= status == DONE;
-            let Some(texts) = texts.as_ref().filter(|_| done) else { continue };
-            let status = batch.interpret(&texts.all, &mut expected);
-            let left;
-            let (pipeline, batch) = if random.chance(50) { (&texts.all, &batch) } else {
-                left = batch.filtered(&pipelines, nulls, &[], &mut random).unwrap();
-                (&texts.left, &left)
-            };
-            let ranges = [batch.memory(), memory.ranges()].concat();
-            assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, &mut random), status, "{}", context());
-            memory.keep_texts();
-            done &= status == DONE;
+            for texts in texts {
+                if !done {
+                    break;
+                }
+                let status = batch.interpret(&texts.all, &mut expected);
+                let left;
+                let (pipeline, batch) = if random.chance(50) { (&texts.all, &batch) } else {
+                    left = batch.filtered(&pipelines, nulls, &[], &mut random).unwrap();
+                    (&texts.left, &left)
+                };
+                let ranges = [batch.memory(), memory.ranges()].concat();
+                assert_eq!(run(pipeline, nulls, &batch.columns, batch.rows, &mut memory.state, ranges, &mut random), status, "{}", context());
+                memory.keep_texts();
+                done &= status == DONE;
+            }
         }
         if !done {
             failed += 1;
@@ -1074,7 +1078,7 @@ fn totals() {
         let [mut state, slots] = [state, std::mem::take(&mut expected.slots)].map(|state| same_nan(&rows.layout.fields, state));
         same_spreads(&rows.layout.fields, &mut state, &slots);
         assert_eq!(state, slots, "{}", context());
-        if texts.is_some() {
+        if !texts.is_empty() {
             let texts = with_found(read(&rows.layout, &memory.table).swap_remove(0), &rows.layout);
             let none = vec![0; texts.len()];
             let expected = with_found(expected.table.get(&vec![]).unwrap_or(&none).clone(), &rows.layout);

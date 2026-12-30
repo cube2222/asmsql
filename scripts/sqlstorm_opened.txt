@@ -111,12 +111,14 @@ tpcds/11217
 tpcds/11418
 tpcds/11622
 tpcds/11820
+tpcds/12
 tpcds/12020
 tpcds/12217
 tpcds/12397
 tpcds/12595
 tpcds/12809
 tpcds/13021
+tpcds/1316
 tpcds/13214
 tpcds/13421
 tpcds/13629
@@ -151,6 +153,7 @@ tpcds/25462
 tpcds/25758
 tpcds/26021
 tpcds/26290
+tpcds/26446
 tpcds/26573
 tpcds/26835
 tpcds/27093
@@ -247,6 +250,7 @@ tpch/2241
 tpch/22641
 tpch/23257
 tpch/23873
+tpch/24008
 tpch/24535
 tpch/25080
 tpch/25359
@@ -268,9 +272,11 @@ tpch/28324
 tpch/28416
 tpch/28690
 tpch/28955
+tpch/29028
 tpch/29206
 tpch/29447
 tpch/29694
+tpch/29784
 tpch/29939
 tpch/3022
 tpch/30525
@@ -286,6 +292,7 @@ tpch/359
 tpch/3763
 tpch/4144
 tpch/4512
+tpch/4532
 tpch/4871
 tpch/5
 tpch/5195

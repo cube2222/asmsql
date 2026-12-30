@@ -37,6 +37,9 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `GROUP BY b + 1` | Error | Error | Works | Works |
 | `SELECT a AS b, -a AS b`, what `b` is in the rest of the query | Error | The last one | Error | The last one |
 
+- **It makes no difference how the letters of a name are written,** also for tables that a program adds.
+- **Words such as `sort`, `start`, `view`, `values` and `interval` can be names,** also without `AS`, as in PostgreSQL and DuckDB.
+- **`LIMIT` and `OFFSET` can be calculated,** also from subqueries, and are rounded: `LIMIT (SELECT count(*) FROM t) / 10`, and `LIMIT 2.5` returns 3 rows, as in PostgreSQL and DuckDB.
 - **A column always comes before such a name,** because that's what it means in standard SQL. So a query from PostgreSQL returns the same with us.
 
 **Columns and groups:**

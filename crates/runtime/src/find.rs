@@ -414,7 +414,7 @@ impl Engine {
     pub(crate) fn only_files(&self, statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<Option<GrowingTable>> {
         let [name] = statement.tables() else { return Ok(None) };
         let ends_early = statement.may_end_early();
-        if !self.options.starts_early || self.tables.contains_key(name) || opened.later.contains(name) || !has_wildcard(name) {
+        if !self.options.starts_early || self.added(name).is_some() || opened.later.contains(name) || !has_wildcard(name) {
             return Ok(None);
         }
         let Found::Files(files) = self.find(name, opened, cancel)? else { return Ok(None) };
@@ -466,7 +466,7 @@ impl Engine {
     }
 
     fn find(&self, name: &str, opened: &mut Opened, cancel: &Cancel) -> Result<Found> {
-        if let Some(table) = self.tables.get(name) {
+        if let Some(table) = self.added(name) {
             return Ok(Found::Table(table.clone()));
         }
         if let Some(found) = opened.tables.get(name) {

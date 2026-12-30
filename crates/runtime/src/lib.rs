@@ -443,8 +443,13 @@ impl Engine {
         Engine { options, io, s3, tables: HashMap::new(), read_buffers: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
+    /// As in other engines, it makes no difference how the letters of its name are written.
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
-        self.tables.insert(name.into(), Arc::new(table.into()));
+        self.tables.insert(name.into().to_lowercase(), Arc::new(table.into()));
+    }
+
+    fn added(&self, name: &str) -> Option<&Arc<Table>> {
+        self.tables.get(&name.to_lowercase())
     }
 
     /// Opens local Parquet files as a single table, with their rows in this order.

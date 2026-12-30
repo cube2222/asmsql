@@ -42,6 +42,20 @@ fn check_error(sql: &str, expected: &str) {
     assert!(result.as_ref().is_err_and(|error| error.contains(expected)), "{sql}: {result:?}");
 }
 
+/// Words that mean something elsewhere, but can be names in PostgreSQL and DuckDB.
+#[test]
+fn words_as_names() {
+    for word in ["cluster", "connect", "distribute", "explain", "global", "match", "minus", "open", "operator", "partition", "prewhere", "sample", "set", "settings", "sort", "start", "top", "values", "view"] {
+        check(&format!("SELECT 1 AS a, {word}, q.{word} + 1 {word} FROM (SELECT 1 AS a, 2 {word}) q WHERE {word} = 2 ORDER BY {word}"), "1 2 3");
+        check(&format!("SELECT {word}.a, count(*) FROM t {word} JOIN u ON u.a = {word}.a GROUP BY {word}.a ORDER BY 1"), "1 1, 2 4");
+        check_names(&format!("SELECT {word}, 1 {word} FROM (SELECT 1 AS {word}) AS q"), &format!("{word} | {word}"));
+    }
+    check("SELECT interval, sum(interval), max(q.interval) FROM (SELECT a AS interval FROM t) q WHERE interval > 1 GROUP BY interval ORDER BY interval DESC", "2 4 2");
+    check("SELECT INTERVAL '1' DAY, INTERVAL 2 HOUR, CAST('3 days' AS INTERVAL), '4 days'::INTERVAL, INTERVAL (1 + 1) DAY, map(['a'], [INTERVAL '1 day'])::MAP(VARCHAR, INTERVAL)", "1 day 02:00:00 3 days 4 days 2 days {a=1 day}");
+    check("SELECT count(*) FROM (SELECT a FROM t MINUS SELECT 1)", "2");
+    check("SELECT sum(x) OVER (PARTITION BY x ORDER BY x ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM (VALUES (1), (2)) AS v(x) ORDER BY 1", "1, 2");
+}
+
 /// A column keeps the name that it has, however it's written in the query, and also in brackets.
 #[test]
 fn names_of_columns() {

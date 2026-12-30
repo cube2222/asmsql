@@ -24,6 +24,7 @@ mod lists;
 mod making_json;
 mod maps;
 mod math;
+mod names;
 mod number_formats;
 mod numbers;
 mod other_names;
@@ -584,12 +585,15 @@ fn distinct(context: &Context, input: Plan, outputs: Vec<Output>, sort: Vec<Sort
     Ok((intervals::grouped(context, input, keys, vec![], vec![]), outputs, sort))
 }
 
-/// The value of an expression in `LIMIT` or `OFFSET`. Null means that there's no limit.
+/// The value of an expression in `LIMIT` or `OFFSET`, which is rounded. Null means that there's no limit, and so does a subquery that hasn't run yet.
 fn number_of_rows(expr: &ast::Expr, around: Around) -> Result<Option<usize>> {
     let value = expression(expr, &mut NoColumns(around))?;
-    match value.kind {
-        ExprKind::Null | ExprKind::Unknown => Ok(None),
-        ExprKind::Constant(rows @ 0..) if matches!(value.ty, Type::Int32 | Type::Int64) => Ok(Some(rows as usize)),
+    if !value.find(|part| part.kind == ExprKind::Unknown).is_empty() {
+        return Ok(None);
+    }
+    match types::cast(value, Type::Int64)?.kind {
+        ExprKind::Null => Ok(None),
+        ExprKind::Constant(rows @ 0..) => Ok(Some(rows as usize)),
         _ => unsupported(format!("`{expr}` as a number of rows")),
     }
 }
@@ -1505,7 +1509,6 @@ mod tests {
             "select a from ints limit -1",
             "select a from ints limit 1 - 2",
             "select a from ints limit 2147483647 + 1",
-            "select a from ints limit 1.5",
             "select a from ints limit '1'",
             "select a from ints limit 99999999999999999999",
             "select a from ints offset -1",

@@ -63,9 +63,10 @@ impl Planner<'_> {
         if core_tables.iter().any(|table| matches!(tables[*table].0, Origin::Table(source) if self.sources[*source].is_slow)) {
             return false;
         }
-        // Only those count that it could filter. Not if they are made from the rows of that table, because then they only have what's needed.
+        // Only those count that it could filter. Not if they are made from the rows of that table, because then they only have what's needed, unless some of these rows are left out here.
+        let is_whole = core_tables.iter().all(|table| !connections.tables[*table].is_filtered());
         let is_in_vain = |narrowing: &Narrowing| match (tables[narrowing.table].0, tables[narrowing.subquery].0) {
-            (Origin::Stored(part), Origin::Query(query)) => narrowing.keys.iter().all(|(outer, own)| self.is_made_from(*query, own, *part, outer, &mut HashSet::new())),
+            (Origin::Stored(part), Origin::Query(query)) if is_whole => narrowing.keys.iter().all(|(outer, own)| self.is_made_from(*query, own, *part, outer, &mut HashSet::new())),
             _ => false,
         };
         let narrowings: Vec<Narrowing> = connections.narrowings(&|table| subqueries.contains(&table)).into_iter().filter(|narrowing| core_tables.contains(&narrowing.table) && !is_in_vain(narrowing)).collect();

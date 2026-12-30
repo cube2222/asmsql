@@ -1547,6 +1547,11 @@ impl<'a> Scope<'a> for TableScope<'a> {
 }
 
 impl<'a> TableScope<'a> {
+    /// Whether the query joins several tables. Those that only the optimizer needs don't count.
+    pub fn has_joins(&self) -> bool {
+        self.tables.len() > 1
+    }
+
     /// The same for a query whose `SELECT` has these items, so that their names can be used as well.
     pub fn with_results(self, items: &'a [ast::SelectItem]) -> Self {
         TableScope { results: Results { items, count: items.len() }, ..self }

@@ -97,6 +97,10 @@ fn tables_are_only_grouped_for_many_rows() {
     assert_eq!(is_grouped("JOIN more ON more.x = a.x WHERE more.k % 7 = 9"), (false, 2));
     assert_eq!(is_grouped("JOIN few ON few.k = a.k"), (false, 1));
     assert_eq!(is_grouped("WHERE a.k IN (SELECT k FROM few)"), (false, 1));
+
+    // Joins promise no order for texts, so tables with these can be grouped as well.
+    let (parts, _) = parts(&engine, "SELECT a.k, string_agg(DISTINCT b.x % 7, ',') FROM more AS a JOIN many AS b ON a.k % 10 = b.k % 10 GROUP BY a.k");
+    assert!(parts[0].contains("many → group by 2"), "{parts:?}");
 }
 
 /// In a chain of outer joins, each table is only needed as far as the one before it has matches there. Otherwise, all four million rows would be stored.
@@ -134,6 +138,19 @@ fn subqueries_made_from_outer_rows_are_not_filtered_again() {
     // Only a single one is an as-of join.
     let (one, _) = parts(&engine(|_| {}), &sql(1));
     assert!(one.len() == 1 && one[0].contains("(more best many)"), "{one:#?}");
+}
+
+/// But if a condition leaves out some of these rows, they should run first. Here, that's 2,000 of 100,000, and only the outer query says so.
+#[test]
+fn outer_rows_with_a_condition_filter_what_is_made_from_them() {
+    let filters = |condition: &str| {
+        let rows = "WITH RECURSIVE r AS (SELECT k, x, 1 AS level FROM more UNION ALL SELECT k + 1000, x, level + 1 FROM r WHERE level < 100)";
+        let subqueries = "LEFT JOIN (SELECT k, count(*) AS n FROM more GROUP BY k) AS u ON u.k = r.k LEFT JOIN (SELECT k, string_agg(x, ',') AS s FROM many GROUP BY k) AS t ON t.k = r.k";
+        let (parts, _) = parts(&engine(|_| {}), &format!("{rows} SELECT count(*), count(t.s), sum(u.n) FROM r {subqueries} {condition}"));
+        let of_many = parts.iter().find(|part| part.contains("many")).expect("it's read once");
+        of_many.matches("semi").count()
+    };
+    assert_eq!([filters(""), filters("WHERE r.level % 50 = 3")], [1, 2]);
 }
 
 /// The best matches of a few rows are found by reading the other table, and then only these are stored. If there are many, it's the other way around.

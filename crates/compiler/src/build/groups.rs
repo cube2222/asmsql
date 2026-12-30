@@ -754,7 +754,7 @@ impl Aggregate {
                     when.clone().map_or(expr.clone(), |when| Expr::case(when, expr, null))
                 };
                 // Items can't be a part of a `CASE` here, so null is one of them.
-                let list = |item: Expr| Aggregate::Concat(Box::new(TextOfRows { text: item, separator: ConstantText::new(b""), is_distinct: false, order: vec![], needed: None }));
+                let list = |item: Expr| Aggregate::Concat(Box::new(TextOfRows { text: item, separator: ConstantText::new(b""), is_distinct: false, is_of_join: false, order: vec![], needed: None }));
                 match kind {
                     OfCounts::MostOften { largest } => {
                         let order = [(count, true), (column.clone(), *largest)].map(|(expr, descending)| SortKey { expr, descending, nulls_first: false });

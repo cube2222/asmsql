@@ -6,7 +6,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-- **Products of two decimals from CSV and JSON files take 45% more CPU time in a sum:** 319 instead of 217 ms for `sum(p * q)` over 6M rows. That's the price for never running a query twice, because nothing is known about these values. It's only for columns that are made decimals with `types` or a cast. Plain sums aren't affected, and neither are Parquet files with statistics. A faster kernel is possible, and noted in the [small fixes](small-fixes.md).
 - **A few things don't work yet for intervals with several parts,** such as `1 month 2 hours`: `mode`, `sum(DISTINCT ...)`, `array_agg(DISTINCT ...)`, comparing lists of them, and `UNION` without `ALL` in a recursion. They're clear errors.
 - **An `ASOF JOIN` by null has no matches,** instead of being an error.
 - **`GROUP BY` with a `LIMIT` and no order returns the groups with the smallest keys,** and they come sorted. That's up to a limit of 10,000, and if one of the keys is a number, a date or the like. Otherwise, it's any groups, as before.

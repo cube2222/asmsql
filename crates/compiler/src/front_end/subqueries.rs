@@ -159,7 +159,9 @@ fn any(left: &ast::Expr, op: Comparison, query: &ast::Query, scope: &mut dyn Sco
 fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
     let Around { context, level, outer, .. } = scope.around();
     if let Some(value) = context.known.values.get(&id(query)) {
-        return Ok(value.clone());
+        // A plain `NULL` takes the type of whatever is next to it, but this one has a type of its own.
+        let is_plain = types::is_null(value) && !types::is_typed_null(value);
+        return Ok(if is_plain { value.clone().cast(value.ty) } else { value.clone() });
     }
     // Whatever it uses is used by a subquery of this query, and not by the query itself.
     outer.inspect(|outer| outer.nest(true));

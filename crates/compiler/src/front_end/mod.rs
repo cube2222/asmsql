@@ -609,7 +609,12 @@ fn number_of_rows(expr: &ast::Expr, around: Around) -> Result<Option<usize>> {
     // As in PostgreSQL and DuckDB, it can be in quotes.
     let quoted = if let ExprKind::Text(text) = &value.kind { std::str::from_utf8(text.bytes()).ok().and_then(|text| text.trim().parse().ok()) } else { None };
     let value = quoted.map_or(value, |rows: i64| Expr::constant(rows, Type::Int64));
-    match types::cast(value, Type::Int64)?.kind {
+    let mut value = types::cast(value, Type::Int64)?;
+    // The null of a subquery still has its type around it.
+    while let ExprKind::Cast(inner) = value.kind {
+        value = *inner;
+    }
+    match value.kind {
         ExprKind::Null => Ok(None),
         ExprKind::Constant(rows @ 0..) => Ok(Some(rows as usize)),
         _ => unsupported(format!("`{expr}` as a number of rows")),

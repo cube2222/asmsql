@@ -8,15 +8,13 @@
 
 **Confirmed, and open:**
 
-- **Products of decimals from CSV and JSON files take 45% longer** since they have 128 bits from the start (2026-12-30): `sum(p * q)` over 6M rows took 217 ms of CPU time and takes 319 now, with `DECIMAL(12, 2)` for both. Each product is packed like a text and unpacked again for the sum. A kernel could multiply two numbers of 64 bits and add both halves of the result right away. Parquet files with statistics aren't affected, and neither are sums without a product.
-- **Grouping before a join is given up too early if there are many groups.** TPC-DS Q22 takes 12 times the CPU time for 5 times the data (`scripts/growth.py "tpcds q22"`). At scale factor 1, it groups `inventory` by item first, with 40 ns for each row. At 5, that was only tried with 32,426 rows for 54,000 items, so nearly every row was a new group, and it looked slow: 1,585 ns, against 174 for looking up each row. With 10M rows, it would have paid off. So a trial has to be long enough for the number of different keys, which is known here from the stored table, or it has to be tried again later. (`GroupsFirst` in `joins/`) Measured while the machine was busy, so the numbers are rough. Since every grouping has hashes of its own, on 2026-12-30, it takes 0.07 s of CPU time at scale factor 1 and 0.55 at 5. Before, it was 0.11 and 0.56. Whether the trial is still too short wasn't checked.
-
-
 - **`json_strip_nulls` and `json_merge_patch` take very long for values that are nested extremely deeply,** over 40 s for 300,000 levels, because each level is copied again for the one around it. Nobody has such values by chance.
 
-- **`coalesce((SELECT max(n) FROM t WHERE ...), '2') + 1` fails if `n` is an `INTEGER`, and it's known while planning that there are no rows.** The null looks like a plain `NULL` then, so `'2'` stays a text. With all other types, it works.
 
-**Digits that get lost:** `skewness` and `kurtosis` add up powers of the values, so they're wrong if these are far from 0 but close to each other, such as moments in the same hour. `skewness(x)` should be the same as `skewness(x - 1e9)`. It would help to subtract the first value of the table from all others. DuckDB adds up powers as well. `var_pop` and `corr` have to be checked for the same.
+**`skewness` and `kurtosis` are wrong if the values are far from 0 but close to each other,** such as moments in the same hour. For 1,000 values between -6 and 6, `skewness` is 0.00139. Moved by 10^6, it's 340, and by 10^12, 2.7 * 10^20. DuckDB 2.0.1 still returns 0.00138 there (checked on 2026-12-30). They're templates in `front_end/other_names.rs`, with averages of powers.
+
+- **`var_pop`, `stddev`, `covar_pop` and `corr` are fine:** they add up distances from the first value, and at 10^12 they still have 5 or 6 right digits for the variances and 3 for `corr`, like DuckDB.
+- **The fix:** add up the third and fourth powers of these distances as well, in two more fields of `Merge::Spread`. If two groups have another first value, `merge_spreads` in `pipeline.rs` has to move them: `sum((d + m)^3) = s3 + 3 m s2 + 3 m^2 s1 + m^3 n`, and the same for the fourth power. The same calculation is in the generated code (`Step::MergeSpread`), in sliding frames (`compiler/src/windows.rs`), in `runtime/src/totals.rs` and in the interpreter.
 
 **Found with SQLStorm on 2026-12-30:**
 
@@ -48,7 +46,7 @@
 - A subquery in `FROM` on the left of a `RIGHT` or `FULL JOIN` that uses the table before it, and also the query around it: `SELECT id, (SELECT count(*) FROM d JOIN LATERAL (SELECT x FROM b WHERE b.k = d.k AND b.x < a.x) AS t ON true FULL JOIN c ON d.k = c.k) FROM a`.
 - A `FULL JOIN` in a subquery that depends on others, if one side is a join whose condition is always false: `SELECT id, (SELECT 3 FROM (SELECT d.m FROM b JOIN d ON b.x = 5 AND false) AS t FULL JOIN (SELECT 6 AS n) AS u ON t.m = 1 WHERE u.n = c.k) FROM c`.
 
-- **Rare functions:** `jaro_winkler_similarity`, `sem`, aggregates such as `skewness` with `DISTINCT`, `histogram` of lists and structs, and in frames that slide over the rows `mode`, `sum(DISTINCT x)`, `median(DISTINCT x)` and quantiles of texts. `skewness` and `kurtosis` lose digits if values are far from 0 and close to each other, because they're differences of averages of powers.
+- **Rare functions:** `jaro_winkler_similarity`, `sem`, aggregates such as `skewness` with `DISTINCT`, `histogram` of lists and structs, and in frames that slide over the rows `mode`, `sum(DISTINCT x)`, `median(DISTINCT x)` and quantiles of texts.
 - **`CREATE TABLE` with types, and `INSERT INTO`.** There are only temporary tables that are made from a query.
 - **Parquet files with LZ4 or Brotli.**
 - **In JSON:** `json_tree`, `json_structure`, `@>` and `?` with something that isn't a constant, `JSON_TABLE` with `ERROR ON ERROR`, defaults or nested columns, and in the conditions of paths, methods such as `@.size()` and calculations. `json_structure` is only useful with `from_json`, which needs `STRUCT`.

@@ -2169,3 +2169,24 @@ fn only_the_first_rows_of_each_value_are_kept() {
 fn tpch_subqueries() {
     compare_real(&[2, 4, 11, 13, 15, 16, 17, 18, 20, 21, 22].map(tpch_query), true);
 }
+
+/// A subquery without any rows is null, but it keeps its type, also if that's known while planning. So a text next to it becomes a number, and not the other way around.
+#[test]
+fn nulls_keep_their_type() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("n".into(), MemoryColumn::int32(&[1, 2])), ("b".into(), MemoryColumn::int64(&[1, 2])), ("s".into(), MemoryColumn::text(&[Some("a"), Some("b")]))]));
+    for column in ["n", "b"] {
+        for nothing in [format!("(SELECT max({column}) FROM t WHERE false)"), format!("(SELECT {column} FROM t WHERE {column} > 100)"), format!("(SELECT max({column}) FROM t WHERE s = 'c')")] {
+            for (sql, expected) in [
+                (format!("SELECT coalesce({nothing}, '2') + 1"), "3"),
+                (format!("SELECT greatest({nothing}, '10', '9')"), "10"),
+                (format!("SELECT CASE WHEN true THEN '7' ELSE {nothing} END + 1"), "8"),
+                (format!("SELECT {nothing} IS NULL"), "true"),
+                (format!("SELECT {nothing} + 1"), "NULL"),
+                (format!("SELECT count(*) FROM t LIMIT {nothing}"), "2"),
+            ] {
+                assert_eq!(crate::conveniences::rows(&engine, &sql).unwrap_or_else(|error| panic!("{sql}: {error}")).1, [expected], "{sql}");
+            }
+        }
+    }
+}

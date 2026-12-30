@@ -111,6 +111,37 @@ fn unknown_values() {
     }
 }
 
+/// Products that may need 128 bits are never made if they're only added up. Both factors are split into a high and a low part for that, or only one of them if they have few digits.
+#[test]
+fn sums_of_products() {
+    let directory = Directory::new("decimal-bits-products");
+    let (path, engine) = (|name: &str| directory.0.join(name).display().to_string(), engine());
+    let numbers = [(-99_999_999_999_999i64, 99_999_999_999_999i64), (99_999_999_999_999, 99_999_999_999_999), (-1, -1), (0, 5), (12_345_678, -8_388_608), (-12_345_678, 8_388_607)];
+    let written = |number: i64| format!("{}{}.{:02}", if number < 0 { "-" } else { "" }, number.abs() / 100, number.abs() % 100);
+    let text = |number: i128| format!("{}{}.{:04}", if number < 0 { "-" } else { "" }, number.abs() / 10_000, number.abs() % 10_000);
+    // The largest number of 9 digits has 30 bits, so 32 bits of the other one fit next to it.
+    for (digits, split) in [([14, 14], ">> 31"), ([18, 18], ">> 31"), ([9, 18], ">> 32")] {
+        let numbers = numbers.map(|(p, q)| if digits[0] == 9 { (p % 1_000_000_000, q) } else { (p, q) });
+        std::fs::write(path("t.csv"), format!("p,q,n\n{}1.5,,3\n", numbers.iter().map(|(p, q)| format!("{},{},{}\n", written(*p), written(*q), p % 1000)).collect::<String>())).unwrap();
+        let total = |used: &dyn Fn(usize) -> bool| numbers.iter().enumerate().filter(|(row, _)| used(*row)).map(|(_, (p, q))| *p as i128 * *q as i128).sum::<i128>();
+        let table = format!("read_csv('{}', types = {{'p': 'DECIMAL({}, 2)', 'q': 'DECIMAL({}, 2)', 'n': 'INTEGER'}})", path("t.csv"), digits[0], digits[1]);
+        for (sql, expected) in [
+            ("SELECT sum(p * q) FROM t", text(total(&|_| true))),
+            ("SELECT sum(p * q) FILTER (WHERE q > 0) FROM t", text(total(&|row| numbers[row].1 > 0))),
+            ("SELECT sum(p * q) OVER () FROM t LIMIT 1", text(total(&|_| true))),
+            ("SELECT sum(p * q) FROM t WHERE n > 5000", "NULL".into()),
+            ("SELECT count(*) FROM t HAVING sum(p * q) < 5", (numbers.len() + 1).to_string()),
+            ("SELECT abs(avg(p * q) - sum(p * q) / count(p * q)) < 0.001 FROM t", "true".into()),
+        ] {
+            let sql = sql.replace("FROM t", &format!("FROM {table}"));
+            check(&engine, &sql, &[&expected], true);
+            // With a window, the rows run on their own, and it's decided after `EXPLAIN` how many bits there are.
+            let plan = rows(&engine, &format!("EXPLAIN {sql}")).unwrap().1.join("\n");
+            assert!(plan.contains(split) || sql.contains("OVER"), "{plan}");
+        }
+    }
+}
+
 /// With many files on S3, a query starts when only the first ones are known. So nobody knows how many rows there are, nor what's in them.
 #[test]
 fn many_files() {
@@ -317,7 +348,7 @@ fn close_to_the_limit() {
         };
         let (small, large) = ([engine(false, GroupingTables::Adaptive), engine(false, GroupingTables::Always(seed))], engine(true, GroupingTables::Adaptive));
         for _ in 0..12 {
-            let value = *random.pick(&["x", "x", "x", "-x", "x * 2", "x + s", "x - s", "s * s", "x * f", "s * f", "greatest(x, s)", "abs(x)", "CASE WHEN s > 100 THEN x ELSE s END"]);
+            let value = *random.pick(&["x", "x", "x", "-x", "x * 2", "x + s", "x - s", "s * s", "x * s", "x * -s", "x * f", "s * f", "greatest(x, s)", "abs(x)", "CASE WHEN s > 100 THEN x ELSE s END"]);
             let is_joined = value.contains("* f") || random.below(3) > 0;
             let from = match random.below(5) {
                 _ if !is_joined => "[t]",
@@ -327,7 +358,9 @@ fn close_to_the_limit() {
                 _ => "[t] JOIN [u] USING (k)",
             };
             let value = value.replace("* f", "* u.f");
-            let sql = match random.below(9) {
+            let sql = match random.below(11) {
+                9 => format!("SELECT k, sum({value}) FILTER (WHERE s > 5000), count({value}) FROM {from} GROUP BY k"),
+                10 => format!("SELECT DISTINCT k, sum({value}) OVER (PARTITION BY k), sum(DISTINCT {value}) OVER () FROM {from}"),
                 0 => format!("SELECT sum({value}) FROM {from}"),
                 1 => format!("SELECT k, sum({value}) FROM {from} GROUP BY k"),
                 2 => format!("SELECT sum(v), max(v) FROM (SELECT k, sum({value}) AS v FROM {from} GROUP BY k)"),

@@ -248,6 +248,30 @@ impl Expr {
         }
     }
 
+    /// A number in parts with 64 bits, of which the first one is the largest: `(a * unit + b) * unit + c`. All of them together always fit in 128 bits.
+    pub fn of_parts(parts: Vec<Expr>, unit: i64, scale: u8) -> Expr {
+        let calculated = |op, values| of_values(LargeKind::Calculated { op, scale, is_swapped: false }, values);
+        let add = |all: Expr, part: Expr| calculated(Arithmetic::Add, vec![calculated(Arithmetic::Multiply, vec![all, Expr::constant(unit, Type::Int64)]), part]);
+        parts.into_iter().reduce(add).expect("there are several")
+    }
+
+    /// These parts and the unit, if it's made like that.
+    pub fn parts_with_64_bits(&self) -> Option<(Vec<&Expr>, i64)> {
+        let (first, last) = self.calculated_by(Arithmetic::Add)?;
+        let (before, unit) = first.calculated_by(Arithmetic::Multiply)?;
+        let ExprKind::Constant(unit) = unit.kind else { return None };
+        let mut parts = if before.ty.is_large() { before.parts_with_64_bits().filter(|(_, other)| *other == unit)?.0 } else { vec![before] };
+        parts.push(last);
+        (!last.ty.is_large()).then_some((parts, unit))
+    }
+
+    fn calculated_by(&self, wanted: Arithmetic) -> Option<(&Expr, &Expr)> {
+        match &self.kind {
+            ExprKind::OfRow { function: RowFunction::Large(LargeFunction { kind: LargeKind::Calculated { op, .. }, .. }), values } if *op == wanted => Some((&values[0], &values[1])),
+            _ => None,
+        }
+    }
+
     /// A sum, given those of all pieces.
     pub fn of_pieces(sums: [Expr; PIECES as usize], scale: u8) -> Expr {
         unless_empty(of_values(LargeKind::Pieces { scale }, sums.into()), TOO_LARGE)

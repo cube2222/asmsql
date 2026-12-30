@@ -46,6 +46,11 @@ impl Column {
 
     /// The smallest and largest number if nothing is known about the values.
     pub fn widest(ty: Type) -> (i64, i64) {
+        // Whoever makes a decimal checks that it doesn't have more digits.
+        if let Type::Decimal { digits: ..=18, .. } = ty {
+            let Bounds { min, max, .. } = ty.limits();
+            return (min, max);
+        }
         let stored = ty.stored();
         if ty.is_float() { (-stored.infinity(), stored.infinity() + 1) } else { (stored.min(), stored.max()) }
     }

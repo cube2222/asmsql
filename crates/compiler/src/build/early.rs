@@ -13,7 +13,7 @@
 //! too many for the cache.
 
 use super::{Parts, Table, groups::{self, EarlyGroups}};
-use crate::{ColumnSource, Expr, Facts, Finished, GroupTable, Grouping, Joins, LastStage, LinkKind, OverTable, Pipeline, Plan, Scan, Stage, Ways, optimizer::joins::{ByRow, ColumnOf, find, plan_over}};
+use crate::{Bounds, ColumnSource, Expr, Facts, Finished, GroupTable, Grouping, Joins, LastStage, LinkKind, OverTable, Pipeline, Plan, Scan, Stage, Ways, optimizer::joins::{ByRow, ColumnOf, find, plan_over}};
 use std::collections::BTreeSet;
 
 #[derive(Debug)]
@@ -21,6 +21,8 @@ pub struct EarlyStage {
     /// Reads the table, with its own filters, and only with lookups that decide which rows are needed. It starts with all columns of the usual way, so a
     /// scan for this one is right for both.
     pub scan: Scan,
+    /// The most groups that there can be, going by what's known about the keys.
+    pub most_groups: usize,
     /// Adds the rows to groups.
     pub ways: Ways<OverTable>,
     pub grouping: Grouping,
@@ -117,13 +119,15 @@ impl Joins {
         if keys.is_empty() || keys.len() > MOST_KEYS || keys.iter().any(|key| facts.columns[*key].ty.is_text()) {
             return None;
         }
+        let values = keys.iter().map(|key| facts.columns[*key].bounds).map(|Bounds { min, max, nullable }| usize::try_from(max as i128 - min as i128 + 1 + nullable as i128).unwrap_or(usize::MAX));
+        let most_groups = values.fold(1, usize::saturating_mul);
         let EarlyGroups { ways, grouping, rows: of_rows, columns, width } = groups::early(&mut rows, &facts, &keys, &states, &own, columns, self.hashing.of_groups_before()).ok()?;
         // Rows without a match can be skipped in both ways.
         let Scan { conditions, text_conditions, about_texts, key_conditions, text_key_conditions, .. } = &direct.scan;
         let scan = Scan { conditions: conditions.clone(), text_conditions: text_conditions.clone(), about_texts: about_texts.clone(), key_conditions: key_conditions.clone(), text_key_conditions: text_key_conditions.clone(), ..rows.scan() };
         let mut plain = Table::new(&all, None);
         plain.columns.clone_from(&last.scan.columns);
-        Some(EarlyStage { scan, ways, grouping, rows: of_rows, table: GroupTable { scan: plain.scan(), columns, width, then: () }, last })
+        Some(EarlyStage { scan, most_groups, ways, grouping, rows: of_rows, table: GroupTable { scan: plain.scan(), columns, width, then: () }, last })
     }
 
     /// The tables that a stage looks up only to find out which of its rows are needed: nothing is needed of them, and no row has several matches there. `last` is

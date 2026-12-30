@@ -108,7 +108,7 @@ cargo build --release
 cp target/release/asmsql ~/.local/bin/asmsql   # or anywhere else in your PATH
 ```
 
-The binary is still called `asmsql` for now. It's compiled for exactly the processor that builds it, so it may not run on an older one.
+The binary is compiled for exactly the processor that builds it, so it may not run on an older one.
 
 ## License
 

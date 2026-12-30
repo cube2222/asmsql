@@ -178,10 +178,10 @@ impl BrokenLine {
     async fn with_number(self) -> extension::Error {
         if let Some(from) = self.from {
             let found = self.breaks_in_compressed(from).await;
-            return extension::Error::File(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
+            return extension::Error::Unreadable(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
         }
         let breaks = self.breaks_before().await;
-        extension::Error::File(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
+        extension::Error::Unreadable(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
     }
 
     /// The same for a compressed file, together with its place.

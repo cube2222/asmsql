@@ -26,7 +26,7 @@ struct Failed(Error);
 #[cold]
 #[inline(never)]
 pub fn broken(what: &str) -> ! {
-    fail(Error::File(what.into()))
+    fail(Error::Unreadable(what.into()))
 }
 
 /// Stops reading a file if this isn't true.
@@ -50,9 +50,9 @@ pub fn reading<T>(place: impl FnOnce() -> String, read: impl FnOnce() -> Result<
     let result = catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|panic| Err(match panic.downcast::<Failed>() {
         Ok(failed) => failed.0,
         // Nobody has thought of this one, but it's still the fault of the file.
-        Err(panic) => Error::File(format!("the file is broken: {}", reason(message(&*panic)))),
+        Err(panic) => Error::Unreadable(format!("the file is broken: {}", reason(message(&*panic)))),
     }));
-    result.map_err(|error| if let Error::File(what) = error { Error::File(format!("{}: {what}", place())) } else { error })
+    result.map_err(|error| if let Error::Unreadable(what) = error { Error::Unreadable(format!("{}: {what}", place())) } else { error })
 }
 
 /// What a panic means for whoever has the file. The details are only about our code, and they're printed when it happens.

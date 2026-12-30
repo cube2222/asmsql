@@ -34,14 +34,19 @@ backend ← extension ← kernels ← compiler ← runtime ← cli
 trait FileFormat {
     fn names(&self) -> &Names;                       // endings, functions such as `read_parquet`, options
     fn recognizes(&self, start: &[u8]) -> bool;      // for pipes
-    fn open(&self, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>>;
-    fn table(&self, files: Vec<OpenFile>, options: &Options) -> BoxFuture<Result<Arc<dyn Table>>>;
+    fn opener(&self, options: &Options) -> Result<Arc<dyn Opener>>;    // for the files of one table
+}
+trait Opener {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>>;
+    fn table(self: Arc<Self>, files: Vec<OpenFile>) -> BoxFuture<Result<Arc<dyn Table>>>;
 }
 ```
 
 **Everything about where files are comes from the engine:** S3, `https://`, pipes, wildcards, folders as columns, `filename`, compression around the whole file, starting with the first of many files, and `union_by_name`.
 
-- **`OpenFile` is a struct** with the file, its size, and whatever the format wants to remember. The engine only asks for the first two.
+- **An `Opener` is for one table,** so options are read once, and there's a place for what its files share, such as their schema.
+- **There's one way to open a file,** as if every read took a while. For local files, the engine calls it on a thread that may wait for the disk, where nothing has to be handed over.
+- **`OpenFile` is a struct** with the file, its size, and whatever the format wants to remember. The engine only asks for the first two. It can also say from where on the end of the file is needed again. The engine keeps that if it was read anyway, and small files as a whole.
 - **`table` is asynchronous,** because CSV and JSON read a sample. For later files of the same table, it also needs the first table. How exactly is open.
 - **Writing** is one more function that returns a writer, or nothing.
 
@@ -64,12 +69,15 @@ trait Reader {
 - **`Statistics` says how much it's worth:** whether the smallest and largest value are exact or only limits, whether a text was cut off, whether there can be a `NaN`, and how many nulls there are. Skipping only needs limits, but answers need exact values.
 - **Its shape is measured first.** One call for each piece and column may be too slow with 100,000 row groups, so it's probably all pieces of a column at once.
 - **`Reader`** is what the designs for PostgreSQL and Vortex call `TableScan`.
+- **Estimates have a type of their own:** about how many rows, different values and nulls there are, and about what the smallest and largest value is. PostgreSQL only has these. If they came through `statistics`, somebody could leave out rows because of them by mistake. With another type, that can't even be compiled. For files, they're calculated from `statistics` by default.
 - **`Wanted`** has the columns, the pieces, and conditions, limits and orders. For files, these are only hints, because the engine checks every row again.
-- **`Scan`** has a stream of parts and a `Reader`. More parts can come while others are read already. Each one says what has to be fetched for it, or brings its data along. It also says how far to read ahead, and how much memory a thread needs.
+- **`Scan`** has a stream of parts and a `Reader`. The engine only asks for the next part if not too many are waiting. Each one says what has to be fetched for it, or has its data already. The scan also says how far to read ahead, and how much memory a thread needs.
 
 ### A source has tables
 
-It gets a name such as `postgres://...`, and returns a `Table`. What it can do itself is a negotiation: the planner asks for each condition, a limit, an order, or a list of keys from another table. The source says yes, "only roughly", or no. That's the function `takes`, which comes with PostgreSQL, because files don't need it.
+**It opens all tables of a statement at once:** `open(&self, names: &[Name], ...)` returns a table for each of them, because PostgreSQL can answer for all of them in a single round trip. So the front end has to collect the names first. For files, that's a loop.
+
+**What it can do itself is a negotiation:** the planner asks for each condition, a limit, an order, or a list of keys from another table. The source says yes, "only roughly", or no. That's the function `takes`, which comes with PostgreSQL, because files don't need it.
 
 **It's asked again while the query runs.** Once a joined table is finished, the planner knows its 500 keys, and can ask for only those. Most others have to decide that before they start. Trino waits for the keys, but passes on at most 256.
 
@@ -107,6 +115,11 @@ What stays with the format:
 
 **Grouping and joining by codes** can come after the extensions. It would need the codes, the number of the dictionary, and how many entries it has.
 
+### What the engine promises
+
+- **It drops a `Table` as soon as no later part of the statement needs it,** also after a `LIMIT`, an error, or if the query is cancelled. PostgreSQL ends its transaction then. There has to be a test for each of these.
+- **An error of the engine passes through an extension unchanged.** So `?` is all that a reader needs after calling a sink.
+
 ### What an extension has to guarantee
 
 Generated code relies on it, so each of these is also written next to the function that it's about. The engine checks what's cheap to check. For our own formats, these are the rules for files that nobody trusts.
@@ -142,8 +155,8 @@ The whole design is in [reading Vortex files](vortex.md).
 
 | | Where it goes | When |
 |---|---|---|
-| **PostgreSQL** 1. A part brings its data along | `Part` has data, or what to fetch. Large gzip files need it already | Step 3 |
-| 2. `estimate`, with rows and work | A function of `Table`, by default from `statistics` | PostgreSQL |
+| **PostgreSQL** 1. A part brings its data along | `Part` has data, or what to fetch. Large gzip files need it already. Nobody has to ask for memory first, because the engine only asks for a part if there's room | Step 3 |
+| 2. `estimate`, with rows and work | A function of `Table` with a type of its own, by default from `statistics` | PostgreSQL |
 | 3. Something that all tables of a query share | A place in `Services`, one for each query | PostgreSQL |
 | 4. What's known by now, such as the bound of the 10 best rows | `scan` gets it, as Parquet has today | Step 3 |
 | 5. Cleaning up, such as cancelling on a server | `Services` can start tasks (step 3), and waits for them at the end | PostgreSQL |
@@ -172,10 +185,10 @@ Each commit can be merged on its own. After those that touch what runs for each 
 1. **The crate `extension`:**
    1. Types, facts, conditions and time zones. That only moves code.
    2. Batches. Readers get a `&mut dyn Sink`, which is called once per batch.
-   3. `Storage`, fetching, memory, kernels and errors.
+   3. `Storage`, memory, kernels and errors. Fetching follows together with `Part`.
 2. **Files and formats apart from each other** in `find.rs`:
    1. One way to open a file, instead of one for local files and one for others.
-   2. `FileFormat` in `find.rs` and `growing.rs`. The trait stays in `runtime` until `Table` is one as well.
+   2. `FileFormat` in `find.rs` and `growing.rs`. Making a table stays in `runtime` until `Table` is a trait as well.
    3. Names and options come from the formats, so the parser doesn't know any.
 3. **Parquet behind the interface,** then CSV and JSON, for reading:
    1. `filename`, folders and the numbers of rows come from the engine, and not from each format.
@@ -191,7 +204,7 @@ Each commit can be merged on its own. After those that touch what runs for each 
 4. **Many files** for all formats in the same way.
 5. **Writing files** with `COPY`.
 6. **A tiny format as a test and an example,** with a kernel of its own, as if it came from somebody else. It's also the documentation of how to write one.
-7. **PostgreSQL,** then **Vortex,** each with a design of its own.
+7. **PostgreSQL,** then **Vortex,** each with a design of its own. PostgreSQL brings opening all tables at once, estimates, `takes`, and waiting for tasks at the end.
 
 ## Decided by Kuba on 2026-12-30
 

@@ -9,9 +9,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("{name}: {source}")]
     Io { name: String, source: io::Error },
-    /// Something in a file that can't be read. It should say what that is, and where: the name of the file, and of the column. See [`reading`](crate::reading).
+    /// Something that can't be read, in a file or from a server. The text should say what that is, and where: the name of the file or table, and of the column. For files, see
+    /// [`reading`](crate::reading).
     #[error("{0}")]
-    File(String),
+    Unreadable(String),
     /// The same, but there's more to say about it.
     #[error("{0}")]
     Detailed(Box<dyn Detailed>),

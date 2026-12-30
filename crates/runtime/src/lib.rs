@@ -175,7 +175,7 @@ impl From<extension::Error> for Error {
     fn from(error: extension::Error) -> Self {
         match error {
             extension::Error::Io { name, source } => Error::Io { name, source },
-            extension::Error::File(what) => Error::File(what),
+            extension::Error::Unreadable(what) => Error::File(what),
             extension::Error::Detailed(error) => Error::Detailed(error),
             extension::Error::Unsupported(what) => compiler::Error::Unsupported(what).into(),
             extension::Error::QueryMemory(limit) => Error::QueryMemory(limit),
@@ -189,7 +189,7 @@ impl From<Error> for extension::Error {
     fn from(error: Error) -> Self {
         match error {
             Error::Io { name, source } => extension::Error::Io { name, source },
-            Error::File(what) => extension::Error::File(what),
+            Error::File(what) => extension::Error::Unreadable(what),
             Error::Detailed(error) => extension::Error::Detailed(error),
             Error::QueryMemory(limit) => extension::Error::QueryMemory(limit),
             other => extension::Error::Engine(Box::new(other)),

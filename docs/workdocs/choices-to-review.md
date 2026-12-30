@@ -120,6 +120,20 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **If a join makes far too many pairs of rows, it stops and the query starts again in another way,** once there are 32 million pairs and what's left would take at least four times as long as everything so far. Its files are read a second time then. If there's no better way after all, up to a fifth of the time was in vain.
 - **An average over a join can differ in the last digit from before,** if some tables are grouped before that. It's still calculated from the exact sum and count.
 
+<a id="reading-from-postgresql"></a>
+## Reading from PostgreSQL
+
+These are from the [design](postgresql.md), and nothing of it is built yet. So changing them costs nothing now.
+
+- **`numeric` without a scale,** which is common. DuckDB makes it a `DOUBLE`, which loses digits without saying so. We'd rather look at PostgreSQL's statistics, take the most digits after the point that they have, and make it a `DECIMAL(38, s)`. If a value has more digits, that's an error that says how to cast it.
+- **Infinite dates,** as in `valid_to = 'infinity'`. We'd add them to our own dates and timestamps, as in PostgreSQL and DuckDB. Ours shows them as the year 5881580 today, also from Parquet files.
+- **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
+- **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
+- **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.
+- **Enums are ordered by their text,** not in the order in which they were made.
+- **`bytea` is shown as PostgreSQL does it,** as in `\x00ff`. In Parquet files, we read bytes as text.
+- **No order is promised for rows from PostgreSQL** without an `ORDER BY`, also with a `LIMIT`. PostgreSQL doesn't promise one either, and an index returns them in another order than ranges of pages. For files, it stays as it is.
+
 ## Waiting for Kuba
 
 Nothing yet.

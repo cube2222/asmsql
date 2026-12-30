@@ -7,7 +7,7 @@ The first extension, for step 14 of the [action plan](../current_status.md). It 
 ## What the measurements say
 
 1. **PostgreSQL is the bottleneck.** 83% of the CPU time is there, and 5% is our parser. So a faster parser hardly helps, and everything that saves the server work or bytes does.
-2. **A normal query is cheaper for the server than `COPY`,** by 9 to 18%. The interface document still says `COPY`.
+2. **A normal query is cheaper for the server than `COPY`,** by 9 to 18%.
 3. **Four connections are 3.5 times as fast as one.** Eight add little if the server has 8 cores.
 4. **If few rows are wanted, an index takes 3 ms instead of 145.** DuckDB always goes through all pages.
 5. **Keys from a join are worth it up to about 5% of the rows,** if 1,000 are asked for at a time. If they are all in one query, PostgreSQL gives up its index.
@@ -112,7 +112,7 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 |---|---|
 | `smallint`, `integer`, `bigint`, `real`, `double precision`, `boolean`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `text`, `varchar`, `json` | The same |
 | `numeric(p, s)` with up to 38 digits | A decimal |
-| `numeric` without a scale | [Open](#choices-for-kuba) |
+| `numeric` without a scale | [A decimal with as many digits as the statistics show](#choices) |
 | `char(n)` | Text, without spaces at the end |
 | `jsonb` | JSON |
 | Enums, `uuid`, `name` | Text |
@@ -169,12 +169,6 @@ For groups and joins, a source would have to take over a part of a plan, and ret
 5. **Cancelling, replicas, PgBouncer and `postgres_query`.**
 6. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 
-## Choices for Kuba
+## Choices
 
-1. **`numeric` without a scale,** which is common. DuckDB makes it a `DOUBLE`, which loses digits without saying so. We'd rather look at PostgreSQL's statistics, take the most digits after the point that they have, and make it a `DECIMAL(38, s)`. If a value has more digits, that's an error that says how to cast it.
-2. **Infinite dates,** as in `valid_to = 'infinity'`. We'd add them to our own dates and timestamps, as in PostgreSQL and DuckDB. Ours shows them as the year 5881580 today, also from Parquet files.
-3. **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
-4. **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
-5. **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.
-6. **Enums are ordered by their text,** not in the order in which they were made.
-7. **`bytea` is shown as PostgreSQL does it,** as in `\x00ff`. In Parquet files, we read bytes as text.
+They're in the [choices to review](choices-to-review.md#reading-from-postgresql), under "Reading from PostgreSQL". Nothing of it is built yet.

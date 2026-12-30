@@ -44,7 +44,7 @@ trait TableScan {
 
 **`takes` is a negotiation.** The planner asks for each thing on its own: columns, each condition, a limit, an order, and a list of keys from another table. The source says yes, "only roughly" (as with row groups that are skipped), or no. The planner does the rest. So a source can start with nothing but columns.
 
-**It's asked again while the query runs.** Once a joined table is finished, the planner knows its 500 keys, and can ask for only those. Others have to decide that before they start.
+**It's asked again while the query runs.** Once a joined table is finished, the planner knows its 500 keys, and can ask for only those. Most others have to decide that before they start. Trino waits for the keys, but passes on at most 256.
 
 ### A file format only knows one file
 
@@ -80,7 +80,9 @@ trait FileFormat {
 2. **Schema:** types and `NOT NULL` from the catalog are certain, and so are primary keys. Numbers of rows and ranges of values are only estimates there, so they may only decide what's faster.
 3. **Conditions:** passed on if they mean exactly the same there. Comparing text with `<` often doesn't, because of its language settings.
 4. **Parts:** ranges of pages, one connection for each, all in the same snapshot. With a condition that finds few rows, it's a single query instead, so that PostgreSQL can use an index. DuckDB [gets that wrong](https://github.com/duckdb/duckdb-postgres/issues/369).
-5. **Reading:** `COPY ... (FORMAT binary)`, with a kernel for exactly these columns. Others go through each value by its type.
+5. **Reading:** a normal query with binary results, with a kernel for exactly these columns. That's [cheaper for the server](../research/20261230-postgresql.md) than `COPY`, which others use. They also go through each value by its type.
+
+The whole design is in [reading from PostgreSQL](postgresql.md).
 
 **Vortex**
 
@@ -89,6 +91,16 @@ trait FileFormat {
 3. **Reading:** each encoding is a kernel, and nested ones become a single one. For example, a dictionary whose codes are packed with 6 bits. Columns with dictionaries pass them on as such.
 
 **What this has shown:** both fit into `Table` and `TableScan`. PostgreSQL needs `takes` most, and Vortex kernels, dictionaries and reading only some rows. Neither needs anything that Parquet, CSV or JSON don't need as well, apart from `takes` for lists of keys.
+
+**What the design for PostgreSQL has added on 2026-12-30.** The main path fits, but these are missing in the traits above, and belong into step 1. The reasons are in [that design](postgresql.md#does-it-fit-into-the-interface):
+
+1. **A part can bring its data along,** because nobody knows how much a connection returns next. It asks for memory from the engine's budget, and waits until there is some.
+2. **`async fn estimate(&self, taken: &Taken) -> Estimate`,** with rows and work, next to `takes`. That one stays quick, and is only about meaning.
+3. **Something that all tables of a query share,** such as connections and a snapshot. The source is told when the last one was read.
+4. **`parts` can look at what's known by now,** such as the bound of the 10 best rows. Parquet has that already, inside the engine.
+5. **Cleaning up can take a while,** such as cancelling a query on a server. So a source can start a task for it.
+6. **Conditions are a small type of their own:** a column, an operator and constants, with `AND`, `OR` and `NOT`.
+7. **A finished batch** can be passed on as well, and not only columns that are read when they're needed.
 
 ## What's in the way today
 

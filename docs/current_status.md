@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the design for PostgreSQL as an extension (step 14). Why some queries got slower on 32 cores. Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
+**Running now:** intervals as long as in the others, and infinite dates. Why some queries got slower on 32 cores. Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -97,7 +97,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     1. **[A design for the interface](workdocs/extensions.md)** is written, and Kuba agreed to it on 2026-12-30. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
     2. **While nothing else runs:** rename `Text` to `Bytes` (step 5), because that name becomes a part of the interface. The program `sqlasm` becomes `asmsql` at the same time, everywhere in the code, the scripts and the docs.
     3. **Move Parquet, CSV and JSON behind the interface.** Today, `Table` in `runtime/src/lib.rs` is an enum that 20 files know about. This has to come after step 12, which changes the same code.
-    4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The rules for it are in the [notes on planning](research/20261228-planning.md#sources-that-arent-files).
+    4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
     5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba)
 
 15. **An interactive mode,** as in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.

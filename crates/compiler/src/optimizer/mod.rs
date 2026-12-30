@@ -68,6 +68,7 @@ pub type FrontEnd<'a> = dyn Fn(&Known) -> Result<Program> + 'a;
 pub struct OptimizerOptions {
     pub filters: SubqueryFilters,
     pub pairs: ComparingPairs,
+    pub between: Linking,
     /// Whether subqueries that depend on the query around them always run for just the values that the outer rows have, instead of all of their
     /// own keys.
     pub only_outer_values: bool,
@@ -106,6 +107,15 @@ pub enum ComparingPairs {
     Adaptive,
     /// Always, but it's in vain if more pairs than this match.
     UpTo(usize),
+}
+
+/// When a subquery that connects two tables becomes [a table between them](Optimization::TablesBetween).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Linking {
+    /// If there are far more pairs than rows in the subquery.
+    #[default]
+    Adaptive,
+    Always,
 }
 
 /// Something that can run now, because all that it reads is there.
@@ -225,6 +235,8 @@ struct State {
     compares_pairs: bool,
     /// Whether that was in vain, so that it compares all pairs on its own.
     compares_together: bool,
+    /// Whether subqueries have become [tables between others](Optimization::TablesBetween).
+    has_between: bool,
     /// With how many rows of recursions it has been tried in vain.
     tried: usize,
     /// Whether a number didn't fit in 64 bits, see [`Planner::enlarge_decimals`].
@@ -244,7 +256,7 @@ struct State {
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, tried: 0, overflowed: Overflowed::Nothing, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, tried: 0, overflowed: Overflowed::Nothing, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
     }
 }
 

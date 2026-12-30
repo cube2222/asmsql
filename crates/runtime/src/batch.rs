@@ -1185,11 +1185,11 @@ impl<'a> Batch<'a> {
                 values[2 * works..2 * count].fill(0);
             }
         } else if let MadeOf::Function(of_row) = &made.how {
-            let strings = of_row.work_size(&arguments[..count * width]);
-            if strings > LONGEST_TEXT && of_row.is_too_long(&arguments[..count * width]) {
+            let size = of_row.work_size(&arguments[..count * width]);
+            if size.strings > LONGEST_TEXT && of_row.is_too_long(&arguments[..count * width]) {
                 return Err(if matches!(of_row, RowFunction::Json(_)) { Error::TextTooLong } else { Error::ListTooLong });
             }
-            let mut work = work.reserve(WorkSize { strings, ..WorkSize::default() }, self.filters.functions.memory);
+            let mut work = work.reserve(size, self.filters.functions.memory);
             let kernel = unsafe { function.get_or_init(|| compile(|| of_row.generate())).function::<RowFn>() };
             unsafe { run_rows(*of_row, kernel, &arguments[..count * width], count, values.as_mut_ptr().cast(), &mut work) };
         }

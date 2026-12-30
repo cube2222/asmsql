@@ -537,6 +537,14 @@ pub fn parsed(text: Expr, formats: &[String], or_null: bool, session: Zone) -> R
     Ok(others.iter().rev().fold(last, |rest, format| Expr::moment_or_null(text.clone(), format.clone()).or_else(rest)))
 }
 
+/// The format of texts that are all dates, or all timestamps.
+pub fn moment_format(format: &str, is_date: bool, session: Zone) -> Result<MomentFormat> {
+    let pieces = pieces(format)?;
+    let (has_zone, has_nanos) = has_zone_and_nanos(&pieces);
+    let ty = if has_nanos { Type::TimestampNs } else { Type::Timestamp };
+    readable(format, &pieces, if is_date { Type::Date } else if has_zone { ty.in_zone(session) } else { ty })
+}
+
 /// `to_date` and `to_timestamp` with a format.
 pub fn read_as(text: Expr, format: &str, ty: Type) -> Result<Expr> {
     Ok(Expr::moment(text, Arc::new(readable(format, &any_pieces(format)?, ty)?)))

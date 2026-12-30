@@ -16,7 +16,8 @@ Only open queries are plain files, in local/sqlstorm/open. All others are in an 
 What DuckDB returned, and how long it took, is kept in local/sqlstorm, with a folder for each number of cores and limit of memory. Times only mean something if both ran on a quiet
 machine. Delete the folder to measure DuckDB again.
 
-Both may use the same amount of memory for a query, 4 GB unless MEMORY says something else, and neither writes anything to disk.
+Both may use the same amount of memory for a query, 4 GB unless MEMORY says something else, and neither writes anything to disk. All of it needs about 3 GB more than that, so with
+MEMORY=3, it fits next to other jobs of scripts/heavy.sh. ROUGH=1 is for that as well: queries don't run again if the machine wasn't quiet, so times are only rough.
 """
 import csv, gzip, hashlib, io, json, math, os, random, re, select, shutil, statistics, subprocess, sys, tempfile, time
 from collections import Counter
@@ -29,7 +30,7 @@ duckdb = repo / "local/tools/bin/duckdb"
 folders = {"tpch": "tpch/tables", "tpcds": "tpcds/export", "job": "job"}
 SECONDS, MOST_ROWS = 5, 100_000
 MEMORY = int(os.environ.get("MEMORY", 4))
-kept_results = home / f"duckdb-{os.cpu_count()}-cores-{MEMORY}-GB"
+kept_results = home / f"duckdb-{os.cpu_count()}-cores-{MEMORY}-GB{'-rough' if 'ROUGH' in os.environ else ''}"
 # `string_agg` can return texts of any length.
 csv.field_size_limit(sys.maxsize)
 
@@ -79,10 +80,10 @@ class DuckDB:
     def __init__(self, name):
         self.name, self.process = name, None
 
-    def start(self):
+    def start(self, tables=None):
         self.process = subprocess.Popen([duckdb, "-no-agent", "-batch", "-init", "/dev/null"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         os.set_blocking(self.process.stdout.fileno(), False)
-        tables = (repo / "local/data" / folders[self.name]).glob("*.parquet")
+        tables = (tables or repo / "local/data" / folders[self.name]).glob("*.parquet")
         views = "".join(f"CREATE VIEW {file.stem} AS SELECT * FROM '{file.resolve()}';\n" for file in tables)
         self.ask(f"SET memory_limit = '{MEMORY}GB'; SET temp_directory = '';\n{views}.mode csv\n.headers off\n.nullvalue NULL\n", 20)
 
@@ -116,17 +117,21 @@ class DuckDB:
         if not self.process:
             self.start()
         result = {"ms": None, "rows": None, "error": "slow"}
-        with tempfile.NamedTemporaryFile(dir="/dev/shm") as file:
+        with tempfile.NamedTemporaryFile(dir=home) as file:
             times, printed = [], self.ask(f".timer on\n.output {file.name}\n{sql}\n;\n.output\n.timer off", 2 * SECONDS)
-            text = Path(file.name).read_text(errors="replace") if printed is not None else ""
+            # Some results have GBs. Of these, only the end is needed, where the time can be.
+            is_large = Path(file.name).stat().st_size > 50_000_000
+            lines = sum(part.count(b"\n") for part in iter(lambda: file.read(1 << 20), b"")) if is_large else 0
+            file.seek(-1000 if is_large else 0, os.SEEK_END if is_large else os.SEEK_SET)
+            text = file.read().decode(errors="replace") if printed is not None else ""
         if printed is not None:
             taken = r"Run Time \(s\): real ([\d.]+).*\n"
             times = re.findall(taken, text + printed)
-            text = re.sub(taken, "", text)
+            text, count = re.subn(taken, "", text)
             if "Error" in printed or not times:
                 result["error"] = printed.strip()[:200] or "no time"
             else:
-                rows = text.count("\n") if len(text) > 50_000_000 else len(rows := list(csv.reader(io.StringIO(text)))) and rows
+                rows = lines - count if is_large else len(rows := list(csv.reader(io.StringIO(text)))) and rows
                 result = {"ms": float(times[0]) * 1000, "rows": rows or [], "error": None}
                 if isinstance(rows, list) and len(rows) > MOST_ROWS:
                     result["rows"] = len(rows)
@@ -160,13 +165,28 @@ def in_any_order(rows, sql):
     return [[" ".join(sorted(re.findall(r"\w+", cell))) if is_words(cell) else cell for cell in row] for row in rows]
 
 
+def reversed_tables(name):
+    """The same tables with their rows in the opposite order."""
+    folder = home / "reversed" / name
+    if not folder.exists():
+        unfinished = home / "reversed" / f"{name}-unfinished"
+        shutil.rmtree(unfinished, ignore_errors=True)
+        unfinished.mkdir(parents=True)
+        for file in (repo / "local/data" / folders[name]).glob("*.parquet"):
+            rows = f"SELECT * EXCLUDE (file_row_number) FROM read_parquet('{file.resolve()}', file_row_number = true) ORDER BY file_row_number DESC"
+            subprocess.run([duckdb, "-no-agent", "-batch", "-init", "/dev/null", "-c", f"SET memory_limit = '4GB'; SET temp_directory = '{unfinished}/temp'; COPY ({rows}) TO '{unfinished / file.name}'"], check=True, stdout=subprocess.DEVNULL)
+        shutil.rmtree(unfinished / "temp", ignore_errors=True)
+        unfinished.rename(folder)
+    return folder
+
+
 def varies(name, sql):
-    """Whether DuckDB itself returns something else from time to time, such as for `row_number()` if rows are equal."""
+    """Whether DuckDB itself returns something else if the rows of the tables come in the opposite order, or with other threads. For example, `row_number()` numbers equal rows in any order."""
     duckdb, results = DuckDB(name), []
-    for threads in (1, 2, 4, 4, 4):
-        if not duckdb.process:
-            duckdb.start()
-        duckdb.ask(f"SET threads = {threads}", 5)
+    for threads, tables in ((1, None), (4, None), (8, reversed_tables(name))):
+        duckdb.stop()
+        duckdb.start(tables)
+        assert duckdb.ask(f"SET threads = {threads};", 5) is not None
         results.append(duckdb.run("", sql, False)["rows"])
     duckdb.stop()
     first, *others = [in_any_order(rows, sql) for rows in results if rows is not None] or [None]
@@ -178,7 +198,9 @@ def compare(ours, theirs):
         return (ours if isinstance(ours, int) else len(ours)) == (theirs if isinstance(theirs, int) else len(theirs))
     if len(ours) != len(theirs):
         return False
-    key = lambda row: [(1, "", round(x, 3 - int(math.log10(abs(x)))) if x and math.isfinite(x) else 0) if (x := number(cell)) is not None else (0, cell, 0) for cell in row]
+    # Numbers count roughly first, because the last digits of floats can differ. Among rows that are the same like that, all digits count.
+    rough = lambda x: round(x, 3 - int(math.log10(abs(x)))) if x and math.isfinite(x) else 0
+    key = lambda row: [[(1, "", some(x)) if (x := number(cell)) is not None else (0, cell, 0) for cell in row] for some in (rough, lambda x: x if math.isfinite(x) else 0)]
     return all(len(a) == len(b) and all(map(is_same, a, b)) for a, b in zip(sorted(ours, key=key), sorted(theirs, key=key)))
 
 
@@ -203,8 +225,8 @@ def run(count, seed):
     chosen = random.Random(seed).sample(sorted(queries), count)
     print(f"{count} of {len(queries)} queries, seed {seed}\n")
     found = []
-    # In memory, and gone afterwards.
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as folder:
+    # Not in /dev/shm, because that would count towards the memory of this job.
+    with tempfile.TemporaryDirectory(dir=home) as folder:
         for name in folders:
             found += run_set(name, {query.split("/")[1]: queries[query] for query in chosen if query.startswith(name + "/")}, Path(folder, name))
     for query in report(found):
@@ -237,12 +259,11 @@ def run_both(name, queries, folder, keep=True):
     for line in printed.splitlines():
         query, ms, status, rest = line.split("\t")
         entry = {"name": f"{name}/{query}", "set": name, "ms": float(ms), "status": status, "rest": rest}
-        if status != "error":
-            theirs = duckdb.run(query, queries[query], keep)
-            entry["duckdb"], entry["why"] = theirs["ms"], theirs["error"]
-            if status == "ok" and theirs["error"] is None:
-                ours = list(csv.reader(io.StringIO((folder / f"{query}.csv").read_text()))) if int(rest) <= MOST_ROWS else int(rest)
-                entry["same"] = compare(*(in_any_order(rows, queries[query]) for rows in (ours, theirs["rows"])))
+        theirs = duckdb.run(query, queries[query], keep)
+        entry["duckdb"], entry["why"] = theirs["ms"], theirs["error"]
+        if status == "ok" and theirs["error"] is None:
+            ours = list(csv.reader(io.StringIO((folder / f"{query}.csv").read_text()))) if int(rest) <= MOST_ROWS else int(rest)
+            entry["same"] = compare(*(in_any_order(rows, queries[query]) for rows in (ours, theirs["rows"])))
         found.append(entry)
     duckdb.stop()
     return found
@@ -250,7 +271,7 @@ def run_both(name, queries, folder, keep=True):
 
 def report(found):
     """Returns the queries that have to be opened."""
-    both = lambda part: [entry for entry in part if entry["status"] == "ok" and entry.get("duckdb")]
+    both = lambda part: [entry for entry in part if entry["status"] == "ok" and entry.get("duckdb") is not None]
     print("| | Tried | Run | Compared with DuckDB | On average | Slower | Over 1.5x slower | Over 3x slower | Ours | DuckDB |\n|---|---|---|---|---|---|---|---|---|---|")
     parts = [(name, [e for e in found if e["set"] == name]) for name in folders]
     parts += [("**Open part**", [e for e in found if is_open(e["name"])]), ("**Closed part**", [e for e in found if not is_open(e["name"])]), ("**All**", found)]
@@ -261,13 +282,16 @@ def report(found):
         if pairs:
             share = lambda limit: f"{100 * sum(f < limit for f in faster) / len(faster):.0f}%"
             print(f"| {name} | {len(part)} | {sum(e['status'] == 'ok' for e in part)} | {len(pairs)} | {statistics.geometric_mean(faster):.2f}x faster | {share(0.95)} | {share(1 / 1.5)} | {sum(f < 1 / 3 for f in faster)} | {sum(e['ms'] for e in pairs) / 1000:.1f} s | {sum(e['duckdb'] for e in pairs) / 1000:.1f} s |")
-    print("\nWhat doesn't run:")
-    for what, times in Counter(reason(e["rest"]) for e in found if e["status"] == "error").most_common(15):
-        print(f"  {times:5}  {what}")
-    only = [e for e in found if e["status"] == "ok" and not e.get("duckdb")]
-    slow = [e for e in found if e["status"] == "slow" and e.get("duckdb")]
+    print("\nWhat doesn't run, and how many of these DuckDB has a result for:")
+    failed = [e for e in found if e["status"] == "error"]
+    for what, times in Counter(reason(e["rest"]) for e in failed).most_common(25):
+        same = [e for e in failed if reason(e["rest"]) == what]
+        shown = [e["name"] for e in same if is_open(e["name"])]
+        print(f"  {times:5} {sum(e.get('duckdb') is not None for e in same):5}  {what}{'   ' + ', '.join(shown) if shown else ''}")
+    only = [e for e in found if e["status"] == "ok" and e.get("duckdb") is None]
+    slow = [e for e in found if e["status"] == "slow" and e.get("duckdb") is not None]
     print(f"\nOnly we have a result: {len(only)}. In DuckDB: " + (", ".join(f"{what} ({times})" for what, times in Counter(kind(e["why"]) for e in only).most_common()) or "nothing"))
-    print(f"Neither finishes within the time: {sum(e['status'] == 'slow' and not e.get('duckdb') for e in found)}.")
+    print(f"Neither finishes within the time: {sum(e['status'] == 'slow' and e.get('duckdb') is None for e in found)}.")
     print(f"Only DuckDB finishes within the time: {len(slow)}. The same result: {sum(e.get('same') is True for e in found)}. Can't tell, because of a limit, or because DuckDB doesn't always return the same either: {sum('same' in e and e['same'] is None for e in found)}")
     wrong = [(e["name"], "another result") for e in found if e.get("same") is False]
     wrong += [(e["name"], "panic") for e in found if e["status"] == "panic"]

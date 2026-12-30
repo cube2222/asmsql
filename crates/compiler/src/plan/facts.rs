@@ -1,6 +1,7 @@
 //! What's known about rows.
 
 use super::{Arithmetic, Bounds, ColumnType, Exact, Expr, Type};
+use crate::ReadAs;
 use std::{collections::BTreeMap, ops::Range};
 
 /// What's known about some rows: those of a table, the result of a query, or groups. All of it is certain, apart from the estimate.
@@ -123,12 +124,14 @@ pub struct Schema {
     pub hidden: Vec<String>,
     /// Whether the very last column has a number for each row that no other row of the table has. Nobody can use it by a name, but it's what random numbers are made from.
     pub numbers_rows: bool,
+    /// Columns that are read as something else, by their numbers among the names. In the facts, they have the types that the reader returns.
+    pub read_as: BTreeMap<usize, ReadAs>,
 }
 
 impl Schema {
     /// All of its columns are supported.
     pub fn new(names: impl IntoIterator<Item = impl Into<String>>, facts: Facts) -> Self {
-        Schema { facts, names: names.into_iter().map(Into::into).collect(), composite: BTreeMap::new(), unsupported: vec![], folders: vec![], hidden: vec![], numbers_rows: false }
+        Schema { facts, names: names.into_iter().map(Into::into).collect(), composite: BTreeMap::new(), unsupported: vec![], folders: vec![], hidden: vec![], numbers_rows: false, read_as: BTreeMap::new() }
     }
 
     /// The names of all columns in the facts, apart from the one that only numbers the rows.

@@ -46,7 +46,7 @@ pub use chance::random_bits;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use math::Trigonometric;
-pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, can_convert, commands, with_levels};
+pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, ColumnTypes, FileKind, FileOptions, FileSource, ReadAs, can_convert, commands, moment_format, type_named, with_levels};
 pub use generate::{
     CONCAT_SLACK, ColumnBatch, DIVISION_BY_ZERO, DONE, GroupState, NOT_FULL, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PartitionRoom, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, TextRoom, constants,
 };
@@ -64,7 +64,7 @@ pub use plan::{
 };
 pub use print::{NumberForm, grouped, parts_of_interval, printed, unsigned, write_interval, write_value};
 pub use zones::{Stretches, Zone, ZoneFunction, ZoneKind, printed_offset};
-pub use optimizer::{ComparingPairs, FrontEnd, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
+pub use optimizer::{ComparingPairs, FrontEnd, Linking, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
 pub use snappy::{
@@ -85,6 +85,10 @@ pub use windows::{AddedUp, KeyEnd, MOST_LEVELS, WindowFn, WindowKernel, WindowSt
 pub enum Error {
     #[error(transparent)]
     Syntax(#[from] sqlparser::parser::ParserError),
+    #[error("`{0}` needs quotes, as in `FROM '{0}'`")]
+    NeedsQuotes(String),
+    #[error("a `/*` without quotes starts a comment, so paths such as `'folder/*.csv'` need them")]
+    StartsComment,
     #[error("not supported: {0}")]
     Unsupported(String),
     #[error("there is no view `{0}`")]

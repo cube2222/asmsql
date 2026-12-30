@@ -64,6 +64,7 @@ Each rule is a function that looks at one query. `rules.rs` has two lists: `UP` 
 | `filtering by a small table` | Filters a subquery, or a side of `INTERSECT` or `EXCEPT` |
 | `leaving out joins` | Outer joins that add nothing, or just the key of another one, and `DISTINCT` over different rows |
 | `only looking for first matches` | If duplicates don't matter |
+| `a table between others` | If a subquery is all that connects two tables, see [joins](joins-and-subqueries.md#how-subqueries-run) |
 | `a table without rows` | Doesn't read what would only be joined with it |
 | `using a single row as constants` | For tables and results with one row |
 | `reading a union in place` | Doesn't store the sides of a `UNION ALL` first |

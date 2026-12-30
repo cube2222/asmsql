@@ -22,6 +22,8 @@ mod convert;
 mod find;
 pub mod items;
 mod parse;
+mod pieces;
+mod splice;
 pub mod string;
 mod truth;
 mod walk;
@@ -30,11 +32,14 @@ use super::{Text, TextWork, WorkSize};
 use crate::{Type, lines::Converter};
 use std::{fmt, ops::Range, sync::Arc};
 pub use change::{JsonChange, Path};
+pub use pieces::memory as memory_of_changes;
+pub use splice::{STACK as STACK_OF_CHANGES, kernel as change_kernel};
 pub use check::kernel as check_kernel;
 pub use condition::Filter;
 pub use contains::Contains;
 pub use find::{InLine, MOST_TOGETHER, kernel as find_kernel};
 pub use parse::is_valid;
+pub use string::escaped;
 
 /// A step on the way to a value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

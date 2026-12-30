@@ -284,7 +284,7 @@ fn a_request_continues_where_it_broke_off() {
 fn errors() {
     let (engine, server) = setup();
     let error = |sql: &str| engine.query(sql).unwrap_err().to_string();
-    assert_eq!(error("SELECT count(*) FROM 's3://bucket/no*.parquet'"), "there is no table `s3://bucket/no*.parquet`");
+    assert_eq!(error("SELECT count(*) FROM 's3://bucket/no*.parquet'"), "there is no file `s3://bucket/no*.parquet`");
     assert_eq!(error("SELECT count(*) FROM 's3://bucket/no.parquet'"), "s3://bucket/no.parquet: NoSuchKey: That's what it says.");
     assert_eq!(error("SELECT count(*) FROM 's3://other/*.parquet'"), "s3://other/*.parquet: NoSuchBucket: That's what it says.");
     server.answer(|i| if i == 30 { Answer::Status(400) } else { NOW });

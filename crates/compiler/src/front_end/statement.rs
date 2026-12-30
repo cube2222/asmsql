@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, json_table, kept_order, lambda, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options, json_table, kept_order, lambda, names, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -43,6 +43,7 @@ impl Statement {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
         let mut only_selects = OnlySelects::default();
+        file_options::as_tables(&mut query)?;
         other_names::replace(&mut query, false);
         random::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
         let seed = random::next_seed(seed, random::number_calls(&mut query));
@@ -126,7 +127,7 @@ impl Statement {
 
 /// SQL as in DuckDB, with a few exceptions. Everything else that a query could need is the same as in [`DuckDbDialect`].
 #[derive(Debug)]
-struct QueryDialect;
+pub(super) struct QueryDialect;
 
 impl QueryDialect {
     /// The priority of all operators for bits.
@@ -284,7 +285,7 @@ impl Dialect for QueryDialect {
 }
 
 /// Whether it can be the end of a value, so that something like `ISNULL` can come after it, and not another value.
-fn ends_value(token: &Token) -> bool {
+pub(super) fn ends_value(token: &Token) -> bool {
     match token {
         Token::Word(word) => word.quote_style.is_some() || word.keyword == Keyword::NoKeyword || matches!(word.keyword, Keyword::NULL | Keyword::END | Keyword::TRUE | Keyword::FALSE),
         token => matches!(token, Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_)),
@@ -328,13 +329,6 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
             && next.is_none_or(|next| next.token != Token::LParen)
         {
             result.extend(["IS", "NULL"].map(|word| TokenWithSpan::new(Token::make_keyword(word), token.span)));
-        } else if let Token::Word(word) = &token.token
-            && word.keyword == Keyword::TOP
-            && last.is_some_and(|last| matches!(&result[last].token, Token::Word(before) if [Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL].contains(&before.keyword)))
-            && !next.is_some_and(|next| matches!(next.token, Token::Number(..) | Token::LParen))
-        {
-            // A column that's called like that. The parser only expects `TOP 10` there.
-            result.push(TokenWithSpan::new(Token::make_word(&word.value, Some('"')), token.span));
         } else if let Token::Placeholder(text) = &token.token && text == "?" {
             // In PostgreSQL, that's an operator for JSON, and so are `?|` and `?&`.
             let (operator, len) = match tokens.get(i + 1).map(|next| &next.token) {
@@ -351,7 +345,7 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
             result.push(token.clone());
         }
     }
-    Ok(result)
+    Ok(names::with_quotes(result))
 }
 
 /// Parses a query.
@@ -364,7 +358,8 @@ pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>>
     // Within some expressions, the parser then tries something else, and has another error in the end.
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
     let mut statements = depth::while_parsing(nodes, || parser(tokens).parse_statements()).map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
-    let (Some(ast::Statement::Query(query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
+    let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
+    file_names::join_parts(&mut query);
     Ok(query)
 }
 
@@ -571,6 +566,26 @@ impl OnlySelects {
         Location { line: 0, column: self.added }
     }
 
+    /// Turns a number of rows such as `(SELECT count(*) FROM t) / 2` into `(SELECT (SELECT count(*) FROM t) / 2)`, whose value is known before anything else.
+    fn calculate_first(&mut self, rows: &mut ast::Expr) {
+        struct Find;
+        impl Visitor for Find {
+            type Break = ();
+
+            fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+                ControlFlow::Break(())
+            }
+        }
+        if matches!(rows, ast::Expr::Subquery(_)) || walk(rows, &mut Find).is_continue() {
+            return;
+        }
+        let mut query = parsed("SELECT 1");
+        let SetExpr::Select(select) = &mut *query.body else { unreachable!("it's a `SELECT`") };
+        select.select_token.0.span.start = self.new_place();
+        select.projection = vec![ast::SelectItem::UnnamedExpr(rows.clone())];
+        *rows = ast::Expr::Subquery(query);
+    }
+
     /// Turns a side of `UNION` and so on into a query, unless it's one already.
     fn make_query(&mut self, side: &mut Box<SetExpr>) {
         if !matches!(**side, SetExpr::Query(_)) {
@@ -636,6 +651,9 @@ impl VisitorMut for OnlySelects {
             query.body = all.body;
         }
         only_limit(query);
+        if let Some(LimitClause::LimitOffset { limit, offset, .. }) = &mut query.limit_clause {
+            limit.iter_mut().chain(offset.iter_mut().map(|offset| &mut offset.value)).for_each(|rows| self.calculate_first(rows));
+        }
         // We decide ourselves whether it's better to store these.
         query.with.iter_mut().flat_map(|with| &mut with.cte_tables).for_each(|named| named.materialized = None);
         self.others.extend(query.with.iter().flat_map(|with| &with.cte_tables).map(|named| address(&named.query)));

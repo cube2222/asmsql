@@ -53,7 +53,7 @@ pub enum Converter {
     JsonRaw,
     /// Any field in a CSV file, whose end is marked. If it's in quotes, they aren't part of the value. Empty ones are unusual, and
     /// so are those with quotes inside of quotes.
-    CsvText,
+    CsvText { quote: Option<u8> },
 }
 
 /// Some lines, and where one of their fields is.
@@ -90,8 +90,8 @@ const _: () = assert!(TEXT_SLACK <= LINES_SLACK);
 const ENDS_PLAIN: u8 = 1;
 const ENDS_QUOTED: u8 = 2;
 
-/// Says for each byte what it ends, given those that end a value without quotes, and whether values can be in quotes. If
-/// something else comes after a value, it's unusual.
+/// Says for each byte what it ends, given those that end a value without quotes, and whether values can be in double quotes. If
+/// something else comes after a value, it's unusual. So are values in other quotes.
 pub const fn ends(plain: &[u8], quoted: bool) -> [u8; 256] {
     let mut ends = [0; 256];
     let mut i = 0;
@@ -137,7 +137,7 @@ impl Converter {
             Converter::TimeNs => Type::TimeNs,
             Converter::TimestampTz(zone) => Type::TimestampTz(zone),
             Converter::TimestampTzNs(zone) => Type::TimestampTzNs(zone),
-            Converter::JsonText | Converter::JsonLongText | Converter::JsonRaw | Converter::CsvText => Type::Text,
+            Converter::JsonText | Converter::JsonLongText | Converter::JsonRaw | Converter::CsvText { .. } => Type::Text,
         }
     }
 
@@ -152,7 +152,7 @@ impl Converter {
             Converter::JsonText => json::texts(false),
             Converter::JsonLongText => json::texts(true),
             Converter::JsonRaw => json::raw_values(),
-            Converter::CsvText => csv::texts(),
+            Converter::CsvText { quote } => csv::texts(quote),
         }
     }
 

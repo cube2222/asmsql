@@ -37,6 +37,11 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `GROUP BY b + 1` | Error | Error | Works | Works |
 | `SELECT a AS b, -a AS b`, what `b` is in the rest of the query | Error | The last one | Error | The last one |
 
+- **It makes no difference how the letters of a name are written,** also for tables that a program adds.
+- **File names don't need quotes if they're simple,** as in DuckDB: `FROM orders.parquet` is the same as `FROM 'orders.parquet'`, and its columns can be called `orders.price`. That also goes for `logs.csv.gz`, and for `order.csv`, which is an error in DuckDB. Names with a `-`, `/` or `*`, or with a digit at the start, need quotes.
+  - **A view or a name from `WITH` that's called `"orders.parquet"` comes before the file,** with and without quotes. In DuckDB, that's only so with quotes. One that's called `orders` is something else.
+- **Words such as `sort`, `start`, `view`, `values` and `interval` can be names,** also without `AS`, as in PostgreSQL and DuckDB.
+- **`LIMIT` and `OFFSET` can be calculated,** also from subqueries, and are rounded: `LIMIT (SELECT count(*) FROM t) / 10`, and `LIMIT 2.5` returns 3 rows, as in PostgreSQL and DuckDB.
 - **A column always comes before such a name,** because that's what it means in standard SQL. So a query from PostgreSQL returns the same with us.
 
 **Columns and groups:**
@@ -698,6 +703,19 @@ Tried on 2026-12-29 with DuckDB 2.0.1 and DataFusion 56:
 - **Some types are too different,** and then the column can't be used at all: JSON and anything but text, a list and a single value, structs and maps next to other types, intervals, and decimals with more than 18 digits next to others. DuckDB converts some of these as well.
 - **With a `LIMIT` that the first files satisfy,** nobody looks at the others, so there's no error. DuckDB does that, too.
 - **Folders:** if we start before all files are known, a later one with `k=x` is an error where all before had numbers, but only if the query needs `k`. If all of them are known, `k` is text.
+
+### Options of files
+
+`read_csv`, `read_json`, `read_ndjson` and `read_parquet` have the syntax of DuckDB, and all options that people use most. Tried on 2026-12-30 with DuckDB 2.0.1:
+
+- **An option that we don't have is an error** that names the others. So is one that's there twice, also under another name.
+- **`nullstr`** also counts in quotes, and also for texts, as in DuckDB. Empty values are still null as well, so numbers stay numbers. In DuckDB, they become empty texts then, unless it's `nullstr = ['NA', '']`.
+- **With `dateformat` or `timestampformat`,** other columns with dates in the usual format, such as `2024-05-06`, are still dates. In DuckDB, they become timestamps, some of them with a time zone.
+- **`ignore_errors`** leaves out rows where a value doesn't fit, but only if the query needs that value. So `count(*)` can be larger than the number of rows from `SELECT *`. DuckDB does the same. It also leaves out rows with too many or too few values. We ignore the ones that are too many, and missing ones are null.
+- **`filename = true`** adds the column at the end. In DuckDB, it's before the folders.
+- **`skip`** is an error for compressed files, and `escape` has to be the same as `quote`.
+- **All paths in a list have to match a file,** as in DuckDB.
+- **Pipes and `/dev/stdin`** are read into memory, once for each path, so a query can use them twice. In DuckDB, the second use gets nothing. Without `read_csv`, the first bytes say what's in there.
 
 ## Windows and groups
 

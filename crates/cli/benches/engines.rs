@@ -454,6 +454,8 @@ fn subquery_queries(queries: &mut Vec<Query>) {
         ("tpch q20", include_str!("tpch/q20.sql")),
         ("tpch q21", include_str!("tpch/q21.sql")),
         ("tpch q22", include_str!("tpch/q22.sql")),
+        // It's all that connects the other two tables.
+        ("between two tables", "SELECT count(*), sum(o_totalprice) FROM {supplier} s JOIN {orders} o ON o_orderkey IN (SELECT l_orderkey FROM {lineitem} WHERE l_suppkey = s_suppkey) WHERE s_suppkey <= 100"),
     ] {
         add(name, sql, data().join("tpch/tables"));
     }

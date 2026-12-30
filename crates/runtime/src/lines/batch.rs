@@ -4,9 +4,10 @@ use super::{
     compressed::Decompressing,
     Broken, Finder, Format, Found, LineTable, Lines, Marks, Read, Scan, Unescaped, Value,
     json::{locate, raw},
+    reading::Check,
 };
 use crate::{
-    Error, Result,
+    Bounds, Error, Result,
     batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
     file_columns::{self, OfFile},
     kernels::{compile, converter},
@@ -304,7 +305,53 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
             Err(error) if self.rows == 0 => return Err(error),
             Err(error) => self.failed = Some(error),
         }
+        if let Some(checks) = &self.scan.table.checks {
+            self.leave_out_misfits(checks)?;
+        }
         Ok(Some(self.rows))
+    }
+
+    /// Removes all rows of the batch with a value that the query needs, and that doesn't fit into its column.
+    fn leave_out_misfits(&mut self, checks: &[Option<Check>]) -> Result<()> {
+        self.find_others(None)?;
+        let mut misfits = vec![];
+        for number in 0..self.scan.plan.fields.len() {
+            let Field { ty, column, .. } = self.scan.plan.fields[number];
+            let check = checks[column].as_ref();
+            if ty.is_text() && check.is_none() {
+                continue;
+            }
+            self.convert(number, None, Some(&mut misfits))?;
+            let FieldBuffers { values, valid, converted, .. } = &mut self.buffers.fields[number];
+            let has_nulls = converted.take().is_some_and(|converted| converted.has_nulls);
+            let is_there = |row: usize| !has_nulls || valid[row / 8] >> (row % 8) & 1 == 1;
+            let fits = |row: usize| match check {
+                None => true,
+                Some(Check::Range(Bounds { min, max, .. })) => (*min..=*max).contains(&i64::from_le_bytes(values[row * 8..][..8].try_into().expect("there are 8"))),
+                Some(check) => {
+                    let texts: &[Text] = unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), self.rows) };
+                    check.fits_text(unsafe { texts[row].bytes() })
+                }
+            };
+            misfits.extend((0..self.rows).filter(|row| is_there(*row) && !fits(*row)).map(|row| row as u32));
+        }
+        if misfits.is_empty() {
+            return Ok(());
+        }
+        let mut stays = vec![true; self.rows];
+        misfits.into_iter().for_each(|row| stays[row as usize] = false);
+        let Found { starts, ends, places, string_ends } = &mut self.buffers.found;
+        for all in [starts, ends].into_iter().chain(places).chain(string_ends).filter(|all| !all.is_empty()) {
+            let mut to = 0;
+            for row in (0..self.rows).filter(|row| stays[*row]) {
+                all[to] = all[row];
+                to += 1;
+            }
+        }
+        self.rows = stays.iter().filter(|stays| **stays).count();
+        self.buffers.found.starts.truncate(self.rows);
+        self.buffers.found.ends.truncate(self.rows);
+        Ok(())
     }
 
     /// Goes back to the start of the current batch, because one of its rows has an error. From there on, each row comes alone,
@@ -338,7 +385,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
                 self.left = self.left.max(rows.map_or(self.rows, |rows| rows.len()));
                 self.find_others(only)?;
             }
-            if field.paths.is_some() { self.locate(number, only) } else { self.convert(number, only)? }
+            if field.paths.is_some() { self.locate(number, only) } else { self.convert(number, only, None)? }
         }
 
         let FieldBuffers { values, valid, outputs, converted, .. } = &mut self.buffers.fields[number];
@@ -393,8 +440,8 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         *converted = Some(Converted { rows: count, has_all: rows.is_none(), has_nulls });
     }
 
-    /// Converts a field in all rows of the batch, or only in some of them.
-    fn convert(&mut self, number: usize, rows: Option<&[u32]>) -> Result<()> {
+    /// Converts a field in all rows of the batch, or only in some of them. With `misfits`, a value that doesn't fit isn't an error, but its row is added there.
+    fn convert(&mut self, number: usize, rows: Option<&[u32]>, mut misfits: Option<&mut Vec<u32>>) -> Result<()> {
         let Field { ty, column, .. } = self.scan.plan.fields[number];
         let (format, origin) = (&*self.scan.table.format, self.origin);
         let FieldBuffers { places: some_places, string_ends: some_ends, values, valid, unusual, unescaped, .. } = &mut self.buffers.fields[number];
@@ -452,6 +499,10 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
             let to = &mut values[row * width..][..width];
             let value = match format.value(column, self.lines, place, unescaped) {
                 Ok(Value::Text(value)) => value,
+                Ok(Value::Misfit(_)) if let Some(misfits) = &mut misfits => {
+                    misfits.push(row as u32);
+                    continue;
+                }
                 Ok(Value::Misfit(value)) => return Err(origin.misfit(column, place, value)),
                 Ok(Value::Null) => {
                     if !std::mem::replace(&mut has_nulls, true) {
@@ -470,6 +521,10 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
                 to[8..].copy_from_slice(&text.rest.to_le_bytes());
             } else if let Some(number) = parse_value(value, ty) {
                 to.copy_from_slice(&number.to_le_bytes()[..width]);
+            } else if let Some(misfits) = &mut misfits {
+                misfits.push(row as u32);
+                // It must not look like one that doesn't fit, or like anything else.
+                to.fill(0);
             } else {
                 return Err(origin.misfit(column, place, value));
             }

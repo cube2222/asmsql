@@ -114,10 +114,13 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
   - `group_concat(a, b)` has `b` between the values, as in SQLite and DuckDB. MySQL joins both.
   - `listagg(a)` has nothing between the values, as in Oracle, Snowflake and Redshift. DuckDB has a comma.
   - `date_format` takes MySQL's formats. Those of Spark, such as `yyyy-MM`, are an error.
+- **A view that's called `"orders.parquet"` comes before a file with this name, also without quotes.** In DuckDB, `FROM orders.parquet` is the file then, and `FROM 'orders.parquet'` the view.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
 - **Rows of many files on S3 come in the order in which the files arrive,** so without an `ORDER BY`, it can change from run to run. Before, it was the order of the names, but that was never promised.
 - **If the first file has a `SMALLINT` and a later one an `INTEGER`,** the column is a `SMALLINT`, and larger values are an error, as in DuckDB. Before, it became an `INTEGER`.
 - **If a query with a `LIMIT` finds nothing in the first files on S3, it asks for all others at once.** For a rare row among 10,000 files, that takes about half the time, 143 instead of 301 ms on a fake server. But it needs more requests, about 5,200 instead of 500, which cost $0.002.
+- **With `read_csv(..., nullstr = 'NA')`, empty values are null as well,** because you decided that they always are. In DuckDB and with PostgreSQL's `COPY`, they're empty texts then.
+- **What comes out of a pipe or `/dev/stdin` is read into memory as a whole,** so that a query can use it twice. More than the memory limit of a query is an error.
 
 ## Waiting for Kuba
 

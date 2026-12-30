@@ -89,7 +89,7 @@ impl Marks {
             marks[count - 1] &= last;
         }
 
-        // In quotes, nothing changes until the first one.
+        // In quotes, nothing changes until the first one. Without any, nothing ever is in quotes, but then nobody starts there.
         let ends_value = |at: usize| bytes[at] == kind.delimiter || bytes[at] == b'\n';
         if self.before_quotes == count {
             let after = if ends_value(bytes.len() - 1) { START } else { INSIDE };
@@ -153,8 +153,8 @@ impl Marks {
     }
 
     /// How many values there are in each of the first lines, apart from empty ones. That only works from the start of a file.
-    pub fn values_per_line(&mut self, bytes: &[u8], delimiter: u8, most: usize) -> Vec<usize> {
-        self.mark(bytes, Marker { delimiter, separators: true });
+    pub fn values_per_line(&mut self, bytes: &[u8], delimiter: u8, quote: Option<u8>, most: usize) -> Vec<usize> {
+        self.mark(bytes, Marker { delimiter, separators: true, quote });
         self.start_in(EMPTY);
         let (mut counts, mut count, mut start) = (vec![], 0, 0);
         for (number, (separators, breaks)) in self.separators.iter().zip(&self.breaks).enumerate().take(bytes.len().div_ceil(64)) {
@@ -214,7 +214,7 @@ mod tests {
     fn check(bytes: &[u8], marks: &mut Marks) {
         let padded = [bytes, &[b'"'; LINES_SLACK]].concat();
         for from in [EMPTY, START, INSIDE, QUOTED] {
-            let after = marks.mark(&padded[..bytes.len()], Marker { delimiter: b',', separators: true });
+            let after = marks.mark(&padded[..bytes.len()], Marker { delimiter: b',', separators: true, quote: Some(b'"') });
             marks.start_in(from);
             // What comes before the first line only matters if there's nothing else.
             let (mut state, mut breaks) = (if from == EMPTY { START } else { from }, vec![]);

@@ -40,7 +40,9 @@ fn main() {
     for number in stdin().lines().map(Result::unwrap) {
         let sql = std::fs::read_to_string(Path::new(queries).join(format!("{number}.sql"))).unwrap();
         let (mut best, mut outcome) = (f64::MAX, String::new());
-        for _ in 0..=MOST_REPEATED {
+        // Without waiting for a quiet machine, times are only rough.
+        let repeated = if std::env::var_os("ROUGH").is_some() { 0 } else { MOST_REPEATED };
+        for _ in 0..=repeated {
             let watch = Watch::start();
             let (time, new) = run(&engine, sql.trim().trim_end_matches(';'), limit, &Path::new(results).join(format!("{number}.csv")));
             (best, outcome) = (best.min(time), new);

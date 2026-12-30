@@ -109,6 +109,14 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 - **Then it's known what comes before a piece,** as soon as all earlier ones were counted, as in CSV. Now the line breaks go to where objects end. Whatever is wrong between two objects stays there, so it's noticed like any other broken line.
 - **Nothing moves,** so an error still says the right line and byte of the file.
 
+**Options,** as in `read_csv('x.txt', delim = ';', nullstr = 'NA')`:
+
+- **Such a function is a table with a long name** (`front_end/file_options.rs`). Its options are checked while parsing. After that, `read_csv('x.txt', delim = ';')` is what the table is called, up to where its files are searched for. So nothing in between has to know about options, and two uses with the same ones are the same table.
+- **What a kernel can do is a setting of the format:** the delimiter, the quotes, names, and types with a parser of their own.
+- **Everything else is a calculation over the text of the column** (`ReadAs`), which the front end puts in its place: formats for dates, `nullstr` in texts, and types such as `DECIMAL(30, 2)` or lists. So these become a part of the query's own kernels, and filters and joins see through them.
+
+**Pipes** and `/dev/stdin` are read into memory first (`pipes.rs`), once for each path. They count towards the memory of every query that uses them.
+
 **Compressed files** with gzip and zstd are decompressed on the way (`lines/compressed.rs`). Nobody can start in the middle of such a file, so there are three ways:
 
 - **Small files are one piece.** Whoever gets a file decompresses it, and goes through its lines right after that. With thousands of them, that's as parallel as it gets, and nothing has to be set up for each one.

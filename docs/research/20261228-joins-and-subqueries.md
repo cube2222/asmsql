@@ -180,6 +180,35 @@ So `EXISTS` and `IN` number the rows if they only look into a list, and all othe
 
 **`LATERAL` with a `LIMIT`** makes all pairs, unless it's [the best match by time](#joins-by-time). It drops some once they take 256 MB. Doing that from the start took 50% more CPU time. For 128M pairs, we needed 1.1 s and 1,035 MB, and DuckDB 3.6 s and 80 MB.
 
+### About two tables
+
+**If a subquery is all that connects two tables,** joining these first makes all pairs of their rows:
+
+```sql
+SELECT count(*), sum(o_totalprice) FROM supplier JOIN orders
+ON o_orderkey IN (SELECT l_orderkey FROM lineitem WHERE l_suppkey = s_suppkey)
+```
+
+We now [put the different pairs](../architecture/joins-and-subqueries.md#how-subqueries-run) of `l_suppkey` and `l_orderkey` between them. Clock time in ms at scale factor 1, with at most 3 GB of memory, and 6 GB for DuckDB:
+
+| | DuckDB | Before | Now |
+|---|---|---|---|
+| 100 suppliers | 1,051 | Out of memory | 46 |
+| All 10,000 suppliers | Over 70,000 | Out of memory | 102 |
+| `EXISTS`, 100 suppliers | 1,160 | Out of memory | 39 |
+| The same, and both are also from the same nation | | 335 | 44 |
+| `LEFT JOIN`, 100 suppliers with few matches | 205 | 5,455 | 62 |
+
+- **DuckDB makes all pairs as well.** Its plan has a product of both tables. It doesn't seem to keep all of them, because it needs less memory.
+- **In SQLStorm, it's a common shape.** Of our 4,724 open queries, 123 have a subquery about two tables. 18 of these ran out of 3 GB before, and all of them have a result now. DuckDB takes over 20 s for 7 of the 18. The others took 25% less CPU time together.
+- **It can be slower if few pairs are needed,** because that's not known before. `tpch/1280` only needs three orders, and takes 445 instead of 299 ms of CPU time.
+- **It's only done if there are more pairs than rows in the subquery.** With 5 regions and 150,000 customers, looking for a match for each pair takes as long as before (81 ms of CPU time for 1.5M orders). With 25 nations and 1.5M orders, it's 214 instead of 1,060 ms for 6M items. It could start earlier: a pair took about 50 ns there, and [the rule](../../crates/compiler/src/optimizer/joins/between.rs) assumes 5.
+- **None of the queries in TPC-DS and in our benchmark for subqueries** had this shape.
+- **With an aggregate, it was fast before,** as in `o.date >= (SELECT max(l.date) FROM l WHERE l.s = s.id AND l.o = o.id)`: the subquery is grouped by both keys, so it's a table between them anyway.
+- **`NOT EXISTS` and `NOT IN` gain nothing.** Their result has nearly all pairs. With all suppliers and orders, that still runs out of memory.
+
+(Graviton5 with 8 cores, 2026-12-30, next to other jobs)
+
 ## Joins by time
 
 How they run is in the [architecture](../architecture/joins-and-subqueries.md#how-a-join-runs). All numbers are CPU time on Graviton5 with 8 cores, next to other jobs, from 2026-12-28 and 29. The queries are in the group `periods` of the benchmark, and in `local/experiments/asof/`.

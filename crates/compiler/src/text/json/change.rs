@@ -1,4 +1,4 @@
-//! Changes values in JSON: `a || b`, `a - 'key'`, `jsonb_set` and others. So far, there's only this version in plain Rust, and no kernels.
+//! Changes values in JSON: `a || b`, `a - 'key'`, `jsonb_set` and others. This is the simple version. Nearly all of them also have [kernels](super::splice).
 //!
 //! Most of them follow a path, and copy whatever is next to it:
 //!

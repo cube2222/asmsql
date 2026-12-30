@@ -303,6 +303,11 @@ impl Level {
         self.numbers.borrow().clone()
     }
 
+    /// For whoever reads the rows without them.
+    pub fn forget_numbers(&self) {
+        self.numbers.take();
+    }
+
     pub fn remember_numbers(&self, numbers: impl IntoIterator<Item = Number>) {
         self.numbers.borrow_mut().extend(numbers);
     }

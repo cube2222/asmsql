@@ -2,7 +2,7 @@
 
 use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
-    Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, json_values::{Form, Shape}, parse_text,
+    Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -322,7 +322,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::CompoundFieldAccess { root, access_chain } => json::fields(expr, root, access_chain, scope),
         ast::Expr::Nested(inner) => exact(inner, scope),
         ast::Expr::Value(value) => literal(expr, &value.value),
-        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type, scope) => match literal_of(&string.value.value, with_nanos(ty)) {
+        ast::Expr::TypedString(string) if let Some(ty) = day_type(&string.data_type, scope.around().context.zone) => match literal_of(&string.value.value, with_nanos(ty)) {
             // The digits say how exact it has to be, as in standard SQL.
             Ok(exact) if matches!(ty.without_zone(), Type::Timestamp) && types::constant(&exact).is_some_and(|number| number % 1000 != 0) => Ok(exact),
             _ => literal_of(&string.value.value, ty),
@@ -1260,8 +1260,7 @@ fn with_nanos(ty: Type) -> Type {
 }
 
 /// If the type is about days.
-fn day_type(ty: &DataType, scope: &dyn Scope) -> Option<Type> {
-    let zone = scope.around().context.zone;
+fn day_type(ty: &DataType, zone: Zone) -> Option<Type> {
     match ty {
         DataType::Timestamp(None | Some(6), TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => Some(Type::TimestampTz(zone)),
         DataType::Timestamp(Some(9), TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => Some(Type::TimestampTzNs(zone)),
@@ -1284,6 +1283,11 @@ fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
 }
 
 fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
+    type_in(ty, scope.around().context.zone)
+}
+
+/// The type, in a session with this time zone.
+pub fn type_in(ty: &DataType, zone: Zone) -> Result<Type> {
     let decimal = |digits, scale| Type::Decimal { digits, scale };
     match ty {
         DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) | DataType::Int32 => Ok(Type::Int32),
@@ -1303,17 +1307,17 @@ fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
         DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => unsupported(format!("{ty}, because without a date, an offset doesn't say what the local time is elsewhere. There's `TIME` without one")),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
-        _ if let Some(day) = day_type(ty, scope) => Ok(day),
+        _ if let Some(day) = day_type(ty, zone) => Ok(day),
         DataType::Struct(fields, _) => {
             let field = |field: &ast::StructField| match (&field.field_name, &field.options) {
-                (Some(name), None) => Ok((name.value.clone(), sql_type(&field.field_type, scope)?)),
+                (Some(name), None) => Ok((name.value.clone(), type_in(&field.field_type, zone)?)),
                 _ => unsupported(format!("the type {ty}, because its fields need names")),
             };
             let fields = fields.iter().map(field).collect::<Result<Vec<_>>>()?;
             if fields.is_empty() { unsupported("a struct without any fields") } else { Ok(Type::with_fields(fields)) }
         }
-        DataType::Map(key, value, _) => Ok(Type::map(sql_type(key, scope)?, sql_type(value, scope)?)),
-        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => sql_type(of, scope).map(Type::list),
+        DataType::Map(key, value, _) => Ok(Type::map(type_in(key, zone)?, type_in(value, zone)?)),
+        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => type_in(of, zone).map(Type::list),
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),
             ExactNumberInfo::Precision(digits @ 1..=38) => Ok(decimal(digits as u8, 0)),

@@ -344,7 +344,6 @@ fn unsupported_as_of_joins() {
         ("ASOF JOIN b ON a.time > b.nz", "nanoseconds"),
         ("ASOF JOIN b ON a.j > b.j", "JSON"),
         ("ASOF RIGHT SEMI JOIN b ON a.t > b.t", "RIGHT SEMI"),
-        ("GLOBAL JOIN b ON a.t = b.t", "GLOBAL"),
     ] {
         let error = error(&format!("SELECT count(*) FROM a {join}"));
         assert!(error.contains(reason), "{join}: {error}");

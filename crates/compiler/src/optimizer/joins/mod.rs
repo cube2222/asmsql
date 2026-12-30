@@ -32,6 +32,7 @@
 //!   of the left one without a mark come after it. If only the best match of each row counts, it finds that instead (`best.rs`).
 
 mod best;
+mod between;
 mod by_row;
 mod equal;
 mod implied;

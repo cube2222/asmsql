@@ -19,8 +19,10 @@ mod csv;
 mod json;
 mod marks;
 mod objects;
+mod reading;
 mod sample;
 mod search;
+mod skipped;
 mod split;
 
 use crate::{
@@ -38,20 +40,20 @@ pub use batch::Buffers;
 use batch::{Batch, Finders};
 pub use compressed::{Pieces, Streams};
 use compressed::More;
-use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text, grouped};
+use compiler::{Converter, FileOptions, LINES_SLACK, NullsFn, PipelineColumn, ReadAs, Text, grouped};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
+use reading::Check;
 use sample::Density;
 use search::count;
 use split::{After, Before, Joined, Piece, STATES, Split, State};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     ops::{Deref, Range},
     path::Path,
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
 };
-use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
 
 /// How to read files with lines.
 #[derive(Clone)]
@@ -149,10 +151,10 @@ impl BrokenLine {
     pub(crate) async fn with_number(self) -> Error {
         if let Some(from) = self.from {
             let found = self.breaks_in_compressed(from).await;
-            return Error::File(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), breaks, at, &self.what)));
+            return Error::File(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
         }
         let breaks = self.breaks_before().await;
-        Error::File(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), breaks, self.at, &self.what)))
+        Error::File(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
     }
 
     /// The same for a compressed file, together with its place.
@@ -208,8 +210,9 @@ impl BrokenLine {
 }
 
 /// An error with the number of its line, given how many line breaks come before it. Like in editors, those within a value count as well.
-fn in_line(name: &str, breaks: usize, at: u64, what: impl fmt::Display) -> String {
-    format!("{name}, line {} (byte {at}): {what}", breaks + 1)
+/// `before` has the lines and bytes that come before all of that.
+fn in_line(name: &str, (lines, bytes): (usize, u64), breaks: usize, at: u64, what: impl fmt::Display) -> String {
+    format!("{name}, line {} (byte {}): {what}", lines + breaks + 1, bytes + at)
 }
 
 impl fmt::Display for BrokenLine {
@@ -217,7 +220,7 @@ impl fmt::Display for BrokenLine {
         if self.from.is_some_and(|from| from > 0) {
             return write!(f, "{}: {}", self.file.name(), self.what);
         }
-        write!(f, "{}, at byte {}: {}", self.file.name(), self.at, self.what)
+        write!(f, "{}, at byte {}: {}", self.file.name(), self.file.before().1 + self.at, self.what)
     }
 }
 
@@ -381,6 +384,11 @@ impl LineFile {
         Ok(LineFile { storage, size })
     }
 
+    /// The same file without its first lines.
+    pub async fn without_lines(self, lines: usize) -> Result<Self> {
+        skipped::without_lines(self, lines).await
+    }
+
     /// The same for a local file, but it may wait for the disk.
     pub fn open_local(path: &Path, buffer: &mut Vec<u8>) -> Result<Self> {
         let file = LocalFile::open(path)?;
@@ -409,6 +417,10 @@ pub struct LineTable {
     ratio: Option<f64>,
     /// Whether files with JSON don't have an object in each line, see `objects.rs`.
     are_apart: bool,
+    /// What the query makes of some columns, see [`Schema::read_as`].
+    read_as: BTreeMap<usize, ReadAs>,
+    /// If rows with a value that doesn't fit are left out: when that is, for each column.
+    checks: Option<Arc<[Option<Check>]>>,
 }
 
 /// A piece of a file.
@@ -455,31 +467,11 @@ impl LineTable {
         self.files.iter().map(|file| &*file.storage)
     }
 
-    /// Opens files while others are still being searched for. They are sorted by their names, or stay in the order in which
-    /// they were found.
-    pub(crate) async fn open(mut found: UnboundedReceiver<Arc<dyn Storage>>, by_name: bool, folders: Option<Folders>, format: LineFormat, options: &LineOptions, zone: Zone) -> Result<Self> {
-        let mut opening = JoinSet::new();
-        while let Some(file) = found.recv().await {
-            let number = opening.len();
-            opening.spawn(async move { LineFile::open(file).await.map(|file| (number, file)) });
-        }
-        let mut files = opening.join_all().await.into_iter().collect::<Result<Vec<_>>>()?;
-        if files.is_empty() {
-            return Err(Error::NoFiles);
-        }
-        if by_name {
-            files.sort_by_cached_key(|(_, file)| file.storage.name());
-        } else {
-            files.sort_unstable_by_key(|(number, _)| *number);
-        }
-        Self::of_files(files.into_iter().map(|(_, file)| file).collect(), folders, format, options, zone).await
-    }
-
-    /// The same with files that are open already. There has to be at least one.
-    pub(crate) async fn of_files(mut files: Vec<LineFile>, folders: Option<Folders>, format: LineFormat, options: &LineOptions, zone: Zone) -> Result<Self> {
+    /// With their rows in this order. There has to be at least one. `given` is what a query says about them.
+    pub(crate) async fn of_files(mut files: Vec<LineFile>, folders: Option<Folders>, format: LineFormat, options: &LineOptions, given: &FileOptions, zone: Zone) -> Result<Self> {
         let is_remote = files.iter().any(|file| file.storage.is_remote());
         let is_compressed = files.iter().any(|file| decompress::is_compressed(&file.storage.name()));
-        let mut sample = sample::read(&mut files, options.sample, is_compressed, format == LineFormat::Json).await?;
+        let mut sample = sample::read(&mut files, given.sample.unwrap_or(options.sample), is_compressed, format == LineFormat::Json).await?;
         let mut are_apart = sample.iter().any(|sample| sample.are_apart());
         let ratio = sample::ratio(&sample);
         let (format, columns, shortest): (Arc<dyn Format>, _, _) = match format {
@@ -488,12 +480,12 @@ impl LineTable {
                 if are_apart {
                     separate(&mut sample);
                 }
-                let made = match json::Json::new(&sample, are_apart, zone) {
+                let made = match json::Json::new(&sample, are_apart, given, zone) {
                     // Maybe only the first object has a line of its own.
                     Err(error) if !are_apart => {
                         separate(&mut sample);
                         are_apart = true;
-                        json::Json::new(&sample, true, zone).map_err(|_| error)
+                        json::Json::new(&sample, true, given, zone).map_err(|_| error)
                     }
                     made => made,
                 };
@@ -502,17 +494,20 @@ impl LineTable {
                 (Arc::new(json), columns, if are_apart { json::SHORTEST_LINE - 1 } else { json::SHORTEST_LINE })
             }
             LineFormat::Csv { delimiter } => {
-                let (csv, columns) = csv::Csv::new(&sample, files.len(), delimiter, zone)?;
+                let given = FileOptions { delimiter: given.delimiter.or(delimiter), ..given.clone() };
+                let (csv, columns) = csv::Csv::new(&sample, files.len(), &given, zone)?;
                 (Arc::new(csv), columns, csv::SHORTEST_LINE)
             }
         };
         let density = Density::new(&sample);
-        let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, ty)| (name, Column::any(ty, true))).unzip();
+        let checks = given.ignores_errors.then(|| columns.iter().map(|(name, reading)| reading.check(name, &given.nulls)).collect::<Result<_>>()).transpose()?;
+        let read_as = columns.iter().enumerate().filter_map(|(number, (_, reading))| Some((number, reading.read_as.clone()?))).collect();
+        let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, reading)| (name, Column::any(reading.stored, true))).unzip();
         let file_columns = FileColumns::new(names.len(), names.iter().map(|name| &name[..]), &[], folders, &names_of(&files));
         let facts = facts_of(&files, columns.into_iter().chain(file_columns.facts()), density, ratio, shortest);
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { first: files[0].name().into(), files, format, names, file_columns, facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart })
+        Ok(LineTable { first: files[0].name().into(), files, format, names, file_columns, facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart, read_as, checks })
     }
 
     /// A table with other files that are probably like these. They can also have other folders.
@@ -524,7 +519,7 @@ impl LineTable {
         };
         let columns = self.facts.columns[..self.names.len()].iter().copied().chain(file_columns.facts());
         let facts = facts_of(&files, columns, self.density, self.ratio, self.shortest);
-        LineTable { file_columns, files, first: self.first.clone(), format: self.format.clone(), names: self.names.clone(), facts, ..*self }
+        LineTable { file_columns, files, first: self.first.clone(), format: self.format.clone(), names: self.names.clone(), facts, read_as: self.read_as.clone(), checks: self.checks.clone(), ..*self }
     }
 
     pub(crate) fn line_files(&self) -> impl Iterator<Item = &LineFile> {
@@ -569,7 +564,7 @@ impl LineTable {
     }
 
     pub fn schema(&self) -> Schema {
-        Schema { folders: self.file_columns.folders(), hidden: self.file_columns.hidden(), numbers_rows: true, ..Schema::new(&self.names, self.facts()) }
+        Schema { folders: self.file_columns.folders(), hidden: self.file_columns.hidden(), numbers_rows: true, read_as: self.read_as.clone(), ..Schema::new(&self.names, self.facts()) }
     }
 
     pub(crate) fn facts(&self) -> Facts {
@@ -580,7 +575,7 @@ impl LineTable {
     pub(crate) async fn sample(&self) -> Result<LineTable> {
         let files = sample::lines(&self.files, self.density, &self.format, self.ratio.is_some(), self.are_apart).await?;
         let file_columns = self.file_columns.of_files(&names_of(&files));
-        Ok(LineTable { files, first: self.first.clone(), format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, shortest: self.shortest, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart })
+        Ok(LineTable { files, first: self.first.clone(), format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, shortest: self.shortest, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart, read_as: BTreeMap::new(), checks: self.checks.clone() })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.

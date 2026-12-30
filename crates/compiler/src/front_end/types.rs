@@ -591,7 +591,7 @@ fn cast_if_possible(value: Expr, ty: Type) -> Result<Expr> {
 }
 
 /// What a value stands for, where numbers can have any size.
-fn text_of_json(value: Expr) -> Expr {
+pub fn text_of_json(value: Expr) -> Expr {
     Expr::json(JsonFunction { path: [].into(), form: Form::Text }, value)
 }
 

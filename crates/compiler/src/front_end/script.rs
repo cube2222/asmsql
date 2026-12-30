@@ -9,7 +9,7 @@
 
 use super::{
     copy::{self, CopyTo},
-    depth, random,
+    depth, file_names, random,
     statement::{Statement, TableNames, parsed, tokenized, with_syntax},
     unsupported,
 };
@@ -65,6 +65,10 @@ fn has_filters(tokens: &[TokenWithSpan]) -> bool {
 
 /// Everything in a script that something has to run for. The time zone is the one of the session.
 pub fn commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
+    parsed_commands(sql, zone).map_err(|error| if let Error::Syntax(_) = error { file_names::without_quotes(sql).unwrap_or(error) } else { error })
+}
+
+fn parsed_commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
     let tokens = tokenized(sql)?;
     let statements: Vec<&[TokenWithSpan]> = tokens.split(|token| token.token == Token::SemiColon).collect();
     let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);

@@ -101,10 +101,10 @@ pub fn lines(with_empty: bool) -> csv::LinesFn {
     unsafe { KERNELS[with_empty as usize].get_or_init(|| compile(|| csv::lines(with_empty))).function() }
 }
 
-/// The kernel that finds the nulls among the values that couldn't be converted, given how many bytes each one takes.
-pub fn nulls(width: usize) -> NullsFn {
-    static KERNELS: Shared<usize> = Shared::new();
-    unsafe { KERNELS.get(width, csv::nulls) }
+/// The kernel that finds the nulls among the values that couldn't be converted, given how many bytes each one takes, and what quotes are.
+pub fn nulls(width: usize, quote: Option<u8>) -> NullsFn {
+    static KERNELS: Shared<(usize, Option<u8>)> = Shared::new();
+    unsafe { KERNELS.get((width, quote), csv::nulls) }
 }
 
 /// The same for JSON.

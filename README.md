@@ -49,7 +49,7 @@ While the project tries to avoid benchmaxxing, and there's many heavily optimize
 
 ```
 ~> asmsql "SELECT year(o_orderdate) AS year, count(*) AS orders, median(o_totalprice) AS median_price
-FROM 'orders.parquet'
+FROM orders.parquet
 WHERE o_orderpriority = '1-URGENT'
 GROUP BY ALL ORDER BY year LIMIT 5"
 year	orders	median_price
@@ -65,9 +65,9 @@ Queries are planned further while they run, so `EXPLAIN ANALYZE` first shows the
 ```
 ~> asmsql "EXPLAIN ANALYZE
 SELECT n_name AS nation, count(*) AS orders, sum(o_totalprice) AS total
-FROM 'orders.parquet'
-JOIN 'customer.parquet' ON o_custkey = c_custkey
-JOIN 'nation.parquet' ON c_nationkey = n_nationkey
+FROM orders.parquet
+JOIN customer.parquet ON o_custkey = c_custkey
+JOIN nation.parquet ON c_nationkey = n_nationkey
 WHERE o_orderdate >= DATE '1998-01-01' AND c_mktsegment = 'BUILDING'
 GROUP BY nation ORDER BY total DESC LIMIT 5"
 plan

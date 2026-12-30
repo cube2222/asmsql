@@ -638,7 +638,7 @@ impl ParquetTable {
 
     pub fn schema(&self) -> Schema {
         let (names, composite) = (self.names.clone(), self.composite.clone());
-        Schema { facts: self.facts(), names, composite, folders: self.file_columns.folders(), unsupported: self.unsupported.clone(), hidden: self.file_columns.hidden(), numbers_rows: true }
+        Schema { facts: self.facts(), names, composite, folders: self.file_columns.folders(), unsupported: self.unsupported.clone(), hidden: self.file_columns.hidden(), numbers_rows: true, read_as: BTreeMap::new() }
     }
 
     pub(crate) fn facts(&self) -> Facts {

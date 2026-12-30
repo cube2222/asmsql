@@ -36,7 +36,7 @@ use std::{
     time::Duration,
 };
 use crossbeam_channel::Sender;
-use futures_util::{StreamExt, future::try_join_all, stream::{self, poll_fn}};
+use futures_util::{StreamExt, stream::{self, poll_fn}};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
@@ -184,6 +184,7 @@ enum Chunk {
 
 /// Finds and opens the files after the first ones.
 struct Incoming<'a> {
+    engine: &'a Engine,
     table: &'a GrowingTable,
     /// The names of those that are a part of the first table.
     first: BTreeSet<String>,
@@ -236,7 +237,7 @@ impl Incoming<'_> {
             if let FileFormat::Lines(_) = self.table.files.format {
                 if !self.waiting.is_empty() {
                     let count = self.waiting.len().min(self.at_once);
-                    let files = try_join_all(self.waiting.drain(..count).map(File::open_lines)).await?;
+                    let files = self.table.files.open_lines(self.engine, self.waiting.drain(..count).collect()).await?;
                     self.at_once = self.at_once.saturating_mul(GROWTH);
                     state.look_ahead();
                     return Ok(Some(Opened::Lines(files)));
@@ -353,7 +354,7 @@ impl Engine {
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
         let first = table.first.names_of_files().into_iter().collect();
         let at_once = if scan.can_end_early { table.first.count_files() } else { usize::MAX };
-        let mut incoming = Incoming { table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, opener: Opener::new(usize::MAX) };
+        let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, opener: Opener::new(usize::MAX) };
         let given = &AtomicUsize::new(0);
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), Morsel(number, morsel), helpers: &Helpers| {
             let chunk = chunks.lock().unwrap()[&number].clone();

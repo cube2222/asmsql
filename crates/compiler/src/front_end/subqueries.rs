@@ -1258,16 +1258,6 @@ impl<'a> Context<'a> {
         Ok(used.into_iter().map(|used| used.name).collect())
     }
 
-    /// Adds a query for those of some values for which all of these conditions are true.
-    pub fn passing(&self, values: &Values, conditions: &[&ast::Expr], named: &[recursion::Named]) -> Result<usize> {
-        let (level, outer) = values.rows();
-        let mut scope = NoColumns(Around { context: self, named, outer: Some(&outer), level: Some(&level), filters: &[] });
-        for condition in conditions {
-            level.filter(passes(condition, &mut scope)?);
-        }
-        Ok(self.add(Query::of_all(level.plan(self), &values.types)))
-    }
-
     pub fn is_looking(&self) -> bool {
         self.state.borrow().is_looking
     }

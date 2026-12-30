@@ -407,25 +407,35 @@ CPU time in ms for 600,000 rows with 1.8 million items, without reading the colu
 | Is there any with `@.sku == "sku-7"`? | 266 | 630 | 28 |
 | One field of an object, `$.n > 990` | 60 | 237 | 12 |
 
-- **What was slow:** the simple version makes a vector with all values of each item, and turns numbers into floats with the standard library.
+- **The simple version makes a vector** with all values of each item, and turns numbers into floats with the standard library. That's probably what took so long, but nobody has profiled it.
 - **`json_path_exists` and `@?` stop at the first item that matches,** and don't make a list anymore.
 - **Still in plain Rust:** `like_regex`, because each regular expression is a kernel for whole texts, comparing two paths with each other, `$` in a condition about items, `..`, more than one condition in a path, and any text where an array stands for its values.
 
-**In plain Rust so far,** one row after the other: functions that change values, such as `jsonb_set`, `||` and `json_merge_patch`. (`text/json/change.rs`)
+**Changing values is copying.** For `jsonb_set`, `-`, `#-`, `||`, `json_merge_patch` and others, a kernel only looks for the places where something changes, and notes which pieces of the texts make up the result. (`text/json/splice.rs`) Then all pieces are copied without the spaces between values, 64 bytes at a time. (`text/json/pieces.rs`)
 
-CPU time in ms for whole queries over the events, and in brackets, how much of that is only for reading the values:
+CPU time in ms for 600,000 objects with 100 bytes each, or as many arrays of items where it says so, without reading the column:
 
-| | DuckDB | Ours |
-|---|---|---|
-| `jsonb_set` of a number in an object | 863 (827) | 252 (76) |
-| Without a key | 814 (827) | 226 (76) |
-| `json_merge_patch` with a new key | 875 (827) | 420 (76) |
-| `json_strip_nulls` of all items | 974 (831) | 585 (95) |
-| Events with an item, `? (@.price > 90)` | 860 | **1,094** (134) |
+| | DuckDB | Plain Rust | Kernel |
+|---|---|---|---|
+| `jsonb_set` of a number | 158 | 361 | 45 |
+| `jsonb_set` in a nested object | 167 | 408 | 58 |
+| `jsonb_set` with a new key | 163 | 401 | 56 |
+| `o - 'key'` | 128 | 331 | 58 |
+| `o #- '{address,zip}'` | 131 | 400 | 54 |
+| `o \|\| p` with another column | 219 | 471 | 79 |
+| `json_merge_patch` with a constant | 207 | 536 | 54 |
+| `json_merge_patch` with another column | 222 | 584 | 80 |
+| `json_strip_nulls` | 151 | 402 | 19 |
+| `json_strip_nulls` of all items | 198 | 481 | 23 |
+| `json_pretty` | 98 | 410 | - |
 
-So the queries are faster because we read the file faster, but the functions themselves are slower than DuckDB's: 0.3 to 1 µs for each value, and 1.9 µs for the items of an event in a condition. Most of that is probably asking for memory, which isn't measured.
+- **Paths and keys are read from each row,** also if they are constants. That takes a few instructions more than keys in the code, but there's a single kernel for all of them. It's never compiled again, and works for paths from a column as well.
+- **Where two pieces meet,** a comma may be missing or left over. The code that puts them together takes care of that. So whoever looks for the pieces doesn't have to know if a value is the first or the last one.
+- **Spaces are rare in JSON from programs, but not in all of it.** If a block has none outside of strings, it's copied as it is. Otherwise, a table with 256 entries closes the gaps for 8 bytes at a time, without a branch.
+- **Rare cases stay in plain Rust:** keys that have to be escaped, are longer than 60 bytes or come twice, new objects and arrays around a new value, as in `json_set(j, '$.a.b.c', 1)` without `a`, and objects within the second argument of `json_merge_patch`. A nested patch needs the same again on each level.
+- **`json_pretty` has no kernel.** How long its result gets depends on how deep everything is nested, so it would need a second pass only to reserve memory. And it's for people, who look at a few values.
 
-A kernel could note where the changed part starts and ends, as `find.rs` does already, and then copy the three pieces. That's most of the work for `jsonb_set`, `-` and `#-` with a constant path.
+**For `VARCHAR` columns, checking whether they are JSON takes longer than most functions.** `json_array_length` takes 99 ms for a `VARCHAR`, and 20 for the same values as `JSON`, where that's known already. DuckDB takes 76 ms for the first one. The check goes from one value to the next, about 1 ns for each byte. With masks for 64 bytes, as in the kernels for lines of a file, it could be a lot faster. But those only find what matters for reading a line, and not each number or word that's wrong.
 
 ## Faster builds
 

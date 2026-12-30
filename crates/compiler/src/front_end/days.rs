@@ -118,7 +118,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             if name.ends_with("diff") { boundaries_between(&part, start, end) } else { units_between(&part, start, end) }
         }
         ("date_add", [value, interval]) => match (day(expr, value, scope)?, intervals::timed(interval, scope)?) {
-            (value, Timed::Interval(interval)) => Ok(moved(value, interval)),
+            (value, Timed::Interval(interval)) => added(value, interval),
             // `date_add(day, 5)`
             (day, Timed::Value(days)) => types::arithmetic(Arithmetic::Add, day, days),
         },
@@ -438,6 +438,20 @@ fn day_in_month(date: Expr, month: Expr) -> Expr {
         Some((same, last)) => long(same.min(last)),
         None => Expr::extreme(false, same, last),
     }
+}
+
+/// The same as [`moved`] for a query that calculates it. In all other engines, a date plus an interval is a timestamp, so that's an error if there's no timestamp for the
+/// result. For short intervals, nobody needs that check.
+pub fn added(value: Expr, later: Interval) -> Result<Expr> {
+    let is_short = later.known().is_some_and(|known| known.months.abs() <= 12_000 && known.days.abs() <= 400_000);
+    let moved = moved(value, later);
+    if moved.ty != Type::Date || is_short || types::is_null(&moved) {
+        return Ok(moved);
+    }
+    let last = (Type::Timestamp.limits().max / DAY) as i128;
+    let day = types::converted(moved.clone(), Type::Int64);
+    let is_beyond = types::against(Comparison::Gt, day.clone(), last, 0)?.or(types::against(Comparison::Lt, day, -last, 0)?);
+    types::unless(is_beyond, "a date plus an interval is out of range for timestamps", moved)
 }
 
 /// A date or timestamp plus an interval. A date stays one, unless the interval has a time. Only the result has to be in range, and not

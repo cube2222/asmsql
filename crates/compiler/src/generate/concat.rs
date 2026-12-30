@@ -204,7 +204,7 @@ impl<'a> TextWriter<'a> {
             Type::Timestamp => self.timestamp(number, 6),
             Type::TimestampNs => self.timestamp(number, 9),
             Type::Interval(IntervalKind::Time) => self.hours(number),
-            Type::Interval(kind) if kind != IntervalKind::Parts => self.interval(number),
+            Type::Interval(kind) if !kind.has_parts() => self.interval(number),
             Type::Time => self.time_of_day(number, 6),
             Type::TimeNs => self.time_of_day(number, 9),
             Type::TimestampTz(_) | Type::TimestampTzNs(_) => unreachable!("they are put together from a local time and its offset"),

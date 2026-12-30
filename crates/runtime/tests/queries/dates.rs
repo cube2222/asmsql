@@ -464,7 +464,7 @@ fn what_is_an_error() {
         let result = run(sql);
         assert!(matches!(&result, Err(Error::Compiler(compiler::Error::NoResult(error))) if error.contains("the format `")), "{sql}: {result:?}");
     }
-    for sql in ["INTERVAL '1 day' / 0", "INTERVAL '100000000 months'", "INTERVAL '3000000000 days'"] {
+    for sql in ["INTERVAL '1 day' / 0", "INTERVAL '3000000000 months'", "INTERVAL '3000000000 days'"] {
         assert!(matches!(run(sql), Err(Error::Compiler(compiler::Error::NoResult(_)))), "{sql}");
     }
     assert!(matches!(run("'1 dya'::INTERVAL"), Err(Error::Compiler(compiler::Error::NotConverted(_)))));

@@ -197,7 +197,7 @@ pub enum TextFunction {
     /// As a part of a [path](path), with escapes.
     PathPart,
     /// An interval with [all of its parts](intervals), as it's printed.
-    IntervalText,
+    IntervalText { is_large: bool },
     /// The last character comes first.
     Reverse,
     /// A number, which has the right digits after the point already, in a format of `to_char`.
@@ -216,14 +216,16 @@ pub enum TextFunction {
     /// Whether it matches a regular expression, or a string that's made from the matches.
     Regex(Arc<Regex>),
     /// The months or days of a stored interval, see [`intervals`].
-    IntervalPart(IntervalPart),
+    IntervalPart { part: IntervalPart, is_large: bool },
+    /// What [large ones](IntervalKind::Large) are compared by.
+    IntervalLength,
     /// The value that it stands for. This gives two numbers, like a string: the second one isn't 0 if it doesn't stand for one. If
     /// `explains`, that's the address of an error. See [`Expr::parsed`](crate::Expr::parsed).
     Parse { ty: Type, explains: bool },
     /// The same for a decimal with [128 bits](crate::large), which is an empty text if there's none.
     LargeDecimal { digits: u8, scale: u8 },
     /// The [stored](intervals) interval that it stands for. If there's none, the result is an [error](error_at) that's longer than any interval, or an empty text without `explains`.
-    ReadInterval { explains: bool },
+    ReadInterval { explains: bool, can_be_cut: bool },
     /// The same for a date or a timestamp in a format.
     ParseMoment { format: Arc<MomentFormat>, explains: bool },
     /// A value in JSON. If there's none, the second number of the result is [`json::MISSING`]. See [`Expr::json`](crate::Expr::json).
@@ -263,7 +265,7 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
             TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
             TextFunction::LargeDecimal { digits, scale } => unsafe { large::parse::parse_unusual(some, *digits, *scale, to.cast(), work) },
-            TextFunction::ReadInterval { explains } => read_intervals::read_unusual(some, *explains, to.cast(), work),
+            TextFunction::ReadInterval { explains, can_be_cut } => read_intervals::read_unusual(some, *explains, *can_be_cut, to.cast(), work),
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
             TextFunction::JsonContains(contains) => some.iter().enumerate().for_each(|(i, text)| unsafe { to.cast::<i32>().add(i).write_unaligned(contains.apply(text.bytes()) as i32) }),
             TextFunction::JsonRecord(record) => json::find_unusual(&record.functions, some, to, work),
@@ -303,8 +305,8 @@ impl TextFunction {
             TextFunction::List(function) => function.ty(),
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) | TextFunction::IsEncoded(_) => Type::Boolean,
             TextFunction::Hash | TextFunction::CodePoint => Type::Int32,
-            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart(_) => Type::Int64,
-            TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } => Type::Text,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart { .. } => Type::Int64,
+            TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } | TextFunction::IntervalLength => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             TextFunction::LargeDecimal { digits, scale } => Type::LargeDecimal { digits: *digits, scale: *scale },
             TextFunction::ReadInterval { .. } => Type::Interval(IntervalKind::Parts),
@@ -322,7 +324,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText | TextFunction::JsonString | TextFunction::Reverse | TextFunction::FormatNumber(_) | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. })
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText { .. } | TextFunction::JsonString | TextFunction::Reverse | TextFunction::FormatNumber(_) | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. })
     }
 
     /// How the results are stored.
@@ -342,7 +344,7 @@ impl TextFunction {
             TextFunction::Length | TextFunction::Characters | TextFunction::Position(_) => Bounds::new(0, i32::MAX as i64),
             TextFunction::CodePoint => Bounds::new(0, 0x1f_ffff),
             TextFunction::Prefix(64) => Bounds::ANY,
-            TextFunction::IntervalPart(_) => Type::Int32.limits(),
+            TextFunction::IntervalPart { part: IntervalPart::Months | IntervalPart::Days, .. } => Type::Int32.limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
             TextFunction::Number(numbers) => numbers.bounds(),
             TextFunction::List(function) => function.bounds(),
@@ -371,7 +373,7 @@ impl TextFunction {
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
             TextFunction::Number(numbers) => numbers.of(text),
             TextFunction::Regex(regex) => regex.apply(text),
-            TextFunction::IntervalPart(part) => intervals::simple_part(*part, text),
+            TextFunction::IntervalPart { part, .. } => intervals::simple_part(*part, text),
             TextFunction::List(function) => function.apply(text),
             TextFunction::Parse { ty, .. } => parse_text(text, *ty).unwrap_or(0),
             TextFunction::ParseMoment { format, .. } => format.read(text).unwrap_or(0),
@@ -392,7 +394,8 @@ impl TextFunction {
             TextFunction::JsonString => json::string::simple(text),
             TextFunction::Csv(field) => field.apply(text),
             TextFunction::PathPart => path::simple(text),
-            TextFunction::IntervalText => intervals::simple_text(text),
+            TextFunction::IntervalText { .. } => intervals::simple_text(text),
+            TextFunction::IntervalLength => intervals::simple_length(text),
             TextFunction::Reverse => reverse::simple(text),
             TextFunction::FormatNumber(format) => format.apply(text),
             TextFunction::Digest(kind) => kind.simple(text),
@@ -404,7 +407,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.apply_text(text),
             TextFunction::List(function) => function.apply_text(text),
             TextFunction::LargeDecimal { digits, scale } => large::parse::parsed(text, *digits, *scale).map_or(vec![], large::to_bytes),
-            TextFunction::ReadInterval { explains } => read_intervals::simple(text, *explains),
+            TextFunction::ReadInterval { explains, can_be_cut } => read_intervals::simple(text, *explains, *can_be_cut),
             // It stays as it is, and the second number says whether it's valid.
             TextFunction::Parse { ty: Type::Json, .. } => text.to_vec(),
             TextFunction::Json(_) => unreachable!("there may be no result"),
@@ -440,7 +443,7 @@ impl TextFunction {
             TextFunction::Parse { ty, .. } => return parse::kernel(*ty),
             TextFunction::ParseMoment { format, .. } => return format.kernel(),
             TextFunction::LargeDecimal { digits, scale } => return large::parse::kernel(*digits, *scale),
-            TextFunction::ReadInterval { explains } => return read_intervals::kernel(*explains),
+            TextFunction::ReadInterval { explains, .. } => return read_intervals::kernel(*explains),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
             TextFunction::JsonContains(contains) => return contains.kernel(),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
@@ -505,7 +508,7 @@ impl TextFunction {
             TextFunction::Capitalize => Case::Upper.work_size(lens),
             TextFunction::Replace(replace) => WorkSize { strings: lens.map(|len| replace.longest(len)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Quote | TextFunction::Csv(_) => WorkSize { strings: lens.map(quote::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
-            TextFunction::IntervalText => intervals::text_size(lens.count()),
+            TextFunction::IntervalText { .. } => intervals::text_size(lens.count()),
             TextFunction::PathPart => WorkSize { strings: lens.map(path::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::JsonString => WorkSize { strings: lens.map(json::string::longest).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Reverse => reverse::work_size(lens),
@@ -519,7 +522,7 @@ impl TextFunction {
             TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains, parse::AROUND),
             TextFunction::ParseMoment { format, explains } => parse::work_size(lens, *explains, format.around()),
             TextFunction::LargeDecimal { .. } => WorkSize { strings: lens.count() * large::LONGEST + NEW_TEXT_SLACK, ..WorkSize::default() },
-            TextFunction::ReadInterval { explains } => read_intervals::work_size(lens, *explains),
+            TextFunction::ReadInterval { .. } => read_intervals::work_size(lens),
             TextFunction::Json(function) => function.work_size(lens),
             TextFunction::JsonRecord(record) => record.work_size(lens),
             TextFunction::List(function) => function.work_size(lens),
@@ -544,7 +547,7 @@ impl TextFunction {
             TextFunction::LongHash => hash::emit_long_text(f, first, rest),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Number(numbers) => numbers.emit(f, text),
-            TextFunction::IntervalPart(part) => intervals::part(f, *part, text),
+            TextFunction::IntervalPart { part, is_large } => intervals::part(f, *part, *is_large, text),
             TextFunction::Position(needle) => find::position(f, &Needle::Constant(needle.clone()), text),
             TextFunction::List(function) => function.emit(f, text),
             _ => unreachable!("the result is a string, or it has a kernel of its own"),
@@ -557,6 +560,7 @@ impl TextFunction {
             TextFunction::Substring(substring) => substring.emit(f, text),
             TextFunction::Trim(trim) => trim.emit(f, text),
             TextFunction::Split { delimiter, number } => find::split(f, &Needle::Constant(delimiter.clone()), text, PartNumber::Constant(*number)),
+            TextFunction::IntervalLength => intervals::length_of_large(f, text),
             TextFunction::JsonEntry(number) => {
                 let record = address(f, text.rest);
                 let (first, rest) = f.ldp_x(record, number * size_of::<Text>());
@@ -575,7 +579,7 @@ impl TextFunction {
             TextFunction::Quote => quote::emit(f, text, strings),
             TextFunction::Csv(field) => field.emit(f, text, strings),
             TextFunction::PathPart => path::emit(f, text, strings),
-            TextFunction::IntervalText => intervals::print(f, text, strings),
+            TextFunction::IntervalText { is_large } => intervals::print(f, *is_large, text, strings),
             TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
             TextFunction::FormatNumber(format) => format.emit(f, text, strings),
@@ -626,7 +630,7 @@ impl TextFunction {
             TextFunction::Replace(replace) => replace.memory().to_vec(),
             TextFunction::Pad(pad) => pad.memory(),
             TextFunction::Translate(translate) => translate.memory(),
-            TextFunction::IntervalText => crate::generate::constants(),
+            TextFunction::IntervalText { .. } => crate::generate::constants(),
             TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::LargeDecimal { .. } => large::parse::memory(),
@@ -953,7 +957,8 @@ impl fmt::Debug for TextFunction {
             TextFunction::LongHash => write!(f, "LongHash"),
             TextFunction::Prefix(bits) => write!(f, "Prefix({bits})"),
             TextFunction::Number(numbers) => write!(f, "Number({numbers:?})"),
-            TextFunction::IntervalPart(part) => write!(f, "{part:?}"),
+            TextFunction::IntervalPart { part, is_large } => write!(f, "{}{part:?}", if *is_large { "Large" } else { "" }),
+            TextFunction::IntervalLength => write!(f, "IntervalLength"),
             TextFunction::Substring(substring) => write!(f, "{substring:?}"),
             TextFunction::Trim(trim) => write!(f, "{trim:?}"),
             TextFunction::Split { delimiter, number } => write!(f, "Split({delimiter:?}, {number})"),
@@ -965,7 +970,7 @@ impl fmt::Debug for TextFunction {
             TextFunction::JsonString => write!(f, "JsonString"),
             TextFunction::Csv(field) => write!(f, "{field:?}"),
             TextFunction::PathPart => write!(f, "PathPart"),
-            TextFunction::IntervalText => write!(f, "IntervalText"),
+            TextFunction::IntervalText { is_large } => write!(f, "{}IntervalText", if *is_large { "Large" } else { "" }),
             TextFunction::Reverse => write!(f, "Reverse"),
             TextFunction::FormatNumber(format) => write!(f, "{format:?}"),
             TextFunction::Digest(kind) => write!(f, "{kind:?}"),

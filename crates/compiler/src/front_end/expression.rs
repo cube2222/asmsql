@@ -1106,7 +1106,7 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
     if known.ty == Type::Json {
         return json::one_of(known, list, scope);
     }
-    if known.is_composite() {
+    if known.is_composite() || known.ty == intervals::LARGE {
         let same = list.iter().map(|other| comparison(value, Comparison::Eq, other, scope)).collect::<Result<Vec<Expr>>>()?;
         return Ok(same.into_iter().reduce(types::or).expect("the list isn't empty"));
     }
@@ -1299,7 +1299,9 @@ fn day_next_to(text: &ast::Value, ty: Type) -> Result<Expr> {
 }
 
 fn sql_type(ty: &DataType, scope: &dyn Scope) -> Result<Type> {
-    type_in(ty, scope.around().context.zone)
+    let context = scope.around().context;
+    let ty = type_in(ty, context.zone)?;
+    Ok(if ty == intervals::PARTS { context.type_of_intervals() } else { ty })
 }
 
 /// The type, in a session with this time zone.
@@ -1389,7 +1391,7 @@ enum ResultOf {
     /// It's a float, but stands for a value of this type.
     AverageOf(Type),
     /// The parts are the sums of the months, days and microseconds of an interval, and maybe how many there were.
-    Interval { is_average: bool },
+    Interval { is_average: bool, is_large: bool },
     /// The parts are the sum of the numbers that are stored for a `UBIGINT`, and how many there were.
     Stored { is_average: bool },
     Quantiles(Quantiles),
@@ -1447,8 +1449,8 @@ impl Aggregates {
         if let ResultOf::Quantiles(quantiles) = &self.result {
             return quantiles.value(columns);
         }
-        if let ResultOf::Interval { is_average } = self.result {
-            return intervals::of_sums(columns, is_average);
+        if let ResultOf::Interval { is_average, is_large } = self.result {
+            return intervals::of_sums(columns, is_average, is_large);
         }
         if let ResultOf::Struct(parts) = self.result {
             return parts.value(&mut columns);
@@ -1594,7 +1596,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let precision = if name == summary::ROUGH_COUNT { Precision::Rough } else { Precision::Approximate };
             return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: intervals::sortable(value.remove(0)), precision }]));
         }
-        "sum" | "avg" if let Ok(value) = &value && value.ty == intervals::PARTS => {
+        "sum" | "avg" if let Ok(value) = &value && intervals::has_parts(value.ty) => {
             if is_distinct {
                 return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
             }
@@ -1602,7 +1604,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let is_average = name == "avg";
             let count = is_average.then(|| Aggregate::Count(parts.micros.clone()));
             let sums = [parts.months, parts.days, parts.micros].map(Aggregate::Sum);
-            return Ok(Aggregates::with(sums.into_iter().chain(count).collect(), ResultOf::Interval { is_average }));
+            return Ok(Aggregates::with(sums.into_iter().chain(count).collect(), ResultOf::Interval { is_average, is_large: value.ty == intervals::LARGE }));
         }
         "product" => of_numbers(&|of| Aggregate::Product(if of.ty.is_float() { of } else { of.convert(Type::Float64) }), value?, &[])?,
         "bit_and" | "bit_or" | "bit_xor" => {
@@ -1728,7 +1730,7 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     let value = if has_json { making_json::value(value, scope)? } else { exact(value, scope)? };
     let ty = value.ty;
     let mut value = value.without_small();
-    if is_distinct && value.ty == intervals::PARTS {
+    if is_distinct && intervals::has_parts(value.ty) {
         return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
     }
     if joins == Joins::Values {

@@ -15,7 +15,7 @@ pub fn write_value(f: &mut dyn Write, number: i64, ty: Type) -> fmt::Result {
         Type::TimestampNs => write_timestamp(f, number, 9),
         Type::TimestampTz(_) | Type::TimestampTzNs(_) => write_moment(f, number, ty),
         Type::Small(small) => write_value(f, number, small.stored()),
-        Type::Interval(IntervalKind::Parts) => panic!("it has two numbers, like text"),
+        Type::Interval(kind) if kind.has_parts() => panic!("it has two numbers, like text"),
         Type::Interval(kind) => write_interval(f, parts_of_interval(number, kind)),
         Type::Time => write_time(f, number, 6),
         Type::TimeNs => write_time(f, number, 9),
@@ -84,7 +84,7 @@ pub fn longest(ty: Type) -> usize {
         Type::TimestampTz(_) => 43,
         Type::TimestampTzNs(_) => 46,
         // Up to 16 digits for the days, of which real ones have 9, a sign before the days and the time, and `days` in between.
-        Type::Interval(IntervalKind::Parts) => panic!("it has several parts"),
+        Type::Interval(kind) if kind.has_parts() => panic!("it has several parts"),
         Type::Interval(_) => 39,
         // Up to 17 digits, or an exponent.
         Type::Float32 | Type::Float64 => 25,

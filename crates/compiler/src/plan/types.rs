@@ -167,6 +167,15 @@ pub enum IntervalKind {
     Time,
     /// Months, days and time, which is stored [like a text](crate::intervals): `INTERVAL '1 month'`, or `1 day -02:00:00`.
     Parts,
+    /// The same if the length may not fit in 64 bits. Only queries that have intervals above 292,000 years [use it](crate::intervals).
+    Large,
+}
+
+impl IntervalKind {
+    /// Whether months, days and time are stored on their own.
+    pub fn has_parts(self) -> bool {
+        matches!(self, IntervalKind::Parts | IntervalKind::Large)
+    }
 }
 
 /// Types that are a part of others. There are only a few different ones, even if a process runs for a long time.
@@ -187,7 +196,7 @@ impl Type {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
             Type::Int64 | Type::UInt64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
-            Type::Interval(kind) if kind != IntervalKind::Parts => ColumnType::Int64,
+            Type::Interval(kind) if !kind.has_parts() => ColumnType::Int64,
             Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
             Type::Small(_) => unreachable!("another type stands for it"),
             Type::Struct(_) | Type::Map(_) => unreachable!("a struct is several values, and so is a map"),

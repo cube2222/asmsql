@@ -275,6 +275,9 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 |---|---|---|---|---|
 | `DATE + INTERVAL '1' MONTH` | Timestamp | Timestamp | Date | Date |
 | `DATE + INTERVAL '5' HOUR` | Timestamp | Timestamp | Date, without the time | Timestamp |
+| `DATE '2024-01-01' + INTERVAL '300000 years'` | Error | Error | Error | Error |
+| The last `DATE` | 5874897-12-31 | 5881580-07-10 | 262142-12-31 | 5881580-07-10 |
+| The last `TIMESTAMP` | 294276-12-31 | 294247-01-10 | 2262-04-11, because it has nanoseconds | 294247-01-10 |
 | `CAST(15901 AS DATE)`, a date plus a `BIGINT` | Error | Error | Works | Works |
 | `'2024-01-31 10:00:00+02:00'::TIMESTAMP` | 10:00 | 10:00 | **08:00, in UTC** | 10:00 |
 | `'2024-01-31 24:00:00'` | Works | Works | Error | Error |
@@ -286,7 +289,7 @@ We follow RE2, as DuckDB does, with two exceptions: letters are about Unicode, a
 | Nanoseconds cast to `DATE` or `TIMESTAMP` | - | Closest | Towards zero | Rounded down |
 
 - **`(a, b) OVERLAPS (c, d)`** is as in PostgreSQL, and the two others don't have it. The ends aren't a part of the periods, `b` can also be an interval, and `a` can be later than `b`.
-- **A date plus months stays a date,** because nothing in the result needs a time of day.
+- **A date plus months stays a date,** because nothing in the result needs a time of day. But if there's no timestamp for the result, it's an error, as in the others, where it is one. For intervals of up to 1,000 years, that isn't checked.
 - **Nanoseconds are kept,** because cutting them changes groups and comparisons. DuckDB's date functions round to microseconds first, so `date_trunc` of the last nanosecond of 1969 returns 1970 there. The old Parquet format with 96 bits stays in microseconds, as in DuckDB.
 - **Casts round down,** because the last moment of a day still belongs to that day.
 
@@ -376,7 +379,8 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `sum` of intervals | Works | Error | Works | Works |
 | The same of two differences of timestamps, 20 and 34 hours | `1 day 30:00:00` | Error | `PT194400S` | `2 days 06:00:00` |
 | `t + (u - t)` where clocks change in between | **An hour off** | `u` | `u` | `u` |
-| `INTERVAL '100000000 months'` | Works | Works | Works | Error |
+| `INTERVAL '178956970 years'` | Works | Works | Works | Works |
+| `INTERVAL '178956971 years'`, or 2^31 months or days | Error | Error | Error | Error |
 | `INTERVAL '1 day' * 2.5` | Works | Works | Error | Works |
 | `'1h30m'::INTERVAL` | Works | Works | Error | Works |
 | `'P1DT12H'`, `'3 10:20:30'` and `'1 day, 2:03:04'` as intervals | Works | Error | Error | Works |
@@ -384,8 +388,9 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 
 - **An interval has months, days and time,** as in all others, and is printed the way it was written or calculated. If only its length matters, a month has 30 days and a day 24 hours: for comparing, joining, grouping and sorting. So `DISTINCT` returns one row for 24 hours and 1 day, as in PostgreSQL and DuckDB, and it can be either of them.
 - **The sum of differences between timestamps** is split into days and time again, because it's a single number in here. The others add the days and the time on their own. The length is the same.
+- **Months and days have 32 bits each,** as in all others, and the time has 64. So the length can need more than 64 bits, from about 292,000 years on. How that works is in the [notes](research/20261228-dates-and-times.md#long-intervals).
 - **Multiplying and dividing** goes by the parts. What's left of a month becomes days, and what's left of a day becomes time, so `INTERVAL '1 month' * 1.5` is `1 month 15 days`.
-- **Not possible:** comparing or grouping lists of intervals that have more than days or more than time, `UNION` without `ALL` in a recursion with such intervals, and `mode`, `sum(DISTINCT ...)` and `array_agg(DISTINCT ...)` of them. All of these would have to see that `1 month` and `30 days` are the same.
+- **Not possible:** `RANGE` frames over intervals that are longer than 292,000 years, comparing or grouping lists of intervals that have more than days or more than time, `UNION` without `ALL` in a recursion with such intervals, and `mode`, `sum(DISTINCT ...)` and `array_agg(DISTINCT ...)` of them. All of these would have to see that `1 month` and `30 days` are the same.
 
 ## Times of a day
 

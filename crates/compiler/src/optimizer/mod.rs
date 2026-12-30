@@ -85,6 +85,8 @@ pub struct OptimizerOptions {
     pub sketch_from: Option<usize>,
     /// Whether all decimals with more than 18 digits have [128 bits](crate::large), also if 64 are enough. For tests.
     pub only_large_decimals: bool,
+    /// The same for intervals.
+    pub only_large_intervals: bool,
     /// Whether to say what it decided, see [`Planner::take_notes`].
     pub takes_notes: bool,
     /// Whether these have the whole plan of each part, see [`explain`].
@@ -326,8 +328,8 @@ impl<'a> Planner<'a> {
     /// `sources` are the tables of the statement.
     pub fn new(front_end: &'a FrontEnd<'a>, sources: Vec<Source>, options: &'a OptimizerOptions) -> Result<Self> {
         let slow_tables = sources.iter().enumerate().filter(|(_, source)| source.is_slow).map(|(number, _)| number).collect();
-        let known = Known { all_failed: options.only_outer_values, slow_tables, ..Known::default() };
-        let program = Program { queries: vec![], root: 0, first: vec![] };
+        let known = Known { all_failed: options.only_outer_values, slow_tables, large_intervals: options.only_large_intervals, ..Known::default() };
+        let program = Program { queries: vec![], root: 0, first: vec![], has_intervals: false };
         let mut planner = Planner {
             front_end,
             options,
@@ -590,6 +592,15 @@ impl<'a> Planner<'a> {
         };
         if overflowed != Overflowed::Nothing && let For::Query(_) | For::Result | For::Constant(_) = &of && let Some(query) = self.query_of(&of) && self.overflowed(query, overflowed) {
             self.note(|_| format!("part {part} failed: {error}. It runs again with 128 bits"));
+            return Ok(());
+        }
+        if overflowed != Overflowed::Nothing && self.program.has_intervals && !self.known.large_intervals {
+            self.note(|_| format!("part {part} failed: {error}. That could be about a long interval, so the statement starts again with more room for them"));
+            self.known.large_intervals = true;
+            // Results so far may have other types.
+            self.named.retain(|named, _| matches!(named, Named::Table(_)));
+            self.program.first.clear();
+            self.is_outdated = true;
             return Ok(());
         }
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
@@ -967,7 +978,7 @@ pub(crate) mod tests {
             next.plan.tables_mut().into_iter().for_each(|(origin, facts)| (*origin, *facts) = (Origin::Query(level - 1), Facts::unknown([Type::Int64; 2])));
             queries.push(next);
         }
-        let front_end = |_: &Known| Ok(Program { queries: queries.clone(), root: LEVELS, first: vec![] });
+        let front_end = |_: &Known| Ok(Program { queries: queries.clone(), root: LEVELS, first: vec![], has_intervals: false });
         let options = OptimizerOptions::default();
         let mut planner = Planner::new(&front_end, vec![Source::default()], &options).unwrap();
         for level in 0..=LEVELS {

@@ -154,10 +154,11 @@ impl Statement {
                 continue;
             }
             let root = context.add(root?);
+            let has_intervals = context.has_intervals.get();
             let (queries, first) = context.into_queries();
             queries[root].result().into_iter().try_for_each(|(_, ty)| structs::check(ty))?;
             queries.iter().try_for_each(|query| structs::check_plan(&query.plan))?;
-            return Ok(Program { queries, root, first });
+            return Ok(Program { queries, root, first, has_intervals });
         }
     }
 }

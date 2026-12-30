@@ -1,13 +1,15 @@
 //! Intervals of all kinds: as they come out of a calculation, and stored with all of their parts. Compared with DuckDB, apart from sums, which it doesn't have.
 
 use crate::common::*;
+use compiler::OptimizerOptions;
 use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, Value, Zone};
 
 const DAY: i64 = compiler::DAY;
 const HOUR: i64 = DAY / 24;
 
-/// Parts of two intervals, two timestamps, and small numbers. Many of the parts are 0, and many intervals have the same length, but look different.
-fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
+/// Parts of two intervals, two timestamps, and small numbers. Many of the parts are 0, and many intervals have the same length, but look different. If they are long ones, many
+/// have more than 292,000 years, so that their length needs more than 64 bits.
+fn columns(rows: usize, seed: u64, are_long: bool) -> Vec<TestColumn> {
     let mut random = Random(seed);
     let some = |random: &mut Random, from: &[i64]| (random.below(15) > 0).then(|| *random.pick(from));
     let mut all: Vec<Vec<Option<i64>>> = vec![vec![]; 9];
@@ -16,7 +18,12 @@ fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
             // With a zero at the end, no tenth of it is in the middle of two microseconds. Where that's rounded to depends on the compiler of the other engine.
             let any = random.below(3 * DAY as usize / 10) as i64 * 10 - DAY;
             let micros = [0, 0, HOUR, 24 * HOUR, 26 * HOUR, 48 * HOUR, -24 * HOUR, -HOUR, 1, any];
-            let parts = [some(&mut random, &[0, 0, 0, 1, 2, 12, 14, -1, -13]), some(&mut random, &[0, 0, 1, 2, 30, 31, -1, -30, 400]), some(&mut random, &micros)];
+            let (months, days): (&[i64], &[i64]) = if are_long {
+                (&[0, 0, 1, 12, 1_000_000_000, -1_000_000_000, 999_999_999, 3_600_000, -40_000_000], &[0, 0, 30, -1, 1_000_000_000, -1_000_000_000, 108_000_030, 108_000_000, 1_070_000_000])
+            } else {
+                (&[0, 0, 0, 1, 2, 12, 14, -1, -13], &[0, 0, 1, 2, 30, 31, -1, -30, 400])
+            };
+            let parts = [some(&mut random, months), some(&mut random, days), some(&mut random, &micros)];
             parts.into_iter().enumerate().for_each(|(number, part)| all[start + number].push(part));
         }
         let moment = 1_700_000_000_000_000 + random.below(100) as i64 * DAY / 4;
@@ -37,19 +44,27 @@ fn columns(rows: usize, seed: u64) -> Vec<TestColumn> {
 /// `i` and `j` have all of their parts, `days` is a difference, and `time` is only time.
 const INTERVALS: &str = "SELECT *, to_months(m1) + to_days(d1) + to_microseconds(u1) AS i, to_months(m2) + to_days(d2) + to_microseconds(u2) AS j, t - u AS days, n * INTERVAL '13 hours' AS time FROM t";
 
-/// Each query runs twice, and the second time with intervals that are stored, because two sides of a join use them.
-fn check_queries(queries: &[String], ours_instead: &[(&str, &str)], seed: u64, zone: &str) {
+/// Each query runs twice, and the second time with intervals that are stored, because two sides of a join use them. All of that again as if there were long ones.
+fn check_queries(queries: &[String], ours_instead: &[(&str, &str)], seed: u64, zone: &str, are_long: bool) {
     for rows in [2000, 9] {
-        let columns = columns(rows, seed);
+        let columns = columns(rows, seed, are_long);
         let directory = Directory::new(&format!("intervals-{seed}-{rows}"));
         let setup = format!("SET TimeZone = '{zone}';\n{}", create_table(&columns, &directory.0));
         let stored = format!("SELECT s.* FROM (SELECT *, row_number() OVER (ORDER BY t, u, n, m1, d1, u1, m2, d2, u2) AS row FROM ({INTERVALS}) AS x) AS s");
         let all: Vec<String> = [INTERVALS, &stored].iter().flat_map(|of| queries.iter().map(move |query| query.replace("{}", &format!("({of}) AS s")))).collect();
-        let mut engine = Engine::new(Options { time_zone: Zone::named(zone).unwrap(), ..options() });
-        engine.add("t", crate::memory::table(&columns));
+        let engines = [false, true].map(|only_large_intervals| {
+            let optimizer = OptimizerOptions { only_large_intervals, ..options().optimizer };
+            let mut engine = Engine::new(Options { time_zone: Zone::named(zone).unwrap(), optimizer, ..options() });
+            engine.add("t", crate::memory::table(&columns));
+            engine
+        });
         for (query, expected) in all.iter().zip(expected(&setup, &all)) {
             let ours = ours_instead.iter().fold(query.clone(), |query, (theirs, ours)| query.replace(theirs, ours));
-            check_any_order(&ours, &engine.query(&ours).unwrap_or_else(|error| panic!("{ours}: {error}")), &expected);
+            // Only frames that go by the length aren't possible for long ones.
+            let count = if ours.contains("RANGE BETWEEN INTERVAL") { 1 } else { 2 };
+            for (engine, name) in engines.iter().zip(["", "large: "]).take(count) {
+                check_any_order(&format!("{name}{ours}"), &engine.query(&ours).unwrap_or_else(|error| panic!("{name}{ours}: {error}")), &expected);
+            }
         }
     }
 }
@@ -72,7 +87,7 @@ fn calculations() {
     }
     let queries: Vec<String> = exprs.iter().map(|expr| format!("SELECT m1, d1, u1, m2, d2, u2, t, u, n, {expr} FROM {{}}")).collect();
     // The others round twice, so theirs can be a microsecond away from that.
-    check_queries(&queries, &[("round_even(epoch_us(days) / nullif(n, 0), 0)::BIGINT", "epoch_us(days / nullif(n, 0))")], 1, "UTC");
+    check_queries(&queries, &[("round_even(epoch_us(days) / nullif(n, 0), 0)::BIGINT", "epoch_us(days / nullif(n, 0))")], 1, "UTC", false);
 }
 
 /// With a time zone, months and days are local ones, also if they come from a column. Next to negative months, DuckDB adds the time before the days, and PostgreSQL afterwards, as we do.
@@ -80,7 +95,7 @@ fn calculations() {
 fn next_to_moments() {
     let exprs = ["t::TIMESTAMPTZ + i", "t::TIMESTAMPTZ - days", "t::TIMESTAMPTZ + time", "t::TIMESTAMPTZ + n * INTERVAL '1 day'", "t::TIMESTAMPTZ + n * INTERVAL '1 month'", "t::TIMESTAMPTZ + (u::TIMESTAMPTZ - t::TIMESTAMPTZ) = u::TIMESTAMPTZ"];
     let queries: Vec<String> = exprs.iter().map(|expr| format!("SELECT m1, d1, u1, t, u, n, {expr} FROM {{}} WHERE (least(m1, d1, u1) >= 0 OR (m1 = 0 AND (d1 = 0 OR u1 = 0))) IS NOT FALSE")).collect();
-    check_queries(&queries, &[], 2, "Asia/Kolkata");
+    check_queries(&queries, &[], 2, "Asia/Kolkata", false);
 }
 
 /// What goes by the length. Where any of several equal intervals can come out, only the length is compared.
@@ -107,7 +122,57 @@ fn keys() {
         "SELECT DISTINCT ON (i) i = i, t, u, n, m2, d2, u2 FROM {} ORDER BY i, t, u, n, m2, d2, u2".into(), "SELECT n, t, i, count(*) OVER (ORDER BY i RANGE BETWEEN INTERVAL '1 day 2 hours' PRECEDING AND INTERVAL '3 hours' FOLLOWING), count(*) OVER (ORDER BY days DESC RANGE INTERVAL '1 month' PRECEDING) FROM {}".into(),
         "SELECT count(*) FROM {} WHERE list_contains([days, u - t], INTERVAL '24 hours')".into(), "SELECT count(*) FROM {} WHERE i = ANY([INTERVAL '24 hours', INTERVAL '30 days'])".into(), "SELECT count(*) FROM {} WHERE '1 day' = i OR days > '1 day' OR time IN ('13:00:00', INTERVAL '26 hours')".into(),
     ].into();
-    check_queries(&queries, &[], 3, "UTC");
+    check_queries(&queries, &[], 3, "UTC", false);
+}
+
+/// Months and days have 32 bits each, as in PostgreSQL, DuckDB and DataFusion. Lengths can need more than 64 bits then, which is only found out while a query runs.
+#[test]
+fn long_ones() {
+    let mut exprs: Vec<String> = [
+        "i", "-i", "i + j", "i - j", "i / 2", "i * 0.5", "i + days", "days - i", "n * INTERVAL '100000 years'", "n * INTERVAL '200000000 days'", "to_months(3600001) + to_days(n)", "coalesce(i, INTERVAL '178956970 years')", "coalesce(days, INTERVAL '178956970 years')",
+        "i::VARCHAR", "i::VARCHAR::INTERVAL", "TRY_CAST(i::VARCHAR AS INTERVAL)", "i::VARCHAR::INTERVAL = i", "i < j", "i = j", "i <> days", "i >= time", "i > INTERVAL '10 days'", "i < INTERVAL '1000000 years'", "days < INTERVAL '1000000 years'", "INTERVAL '-1000000 years' > time", "i BETWEEN days AND j",
+        "i IN (INTERVAL '24 hours', INTERVAL '1 month', INTERVAL '3600000 months')", "i IS NOT DISTINCT FROM j", "nullif(i, j)", "[i, j]", "[i, INTERVAL '1000000 years']::VARCHAR", "CASE WHEN n > 0 THEN i ELSE days END", "i = '3600000 months'", "date_trunc('year', i)", "date_trunc('day', i)",
+    ].map(String::from).into();
+    exprs.extend(["century", "year", "month", "day", "hour", "second", "epoch"].map(|part| format!("extract({part} FROM i)")));
+    let mut queries: Vec<String> = exprs.iter().map(|expr| format!("SELECT m1, d1, u1, m2, d2, u2, t, u, n, {expr} FROM {{}}")).collect();
+    queries.extend([
+        "SELECT count(*), count(DISTINCT i), count(DISTINCT i - days) FROM {}", "SELECT count(*), sum(n) FROM {} GROUP BY i", "SELECT count(*), max(n), i = INTERVAL '1 year' FROM {} GROUP BY i, days", "SELECT count(*) FROM (SELECT DISTINCT i FROM {}) AS d",
+        "SELECT max(i) = min(i), max(i) > INTERVAL '80000000 years', min(i) < INTERVAL '-80000000 years', max(i) - min(i) > INTERVAL '160000000 years' FROM {}", "SELECT n, max(i) = max(j), min(i + days) < INTERVAL '0 days', count(*) FROM {} GROUP BY n",
+        "SELECT i, row_number() OVER (ORDER BY i, m1, d1, u1, t, u, n, m2, d2, u2) FROM {}", "SELECT count(*) OVER (PARTITION BY i), rank() OVER (ORDER BY i DESC), i FROM {}", "SELECT max(i) OVER (PARTITION BY n) = max(j) OVER (PARTITION BY n), n, t, u FROM {}",
+        "SELECT m1, d1, u1, i FROM {} ORDER BY i DESC, m1, d1, u1, t, u, n, m2, d2, u2 LIMIT 50", "SELECT n, list(i ORDER BY t, u, m1, d1, u1, m2, d2, u2) FROM {} GROUP BY n",
+        "SELECT count(*), sum(a.n) FROM {} JOIN (SELECT DISTINCT to_months(m1) + to_days(d1) AS k, n FROM t) AS a ON s.i = a.k", "SELECT count(*) FROM {} WHERE i IN (SELECT to_months(3600000 + d1 // 1000000000) FROM t)",
+        "SELECT count(*), count(a.k) FROM {} LEFT JOIN (SELECT DISTINCT to_months(m1) AS k FROM t) AS a ON s.i > a.k AND s.n = 7", "SELECT count(*) FROM (SELECT i FROM {} UNION SELECT to_days(d1) FROM t) AS x", "SELECT count(*) FROM (SELECT i FROM {} INTERSECT SELECT to_months(m2) FROM t) AS x",
+        "SELECT count(*), count(i) FROM (SELECT i FROM {} UNION ALL SELECT INTERVAL '1000000 years') AS x WHERE i > INTERVAL '2 days'", "SELECT m1, (SELECT max(to_months(b.m1) + to_days(b.d1)) > INTERVAL '1000000 years' FROM t AS b WHERE b.n = s.n) FROM {}",
+    ].map(String::from));
+    check_queries(&queries, &[], 5, "UTC", true);
+
+    let engine = engine();
+    let value = |sql: &str| engine.query(sql).map(|result| result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join("|")).collect::<Vec<_>>().join("\n")).map_err(|error| error.to_string());
+    for (sql, expected) in [
+        ("SELECT INTERVAL '178956970 years 7 months', INTERVAL '-2147483648 months', INTERVAL '2147483647 days', INTERVAL '-2147483648 days'", "178956970 years 7 months|-178956970 years -8 months|2147483647 days|-2147483648 days"),
+        // What PostgreSQL returns. DuckDB has no sums.
+        ("SELECT sum(x), avg(x) FROM (VALUES (INTERVAL '100000000 years'), (INTERVAL '3 days'), (INTERVAL '20000000 years 1 hour')) AS t(x)", "120000000 years 3 days 01:00:00|40000000 years 1 day 00:20:00"),
+        ("SELECT INTERVAL '1000000 years' = ANY([INTERVAL '1 day', INTERVAL '12000000 months']), INTERVAL '1 day' = ANY([INTERVAL '1000000 years', INTERVAL '24 hours']), list_contains([INTERVAL '1000000 years'], INTERVAL '1 day')", "true|true|false"),
+        ("SELECT greatest(INTERVAL '1000000 years', INTERVAL '400000000 days'), least(INTERVAL '1000000 years', INTERVAL '400000000 days', NULL)", "400000000 days|1000000 years"),
+        ("SELECT median(x), percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (INTERVAL '1000000 years'), (INTERVAL '3000000 years'), (INTERVAL '1 day')) AS t(x)", "1000000 years|1000000 years"),
+        // They only turn out to be long while they're added up. The result of the subquery is there already.
+        ("WITH a AS MATERIALIZED (SELECT INTERVAL '1 month' * n AS i FROM generate_series(1, 3) AS t(n)) SELECT a.i, sum(b.i * 1000000000) > INTERVAL '1000000 years', (SELECT max(i) FROM a) FROM a JOIN a AS b ON a.i >= b.i WHERE b.i = INTERVAL '1 month' GROUP BY a.i ORDER BY a.i", "1 month|true|3 months\n2 months|true|3 months\n3 months|true|3 months"),
+        ("WITH RECURSIVE r AS (SELECT INTERVAL '1 month' AS i UNION ALL SELECT i * 1000 FROM r WHERE i < INTERVAL '10000 years') SELECT i FROM r ORDER BY i DESC LIMIT 1", "83333 years 4 months"),
+        ("WITH RECURSIVE r AS (SELECT INTERVAL '1 month' AS i UNION ALL SELECT i * 1000 FROM r WHERE i < INTERVAL '100000 years') SELECT i FROM r ORDER BY i DESC LIMIT 1", "83333333 years 4 months"),
+    ] {
+        assert_eq!(value(sql).as_deref(), Ok(expected), "{sql}");
+    }
+    for (sql, expected) in [
+        ("SELECT INTERVAL '200000000 years'", "too long"), ("SELECT INTERVAL '3000000000 months'", "too long"), ("SELECT INTERVAL '2147483648 days'", "too long"), ("SELECT to_months(n) FROM (VALUES (3000000000)) AS t(n)", "out of range"),
+        ("SELECT sum(x) FROM (VALUES (INTERVAL '100000000 years'), (INTERVAL '100000000 years')) AS t(x)", "out of range"), ("SELECT (n || ' years')::INTERVAL FROM (VALUES (200000000)) AS t(n)", "cannot convert '200000000 years' to INTERVAL"),
+        // In all others, that would be a timestamp.
+        ("SELECT DATE '2024-01-01' + INTERVAL '300000 years'", "out of range for timestamps"), ("SELECT DATE '2024-01-01' - n * INTERVAL '1 year' FROM (VALUES (300000)) AS t(n)", "out of range for timestamps"), ("SELECT date_add(DATE '2024-01-01', INTERVAL '178956970 years')", "out of range"),
+        // Something else is too large.
+        ("SELECT INTERVAL '1 day' * n, 9223372036854775807 + n FROM (VALUES (1)) AS t(n)", "out of range"),
+    ] {
+        let error = value(sql).unwrap_err();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
 }
 
 /// `DESCRIBE` doesn't say what kind they are, and `EXPLAIN` shows them as they're printed.
@@ -131,7 +196,7 @@ fn greatest_and_least() {
 /// Each part has its own sum, unless they are only one number.
 #[test]
 fn sums() {
-    let columns = columns(2000, 4);
+    let columns = columns(2000, 4, false);
     let mut engine = engine();
     engine.add("t", crate::memory::table(&columns));
     let value = |sql: &str| {
@@ -208,7 +273,7 @@ fn from_texts() {
     ];
     let mut queries: Vec<String> = exprs.iter().map(|expr| format!("SELECT {expr} FROM {{}}")).collect();
     queries.extend(["SELECT max(i::VARCHAR::INTERVAL), min((n || ' days')::INTERVAL) FROM {}", "SELECT n, count(*) FROM {} WHERE (n || ' days')::INTERVAL > INTERVAL '25 hours' GROUP BY n"].map(Into::into));
-    check_queries(&queries, &[], 7, "UTC");
+    check_queries(&queries, &[], 7, "UTC", false);
 
     let mut engine = engine();
     let texts = ["1 day", "", "1h30m", "2 weeks", "P1DT12H", "3 10:20:30", "1 day, 2:03:04", "1.5 months", "26:00:00", "-1 year 2 mons ago", "300000000 years", "1 month - 1 day", "- 2:30 + 1 day", "1 day -", "1 thing"];

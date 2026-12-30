@@ -29,6 +29,8 @@ pub struct Program {
     pub root: usize,
     /// What has to run before the root can be compiled. Once their results are known, there's a new program.
     pub first: Vec<First>,
+    /// Whether it has intervals that could turn out to be [large](Known::large_intervals).
+    pub has_intervals: bool,
 }
 
 impl Program {
@@ -44,7 +46,7 @@ impl Program {
         let facts = Facts::exact(rows.len(), vec![Column::any(Type::Text, false); names.len()]);
         let columns = (0..names.len()).map(|column| Expr::column(column, Type::Text)).collect();
         let plan = Plan::Project { input: Box::new(Plan::Scan { origin, facts }), columns };
-        Program { queries: vec![Query::new(plan, names.iter().map(|name| name.to_string()).collect())], root: 0, first: vec![] }
+        Program { queries: vec![Query::new(plan, names.iter().map(|name| name.to_string()).collect())], root: 0, first: vec![], has_intervals: false }
     }
 }
 
@@ -298,6 +300,8 @@ pub struct Known {
     pub all_failed: bool,
     /// Tables of the statement for which it's faster to store some rows than to read them again, by their number.
     pub slow_tables: HashSet<usize>,
+    /// Whether an interval was longer than 292,000 years, so that its length doesn't fit in 64 bits. All of them have [more room](crate::intervals) then.
+    pub large_intervals: bool,
 }
 
 impl Side {

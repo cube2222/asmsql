@@ -632,7 +632,7 @@ impl Engine {
                     OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, input.running().last().map_or(0, |groups| *groups as usize));
+                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, input.running().last().map_or(0, |groups| *groups as usize), input.expected_rows());
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;
                 groups::finish(&shared, workers, input.running(), to, cancel)
             }
@@ -813,6 +813,11 @@ trait Input {
     /// Passes all of them to sinks, one for each thread, and returns these.
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>>;
 
+    /// About how many rows there are before the filter, if that's known.
+    fn expected_rows(&self) -> Option<usize> {
+        None
+    }
+
     /// If each group also needs those before it, the numbers of the ones that don't have any before them, and at the end how many groups
     /// there are. See [`RunningGroups`](compiler::RunningGroups).
     fn running(&self) -> &[u32] {
@@ -836,6 +841,10 @@ struct WholeTable<'a> {
 impl Input for WholeTable<'_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         self.engine.scan(self.table, self.scan, Part::All, stop, self.memory, start)
+    }
+
+    fn expected_rows(&self) -> Option<usize> {
+        Some(self.table.needed_rows(self.scan))
     }
 
     fn rows_if_few(&self) -> Option<usize> {

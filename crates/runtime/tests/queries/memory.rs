@@ -394,8 +394,8 @@ fn groups_need_memory() {
         assert_eq!(run(12, sql).unwrap_err().to_string(), "the query needs more than the limit of 12 MB of memory", "{sql}");
     }
     let sql = "SELECT k, count(DISTINCT k % 7) FROM t GROUP BY k HAVING count(DISTINCT k % 7) > 1";
-    // It takes 34 to 60 MB, depending on how many groups of the first stage are gone before the next one grows.
-    assert!(run(24, sql).is_err() && run(1000, sql).unwrap().rows.is_empty());
+    // How much it takes depends on how many groups of the first stage are gone before the next one grows.
+    assert!(run(8, sql).is_err() && run(1000, sql).unwrap().rows.is_empty());
 }
 
 /// Wherever a query is when it's cancelled, it ends without a wrong result.

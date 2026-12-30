@@ -57,19 +57,28 @@ On the M4, on 2026-12-23:
 
 ### Partitions with chunks of the right size
 
-**Room for a whole batch in each partition was most of the memory.** Generated code used to append rows without any check. So each thread needed room for 2,048 groups in each of its 256 partitions, for every grouping, which is 25 MB for groups of 24 bytes, or more. Since 2026-12-29, the loop stops at a partition that's full, and goes on once it has a new chunk. These start with 4 KB, and later ones have half of what's there already. (The process as a whole, 8 threads, TPC-H at scale factor 1 and ClickBench's files on the Linux machine)
+**Room for a whole batch in each partition was most of the memory.** Generated code used to append rows without any check. So each thread needed room for 2,048 groups in each of its 256 partitions, for every grouping, which is 25 MB for groups of 24 bytes, or more. Since 2026-12-29, the loop stops at a partition that's full, and goes on once it has a new chunk. (The process as a whole, 8 threads, TPC-H at scale factor 1 and ClickBench's files on the Linux machine)
 
-| | Memory in MB | CPU time in ms |
-|---|---|---|
-| `count(DISTINCT l_partkey)` with `CUBE` over 3 keys | 2,600 → 888 | 709 → 711 |
-| `ROLLUP` over 3 keys, with 10,000 suppliers | 1,026 → 488 | 186 → 174 |
-| 4.6M different texts | 797 → 556 | 239 → 240 |
-| `string_agg` for 1.5M keys | 557 → 364 | 156 → 153 |
-| 200,000 keys | 213 → 147 | 64 → 62 |
-| All of ClickBench, added up | 16,586 → 12,395 | 5,138 → 5,109 |
-| All of TPC-H, added up | 3,666 → 3,515 | 1,703 → 1,703 |
+| | Memory in MB |
+|---|---|
+| `count(DISTINCT l_partkey)` with `CUBE` over 3 keys | 2,600 → 851 |
+| `ROLLUP` over 3 keys, with 10,000 suppliers | 1,026 → 523 |
+| 4.6M different texts | 797 → 571 |
+| `string_agg` for 1.5M keys | 557 → 369 |
+| 200,000 keys | 213 → 157 |
 
-The check itself takes three more instructions for each row, which can't be measured. Smaller chunks without it, for a bit more than one batch, hadn't helped at all.
+**The check for each row can't be measured, but each chunk takes about 0.4 µs.** At first, chunks started with 4 KB and grew by half. That made 20,000 of them for ClickBench Q33, which took 7 to 9% longer. It only shows in processes that run several queries, because the first one has far more to do for new memory. So now a chunk is as large as what its partition probably still gets, going by how many rows are left for the thread. In CPU time for each run, if a process runs the same query again and again (2026-12-30):
+
+| | Room for a batch | Chunks from 4 KB on | By what's to come |
+|---|---|---|---|
+| ClickBench Q5 | 64.1 ms, 279 MB | 65.9 ms, 186 MB | 63.9 ms, 197 MB |
+| Q16 | 71.1 ms, 322 MB | 73.0 ms, 201 MB | 70.9 ms, 191 MB |
+| Q32 | 85.0 ms, 561 MB | 88.4 ms, 337 MB | 86.4 ms, 359 MB |
+| Q33 | 170.8 ms, 1,008 MB | 186.2 ms, 589 MB | 172.3 ms, 623 MB |
+
+- **An estimate can be wrong,** so a chunk has at most eight times as much as what's there already, and the first one 64 KB. If a table can't tell how many rows are left, as in joins, chunks still grow by half.
+- **Reserving memory for each chunk** made threads wait for each other, so they reserve 1 MB at once.
+- **The first chunk always with 128 KB** was as fast, but takes as much memory as before if there are few groups.
 
 ### When memory gets scarce
 

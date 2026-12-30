@@ -71,7 +71,7 @@ impl Collector<'_> {
             let table = &merger.table;
             let strings = texts.start_partition_again(number);
             let bytes = table.used * layout.size;
-            let capacity = bytes + next_chunk(bytes, layout.size);
+            let capacity = bytes + next_chunk(bytes, partitions.to_come, layout.size);
             let reservation = shared.memory.reserve(capacity)?;
             let mut chunk = Chunk { memory: Vec::with_capacity(capacity.div_ceil(8)), used: bytes, morsels: vec![], _reservation: reservation };
             let mut next = chunk.memory.as_mut_ptr().cast::<u8>();

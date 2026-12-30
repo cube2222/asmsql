@@ -37,6 +37,7 @@ impl<'a> EarlyGroups<'a> {
             stop,
             table: None,
             output: stage.last.pipelines.kind.output(),
+            expected_rows: None,
         };
         EarlyGroups {
             groups,

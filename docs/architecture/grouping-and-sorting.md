@@ -28,7 +28,7 @@ each part:       sort            → rows of the result
 That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale factor 1.
 
 1. **Grouping in a small table.** Each thread has a hash table of up to 1 MB. With few groups, that's all until the last row is read. In a join, rows can be [grouped before the lookups](joins-and-subqueries.md).
-2. **Partitioning.** A full table is emptied into 256 partitions, chosen by the first bits of the hash. Their memory comes in chunks, which start with 4 KB and grow with what's in there. If it had at least 40 groups per 100 rows, 32 times as many rows go straight there, each as a group of its own. Then the thread tries its table again.
+2. **Partitioning.** A full table is emptied into 256 partitions, chosen by the first bits of the hash. Their memory comes in chunks, which are as large as what each of them probably still gets, going by how many rows are left. If it had at least 40 groups per 100 rows, 32 times as many rows go straight there, each as a group of its own. Then the thread tries its table again.
 3. **Merging.** One thread merges all groups of a partition. Tables are in the order of the hashes, so what's still in them is read in place. A partition that needs more than 512 KB is split again, to stay in the cache.
 4. **Going on.** The same thread applies `HAVING`, and makes rows of the result, rows to sort, or rows for another grouping.
 

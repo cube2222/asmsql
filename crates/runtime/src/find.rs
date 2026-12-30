@@ -8,17 +8,17 @@
 
 use crate::{
     Cancel, Engine, Error, Result, Table,
+    decompress::START,
     file_columns::{self, Folders},
     growing::GrowingTable,
     formats::{TableFiles, TableOpener},
     lines::FIRST_FILES,
-    pipes::{START, kind_of},
     s3::search::Search,
     web::files::is_url,
     opening::Opening,
     storage::Storage,
 };
-use compiler::{Command, Expr, Facts, FileKind, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, without_query};
+use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, without_query};
 use extension::OpenFile;
 use futures_util::future::try_join_all;
 use std::{
@@ -84,6 +84,7 @@ pub struct Files {
     pub(crate) format: Arc<dyn TableOpener>,
     /// Whether folders such as `year=2024` are columns.
     has_folders: bool,
+    by_name: bool,
     pub state: Mutex<State>,
 }
 
@@ -252,7 +253,7 @@ impl Files {
 
     /// Whether all files say together what the columns are.
     pub(crate) fn are_by_name(&self) -> bool {
-        self.source.options.by_name == Some(true)
+        self.by_name
     }
 
     fn can_be_several(&self) -> bool {
@@ -604,11 +605,12 @@ impl Engine {
         if let Some(found) = opened.tables.get(name) {
             return Ok(found.clone());
         }
-        let (mut source, known) = match FileSource::of(name) {
+        let (source, known) = match FileSource::of(name, &self.names_of_formats()) {
             Some(source) => (source, None),
             None => {
-                let (file, kind) = self.of_unknown_kind(name, cancel)?.ok_or_else(|| Error::UnknownTable(name.into()))?;
-                (FileSource { kind, paths: vec![name.into()], options: FileOptions::default() }, Some(file))
+                let (file, format) = self.of_unknown_format(name, cancel)?.ok_or_else(|| Error::UnknownTable(name.into()))?;
+                let format = format.ok_or_else(|| Error::File(format!("{name}: this file starts like none that we can read")))?;
+                (FileSource { format, paths: vec![name.into()], options: FileOptions::default() }, Some(file))
             }
         };
         let search = |path: &String| {
@@ -634,16 +636,16 @@ impl Engine {
         };
         let state = State::new(source.paths.iter().map(search).collect::<Result<Vec<_>>>()?);
         let has_folders = source.options.folders.unwrap_or(self.options.folders);
-        source.options.by_name.get_or_insert(self.options.by_name);
-        let found = Found::Files(Arc::new(Files { format: self.format_of(&source), source, has_folders, state: Mutex::new(state) }));
+        let by_name = source.options.by_name.unwrap_or(self.options.by_name);
+        let found = Found::Files(Arc::new(Files { format: self.opener_for(&source), source, has_folders, by_name, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
     }
 
-    /// A file whose name doesn't say what's in there. Its first bytes do.
-    fn of_unknown_kind(&self, name: &str, cancel: &Cancel) -> Result<Option<(Arc<dyn Storage>, FileKind)>> {
+    /// A file whose name doesn't say what's in there. Its first bytes do, if there's a format for them.
+    fn of_unknown_format(&self, name: &str, cancel: &Cancel) -> Result<Option<(Arc<dyn Storage>, Option<&'static str>)>> {
         if !is_url(name) {
-            return Ok(self.pipe(name)?.map(|pipe| (pipe.storage, pipe.kind)));
+            return Ok(self.pipe(name)?.map(|pipe| (pipe.storage, pipe.format)));
         }
         let file = self.web.file(name)?;
         let start = async {
@@ -651,7 +653,7 @@ impl Engine {
             Ok(file.read(vec![(0..size, vec![0; size as usize])]).await?.swap_remove(0))
         };
         let start = self.wait_for(async { start.await.map_err(|source: std::io::Error| Error::Io { name: name.into(), source }) }, cancel)?;
-        Ok(Some((file, kind_of(&start))))
+        Ok(Some((file, self.recognize(&start))))
     }
 }
 

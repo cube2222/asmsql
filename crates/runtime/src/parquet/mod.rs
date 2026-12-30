@@ -17,7 +17,6 @@ mod text;
 pub mod thrift;
 mod wide;
 
-use extension::{OpenFile, Opener};
 use crate::{
     Bounds, Column, Error, Facts, Result, Schema, Table, Type, Zone,
     batch::{Columns, ListValues, TextKernels, stored_columns},
@@ -26,7 +25,7 @@ use crate::{
     chosen::ChosenRows,
     extremes::Extremes,
     file_columns::{self, FileColumns, Folders, OfFile},
-    formats::{TableFiles, TableOpener},
+    formats::{NewTable, TableFiles, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
     sample,
     schedule::{Fetch, Fetched, Stop},
@@ -34,6 +33,7 @@ use crate::{
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
     union::SideSink,
 };
+use extension::{FileFormat, GivenOption, Names, OpenFile, Opener, WrongOption};
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
@@ -529,8 +529,37 @@ impl ParquetFile {
     }
 }
 
+pub struct ParquetFormat {
+    /// See [`PartOptions::rows`].
+    pub rows_of_part: usize,
+}
+
+const NAMES: Names = Names { name: "parquet", endings: &["parquet"], can_be_compressed: false, functions: &["read_parquet", "parquet_scan"], options: &[("binary_as_string", &[])] };
+
+impl FileFormat for ParquetFormat {
+    fn names(&self) -> &'static Names {
+        &NAMES
+    }
+
+    fn recognizes(&self, start: &[u8]) -> bool {
+        start.starts_with(b"PAR1")
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        let wrong = options.iter().position(|option| option.setting.as_bool() != Some(true));
+        wrong.map_or(Ok(()), |number| Err(WrongOption { number, why: "Bytes are always read as text".into() }))
+    }
+}
+
+impl TableFormat for ParquetFormat {
+    fn opener(&self, table: &NewTable) -> Arc<dyn TableOpener> {
+        let columns_of = if table.by_name { ColumnsOf::All } else { ColumnsOf::First };
+        Arc::new(ParquetOpener { schemas: Schemas::default(), columns_of, zone: table.zone, rows_of_part: self.rows_of_part })
+    }
+}
+
 /// Opens the files of a table, and makes that.
-pub(crate) struct ParquetOpener {
+struct ParquetOpener {
     schemas: Schemas,
     columns_of: ColumnsOf,
     /// The moments in the table are shown in this one.
@@ -568,10 +597,6 @@ impl TableOpener for ParquetOpener {
 }
 
 impl ParquetOpener {
-    pub fn new(columns_of: ColumnsOf, zone: Zone, rows_of_part: usize) -> Self {
-        ParquetOpener { schemas: Schemas::default(), columns_of, zone, rows_of_part }
-    }
-
     fn parse(&self, name: &str, size: u64, bytes: &[u8], footer_len: usize) -> Result<Metadata> {
         reading(
             || name.into(),

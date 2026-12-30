@@ -15,7 +15,6 @@
 //! All of this is only possible if a statement reads the files once. If it doesn't, or if it's better to know more about the files, [`Error::NeedsAllFiles`] says so before any of them is read.
 //! Then all files are opened first, as if this didn't exist.
 
-use extension::OpenFile;
 use crate::{
     ColumnBuffers, Engine, Error, LineTable, ParquetTable, Result, Table,
     batch::TextKernels,
@@ -28,6 +27,7 @@ use crate::{
     schedule::{self, Budget, Fetched, Helpers, Stop},
     sink::Sink,
 };
+use extension::OpenFile;
 use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then, grouped};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},

@@ -10,12 +10,12 @@
 mod inflate;
 mod stream;
 
-use crate::{broken::require, limit::{Counted, ReadMemory}};
+use crate::{broken::{catch, require}, limit::{Counted, ReadMemory}};
 use compiler::without_query;
 use compiler::deflate::WINDOW;
 use inflate::Inflate;
 pub use inflate::{Checks, Start, WRONG_CHECKSUM, find as find_start};
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 use stream::Zstd;
 pub use stream::Frames;
 
@@ -63,6 +63,20 @@ pub fn without_ending(name: &str) -> &str {
         Some((without, ending)) if ["gz", "zst"].iter().any(|other| ending.eq_ignore_ascii_case(other)) => without,
         _ => name,
     }
+}
+
+/// How much of a file is enough to know what it is.
+pub const START: usize = 4096;
+
+/// The start of what comes out of a file, given the start of that. If it isn't compressed, it stays the same.
+pub fn start_of(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if Kind::of(bytes) == Kind::None {
+        return bytes.into();
+    }
+    let mut decompressor = Decompressor::default();
+    decompressor.start();
+    decompressor.add(bytes, true);
+    catch(|| Ok(decompressor.next(START).to_vec())).unwrap_or_default().into()
 }
 
 /// Decompresses one file after the other, and uses its memory again for the next one.

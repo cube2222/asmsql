@@ -10,6 +10,7 @@
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     json::without_mark,
+    options::Given,
     reading::{GivenFormat, Reading, given_types, moment_formats},
     marks::{EMPTY, is_nothing},
     sample::Sample,
@@ -23,7 +24,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    Converter, FileOptions, Guess, NullsFn, Zone,
+    Converter, Guess, NullsFn, Zone,
     csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
     ends, parse_value, type_named,
 };
@@ -49,7 +50,7 @@ pub struct Csv {
     places: Option<Vec<Option<usize>>>,
     /// Whether that can happen, because there are several files.
     has_others: bool,
-    /// Whether a file can have only some of them, see [`FileOptions::by_name`].
+    /// Whether a file can have only some of them, see [`Given::by_name`].
     by_name: bool,
     ends: [u8; 256],
     types: Vec<Type>,
@@ -59,7 +60,7 @@ pub struct Csv {
 
 impl Csv {
     /// Given the start of the first files, and how many there are. Also returns the names of the columns, and how to read them.
-    pub fn new(samples: &[Sample], files: usize, options: &FileOptions, zone: Zone) -> Result<(Csv, Vec<(String, Reading)>)> {
+    pub fn new(samples: &[Sample], files: usize, options: &Given, zone: Zone) -> Result<(Csv, Vec<(String, Reading)>)> {
         let quote = options.quote.unwrap_or(Some(b'"'));
         let delimiter = options.delimiter.unwrap_or_else(|| find_delimiter(samples, quote));
         let mut csv = Csv {
@@ -69,7 +70,7 @@ impl Csv {
             header: None,
             places: None,
             has_others: files > 1,
-            by_name: options.by_name == Some(true),
+            by_name: options.by_name,
             ends: ends(&[delimiter, b'\n', b'\r'], quote == Some(b'"')),
             types: vec![],
             nulls: options.nulls.iter().map(|null| null.clone().into_bytes()).collect(),
@@ -253,7 +254,7 @@ impl Default for Guesses {
 
 /// What's known about the columns while going through the sample.
 struct Known<'o> {
-    options: &'o FileOptions,
+    options: &'o Given,
     guesses: Vec<Guesses>,
     /// The formats for dates and for timestamps, if there are any.
     formats: [Option<GivenFormat>; 2],
@@ -261,7 +262,7 @@ struct Known<'o> {
 }
 
 impl<'o> Known<'o> {
-    fn new(options: &'o FileOptions, zone: Zone) -> Result<Self> {
+    fn new(options: &'o Given, zone: Zone) -> Result<Self> {
         Ok(Known { options, guesses: vec![], formats: moment_formats(options, zone)?, zone })
     }
 

@@ -2,7 +2,6 @@
 //!
 //! Each column gets a dictionary if that makes it smaller, and it's only compressed if that does as well.
 
-use extension::Error;
 use super::{
     super::texts::{Numbered, Texts},
     bloom,
@@ -17,6 +16,7 @@ use super::{
     thrift::Struct,
 };
 use crate::{broken::fail, compress::zstd, sink::BATCH};
+use extension::Error;
 use compiler::{Compression, DAY, ParquetOptions, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
 use std::{mem::take, ops::Range};
 

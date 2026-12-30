@@ -1,7 +1,7 @@
 //! Writes expressions as SQL again, for people who want to know how a query runs. It isn't always what was in the statement, because it's what became of that. A function
 //! that SQL doesn't have, or that hardly matters there, only gets a name.
 
-use super::{Aggregate, Arithmetic, Comparison, Each, Expr, ExprKind, OfPairs, Rank, Reduce, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
+use super::{Aggregate, Arithmetic, Comparison, Each, Expr, ExprKind, OfPairs, Precision, Rank, Reduce, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
     Case, FloatFunction, NumberForm, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
@@ -226,6 +226,7 @@ impl Aggregate {
         match self {
             Aggregate::CountRows => "count(*)".into(),
             Aggregate::Count(value) => format!("count({})", of(value)),
+            Aggregate::ApproximateCount { of: value, precision: Precision::InFrame } => format!("count(DISTINCT {})", of(value)),
             Aggregate::ApproximateCount { of: value, .. } => format!("approx_count_distinct({})", of(value)),
             Aggregate::Sum(value) => format!("sum({})", of(value)),
             Aggregate::LargeSum(value) => format!("sum({}) with 128 bits", of(value)),

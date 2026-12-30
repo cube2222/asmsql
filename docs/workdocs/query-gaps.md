@@ -49,7 +49,9 @@ That takes the same time for each row, whatever the size of the frame is. A skip
 
 **Large partitions** are shared by threads, as for all other functions. Each one starts with the first frame of its rows, for which it sets all bits at once. Finding the ranks is split between them as well.
 
-**What's possible:** all quantiles of numbers, dates and times, `count(DISTINCT x)` for all types, and frames with `ROWS`, `RANGE`, `GROUPS` and `EXCLUDE`. Not `mode`, quantiles of texts, or `median(DISTINCT x)`.
+**What's possible:** all quantiles of numbers, dates and times, `count(DISTINCT x)` for all types, and frames with `ROWS`, `RANGE`, `GROUPS` and `EXCLUDE`. Not `mode`, quantiles of texts, `median(DISTINCT x)` or `sum(DISTINCT x)`.
+
+**This is done,** in plain Rust. Different values became even simpler: each row knows the last and the next one with the same value, so nothing has to be counted. How fast it is, is in the [notes](../research/20261228-grouping-and-sorting.md#quantiles-and-different-values-in-frames).
 
 ## Smaller ones, found on 2026-12-30
 

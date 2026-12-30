@@ -16,14 +16,14 @@
 use super::{
     Query,
     filter::ranges,
-    groups::{Source, states_of_row},
+    groups::{Source, number_and_present, states_of_row, text_and_present},
     order::Packing,
     output::{Kept, aggregated, bounds},
     states::{State, Stored, states},
     steps::{Remembered, Steps},
 };
 use crate::{
-    AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Excluded, Expr, ExprKind, Facts, Frame, FrameEnd, FrameLimit, FrameUnits, Input, KeyEnd, Merge, Pipeline, Searched, Slid, Step, Ties, Type, Value, WindowFunction,
+    AddedUp, Aggregate, Arithmetic, Bounds, Comparison, Excluded, Expr, ExprKind, Facts, Frame, FrameEnd, FrameLimit, FrameUnits, Input, KeyEnd, Merge, OfFrame, Pipeline, Rank, Searched, Slid, Step, Ties, Type, Value, WindowFunction,
     WindowPlace, WindowValue, Windows, plan::either_bounds, windows::group_size,
 };
 use std::collections::HashMap;
@@ -125,7 +125,7 @@ struct Search<'a> {
     limits: Vec<(&'a Expr, bool)>,
 }
 
-/// States that have to be merged for each frame, because nothing can be taken away from them again.
+/// States that belong to a frame that slides over the rows: either one that's about its values, or all that are merged because nothing can be taken away from them again.
 struct Slide<'a> {
     /// A function with this frame.
     function: &'a WindowFunction,
@@ -161,7 +161,7 @@ impl<'a> NumberedRows<'a> {
         let mut lists: Vec<Expr> = vec![];
         let mut kept: Vec<(State, Option<usize>)> = vec![];
         let mut searches: Vec<Search> = vec![];
-        let mut merged: Vec<(&WindowFunction, &Frame, Vec<State>)> = vec![];
+        let mut slid: Vec<(&WindowFunction, &Frame, Vec<State>)> = vec![];
         for function in plan.functions {
             for limit in function.limits() {
                 let level = levels.iter().position(|level| *level == end_of(limit.among)).expect("it was added");
@@ -190,13 +190,14 @@ impl<'a> NumberedRows<'a> {
                 let is_exact = Stored::recorded(vec![state.clone()], facts).layout.fields.iter().all(|field| field.merge == Merge::Add);
                 if let WindowValue::Aggregate(_, frame) = &function.value
                     && !is_exact
-                    && (frame.start != FrameEnd::Unbounded || frame.excluded != Excluded::Nothing)
+                    && (frame.start != FrameEnd::Unbounded || frame.excluded != Excluded::Nothing || state.is_about_values())
                 {
-                    let same = |(other, of, _): &&mut (&WindowFunction, &Frame, Vec<State>)| (other.partition, other.order, *of) == (function.partition, function.order, frame);
-                    match merged.iter_mut().find(same) {
-                        Some((_, _, states)) => states.extend((!states.contains(&state)).then_some(state)),
-                        None => merged.push((function, frame, vec![state])),
-                    }
+                    let same = slid.iter_mut().filter(|(other, of, _)| (other.partition, other.order, *of) == (function.partition, function.order, frame));
+                    let mut same = same.map(|(_, _, states)| states).filter(|states| states[0].is_about_values() == state.is_about_values());
+                    let is_new = if state.is_about_values() { !same.any(|states| states[0] == state || states[0].add_ranks(&state)) } else {
+                        same.next().map(|states| states.extend((!states.contains(&state)).then(|| state.clone()))).is_none()
+                    };
+                    slid.extend(is_new.then(|| (function, frame, vec![state])));
                     continue;
                 }
                 let state = (state, (!is_exact).then_some(level));
@@ -206,7 +207,7 @@ impl<'a> NumberedRows<'a> {
             }
         }
         let (states, starts_again) = kept.into_iter().unzip();
-        let slides = merged.into_iter().map(|(function, frame, states)| Slide { function, frame, stored: Stored::recorded(states, facts) }).collect();
+        let slides = slid.into_iter().map(|(function, frame, states)| Slide { function, frame, stored: Stored::recorded(states, facts) }).collect();
         let functions = plan.functions.iter().map(|_| None).collect();
         let (words, places) = (HashMap::new(), HashMap::new());
         NumberedRows { plan, packing, facts, levels, stored: Stored::recorded(states, facts), starts_again, lists, searches, slides, words, places, functions }
@@ -246,10 +247,20 @@ impl<'a> NumberedRows<'a> {
             });
             Searched { rows, is_after: limits.iter().map(|(_, is_after)| *is_after).collect() }
         };
-        let slide = |Slide { function, frame, stored }: &Slide| Slid {
-            frames: (0..frame.excluded.parts()).map(|part| self.pipeline(|rows, steps| [rows.parts(steps, function, frame)[part].to_vec()])).collect(),
-            records: records(stored),
-            fields: stored.layout.fields.iter().map(|field| field.merge).collect(),
+        let value = |of: &Expr| {
+            self.pipeline(|rows, steps| {
+                let (numbers, nullable) = (rows.numbers_of_row(steps, None, of), self.facts.bounds(of).nullable);
+                [if of.ty.is_text() { text_and_present(steps, numbers, nullable).to_vec() } else { number_and_present(steps, numbers[0], nullable).to_vec() }]
+            })
+        };
+        let slide = |Slide { function, frame, stored }: &Slide| {
+            let (records, of) = match &stored.states[0].state {
+                State::Sample { of, ranks } => (value(of), OfFrame::Ranked(ranks.clone())),
+                State::Different(of) => (value(of), OfFrame::Different { is_text: of.ty.is_text() }),
+                _ => (records(stored), OfFrame::Merged(stored.layout.fields.iter().map(|field| field.merge).collect())),
+            };
+            let frames = (0..frame.excluded.parts()).map(|part| self.pipeline(|rows, steps| [rows.parts(steps, function, frame)[part].to_vec()]));
+            Slid { frames: frames.collect(), records, of }
         };
         Windows {
             levels: self.levels.clone(),
@@ -495,8 +506,8 @@ impl<'a> NumberedRows<'a> {
             WindowValue::Of { value, place, frame, ignores_nulls } => return self.of_frame(steps, function, place, value, frame, *ignores_nulls),
             WindowValue::Aggregate(aggregate, frame) => {
                 let parts = self.parts(steps, function, frame);
-                let is_same = |slide: &&(usize, &Slide)| (slide.1.function.partition, slide.1.function.order, slide.1.frame) == (function.partition, function.order, frame);
-                let slid = self.slides.iter().enumerate().find(|slide| is_same(&slide)).map(|(number, slide)| (number, &slide.stored));
+                let is_same = |slide: &Slide| (slide.function.partition, slide.function.order, slide.frame) == (function.partition, function.order, frame);
+                let slid = self.slides.iter().enumerate().filter(|(_, slide)| is_same(slide)).map(|(number, slide)| (number, &slide.stored)).collect();
                 let kept = Within { stored: &self.stored, starts_again: &self.starts_again, slid, partition, parts, has_rows: frame.has_current_row() };
                 return aggregated(steps, &query_of(aggregate, frame), self.facts, &kept, aggregate);
             }
@@ -742,8 +753,8 @@ struct Within<'a> {
     parts: Vec<[Value; 2]>,
     /// Whether it always has some rows.
     has_rows: bool,
-    /// What was merged for the frame itself.
-    slid: Option<(usize, &'a Stored)>,
+    /// What there is for the frame itself.
+    slid: Vec<(usize, &'a Stored)>,
 }
 
 impl Kept for Within<'_> {
@@ -753,11 +764,9 @@ impl Kept for Within<'_> {
             let rows = sum(steps, rows, Bounds::new(0, FAR));
             return vec![steps.add_bounded(bounds, |out| Step::Assume { out, value: rows })];
         }
-        if let Some((slid, stored)) = self.slid
-            && let Some(kept) = stored.states.iter().find(|kept| kept.state == *state)
-        {
-            let size = stored.layout.fields.len();
-            return kept.fields.clone().map(|field| steps.add(|out| Step::Merged { out, slid, size, field })).collect();
+        let of_frame = self.slid.iter().find_map(|(slid, stored)| Some((*slid, stored.layout.fields.len(), stored.fields(state)?)));
+        if let Some((slid, size, fields)) = of_frame {
+            return fields.map(|field| steps.add_bounded(bounds, |out| Step::Merged { out, slid, size, field })).collect();
         }
         // It can be there for several partitions.
         let is_own = |level: &Option<usize>| level.is_none_or(|level| level == self.partition);
@@ -787,6 +796,13 @@ impl Kept for Within<'_> {
             let zero = steps.constant(0, Type::Int64);
             steps.add(|out| Step::Select { out, condition, then: value, otherwise: zero })
         }).collect()
+    }
+
+    fn ranked(&self, steps: &mut Steps, of: &Expr, rank: Rank, bounds: Bounds) -> [Value; 2] {
+        let found = self.slid.iter().find_map(|(slid, stored)| Some((*slid, stored.layout.fields.len(), stored.ranked_fields(of, rank)?)));
+        let (slid, size, [count, value]) = found.expect("it's kept");
+        // Without any values, it's 0.
+        [(count, Bounds::new(0, FAR)), (value, Bounds { min: bounds.min.min(0), max: bounds.max.max(0), nullable: false })].map(|(field, bounds)| steps.add_bounded(bounds, |out| Step::Merged { out, slid, size, field }))
     }
 }
 

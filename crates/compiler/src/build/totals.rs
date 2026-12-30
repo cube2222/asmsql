@@ -178,7 +178,7 @@ fn aggregate(table: &mut Table, states: &[&Kept]) -> crate::Loop {
                 steps.push(Step::Extreme { value, slot, start, largest: *largest });
             }
             State::ExtremeText { .. } | State::Sketch(_) | State::Sample { .. } => unreachable!("these have loops of their own"),
-            State::Texts { .. } | State::Best(_) => unreachable!("queries with these have groups"),
+            State::Texts { .. } | State::Best(_) | State::Different(_) => unreachable!("queries with these have groups or windows"),
         }
     }
     steps.build(Input::Batch)

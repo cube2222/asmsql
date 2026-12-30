@@ -376,8 +376,8 @@ pub fn bounds(query: &Query, facts: &Facts, number: usize) -> Bounds {
         Aggregate::Spread { of: expr, kind } => Bounds { nullable: kind.of_sample || query.can_be_empty(expr, facts), ..Bounds::ANY },
         // It can be a bit more than there are rows.
         Aggregate::ApproximateCount { .. } => Bounds::new(0, i64::MAX),
-        Aggregate::Ranked { rank: Rank::Between(_), precision: Precision::Sketched, .. } => Bounds { nullable: true, ..Bounds::ANY },
-        Aggregate::Ranked { of: expr, precision: Precision::Sketched, .. } => Bounds { nullable: true, ..facts.bounds(&expr.clone().ordered()) },
+        Aggregate::Ranked { rank: Rank::Between(_), precision: Precision::Sketched | Precision::InFrame, .. } => Bounds { nullable: true, ..Bounds::ANY },
+        Aggregate::Ranked { of: expr, precision: Precision::Sketched | Precision::InFrame, .. } => Bounds { nullable: true, ..facts.bounds(&expr.clone().ordered()) },
         Aggregate::Pairs { .. } => Bounds { nullable: true, ..Bounds::ANY },
         Aggregate::Product(expr) => of(expr, Bounds::ANY),
         Aggregate::Bits { of: expr, .. } => of(expr, bounds_of_bits(facts.bounds(expr))),
@@ -540,9 +540,9 @@ pub trait Kept {
         numbers[0]
     }
 
-    /// The size of a sample, and its value with this rank.
+    /// How many values a sample or a frame has, and the one with this rank.
     fn ranked(&self, _: &mut Steps, _: &Expr, _: Rank, _: Bounds) -> [Value; 2] {
-        unreachable!("only totals keep these")
+        unreachable!("only totals and frames keep these")
     }
 
     /// Something of the best row, see [`Stored::best_value`].
@@ -621,6 +621,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             if query.can_be_empty(expr, facts) { null_if_none(steps, value, count) } else { value }
         }
         Aggregate::Spread { of, kind } => spread(steps, query, facts, stored, of, *kind),
+        Aggregate::ApproximateCount { of, precision: Precision::InFrame } => stored.read(steps, &State::Different(of.clone().ordered()), facts.count_bounds()),
         Aggregate::ApproximateCount { of, .. } => stored.read(steps, &State::Sketch(of.clone().ordered()), Bounds::new(0, i64::MAX)),
         Aggregate::Pairs { of, kind } => of_pairs(steps, facts, stored, of, *kind),
         Aggregate::Product(of) => {
@@ -656,7 +657,7 @@ fn aggregated_number(steps: &mut Steps, query: &Query, facts: &Facts, stored: &d
             let result = steps.add_bounded(Bounds { nullable: true, ..bounds }, |out| Step::NullIfNone { out, value: result, count });
             from_order(steps, result)
         }
-        Aggregate::Ranked { of, rank, precision: Precision::Sketched } => {
+        Aggregate::Ranked { of, rank, precision: Precision::Sketched | Precision::InFrame } => {
             let expr = of.clone().ordered();
             let bounds = if rank.is_value() { facts.bounds(&expr) } else { Bounds::ANY };
             let [size, value] = stored.ranked(steps, &expr, *rank, bounds);
@@ -826,6 +827,16 @@ fn unchecked(steps: &mut Steps, op: Arithmetic, left: Value, right: Value) -> Va
     steps.add_bounded(bounds, |out| Step::Arithmetic { out, op, left, right, check: None })
 }
 
+impl Stored {
+    /// Where the number of values is, and the one with this rank.
+    pub fn ranked_fields(&self, of: &Expr, rank: Rank) -> Option<[usize; 2]> {
+        self.states.iter().find_map(|kept| match &kept.state {
+            State::Sample { of: other, ranks } if other == of => ranks.iter().position(|other| *other == rank).map(|position| [kept.fields.start, kept.fields.start + 1 + position]),
+            _ => None,
+        })
+    }
+}
+
 impl Kept for Stored {
     fn read_all(&self, steps: &mut Steps, state: &State, bounds: Bounds) -> Vec<Value> {
         let fields = self.fields(state).unwrap_or_else(|| unreachable!("{state:?} is kept"));
@@ -833,11 +844,7 @@ impl Kept for Stored {
     }
 
     fn ranked(&self, steps: &mut Steps, of: &Expr, rank: Rank, bounds: Bounds) -> [Value; 2] {
-        let place = |kept: &super::states::Kept| match &kept.state {
-            State::Sample { of: other, ranks } if other == of => ranks.iter().position(|other| *other == rank).map(|position| [kept.fields.start, kept.fields.start + 1 + position]),
-            _ => None,
-        };
-        let [size, value] = self.states.iter().find_map(place).expect("it's kept");
+        let [size, value] = self.ranked_fields(of, rank).expect("it's kept");
         [(size, Bounds::new(0, i64::MAX)), (value, Bounds { nullable: false, ..bounds })].map(|(field, bounds)| steps.add_bounded(bounds, |out| Step::Field { out, field }))
     }
 

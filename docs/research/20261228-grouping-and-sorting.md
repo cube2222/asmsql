@@ -262,6 +262,27 @@ So neither says much about frames, and tests and benchmarks for them have to be 
 
 **The largest of 1,000 rows** took us 69 ms, DataFusion 4,384, and DuckDB 6,462, though over a sorted column, which helps us. (Graviton5 with 4 cores, 2026-12-26)
 
+### Quantiles and different values in frames
+
+For `median(x) OVER (ORDER BY t ROWS 99 PRECEDING)`, nothing can be added up. DuckDB has two ways ([source](https://github.com/duckdb/duckdb/blob/v2.0.1/extension/core_functions/include/core_functions/aggregate/quantile_state.hpp) of 2.0.1): a skip list with the values of the frame if the first two frames share more than three quarters of their rows, and otherwise a merge sort tree over the partition, as in [Vogelsgesang et al. 2022](https://dl.acm.org/doi/10.1145/3514221.3526184), of which we only found summaries. DataFusion looks for the middle of all values in the frame again for each row ([source](https://github.com/apache/datafusion/blob/main/datafusion/functions-aggregate/src/percentile_cont.rs)).
+
+**We use that frames never move backwards in SQL.** The values of a partition are sorted once, a frame is a bitmap over them, and each quantile is a pointer that moves by at most one bit for each row that comes in or leaves. For different values, each row knows the last and the next one with the same value. [The code](../../crates/runtime/src/sort/frame_values.rs) explains both. So the size of a frame hardly matters, and neither does whether it has a start. 6M rows of `lineitem` in the order of the file, on a Graviton5 with 8 cores next to other jobs (2026-12-30):
+
+| | Frame | DuckDB | Ours | DuckDB, CPU time | Ours |
+|---|---|---|---|---|---|
+| `median(l_extendedprice)` | 10 rows | 0.90 s | 0.29 s | 2.2 s | 0.79 s |
+| | 100 rows | 0.82 | 0.20 | 2.9 | 0.63 |
+| | 10,000 rows | 2.7 | 0.18 | 7.9 | 0.55 |
+| | 1M rows | 27.6 | 0.27 | 78 | 0.62 |
+| | All rows so far | 9.8 | 0.36 | 23 | 0.57 |
+| | 100 rows of each supplier | 1.5 | 0.23 | 3.0 | 0.45 |
+| `count(DISTINCT l_partkey)` | 100 rows | 4.9 | 0.20 | 9.6 | 0.33 |
+| | 1M rows | 5.5 | 0.22 | 11.8 | 0.35 |
+| | All rows so far | 5.7 | 0.20 | 10.7 | 0.35 |
+| `count(DISTINCT l_shipmode)` | 100 rows | 3.3 | 0.26 | 5.4 | 0.42 |
+
+For comparison, `max(l_extendedprice)` over 100 rows takes us 0.06 s, and DuckDB 0.55. Small frames are the slowest ones for medians, because the next bit is further away in a bitmap with few of them.
+
 ### The first row of each partition
 
 **DuckDB groups for `row_number() = 1`,** if there's one key in `ORDER BY`, with nulls last, and the partition only has columns ([source](https://github.com/duckdb/duckdb/blob/v2.0.1/src/optimizer/topn_window_elimination.cpp) of version 2.0.1):

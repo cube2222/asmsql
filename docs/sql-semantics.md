@@ -770,10 +770,11 @@ With `union_by_name = true`, or `--union-by-name` for all files, all of them say
 |---|---|---|---|---|
 | `IGNORE NULLS` | Error | In the brackets | Both | Both |
 | `count(DISTINCT x) OVER` a partition | Error | Works | Works | Works |
-| The same with an order | Error | Works | Works | Not supported |
+| The same with an order, or any other frame | Error | Works | Works | Works |
 | An alias from `SELECT` in `PARTITION BY` | Error | Works | Error | Works |
 | Frames whose size depends on the row | Error | Works | Error | Not supported |
-| `median` in a sliding frame | Error | Works | Works | Not supported |
+| `median` and other quantiles in a sliding frame | Error | Works | Works | Works for numbers, dates and times |
+| `mode`, `sum(DISTINCT x)` or `median(DISTINCT x)` in a sliding frame | Error | Works | - | Not supported |
 | A running sum that's too large in between | Works | Works | Wraps around | Error |
 | `string_agg(s, ',') OVER (ORDER BY o)`, `array_agg` | Works | Works | Works | Works |
 | The same with `ROWS BETWEEN 2 PRECEDING AND CURRENT ROW` | Works | Works | Error, also for all other frames that move | Works, but not with `EXCLUDE` |

@@ -56,7 +56,7 @@ pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, 
 pub use pipeline::{
     Best, BestFirst, BestText, Check, Code, ColumnSource, EachValue, ExtremeOfColumn, Field, FieldType, FirstGroups, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, Kind, Layout, Lookup, Loop, LeftOfGroup, ListItem, Made, MadeOf, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
-    Pipelines, RangeEnd, ReduceList, RangeFilter, RowFilter, RowValue, RowsToSort, RunningGroups, Sample, Scan, SecondEnd, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, Slid, Windows, has_only_digits, merge_spreads, multiplied, products_of,
+    Pipelines, RangeEnd, ReduceList, RangeFilter, RowFilter, RowValue, RowsToSort, RunningGroups, Sample, Scan, SecondEnd, Select, SortedGroups, Step, TextPart, Totals, Value, Ways, Searched, OfFrame, Slid, Windows, has_only_digits, merge_spreads, multiplied, products_of,
 };
 pub use plan::{
     Aggregate, Arithmetic, BestMatch, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Each, Estimate, Exact, Excluded, Expr, ExprKind, Facts, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, IntervalKind, JoinInput, JoinKind, JoinTree, KeyCondition, KeySet, OfPairs, Plan, PLACES_IN_MORSEL, Precision, Rank, Reduce, Schema, SmallInt, SortKey, Spread, StructFields, TextCondition, TextKeyCondition, TextOfRows, Type, UnsupportedColumn, WindowFunction, WindowPlace, WindowValue,

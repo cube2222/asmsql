@@ -521,9 +521,12 @@ impl Call {
             if nulls.is_some() {
                 return unsupported(&expr);
             }
-            let aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
-            if frame != Frame::WHOLE && aggregates.parts[0].needs_groups() {
-                return unsupported(format!("`{expr}`, because that's only possible for whole partitions"));
+            let mut aggregates = aggregates(&ast::Expr::Function(plain.clone()), &plain, scope)?;
+            if frame != Frame::WHOLE {
+                aggregates.parts = aggregates.parts.into_iter().map(Aggregate::in_frame).collect();
+                if aggregates.parts[0].needs_groups() {
+                    return unsupported(format!("`{expr}`, because that's only possible for whole partitions"));
+                }
             }
             Of::Aggregates(aggregates, frame)
         } else {

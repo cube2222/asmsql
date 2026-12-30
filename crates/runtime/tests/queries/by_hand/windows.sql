@@ -40,3 +40,15 @@ SELECT a, stddev(CASE WHEN a = 1 THEN b ELSE 5000000007 END) FROM (VALUES (1, 50
 SELECT o_custkey, o_orderkey, string_agg(o_orderstatus, ' > ') OVER w AS last_three, array_agg(o_orderkey) OVER (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS around, sum(o_totalprice) OVER w FROM orders WHERE o_custkey < 2000 WINDOW w AS (PARTITION BY o_custkey ORDER BY o_orderdate, o_orderkey ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
 ;
 SELECT max(length(names)), sum(length(names)), count(DISTINCT names) FROM (SELECT string_agg(c_name, ', ') OVER (PARTITION BY c_nationkey ORDER BY c_acctbal, c_custkey ROWS 20 PRECEDING) AS names FROM customer) AS t
+;
+-- The usual price of the last 100 orders, how far off each one is, and how many customers these were.
+SELECT o_orderkey, o_totalprice, median(o_totalprice::DOUBLE) OVER w AS usual, o_totalprice / median(o_totalprice::DOUBLE) OVER w AS times, count(DISTINCT o_custkey) OVER w AS customers
+FROM orders WHERE o_orderdate < DATE '1992-03-01' WINDOW w AS (ORDER BY o_orderdate, o_orderkey ROWS 99 PRECEDING) ORDER BY times DESC, o_orderkey LIMIT 20
+;
+-- How many different customers and clerks there were in the 30 days up to each day, and since the start.
+SELECT o_orderdate, count(DISTINCT o_custkey) OVER (ORDER BY o_orderdate RANGE INTERVAL 30 DAY PRECEDING) AS month, count(DISTINCT o_clerk) OVER (ORDER BY o_orderdate) AS clerks
+FROM orders WHERE o_custkey % 50 = 1 QUALIFY row_number() OVER (PARTITION BY o_orderdate ORDER BY o_orderkey) = 1 ORDER BY o_orderdate
+;
+-- The spread of the last quantities for each part.
+SELECT l_partkey, l_orderkey, l_linenumber, quantile_disc(l_quantity, 0.1) OVER w, quantile_disc(l_quantity, 0.9) OVER w, median(l_shipdate) OVER w
+FROM lineitem WHERE l_partkey < 200 WINDOW w AS (PARTITION BY l_partkey ORDER BY l_shipdate, l_orderkey, l_linenumber ROWS BETWEEN 5 PRECEDING AND 5 FOLLOWING EXCLUDE CURRENT ROW)

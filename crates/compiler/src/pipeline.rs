@@ -594,7 +594,7 @@ pub struct Windows {
     pub lists: Vec<Pipeline>,
     /// Ends of frames that depend on the values of the key, by the key.
     pub searched: Vec<Searched>,
-    /// Frames for which records are merged.
+    /// Frames that slide over the rows.
     pub slid: Vec<Slid>,
 }
 
@@ -607,14 +607,35 @@ pub struct Searched {
     pub is_after: Vec<bool>,
 }
 
-/// Merges records for the frame of each row, see [`slide`](crate::slide).
+/// Finds something out about the frame of each row, from a record for each of its rows.
 #[derive(Debug)]
 pub struct Slid {
-    /// Makes the two numbers of each frame, once everything was searched. If something in the middle is excluded, these are several parts, which are
-    /// merged after that.
+    /// Makes the two numbers of each frame, once everything was searched. If something in the middle is excluded, these are several parts, one after the other.
     pub frames: Vec<Pipeline>,
     pub records: Pipeline,
-    pub fields: Vec<Merge>,
+    pub of: OfFrame,
+}
+
+/// What there is for each frame in the end.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OfFrame {
+    /// Its records are merged like this, see [`slide`](crate::slide).
+    Merged(Vec<Merge>),
+    /// How many values it has, and those with these ranks. Without any values, that's 0. A record is a number, and whether it's there.
+    Ranked(Vec<Rank>),
+    /// How many different values it has. A record is a number or both of a text, and whether that's there.
+    Different { is_text: bool },
+}
+
+impl OfFrame {
+    /// How many numbers that is.
+    pub fn size(&self) -> usize {
+        match self {
+            OfFrame::Merged(fields) => fields.len(),
+            OfFrame::Ranked(ranks) => 1 + ranks.len(),
+            OfFrame::Different { .. } => 1,
+        }
+    }
 }
 
 /// Groups of rows whose first keys are the same, and how many of the first rows are needed of each.

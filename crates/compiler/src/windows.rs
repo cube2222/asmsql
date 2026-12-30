@@ -65,7 +65,7 @@ pub struct WindowState {
     pub lists: *const *const u64,
     /// For each [`Searched`](crate::Searched), the numbers that were found for the row with the number 0.
     pub searched: *const *const u64,
-    /// For each [`Slid`](crate::Slid), the merged record of the frame of this row.
+    /// For each [`Slid`](crate::Slid), what was found for the frame of this row.
     pub slid: *const *const i64,
 }
 

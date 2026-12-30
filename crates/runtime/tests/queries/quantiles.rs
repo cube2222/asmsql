@@ -240,7 +240,9 @@ fn unsupported_calls() {
         ("mode(DISTINCT a)", "mode(DISTINCT a)"),
         ("mode()", "needs a value"),
         ("median(a, 0.5)", "median(a, 0.5)"),
-        ("quantile_disc(a, 0.5) OVER (ORDER BY a)", "only possible for whole partitions"),
+        ("mode(a) OVER (ORDER BY a)", "only possible for whole partitions"),
+        ("quantile_disc(s, 0.5) OVER (ORDER BY a)", "only possible for whole partitions"),
+        ("median(DISTINCT a) OVER (ORDER BY a)", "only possible for whole partitions"),
     ] {
         let given = error(&format!("SELECT {item} FROM t"));
         assert!(given.contains(reason), "{item}: {given}");

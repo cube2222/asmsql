@@ -186,6 +186,38 @@ fn sliding_frames() {
     ]);
 }
 
+/// Quantiles and different values, which don't come from what each row has.
+#[test]
+fn values_in_frames() {
+    let mut queries = vec![];
+    for frame in [
+        "ORDER BY id ROWS 9 PRECEDING", "PARTITION BY k ORDER BY id", "ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 5 FOLLOWING", "PARTITION BY m ORDER BY id DESC ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING",
+        "ORDER BY x RANGE BETWEEN 3 PRECEDING AND 2 FOLLOWING", "PARTITION BY k ORDER BY m GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING", "ORDER BY id ROWS BETWEEN 5 PRECEDING AND 7 PRECEDING",
+        "ORDER BY id ROWS BETWEEN 6 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW", "PARTITION BY s ORDER BY k ROWS UNBOUNDED PRECEDING EXCLUDE GROUP", "ORDER BY m GROUPS 1 PRECEDING EXCLUDE TIES",
+        "PARTITION BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP",
+    ] {
+        let mut functions = vec!["count(DISTINCT x) OVER w, count(DISTINCT s) OVER w, count(DISTINCT day) OVER w, count(*) OVER w", "median(x) OVER w, quantile_cont(x, 0.25) OVER w, quantile_disc(x, [0.9, 0]) OVER w, max(x) OVER w, median(CAST(money AS DOUBLE)) OVER w, quantile_disc(money, 0.5) OVER w"];
+        // Which of the rows with the same key come first is up to each engine.
+        if !frame.contains("ORDER BY k ROWS") {
+            functions.push("quantile_disc(day, 0.3) OVER w, quantile_disc(y, 0.75) OVER w, median(x) FILTER (WHERE m > 1) OVER w, count(DISTINCT x) FILTER (WHERE s <> 'x') OVER w, count(DISTINCT x % 3) OVER w, median(y) OVER w");
+        }
+        queries.extend(functions.into_iter().map(|functions| format!("SELECT id, {functions} FROM a WINDOW w AS ({frame})")));
+    }
+    queries.extend([
+        "SELECT id, x - median(x) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING) AS d FROM a QUALIFY d > 2",
+        "SELECT id, median(x) OVER (PARTITION BY k ORDER BY id ROWS 3 PRECEDING), median(x) OVER (PARTITION BY k), count(DISTINCT s) OVER (ORDER BY id), count(DISTINCT s) OVER () FROM a",
+        "SELECT k, count(DISTINCT max(s)) OVER (ORDER BY k), median(sum(x)) OVER (ORDER BY k ROWS 2 PRECEDING) FROM a WHERE k IS NOT NULL GROUP BY k",
+        "SELECT id, count(DISTINCT s || 'a longer text') OVER (PARTITION BY k ORDER BY id ROWS 4 PRECEDING), count(DISTINCT [x, m]) OVER (ORDER BY id ROWS 20 PRECEDING) FROM a",
+        "SELECT a.id, b.id, count(DISTINCT b.x) OVER (PARTITION BY a.k ORDER BY a.id, b.id ROWS 5 PRECEDING) FROM a JOIN b ON a.k = b.k",
+        "SELECT id, median(day) OVER w, median(CAST(day AS TIMESTAMP)) OVER w, count(DISTINCT CAST(x AS DECIMAL(38, 0)) * 100000000000000000000) OVER w FROM a WINDOW w AS (ORDER BY id ROWS 7 PRECEDING)",
+    ].map(String::from));
+    compare_fixed("values-in-frames", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+    // Whatever is approximate elsewhere is exact here.
+    let engine = Engine::new(options());
+    let sql = "SELECT i, approx_count_distinct(i % 3) OVER w, approx_quantile(i, 0.5) OVER w, percentile_disc(0.5) WITHIN GROUP (ORDER BY i DESC) OVER w FROM generate_series(1, 5) AS t (i) WINDOW w AS (ORDER BY i ROWS 3 PRECEDING) ORDER BY i";
+    assert_eq!(conveniences::rows(&engine, sql).unwrap().1, ["1 1 1 1", "2 2 1 2", "3 3 2 2", "4 3 2 3", "5 3 3 4"]);
+}
+
 #[test]
 fn excluded_rows() {
     let mut queries = vec![];
@@ -255,7 +287,7 @@ fn random_window(columns: &[TestColumn], windows: &[String], random: &mut Random
         _ => format!("({order})"),
     };
     let nulls = *random.pick(&["", " IGNORE NULLS"]);
-    match random.below(12) {
+    match random.below(14) {
         0 => format!("row_number() OVER ({with_id})"),
         1 => format!("{}() OVER ({order})", random.pick(&["rank", "dense_rank", "percent_rank", "cume_dist"])),
         2 => format!("ntile({}) OVER ({with_id})", 1 + random.below(40)),
@@ -274,10 +306,15 @@ fn random_window(columns: &[TestColumn], windows: &[String], random: &mut Random
         }
         7 => format!("count(*) OVER {any_frame}"),
         8 => format!("count({}) OVER {any_frame}", name(random)),
+        12 => format!("count(DISTINCT {}) OVER {any_frame}", name(random)),
         kind => {
             let can_add: Vec<&TestColumn> = columns.iter().filter(|column| matches!(column.ty, Type::Int32 | Type::Int64)).collect();
             let floats: Vec<&TestColumn> = columns.iter().filter(|column| column.ty.is_float() && !column.name.starts_with("extreme")).collect();
             match kind {
+                13 if let Some(column) = columns.iter().find(|column| matches!(column.ty, Type::Int32 | Type::Int64) && !column.name.starts_with("extreme")) => {
+                    let function = random.pick(&["median(X)", "quantile_cont(X, 0.75)", "quantile_disc(X, 0.25)", "quantile_disc(X, [0.5, 0, 1])"]).replace('X', &column.name);
+                    format!("{function} OVER {any_frame}")
+                }
                 9 if !can_add.is_empty() => format!("{}({}) OVER {any_frame}", random.pick(&["sum", "avg"]), random.pick(&can_add).name),
                 // The order of others changes the last digits.
                 10 if !floats.is_empty() => format!("sum({}) OVER ({with_id}{rows})", random.pick(&floats).name),
@@ -664,8 +701,8 @@ fn errors() {
         "SELECT lag(DISTINCT id) OVER () FROM t",
         "SELECT lag(id, id IGNORE NULLS) OVER () FROM t",
         "SELECT lag(id, 1, 'x' || 'y') OVER () FROM t",
-        "SELECT median(id) OVER (ORDER BY id) FROM t",
-        "SELECT count(DISTINCT id) OVER (ORDER BY id) FROM t",
+        "SELECT mode(id) OVER (ORDER BY id) FROM t",
+        "SELECT sum(DISTINCT id) OVER (ORDER BY id) FROM t",
         "SELECT count(*) OVER (GROUPS 1 PRECEDING) FROM t",
         "SELECT count(*) OVER (ORDER BY id ROWS -1 PRECEDING) FROM t",
         "SELECT count(*) OVER (ORDER BY id ROWS id PRECEDING) FROM t",

@@ -3,7 +3,7 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::*;
-use std::{cmp::Ordering, collections::BTreeMap, ops::Range, ptr::{null, null_mut}, sync::{LazyLock, Mutex}};
+use std::{cmp::Ordering, collections::{BTreeMap, BTreeSet}, ops::Range, ptr::{null, null_mut}, sync::{LazyLock, Mutex}};
 
 struct Random(u64);
 
@@ -1526,6 +1526,17 @@ impl Expressions<'_> {
         Frame { units, start, end, excluded }
     }
 
+    /// Something about the values in a frame, for which nothing can be merged.
+    fn of_values(&mut self) -> Aggregate {
+        let precision = Precision::InFrame;
+        if self.random.chance(40) {
+            return Aggregate::ApproximateCount { of: self.any(1), precision };
+        }
+        let fraction = Fraction::new(self.random.below(5) as u64, 4).unwrap();
+        let rank = self.random.pick(&[Rank::Below, Rank::Above, Rank::Between, Rank::First, Rank::Last])(fraction);
+        Aggregate::Ranked { of: if !self.exact.is_empty() && self.random.chance(30) { self.exact_float() } else { self.number(1) }, rank, precision }
+    }
+
     fn window(&mut self, partition: usize, order: usize, growing: Option<&(Expr, usize)>) -> WindowFunction {
         let whole = |input: &mut Self| {
             let columns: Vec<Expr> = input.columns.iter().filter(|column| matches!(column.ty, Type::Int32 | Type::Int64)).cloned().collect();
@@ -1552,6 +1563,7 @@ impl Expressions<'_> {
                 };
                 WindowValue::Of { place, value: self.output(), frame: self.frame(growing), ignores_nulls: self.random.chance(40) }
             }
+            10 if self.random.chance(50) => WindowValue::Aggregate(self.of_values(), self.frame(growing)),
             _ => WindowValue::Aggregate(self.aggregate(), self.frame(growing)),
         };
         WindowFunction { partition, order, value }
@@ -1674,6 +1686,25 @@ fn cut(rows: usize, random: &mut Random) -> Vec<Range<usize>> {
     let mut ends: Vec<usize> = (0..random.below(3)).map(|_| random.below(rows + 1)).chain([0, rows]).collect();
     ends.sort();
     ends.windows(2).map(|pair| pair[0]..pair[1]).collect()
+}
+
+/// What the runtime finds for a frame with these records.
+fn of_values<'a>(of: &OfFrame, records: impl Iterator<Item = &'a [i64]>) -> Vec<i64> {
+    let OfFrame::Ranked(ranks) = of else {
+        let bytes = |record: &[i64]| match record {
+            [first, rest, _] => unsafe { Text { first: *first as u64, rest: *rest as u64 }.bytes().to_vec() },
+            _ => record[0].to_le_bytes().to_vec(),
+        };
+        return vec![records.map(bytes).collect::<BTreeSet<Vec<u8>>>().len() as i64];
+    };
+    let mut values: Vec<i64> = records.map(|record| record[0]).collect();
+    values.sort_unstable();
+    let number = |rank: &Rank| match values.len() {
+        0 => 0,
+        count if rank.is_value() => values[rank.row(count)],
+        count => rank.distance(count).to_bits() as i64,
+    };
+    [values.len() as i64].into_iter().chain(ranks.iter().map(number)).collect()
 }
 
 /// Calculates window functions for rows that are sorted already: with simple versions of the kernels and the interpreter for pipelines, and with
@@ -1826,10 +1857,14 @@ fn check_windows(order: &Order, windows: &Windows, width: usize, rows: Vec<Vec<i
     memory.push(range(&searched));
     memory.extend(own_searched.iter().map(|numbers| range(numbers)));
 
-    // Records that are merged for each frame.
+    // What there is for each frame.
     let mut own_slid = vec![];
-    for Slid { frames, records, fields } in &windows.slid {
-        let size = fields.len();
+    for Slid { frames, records, of } in &windows.slid {
+        let size = match of {
+            OfFrame::Merged(fields) => fields.len(),
+            OfFrame::Ranked(_) | OfFrame::Different { is_text: false } => 2,
+            OfFrame::Different { is_text: true } => 3,
+        };
         let (status, records_expected) = output(records, &numbered);
         let own = run_pipeline(records, size, &NO_WINDOWS, &[], 0..count, random);
         assert_eq!(own.0, status, "{}", context());
@@ -1837,6 +1872,20 @@ fn check_windows(order: &Order, windows: &Windows, width: usize, rows: Vec<Vec<i
             return None;
         }
         assert_eq!(own.1, records_expected.concat(), "{}", context());
+        let OfFrame::Merged(fields) = of else {
+            let parts: Vec<Vec<Vec<i64>>> = frames.iter().map(|frames| {
+                let (status, expected) = output(frames, &numbered);
+                assert_eq!(run_pipeline(frames, 2, &state, &memory, 0..count, random), (status, expected.concat()), "{}", context());
+                expected
+            }).collect();
+            let found: Vec<Vec<i64>> = (0..count).map(|row| {
+                let rows = parts.iter().flat_map(|part| part[row][0]..part[row][1]);
+                of_values(of, rows.map(|row| &records_expected[row as usize][..]).filter(|record| record[size - 1] == 1))
+            }).collect();
+            own_slid.push(found.concat());
+            numbered.slid.push(found);
+            continue;
+        };
         let mut records_expected = records_expected;
         find_recorded(&mut records_expected, fields.iter().copied());
         let added: Vec<AddedUp> = fields.iter().map(|merge| AddedUp { merge: *merge, level: None }).collect();

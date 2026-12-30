@@ -200,3 +200,31 @@ SELECT id, left(sha1(email), 10) AS anonymous FROM users ORDER BY id LIMIT 3
 -- 1 | 85e20fa15f
 -- 2 | d5f689ff22
 -- 3 | 46c90f593b
+;
+-- As in DuckDB and DataFusion
+SELECT id, amount, median(amount) OVER (ORDER BY ordered_at, id ROWS 2 PRECEDING) AS usual FROM orders ORDER BY ordered_at, id
+-- id | amount | usual
+-- 101 | 25.00 | 25.0
+-- 102 | 99.90 | 62.45
+-- 103 | 15.50 | 25.0
+-- 104 | 250.00 | 99.9
+-- 105 | 12.25 | 15.5
+-- 106 | 80.00 | 80.0
+-- 107 | 45.10 | 45.1
+-- 108 | 45.10 | 45.1
+-- 109 | NULL | 45.1
+-- 110 | 5.00 | 25.05
+;
+-- As in DuckDB and DataFusion
+SELECT ordered_at::DATE AS day, count(DISTINCT user_id) OVER (ORDER BY ordered_at::DATE RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW) AS active FROM orders ORDER BY day, id
+-- day | active
+-- 2024-01-05 | 1
+-- 2024-01-20 | 1
+-- 2024-01-31 | 1
+-- 2024-02-02 | 1
+-- 2024-02-14 | 1
+-- 2024-03-01 | 1
+-- 2024-03-15 | 2
+-- 2024-03-15 | 2
+-- 2024-05-01 | 1
+-- 2024-05-02 | 2

@@ -1074,7 +1074,7 @@ impl<S: Source> Builder<'_, S> {
                 return Some(vec![first, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone(), is_item }), last]);
             }
             State::Best(_) => unreachable!("it's calculated from more than one value"),
-            State::Sketch(_) | State::Sample { .. } => unreachable!("these are only without groups"),
+            State::Sketch(_) | State::Sample { .. } | State::Different(_) => unreachable!("these are only without groups"),
         };
         Some(vec![value])
     }
@@ -1193,6 +1193,12 @@ fn hash(steps: &mut Steps, of: Vec<(Value, ColumnType)>, hashing: GroupHashing) 
 pub fn text_and_present(steps: &mut Steps, [first, rest]: [Value; 2], nullable: bool) -> [Value; 3] {
     let present = steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value: first });
     [or_zero(steps, first, nullable), or_zero(steps, rest, nullable), present]
+}
+
+/// The number, and 1. Both are 0 if it's null.
+pub fn number_and_present(steps: &mut Steps, value: Value, nullable: bool) -> [Value; 2] {
+    let present = steps.add_bounded(Type::Boolean.limits(), |out| Step::Present { out, value });
+    [or_zero(steps, value, nullable), present]
 }
 
 fn or_zero(steps: &mut Steps, value: Value, nullable: bool) -> Value {

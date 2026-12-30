@@ -38,6 +38,8 @@ pub enum Precision {
     Rough,
     /// Each thread only keeps something small about the values, without any groups: a [`Sketch`](crate::Sketch), or a random sample.
     Sketched,
+    /// It's exact, and about a [frame](super::Frame) that slides over the rows. The runtime knows which values are in there, without any groups.
+    InFrame,
 }
 
 impl Precision {
@@ -52,7 +54,7 @@ pub enum Aggregate {
     CountRows,
     /// How many values aren't null.
     Count(Expr),
-    /// About how many different values there are.
+    /// How many different values there are, or about how many. That depends on the precision.
     ApproximateCount { of: Expr, precision: Precision },
     /// The others are null if there are no values. If this and the average are about floats, they have 64 bits.
     Sum(Expr),
@@ -234,11 +236,25 @@ impl Aggregate {
         if let Aggregate::ApproximateCount { of, .. } = self { Aggregate::Distinct(Box::new(Aggregate::Count(of))) } else { self }
     }
 
+    /// The same for a frame that slides over the rows. Those that are only possible for groups stay as they are.
+    pub fn in_frame(self) -> Aggregate {
+        let precision = Precision::InFrame;
+        match self {
+            Aggregate::Distinct(of) => match *of {
+                Aggregate::Count(of) => Aggregate::ApproximateCount { of, precision },
+                of => Aggregate::Distinct(Box::new(of)),
+            },
+            Aggregate::ApproximateCount { of, .. } => Aggregate::ApproximateCount { of, precision },
+            Aggregate::Ranked { of, rank, .. } if !of.ty.is_text() => Aggregate::Ranked { of, rank, precision },
+            other => other,
+        }
+    }
+
     /// Whether it's only possible for groups. That goes for everything that needs all values at once: to sort them, or to find out which ones are the same. And for
     /// what keeps more of a row than a few numbers. For all others, it's enough to go through the rows in any order.
     pub fn needs_groups(&self) -> bool {
         match self {
-            Aggregate::ApproximateCount { precision, .. } | Aggregate::Ranked { precision, .. } => *precision != Precision::Sketched,
+            Aggregate::ApproximateCount { precision, .. } | Aggregate::Ranked { precision, .. } => !matches!(precision, Precision::Sketched | Precision::InFrame),
             _ => matches!(self, Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_)),
         }
     }

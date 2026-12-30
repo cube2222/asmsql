@@ -16,7 +16,7 @@
 //!
 //! Rows with the same place in the order stay in the one that they came in, so the same query always has the same result.
 
-use super::{Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task, if_apart, groups::Groups, parts::split, run, tasks};
+use super::{Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task, frame_values::{self, InFrame, Records}, groups::Groups, if_apart, parts::split, run, tasks};
 use crate::{
     Result,
     kernels::compile,
@@ -28,7 +28,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    AddedUp, GroupState, MOST_LEVELS, Order, Place, SEARCHED, SearchFn, SearchState, Searched, Slid, SlideFn, SlideState, SortState, Sorter, WindowFn, WindowKernel, WindowState,
+    AddedUp, GroupState, MOST_LEVELS, OfFrame, Order, Place, SEARCHED, SearchFn, SearchState, Searched, Slid, SlideFn, SlideState, SortState, Sorter, WindowFn, WindowKernel, WindowState,
     Windows, add_records, group_size, search, slide,
 };
 use std::{
@@ -242,11 +242,24 @@ impl Searching<'_> {
     }
 }
 
-/// Merges records for the frame of each row. See [`Slid`].
+/// Finds something out about the frame of each row. See [`Slid`].
 struct Sliding<'q> {
     /// One for each part of a frame.
     frames: Vec<GroupKernel<'q>>,
     records: GroupKernel<'q>,
+    /// How many numbers a record has, and how many there are for a frame in the end.
+    words: usize,
+    size: usize,
+    how: How<'q>,
+}
+
+enum How<'q> {
+    Merging(Merging),
+    /// It's about the values, see [`frame_values`].
+    Values { of: &'q OfFrame, is_text: bool },
+}
+
+struct Merging {
     /// None of them starts again.
     fields: Vec<AddedUp>,
     slide: Kernel,
@@ -297,12 +310,16 @@ impl<'a, 'q> Calculation<'a, 'q> {
             searches: searched.iter().map(|Searched { rows, is_after }| {
                 Searching { rows: GroupKernel::new(rows), words: SEARCHED + is_after.len(), is_after, search: compile(|| search(is_after)) }
             }).collect(),
-            slides: slid.iter().map(|Slid { frames, records, fields }| Sliding {
-                frames: frames.iter().map(GroupKernel::new).collect(),
-                records: GroupKernel::new(records),
-                fields: fields.iter().map(|merge| AddedUp { merge: *merge, level: None }).collect(),
-                slide: compile(|| slide(fields)),
-                total: OnceLock::new(),
+            slides: slid.iter().map(|Slid { frames, records, of }| {
+                let (words, how) = match of {
+                    OfFrame::Merged(fields) => {
+                        let added_up = fields.iter().map(|merge| AddedUp { merge: *merge, level: None }).collect();
+                        (fields.len(), How::Merging(Merging { fields: added_up, slide: compile(|| slide(fields)), total: OnceLock::new() }))
+                    }
+                    OfFrame::Ranked(_) => (Records::size(false), How::Values { of, is_text: false }),
+                    OfFrame::Different { is_text } => (Records::size(*is_text), How::Values { of, is_text: *is_text }),
+                };
+                Sliding { frames: frames.iter().map(GroupKernel::new).collect(), records: GroupKernel::new(records), words, size: of.size(), how }
             }).collect(),
             output: GroupKernel::new(&order.output),
         }
@@ -386,53 +403,61 @@ impl<'a, 'q> Calculation<'a, 'q> {
         own.searched_at.extend(self.searches.iter().zip(&own.found).map(|(searching, found)| found.as_ptr().wrapping_sub(range.start * searching.is_after.len())));
         let known = WindowState { searched: own.searched_at.as_ptr(), ..known.clone() };
 
-        own.merged.resize_with(self.slides.len(), Vec::new);
-        for (number, (sliding, merged)) in self.slides.iter().zip(&mut own.merged).enumerate() {
-            let size = sliding.fields.len();
-            let records = if let Some(shared) = shared { shared.slid[number].records.numbers.as_ptr() } else {
+        own.slid.resize_with(self.slides.len(), Vec::new);
+        own.in_frames.resize_with(self.slides.len(), || None);
+        let mut slid = std::mem::take(&mut own.slid);
+        for (number, (sliding, slid)) in self.slides.iter().zip(&mut slid).enumerate() {
+            own.frames.resize_with(sliding.frames.len(), Vec::new);
+            for (kernel, frames) in sliding.frames.iter().zip(&mut own.frames) {
+                frames.clear();
+                frames.reserve(count);
+                unsafe {
+                    make(kernel, rows, range.clone(), &known, frames.as_mut_ptr().cast())?;
+                    frames.set_len(count);
+                }
+            }
+            if shared.is_none() {
                 own.records.clear();
-                own.records.reserve(count * size);
-                unsafe { make(&sliding.records, rows, range.clone(), &NO_WINDOW_STATE, own.records.as_mut_ptr())? };
-                own.records.as_ptr().wrapping_sub(range.start * size)
-            };
-            merged.clear();
-            for frames in &sliding.frames {
-                own.frames.clear();
-                own.frames.reserve(count);
+                own.records.reserve(count * sliding.words);
                 unsafe {
-                    make(frames, rows, range.clone(), &known, own.frames.as_mut_ptr().cast())?;
-                    own.frames.set_len(count);
-                }
-                let ([start, end], [last_start, last_end]) = (own.frames[0], own.frames[count - 1]);
-                let pivot = start.max(end);
-                let mut sums = vec![0; size];
-                // If several threads work on the partition, each one could otherwise start by adding up nearly all of it.
-                let middle = shared.map_or(pivot, |shared| {
-                    let middle = last_start.min(pivot);
-                    shared.slid[number].add_up(sliding, middle as usize..pivot as usize, &mut sums);
-                    middle
-                });
-                let room = (middle - start).max(last_start.max(last_end).saturating_sub(pivot)) as usize + 1;
-                if own.before.as_ref().is_none_or(|before| before.room() < room * size) {
-                    own.before = Some(Chunk::new(room * size, self.shared.memory)?);
-                }
-                let before = own.before.as_mut().expect("it was just made").numbers.as_mut_ptr();
-                merged.reserve(count * size);
-                let state = SlideState { records, output: merged.spare_capacity_mut().as_mut_ptr().cast(), before, middle: [middle, pivot], sums: sums.as_ptr() };
-                unsafe {
-                    sliding.slide.function::<SlideFn>()(own.frames.as_ptr(), count, &state);
-                    merged.set_len(merged.len() + count * size);
+                    make(&sliding.records, rows, range.clone(), &NO_WINDOW_STATE, own.records.as_mut_ptr())?;
+                    own.records.set_len(count * sliding.words);
                 }
             }
-            // It's rare that there are several parts.
-            let (first, others) = merged.split_at_mut(count * size);
-            for part in others.chunks_exact(count * size) {
-                first.chunks_exact_mut(size).zip(part.chunks_exact(size)).for_each(|(sums, record)| add_records(&sliding.fields, |_| false, sums, record));
+            slid.clear();
+            let shared = shared.map(|shared| (shared, &shared.slid[number]));
+            match &sliding.how {
+                How::Merging(merging) => merging.merge(range.clone(), shared.map(|(_, shared)| shared), own, self.shared.memory, slid)?,
+                How::Values { of, is_text } => self.of_values(of, *is_text, number, range.start, shared, own, slid)?,
             }
-            merged.truncate(count * size);
         }
+        own.slid = slid;
         own.slid_at.clear();
-        own.slid_at.extend(self.slides.iter().zip(&own.merged).map(|(sliding, merged)| merged.as_ptr().wrapping_sub(range.start * sliding.fields.len())));
+        own.slid_at.extend(self.slides.iter().zip(&own.slid).map(|(sliding, slid)| slid.as_ptr().wrapping_sub(range.start * sliding.size)));
+        Ok(())
+    }
+
+    /// Finds out something about the values in the frames of some rows, starting with this one. `number` is that of the slide.
+    #[allow(clippy::too_many_arguments)]
+    fn of_values(&self, of: &OfFrame, is_text: bool, number: usize, start: usize, shared: Option<(&LargeFrames, &LargeSlide)>, own: &mut Frames<'a>, slid: &mut Vec<i64>) -> Result<()> {
+        let memory = self.shared.memory;
+        let Some((LargeFrames { start: partition, .. }, LargeSlide { known, .. })) = shared else {
+            // All of their partitions are here, so rows are counted from the first one of these.
+            own.frames.iter_mut().flatten().flatten().for_each(|row| *row -= start as u64);
+            let known = frame_values::Known::new(of, Records { numbers: &own.records, is_text }, own.frames.len() > 1, None, memory)?;
+            InFrame::new(of, &known, memory)?.go_on(&known, &own.frames, slid);
+            return Ok(());
+        };
+        let known = known.as_ref().expect("it was prepared");
+        // Threads usually get rows that come after those they had before. Then the frame only has to go on.
+        let in_frame = &mut own.in_frames[number];
+        if in_frame.as_ref().is_none_or(|(of, frame)| of != partition || !frame.is_before(&own.frames)) {
+            // The old one goes first, because of its memory.
+            *in_frame = None;
+            *in_frame = Some((*partition, InFrame::new(of, known, memory)?));
+        }
+        let (_, in_frame) = in_frame.as_mut().expect("it was just made");
+        in_frame.go_on(known, &own.frames, slid);
         Ok(())
     }
 
@@ -500,7 +525,7 @@ impl<'a, 'q> Calculation<'a, 'q> {
         for (number, segment) in &mut segments {
             large[*number].add_segment(self, segment);
         }
-        large.iter_mut().for_each(|large| large.finish(self));
+        large.iter_mut().try_for_each(|large| large.finish(self, threads, cancel))?;
         // What the records add up to is needed for all rows before the first one of them is done.
         let segments = &segments;
         in_parallel(threads.min(segments.len()), segments.iter(), cancel, || Ok(()), |(), (number, segment)| large[*number].prepare(self, rows, segment))?;
@@ -528,11 +553,13 @@ struct Frames<'a> {
     searched: Vec<i64>,
     found: Vec<Vec<u64>>,
     searched_at: Vec<*const u64>,
-    /// The numbers of the first row of each frame, and the one after the last. The records that are merged for these, and the results.
-    frames: Vec<[u64; 2]>,
+    /// For each part of a frame, the numbers of its first row, and the one after the last. What's known about each row, and what's found for the frames.
+    frames: Vec<Vec<[u64; 2]>>,
     records: Vec<i64>,
-    merged: Vec<Vec<i64>>,
+    slid: Vec<Vec<i64>>,
     slid_at: Vec<*const i64>,
+    /// The values in the last frame of a large partition, and where that starts.
+    in_frames: Vec<Option<(usize, InFrame<'a>)>>,
     /// See [`SlideState::before`].
     before: Option<Chunk<'a>>,
 }
@@ -710,6 +737,8 @@ const BLOCK: usize = 128;
 
 /// What threads share for the frames of a large partition.
 struct LargeFrames<'a> {
+    /// The first row of the partition.
+    start: usize,
     /// For each search, its rows.
     searched: Vec<Chunk<'a>>,
     slid: Vec<LargeSlide<'a>>,
@@ -719,21 +748,23 @@ struct LargeSlide<'a> {
     records: Chunk<'a>,
     /// First what each block of records adds up to, and then what each two of those before do, until there's only one left.
     blocks: Vec<Vec<i64>>,
+    /// If it's about the values. Then the records aren't needed anymore.
+    known: Option<frame_values::Known<'a>>,
 }
 
 impl LargeSlide<'_> {
     /// Adds the records of some rows to others.
-    fn add_up(&self, sliding: &Sliding, rows: Range<usize>, sums: &mut [i64]) {
+    fn add_up(&self, merging: &Merging, rows: Range<usize>, sums: &mut [i64]) {
         let size = sums.len();
         let blocks = rows.start.div_ceil(BLOCK)..rows.end / BLOCK;
         if blocks.is_empty() {
-            return sliding.add_up(self.records.numbers.as_ptr(), rows, sums);
+            return merging.add_up(self.records.numbers.as_ptr(), rows, sums);
         }
-        sliding.add_up(self.records.numbers.as_ptr(), rows.start..blocks.start * BLOCK, sums);
-        sliding.add_up(self.records.numbers.as_ptr(), blocks.end * BLOCK..rows.end, sums);
+        merging.add_up(self.records.numbers.as_ptr(), rows.start..blocks.start * BLOCK, sums);
+        merging.add_up(self.records.numbers.as_ptr(), blocks.end * BLOCK..rows.end, sums);
         let Range { mut start, mut end } = blocks;
         for level in &self.blocks {
-            let mut add = |block: usize| add_records(&sliding.fields, |_| false, sums, &level[block * size..][..size]);
+            let mut add = |block: usize| add_records(&merging.fields, |_| false, sums, &level[block * size..][..size]);
             if start % 2 == 1 && start < end {
                 add(start);
                 start += 1;
@@ -768,7 +799,42 @@ impl LargeSlide<'_> {
     }
 }
 
-impl Sliding<'_> {
+impl Merging {
+    /// Merges the records for the frames of some rows, which are in `own`.
+    fn merge<'a>(&self, range: Range<usize>, shared: Option<&LargeSlide>, own: &mut Frames<'a>, memory: &'a QueryMemory, merged: &mut Vec<i64>) -> Result<()> {
+        let (count, size) = (range.len(), self.fields.len());
+        let records = shared.map_or_else(|| own.records.as_ptr().wrapping_sub(range.start * size), |shared| shared.records.numbers.as_ptr());
+        for frames in &own.frames {
+            let ([start, end], [last_start, last_end]) = (frames[0], frames[count - 1]);
+            let pivot = start.max(end);
+            let mut sums = vec![0; size];
+            // If several threads work on the partition, each one could otherwise start by adding up nearly all of it.
+            let middle = shared.map_or(pivot, |shared| {
+                let middle = last_start.min(pivot);
+                shared.add_up(self, middle as usize..pivot as usize, &mut sums);
+                middle
+            });
+            let room = (middle - start).max(last_start.max(last_end).saturating_sub(pivot)) as usize + 1;
+            if own.before.as_ref().is_none_or(|before| before.room() < room * size) {
+                own.before = Some(Chunk::new(room * size, memory)?);
+            }
+            let before = own.before.as_mut().expect("it was just made").numbers.as_mut_ptr();
+            merged.reserve(count * size);
+            let state = SlideState { records, output: merged.spare_capacity_mut().as_mut_ptr().cast(), before, middle: [middle, pivot], sums: sums.as_ptr() };
+            unsafe {
+                self.slide.function::<SlideFn>()(frames.as_ptr(), count, &state);
+                merged.set_len(merged.len() + count * size);
+            }
+        }
+        // It's rare that there are several parts.
+        let (first, others) = merged.split_at_mut(count * size);
+        for part in others.chunks_exact(count * size) {
+            first.chunks_exact_mut(size).zip(part.chunks_exact(size)).for_each(|(sums, record)| add_records(&self.fields, |_| false, sums, record));
+        }
+        merged.truncate(count * size);
+        Ok(())
+    }
+
     /// Adds the records of some rows to others.
     fn add_up(&self, records: *const i64, rows: Range<usize>, sums: &mut [i64]) {
         let kernel = self.total.get_or_init(|| compile(|| WindowKernel::AddUp { fields: self.fields.clone(), writes: false }.generate()));
@@ -797,8 +863,9 @@ impl<'a> Large<'a> {
         records.numbers.resize(calculation.fields, 0);
         let found = Found { flags: Vec::with_capacity(count), groups: vec![vec![]; calculation.levels()], counts: [0; MOST_LEVELS] };
         let frames = LargeFrames {
+            start: rows.start,
             searched: calculation.searches.iter().map(|search| Chunk::new(count * search.words, memory)).collect::<Result<_>>()?,
-            slid: calculation.slides.iter().map(|slide| Ok(LargeSlide { records: Chunk::new(count * slide.fields.len(), memory)?, blocks: vec![vec![]] })).collect::<Result<_>>()?,
+            slid: calculation.slides.iter().map(|slide| Ok(LargeSlide { records: Chunk::new(count * slide.words, memory)?, blocks: vec![vec![]], known: None })).collect::<Result<_>>()?,
         };
         Ok(Large { rows, found, records, lists: vec![vec![]; calculation.lists.len()], sums: vec![0; calculation.fields], frames, _reservation: memory.reserve(count)? })
     }
@@ -826,12 +893,16 @@ impl<'a> Large<'a> {
         calculation.lists(rows, range.clone(), &mut lists)?;
         let mut blocks = vec![];
         for (slide, of_all) in calculation.slides.iter().zip(&self.frames.slid) {
-            let size = slide.fields.len();
+            let size = slide.words;
             let records = of_all.records.numbers.as_ptr();
             unsafe { make(&slide.records, rows, range.clone(), &NO_WINDOW_STATE, records.cast_mut().add(range.start * size))? };
+            let How::Merging(merging) = &slide.how else {
+                blocks.push(vec![]);
+                continue;
+            };
             blocks.push(range.clone().step_by(BLOCK).flat_map(|start| {
                 let mut sums = vec![0; size];
-                slide.add_up(records, start..range.end.min(start + BLOCK), &mut sums);
+                merging.add_up(records, start..range.end.min(start + BLOCK), &mut sums);
                 sums
             }).collect());
         }
@@ -861,11 +932,22 @@ impl<'a> Large<'a> {
     }
 
     /// Once all segments are there.
-    fn finish(&mut self, calculation: &Calculation) {
+    fn finish(&mut self, calculation: &Calculation<'a, '_>, threads: usize, cancel: &Cancel) -> Result<()> {
         let rows = self.rows.len();
         end_groups(&mut self.found.groups, self.found.counts, rows);
         self.lists.iter_mut().for_each(|list| list.push(AFTER_ALL));
-        self.frames.slid.iter_mut().zip(&calculation.slides).for_each(|(slid, sliding)| slid.finish(&sliding.fields));
+        for (slid, sliding) in self.frames.slid.iter_mut().zip(&calculation.slides) {
+            match &sliding.how {
+                How::Merging(merging) => slid.finish(&merging.fields),
+                How::Values { of, is_text } => {
+                    let memory = calculation.shared.memory;
+                    let mut records = std::mem::replace(&mut slid.records, Chunk::new(0, memory)?);
+                    unsafe { records.numbers.set_len(rows * sliding.words) };
+                    slid.known = Some(frame_values::Known::new(of, Records { numbers: &records.numbers, is_text: *is_text }, sliding.frames.len() > 1, Some((threads, cancel)), memory)?);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn state(&self, segment: &Segment) -> WindowState {

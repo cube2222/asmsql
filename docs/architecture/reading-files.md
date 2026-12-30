@@ -25,7 +25,7 @@ filter:  l_orderkey, l_shipmode   → 85,954 of 614,400 rows
 read:    l_extendedprice, only in these rows
 ```
 
-1. **Opening.** All footers are read before planning, even for a `LIMIT`. They have the smallest and largest values, so row groups without a possible match are skipped, also for [joins](joins-and-subqueries.md). `min`, `max` and `count` can even come from the footers alone, if these say that their bounds are exact. If not, `min` and `max` at least [start with the best row groups](grouping-and-sorting.md), also next to a `count` that the footers do have.
+1. **Opening.** All footers are read before planning, unless there are [many files](#many-files). They have the smallest and largest values, so row groups without a possible match are skipped, also for [joins](joins-and-subqueries.md). `min`, `max` and `count` can even come from the footers alone, if these say that their bounds are exact. If not, `min` and `max` at least [start with the best row groups](grouping-and-sorting.md), also next to a `count` that the footers do have.
 2. **Looking for single values** (`parquet/search.rs`), for `x = 5`, `x IN (...)`, and joins with a small table. A Bloom filter says that a value certainly isn't in a row group, before anything else of it is read. If all pages of a column have codes, its dictionary says the same without decompressing the others, also for files without filters.
 3. **Leaving out pages** (`parquet/index.rs`). If the file has a page index, that says how small and large the values of each page are. With all conditions of a query, it gives ranges of rows, and no column needs the pages without any of them. For `ORDER BY t LIMIT 10`, it also says which pages have the first rows.
 4. **Fetching.** An IO task gets the needed columns of a row group and puts them into a queue, for [`ORDER BY` with `LIMIT`, `min` and `max`](grouping-and-sorting.md) the best ones first. One thread then processes the row group. If a file isn't in memory yet, only the needed pages are read.
@@ -48,13 +48,35 @@ with help:     ────────────►  ───────►
 - **Only if it's worth it.** The thread looks every 4 batches how long it takes for its rows, and takes the faster one of the last two, because one of them may have opened a large page. A helper needs at least 200 µs of work, and twice as much as it takes to decompress the pages that its first row is in. Dictionaries also count.
 - **For `ORDER BY t LIMIT 10`,** the parts with the best rows come first, if the file has a page index.
 
-**Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types.
+**Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types, or of those in folders that a filter needs.
 
 **Each row also has a number that no other one has:** the file together with its place in a Parquet file, or with the byte where its line starts. That's a column as well, but without a name, and it's only made if a query has [random numbers](../../crates/compiler/src/front_end/random.rs).
 
 With a filter about them, files that nothing needs [aren't even opened](../../crates/runtime/src/find.rs): one file of the table says what its columns are, then the optimizer moves the filter down to the table, also from outside of a view, and only the files that pass it are opened. That also works for conditions about several of them, such as `make_date(year, month, 1) >= DATE '2024-05-01'`. If the filter needs the value of a subquery or of a joined table, all files are opened, but only those that pass it are read.
 
 **Filters run one after the other,** and each one only gets the rows that are left. All conditions on numbers are one filter, and each one on text is its own. If few rows are left at the end, dictionary codes and plain numbers are picked one by one. Delta-packed ones are stored as differences, so all have to be decoded.
+
+## Many files
+
+Finding and opening thousands of small files takes much longer than anything else, above all on S3. So a query over a single path starts with the first files (`growing.rs`):
+
+```
+SELECT * FROM 's3://logs/*.csv' LIMIT 10
+
+list    one page with 100 names
+read    up to 32 files, which say what the columns are    → enough rows
+```
+
+- **The first files say what the columns are.** Nothing else is known about the others, so the query is planned as if they could have any values, and up to 4 billion rows.
+- **The others come in chunks:** tables of their own with the same columns, which have whatever was found and opened in the meantime. All threads work on several of them at once. The files of a chunk leave the memory as soon as their rows were read. Their rows come in the order in which the files arrive, so without a `LIMIT`, that can change from run to run.
+- **With a `LIMIT`,** nobody asks for the next chunk before the last one is done, and each has four times as many files.
+- **If a later file doesn't fit, that's an error,** which says [what's different](../sql-semantics.md#files-that-arent-like-the-first-one). The query doesn't run again.
+
+It's only for statements that read the files once. If the plan needs to know more, all files are opened before any of them is read. It also isn't used for `COPY`, for local files without a `LIMIT`, or if footers can answer more than the rows: `count(*)`, `min`, `max` and `ORDER BY` with `LIMIT` over Parquet files. Files of more than 512 KB with Parquet are opened first as well, because that's fast compared with reading them.
+
+**A Parquet file can have another type for a column than the first one** (`parquet/converted.rs`). Then a generated cast comes between that file and the query, as for one side of a `UNION ALL`. It's the same one for all files with these types. Bounds from the footer are only used if both types are whole numbers.
+
+**On S3, only folders that a filter needs are listed,** one level after the other: with `year = 2024 AND month = 5`, that's all years, the months of 2024, and one folder with files.
 
 ## Parquet files that nobody trusts
 
@@ -72,7 +94,7 @@ If a check fails, the query gets an error with the file and the column.
 1. **The sample.** The [first 1,000 rows](../clarifications.md#json-and-csv) give the names and types of the columns, and show which bytes of a key to compare first.
 2. **Splitting.** Each thread finds the lines in its own piece of 1 MB. A line that was cut is put together by whoever gets its last part. A CSV piece could start within quotes, so it waits until all pieces before it have been searched for them.
 3. **Finding fields.** In CSV, a kernel marks all delimiters and line breaks with a bit each, and another one gets to a column by counting them. In JSON, a kernel searches 64 bytes at once for the needed keys, and only checks the commas and colons in between. After the last needed field, both go to the next line.
-4. **Converting** a field, once something asks for it. If a value doesn't fit the type from the sample, the query fails.
+4. **Converting** a field, once something asks for it. If a value doesn't fit the type from the sample, the query fails. It always says which line is the first one like that: everything before it is still read, and nothing after it.
 
 Fields that no filter needs are only searched for in the rows that are left, unless these are nearly all.
 
@@ -93,7 +115,7 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 - **A large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there.
 - **zstd files with many frames,** such as those from `COPY` and `pzstd`, are split at these. Finding them only takes a look at the header of each block.
 
-A piece is a part of the compressed file, because only the number of these is known in advance. A few bytes can stand for very many, A few bytes can stand for very many, so what comes out of a piece is passed on in **chunks**, usually of up to 2 MB.
+A piece is a part of the compressed file, because only the number of these is known in advance. A few bytes can stand for very many, so what comes out of a piece is passed on in **chunks**, usually of up to 2 MB.
 
 ## IO next to processing
 

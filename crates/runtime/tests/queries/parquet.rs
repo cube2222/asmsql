@@ -142,17 +142,16 @@ fn files_that_differ() {
     let same = "range::INTEGER a, (range * 3)::BIGINT b";
     let nulls = "range::INTEGER a, CASE WHEN range % 3 = 0 THEN range END::BIGINT b";
     let other_order = "'x' AS c, (range * 7)::BIGINT b, range::INTEGER a";
-    for selects in [[same, nulls], [nulls, same], [same, other_order], [other_order, nulls]] {
+    // What the first file has is the type.
+    let smaller = "range::INTEGER a, range::INTEGER b";
+    for selects in [[same, nulls], [nulls, same], [same, other_order], [other_order, nulls], [same, smaller], [smaller, nulls]] {
         let files = files(&selects);
         let list: Vec<String> = files.iter().map(|f| format!("'{}'", f.display())).collect();
         let view = format!("CREATE VIEW t AS SELECT a, b FROM read_parquet([{}]);\n", list.join(", "));
         check(&format!("{query} -- {selects:?}"), run(&files), &expected(&view, std::slice::from_ref(&query))[0]);
     }
-    // DuckDB converts these to the type in the first file, which we don't support.
-    for other in ["range::INTEGER a, range::INTEGER b", "range::INTEGER a"] {
-        let error = run(&files(&[same, other])).unwrap_err();
-        assert!(error.to_string().contains("column `b`"), "{error}");
-    }
+    let error = run(&files(&[same, "range::INTEGER a"])).unwrap_err();
+    assert!(error.to_string().contains("column `b`"), "{error}");
 }
 
 #[test]

@@ -69,6 +69,14 @@ impl Statement {
         &self.tables
     }
 
+    /// Whether the first rows that it finds are probably enough, because it has a limit and no order. It only looks at the outermost query.
+    pub fn may_end_early(&self) -> bool {
+        let query = self.query.borrow();
+        let has_limit = query.fetch.is_some() || matches!(&query.limit_clause, Some(LimitClause::LimitOffset { limit: Some(_), .. } | LimitClause::OffsetCommaLimit { .. }));
+        let is_grouped = |select: &ast::Select| !matches!(&select.group_by, ast::GroupByExpr::Expressions(keys, _) if keys.is_empty());
+        has_limit && query.order_by.is_none() && matches!(&*query.body, ast::SetExpr::Select(select) if !is_grouped(select))
+    }
+
     /// Whether there may be filters anywhere in it.
     pub fn has_filters(&self) -> bool {
         self.has_filters

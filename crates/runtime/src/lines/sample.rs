@@ -107,7 +107,10 @@ const REMOTE_START: u64 = 1 << 20;
 const MOST: usize = 32 << 20;
 
 /// If the first file is too short, this many of them are used in total.
-const MOST_FILES: usize = 32;
+pub const MOST_FILES: usize = 32;
+
+/// About how many bytes a line has, before anything is known about it.
+const USUAL_LINE: usize = 50;
 
 /// A file of which the start is in memory, so that it doesn't have to be read again.
 struct Started {
@@ -181,14 +184,21 @@ pub fn ratio(samples: &[Sample]) -> Option<f64> {
 pub async fn read(files: &mut [LineFile], lines: usize, are_compressed: bool, is_json: bool) -> Result<Vec<Sample>> {
     // There can also be a header.
     let with_header = lines.saturating_add(1);
-    let mut samples = vec![read_file(&files[0], with_header, are_compressed, is_json).await?];
-    let are_compressed = samples[0].compressed.is_some();
-    if samples[0].breaks() < with_header {
+    let read_others = |are_compressed: bool| {
         let mut reading = JoinSet::new();
         for (i, file) in files.iter().enumerate().take(MOST_FILES).skip(1) {
-            let file = LineFile { storage: file.storage.clone(), size: file.size };
+            let file = file.clone();
             reading.spawn(async move { read_file(&file, with_header, are_compressed, is_json).await.map(|sample| (i, sample)) });
         }
+        reading
+    };
+    // If the first file is so small that it probably isn't enough, waiting for it would take longer than reading the others at the same time.
+    let is_small = files[0].storage.is_remote() && files[0].size < lines.saturating_mul(USUAL_LINE) as u64;
+    let early = is_small.then(|| read_others(are_compressed));
+    let mut samples = vec![read_file(&files[0], with_header, are_compressed, is_json).await?];
+    let is_compressed = samples[0].compressed.is_some();
+    if samples[0].breaks() < with_header {
+        let reading = early.filter(|_| is_compressed == are_compressed).unwrap_or_else(|| read_others(is_compressed));
         let mut others = reading.join_all().await.into_iter().collect::<Result<Vec<_>>>()?;
         others.sort_by_key(|(i, _)| *i);
         samples.extend(others.into_iter().map(|(_, sample)| sample));

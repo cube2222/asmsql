@@ -50,6 +50,9 @@ They're in `local/`, which isn't checked in. `scripts/data.sh` makes the data, a
 
 ## Machines
 
-- **The remote machine,** `asm-compiler-claude-remote`, is where development happens. It's an `m9g.2xlarge` with 8 cores, 32 GB of memory and a disk of 200 GB. (Until 2026-12-28, it was an `m9g.xlarge` with half of that, so older times can't be compared) If memory runs out, it hangs completely, which is what `scripts/heavy.sh` prevents. There are no AWS credentials on it.
+- **The remote machine,** `asm-compiler-claude-remote`, is where development happens. It's an `m9g.2xlarge` with 8 cores, 32 GB of memory and a disk of 200 GB. (Until 2026-12-28, it was an `m9g.xlarge` with half of that, so older times can't be compared) If memory runs out, it hangs completely, which is what `scripts/heavy.sh` prevents. There are no AWS credentials on it, but it can [read files on S3](#machines).
 - **The benchmark machine** is an `m9g.2xlarge` in `eu-north-1`, and only a session on Kuba's laptop can start it: `local/aws/start.sh`, `stop.sh`, `sync.sh`, and `run.sh <command>`. It stops by itself after an hour. Everything in AWS is listed in `local/aws_resources.md`.
-- **Files on S3** are benchmarked from there, with `S3_BUCKET=... AWS_REGION=eu-north-1 cargo bench -p cli --bench s3`.
+- **Files on S3** can be read from both machines, because the bucket lets their IP addresses in. No credentials are needed, and writing isn't possible. Its name and what's in it are in `local/s3_bucket.md`, and `scripts/s3_data.sh` made the files.
+  - A single query: `AWS_REGION=eu-north-1 sqlasm "SELECT count(*) FROM 's3://<bucket>/hits/*.parquet'"`
+  - The benchmark: `S3_BUCKET=<bucket> AWS_REGION=eu-north-1 cargo bench -p cli --bench s3 -- <part of a name>`
+  - **Requests cost money,** and the queries over 10,000 files need at least one for each file, for each of six contenders and five rounds. So run single queries, or only a part of the benchmark, and all of it only when Kuba asks.

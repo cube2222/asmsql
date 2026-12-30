@@ -681,6 +681,24 @@ What `events/year=2024/month=5/a.parquet` means. Tried on 2026-12-29 with DuckDB
 
 [Spark](https://spark.apache.org/docs/latest/sql-data-sources-parquet.html#partition-discovery) puts them at the end in the order of the path, according to its documentation. It knows numbers, dates, timestamps and text, and only looks at folders below the path of the table. What happens if the files have the same column isn't in there.
 
+### Files that aren't like the first one
+
+Tried on 2026-12-29 with DuckDB 2.0.1 and DataFusion 56:
+
+| | DuckDB | The same with `union_by_name` | DataFusion | Ours |
+|---|---|---|---|---|
+| CSV, where types come from | The first files, up to `files_to_sniff` | The same | All files | The first 1,000 rows, from up to 32 files |
+| CSV, a column is missing | Error | Null | Error | Error if it's needed |
+| CSV, one more column | Ignored | A column, null in the others | Error | Ignored |
+| Parquet, `INT` and then `BIGINT` | Error if a value doesn't fit | `BIGINT` | Error, also if it isn't needed | Error if a value doesn't fit |
+| Parquet, `INT` and then text | Error if a value isn't a number | Text | Error, also if it isn't needed | Error if a value isn't a number |
+| Parquet, a column is missing | Error if it's needed | Null | Null | Error if it's needed |
+
+- **The first file says what the columns are,** as in DuckDB. Values of another type are cast to that, and only one that can't be is an error. The error names both files. That way, a change in the files gets noticed. (Kuba)
+- **Some types are too different,** and then the column can't be used at all: JSON and anything but text, a list and a single value, structs and maps next to other types, intervals, and decimals with more than 18 digits next to others. DuckDB converts some of these as well.
+- **With a `LIMIT` that the first files satisfy,** nobody looks at the others, so there's no error. DuckDB does that, too.
+- **Folders:** if we start before all files are known, a later one with `k=x` is an error where all before had numbers, but only if the query needs `k`. If all of them are known, `k` is text.
+
 ## Windows and groups
 
 | | PostgreSQL | DuckDB | DataFusion | Ours |

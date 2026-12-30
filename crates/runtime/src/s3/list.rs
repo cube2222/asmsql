@@ -9,9 +9,9 @@
 use super::bucket::Bucket;
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     io,
-    ops::{ControlFlow, RangeInclusive},
+    ops::RangeInclusive,
     sync::Arc,
 };
 use tokio::task::JoinSet;
@@ -34,6 +34,14 @@ struct Page {
     is_truncated: bool,
     #[serde(default)]
     contents: Vec<Object>,
+    #[serde(default)]
+    common_prefixes: Vec<Folder>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Folder {
+    prefix: String,
 }
 
 /// All keys that start with `prefix` and are larger than `after`.
@@ -43,23 +51,64 @@ struct Keys {
     after: Option<String>,
 }
 
-/// Calls the function with all objects whose keys start with the prefix, in any order.
-pub async fn list(bucket: &Arc<Bucket>, prefix: &str, mut found: impl FnMut(Object) -> ControlFlow<()>) -> io::Result<()> {
-    let mut listing = JoinSet::new();
-    listing.spawn(list_page(bucket.clone(), Keys { prefix: prefix.into(), after: None }, Some(FIRST_PAGE)));
-    while let Some(page) = listing.join_next().await {
+/// All objects whose keys start with some prefixes. Dropping it stops all requests.
+pub struct Listing {
+    bucket: Arc<Bucket>,
+    /// What wasn't requested yet, and how many keys to ask for at most.
+    waiting: VecDeque<(Keys, Option<&'static str>)>,
+    running: JoinSet<io::Result<(Keys, Page)>>,
+    /// How many requests may run at the same time.
+    at_once: usize,
+}
+
+impl Listing {
+    /// It starts with a single request, and with every page that somebody asks for, there can be twice as many.
+    pub fn new(bucket: Arc<Bucket>, prefixes: impl IntoIterator<Item = String>) -> Listing {
+        let waiting = prefixes.into_iter().map(|prefix| (Keys { prefix, after: None }, Some(FIRST_PAGE))).collect();
+        Listing { bucket, waiting, running: JoinSet::new(), at_once: 1 }
+    }
+
+    /// From now on, it requests everything as soon as possible, because all of it is needed.
+    pub fn hurry(&mut self) {
+        self.at_once = usize::MAX;
+        self.request();
+    }
+
+    /// Requests the next pages, although nobody waits for them yet.
+    pub fn look_ahead(&mut self) {
+        self.request();
+    }
+
+    fn request(&mut self) {
+        while self.running.len() < self.at_once
+            && let Some((keys, most)) = self.waiting.pop_front()
+        {
+            self.running.spawn(list_page(self.bucket.clone(), keys, most));
+        }
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.waiting.is_empty() && self.running.is_empty()
+    }
+
+    /// The next page, in any order. `None` if there's nothing left. If nobody waits for this until it's done, nothing gets lost.
+    pub async fn next(&mut self) -> io::Result<Option<Vec<Object>>> {
+        self.request();
+        let Some(page) = self.running.join_next().await else { return Ok(None) };
         let (keys, page) = page.expect("listing doesn't panic")?;
         if page.is_truncated {
             let listed: Vec<&str> = page.contents.iter().map(|object| &object.key[..]).collect();
-            for keys in rest(&listed, &keys.prefix) {
-                listing.spawn(list_page(bucket.clone(), keys, None));
-            }
+            self.waiting.extend(rest(&listed, &keys.prefix).into_iter().map(|keys| (keys, None)));
+            // Queries that stop early often need the first files.
+            self.waiting.make_contiguous().sort_by(|(a, _), (b, _)| a.after.as_ref().unwrap_or(&a.prefix).cmp(b.after.as_ref().unwrap_or(&b.prefix)));
         }
-        if page.contents.into_iter().try_for_each(&mut found).is_break() {
-            break;
+        self.at_once = self.at_once.saturating_mul(2);
+        // Nobody has to ask for the next ones first if all of them are needed.
+        if self.at_once == usize::MAX {
+            self.request();
         }
+        Ok(Some(page.contents))
     }
-    Ok(())
 }
 
 async fn list_page(bucket: Arc<Bucket>, keys: Keys, most: Option<&str>) -> io::Result<(Keys, Page)> {
@@ -68,9 +117,29 @@ async fn list_page(bucket: Arc<Bucket>, keys: Keys, most: Option<&str>) -> io::R
     query.extend(most.map(|most| ("max-keys", most)));
     query.push(("prefix", &keys.prefix));
     query.extend(keys.after.as_ref().map(|after| ("start-after", &after[..])));
-    let xml = bucket.list(&query).await?;
-    let page = quick_xml::de::from_reader(&xml[..]).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let page = parsed(&bucket.list(&query).await?)?;
     Ok((keys, page))
+}
+
+fn parsed(xml: &[u8]) -> io::Result<Page> {
+    quick_xml::de::from_reader(xml).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// All folders whose names start with a prefix, with the slash at their end.
+pub async fn folders(bucket: Arc<Bucket>, prefix: String) -> io::Result<Vec<String>> {
+    let (mut all, mut after): (Vec<String>, Option<String>) = (vec![], None);
+    loop {
+        let mut query = vec![("delimiter", "/"), ("list-type", "2"), ("prefix", &prefix[..])];
+        query.extend(after.as_ref().map(|after| ("start-after", &after[..])));
+        let Page { is_truncated, contents, common_prefixes } = parsed(&bucket.list(&query).await?)?;
+        // A page can end with a folder or with a file. No key in a folder has the highest character.
+        let last = common_prefixes.last().map(|folder| format!("{}{}", folder.prefix, char::MAX));
+        after = last.max(contents.last().map(|object| object.key.clone()));
+        all.extend(common_prefixes.into_iter().map(|folder| folder.prefix));
+        if !is_truncated {
+            return Ok(all);
+        }
+    }
 }
 
 /// Splits the keys that start with `prefix` and come after a page, given the page.

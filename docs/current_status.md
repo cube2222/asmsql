@@ -12,11 +12,11 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **What goes against one of Kuba's [decisions](clarifications.md) waits,** and is listed there, too.
 - **Experiments without a clear gain stay out of `main`,** as a parked commit.
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md).
-- **Not possible from here:** measuring real S3, because there are no AWS credentials, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure.
+- **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works since 2026-12-30](development.md#machines), but each request costs money, so only measure what's needed.
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** [starting with only a few of many files](workdocs/more-files.md) (step 12), SQLStorm (step 7), generated code for [JSON](workdocs/json-arrays.md), and [spilling to disk](workdocs/spilling.md) (step 13).
+**Running now:** `union_by_name` and options for `read_csv` and the like, then [opening many files](workdocs/more-files.md) faster (step 12), SQLStorm (step 7), generated code for [JSON](workdocs/json-arrays.md), and [spilling to disk](workdocs/spilling.md) (step 13). The main agent looks for what made some groupings slower on 32 cores since 2026-12-28.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The next run is on 2026-12-29 at about 21:30 UTC or later.
 
@@ -38,7 +38,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed at `be576115`, with 1,117 tests, on 2026-12-30. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-30, with 1,127 tests, for queries over many files. One of them still expected the old behavior for files that differ, and was changed. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `34ac527c`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -65,7 +65,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. So do 233 more from other areas, also with names from other databases, such as `nvl` and `dateadd`. Being done: SQLStorm with 1,000 random queries (step 7).
 12. **Files in and out:**
     - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
-    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Being built: planning queries over many S3 files with only a few of them, so that a `LIMIT` starts right away. Then `union_by_name` for files with different columns. (Kuba)
+    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Queries over many files start with the first ones, so a `LIMIT` over 10,000 files on S3 takes 64 ms instead of 963. Being built: `union_by_name` for files with different columns. (Kuba)
 13. **Faster and larger:**
     - First profile a few queries in DuckDB, DataFusion and ours, to know where our lead comes from and what's left. One of them is how many sessions are active in each minute, where DuckDB took 2,305 ms and we 267, before joins with two inequalities got faster. It's in `local/experiments/asof/queries.sql`. (Kuba)
     - Reading each array in JSON only once is done for `unnest` and everything that becomes one: three fields of each item take 100 ms instead of 150, and 552 in DuckDB. Being built: [generated code](workdocs/json-arrays.md) for conditions in paths and for changing values, which are plain Rust so far. (Kuba agrees that this can wait until here.)

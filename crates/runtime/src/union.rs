@@ -2,7 +2,7 @@
 //! whoever reads such a table doesn't know what it is, so it can be stored, looked up from, or come last like any other.
 
 use crate::{
-    Engine, Part, Result, Table,
+    Engine, Error, Part, Result, Table,
     batch::{Batch, Columns, Filtering, Filters, ListValues, Results, TextKernels},
     joins::KeyKernel,
     limit::QueryMemory,
@@ -71,7 +71,7 @@ impl Engine {
             // The threads keep what they have so far when the next table starts.
             let next = || {
                 let before = sinks.lock().unwrap().pop();
-                Ok(SideSink::new(&shared, before.map_or_else(&start, Ok)?))
+                Ok(SideSink::new(&shared, before.map_or_else(&start, Ok)?, None))
             };
             let used = self.scan_one(table, &side.scan, part, stop, memory, next)?;
             sinks.lock().unwrap().extend(used.into_iter().map(|sink| sink.inner));
@@ -83,7 +83,7 @@ impl Engine {
 }
 
 /// What all threads need to read a side.
-struct Shared<'a> {
+pub struct Shared<'a> {
     columns: Vec<Option<Column<'a>>>,
     filters: Filters<'a>,
     side: &'a SideScan,
@@ -98,8 +98,11 @@ enum Column<'a> {
     Calculated(KeyKernel<'a>, ColumnType),
 }
 
+/// Says more about an error in a column of the scan.
+pub type Explain<'a> = &'a (dyn Fn(usize, Error) -> Error + Sync);
+
 impl<'a> Shared<'a> {
-    fn new(side: &'a SideScan, scan: &'a Scan, memory: &'a QueryMemory) -> Self {
+    pub fn new(side: &'a SideScan, scan: &'a Scan, memory: &'a QueryMemory) -> Self {
         let columns: Vec<Option<Column>> = side.columns.iter().map(|column| column.as_ref().map(|column| match column {
             SideColumn::Scanned(position) => Column::Scanned(*position),
             SideColumn::Calculated(value, ty) => Column::Calculated(KeyKernel::new(value), *ty),
@@ -115,8 +118,9 @@ impl<'a> Shared<'a> {
 }
 
 /// Passes the rows of a side on to something that only knows about the columns of all sides.
-struct SideSink<'a, S> {
+pub struct SideSink<'a, S> {
     shared: &'a Shared<'a>,
+    explain: Option<Explain<'a>>,
     batch: Batch<'a>,
     /// For each column that is calculated.
     values: Vec<Values>,
@@ -135,9 +139,9 @@ struct Values {
 }
 
 impl<'a, S> SideSink<'a, S> {
-    fn new(shared: &'a Shared<'a>, inner: S) -> Self {
+    pub fn new(shared: &'a Shared<'a>, inner: S, explain: Option<Explain<'a>>) -> Self {
         let batch = Batch::new(&shared.filters, &shared.side.scan.columns);
-        SideSink { shared, batch, values: shared.columns.iter().map(|_| Values::default()).collect(), results: shared.columns.iter().map(|_| Results::default()).collect(), keys: vec![], rows: vec![0; BATCH + ROWS_PER_STEP], inner }
+        SideSink { shared, explain, batch, values: shared.columns.iter().map(|_| Values::default()).collect(), results: shared.columns.iter().map(|_| Results::default()).collect(), keys: vec![], rows: vec![0; BATCH + ROWS_PER_STEP], inner }
     }
 }
 
@@ -147,15 +151,15 @@ impl<S: Sink> Sink for SideSink<'_, S> {
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let SideSink { shared, batch, values, results, keys, rows: numbers, inner } = self;
+        let SideSink { shared, explain, batch, values, results, keys, rows: numbers, inner } = self;
         if shared.is_plain {
-            return unsafe { inner.batch(&mut Renamed { shared, columns }, rows) };
+            return unsafe { inner.batch(&mut Renamed { shared, explain: *explain, columns }, rows) };
         }
         let left = unsafe { batch.start(columns, rows, &NO_STATE)? };
         if left > 0 {
             values.iter_mut().for_each(|values| values.is_known = false);
             results.iter_mut().for_each(Results::start_batch);
-            unsafe { inner.batch(&mut SideBatch { shared, batch, columns, count: left, values, results, keys, rows: numbers }, left)? };
+            unsafe { inner.batch(&mut SideBatch { shared, explain: *explain, batch, columns, count: left, values, results, keys, rows: numbers }, left)? };
         }
         batch.end(left);
         Ok(())
@@ -165,7 +169,7 @@ impl<S: Sink> Sink for SideSink<'_, S> {
         self.inner.ends_at_errors()
     }
 
-    fn fail(&mut self, error: crate::Error) -> Result<()> {
+    fn fail(&mut self, error: Error) -> Result<()> {
         self.inner.fail(error)
     }
 
@@ -177,6 +181,7 @@ impl<S: Sink> Sink for SideSink<'_, S> {
 /// The columns of a side, which only have other numbers there.
 struct Renamed<'b, 'a> {
     shared: &'b Shared<'a>,
+    explain: Option<Explain<'b>>,
     columns: &'b mut dyn Columns,
 }
 
@@ -189,7 +194,7 @@ impl Renamed<'_, '_> {
 
 impl Columns for Renamed<'_, '_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        self.columns.all(self.position(column))
+        self.columns.all(self.position(column)).map_err(explained(self.explain, column))
     }
 
     fn can_read_all(&mut self) -> bool {
@@ -197,7 +202,7 @@ impl Columns for Renamed<'_, '_> {
     }
 
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
-        self.columns.some(self.position(column), rows, are_last)
+        self.columns.some(self.position(column), rows, are_last).map_err(explained(self.explain, column))
     }
 
     fn has_list_values(&self, column: usize) -> bool {
@@ -208,7 +213,7 @@ impl Columns for Renamed<'_, '_> {
     }
 
     fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
-        self.columns.list_values(self.position(column), rows)
+        self.columns.list_values(self.position(column), rows).map_err(explained(self.explain, column))
     }
 
     fn has_items(&self, column: usize) -> bool {
@@ -217,13 +222,14 @@ impl Columns for Renamed<'_, '_> {
     }
 
     fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
-        self.columns.items(self.position(column), places, rows)
+        self.columns.items(self.position(column), places, rows).map_err(explained(self.explain, column))
     }
 }
 
 /// The rows of a side that pass its filter, as a batch where that's all there is.
 struct SideBatch<'b, 'a> {
     shared: &'b Shared<'a>,
+    explain: Option<Explain<'b>>,
     batch: &'b mut Batch<'a>,
     columns: &'b mut dyn Columns,
     count: usize,
@@ -235,7 +241,18 @@ struct SideBatch<'b, 'a> {
 
 impl Columns for SideBatch<'_, '_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        let SideBatch { shared, batch, columns, count, values, results, keys, rows } = self;
+        self.calculate(column).map_err(explained(self.explain, column))
+    }
+
+    /// It's not worth it, because the rows that are left are next to each other already.
+    fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
+        Ok(None)
+    }
+}
+
+impl SideBatch<'_, '_> {
+    fn calculate(&mut self, column: usize) -> Result<ColumnBatch> {
+        let SideBatch { shared, batch, columns, count, values, results, keys, rows, .. } = self;
         match shared.columns[column].as_ref().expect("the others are calculated from these") {
             Column::Scanned(position) => batch.column(*columns, *position),
             Column::Calculated(kernel, ty) => {
@@ -249,11 +266,10 @@ impl Columns for SideBatch<'_, '_> {
             }
         }
     }
+}
 
-    /// It's not worth it, because the rows that are left are next to each other already.
-    fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
-        Ok(None)
-    }
+fn explained(explain: Option<Explain>, column: usize) -> impl FnOnce(Error) -> Error {
+    move |error| if let Some(explain) = explain { explain(column, error) } else { error }
 }
 
 impl Values {

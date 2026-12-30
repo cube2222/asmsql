@@ -18,6 +18,7 @@ use super::{
 use crate::{
     Result, Type,
     kernels::{compile, lines, nulls},
+    parquet::ADVICE,
 };
 use backend::Kernel;
 use compiler::{
@@ -74,7 +75,7 @@ impl Csv {
                 if csv.header.is_none() {
                     add(&mut guesses, row.iter().map(|text| text.as_deref()), zone);
                 } else if number == 0 {
-                    places = Some(csv.places(&names(row))?);
+                    places = Some(csv.places(&names(row)).ok_or("the first line has other names than in the first file")?);
                 } else if let Some(places) = &places {
                     add(&mut guesses, places.iter().map(|place| row.get((*place)?)?.as_deref()), zone);
                 }
@@ -131,9 +132,9 @@ impl Csv {
         }
     }
 
-    /// Where the columns of the table are in a file with these names. If a name comes more than once, so does the column. Fails if
+    /// Where the columns of the table are in a file with these names. If a name comes more than once, so does the column. `None` if
     /// none of them are there.
-    fn places(&self, names: &[String]) -> std::result::Result<Vec<Option<usize>>, String> {
+    fn places(&self, names: &[String]) -> Option<Vec<Option<usize>>> {
         let header = self.header.as_deref().unwrap_or_default();
         let place = |(column, name): (usize, &String)| {
             let before = header[..column].iter().filter(|other| other.eq_ignore_ascii_case(name)).count();
@@ -141,7 +142,7 @@ impl Csv {
         };
         let places: Vec<Option<usize>> = header.iter().enumerate().map(place).collect();
         let is_known = places.iter().any(|place| place.is_some());
-        is_known.then_some(places).ok_or_else(|| "the first line has other names than in the first file".into())
+        is_known.then_some(places)
     }
 }
 
@@ -277,7 +278,7 @@ impl Format for Csv {
         true
     }
 
-    fn adapt(&self, first_line: &[u8], columns: &[usize]) -> std::result::Result<Option<Box<dyn Format>>, (usize, String)> {
+    fn adapt(&self, first_line: &[u8], columns: &[usize], first: &str) -> std::result::Result<Option<Box<dyn Format>>, (usize, String)> {
         let line = content(first_line);
         let Some(header) = self.header.as_ref().filter(|_| !line.is_empty()) else { return Ok(None) };
         let mut row = vec![];
@@ -286,9 +287,9 @@ impl Format for Csv {
         if names == *header {
             return Ok(None);
         }
-        let places = self.places(&names).map_err(|what| (0, what))?;
+        let places = self.places(&names).ok_or_else(|| (0, format!("the first line has other names than in {first}. {ADVICE}")))?;
         if let Some(missing) = columns.iter().find(|column| places[**column].is_none()) {
-            return Err((0, format!("there's no column `{}`, which is in the first file", header[*missing])));
+            return Err((0, format!("there's no column `{}`, which is in {first}. {ADVICE}", header[*missing])));
         }
         Ok(Some(Box::new(Csv { columns: names.len(), places: Some(places), ..self.clone() })))
     }

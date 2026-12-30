@@ -26,7 +26,7 @@ mod split;
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     batch::{TextKernels, stored_columns},
-    broken::{broken, catch},
+    broken::{broken, catch, fail},
     decompress::{self, Decompressor},
     file_columns::{self, FileColumns, Folders},
     limit::{Counted, ReadMemory},
@@ -40,13 +40,14 @@ pub use compressed::{Pieces, Streams};
 use compressed::More;
 use compiler::{Converter, LINES_SLACK, NullsFn, PipelineColumn, Text, grouped};
 use marks::Marks;
+pub use sample::MOST_FILES as FIRST_FILES;
 use sample::Density;
 use search::count;
 use split::{After, Before, Joined, Piece, STATES, Split, State};
 use std::{
     collections::HashMap,
     fmt,
-    ops::Range,
+    ops::{Deref, Range},
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
 };
 use tokio::{sync::mpsc::UnboundedReceiver, task::JoinSet};
@@ -267,8 +268,8 @@ pub trait Format: Send + Sync {
     }
 
     /// The format of a single file, given its first line, if it has its columns in other places than most. Fails if one of those that
-    /// the query needs isn't there, with the reason, and the place that it's about.
-    fn adapt(&self, _first_line: &[u8], _columns: &[usize]) -> std::result::Result<Option<Box<dyn Format>>, (usize, String)> {
+    /// the query needs isn't there, with the reason, and the place that it's about. `first` is the name of the first file.
+    fn adapt(&self, _first_line: &[u8], _columns: &[usize], _first: &str) -> std::result::Result<Option<Box<dyn Format>>, (usize, String)> {
         Ok(None)
     }
 
@@ -363,13 +364,18 @@ impl Unescaped {
     }
 }
 
-struct LineFile {
+#[derive(Clone)]
+pub struct LineFile {
     storage: Arc<dyn Storage>,
     size: u64,
 }
 
 impl LineFile {
-    async fn open(storage: Arc<dyn Storage>) -> Result<Self> {
+    pub fn name(&self) -> String {
+        self.storage.name()
+    }
+
+    pub async fn open(storage: Arc<dyn Storage>) -> Result<Self> {
         let size = storage.size().await.map_err(|source| Error::Io { name: storage.name(), source })?;
         Ok(LineFile { storage, size })
     }
@@ -378,12 +384,16 @@ impl LineFile {
 /// One or more files with the same columns.
 pub struct LineTable {
     files: Vec<LineFile>,
+    /// The name of the one that says what the columns are.
+    first: Arc<str>,
     format: Arc<dyn Format>,
     names: Vec<String>,
     /// The number of the column with the name of the file.
     file_columns: FileColumns,
     facts: Facts,
     density: Density,
+    /// See [`facts_of`].
+    shortest: usize,
     piece: usize,
     /// How much memory the sample takes.
     in_memory: usize,
@@ -405,18 +415,31 @@ pub struct Morsel {
     more: More,
 }
 
-/// The number of the first morsel of each file, in the order of the table.
-fn first_morsels(files: &[LineFile], needed: &[bool], pieces: Pieces) -> Vec<usize> {
-    let first = |next: &mut usize, (file, needed): (&LineFile, &bool)| {
+/// The number of the first morsel of each file, in the order of the table. The first one of all has this number.
+fn first_morsels(files: &[LineFile], needed: &[bool], pieces: Pieces, first: usize) -> Vec<usize> {
+    let next = |next: &mut usize, (file, needed): (&LineFile, &bool)| {
         let first = *next;
         *next += if *needed { 2 * pieces.count(file.size) + 1 } else { 0 };
         Some(first)
     };
-    files.iter().zip(needed).scan(0, first).collect()
+    files.iter().zip(needed).scan(first, next).collect()
 }
 
 fn names_of(files: &[LineFile]) -> Vec<String> {
     files.iter().map(|file| file.storage.name()).collect()
+}
+
+/// What's known about the rows of some files, given their columns. `shortest` is how many bytes a line takes at least.
+fn facts_of(files: &[LineFile], columns: impl Iterator<Item = Column>, density: Density, ratio: Option<f64>, shortest: usize) -> Facts {
+    // How much comes out of a compressed file at most.
+    let most = |file: &LineFile| if ratio.is_some() { (file.size as usize).saturating_mul(decompress::Kind::most(&file.storage.name())) } else { file.size as usize };
+    // The last line doesn't need a line break.
+    let most_rows = files.iter().fold(0usize, |rows, file| rows.saturating_add(most(file).saturating_add(1) / shortest));
+    let size = files.iter().map(|file| file.size as usize).sum::<usize>() as f64 * ratio.unwrap_or(1.0);
+    let estimated_rows = Estimate(density.rows(size as usize).min(most_rows));
+    // Hardly any file comes close to that. With so many rows, some plans wouldn't be possible, so there's another limit, see [`Scan::count_rows`].
+    let most_rows = if ratio.is_some() { most_rows.min(estimated_rows.0.saturating_mul(1000).max(u32::MAX as usize)) } else { most_rows };
+    Facts { most_rows, estimated_rows, columns: columns.chain([file_columns::row_numbers(files.len(), files.last().map_or(0, most))]).collect() }
 }
 
 impl LineTable {
@@ -471,21 +494,53 @@ impl LineTable {
                 (Arc::new(csv), columns, csv::SHORTEST_LINE)
             }
         };
-        // How much comes out of a compressed file at most.
-        let most = |file: &LineFile| if ratio.is_some() { (file.size as usize).saturating_mul(decompress::Kind::most(&file.storage.name())) } else { file.size as usize };
-        // The last line doesn't need a line break.
-        let most_rows = files.iter().fold(0usize, |rows, file| rows.saturating_add(most(file).saturating_add(1) / shortest));
         let density = Density::new(&sample);
-        let size = files.iter().map(|file| file.size as usize).sum::<usize>() as f64 * ratio.unwrap_or(1.0);
-        let estimated_rows = Estimate(density.rows(size as usize).min(most_rows));
-        // Hardly any file comes close to that. With so many rows, some plans wouldn't be possible, so there's another limit, see [`Scan::count_rows`].
-        let most_rows = if ratio.is_some() { most_rows.min(estimated_rows.0.saturating_mul(1000).max(u32::MAX as usize)) } else { most_rows };
         let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, ty)| (name, Column::any(ty, true))).unzip();
         let file_columns = FileColumns::new(names.len(), names.iter().map(|name| &name[..]), &[], folders, &names_of(&files));
-        let columns = columns.into_iter().chain(file_columns.facts()).chain([file_columns::row_numbers(files.len(), files.last().map_or(0, most))]).collect();
+        let facts = facts_of(&files, columns.into_iter().chain(file_columns.facts()), density, ratio, shortest);
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { files, format, names, file_columns, facts: Facts { most_rows, estimated_rows, columns }, density, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart })
+        Ok(LineTable { first: files[0].name().into(), files, format, names, file_columns, facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart })
+    }
+
+    /// A table with other files that are probably like these. They can also have other folders.
+    pub(crate) fn with_files(&self, files: Vec<LineFile>, folders: Option<Folders>) -> LineTable {
+        let names = names_of(&files);
+        let file_columns = match folders {
+            None => self.file_columns.of_files(&names),
+            folders => FileColumns::new(self.names.len(), self.names.iter().map(|name| &name[..]), &[], folders, &names),
+        };
+        let columns = self.facts.columns[..self.names.len()].iter().copied().chain(file_columns.facts());
+        let facts = facts_of(&files, columns, self.density, self.ratio, self.shortest);
+        LineTable { file_columns, files, first: self.first.clone(), format: self.format.clone(), names: self.names.clone(), facts, ..*self }
+    }
+
+    pub(crate) fn line_files(&self) -> impl Iterator<Item = &LineFile> {
+        self.files.iter()
+    }
+
+    pub(crate) fn is_folder(&self, column: usize) -> bool {
+        self.file_columns.is_folder(column)
+    }
+
+    pub(crate) fn folders(&self) -> Folders {
+        self.file_columns.all_folders()
+    }
+
+    /// See [`file_columns::first_number`].
+    pub(crate) fn numbers_rows(&self, column: usize) -> bool {
+        self.file_columns.has(column) && self.file_columns.numbers_rows(column)
+    }
+
+    /// How many numbers the morsels of a scan have, and how many of these are read from the files.
+    pub(crate) fn count_morsels(&self, scan: &compiler::Scan, pieces: Pieces) -> (usize, usize) {
+        let counts = self.files.iter().zip(self.needed_files(scan)).filter(|(_, needed)| *needed).map(|(file, _)| pieces.count(file.size));
+        counts.fold((0, 0), |(numbers, read), count| (numbers + 2 * count + 1, read + count))
+    }
+
+    /// How much room one of these pieces takes in memory at most.
+    pub(crate) fn usual_bytes(&self, pieces: Pieces) -> usize {
+        pieces.size.max(if self.ratio.is_some() { pieces.whole } else { 0 }) + LINES_SLACK + if self.ratio.is_some() { pieces.size + 2 * pieces.chunk } else { 0 }
     }
 
     /// How much memory the table takes while nothing is read from it.
@@ -513,7 +568,7 @@ impl LineTable {
     pub(crate) async fn sample(&self) -> Result<LineTable> {
         let files = sample::lines(&self.files, self.density, &self.format, self.ratio.is_some(), self.are_apart).await?;
         let file_columns = self.file_columns.of_files(&names_of(&files));
-        Ok(LineTable { files, format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart })
+        Ok(LineTable { files, first: self.first.clone(), format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, shortest: self.shortest, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.
@@ -570,10 +625,11 @@ impl LineTable {
     }
 
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough. Those of [streams](Self::streams) aren't there.
-    pub(crate) fn morsels(&self, scan: &compiler::Scan, pieces: Pieces) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
+    /// `first` is the number of the first one.
+    pub(crate) fn morsels(&self, scan: &compiler::Scan, pieces: Pieces, first: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
         let files: Vec<LineFile> = self.files.iter().map(|file| LineFile { storage: file.storage.clone(), size: file.size }).collect();
         let needed = self.needed_files(scan);
-        let first = first_morsels(&files, &needed, pieces);
+        let first = first_morsels(&files, &needed, pieces, first);
         let is_compressed = self.ratio.is_some();
         files.into_iter().zip(first).enumerate().filter(move |(number, _)| needed[*number]).flat_map(move |(number, (file, first))| {
             let count = pieces.count(file.size);
@@ -587,15 +643,52 @@ impl LineTable {
     }
 }
 
+/// Something that somebody else has, or that nobody else needs.
+pub enum OwnOr<'a, T> {
+    Own(Box<T>),
+    Of(&'a T),
+}
+
+impl<T> Deref for OwnOr<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            OwnOr::Own(own) => own,
+            OwnOr::Of(other) => other,
+        }
+    }
+}
+
+/// The first line of all that can't be read, and the number of its morsel. Other threads may find another one sooner.
+#[derive(Default)]
+pub struct Failure(Mutex<Option<(usize, Error)>>);
+
+impl Failure {
+    /// Then nobody needs what comes later, but what's before that can still have another one.
+    fn note(&self, morsel: usize, error: Error, stop: &Stop) {
+        let mut first = self.0.lock().unwrap();
+        if first.as_ref().is_none_or(|(earlier, _)| morsel < *earlier) {
+            *first = Some((morsel, error));
+        }
+        stop.end_before(morsel);
+    }
+
+    pub fn take(&self) -> Option<Error> {
+        self.0.lock().unwrap().take().map(|(_, error)| error)
+    }
+}
+
 /// What all threads need for a query.
 pub struct Scan<'a> {
-    table: &'a LineTable,
+    table: OwnOr<'a, LineTable>,
     pieces: Pieces,
     plan: batch::ScanPlan<'a>,
     files: Vec<FileScan<'a>>,
     pool: &'a Arc<BufferPool>,
-    /// See [`Self::count_rows`].
+    /// See [`Self::count_rows`], and [`Self::with_limit`].
     rows: AtomicUsize,
+    limit: Option<(&'a AtomicUsize, usize)>,
+    failure: &'a Failure,
     /// Pieces that nobody works on yet, but that were in the queue already.
     ready: Mutex<Vec<(Piece, Option<Before>)>>,
     /// Memory for the marks of the next pieces.
@@ -616,19 +709,25 @@ struct FileScan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    pub fn new(table: &'a LineTable, pieces: Pieces, scan: &compiler::Scan, kernels: &'a TextKernels<'a>, pool: &'a Arc<BufferPool>) -> Self {
-        let first = first_morsels(&table.files, &table.needed_files(scan), pieces).into_iter();
+    /// `first` is the number of the first morsel.
+    pub fn new(table: OwnOr<'a, LineTable>, pieces: Pieces, first: usize, scan: &compiler::Scan, kernels: &'a TextKernels<'a>, pool: &'a Arc<BufferPool>, failure: &'a Failure) -> Self {
+        let first = first_morsels(&table.files, &table.needed_files(scan), pieces, first).into_iter();
         let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), kernels.memory), first, starts: Mutex::default(), finders: OnceLock::new() };
         let files = table.files.iter().zip(first).map(file).collect();
-        Scan { table, pieces, plan: batch::ScanPlan::new(table, scan, kernels), files, pool, rows: AtomicUsize::new(0), ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
+        Scan { pieces, plan: batch::ScanPlan::new(&table, scan, kernels), table, files, pool, rows: AtomicUsize::new(0), limit: None, failure, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
     pub fn run(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+        let FileScan { split, first, .. } = &self.files[file];
+        if !stop.needs(first + 2 * piece) {
+            // Neither are those after it.
+            split.abandon();
+            return Ok(());
+        }
         let (data, more) = more.start(data, self, file, &mut buffers.decompressing, memory)?;
         let piece = Piece { file, number: piece, start, data, marks: self.spare_marks(), after: None, more };
-        let split = &self.files[file].split;
         let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns, self.pool, memory, |line| self.see_first_line(file, line))?.into_iter();
         let mut next = done.next();
         self.ready.lock().unwrap().extend(done.rev());
@@ -654,7 +753,7 @@ impl<'a> Scan<'a> {
             if let Some(finders) = self.adapted.lock().unwrap().get(line) {
                 return Ok(Some(finders.clone()));
             }
-            let Some(format) = self.table.format.adapt(line, &self.plan.columns)? else { return Ok(None) };
+            let Some(format) = self.table.format.adapt(line, &self.plan.columns, &self.table.first)? else { return Ok(None) };
             let finders = Arc::new(self.plan.finders_for(&*format));
             self.adapted.lock().unwrap().insert(line.to_vec(), finders.clone());
             Ok(Some(finders))
@@ -710,6 +809,7 @@ impl<'a> Scan<'a> {
         let (mut start, mut state) = (piece.start, before);
         loop {
             if stop.is_stopped() || !stop.needs(number) {
+                split.abandon();
                 return Ok(vec![]);
             }
             if let Some(before) = state {
@@ -743,6 +843,7 @@ impl<'a> Scan<'a> {
                 if !is_fine || !self.run_batches(number + 1, file, Ok(lines), start, buffers, memory, sink, stop)? {
                     // Nobody needs what comes after a line that fails.
                     sink.end_morsel();
+                    split.abandon();
                     return Ok(vec![]);
                 }
             }
@@ -845,7 +946,12 @@ impl<'a> Scan<'a> {
             Ok(())
         });
         match result {
-            Err(error @ Error::Line(_)) => sink.fail(error).map(|()| false),
+            Err(error @ Error::Line(_)) => {
+                if let Err(error) = sink.fail(error) {
+                    self.failure.note(number, error, stop);
+                }
+                Ok(false)
+            }
             result => result.map(|()| true),
         }
     }
@@ -855,6 +961,16 @@ impl<'a> Scan<'a> {
         if self.table.ratio.is_some() && self.rows.fetch_add(rows, Relaxed) + rows > self.table.facts.most_rows {
             broken("the compressed files have over a thousand times as many rows as their start suggests");
         }
+        if let Some((all, most)) = self.limit
+            && all.fetch_add(rows, Relaxed) + rows > most
+        {
+            fail(Error::NeedsAllFiles);
+        }
+    }
+
+    /// If this is only a part of a table: how many rows all of them had so far, and for how many the query was planned.
+    pub fn with_limit(self, rows: &'a AtomicUsize, most: usize) -> Self {
+        Scan { limit: Some((rows, most)), ..self }
     }
 
     fn error(&self, file: usize, at: u64, what: impl std::fmt::Display) -> Error {

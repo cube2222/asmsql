@@ -466,6 +466,17 @@ impl Origin {
     }
 }
 
+impl Plan {
+    /// How often it reads a table of the statement, by its number.
+    pub fn count_reads(&self, table: usize) -> usize {
+        let (mut plan, mut count) = (self.clone(), 0);
+        for (origin, facts) in plan.tables_mut() {
+            origin.for_each(facts, &mut |origin, _| count += (*origin == Origin::Table(table)) as usize);
+        }
+        count
+    }
+}
+
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
         Query { plan, outputs: (0..names.len()).collect(), names, composite: BTreeMap::new(), named: None, first_of_each: None, is_repeated: false, numbered: None, can_fail_without_reason: None }

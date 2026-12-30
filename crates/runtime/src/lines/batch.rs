@@ -482,7 +482,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
 impl Origin<'_, '_> {
     /// The error for a value that's different from those in the sample.
     fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
-        let LineTable { facts, names, .. } = self.scan.table;
+        let LineTable { facts, names, .. } = &*self.scan.table;
         let ty = facts.columns[column].ty;
         // Otherwise, it would be the time that's written there, which can be hours away from the right one.
         let loses_zone = matches!(ty, Type::Timestamp | Type::TimestampNs) && parse_value(value, ty.in_zone(Zone::utc())).is_some() && has_zone(value);
@@ -532,7 +532,7 @@ mod tests {
     use crate::{
         Engine, LineFormat, Options,
         limit::unlimited,
-        lines::State,
+        lines::{OwnOr, State},
         storage::InMemory,
     };
     use compiler::{LINES_SLACK, Pipelines};
@@ -553,8 +553,8 @@ mod tests {
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
             let kernels = TextKernels::new(&pipelines.scan.columns, &memory);
-            let pool = Default::default();
-            let scan = Scan::new(&table, table.pieces(None, 1).0, &pipelines.scan, &kernels, &pool);
+            let (pool, failure) = Default::default();
+            let scan = Scan::new(OwnOr::Of(&table), table.pieces(None, 1).0, 0, &pipelines.scan, &kernels, &pool, &failure);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
             table.format.mark(bytes, &scan.plan.columns, &mut marks);

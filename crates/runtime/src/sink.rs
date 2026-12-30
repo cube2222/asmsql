@@ -38,6 +38,32 @@ pub trait Sink {
     fn end_morsel(&mut self) {}
 }
 
+impl<S: Sink> Sink for &mut S {
+    fn start_table(&mut self, number: usize) {
+        (**self).start_table(number);
+    }
+
+    fn start_morsel(&mut self, number: usize) {
+        (**self).start_morsel(number);
+    }
+
+    unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
+        unsafe { (**self).batch(columns, rows) }
+    }
+
+    fn ends_at_errors(&self) -> bool {
+        (**self).ends_at_errors()
+    }
+
+    fn fail(&mut self, error: crate::Error) -> Result<()> {
+        (**self).fail(error)
+    }
+
+    fn end_morsel(&mut self) {
+        (**self).end_morsel();
+    }
+}
+
 /// The code of a pipeline over batches. Each of its versions is only generated once it's needed.
 pub struct BatchKernel<'a> {
     pipeline: &'a Pipeline,

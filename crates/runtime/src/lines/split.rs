@@ -139,6 +139,7 @@ struct Progress<'a> {
     first_line: Option<(Vec<u8>, Reservation<'a>)>,
     /// Pieces that wait for this.
     waiting: BTreeMap<usize, Piece>,
+    is_abandoned: bool,
     parts: BTreeMap<usize, Part<'a>>,
 }
 
@@ -169,7 +170,7 @@ impl<'a> Split<'a> {
         // The start and the end of the file are parts of the first and the last line.
         let parts = BTreeMap::from([(1, part()), (2 * (pieces + 1), part())]);
         let first_line = needs_first_line.then(|| (vec![], memory.nothing()));
-        let progress = Progress { next: 0, before: Before::default(), is_open: false, first_line, waiting: BTreeMap::new(), parts };
+        let progress = Progress { next: 0, before: Before::default(), is_open: false, first_line, waiting: BTreeMap::new(), is_abandoned: false, parts };
         Split { progress: Mutex::new(progress), memory }
     }
 
@@ -185,8 +186,18 @@ impl<'a> Split<'a> {
         }
         memory.add(piece.marks.size().saturating_sub(before));
         let mut progress = self.progress.lock().unwrap();
+        if progress.is_abandoned {
+            return Ok(vec![]);
+        }
         progress.waiting.insert(piece.number, piece);
         progress.go_on(format, see_first_line)
+    }
+
+    /// Nobody needs the other pieces of the file, so they shouldn't wait for each other, and take memory meanwhile.
+    pub fn abandon(&self) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.is_abandoned = true;
+        progress.waiting.clear();
     }
 
     /// The same once somebody has gone through all of a piece that had more than its first bytes, given what comes after it.

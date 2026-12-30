@@ -22,6 +22,7 @@ mod find;
 mod first;
 mod group_table;
 mod groups;
+mod growing;
 mod joins;
 mod kernels;
 mod limit;
@@ -84,9 +85,10 @@ use crossbeam_channel::Sender;
 use file_columns::Folders;
 use find::Opened;
 use futures_util::stream;
+use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
-use lines::Streams;
-use parquet::{Reading, Skipping, parts::Sharing};
+use lines::{Failure, OwnOr, Streams};
+use parquet::{Casts, Reading, Skipping, parts::Sharing};
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
@@ -134,6 +136,10 @@ pub enum Error {
     NotASingleQuery,
     #[error("the query was cancelled")]
     Cancelled,
+    /// It's better to know all files before reading any of them, see [`growing`]. Then the statement starts again.
+    #[doc(hidden)]
+    #[error("not all files are open")]
+    NeedsAllFiles,
     /// Nobody needs the result, because there are too many rows. That never gets to whoever runs a statement.
     #[doc(hidden)]
     #[error("there are too many rows")]
@@ -155,6 +161,8 @@ pub enum Table {
     Chosen(ChosenTable),
     #[doc(hidden)]
     Progression(ProgressionTable),
+    #[doc(hidden)]
+    Growing(GrowingTable),
 }
 
 impl From<MemoryTable> for Table {
@@ -193,6 +201,7 @@ impl Table {
             Table::Memory(table) => table.schema(),
             Table::Parquet(table) => table.schema(),
             Table::Lines(table) => table.schema(),
+            Table::Growing(table) => table.schema(),
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }
     }
@@ -206,6 +215,41 @@ impl Table {
             Table::Unnest(table) => table.facts(),
             Table::Chosen(table) => table.facts(),
             Table::Progression(table) => table.facts(),
+            Table::Growing(table) => table.facts(),
+        }
+    }
+
+    /// The names of its files.
+    fn names_of_files(&self) -> Vec<String> {
+        match self {
+            Table::Parquet(table) => table.files().map(|file| file.name()).collect(),
+            Table::Lines(table) => table.files().map(|file| file.name()).collect(),
+            _ => vec![],
+        }
+    }
+
+    fn count_files(&self) -> usize {
+        match self {
+            Table::Parquet(table) => table.files().count(),
+            Table::Lines(table) => table.files().count(),
+            _ => 0,
+        }
+    }
+
+    fn folders(&self) -> Folders {
+        match self {
+            Table::Parquet(table) => table.folders(),
+            Table::Lines(table) => table.folders(),
+            _ => Folders::default(),
+        }
+    }
+
+    /// The same files, if the columns of their folders have other types.
+    fn with_folders(&self, folders: &Folders) -> Table {
+        match self {
+            Table::Parquet(table) => table.with_folders(folders.clone()).into(),
+            Table::Lines(table) => table.with_files(table.line_files().cloned().collect(), Some(folders.clone())).into(),
+            _ => unreachable!("only files are in folders"),
         }
     }
 
@@ -220,6 +264,7 @@ impl Table {
             Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
             Table::Chosen(table) => table.table.is_for_one_thread(scan),
             Table::Progression(table) => table.morsels(scan).len() <= 1,
+            Table::Growing(_) => false,
         }
     }
 
@@ -253,6 +298,7 @@ impl Table {
             Table::Union(table) => table.is_remote(),
             Table::Unnest(table) => table.below().is_remote(),
             Table::Chosen(table) => table.table.is_remote(),
+            Table::Growing(table) => table.first().is_remote(),
         }
     }
 }
@@ -328,6 +374,8 @@ pub struct Options {
     pub folders: bool,
     /// The time zone of all timestamps that have one. Usually, that's the one of the machine.
     pub time_zone: Zone,
+    /// Whether queries can start before all files were found and opened, see [`growing`].
+    pub starts_early: bool,
 }
 
 impl Default for Options {
@@ -355,6 +403,7 @@ impl Default for Options {
             folders: true,
             // As for most programs, it's UTC if the machine has one that doesn't exist.
             time_zone: Zone::local().unwrap_or_else(|_| Zone::utc()),
+            starts_early: true,
         }
     }
 }
@@ -414,16 +463,8 @@ impl Engine {
 
     /// Opens all files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
     pub fn open_s3(&self, url: &str, cancel: &Cancel) -> Result<Table> {
-        let format = FileFormat::of(url).ok_or_else(|| Error::UnknownTable(url.into()))?;
-        let (sender, found) = unbounded_channel();
-        let table = async {
-            match format {
-                FileFormat::Parquet => ParquetTable::open(found, true, self.folders(), self.memory_for_files(), self.options.time_zone, self.options.parts.rows).await.map(Table::from),
-                FileFormat::Lines(format) => LineTable::open(found, true, self.folders(), format, &self.options.lines, self.options.time_zone).await.map(Table::from),
-            }
-        };
-        let open = async { tokio::try_join!(self.s3.find(url, sender), table) };
-        self.wait_for(open, cancel).map(|((), table)| table)
+        let table = self.table(url, &mut Opened::default(), cancel)?;
+        Ok(Arc::into_inner(table).expect("nobody else has it"))
     }
 
     fn wait_for<T>(&self, work: impl Future<Output = Result<T>>, cancel: &Cancel) -> Result<T> {
@@ -468,9 +509,10 @@ impl Engine {
     }
 
     fn run_commands(&self, commands: Vec<Command>, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        let mut opened = Opened::new();
+        let mut opened = Opened::default();
         let mut commands = VecDeque::from(commands);
         while let Some(command) = commands.pop_front() {
+            opened.later = commands.iter().flat_map(|command| command.statement().tables()).cloned().collect();
             let result = with_levels(command.statement().levels(), || match command {
                 Command::Query(statement) => self.run_statement(statement, None, self.usual_notes(), &mut opened, cancel).map(Some),
                 Command::Copy { statement, to } => self.run_statement(statement, Some(&to), self.usual_notes(), &mut opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
@@ -493,10 +535,24 @@ impl Engine {
         let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let cancel = recording.as_ref().unwrap_or(cancel);
-        let tables = self.tables_of(&statement, opened, cancel)?;
         let memory = QueryMemory::new(self.options.query_memory);
+        // Without all files, some of the rows would have to be written twice if it starts again.
+        let growing = if to.is_none() { self.only_files(&statement, opened, cancel)? } else { None };
+        let (mut tables, mut started) = (vec![], None);
+        if let Some(growing) = growing {
+            tables.push(Arc::new(Table::Growing(growing)));
+            match catch(|| Execution::new(self, &tables, &memory, notes).run(&statement, cancel)) {
+                Err(Error::NeedsAllFiles) => {
+                    let Table::Growing(growing) = &*tables[0] else { unreachable!("it's this one") };
+                    tables = vec![self.all_files(&statement, growing, cancel)?];
+                }
+                result => started = Some(result),
+            }
+        } else {
+            tables = self.tables_of(&statement, opened, cancel)?;
+        }
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
-        let result = catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel));
+        let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| if let Error::Line(broken) = error { self.io.block_on(broken.with_number()) } else { error })?;
         if let Some(copy) = copy {
@@ -530,7 +586,8 @@ impl Engine {
 
     fn filtering(&self, table: &Table) -> Filtering {
         // Finding and converting fields is so expensive that everything else hardly matters.
-        let is_expensive = matches!(table, Table::Lines(_)) && self.options.filtering == Filtering::Adaptive;
+        let is_lines = matches!(table, Table::Lines(_)) || matches!(table, Table::Growing(table) if matches!(table.first(), Table::Lines(_)));
+        let is_expensive = is_lines && self.options.filtering == Filtering::Adaptive;
         if is_expensive { Filtering::First } else { self.options.filtering }
     }
 
@@ -587,6 +644,7 @@ impl Engine {
         match table {
             Table::Union(union) => self.scan_union(union, scan, part, stop, memory, start),
             Table::Unnest(unnest) => self.scan_unnested(unnest, scan, part, stop, memory, start),
+            Table::Growing(table) => self.scan_growing(table, scan, stop, memory, start),
             _ => self.scan_one(table, scan, part, stop, memory, start),
         }
     }
@@ -606,6 +664,9 @@ impl Engine {
         let (sender, ready) = crossbeam_channel::unbounded();
         let (mut fetching, mut counted) = (None, None);
         let kernels = &TextKernels::new(columns, memory);
+        let facts = || table.facts();
+        let casts = &Casts::new(scan, &facts, memory);
+        let failure = Failure::default();
         let (lines, mut threads, mut skipping) = (OnceLock::new(), self.options.threads, Skipping::default());
         // If there are only few row groups, others can help with them later.
         let (mut most, given) = (0, AtomicUsize::new(0));
@@ -670,12 +731,12 @@ impl Engine {
                     stop.note(|| table.reading(scan));
                 }
                 threads = fitting(threads, table.usual_memory(columns, pieces));
-                let lines = lines.get_or_init(|| lines::Scan::new(table, pieces, scan, kernels, &self.read_buffers));
-                let morsels = table.morsels(scan, pieces);
+                lines.get_or_init(|| lines::Scan::new(OwnOr::Of(table), pieces, 0, scan, kernels, &self.read_buffers, &failure));
+                let morsels = table.morsels(scan, pieces, 0);
                 let streamed = table.streams(scan, pieces);
                 // Those that are decompressed need room for what comes out of them.
                 let for_streams = if streamed.is_empty() { 0 } else { pieces.size + 2 * pieces.chunk };
-                let first = |count: usize| table.morsels(scan, pieces).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams);
+                let first = |count: usize| table.morsels(scan, pieces, 0).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams);
                 let most = self.options.memory - table.in_memory().min(self.options.memory / 2);
                 let budget = match () {
                     // There's only room for one at a time.
@@ -691,7 +752,7 @@ impl Engine {
                 };
                 if !streamed.is_empty() {
                     let ahead = if in_order { 0 } else if table.is_remote() { 8 } else { 2 };
-                    streams = Some(Streams { scan: lines, files: streamed, next: AtomicUsize::new(0), ahead, io: &self.io, budget: budget.clone(), memory, stop });
+                    streams = Some((streamed, AtomicUsize::new(0), ahead, budget.clone()));
                     of_streams = Some(sender.clone());
                 }
                 let fetch = schedule::fetch_all(stream::iter(morsels), |morsel, data, _| Morsel::Lines(morsel, data), sender, budget, self.read_buffers.clone(), stop.clone());
@@ -703,7 +764,7 @@ impl Engine {
                 morsels.into_iter().for_each(|(number, rows)| sender.send(Ok(Morsel::Progression(number, rows))).expect("the queue is open"));
                 drop(sender);
             }
-            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) => unreachable!("only what they are made of is read here"),
+            Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Growing(_) => unreachable!("only what they are made of is read here"),
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default(), ReadMemory::new(memory)));
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel, helpers: &Helpers| match (table, morsel) {
@@ -712,7 +773,7 @@ impl Engine {
             (Table::Parquet(table), Morsel::Parquet(morsel, data, sender)) => {
                 let give = |morsel| sender.send(Ok(Morsel::Parquet(morsel, data.clone(), sender.clone()))).expect("this thread also takes from the queue");
                 let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given: &given };
-                let reading = Reading { chosen, skipping: &skipping, columns: kernels, stop };
+                let reading = Reading { chosen, skipping: &skipping, columns: kernels, casts, stop };
                 table.run(morsel, &data, &reading, &mut buffers.parquet, memory, sink, &sharing)
             }
             (Table::Lines(_), Morsel::Lines(morsel, data)) => {
@@ -722,9 +783,11 @@ impl Engine {
             _ => unreachable!("morsels belong to their table"),
         };
         let workers = std::thread::scope(|scope| {
-            if let Some((streams, sender)) = streams.as_ref().zip(of_streams.take()) {
-                for _ in 0..streams.files.len().min(threads) {
+            if let Some(((files, next, ahead, budget), sender)) = streams.as_ref().zip(of_streams.take()) {
+                for _ in 0..files.len().min(threads) {
                     let sender = sender.clone();
+                    let scan = lines.get().expect("the scan has started");
+                    let streams = Streams { scan, files, next, ahead: *ahead, io: &self.io, budget: budget.clone(), memory, stop };
                     scope.spawn(move || streams.run(&|piece| sender.send(piece.map(|(morsel, data)| Morsel::Lines(morsel, data))).is_ok()));
                 }
             }
@@ -738,13 +801,10 @@ impl Engine {
             stop.note(|| format!("{} of {all} row groups were read, because the others have nothing that comes early enough", budget.reads()));
         }
         skipping.results().for_each(|result| stop.note(|| result));
-        let given = given.into_inner();
-        if given > 0 {
-            stop.note(|| format!("parts of row groups went to {given} other thread{}", if given == 1 { "" } else { "s" }));
-        }
+        parquet::parts::note_given(&given, stop);
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);
-        Ok(sinks)
+        failure.take().map_or(Ok(sinks), Err)
     }
 }
 

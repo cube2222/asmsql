@@ -156,9 +156,11 @@ fn small_types() {
 
     let described = |engine: &Engine, sql: &str| engine.query(sql).unwrap().rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
     assert_eq!(described(&engine, "DESCRIBE SELECT s, s + s AS t, u, i, l, r FROM t"), "s SMALLINT, t SMALLINT, u UTINYINT, i UINTEGER, l SMALLINT[], r STRUCT(a SMALLINT, b VARCHAR, c TINYINT[])");
-    // If a column is larger in one of the files, it is in the table.
+    // The first file says what the types are. Values of a larger type are fine if they fit.
     engine.add("two", engine.open(&[&path, &other]).unwrap());
-    assert_eq!(described(&engine, "SELECT typeof(max(s)), typeof(max(b)), typeof(min(u)), max(s), max(b), min(u) FROM two"), "INTEGER INTEGER UTINYINT 100000 50 7");
+    assert_eq!(described(&engine, "SELECT typeof(max(b)), typeof(min(u)), max(b), min(u), count(*) FROM two"), "TINYINT UTINYINT 50 7 102");
+    let error = engine.query("SELECT max(s) FROM two").map(|_| ()).unwrap_err().to_string();
+    assert!(error.contains("`s` is SMALLINT in") && error.contains("and INTEGER in") && error.contains("a number doesn't fit in SMALLINT"), "{error}");
 
     // Both write the same schema and the same bounds.
     for version in ["v1", "v2"] {

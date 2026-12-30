@@ -7,6 +7,7 @@ mod http;
 mod list;
 mod pace;
 mod requests;
+pub mod search;
 mod upload;
 
 use crate::{
@@ -15,14 +16,15 @@ use crate::{
 };
 use account::Account;
 use futures_util::future::try_join_all;
+use search::Search;
 use std::{
     collections::HashMap,
     io,
-    ops::{ControlFlow, Range},
+    ops::Range,
     sync::{Arc, OnceLock},
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc::UnboundedSender};
+use tokio::sync::Mutex;
 
 pub use bucket::Bucket;
 pub use pace::at_once;
@@ -60,28 +62,10 @@ impl S3 {
         S3 { account: Arc::new(Account::new(options)), buckets: Default::default() }
     }
 
-    /// Finds all files that match a URL such as `s3://bucket/path/*.parquet`.
-    pub async fn find(&self, url: &str, found: UnboundedSender<Arc<dyn Storage>>) -> Result<()> {
+    /// Searches for all files that match a URL such as `s3://bucket/path/*.parquet`.
+    pub async fn search(&self, url: &str) -> Result<Search> {
         let (bucket, key) = self.place(url).await?;
-        let file = |key, size, etag: OnceLock<String>| S3File(Arc::new(Object { bucket: bucket.clone(), key, size, etag }));
-        let Some(wildcard) = key.find(['*', '?', '[']) else {
-            // Its size is part of the answer to the first request.
-            let _ = found.send(Arc::new(file(key.into(), None, OnceLock::new())));
-            return Ok(());
-        };
-        let pattern = glob::Pattern::new(key).map_err(|_| invalid(url))?;
-        let options = glob::MatchOptions { require_literal_separator: true, ..Default::default() };
-        let send = |object: list::Object| {
-            if !pattern.matches_with(&object.key, options) {
-                return ControlFlow::Continue(());
-            }
-            // Nobody needs the others if opening one of the files failed.
-            match found.send(Arc::new(file(object.key, Some(object.size), object.etag.into()))) {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(_) => ControlFlow::Break(()),
-            }
-        };
-        list::list(&bucket, &key[..wildcard], send).await.map_err(|source| Error::Io { name: url.into(), source })
+        Search::new(url, bucket, key)
     }
 
     /// The bucket of a URL, and what comes after it.

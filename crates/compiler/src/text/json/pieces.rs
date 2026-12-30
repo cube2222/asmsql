@@ -40,7 +40,7 @@ static KEPT: [[u8; 8]; 256] = {
     table
 };
 
-/// What comes between pieces of the texts. All of them have enough bytes after them, as a [text](super::super::TEXT_SLACK) has.
+/// What comes between pieces of the texts. All of them have enough bytes after them, as a [text](crate::TEXT_SLACK) has.
 static SIGNS: [[u8; 2 * BLOCK]; 5] = {
     let mut all = [[b' '; 2 * BLOCK]; 5];
     (all[0][0], all[1][0], all[2][0], all[3][0], all[3][1], all[4][0]) = (b',', b'[', b']', b'"', b':', b'"');

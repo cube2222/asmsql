@@ -1113,7 +1113,7 @@ impl ParquetTable {
     }
 
     /// Passes the needed rows of a morsel on. `sharing` can give parts of them to other threads.
-    pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, reading: &Reading, buffers: &mut Vec<Buffers>, memory: &ReadMemory, sink: &mut impl Sink, sharing: &Sharing) -> Result<()> {
+    pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, reading: &Reading, buffers: &mut Vec<Buffers>, memory: &ReadMemory, sink: &mut dyn Sink, sharing: &Sharing) -> Result<()> {
         let file = morsel.file;
         let Some(cast) = reading.casts.of_file(self, file) else {
             return self.run_as_stored(morsel, data, reading, reading.columns, buffers, memory, sink, sharing);
@@ -1132,7 +1132,7 @@ impl ParquetTable {
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
         memory: &ReadMemory,
-        sink: &mut impl Sink,
+        sink: &mut dyn Sink,
         sharing: &Sharing,
     ) -> Result<()> {
         if stop.is_stopped() || !stop.needs(morsel.number) || !stop.is_needed(&morsel.least) {

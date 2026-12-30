@@ -711,6 +711,7 @@ dependencies = [
  "bytes",
  "compiler",
  "crossbeam-channel",
+ "extension",
  "futures-util",
  "glob",
  "http",

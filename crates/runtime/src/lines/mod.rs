@@ -779,7 +779,7 @@ impl<'a> Scan<'a> {
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
-    pub fn run(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    pub fn run(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
         let FileScan { split, first, .. } = &self.files[file];
         if !stop.needs(first + 2 * piece) {
             // Neither are those after it.
@@ -837,7 +837,7 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn run_piece(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn run_piece(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
         let FileScan { split, first, .. } = &self.files[piece.file];
         let number = first + 2 * piece.number;
         // Later lines need it even less.
@@ -869,7 +869,7 @@ impl<'a> Scan<'a> {
     /// ...⏎line⏎line⏎li       ne⏎line⏎line⏎lin       e⏎line⏎li...
     /// └─┘└─────────────────────────────────────────────────┘└──┘   the lines in the middle are one morsel, like those of any other piece
     /// ```
-    fn run_chunks(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<Vec<(Piece, Option<Before>)>> {
+    fn run_chunks(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<Vec<(Piece, Option<Before>)>> {
         let (file, format) = (piece.file, &*self.table.format);
         let FileScan { split, first, .. } = &self.files[file];
         let number = first + 2 * piece.number;
@@ -943,7 +943,7 @@ impl<'a> Scan<'a> {
     }
 
     /// Processes a joined line, without the part that isn't a row.
-    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
         let number = self.files[file].first + 2 * joined.ends_in;
         sink.start_morsel(number);
         self.run_row(file, number, joined, buffers, memory, sink, stop)?;
@@ -952,7 +952,7 @@ impl<'a> Scan<'a> {
     }
 
     /// The same within a morsel. Returns whether there was no error.
-    fn run_row(&self, file: usize, number: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<bool> {
+    fn run_row(&self, file: usize, number: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<bool> {
         let format = &*self.table.format;
         let mut marks = self.spare_marks();
         let mut start = joined.start;
@@ -988,7 +988,7 @@ impl<'a> Scan<'a> {
 
     /// Passes the rows in some lines to the sink, or the reason why there are none. `number` is the one of their morsel, and
     /// `start` the place of their piece in the file.
-    fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
         sink.start_morsel(number);
         self.run_batches(number, file, lines, start, buffers, memory, sink, stop)?;
         sink.end_morsel();
@@ -996,7 +996,7 @@ impl<'a> Scan<'a> {
     }
 
     /// The same within a morsel. Returns whether there was no error.
-    fn run_batches(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut impl Sink, stop: &Stop) -> Result<bool> {
+    fn run_batches(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<bool> {
         let result = lines.and_then(|lines| {
             let mut batch = Batch::new(self, file, self.finders(file)?, lines, start, buffers, memory);
             while !stop.is_stopped()

@@ -20,7 +20,7 @@
 //! The same kernel can also start right in a line of a file, where nobody has looked for the end of the value yet. Then it stops as soon as
 //! it has everything, but it also notices what's wrong up to there, with the [same checks](Checker) as for whole values.
 //!
-//! [`TEXT_SLACK`]: super::super::TEXT_SLACK
+//! [`TEXT_SLACK`]: crate::TEXT_SLACK
 
 use super::{Form, JsonFunction, MISSING, Shape, Step, truth::{Checks, Held}, collect::{self, Notes}, condition::Filter, convert, items::Output, parse::plain_kind, string::escaped};
 use crate::{

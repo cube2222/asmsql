@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options, json_table, kept_order, lambda, names, other_names, outside, pivots, random, rows_in_select, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options, json_table, kept_order, lambda, names, other_names, outside, pivots, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -45,7 +45,7 @@ impl Statement {
         let mut only_selects = OnlySelects::default();
         file_options::as_tables(&mut query)?;
         other_names::replace(&mut query, false);
-        random::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
+        samples::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
         let seed = random::next_seed(seed, random::number_calls(&mut query));
         other_names::replace(&mut query, true);
         _ = walk_mut(&mut query, &mut only_selects);
@@ -386,7 +386,7 @@ pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>>
     // The parser only knows `TABLE t` within a query.
     let is_table = tokens.iter().find(|token| !matches!(token.token, Token::Whitespace(_))).is_some_and(|token| matches!(&token.token, Token::Word(word) if word.keyword == Keyword::TABLE));
     let tokens = if is_table { [&[TokenWithSpan::wrap(Token::LParen)][..], &tokens, &[TokenWithSpan::wrap(Token::RParen)]].concat() } else { tokens };
-    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(pivots::with_marked_parts(lambda::with_lambdas(random::with_simple_samples(tokens))))))))?;
+    let tokens = as_of::with_marks(star::with_marked_patterns(windows::with_marked_exclusions(with_brackets_around_keys(with_select_first(pivots::with_marked_parts(lambda::with_lambdas(samples::with_simple_samples(samples::with_samples_of_tables(summary::with_calls(tokens))?))))))))?;
     let (nodes, brackets) = (depth::most_nodes(&tokens), depth::most_brackets(&tokens));
     // Within some expressions, the parser then tries something else, and has another error in the end.
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;

@@ -1,8 +1,8 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, changing_json, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
-    Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
+    Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Precision, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
 };
 use sqlparser::ast::{
@@ -1344,7 +1344,7 @@ fn spread(name: &str) -> Option<Spread> {
 
 /// Whether an aggregate is 0 and not null if there are no values.
 pub fn is_count(function: &ast::Function) -> bool {
-    ["count", "count_if", "countif", "regr_count", "approx_count_distinct", "approx_distinct"].contains(&&function.name.to_string().to_lowercase()[..])
+    ["count", "count_if", "countif", "regr_count", "approx_count_distinct", "approx_distinct", summary::ROUGH_COUNT].contains(&&function.name.to_string().to_lowercase()[..])
 }
 
 /// Not if it's a window function, which has a value for each row.
@@ -1361,6 +1361,8 @@ pub struct Aggregates {
     result: ResultOf,
     /// The type that the value has, if that's [smaller](Type::Small).
     small: Option<Type>,
+    /// If it's a list, how many of its first values are needed.
+    needed: Option<usize>,
 }
 
 /// How to get from the columns of the parts to the value.
@@ -1395,7 +1397,7 @@ impl Aggregates {
     }
 
     fn with(parts: Vec<Aggregate>, result: ResultOf) -> Aggregates {
-        Aggregates { parts, result, small: None }
+        Aggregates { parts, result, small: None, needed: None }
     }
 
     /// Something of the best row, which can be a struct.
@@ -1403,8 +1405,23 @@ impl Aggregates {
         Aggregates::with(best.into_iter().map(|best| Aggregate::Best(Box::new(best))).collect(), ResultOf::Struct(parts))
     }
 
+    /// The same if only the first values of the list are needed.
+    fn first(self, count: usize) -> Aggregates {
+        let first = |part: Aggregate| {
+            let (part, is_distinct) = if let Aggregate::Distinct(part) = part { (*part, true) } else { (part, false) };
+            let Aggregate::Concat(of) = part else { unreachable!("it isn't a list") };
+            Aggregate::Concat(Box::new(TextOfRows { needed: Some(count), is_distinct: of.is_distinct || is_distinct, ..*of }))
+        };
+        Aggregates { parts: self.parts.into_iter().map(first).collect(), needed: Some(count), ..self }
+    }
+
     /// Its value, given the columns with those of its parts.
-    pub fn value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
+    pub fn value(&self, columns: impl Iterator<Item = Expr>) -> Expr {
+        let value = self.whole_value(columns);
+        if let Some(count) = self.needed { lists::first(value, count) } else { value }
+    }
+
+    fn whole_value(&self, mut columns: impl Iterator<Item = Expr>) -> Expr {
         if let ResultOf::Quantiles(quantiles) = &self.result {
             return quantiles.value(columns);
         }
@@ -1452,6 +1469,15 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let function = ast::Function { args: FunctionArguments::List(list), ..function.clone() };
             return aggregates(&ast::Expr::Function(function.clone()), &function, scope);
         }
+    }
+    if let Some((ast::FunctionArgumentClause::Limit(count), others)) = list.clauses.split_last() && Joins::named(&name) == Some(Joins::Values) {
+        // As in DuckDB for `max(x, 3)`.
+        let Some(count @ 1..1_000_000) = integer(count) else {
+            return unsupported(format!("`{expr}`, because the number of values has to be a constant from 1 to 999,999"));
+        };
+        let list = ast::FunctionArgumentList { clauses: others.to_vec(), ..list.clone() };
+        let function = ast::Function { args: FunctionArguments::List(list), ..function.clone() };
+        return Ok(aggregates(&ast::Expr::Function(function.clone()), &function, scope)?.first(count as usize));
     }
     if let Some(result) = Joins::named(&name) {
         let (texts, result) = text_of_rows(expr, function, list, result, scope)?;
@@ -1535,9 +1561,10 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         }
         // The first column says whether a struct is there.
         "count" => Aggregate::Count(value?.stored().swap_remove(0)),
-        "approx_count_distinct" | "approx_distinct" => {
+        "approx_count_distinct" | "approx_distinct" | summary::ROUGH_COUNT => {
             let (mut value, _) = Parts::of(value?, true)?;
-            return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: intervals::sortable(value.remove(0)), is_sketch: false }]));
+            let precision = if name == summary::ROUGH_COUNT { Precision::Rough } else { Precision::Approximate };
+            return Ok(Aggregates::new(vec![Aggregate::ApproximateCount { of: intervals::sortable(value.remove(0)), precision }]));
         }
         "sum" | "avg" if let Ok(value) = &value && value.ty == intervals::PARTS => {
             if is_distinct {
@@ -1563,7 +1590,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let aggregate = Aggregate::Bits { of: value, is_xor: name == "bit_xor" };
             // For the others, it makes no difference how often a value comes.
             let parts = vec![if is_distinct && name == "bit_xor" { Aggregate::Distinct(Box::new(aggregate)) } else { aggregate }];
-            return Ok(Aggregates { parts, result, small });
+            return Ok(Aggregates { small, ..Aggregates::with(parts, result) });
         }
         "sum" => of_numbers(&Aggregate::Sum, value?, &[Type::Boolean])?,
         "avg" => {
@@ -1583,7 +1610,8 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             if let Some(of) = lists::values_of(value.ty) {
                 (value, result) = (lists::sort_key_with_list(value), ResultOf::SortKey(of));
             }
-            return Ok(Aggregates { parts: vec![if name == "min" { Aggregate::Min(value) } else { Aggregate::Max(value) }], result, small });
+            let part = if name == "min" { Aggregate::Min(value) } else { Aggregate::Max(value) };
+            return Ok(Aggregates { small, ..Aggregates::with(vec![part], result) });
         }
         _ => return unsupported(expr),
     };
@@ -1717,5 +1745,5 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
             }
         }
     }
-    Ok((texts.map(|text| TextOfRows { text, separator: separator.clone(), is_distinct, order: order.clone() }).collect(), result))
+    Ok((texts.map(|text| TextOfRows { text, separator: separator.clone(), is_distinct, order: order.clone(), needed: None }).collect(), result))
 }

@@ -37,6 +37,7 @@ mod quantiles;
 mod random;
 mod recursion;
 mod rows_in_select;
+mod samples;
 mod running_texts;
 mod script;
 mod series;
@@ -45,6 +46,7 @@ mod star;
 mod statement;
 mod structs;
 mod subqueries;
+mod summary;
 mod tables;
 mod texts;
 mod types;
@@ -251,9 +253,12 @@ impl<'a> Clauses<'a> {
     fn tables(&self, before: Option<Tables>, inputs: &mut Inputs, around: Around) -> Result<Tables> {
         let tables = self.from.resolve(before, inputs, around)?;
         if around.context.has_columns {
-            let scope = tables.scope(around);
-            let pivoted = self.pivoted(&scope, around)?;
-            if let Some(expanded) = pivoted.map_or_else(|| self.expanded(&scope), |pivoted| Ok(Some(pivoted)))? {
+            let mut scope = tables.scope(around);
+            let expanded = match self.summary(&mut scope)? {
+                Some(summary) => Some(summary),
+                None => self.pivoted(&scope, around)?,
+            };
+            if let Some(expanded) = expanded.map_or_else(|| self.expanded(&scope), |expanded| Ok(Some(expanded)))? {
                 return Err(around.context.expand(expanded));
             }
         }

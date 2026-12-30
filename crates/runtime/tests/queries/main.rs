@@ -81,6 +81,7 @@ mod stored;
 mod string_agg;
 mod structs;
 mod subqueries;
+mod summaries;
 mod syntax;
 mod text;
 mod tpcds;

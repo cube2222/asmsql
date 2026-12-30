@@ -262,6 +262,22 @@ fn samples() {
     check("SELECT count(*) = count(DISTINCT id) + 0 * max(x) FROM (SELECT DISTINCT id, 1 AS x FROM memory) AS q TABLESAMPLE 50%", "true");
     check("WITH q AS (SELECT * FROM memory WHERE id < 100) SELECT count(*) FROM q TABLESAMPLE 7 ROWS", "7");
     check_error("SELECT * FROM memory TABLESAMPLE 101%", "a percentage is a number from 0 to 100");
+    // At the end of a query, but about what's in `FROM`.
+    for sample in ["10%", "10 PERCENT", "(10%)", "BERNOULLI (10)", "system(10%)", "10 PERCENT (bernoulli)", "10% (system, 7)", "bernoulli(10%) REPEATABLE (5)"] {
+        check(&format!("SELECT count(*) BETWEEN 1700 AND 2300 FROM memory USING SAMPLE {sample}"), "true");
+        check(&format!("SELECT count(*) BETWEEN 800 AND 1200 FROM memory AS m WHERE m.id < 5000 USING SAMPLE {sample} ORDER BY 1"), "true");
+    }
+    for sample in ["10", "(10)", "10 ROWS", "(10 ROWS)", "reservoir(10 ROWS)", "RESERVOIR (10)", "10 ROWS (reservoir)", "10 (reservoir, 7)", "reservoir(10) REPEATABLE (7)"] {
+        check(&format!("SELECT count(*), count(m.id) FROM memory m USING SAMPLE {sample}"), "10 10");
+        check(&format!("SELECT count(*) FROM (SELECT id % 2 AS n, max(id) FROM memory WHERE id IS DISTINCT FROM -1 GROUP BY ALL HAVING count(*) > 0 USING SAMPLE {sample} LIMIT 5) WHERE n > 5"), "0");
+    }
+    check("SELECT count(*) FROM (SELECT * FROM memory USING SAMPLE 5 UNION ALL FROM memory SELECT * USING SAMPLE 7 UNION ALL (FROM memory USING SAMPLE 1))", "13");
+    check("SELECT count(*) BETWEEN 3600 AND 4400 FROM memory AS a JOIN memory AS b ON a.id = b.id USING SAMPLE 10%", "true");
+    check("SELECT count(*) BETWEEN 1700 AND 2300, max(b.id) < 5000 FROM memory AS a, memory AS b WHERE a.id = b.id AND a.id < 5000 OR a.id < 0 USING SAMPLE 10%", "true true");
+    check("SELECT count(*) FROM memory AS a JOIN memory AS b USING (id) USING SAMPLE 100%", "40000");
+    check_error("SELECT 5 USING SAMPLE 10", "without `FROM`");
+    check_error("SELECT * FROM memory AS a, memory AS b USING SAMPLE 10", "over several tables, unless it's a percentage");
+    check_error("SELECT * FROM memory USING SAMPLE 101%", "a percentage is a number from 0 to 100");
     check_error("SELECT * FROM memory TABLESAMPLE BERNOULLI (-1)", "a percentage is a number from 0 to 100");
     check_error("SELECT * FROM memory TABLESAMPLE BERNOULLI (k)", "a percentage is a number from 0 to 100");
 }

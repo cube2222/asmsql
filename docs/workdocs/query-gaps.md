@@ -6,7 +6,7 @@ The second round of step 10. On 2026-12-30, we tried 105 statements that people 
 
 Each group is merged on its own, in this order:
 
-1. **Exploring data**
+1. **Exploring data** (done)
    - `SUMMARIZE t` and `SUMMARIZE SELECT ...`, with the columns of DuckDB. It should read the table only once, and take the bounds from the footers where they are exact.
    - `USING SAMPLE 10`, `USING SAMPLE 10%`. `TABLESAMPLE` works already.
    - `max(x, 3)`, `min(x, 3)`, `arg_max(x, y, 3)` and `arg_min(x, y, 3)`: lists of the best ones for each group.

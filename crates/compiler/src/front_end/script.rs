@@ -122,7 +122,7 @@ impl Script {
             Command::Query(self.statement(first.to_vec())?)
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();
-            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `COPY ... TO`, `DESCRIBE` and `EXPLAIN`"));
+            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `DROP VIEW`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
         };
         self.commands.push(command);
         Ok(())
@@ -340,7 +340,7 @@ impl<'a> Tokens<'a> {
     }
 
     fn starts_query(&mut self) -> bool {
-        let words = ["select", "from", "with", "values", "table", "pivot", "unpivot", "pivot_wider", "pivot_longer"];
+        let words = ["select", "from", "with", "values", "table", "pivot", "unpivot", "pivot_wider", "pivot_longer", "summarize"];
         words.iter().any(|word| self.is_next(word)) || self.peek().is_some_and(|token| token.token == Token::LParen)
     }
 

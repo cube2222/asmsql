@@ -40,9 +40,9 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 **Some queries need more:**
 
 - **`count(DISTINCT x)`** groups by the keys and `x`, and then these groups by the keys.
-- **`approx_count_distinct(x)`** is the same, and exact. Only over many rows without groups, each thread has a sketch, which is a few numbers about the hashes that it has seen. (`compiler/src/sketch.rs`)
+- **`approx_count_distinct(x)`** is the same, and exact. Only over many rows without groups, each thread has a sketch, which is a few numbers about the hashes that it has seen. (`compiler/src/sketch.rs`) In a `SUMMARIZE`, that's always so, and quantiles are from a random sample. (`runtime/src/quantiles.rs`)
 - **`ROLLUP`** groups the rows once, by all keys. Smaller sets of keys merge the groups of a larger one.
-- **`string_agg` and `array_agg`** collect pieces in each thread, which are put together in the order of the table. With `ORDER BY` inside, rows are sorted.
+- **`string_agg` and `array_agg`** collect pieces in each thread, which are put together in the order of the table. With `ORDER BY` inside, rows are sorted. If only the first few are needed, as for `max(x, 3)`, each thread only keeps [the best ones](#the-best-row-of-each-group).
 - **Medians and other quantiles** sort the rows by the keys and the value. All quantiles of a column share that, and leave one row for each group, with the value at each place. Parts without any of these places are only counted, not sorted. With few groups, a sample tells which values are close to them, and nothing else is sorted. (`runtime/src/sort/ranks.rs`)
 - **`mode(x)`** groups by the keys and `x`, and counts. Then it's the best row of each group by that count.
 - **`arg_max`, `first` and similar ones** keep the [best row](#the-best-row-of-each-group) of each group.

@@ -15,7 +15,7 @@ use super::{
     Clauses, Columns, Output, conjuncts,
     depth::in_halves,
     expression::{Scope, constant_text, exact, invalid},
-    outside::FindAggregates, pivots, random,
+    outside::FindAggregates, pivots, random, summary,
     tables::{TableName, TableScope},
     unsupported,
     walk::{walk, walk_mut},
@@ -242,6 +242,11 @@ impl Expanded {
         Expanded { at: place(old), select, order_by: None }
     }
 
+    /// The same if the old one has any order.
+    pub fn ordered_by(self, keys: Vec<ast::OrderByExpr>) -> Expanded {
+        Expanded { order_by: Some(ast::OrderByKind::Expressions(keys)), ..self }
+    }
+
     pub fn put_into(self, query: &mut ast::Query) {
         struct Put(Option<Expanded>);
         impl VisitorMut for Put {
@@ -275,14 +280,14 @@ pub struct Listed {
 /// An expression for one of the columns, and the name that it gets if there's no other one.
 type Copied = (ast::Expr, Option<String>);
 
-/// Whether there's a `COLUMNS` anywhere in a statement, or a part of a [pivot](super::pivots) that also needs the tables.
+/// Whether there's a `COLUMNS` anywhere in a statement, or a part of a [pivot](super::pivots) or a [summary](super::summary) that also needs the tables.
 pub fn is_in(query: &ast::Query) -> bool {
     struct Find;
     impl Visitor for Find {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-            if is_columns(expr) || pivots::is_part(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+            if is_columns(expr) || pivots::is_part(expr) || summary::is_call(expr) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         }
     }
     walk(query, &mut Find).is_break()

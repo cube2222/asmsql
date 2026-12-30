@@ -71,6 +71,12 @@ const NAMES: &[(&str, &str)] = &[
     ("unix_timestamp(a)", "floor(extract(epoch FROM a::TIMESTAMPTZ))::BIGINT"),
     ("from_unixtime(a)", "to_timestamp(a)::TIMESTAMP"),
     // Aggregates
+    ("max(a, b)", "array_agg(a ORDER BY a DESC LIMIT b) FILTER (WHERE a IS NOT NULL)"),
+    ("min(a, b)", "array_agg(a ORDER BY a LIMIT b) FILTER (WHERE a IS NOT NULL)"),
+    ("arg_max(a, b, c)", "array_agg(a ORDER BY b DESC LIMIT c) FILTER (WHERE a IS NOT NULL AND b IS NOT NULL)"),
+    ("arg_min(a, b, c)", "array_agg(a ORDER BY b LIMIT c) FILTER (WHERE a IS NOT NULL AND b IS NOT NULL)"),
+    ("max_by(a, b, c)", "array_agg(a ORDER BY b DESC LIMIT c) FILTER (WHERE a IS NOT NULL AND b IS NOT NULL)"),
+    ("min_by(a, b, c)", "array_agg(a ORDER BY b LIMIT c) FILTER (WHERE a IS NOT NULL AND b IS NOT NULL)"),
     ("listagg(a)", "string_agg(a, '')"),
     ("listagg(a, b)", "string_agg(a, b)"),
     ("group_concat(a)", "string_agg(a, ',')"),
@@ -193,8 +199,17 @@ impl Template {
             // `DISTINCT`, an order and so on stay for an aggregate, and make no sense for anything else.
             let Expr::Function(new) = &mut result else { return None };
             let (FunctionArguments::List(from), FunctionArguments::List(to)) = (&call.args, &mut new.args) else { return None };
-            (to.duplicate_treatment, to.clauses) = (from.duplicate_treatment, from.clauses.clone());
-            (new.over, new.filter, new.within_group, new.null_treatment) = (call.over.clone(), call.filter.clone(), call.within_group.clone(), call.null_treatment);
+            if !to.clauses.is_empty() && !from.clauses.is_empty() {
+                return None;
+            }
+            to.duplicate_treatment = from.duplicate_treatment;
+            to.clauses.extend_from_slice(&from.clauses);
+            let own = new.filter.take();
+            new.filter = match (own, call.filter.clone()) {
+                (Some(own), Some(filter)) => Some(Box::new(Expr::BinaryOp { left: Box::new(Expr::Nested(own)), op: ast::BinaryOperator::And, right: Box::new(Expr::Nested(filter)) })),
+                (own, filter) => own.or(filter),
+            };
+            (new.over, new.within_group, new.null_treatment) = (call.over.clone(), call.within_group.clone(), call.null_treatment);
         }
         Some(result)
     }

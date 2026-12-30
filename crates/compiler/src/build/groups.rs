@@ -70,7 +70,7 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
             sorted.push((to, match (kind, from) {
                 (Sorted::Ranks { ranks, is_distinct }, _) => output::ranks(&level.query.keys, &value, &ranks, is_distinct, &facts, table, then),
                 (Sorted::Text(of), None) => output::concat(&level.query.keys, &of, &facts, table, then),
-                (Sorted::Text(of), Some(from)) => output::concat_of_groups(from, levels[from].complete(), &of.separator, order_of_groups(&of, &levels[from].query), then),
+                (Sorted::Text(of), Some(from)) => output::concat_of_groups(from, levels[from].complete(), &of, order_of_groups(&of, &levels[from].query), then),
             }));
         }
         for end in ends {
@@ -1074,7 +1074,7 @@ impl<S: Source> Builder<'_, S> {
                 return Some(vec![first, steps.add(|out| Step::OnlyPiece { out, text, separator: separator.clone(), is_item }), last]);
             }
             State::Best(_) => unreachable!("it's calculated from more than one value"),
-            State::Sketch(_) => unreachable!("that's only without groups"),
+            State::Sketch(_) | State::Sample { .. } => unreachable!("these are only without groups"),
         };
         Some(vec![value])
     }

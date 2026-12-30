@@ -239,6 +239,12 @@ pub fn part(expr: &ast::Expr, list: Expr, part: &Subscript, scope: &mut dyn Scop
     }
 }
 
+/// The first values of a list.
+pub fn first(list: Expr, count: usize) -> Expr {
+    let first = |list: Expr| of_list(ListKind::Slice(1, count as i64), list);
+    if list.is_composite() { each_part(list, first) } else { first(list) }
+}
+
 /// The values of `ARRAY[...]`. If all that's needed is one of them, or what they are like, the list never has to be made.
 fn values_made(list: &Expr) -> Option<&[Expr]> {
     if let ExprKind::OfRow { function: RowFunction::List { kind: ListRow::Make(_), .. }, values } = &list.kind { Some(values) } else { None }

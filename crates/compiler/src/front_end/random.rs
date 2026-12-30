@@ -1,4 +1,4 @@
-//! `random()`, `uuid()`, and samples of a table.
+//! `random()` and `uuid()`.
 //!
 //! There's no generator. A random number is calculated from the number of the row, the number of the call, and a seed for the whole statement:
 //!
@@ -20,8 +20,6 @@
 //!
 //! If a subquery depends on the rows around it, it runs again for each of them, so the numbers of these are a part of it as well. They have a [name](name_of_row) like any other
 //! column from outside. In `(SELECT name FROM names WHERE t.x = t.x ORDER BY random() LIMIT 1)`, that's what makes a difference.
-//!
-//! A sample is a subquery: `t TABLESAMPLE 10%` is `(SELECT * FROM t WHERE random() < 0.1) AS t`.
 
 use super::{
     expression::{Scope, integer},
@@ -33,8 +31,7 @@ use super::{
 use crate::{Arithmetic, Expr, Result, RowFunction, SubqueryId, Type, random_bits};
 use sqlparser::{
     ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, Visitor, VisitorMut},
-    keywords::Keyword,
-    tokenizer::{Location, Token, TokenWithSpan},
+    tokenizer::Location,
 };
 use std::{collections::{HashMap, HashSet}, hash::{BuildHasher, RandomState}, ops::ControlFlow};
 
@@ -42,7 +39,7 @@ use std::{collections::{HashMap, HashSet}, hash::{BuildHasher, RandomState}, ops
 const FUNCTIONS: [&str; 4] = ["random", "uuid", "gen_random_uuid", "uuidv4"];
 
 /// What comes before the name of one once it has a number.
-const NUMBERED: &str = "numbered ";
+pub const NUMBERED: &str = "numbered ";
 
 /// A function without any row of its own, and the column that a subquery passes it on with. The argument tells the sides of a `UNION ALL` apart.
 pub const ROW: &str = "number of the row";
@@ -139,12 +136,12 @@ pub fn as_other_calls(expr: &mut ast::Expr, copy: usize) {
     }
 }
 
-fn number(value: impl ToString) -> ast::Expr {
+pub fn number(value: impl ToString) -> ast::Expr {
     ast::Expr::value(ast::Value::Number(value.to_string(), false))
 }
 
 /// A call of one of the functions here.
-fn call(name: &str, arguments: impl IntoIterator<Item = ast::Expr>) -> ast::Expr {
+pub fn call(name: &str, arguments: impl IntoIterator<Item = ast::Expr>) -> ast::Expr {
     let args = arguments.into_iter().map(|argument| FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))).collect();
     ast::Expr::Function(ast::Function {
         name: vec![Ident::new(name)].into(),
@@ -571,7 +568,7 @@ pub fn any_row(scope: &mut dyn Scope) -> Result<Expr> {
 }
 
 /// The value of a constant number.
-fn constant(number: &ast::Expr) -> Option<f64> {
+pub fn constant(number: &ast::Expr) -> Option<f64> {
     match number {
         ast::Expr::Nested(inner) => constant(inner),
         ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => Some(-constant(expr)?),
@@ -587,100 +584,4 @@ pub fn set_seed(expr: &ast::Expr, value: &ast::Expr) -> Result<Expr> {
         Some(_) => unsupported(format!("`{expr}`, because a seed is a number from -1 to 1")),
         None => unsupported(format!("`{expr}`, because a seed has to be a constant number")),
     }
-}
-
-// ---- Samples ----
-
-/// Writes `TABLESAMPLE 10%` as `TABLESAMPLE 10 PERCENT`, and `RESERVOIR (10 ROWS)` as `(10 ROWS)`, which is all that the parser knows.
-pub fn with_simple_samples(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let is_word = |token: &Token, keyword: &str| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(keyword));
-    let mut result: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
-    let mut in_sample = false;
-    for token in tokens {
-        match &token.token {
-            Token::Word(word) if word.keyword == Keyword::TABLESAMPLE => in_sample = true,
-            word if in_sample && is_word(word, "reservoir") => continue,
-            Token::Mod if in_sample => {
-                result.push(TokenWithSpan::new(Token::make_keyword("PERCENT"), token.span));
-                in_sample = false;
-                continue;
-            }
-            Token::Whitespace(_) | Token::LParen | Token::Number(..) => {}
-            Token::Word(word) if matches!(word.keyword, Keyword::BERNOULLI | Keyword::SYSTEM) => {}
-            _ => in_sample = false,
-        }
-        result.push(token);
-    }
-    result
-}
-
-/// Turns samples of tables into subqueries.
-pub fn samples_as_subqueries(query: &mut ast::Query, new_place: &mut dyn FnMut() -> Location) -> Result<()> {
-    struct Samples<'a> {
-        new_place: &'a mut dyn FnMut() -> Location,
-        result: Result<()>,
-    }
-    impl VisitorMut for Samples<'_> {
-        type Break = ();
-
-        fn post_visit_table_factor(&mut self, table: &mut TableFactor) -> ControlFlow<()> {
-            let (TableFactor::Table { sample, .. } | TableFactor::Derived { sample, .. }) = table else { return ControlFlow::Continue(()) };
-            let Some(ast::TableSampleKind::AfterTableAlias(sample) | ast::TableSampleKind::BeforeTableAlias(sample)) = sample.take() else { return ControlFlow::Continue(()) };
-            self.result = as_subquery(table, &sample, (self.new_place)());
-            if self.result.is_err() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-        }
-    }
-    let mut samples = Samples { new_place, result: Ok(()) };
-    _ = walk_mut(query, &mut samples);
-    samples.result
-}
-
-/// As in PostgreSQL, a number after `BERNOULLI` or `SYSTEM` is a percentage. Without one of them, it's a number of rows, as in DuckDB. Both of them look at each row on its own.
-fn as_subquery(table: &mut TableFactor, sample: &ast::TableSample, place: Location) -> Result<()> {
-    let ast::TableSample { modifier: ast::TableSampleModifier::TableSample, name, quantity: Some(ast::TableSampleQuantity { value, unit, .. }), seed, bucket: None, offset: None } = sample else {
-        return unsupported(sample);
-    };
-    let has_method = match name {
-        None => false,
-        Some(ast::TableSampleMethod::Bernoulli | ast::TableSampleMethod::System) => true,
-        Some(_) => return unsupported(sample),
-    };
-    // All calls with the same seed return the same.
-    let random = match seed {
-        Some(ast::TableSampleSeed { value, .. }) => match constant(&ast::Expr::Value(value.clone())) {
-            Some(seed) => call(&format!("{NUMBERED}random"), [number(0), number(seed.to_bits() as i64)]),
-            None => return unsupported(sample),
-        },
-        None => call("random", []),
-    };
-    let is_percentage = unit.as_ref().map_or(has_method, |unit| *unit == ast::TableSampleUnit::Percent);
-    let mut subquery = if is_percentage {
-        let Some(percentage @ 0.0..=100.0) = constant(value) else { return unsupported(format!("`{sample}`, because a percentage is a number from 0 to 100")) };
-        let mut subquery = parsed("SELECT * FROM t WHERE true");
-        let SetExpr::Select(select) = &mut *subquery.body else { unreachable!("it's a `SELECT`") };
-        select.selection = Some(ast::Expr::BinaryOp { left: Box::new(random), op: ast::BinaryOperator::Lt, right: Box::new(number(percentage / 100.0)) });
-        subquery
-    } else {
-        let mut subquery = parsed("SELECT * FROM t ORDER BY true LIMIT 1");
-        let Some(ast::OrderBy { kind: ast::OrderByKind::Expressions(keys), .. }) = &mut subquery.order_by else { unreachable!("it's sorted") };
-        keys[0].expr = random;
-        subquery.limit_clause = Some(ast::LimitClause::LimitOffset { limit: Some(value.clone()), offset: None, limit_by: vec![] });
-        subquery
-    };
-    let SetExpr::Select(select) = &mut *subquery.body else { unreachable!("it's a `SELECT`") };
-    select.select_token.0.span.start = place;
-    let own_name = |name: &ast::ObjectName| {
-        let name = name.0.last().and_then(|part| part.as_ident()).map(|name| &name.value[..]).unwrap_or_default();
-        // The same as for the table itself.
-        let file = name.rsplit('/').next().and_then(|file| file.split('.').next()).unwrap_or(name);
-        TableAlias { explicit: true, name: Ident::with_quote('"', file), columns: vec![], at: None }
-    };
-    let alias = match table {
-        TableFactor::Table { name, alias, .. } => Some(alias.take().unwrap_or_else(|| own_name(name))),
-        TableFactor::Derived { alias, .. } => alias.take(),
-        _ => None,
-    };
-    std::mem::swap(&mut select.from[0].relation, table);
-    *table = TableFactor::Derived { lateral: false, subquery, alias, sample: None };
-    Ok(())
 }

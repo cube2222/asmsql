@@ -36,6 +36,7 @@ mod pieces;
 mod process;
 mod program;
 mod progression;
+mod quantiles;
 mod record;
 mod recursion;
 mod reduce;
@@ -649,7 +650,7 @@ impl Engine {
                     OfTable::new(scan, totals::Kernels::new(totals), totals.aggregates.iter().chain(&totals.texts).chain(&totals.sketches), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
-                let workers = input.read(&stop, || totals::Worker::new(totals, &tables, memory, &stop))?;
+                let workers = input.read(&stop, || totals::Worker::new(totals, &tables, memory, &stop, self.options.threads))?;
                 totals::finish(totals, workers, memory, &self.options, &stop, cancel)
             }
             Kind::Groups(grouped) => {

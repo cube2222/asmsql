@@ -22,7 +22,21 @@ fn random_call(columns: &[TestColumn], random: &mut Random) -> (String, String) 
     let by = random.pick(columns).name.clone();
     let filter = random.pick(&["", "", "", "id % 3 = 1", "small32_some > 20"]);
     let (only, and) = if filter.is_empty() { (String::new(), String::new()) } else { (format!(" FILTER (WHERE {filter})"), format!(" AND {filter}")) };
-    match random.below(8) {
+    match random.below(10) {
+        // The first ones of several. With a few, threads only keep these.
+        8 => {
+            let (count, name) = (*random.pick(&[1, 2, 3, 20, 1000, 1001, 5000]), random.pick(&["arg_max", "arg_min", "max_by"]));
+            let direction = if *name == "arg_min" { "" } else { " DESC" };
+            (format!("{name}({value}, {by}, {count}){only}"), format!("(array_agg({value} ORDER BY {by}{direction}, id) FILTER (WHERE {value} IS NOT NULL AND {by} IS NOT NULL{and}))[1:{count}]"))
+        }
+        9 => {
+            let count = *random.pick(&[1, 2, 3, 20, 1000, 1001, 5000]);
+            let (name, direction) = *random.pick(&[("max", " DESC"), ("min", "")]);
+            // A key has the same bits for 0 and -0, so either of them can be in the list.
+            let value = if value.contains("extremefloat") { "id".to_string() } else { value };
+            let distinct = if value.contains("float") { "" } else { *random.pick(&["", "", "DISTINCT "]) };
+            (format!("{name}({distinct}{value}, {count}){only}"), format!("(array_agg({distinct}{value} ORDER BY {value}{direction}) FILTER (WHERE {value} IS NOT NULL{and}))[1:{count}]"))
+        }
         kind @ 0..=3 => {
             let (name, direction) = [("arg_max", " DESC"), ("max_by", " DESC"), ("arg_min", ""), ("min_by", "")][kind];
             (format!("{name}({value}, {by}){only}"), format!("first({value} ORDER BY {by}{direction}, id) FILTER (WHERE {value} IS NOT NULL AND {by} IS NOT NULL{and})"))
@@ -112,6 +126,11 @@ fn within_others() {
         ("SELECT k, arg_max(l, id), first(l), arg_max(id, l) FROM (SELECT k, m, id, [x, m, NULL] AS l FROM a) AS t GROUP BY k", "SELECT k, arg_max(l, id), first(l ORDER BY id), first(id ORDER BY l DESC, id) FROM (SELECT k, m, id, [x, m, NULL] AS l FROM a) AS t GROUP BY k"),
         ("SELECT k, arg_max((j->>'v')::INTEGER, id), arg_max(j->'v', id) FROM (SELECT k, id, ('{\"v\": ' || id || '}')::JSON AS j FROM a) AS t GROUP BY k", "SELECT k, max(id), max(id)::VARCHAR::JSON FROM a GROUP BY k"),
         ("SELECT k, arg_max(NULL, id), arg_max(id, NULL), first(NULL), arg_max(5, x) FROM a GROUP BY k", "SELECT k, NULL, NULL, NULL, CASE WHEN count(x) > 0 THEN 5 END FROM a GROUP BY k"),
+        ("SELECT k, max(l, 2), min({'a': x, 'b': id}, 2), arg_max({'a': x, 'b': s}, id, 2) FROM (SELECT k, id, x, s, [x, m] AS l FROM a) GROUP BY k", "SELECT k, max(l, 2), min({'a': x, 'b': id}, 2), arg_max({'a': x, 'b': s}, id, 2) FROM (SELECT k, id, x, s, [x, m] AS l FROM a) GROUP BY k"),
+        ("SELECT k, unnest(max(id, 2)), len(min(id, 3)), max(id, 3)[2] FROM a GROUP BY k", "SELECT k, unnest(max(id, 2)), len(min(id, 3)), max(id, 3)[2] FROM a GROUP BY k"),
+        ("SELECT k, m, max(id, 2), count(*) FROM a GROUP BY ROLLUP (k, m)", "SELECT k, m, max(id, 2), count(*) FROM a GROUP BY ROLLUP (k, m)"),
+        ("SELECT id, (SELECT max(b.id, 2) FROM b WHERE b.k = a.k) FROM a", "SELECT id, (SELECT max(b.id, 2) FROM b WHERE b.k = a.k) FROM a"),
+        ("SELECT array_agg(id ORDER BY k, id LIMIT 3), array_agg(DISTINCT id ORDER BY id LIMIT 4) FROM a", "SELECT array_agg(id ORDER BY k, id)[1:3], array_agg(DISTINCT id ORDER BY id)[1:4] FROM a"),
         // As window functions. In a frame, these are the same as `first_value` and so on.
         ("SELECT id, arg_max(s, id) OVER (PARTITION BY k), first(id) OVER (PARTITION BY k), arg_min(x, id) OVER (), any_value(x) OVER (PARTITION BY k) FROM a", "SELECT id, arg_max(s, id) OVER (PARTITION BY k), min(id) OVER (PARTITION BY k), arg_min(x, id) OVER (), first_value(x IGNORE NULLS) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM a"),
         ("SELECT id, first(x) OVER w, last(x) OVER w, any_value(x) OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY id ROWS 3 PRECEDING)", "SELECT id, first_value(x) OVER w, last_value(x) OVER w, first_value(x IGNORE NULLS) OVER w FROM a WINDOW w AS (PARTITION BY k ORDER BY id ROWS 3 PRECEDING)"),
@@ -131,7 +150,9 @@ fn unsupported_calls() {
     };
     for (item, reason) in [
         ("arg_max(a)", "needs a value, and another one"),
-        ("arg_max(a, a, 3)", "needs a value, and another one"),
+        ("arg_max(a, a, 0)", "from 1 to 999,999"),
+        ("max(a, a)", "from 1 to 999,999"),
+        ("string_agg(a, ',' LIMIT 3)", "LIMIT 3"),
         ("arg_max(a, a ORDER BY a)", "needs a value, and another one"),
         ("first(a, a)", "needs a single value"),
         ("first(*)", "needs a single value"),

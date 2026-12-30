@@ -27,13 +27,33 @@ pub enum OfPairs {
     Determination,
 }
 
+/// Whether an aggregate has to look at all values at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Precision {
+    /// It does, and that needs groups.
+    Exact,
+    /// It's the same, unless there are so many rows that something [smaller](Precision::Sketched) is better.
+    Approximate,
+    /// It's only the same if something else needs groups.
+    Rough,
+    /// Each thread only keeps something small about the values, without any groups: a [`Sketch`](crate::Sketch), or a random sample.
+    Sketched,
+}
+
+impl Precision {
+    /// Whether it may become smaller.
+    pub fn is_open(self) -> bool {
+        matches!(self, Precision::Approximate | Precision::Rough)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Aggregate {
     CountRows,
     /// How many values aren't null.
     Count(Expr),
-    /// About how many different values there are. If it's a sketch, it's kept by all threads without any groups, see [`Sketch`](crate::Sketch). Otherwise, it's exact.
-    ApproximateCount { of: Expr, is_sketch: bool },
+    /// About how many different values there are.
+    ApproximateCount { of: Expr, precision: Precision },
     /// The others are null if there are no values. If this and the average are about floats, they have 64 bits.
     Sum(Expr),
     /// The same for decimals whose sum can need more than 64 bits. The result is a [large decimal](crate::large).
@@ -50,7 +70,7 @@ pub enum Aggregate {
     /// All numbers, combined bit by bit: a bit is set if it is in any of them, or in an odd number of them. Null if there are none.
     Bits { of: Expr, is_xor: bool },
     /// What's at this place if all values are sorted, for medians and other quantiles.
-    Ranked { of: Expr, rank: Rank },
+    Ranked { of: Expr, rank: Rank, precision: Precision },
     /// The value that comes most often. Of several ones, it's the smallest or the largest one.
     MostOften { of: Expr, largest: bool },
     /// A count, a sum, an average, a spread, a quantile or a list where each value only counts once. The values of the list are in any order.
@@ -81,6 +101,8 @@ pub struct TextOfRows {
     pub is_distinct: bool,
     /// Where that doesn't decide, they come in the order of the table. If each text only counts once, all of these are the same for the same text.
     pub order: Vec<SortKey>,
+    /// If it's set, only this many of the first ones are needed. There can still be more of them.
+    pub needed: Option<usize>,
 }
 
 /// The value itself, if a text is what `array_agg` collects for one. Then it never has to be made on its own.
@@ -94,7 +116,7 @@ pub fn collected(text: &Expr) -> (&Expr, bool) {
 impl TextOfRows {
     /// Whether the rows have to be sorted for it. Otherwise, all that matters is the order of the table.
     fn needs_sorting(&self) -> bool {
-        self.is_distinct || !self.order.is_empty()
+        self.is_distinct || !self.order.is_empty() || self.needed.is_some()
     }
 }
 
@@ -157,7 +179,7 @@ impl Aggregate {
         match self {
             Aggregate::CountRows => Aggregate::CountRows,
             Aggregate::Count(value) => Aggregate::Count(change(value)),
-            Aggregate::ApproximateCount { of, is_sketch } => Aggregate::ApproximateCount { of: change(of), is_sketch: *is_sketch },
+            Aggregate::ApproximateCount { of, precision } => Aggregate::ApproximateCount { of: change(of), precision: *precision },
             Aggregate::Sum(value) => Aggregate::Sum(change(value)),
             Aggregate::LargeSum(value) => Aggregate::LargeSum(change(value)),
             Aggregate::Average(value) => Aggregate::Average(change(value)),
@@ -165,7 +187,7 @@ impl Aggregate {
             Aggregate::Pairs { of, kind } => Aggregate::Pairs { of: Box::new([change(&of[0]), change(&of[1])]), kind: *kind },
             Aggregate::Product(value) => Aggregate::Product(change(value)),
             Aggregate::Bits { of, is_xor } => Aggregate::Bits { of: change(of), is_xor: *is_xor },
-            Aggregate::Ranked { of, rank } => Aggregate::Ranked { of: change(of), rank: *rank },
+            Aggregate::Ranked { of, rank, precision } => Aggregate::Ranked { of: change(of), rank: *rank, precision: *precision },
             Aggregate::MostOften { of, largest } => Aggregate::MostOften { of: change(of), largest: *largest },
             Aggregate::Min(value) => Aggregate::Min(change(value)),
             Aggregate::Max(value) => Aggregate::Max(change(value)),
@@ -201,7 +223,7 @@ impl Aggregate {
     /// The value of which only the one with this rank matters, and whether each one only counts once.
     pub fn ranked(&self) -> Option<(&Expr, Rank, bool)> {
         match self {
-            Aggregate::Ranked { of, rank } => Some((of, *rank, false)),
+            Aggregate::Ranked { of, rank, .. } if self.needs_groups() => Some((of, *rank, false)),
             Aggregate::Distinct(aggregate) => aggregate.ranked().map(|(of, rank, _)| (of, rank, true)),
             _ => None,
         }
@@ -215,7 +237,10 @@ impl Aggregate {
     /// Whether it's only possible for groups. That goes for everything that needs all values at once: to sort them, or to find out which ones are the same. And for
     /// what keeps more of a row than a few numbers. For all others, it's enough to go through the rows in any order.
     pub fn needs_groups(&self) -> bool {
-        matches!(self, Aggregate::ApproximateCount { is_sketch: false, .. } | Aggregate::Ranked { .. } | Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_))
+        match self {
+            Aggregate::ApproximateCount { precision, .. } | Aggregate::Ranked { precision, .. } => *precision != Precision::Sketched,
+            _ => matches!(self, Aggregate::MostOften { .. } | Aggregate::Distinct(_) | Aggregate::Concat(_) | Aggregate::Best(_)),
+        }
     }
 
     /// Whether the order of the rows of its table is all that decides about the result.
@@ -236,7 +261,7 @@ impl Aggregate {
     pub fn distinct_value(&self) -> Option<&Expr> {
         let of = match self {
             Aggregate::Distinct(of) => of,
-            Aggregate::MostOften { of, .. } | Aggregate::ApproximateCount { of, is_sketch: false } => return Some(of),
+            Aggregate::MostOften { of, .. } | Aggregate::ApproximateCount { of, .. } if self.needs_groups() => return Some(of),
             _ => return None,
         };
         // Numbers are easier to compare than the texts that they become in a list. And different numbers can have some of the same pieces.

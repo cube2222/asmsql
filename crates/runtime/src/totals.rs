@@ -9,6 +9,7 @@ use crate::{
     bound::{Bound, TextBound},
     group_table,
     limit::{QueryMemory, Reservation},
+    quantiles::Sample,
     result::Rows,
     rows::{Results, Writer, collect},
     schedule::{Cancel, Stop},
@@ -23,12 +24,13 @@ pub struct Kernels<'a> {
     aggregates: Vec<TableKernel<'a>>,
     texts: Option<TableKernel<'a>>,
     sketches: Vec<TableKernel<'a>>,
+    samples: Vec<TableKernel<'a>>,
 }
 
 impl<'a> Kernels<'a> {
     pub fn new(query: &'a Totals) -> Self {
         let all = |tables: &'a [OverTable]| tables.iter().map(TableKernel::new).collect();
-        Kernels { aggregates: all(&query.aggregates), texts: query.texts.as_ref().map(TableKernel::new), sketches: all(&query.sketches) }
+        Kernels { aggregates: all(&query.aggregates), texts: query.texts.as_ref().map(TableKernel::new), sketches: all(&query.sketches), samples: query.samples.iter().map(|sample| TableKernel::new(&sample.values)).collect() }
     }
 }
 
@@ -51,6 +53,7 @@ pub struct Worker<'a> {
     texts: GroupTexts<'a>,
     /// Whose addresses are in these fields of the state.
     sketches: Vec<(usize, Box<Sketch>)>,
+    samples: Vec<Sample>,
     /// For each of the extremes, what the others know about it: the distance, or both numbers of the text.
     told: Vec<[i64; 2]>,
     stop: &'a Stop,
@@ -62,19 +65,20 @@ pub struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     /// The query can be the one of any table.
-    pub fn new(query: &'a Totals, tables: &'a [OfTable<'a, Kernels<'a>>], memory: &'a QueryMemory, stop: &'a Stop) -> Result<Self> {
+    pub fn new(query: &'a Totals, tables: &'a [OfTable<'a, Kernels<'a>>], memory: &'a QueryMemory, stop: &'a Stop, threads: usize) -> Result<Self> {
         let (kernels, batch) = (&tables[0].kernels, tables[0].batch());
         let layout = &query.rows.layout;
         let fields = layout.fields.len();
         let buffer = |is_needed: bool| if is_needed { vec![0; BATCH + 8] } else { vec![] };
-        let (numbers, hashes) = (buffer(kernels.texts.is_some() || !kernels.sketches.is_empty()), buffer(!kernels.sketches.is_empty()));
+        let (numbers, hashes) = (buffer(kernels.texts.is_some() || !kernels.sketches.is_empty() || !kernels.samples.is_empty()), buffer(!kernels.sketches.is_empty()));
         let mut sketches: Vec<(usize, Box<Sketch>)> = (0..fields).filter(|field| layout.fields[*field].merge == Merge::Sketch).map(|field| (field, Sketch::new())).collect();
-        let reservation = memory.reserve(sketches.len() * size_of::<Sketch>())?;
+        let samples: Vec<Sample> = kernels.samples.iter().map(|_| Sample::new(threads)).collect();
+        let reservation = memory.reserve(sketches.len() * size_of::<Sketch>() + samples.len() * (Sample::most(threads) + BATCH) * size_of::<i64>())?;
         let mut state = vec![0; fields];
         sketches.iter_mut().for_each(|(field, sketch)| state[*field] = &raw mut **sketch as i64);
         let without_start = (0..fields).filter(|field| layout.fields[*field].merge.is_spread()).collect();
         let (texts, told) = (GroupTexts::new(layout, memory), vec![[0; 2]; query.extremes.len()]);
-        Ok(Worker { query, tables, kernels, batch, state, without_start, rows: 0, totals: vec![0; fields], texts, sketches, told, stop, numbers, hashes, _reservation: reservation })
+        Ok(Worker { query, tables, kernels, batch, state, without_start, rows: 0, totals: vec![0; fields], texts, sketches, samples, told, stop, numbers, hashes, _reservation: reservation })
     }
 
     /// How many rows of the state have passed the filter.
@@ -126,6 +130,28 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Adds some of the rows to each sample.
+    ///
+    /// # Safety
+    /// See [`Sink::batch`].
+    unsafe fn take_samples(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
+        for (kernel, sample) in self.kernels.samples.iter().zip(&mut self.samples) {
+            let count = sample.choose(rows, &mut self.numbers);
+            if count == 0 {
+                continue;
+            }
+            sample.values.reserve(count);
+            let end = unsafe { sample.values.as_mut_ptr().add(sample.values.len()) };
+            let mut state = GroupState { rows: self.numbers.as_mut_ptr(), buffered: count as u64, output: end, ..NO_STATE };
+            unsafe {
+                self.batch.run(columns, kernel, &raw mut state)?;
+                sample.values.set_len(sample.values.len() + state.output.offset_from_unsigned(end));
+            }
+            sample.shrink();
+        }
+        Ok(())
+    }
+
     /// Runs the code for aggregates that aren't text.
     ///
     /// # Safety
@@ -169,7 +195,8 @@ impl Sink for Worker<'_> {
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let before = self.passed();
-        if unsafe { self.batch.start(columns, rows, &NO_STATE)? } > 0 {
+        let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
+        if left > 0 {
             if self.without_start.is_empty() {
                 unsafe { self.aggregate(columns)? };
             } else {
@@ -187,6 +214,7 @@ impl Sink for Worker<'_> {
                 let mut state = GroupState { slots: self.state.as_mut_ptr().cast(), rows: self.numbers.as_mut_ptr(), hashes: self.hashes.as_mut_ptr(), ..NO_STATE };
                 unsafe { self.batch.run(columns, kernel, &raw mut state)? };
             }
+            unsafe { self.take_samples(columns, left)? };
             self.tell_extremes();
         }
         self.batch.end(self.passed().zip(before).map_or(rows, |(after, before)| after - before));
@@ -249,7 +277,13 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
     let mut totals = vec![0; layout.fields.len()];
     let (mut best_texts, mut texts) = (vec![0; layout.fields.len()], vec![]);
     let mut sketches: BTreeMap<usize, Box<Sketch>> = BTreeMap::new();
+    let mut samples: Vec<Sample> = vec![];
     for worker in workers {
+        if samples.is_empty() {
+            samples = worker.samples;
+        } else {
+            samples.iter_mut().zip(worker.samples).for_each(|(all, sample)| all.merge(sample));
+        }
         merge_texts(&mut best_texts, &worker.state, query);
         texts.append(&mut worker.texts.into_chunks());
         for (at, sketch) in worker.sketches {
@@ -270,6 +304,9 @@ pub fn finish(query: &Totals, workers: Vec<Worker>, memory: &QueryMemory, option
         (totals[low], totals[high]) = (sum & u32::MAX as i128, sum >> 32);
     }
     sketches.into_iter().for_each(|(at, sketch)| totals[at] = sketch.estimate() as i128);
+    for (sample, compiler::Sample { field, ranks, .. }) in samples.into_iter().zip(&query.samples) {
+        totals[*field..].iter_mut().zip(sample.finish(ranks)).for_each(|(total, number)| *total = number as i128);
+    }
     // Something that says that the group exists.
     totals[layout.marker] = 1;
     let mut group: Vec<i64> = totals.into_iter().zip(&layout.fields).map(|(total, field)| narrow(total, field.merge)).collect();

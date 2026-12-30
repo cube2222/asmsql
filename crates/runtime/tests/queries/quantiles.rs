@@ -198,6 +198,9 @@ fn unusual_quantiles() {
         ("SELECT approx_quantile(DATE '2020-01-01' + x, 0.5), approx_quantile(x::DECIMAL(9, 2), 0.3), approx_quantile(x::DOUBLE, 0.3) FROM n", "2020-01-04 1.90 1.9"),
         ("SELECT approx_quantile(x, 0.5), approx_quantile(-x, 0.5), approx_quantile(DATE '2020-01-01' + x, 0.5) FROM n WHERE x < 3", "2 -2 2020-01-03"),
         ("SELECT approx_quantile(x, 0.5), approx_quantile(x, 0.2) FROM large", "9223372036854775802 9223372036854775799"),
+        // So far apart that their distance doesn't fit.
+        ("SELECT approx_quantile(x, [0, 0.5, 1]), approx_quantile(x, 0.25) = -4611686018427387904 FROM (VALUES ('-9223372036854775808'::BIGINT), ('9223372036854775807')) AS far (x)", "[-9223372036854775808, 0, 9223372036854775807] true"),
+        ("SELECT approx_quantile(x, 0.5) FROM (VALUES (TIMESTAMP '0001-01-01'), ('294247-01-01')) AS far (x)", "147124-01-02 00:00:00"),
         ("SELECT quantile_cont(x * INTERVAL '1 hour', 0.25), median(x * INTERVAL '1 hour'), quantile_disc(x * INTERVAL '1 hour', 0.3), mode(x * INTERVAL '1 day'), approx_quantile(x * INTERVAL '1 hour', 0.5) FROM n", "01:45:00 03:00:00 02:00:00 1 day 03:00:00"),
         // Infinite values, and very large ones.
         ("SELECT quantile_cont(x, 0.1), quantile_cont(x, 0.5), quantile_cont(x, 0.4), quantile_cont(x, 0.9), quantile_cont(x, 1) FROM f", "-inf 0.0 -6.000000000000001e+307 inf inf"),

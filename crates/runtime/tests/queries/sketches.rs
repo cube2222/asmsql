@@ -38,6 +38,50 @@ fn few_values_are_exact() {
     }
 }
 
+/// Quantiles of a sample. As long as all values are in there, they are exact.
+#[test]
+fn quantiles_of_few_values_are_exact() {
+    for seed in random::seeds("SKETCH_SEED", "SKETCH_TABLES", 5) {
+        let mut random = Random(seed);
+        let rows = *random.pick(&[0, 1, 2, 300, 5000]);
+        let columns = columns(rows, seed);
+        for mut engine in engines() {
+            engine.add("t", table(&columns));
+            for column in columns.iter().filter(|column| !matches!(column.ty, Type::Text | Type::Boolean)) {
+                for filter in ["", " WHERE small32_some > 20"] {
+                    let text = |result: runtime::QueryResult| result.rows.iter().next().unwrap().map(|value| value.map(|value| value.to_string())).collect::<Vec<_>>();
+                    let name = &column.name;
+                    let sampled = format!("SELECT approx_quantile({name}, [0, 0.1, 0.5, 0.75, 1])::VARCHAR, approx_median({name})::VARCHAR, count(*), max(small64_none) FROM t{filter}");
+                    // Something that needs groups makes all of them exact.
+                    let exact = sampled.replace("count(*)", "count(*), string_agg('')");
+                    let [sampled, exact] = [&sampled, &exact].map(|sql| text(engine.query(&sql.replace("string_agg('')", "string_agg('', '')")).unwrap()));
+                    assert_eq!([&sampled[..3], &sampled[3..]].concat(), [&exact[..3], &exact[4..]].concat(), "seed {seed}, {name}{filter}");
+                }
+            }
+        }
+    }
+}
+
+/// The rank is hardly ever off by more than 1%.
+#[test]
+fn quantiles_of_many_values_are_close() {
+    const ROWS: i64 = 1_000_000;
+    let column = |value: &dyn Fn(i64) -> i64| MemoryColumn::typed(Type::Int64, &(0..ROWS).map(value).collect::<Vec<_>>());
+    let columns = vec![("sorted".to_string(), column(&|row| row)), ("mixed".into(), column(&|row| row * 7919 % ROWS))];
+    for mut engine in engines() {
+        engine.add("t", MemoryTable::new(columns.clone()));
+        for name in ["sorted", "mixed"] {
+            for (part, filter, most) in [(0.5, "", 1.0), (0.01, "", 1.0), (0.99, "", 1.0), (0.5, " WHERE mixed % 10 = 3", 1.0), (0.5, " WHERE sorted < 500000", 0.5), (0.9, " WHERE mixed < 20000", 0.02)] {
+                let found = numbers(&engine, &format!("SELECT approx_quantile({name}, {part}) FROM t{filter}"))[0][0];
+                // If the filter is about the other column, all of this one can come.
+                let most = if filter.contains(name) { most } else { 1.0 };
+                let error = found as f64 / (ROWS as f64 * most) - part;
+                assert!(error.abs() < if most < 0.1 || filter.contains("20000") { 0.03 } else { 0.012 }, "{name}, {part}{filter}: {found}");
+            }
+        }
+    }
+}
+
 /// The error is hardly ever above 3%, which is almost four times the usual one.
 #[test]
 fn many_values_are_close() {

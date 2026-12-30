@@ -125,7 +125,7 @@ impl Packing {
             bits = bits.max(1);
         }
         // They aren't in the order of the table anymore once some of them are replaced by others.
-        let best = ending.windows.as_ref().and_then(|windows| windows.best_rows()).map(|best| {
+        let best = ending.windows.as_ref().and_then(|windows| windows.best_rows()).or_else(|| ending.best_for_text()).map(|best| {
             let position = bits.div_ceil(64);
             bits = 64 * (position + 1);
             (best, position)

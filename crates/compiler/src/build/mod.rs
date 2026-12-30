@@ -22,7 +22,7 @@ mod totals;
 mod unnest;
 mod windows;
 
-use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextKeyCondition, TextFunction, Value, json_values::MOST_TOGETHER, Hashing};
+use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextKeyCondition, TextFunction, Ties, Value, json_values::MOST_TOGETHER, Hashing};
 pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub(crate) use links::{End, without_offset};
@@ -37,7 +37,7 @@ use groups::EarlyStates;
 use sides::OfQuery;
 use std::collections::{BTreeMap, BTreeSet};
 use steps::Steps;
-use windows::WindowPlan;
+use windows::{BestRows, MOST_BEST_ROWS, WindowPlan};
 
 /// In 64-bit numbers. That's as far from a pointer as instructions can load from.
 const LARGEST_ROW: usize = 4095;
@@ -188,6 +188,12 @@ impl Ending<'_> {
     /// What it needs of each row after sorting. The facts are about the rows before that.
     fn needed(&self, facts: &Facts) -> Vec<Expr> {
         self.windows.as_ref().map_or_else(|| self.outputs.to_vec(), |windows| windows.needed(facts))
+    }
+
+    /// If only a few of the first texts of each group are needed, threads only keep these. A row that comes first in the table is better than others that are the same.
+    fn best_for_text(&self) -> Option<BestRows> {
+        let FirstOfKeys { keys, rows } = self.first_of_each.filter(|first| self.text.is_some() && first.rows <= MOST_BEST_ROWS as usize)?;
+        Some(BestRows { partition: keys, order: self.sort.len(), rows, ties: Ties::InOrder })
     }
 }
 

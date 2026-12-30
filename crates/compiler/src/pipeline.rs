@@ -331,6 +331,16 @@ pub struct Select {
     pub output: Output,
 }
 
+/// A random sample of some values, for quantiles that are only approximate.
+#[derive(Debug)]
+pub struct Sample {
+    /// Writes them down for rows that the runtime chooses, unless they're null. Floats have their [order](Expr::ordered).
+    pub values: OverTable,
+    /// Where the size of the sample goes. After that come its values with these ranks.
+    pub field: usize,
+    pub ranks: Vec<Rank>,
+}
+
 /// A query without groups.
 ///
 /// The state of a worker is a 64-bit integer for each field in the layout of `output`. They all start at
@@ -343,6 +353,7 @@ pub struct Totals {
     pub texts: Option<OverTable>,
     /// The same for each [`Sketch`](crate::Sketch).
     pub sketches: Vec<OverTable>,
+    pub samples: Vec<Sample>,
     /// The field that counts how many rows pass the filter, if there is one.
     pub passed: Option<usize>,
     /// The fields with the low and the high halves of a sum. In the end, whatever doesn't fit in 32 bits
@@ -1584,7 +1595,7 @@ impl Pipelines {
         let of_kind = match &self.kind {
             Kind::Rows(select) => [select.rows.both().to_vec(), select.output.all()].concat(),
             Kind::Totals(totals) => {
-                let over_table = totals.aggregates.iter().chain(&totals.texts).chain(&totals.sketches).flat_map(OverTable::both).collect();
+                let over_table = totals.aggregates.iter().chain(&totals.texts).chain(&totals.sketches).chain(totals.samples.iter().map(|sample| &sample.values)).flat_map(OverTable::both).collect();
                 let of_table = totals.table.iter().flat_map(|table| [table.scan.all(), table.then.both().to_vec()].concat()).collect();
                 [over_table, vec![&totals.rows], of_table, totals.output.all()].concat()
             }

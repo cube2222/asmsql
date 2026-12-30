@@ -125,8 +125,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 These are from the [design](postgresql.md), and nothing of it is built yet. So changing them costs nothing now.
 
-- **`numeric` without a scale,** which is common. DuckDB makes it a `DOUBLE`, which loses digits without saying so. We'd rather look at PostgreSQL's statistics, take the most digits after the point that they have, and make it a `DECIMAL(38, s)`. If a value has more digits, that's an error that says how to cast it.
-- **Infinite dates,** as in `valid_to = 'infinity'`. We'd add them to our own dates and timestamps, as in PostgreSQL and DuckDB. Ours shows them as the year 5881580 today, also from Parquet files.
 - **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
 - **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
 - **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.

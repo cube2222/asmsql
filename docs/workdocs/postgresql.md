@@ -112,7 +112,7 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 |---|---|
 | `smallint`, `integer`, `bigint`, `real`, `double precision`, `boolean`, `date`, `time`, `timestamp`, `timestamptz`, `interval`, `text`, `varchar`, `json` | The same |
 | `numeric(p, s)` with up to 38 digits | A decimal |
-| `numeric` without a scale | [A decimal with as many digits as the statistics show](#choices) |
+| `numeric` without a scale | A `DECIMAL(38, s)`, with the most digits after the point that the statistics show. In PostgreSQL, each value has its own number of digits, so one can have more. That's an error which says how to cast it |
 | `char(n)` | Text, without spaces at the end |
 | `jsonb` | JSON |
 | Enums, `uuid`, `name` | Text |

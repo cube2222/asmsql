@@ -110,6 +110,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BLOB`, `BIT` a
 - `string_agg` also takes numbers. A missing separator is an error.
 - Timestamps with nanoseconds have a type of their own, `TIMESTAMP_NS`, and aren't cut. The same goes for the time of a day, as `TIME_NS`.
 - Whole numbers can be cast to dates.
+- Dates and timestamps can be infinite, as in PostgreSQL and DuckDB, such as `valid_to = 'infinity'`. That also goes for those in Parquet files.
 - Timestamps with a time zone are shown in the time zone of the machine.
 - Intervals keep what they were written with, as in PostgreSQL, DuckDB and DataFusion: `INTERVAL '26 hours'` is 26 hours, and not a day and 2 hours. So `extract(hour ...)` of it is 26.
 - Intervals can have up to 178 million years, as in PostgreSQL, DuckDB and DataFusion.
@@ -221,6 +222,10 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - `time_bucket(INTERVAL '6 hours', t, 'Europe/Warsaw')` starts at midnight there, also in summer. For steps back in time, days come before hours.
 - A list of days with a time zone that depends on the row only works in `FROM` and `unnest`.
 - A sum of differences between timestamps is a single number of hours and days. Averages of intervals are exact. If a group has several equal ones, such as 24 hours and 1 day, any of them can be shown.
+
+**PostgreSQL**
+
+- A `numeric` without a scale is a `DECIMAL(38, s)`, with the most digits after the point that PostgreSQL's statistics show. A value with more of them is an error that says how to cast it.
 
 **Memory and speed**
 

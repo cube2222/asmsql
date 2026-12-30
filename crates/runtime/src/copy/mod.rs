@@ -20,7 +20,7 @@ mod uploads;
 pub use file::remove_unfinished;
 pub use uploads::Remote;
 
-use crate::{Error, Result, Rows, limit::QueryMemory, schedule::{Cancel, Stop, in_parallel}, web::files::is_url};
+use crate::{Error, Result, Rows, limit::QueryMemory, schedule::{Cancel, Stop, in_order}, web::files::is_url};
 use compiler::{Compression, CopyFormat, CopyTo, OutputColumn, PartitionBy, Type};
 use file::NewFiles;
 use lines::Lines;
@@ -170,7 +170,7 @@ impl<'a> Copy<'a> {
         }
         let threads = self.threads.min(tasks.len());
         let start = || Ok(to.writer(Stop::new(cancel), false));
-        in_parallel(threads, tasks.into_iter().enumerate(), cancel, start, |writer, (number, pieces)| {
+        in_order(threads, tasks.into_iter().enumerate(), cancel, start, |writer, (number, pieces)| {
             writer.start_part(number);
             // Their strings are in memory for as long as the rows.
             pieces.into_iter().try_for_each(|piece| unsafe { writer.add(piece, width, rows.columns()) })?;

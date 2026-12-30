@@ -18,7 +18,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 
 1. **The front end** (`CopyTo::rows`) puts another query around the statement, for CSV and JSON. The planner merges both, and everything else is as for any other query. For Parquet, the statement stays as it is.
 2. **The file is opened before anything runs,** so missing rights or folders are noticed right away. It has another name in the same folder. `NewFile` removes it unless it's finished, and signals that end the process remove it, too.
-3. **Rows go to a `Target` instead of a result.** The writers of all queries with rows or groups (`rows.rs`) pass on their rows after each batch, with the number of the morsel. So these are never all in memory. If they have to be sorted first, or are left out later, they are collected as usual, and several threads take them from there.
+3. **Rows go to a `Target` instead of a result.** The writers of all queries with rows or groups (`rows.rs`) pass on their rows after each batch, with the number of the morsel. So these are never all in memory. Sorted rows are packed, and split by their keys. Each of these parts becomes a result and goes to the file as soon as a thread has sorted it. If rows are left out later, or if a window function needs all of them, they are collected as usual, and several threads take them from there.
 4. **Lines** (`copy/lines.rs`) are copied into blocks of 1 MB.
    **With gzip or zstd,** each file is cut into parts of 1 MB, which are compressed on their own, by whoever is free. For zstd, each is a frame. For gzip, all parts of a file are a single stream, because some programs only read the first one: each part ends with a whole byte, and the checksums of all parts are put together.
 5. **Row groups** (`copy/parquet/`) take a detour. Each thread turns its rows into columns while they are in the cache, in pieces of up to 16,384 rows. Pieces are put in order, and every 122,880 rows become a row group, wherever they're from. Whoever is free encodes it. The levels of a field within a struct are the number of structs around it that are there. The keys of a map are the only values that are declared as always being there, so they need no level of their own.
@@ -64,6 +64,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What it can't do well
 
 - **Large row groups in the file that's read:** each is a single morsel, so with 1M rows in each, threads often wait for each other.
+- **Sorted CSV and JSON files:** the lines are made before sorting, so all of them have to be in memory. Parquet files only need the packed rows.
 - **S3 with many small partitions:** each file with less than 8 MB stays in memory until the end. If all of them need more than the query may take, it fails.
 - **Parts that nobody cancelled:** if the process is killed with `SIGKILL`, or the network is gone, parts of the upload stay on S3. Nobody sees them, but they cost money. A rule on the bucket can remove them after some days, called [`AbortIncompleteMultipartUpload`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
 

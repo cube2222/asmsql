@@ -59,8 +59,10 @@ pub struct Results<'a> {
     collected: AtomicUsize,
     /// If only the best rows of each partition are needed.
     best_of_each: Option<Kernel>,
-    /// If the rows go to a file, and don't become a result.
+    /// If the rows go to a file right away, and don't become a result.
     to: Option<&'a dyn Target>,
+    /// The same once they're sorted.
+    pub sorted_to: Option<&'a dyn Target>,
     /// How many parts of the groups have gone there. Their order doesn't matter.
     parts: AtomicUsize,
 }
@@ -73,12 +75,13 @@ impl<'a> Results<'a> {
         Results { first: is_first.then(|| FirstRows::new(results.needed, stop, only_if_few)), ..results }
     }
 
-    /// The rows go to a file right away, unless they have to be sorted first.
+    /// The rows go to a file right away, or part by part while they're sorted. If there are window functions, they become a result first.
     pub fn going_to(self, to: Option<&'a dyn Target>) -> Self {
+        let sorted_to = to.filter(|_| self.query.order.as_ref().is_some_and(|order| order.windows.is_none()));
         let is_part = self.query.limit.is_some() || self.query.offset > 0;
         let to = to.filter(|to| self.query.order.is_none() && (!is_part || to.can_leave_out()));
         to.into_iter().for_each(|to| to.only(self.query.offset..self.needed));
-        Results { to, ..self }
+        Results { to, sorted_to, ..self }
     }
 
     /// For groups. `strings_stay` says whether their strings do until there's a result.
@@ -102,6 +105,7 @@ impl<'a> Results<'a> {
             collected: AtomicUsize::new(0),
             best_of_each: query.order.as_ref().and_then(|order| order.best_of_each.as_ref()).map(|best| compile(|| best.generate())),
             to: None,
+            sorted_to: None,
             parts: AtomicUsize::new(0),
         }
     }

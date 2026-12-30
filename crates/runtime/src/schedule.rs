@@ -596,9 +596,23 @@ pub fn in_parallel<T: Send, S: Send>(
     start: impl Fn() -> Result<S> + Sync,
     run: impl Fn(&mut S, T) -> Result<()> + Sync,
 ) -> Result<Vec<S>> {
+    if cfg!(debug_assertions) {
+        in_order(threads, tasks.collect::<Vec<T>>().into_iter().rev(), cancel, start, run)
+    } else {
+        in_order(threads, tasks, cancel, start, run)
+    }
+}
+
+/// The same for tasks that have to start in this order. If they are parts of a file, everything after the first one waits in memory.
+pub fn in_order<T: Send, S: Send>(
+    threads: usize,
+    tasks: impl Iterator<Item = T>,
+    cancel: &Cancel,
+    start: impl Fn() -> Result<S> + Sync,
+    run: impl Fn(&mut S, T) -> Result<()> + Sync,
+) -> Result<Vec<S>> {
     let (sender, ready) = crossbeam_channel::unbounded();
-    let send = |task| sender.send(Ok(task)).expect("the queue is open");
-    if cfg!(debug_assertions) { tasks.collect::<Vec<T>>().into_iter().rev().for_each(send) } else { tasks.for_each(send) }
+    tasks.for_each(|task| sender.send(Ok(task)).expect("the queue is open"));
     drop(sender);
     run_workers(threads, ready, &Stop::new(cancel), start, run)
 }

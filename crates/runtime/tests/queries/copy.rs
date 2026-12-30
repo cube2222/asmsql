@@ -316,6 +316,30 @@ fn cancelling() {
     }
 }
 
+/// Sorted rows are packed, and only become a result part by part. As a whole, that would take more memory.
+#[test]
+fn sorted_rows_never_are_there_as_a_whole() {
+    const ROWS: usize = 3_000_000;
+    let directory = Directory::new("copy-sorted");
+    let path = directory.0.join("file.parquet");
+    // All three fit into a single number for sorting. The result has eight, which are 192 MB.
+    let table = format!("(SELECT x * 7919 % 1009 AS a, x * 104729 % 1009 AS b, x * 31 % 1009 AS c FROM generate_series(1, {ROWS}) AS s(x))");
+    let sql = format!("SELECT a, b, c, a + b AS d, a + c AS e, b + c AS f, a - b AS g, a - c AS h FROM {table} ORDER BY a DESC, b");
+    let small = Engine::new(Options { query_memory: 150 << 20, ..options() });
+    assert!(matches!(small.query(&sql), Err(Error::QueryMemory(_))));
+    small.query(&format!("COPY ({sql}) TO '{}'", path.display())).unwrap();
+    let result = engine().query(&format!("SELECT * FROM '{}'", path.display())).unwrap();
+    assert_eq!(result.rows.len(), ROWS);
+    let number = |value: Option<Value>| if let Some(Value::Integer(value)) = value { value as i64 } else { panic!("{value:?} is no number") };
+    let mut last = (i64::MIN, 0);
+    for row in result.rows.iter() {
+        let row: Vec<i64> = row.map(number).collect();
+        assert_eq!(row[3..], [row[0] + row[1], row[0] + row[2], row[1] + row[2], row[0] - row[1], row[0] - row[2]]);
+        assert!((-row[0], row[1]) >= last, "{row:?} comes after {last:?}");
+        last = (-row[0], row[1]);
+    }
+}
+
 /// Everything comes in the right order and nothing is missing, however large the blocks are, and however long threads wait for others.
 #[test]
 fn random_queries() {

@@ -53,7 +53,9 @@ until flock 8; starts; do flock -u 8; sleep 1 8>&- 9>&-; done
 exec 8>&-
 while [ "$(memory MemAvailable)" -lt $needed ]; do sleep 2 9>&-; done
 
-unit=heavy-$$.scope started=$(date +%s)
+started=$(date +%s)
+# It can be the second time for the same process, see below.
+unit=heavy-$$-$started.scope
 trap 'systemctl --user kill --signal=KILL $unit 2> /dev/null; rm -f "$folder/queue/$name" "$folder/running/$name"' EXIT
 HEAVY=1 systemd-run --user --scope --quiet --unit=$unit -p MemoryMax=${limit}M -p MemorySwapMax=0 "$@" <&0 9>&- &
 job=$! low=0
@@ -70,7 +72,16 @@ wait $job
 code=$?
 # Nobody else says so if something was killed for its memory: by the system, because of the limit, or by earlyoom, because the machine had too little.
 if [ $code -ne 0 ]; then
-  journalctl --user -u $unit --no-pager 2> /dev/null | grep -q "oom-kill" && echo "heavy.sh: this was killed, because it needed more than its $limit MB of memory" >&2
+  if journalctl --user -u $unit --no-pager 2> /dev/null | grep -q "oom-kill"; then
+    echo "heavy.sh: this was killed, because it needed more than its $limit MB of memory" >&2
+    # Our largest crate takes nearly 4 GB to compile, and cargo does that for the crate itself and for its unit tests at the same time. What was done before that stays.
+    if [ "$1" = cargo ] && [ "$CARGO_BUILD_JOBS" -gt 1 ]; then
+      echo "heavy.sh: it starts again, and compiles one crate at a time" >&2
+      rm -f "$folder/running/$name"
+      exec 9>&-
+      CARGO_BUILD_JOBS=1 exec "$0" "$@"
+    fi
+  fi
   journalctl -t earlyoom --since "@$started" --no-pager 2> /dev/null | grep "sending SIG" | cut -c1-200 | sed 's/^/heavy.sh: the machine had too little memory: /' >&2
 fi
 exit $code

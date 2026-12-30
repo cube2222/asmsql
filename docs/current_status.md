@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the design for PostgreSQL as an extension (step 14). Why some queries got slower on 32 cores. Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). What it would cost to always use 128 bits for sums of decimals (main agent).
+**Running now:** the design for PostgreSQL as an extension (step 14). Why some queries got slower on 32 cores. Groups on disk, then the rest of [spilling](workdocs/spilling.md), and gzip as a kernel and with several threads (step 13). Then: [no second runs because of sums](workdocs/small-fixes.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 

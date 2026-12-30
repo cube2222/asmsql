@@ -6,7 +6,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-- **A query whose decimals don't fit in 64 bits may run a second time.** If the statistics say that a sum can get that large, it has 128 bits from the start, as in TPC-H Q1. But a join can return more rows than expected, and then it only shows at the end. That's rare, and such a query takes about twice as long. (Kuba asked on 2026-12-30 what it would cost to always use 128 bits, as the others do. Being measured.)
 - **A few things don't work yet for intervals with several parts,** such as `1 month 2 hours`: `mode`, `sum(DISTINCT ...)`, `array_agg(DISTINCT ...)`, comparing lists of them, and `UNION` without `ALL` in a recursion. They're clear errors.
 - **An `ASOF JOIN` by null has no matches,** instead of being an error.
 - **`GROUP BY` with a `LIMIT` and no order returns the groups with the smallest keys,** and they come sorted. That's up to a limit of 10,000, and if one of the keys is a number, a date or the like. Otherwise, it's any groups, as before.
@@ -103,6 +102,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`s NOT LIKE ANY ('a%', 'b%')` is true if one of the patterns doesn't match,** as in PostgreSQL. `NOT LIKE ALL` is for texts that match none of them.
 - **`HUGEINT` is another name for `DECIMAL(38, 0)`,** so the largest ones, with 39 digits, are an error.
 - **`try(...)` only works for casts, `strptime` and sums of whole numbers.** For everything else that can fail, it's an error that says so.
+- **There are only `TEMP` tables.** `CREATE TABLE` without that word is an error that says why, because the table would be gone after the call. All of them count towards the memory limit of each later statement, also if it doesn't use them.
 - **`format` is the one of DuckDB if there are any `{}`, and the one of PostgreSQL otherwise.** Both only take a constant that says what it looks like, and so does `printf`.
 - **`ARRAY[1, NULL] @> ARRAY[NULL]` is false,** as in PostgreSQL and DataFusion, but not in DuckDB.
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.

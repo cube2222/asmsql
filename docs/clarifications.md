@@ -209,6 +209,7 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - Calculations with unsigned numbers can go below 0: `1::UINTEGER - 2::UINTEGER` is -1. With a `UBIGINT`, they give a `DECIMAL(20, 0)`.
 - Next to a constant, a `SMALLINT` becomes an `INTEGER`.
 - `<<` returns a `BIGINT`, and it's an error if bits get lost. `-8 >> 100` is -1. `&`, `|`, `<<` and `>>` have the same priority.
+- Sums of decimals have 64 bits if it's certain that they fit, and otherwise 128 from the start. No query runs a second time because of a sum.
 - A product of two decimals has up to 38 digits, and constants with more become floats. A float keeps its exact value as a decimal. A `UNION` of decimals keeps the digits after the point.
 - Timestamps with `Z` or an offset in CSV and JSON files, and Parquet columns in UTC, have a time zone. But `'...+02'::TIMESTAMP` ignores the offset.
 - An offset is an error in a CSV or JSON column that has none in the sampled rows.

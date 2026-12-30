@@ -22,7 +22,7 @@ pub struct QueryResult {
 #[derive(Debug, Default)]
 pub struct Rows {
     columns: Vec<OutputColumn>,
-    /// The types of the values, if some of them are structs. Then these are made of several columns.
+    /// The types of the values, if it's the result of a statement. Some of them can be structs, which are made of several columns.
     types: Vec<Type>,
     /// The size of a row, in numbers.
     width: usize,
@@ -52,7 +52,7 @@ impl Rows {
 
     /// The same as values of these types.
     pub(crate) fn with_types(self, types: Vec<Type>) -> Self {
-        if types.iter().any(|ty| ty.is_composite()) { Rows { types, ..self } } else { self }
+        Rows { types, ..self }
     }
 
     /// A single row with a number.
@@ -146,6 +146,16 @@ impl Rows {
         Ok(Rows { columns, types, width, parts, pieces, _texts: copies.into_chunks(), _constants })
     }
 
+    /// See [`Rows::with_types`].
+    pub(crate) fn types(&self) -> &[Type] {
+        &self.types
+    }
+
+    /// How much memory they take, with their texts.
+    pub(crate) fn bytes(&self) -> usize {
+        self.parts.iter().map(Vec::capacity).sum::<usize>() * size_of::<i64>() + self.size_of_texts()
+    }
+
     /// Where the columns are in a row.
     pub(crate) fn columns(&self) -> &[OutputColumn] {
         &self.columns
@@ -196,7 +206,7 @@ impl Rows {
 
     /// The values of each row, or `None` for null.
     pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = Option<Value<'_>>>> {
-        // Without any structs, each column is a value.
+        // Without any types, each column is a value.
         let widths: Vec<(Type, usize)> = match &self.types[..] {
             [] => self.columns.iter().map(|column| (column.ty, 1)).collect(),
             types => types.iter().map(|ty| (*ty, ty.stored_types().len())).collect(),

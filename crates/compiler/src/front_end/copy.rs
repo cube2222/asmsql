@@ -272,7 +272,7 @@ impl CopyTo {
     pub fn rows(&self, mut program: Program) -> Result<(Program, Vec<u8>)> {
         let root = &mut program.queries[program.root];
         let outputs = root.all_outputs();
-        let mut names = different(&outputs.iter().map(|output| output.name.clone()).collect::<Vec<_>>());
+        let mut names = different_names(&outputs.iter().map(|output| output.name.clone()).collect::<Vec<_>>());
         if let (CopyFormat::Parquet(_), None) = (&self.format, &self.partitions) {
             root.names = outputs.iter().zip(&names).flat_map(|(output, name)| output.expr.ty.stored_names(name)).collect();
             return Ok((program, vec![]));
@@ -375,7 +375,7 @@ fn folder_of(value: Expr) -> Result<Expr> {
 }
 
 /// As in DuckDB, later columns with the same name get another one, such as `a_1`. Otherwise, nobody could read them by their names.
-fn different(names: &[String]) -> Vec<String> {
+pub fn different_names(names: &[String]) -> Vec<String> {
     let mut used: HashSet<String> = HashSet::new();
     let own: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
     let different = |name: &String| {

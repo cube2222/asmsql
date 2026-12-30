@@ -16,10 +16,8 @@ pub(crate) mod parse;
 
 use crate::{Arithmetic, Bounds, Bytes, SHORT_TEXT, Type, plan::power_of_ten};
 pub(crate) use kernel::decoder;
+pub use extension::LARGEST;
 use std::fmt;
-
-/// Decimals have at most 38 digits.
-pub const LARGEST: i128 = 10i128.pow(38) - 1;
 
 /// What's calculated from one or two decimals, of which some have 64 bits. It's a [function of a row](crate::RowFunction), and the large ones come first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

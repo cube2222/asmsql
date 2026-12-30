@@ -3,6 +3,7 @@
 mod aggregates;
 mod change;
 mod choice;
+mod conversions;
 mod expr;
 mod facts;
 #[cfg(debug_assertions)]
@@ -15,21 +16,21 @@ mod nulls;
 mod numbers;
 mod ranks;
 mod sql;
-mod types;
 mod windows;
 
 pub use aggregates::{Aggregate, BestRow, OfCounts, OfPairs, Precision, Spread, TextOfRows, collected, with_sorted_texts};
 pub use change::{Copied, Kept, Numbering};
 pub use expr::{Each, Expr, ExprKind, PLACES_IN_MORSEL, Reduce, either_bounds, extreme_bounds, infinities};
-pub use facts::{Column, Estimate, Facts, Schema, UnsupportedColumn};
+pub use facts::{become_exact, rows_of_all};
 pub use joins::{BestMatch, JoinInput, JoinKind, JoinTree, conditions_of};
-pub use numbers::{Arithmetic, Bounds, Comparison, Condition, Exact, KeyCondition, NO_RESULT, TOO_LARGE, TextCondition, TextKeyCondition};
+pub use numbers::{Arithmetic, NO_RESULT, TOO_LARGE};
 pub use ranks::{Fraction, Rank};
 pub use sql::all_to_sql;
-pub use types::{ColumnType, IntervalKind, SmallInt, StructFields, Type, conversion_can_fail, converted, float_order, from_float_order, power_of_ten};
+pub use conversions::{conversion_can_fail, converted, power_of_ten};
 pub use windows::{Excluded, Frame, FrameEnd, FrameLimit, FrameUnits, WindowFunction, WindowPlace, WindowValue};
 
 use crate::Origin;
+use extension::{Bounds, Column, Comparison, Exact, Facts, Type, float_order};
 use std::collections::BTreeSet;
 
 /// A chain of operators, from the table to the result: scan, filter, aggregate, filter, window, filter, sort, limit,

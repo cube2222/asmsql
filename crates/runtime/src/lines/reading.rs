@@ -3,8 +3,15 @@
 //! The format knows numbers, dates and a few other types. For everything else, it only reads the text of a value, and the query calculates the rest from that, see [`ReadAs`].
 
 use crate::{Bounds, Error, Result, Type};
-use compiler::{ColumnTypes, Expr, FileOptions, MomentFormat, ReadAs, Zone, moment_format, parse_value, type_named};
+use compiler::{ColumnTypes, Expr, FileOptions, MomentFormat, MomentPattern, ReadAs, Zone, moment_format, parse_value, type_named, value_read_as};
 use std::sync::Arc;
+
+/// A format of dates or timestamps that a query gives.
+#[derive(Clone)]
+pub struct GivenFormat {
+    pub read: Arc<MomentFormat>,
+    pub written: MomentPattern,
+}
 
 /// How to read a column.
 pub struct Reading {
@@ -34,12 +41,13 @@ impl Reading {
     }
 
     /// For CSV: a column with this type. `formats` are those of dates and timestamps.
-    pub fn new(ty: Type, nulls: &[Vec<u8>], formats: &[Option<Arc<MomentFormat>>; 2]) -> Result<Reading> {
+    pub fn new(ty: Type, nulls: &[Vec<u8>], formats: &[Option<GivenFormat>; 2]) -> Result<Reading> {
         let format = match ty {
-            Type::Date => formats[0].clone(),
-            _ if ty.is_timestamp() => formats[1].clone(),
+            Type::Date => formats[0].as_ref(),
+            _ if ty.is_timestamp() => formats[1].as_ref(),
             _ => None,
         };
+        let format = format.map(|format| format.written.clone());
         // If something that stands for null could also be a value, only the text says which one it is.
         let stored = Self::parsed(ty).filter(|ty| format.is_none() && !nulls.iter().any(|null| parse_value(null, *ty).is_some())).unwrap_or(Type::Text);
         let nulls = if stored == Type::Text { nulls.to_vec() } else { vec![] };
@@ -51,7 +59,7 @@ impl Reading {
         if stored == read_as.ty && read_as.nulls.is_empty() && read_as.format.is_none() {
             return Ok(Reading::plain(stored));
         }
-        read_as.value(Expr::column(0, stored))?;
+        value_read_as(&read_as, Expr::column(0, stored))?;
         Ok(Reading { stored, read_as: Some(read_as), is_certain: true })
     }
 }
@@ -82,7 +90,7 @@ impl Reading {
         let Some(ReadAs { format, ty, .. }) = &self.read_as else { return Ok(None) };
         let nulls: Arc<[Vec<u8>]> = nulls.iter().map(|null| null.clone().into_bytes()).collect();
         match (self.stored, format) {
-            (Type::Text, Some(format)) => Ok(Some(Check::Format(format.clone(), nulls))),
+            (Type::Text, Some(MomentPattern { format, zone })) => Ok(Some(Check::Format(Arc::new(moment_format(format, *ty == Type::Date, *zone)?), nulls))),
             (Type::Text, None) if *ty == Type::Text => Ok(None),
             (Type::Text, None) if let Some(stored) = Self::parsed(*ty).filter(|stored| stored == ty) => Ok(Some(Check::Type(stored, nulls))),
             (Type::Int64, _) => Ok(Some(Check::Range(ty.limits()))),
@@ -93,9 +101,12 @@ impl Reading {
 }
 
 /// The formats of dates and of timestamps, if a query says what they are.
-pub fn moment_formats(options: &FileOptions, zone: Zone) -> Result<[Option<Arc<MomentFormat>>; 2]> {
-    let format = |format: &Option<String>, is_date: bool| format.as_ref().map(|format| moment_format(format, is_date, zone).map(Arc::new)).transpose();
-    Ok([format(&options.date_format, true)?, format(&options.timestamp_format, false)?])
+pub fn moment_formats(options: &FileOptions, zone: Zone) -> Result<[Option<GivenFormat>; 2]> {
+    let given = |format: &Option<String>, is_date: bool| -> Result<Option<GivenFormat>> {
+        let Some(format) = format else { return Ok(None) };
+        Ok(Some(GivenFormat { read: Arc::new(moment_format(format, is_date, zone)?), written: MomentPattern { format: format.clone(), zone } }))
+    };
+    Ok([given(&options.date_format, true)?, given(&options.timestamp_format, false)?])
 }
 
 /// The types that a query wants for columns with these names, if it says something about them.

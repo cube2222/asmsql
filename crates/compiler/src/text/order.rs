@@ -1,7 +1,7 @@
 //! Comparing strings with constants: whether they are within a range, or in a list.
 
 use super::{Bytes, SHORT_TEXT, TextVars, compare_texts, equals, length};
-use crate::Comparison;
+use crate::{Comparison, TextEnd, TextRange};
 use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{
     array::from_fn,
@@ -13,152 +13,70 @@ use std::{
 /// Any odd number with evenly mixed bits, for finding a string in a list.
 const HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Strings from one to another, in the order of their bytes.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct TextRange {
-    pub from: Option<End>,
-    pub to: Option<End>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct End {
-    pub text: Arc<[u8]>,
-    /// Whether it's part of the range.
-    pub included: bool,
-}
-
-impl End {
-    pub fn new(text: &[u8], included: bool) -> End {
-        End { text: text.into(), included }
+/// Emits whether a string is in a range. The result is 1 or 0. This can start new blocks.
+pub(super) fn emit_range(range: &TextRange, f: &mut Builder, text: TextVars) -> Val<X> {
+    let ends = [(&range.from, true), (&range.to, false)].into_iter().filter_map(|(end, is_start)| Some((end.as_ref()?, is_start)));
+    let ends: Vec<(&TextEnd, bool)> = ends.collect();
+    let longest = ends.iter().map(|(end, _)| end.text.len()).max().unwrap_or(0);
+    let results: Vec<Var<X>> = if longest > SHORT_TEXT {
+        let results = ends.into_iter().map(|(end, is_start)| {
+            let constant = Bytes::new(&end.text);
+            let constant = [constant.first, constant.rest].map(|number| f.constant::<X>(number));
+            let constant = constant.map(|number| f.variable(number));
+            let order = compare_texts(f, [text.first, text.rest], constant);
+            let zero = f.constant::<X>(0);
+            let cond = match (is_start, end.included) {
+                (true, true) => Cond::Ge,
+                (true, false) => Cond::Gt,
+                (false, true) => Cond::Le,
+                (false, false) => Cond::Lt,
+            };
+            let result = f.compare_x(order, cond, zero);
+            f.variable(result)
+        });
+        results.collect()
+    } else if longest <= 4 {
+        return emit_tiny(range, f, text);
+    } else {
+        let start = text.start(f);
+        let more = f.ldur_x(start, 4);
+        let number = number(f, text.first, more);
+        let one = f.constant::<X>(1);
+        let results = ends.into_iter().map(|(end, is_start)| {
+            let constant = key(&end.text).map(|word| f.constant::<X>(word));
+            // Neither of these two is true if they are the same. So if the end is included, it's the opposite of one.
+            let (left, right) = if is_start != end.included { (constant, number) } else { (number, constant) };
+            let is_below = f.is_below_xx(left[0], left[1], right[0], right[1]);
+            let result = if end.included { f.sub_x(one, is_below) } else { is_below };
+            f.variable(result)
+        });
+        results.collect()
+    };
+    match results[..] {
+        [only] => only.fixed(),
+        [after, before] => f.and_x(after, before),
+        _ => unreachable!("a range has one or two ends"),
     }
 }
 
-impl TextRange {
-    pub fn only(text: &[u8]) -> TextRange {
-        let end = Some(End::new(text, true));
-        TextRange { from: end.clone(), to: end }
-    }
-
-    /// All strings that start with this.
-    pub fn starting_with(prefix: &[u8]) -> TextRange {
-        TextRange { from: Some(End::new(prefix, true)), to: after_all(prefix).map(|text| End::new(&text, false)) }
-    }
-
-    pub fn contains(&self, text: &[u8]) -> bool {
-        self.is_after_start(text) && self.is_before_end(text)
-    }
-
-    fn is_after_start(&self, text: &[u8]) -> bool {
-        self.from.as_ref().is_none_or(|from| *text > *from.text || from.included && *text == *from.text)
-    }
-
-    fn is_before_end(&self, text: &[u8]) -> bool {
-        self.to.as_ref().is_none_or(|to| *text < *to.text || to.included && *text == *to.text)
-    }
-
-    /// Whether there can be a string in both ranges. The other one includes its ends.
-    pub fn overlaps(&self, min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
-        min.is_none_or(|min| self.is_before_end(min)) && max.is_none_or(|max| self.is_after_start(max))
-    }
-
-    /// Only what's in both.
-    pub fn and(self, other: TextRange) -> TextRange {
-        // At the same place, the end that isn't included is stricter.
-        let later = |a: End, b: End| if (&a.text, !a.included) >= (&b.text, !b.included) { a } else { b };
-        let earlier = |a: End, b: End| if (&a.text, a.included) <= (&b.text, b.included) { a } else { b };
-        TextRange { from: either(self.from, other.from, later), to: either(self.to, other.to, earlier) }
-    }
-
-    /// The smallest range with both of them.
-    pub fn or(self, other: TextRange) -> TextRange {
-        let earlier = |a: End, b: End| if (&a.text, !a.included) <= (&b.text, !b.included) { a } else { b };
-        let later = |a: End, b: End| if (&a.text, a.included) >= (&b.text, b.included) { a } else { b };
-        TextRange {
-            from: self.from.zip(other.from).map(|(a, b)| earlier(a, b)),
-            to: self.to.zip(other.to).map(|(a, b)| later(a, b)),
-        }
-    }
-
-    /// Emits the comparison. The result is 1 or 0. This can start new blocks.
-    pub(super) fn emit(&self, f: &mut Builder, text: TextVars) -> Val<X> {
-        let ends = [(&self.from, true), (&self.to, false)].into_iter().filter_map(|(end, is_start)| Some((end.as_ref()?, is_start)));
-        let ends: Vec<(&End, bool)> = ends.collect();
-        let longest = ends.iter().map(|(end, _)| end.text.len()).max().unwrap_or(0);
-        let results: Vec<Var<X>> = if longest > SHORT_TEXT {
-            let results = ends.into_iter().map(|(end, is_start)| {
-                let constant = Bytes::new(&end.text);
-                let constant = [constant.first, constant.rest].map(|number| f.constant::<X>(number));
-                let constant = constant.map(|number| f.variable(number));
-                let order = compare_texts(f, [text.first, text.rest], constant);
-                let zero = f.constant::<X>(0);
-                let cond = match (is_start, end.included) {
-                    (true, true) => Cond::Ge,
-                    (true, false) => Cond::Gt,
-                    (false, true) => Cond::Le,
-                    (false, false) => Cond::Lt,
-                };
-                let result = f.compare_x(order, cond, zero);
-                f.variable(result)
-            });
-            results.collect()
-        } else if longest <= 4 {
-            return self.emit_tiny(f, text);
-        } else {
-            let start = text.start(f);
-            let more = f.ldur_x(start, 4);
-            let number = number(f, text.first, more);
-            let one = f.constant::<X>(1);
-            let results = ends.into_iter().map(|(end, is_start)| {
-                let constant = key(&end.text).map(|word| f.constant::<X>(word));
-                // Neither of these two is true if they are the same. So if the end is included, it's the opposite of one.
-                let (left, right) = if is_start != end.included { (constant, number) } else { (number, constant) };
-                let is_below = f.is_below_xx(left[0], left[1], right[0], right[1]);
-                let result = if end.included { f.sub_x(one, is_below) } else { is_below };
-                f.variable(result)
-            });
-            results.collect()
-        };
-        match results[..] {
-            [only] => only.fixed(),
-            [after, before] => f.and_x(after, before),
-            _ => unreachable!("a range has one or two ends"),
-        }
-    }
-
-    /// The same if no end has more than 4 bytes. Then the first 4 bytes and the length are enough, because longer strings
-    /// with the same start come later.
-    fn emit_tiny(&self, f: &mut Builder, text: TextVars) -> Val<X> {
-        let bytes = f.lsr_x(text.first, 32);
-        let bytes = f.rev_x(bytes);
-        let len = length(f, text.first);
-        let number = f.orr_x(bytes, len);
-        let key = |end: &End| key(&end.text)[0] | end.text.len() as u64;
-        let from = self.from.as_ref().map_or(0, |from| key(from) + !from.included as u64);
-        let Some(to) = &self.to else {
-            let from = f.constant::<X>(from);
-            return f.compare_x(number, Cond::AboveEq, from);
-        };
-        let size = (key(to) + to.included as u64).saturating_sub(from);
-        let (from, size) = (f.constant::<X>(from), f.constant::<X>(size));
-        // If it's before the start, this becomes a large number.
-        let distance = f.sub_x(number, from);
-        f.compare_x(distance, Cond::Below, size)
-    }
-}
-
-fn either(a: Option<End>, b: Option<End>, both: impl Fn(End, End) -> End) -> Option<End> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(both(a, b)),
-        (a, b) => a.or(b),
-    }
-}
-
-/// The first string that comes after all of those with this prefix, if there is one.
-fn after_all(prefix: &[u8]) -> Option<Vec<u8>> {
-    let last = prefix.iter().rposition(|byte| *byte < 0xff)?;
-    let mut after = prefix[..=last].to_vec();
-    after[last] += 1;
-    Some(after)
+/// The same if no end has more than 4 bytes. Then the first 4 bytes and the length are enough, because longer strings
+/// with the same start come later.
+fn emit_tiny(range: &TextRange, f: &mut Builder, text: TextVars) -> Val<X> {
+    let bytes = f.lsr_x(text.first, 32);
+    let bytes = f.rev_x(bytes);
+    let len = length(f, text.first);
+    let number = f.orr_x(bytes, len);
+    let key = |end: &TextEnd| key(&end.text)[0] | end.text.len() as u64;
+    let from = range.from.as_ref().map_or(0, |from| key(from) + !from.included as u64);
+    let Some(to) = &range.to else {
+        let from = f.constant::<X>(from);
+        return f.compare_x(number, Cond::AboveEq, from);
+    };
+    let size = (key(to) + to.included as u64).saturating_sub(from);
+    let (from, size) = (f.constant::<X>(from), f.constant::<X>(size));
+    // If it's before the start, this becomes a large number.
+    let distance = f.sub_x(number, from);
+    f.compare_x(distance, Cond::Below, size)
 }
 
 /// The first 12 bytes and the length, as two numbers with the same order as the strings, if one of them has at most 12
@@ -214,7 +132,7 @@ impl TextList {
     }
 
     pub fn range(&self) -> TextRange {
-        let end = |text: Option<&Arc<[u8]>>| Some(End { text: text.expect("lists aren't empty").clone(), included: true });
+        let end = |text: Option<&Arc<[u8]>>| Some(TextEnd { text: text.expect("lists aren't empty").clone(), included: true });
         TextRange { from: end(self.texts.first()), to: end(self.texts.last()) }
     }
 
@@ -290,14 +208,6 @@ impl Hash for TextList {
 impl fmt::Debug for TextList {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_list().entries(self.texts.iter().map(|text| String::from_utf8_lossy(text))).finish()
-    }
-}
-
-impl fmt::Debug for TextRange {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let end = |end: &Option<End>| end.as_ref().map_or(String::new(), |end| format!("{:?}", String::from_utf8_lossy(&end.text)));
-        let is_open = |end: &Option<End>| end.as_ref().is_some_and(|end| !end.included);
-        write!(f, "{}{}..{}{}", if is_open(&self.from) { "after " } else { "" }, end(&self.from), if is_open(&self.to) { "" } else { "=" }, end(&self.to))
     }
 }
 

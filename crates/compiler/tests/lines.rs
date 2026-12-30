@@ -1,7 +1,7 @@
 //! Compares the kernels that convert the fields of JSON and CSV files with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{Bytes, ConvertFn, Converter, Fields, LINES_SLACK, Type, Zone, ends, parse_value};
+use compiler::{Bytes, ConvertFn, Converter, Fields, LINES_SLACK, Type, Zone, ends, parse_value, memory_of};
 use std::{ops::Range, ptr::null};
 
 struct Random(u64);
@@ -61,7 +61,7 @@ fn run(converter: Converter, lines: &Lines, interpreted: bool) -> (Vec<u8>, Vec<
         let start = lines.bytes.as_ptr();
         let fields = Fields { start, places: lines.places.as_ptr(), ends: &ENDS, separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
         let mut memory = Converter::memory();
-        memory.extend(converter.ty().zone().map_or(vec![], Zone::memory));
+        memory.extend(converter.ty().zone().map_or(vec![], memory_of));
         memory.extend([range(&lines.bytes), range(&lines.places), range(&ENDS), range(&values), range(&unusual), range(std::slice::from_ref(&fields))]);
         let left = run(&fields, values.as_mut_ptr(), memory) as usize;
         unusual.truncate(left);

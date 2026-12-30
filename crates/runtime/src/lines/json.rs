@@ -6,14 +6,14 @@
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     objects::{AFTER_ARRAY, NO_COMMA},
-    reading::{Reading, given_types, moment_formats},
+    reading::{GivenFormat, Reading, given_types, moment_formats},
     sample::Sample,
     search::{count, find, find_far},
     split::{After, Before, STATES, State},
 };
 use crate::{Result, Type, kernels, schedule::{BufferPool, Fetched}};
 use compiler::{
-    Bytes, Converter, Fields, FileOptions, Guess, MomentFormat, NullsFn, ReadAs, Zone, ends, type_named,
+    Bytes, Converter, Fields, FileOptions, Guess, NullsFn, ReadAs, Zone, ends, type_named,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
     json_values::InLine,
 };
@@ -147,12 +147,12 @@ impl Json {
 
 impl Column {
     /// How to read it, if the query wants this type. That can change what's looked for in the file.
-    fn reading(&mut self, given: Option<Type>, formats: &[Option<Arc<MomentFormat>>; 2]) -> Result<Reading> {
+    fn reading(&mut self, given: Option<Type>, formats: &[Option<GivenFormat>; 2]) -> Result<Reading> {
         let has_format = [0, 1].map(|kind| matches!(self.kind, Kind::Strings(_)) && self.has_format[kind] && formats[kind].is_some());
         let ty = match given {
             Some(ty) => ty,
             None if has_format[0] => Type::Date,
-            None if has_format[1] => formats[1].as_ref().expect("there's one").ty,
+            None if has_format[1] => formats[1].as_ref().expect("there's one").read.ty,
             None => return Ok(Reading::plain(self.kind.ty())),
         };
         let format = if ty == Type::Date { &formats[0] } else if ty.is_timestamp() { &formats[1] } else { &None };
@@ -164,7 +164,7 @@ impl Column {
             // The query calculates it from what's in the file.
             _ => Kind::Raw,
         };
-        let format = format.clone().filter(|_| self.kind != Kind::Raw);
+        let format = format.as_ref().filter(|_| self.kind != Kind::Raw).map(|format| format.written.clone());
         Reading::of(self.kind.ty(), ReadAs { nulls: vec![], format, ty })
     }
 }
@@ -190,7 +190,7 @@ struct Known {
     /// How many lines there were.
     lines: usize,
     /// Those for dates and for timestamps, if the query has any.
-    formats: [Option<Arc<MomentFormat>>; 2],
+    formats: [Option<GivenFormat>; 2],
 }
 
 impl Known {
@@ -224,7 +224,7 @@ impl Known {
                     memory.start(string_end(bytes, place + 1)?.0 - place);
                     let text = string(bytes, place, &mut memory)?;
                     for (has_format, format) in column.has_format.iter_mut().zip(&self.formats) {
-                        *has_format &= format.as_ref().is_some_and(|format| format.read(text).is_some());
+                        *has_format &= format.as_ref().is_some_and(|format| format.read.read(text).is_some());
                     }
                 }
             }

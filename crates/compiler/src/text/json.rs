@@ -29,7 +29,7 @@ mod truth;
 mod walk;
 
 use super::{Bytes, TextWork, WorkSize};
-use crate::{Type, lines::Converter};
+use crate::{Type, lines::Converter, memory_of};
 use std::{fmt, ops::Range, sync::Arc};
 pub use change::{JsonChange, Path};
 pub use pieces::memory as memory_of_changes;
@@ -206,7 +206,7 @@ impl JsonFunction {
 
     /// The memory that the kernel reads apart from its input.
     pub fn memory(&self) -> Vec<Range<usize>> {
-        let of_zone = if let Form::Cast(ty) = self.form && let Some(zone) = ty.zone() { zone.memory() } else { vec![] };
+        let of_zone = if let Form::Cast(ty) = self.form && let Some(zone) = ty.zone() { memory_of(zone) } else { vec![] };
         let checks = self.path.iter().filter_map(|step| if let Step::Filter(filter) = step { filter.checks() } else { None });
         let constants: Vec<_> = checks.flat_map(|checks| checks.memory()).collect();
         [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory(), &of_zone, &constants].concat()

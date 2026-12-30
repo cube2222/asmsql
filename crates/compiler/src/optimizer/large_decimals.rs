@@ -21,7 +21,7 @@
 //! If something isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
 use super::{Planner, Then};
-use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned, facts_of_sides};
 use std::{cell::Cell, collections::{BTreeMap, HashMap}};
 
 /// What stands for some columns now: the same ones with another type, or something that's calculated from others.
@@ -94,7 +94,7 @@ impl Planner<'_> {
             return false;
         }
         let (is_join, all) = (matches!(plan.source(), Plan::Join { .. }), self.options.only_large_decimals);
-        let rows = plan.tables().into_iter().map(|(origin, facts)| if let Origin::Union { sides, .. } = origin { facts.of_sides(sides).most_rows } else { facts.most_rows });
+        let rows = plan.tables().into_iter().map(|(origin, facts)| if let Origin::Union { sides, .. } = origin { facts_of_sides(facts, sides).most_rows } else { facts.most_rows });
         let rows = rows.fold(1u128, |all, rows| all.saturating_mul(rows as u128));
         if !all && !plan.may_need_large(rows) {
             return false;
@@ -160,7 +160,7 @@ impl Planner<'_> {
                     // That's what the statistics say, or there are none.
                     let is_large = column.bounds.min == i64::MIN || column.bounds.max == i64::MAX;
                     if is_large || self.options.only_large_decimals {
-                        column.become_large();
+                        *column = enlarged(column);
                         (has_large, is_changed) = (has_large || is_large, true);
                     }
                 }
@@ -281,11 +281,9 @@ impl Origin {
     }
 }
 
-impl Column {
-    fn become_large(&mut self) {
-        self.ty = Type::LargeDecimal { digits: 38, scale: self.ty.scale() };
-        self.bounds = Bounds { nullable: self.bounds.nullable, ..Bounds::ANY };
-    }
+/// The same column with large decimals, about which nothing is known.
+fn enlarged(column: &Column) -> Column {
+    Column { ty: Type::LargeDecimal { digits: 38, scale: column.ty.scale() }, bounds: Bounds { nullable: column.bounds.nullable, ..Bounds::ANY } }
 }
 
 impl Side {
@@ -321,7 +319,7 @@ impl Plan {
         let mut exact = self.clone();
         for (origin, facts) in exact.tables_mut() {
             if let Origin::Union { sides, .. } = origin {
-                *facts = facts.of_sides(sides);
+                *facts = facts_of_sides(facts, sides);
             }
         }
         exact.known_columns()

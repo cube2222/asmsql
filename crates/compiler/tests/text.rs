@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    Bytes, CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, End, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecodeFn, TextDecoder, TextFn,
+    Bytes, CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecodeFn, TextDecoder, TextEnd, TextFn,
     TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Translate, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
@@ -1034,7 +1034,7 @@ fn ranges_and_lists() {
         let mut pick = |most: usize| loop {
             let text = &strings[random.below(strings.len())];
             if text.len() <= most {
-                return End::new(text, random.below(2) == 0);
+                return TextEnd::new(text, random.below(2) == 0);
             }
         };
         for i in 0..40 {

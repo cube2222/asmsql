@@ -9,7 +9,7 @@ use crate::{
     schedule::Stop,
     sink::{BATCH, NO_STATE, Sink},
 };
-use compiler::{ColumnBatch, ColumnType, Facts, ROWS_PER_STEP, Scan, Side, SideColumn, SideScan};
+use compiler::{ColumnBatch, ColumnType, Facts, ROWS_PER_STEP, Scan, Side, SideColumn, SideScan, facts_of_sides};
 use std::{ptr::null, sync::{Arc, Mutex}};
 
 pub struct UnionTable {
@@ -20,7 +20,7 @@ pub struct UnionTable {
 impl UnionTable {
     /// Nothing about the columns of a side can fail. `facts` has their types.
     pub fn new(sides: Vec<(Arc<Table>, Side)>, facts: &Facts) -> Self {
-        let facts = facts.of_sides(&sides.iter().map(|(_, side)| side.clone()).collect::<Vec<_>>());
+        let facts = facts_of_sides(&facts, &sides.iter().map(|(_, side)| side.clone()).collect::<Vec<_>>());
         UnionTable { sides, facts }
     }
 

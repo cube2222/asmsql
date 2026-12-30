@@ -37,7 +37,7 @@ mod translate;
 mod trim;
 pub mod uuid;
 
-use crate::{Bounds, ColumnType, IntervalKind, Type, Zone, hash, large, lines::Converter};
+use crate::{Bounds, ColumnType, IntervalKind, TextRange, Type, hash, large, lines::Converter, memory_of};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
@@ -51,7 +51,7 @@ pub use number_format::NumberFormat;
 pub use numbers::{TextForms, TextNumbers, start_of};
 pub use groups::{TextGroupState, TextGroups, TextGroupsFn, text_of};
 pub use like::{Pattern, has_cases};
-pub use order::{CompareFn, End, TextList, TextRange, compare_columns, compare_with};
+pub use order::{CompareFn, TextList, compare_columns, compare_with};
 pub use pad::{LONGEST_REPEATED, MOST_PADDED, Pad};
 pub use parse::{description as cannot_convert, error as unreadable, error_at, error_bytes, no_result, not_converted, parse as parse_text, shown};
 pub use regex::{CalculatedRegex, Interpreter, MISSING, NO_MATCH, Regex, RegexBuffers, SEPARATOR, WorkSize};
@@ -538,7 +538,7 @@ impl TextFunction {
         let TextVars { first, rest, .. } = text;
         match self {
             TextFunction::Equals(text) => equals(f, first, rest, text),
-            TextFunction::Within(range) => range.emit(f, text),
+            TextFunction::Within(range) => order::emit_range(range, f, text),
             TextFunction::In(list) => list.emit(f, text),
             TextFunction::Like(pattern) => search::matches(f, text, pattern),
             TextFunction::IsEncoded(encoding) => encoding.is_encoded(f, text),
@@ -633,7 +633,7 @@ impl TextFunction {
             TextFunction::Pad(pad) => pad.memory(),
             TextFunction::Translate(translate) => translate.memory(),
             TextFunction::IntervalText { .. } => crate::generate::constants(),
-            TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], Zone::memory)].concat(),
+            TextFunction::Parse { ty, .. } => [Converter::memory(), ty.zone().map_or(vec![], memory_of)].concat(),
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::LargeDecimal { .. } => large::parse::memory(),
             TextFunction::ReadInterval { .. } => read_intervals::memory(),

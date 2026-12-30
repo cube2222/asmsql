@@ -13,7 +13,7 @@
 //! ```
 
 use super::{Parts, Table, filter};
-use crate::{Bounds, Column, Expr, ExprKind, Facts, Kind, Pipelines, Plan, Result, Side, Type, Hashing};
+use crate::{Bounds, Column, Expr, ExprKind, Facts, Kind, Pipelines, Plan, Result, Side, Type, Hashing, plan::rows_of_all};
 
 /// What the columns of a query are in one of its tables. Their numbers come after those of any table.
 pub struct OfQuery<'a> {
@@ -88,7 +88,7 @@ pub(super) fn facts(first: usize, known: &Facts, sides: &[Side], tables: &[Table
     let filter = filter.map_or(vec![], |filter| filter::conjuncts(filter, &|number| columns[number].bounds).concat());
     let passing = filter::narrow(&filter, columns.iter().map(|column| column.bounds).collect());
     columns.iter_mut().zip(passing).for_each(|(column, bounds)| column.bounds = bounds);
-    let (most_rows, estimated_rows) = Facts::rows(sides.iter().map(|side| &side.facts), usize::saturating_add);
+    let (most_rows, estimated_rows) = rows_of_all(sides.iter().map(|side| &side.facts), usize::saturating_add);
     Facts { most_rows, estimated_rows, columns }
 }
 

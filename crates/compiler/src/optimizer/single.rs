@@ -6,7 +6,7 @@
 //! ```
 
 use super::Planner;
-use crate::{Constants, Expr, ExprKind, JoinInput, JoinTree, Origin, Plan, Type, plan::{Kept, Numbering, float_order}};
+use crate::{Constants, Expr, ExprKind, JoinInput, JoinTree, Origin, Plan, Type, float_order, plan::{Kept, Numbering}};
 use std::collections::BTreeSet;
 
 impl Planner<'_> {

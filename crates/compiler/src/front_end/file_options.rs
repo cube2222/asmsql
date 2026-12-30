@@ -8,7 +8,7 @@
 //! same table. Mistakes in the options are errors while parsing.
 
 use super::{expression, formats, statement::{tokenized, with_syntax}, types, unsupported, walk::walk_mut};
-use crate::{Comparison, Error, Expr, Result, Type, Zone, moments::MomentFormat};
+use crate::{Comparison, Error, Expr, MomentPattern, ReadAs, Result, Type, Zone, moments::MomentFormat};
 use sqlparser::ast::{self, BinaryOperator, FunctionArg, FunctionArgExpr, Ident, ObjectNamePart, TableAlias, TableFactor, UnaryOperator, VisitorMut};
 use std::{ops::ControlFlow, sync::Arc};
 
@@ -356,27 +356,16 @@ pub fn type_named(name: &str, zone: Zone) -> Result<Type> {
     }
 }
 
-/// How a column becomes what its table says, if the reader can't do that on its own. Then the reader only returns the text of its values, or JSON, or a larger number.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReadAs {
-    /// Texts that stand for null.
-    pub nulls: Vec<Vec<u8>>,
-    pub format: Option<Arc<MomentFormat>>,
-    pub ty: Type,
-}
-
-impl ReadAs {
-    /// It's an error if there's no such cast.
-    pub fn value(&self, column: Expr) -> Result<Expr> {
-        let ReadAs { nulls, format, ty } = self;
-        let with_null = |value: Expr, null: &Vec<u8>| -> Result<Expr> { Ok(Expr::case(types::compare(Comparison::Eq, column.clone(), Expr::text(null))?, Expr::null(column.ty), value)) };
-        let value = nulls.iter().try_fold(column.clone(), with_null)?;
-        match format {
-            Some(format) => types::cast(Expr::moment(value, format.clone()), *ty),
-            // Without its quotes.
-            None if (value.ty, *ty) == (Type::Json, Type::Text) => Ok(types::text_of_json(value)),
-            None => types::cast(value, *ty),
-        }
+/// What a query makes of a column that the reader only returns like this. It's an error if there's no such cast.
+pub fn value_read_as(read_as: &ReadAs, column: Expr) -> Result<Expr> {
+    let ReadAs { nulls, format, ty } = read_as;
+    let with_null = |value: Expr, null: &Vec<u8>| -> Result<Expr> { Ok(Expr::case(types::compare(Comparison::Eq, column.clone(), Expr::text(null))?, Expr::null(column.ty), value)) };
+    let value = nulls.iter().try_fold(column.clone(), with_null)?;
+    match format {
+        Some(MomentPattern { format, zone }) => types::cast(Expr::moment(value, Arc::new(moment_format(format, *ty == Type::Date, *zone)?)), *ty),
+        // Without its quotes.
+        None if (value.ty, *ty) == (Type::Json, Type::Text) => Ok(types::text_of_json(value)),
+        None => types::cast(value, *ty),
     }
 }
 

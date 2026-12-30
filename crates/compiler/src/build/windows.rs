@@ -177,7 +177,7 @@ impl<'a> NumberedRows<'a> {
             let level = levels.iter().position(|level| *level == end_of(function.partition)).expect("it was added");
             let of_function = match &function.value {
                 WindowValue::Aggregate(aggregate, frame) => states(&query_of(aggregate, frame), facts),
-                _ => match function.value_without_nulls().filter(|value| facts.bounds(value).nullable) {
+                _ => match function.value_without_nulls().filter(|value| value.bounds_in(facts).nullable) {
                     Some(value) => {
                         lists.extend((!lists.contains(value)).then(|| value.clone()));
                         vec![count_of(value)]
@@ -249,7 +249,7 @@ impl<'a> NumberedRows<'a> {
         };
         let value = |of: &Expr| {
             self.pipeline(|rows, steps| {
-                let (numbers, nullable) = (rows.numbers_of_row(steps, None, of), self.facts.bounds(of).nullable);
+                let (numbers, nullable) = (rows.numbers_of_row(steps, None, of), of.bounds_in(&self.facts).nullable);
                 [if of.ty.is_text() { text_and_present(steps, numbers, nullable).to_vec() } else { number_and_present(steps, numbers[0], nullable).to_vec() }]
             })
         };
@@ -288,8 +288,8 @@ impl<'a> NumberedRows<'a> {
     /// What's known about a column that is kept, or about a function. If it's a float, that's about its order.
     fn bounds(&self, number: usize) -> Bounds {
         let facts = self.facts;
-        let Some(number) = number.checked_sub(self.plan.kept.len()) else { return facts.bounds(&self.plan.kept[number].clone().ordered()) };
-        let of = |value: &Expr| facts.bounds(&value.clone().ordered());
+        let Some(number) = number.checked_sub(self.plan.kept.len()) else { return self.plan.kept[number].clone().ordered().bounds_in(facts) };
+        let of = |value: &Expr| value.clone().ordered().bounds_in(facts);
         match &self.plan.functions[number].value {
             WindowValue::PercentRank | WindowValue::CumeDist => Bounds::ANY,
             WindowValue::Ntile(parts) => Bounds::new(1, *parts),
@@ -584,7 +584,7 @@ impl<'a> NumberedRows<'a> {
             (number, is_after.into_iter().chain(is_before).reduce(both))
         };
         let values = self.value_if(steps, is_there, number, value, Some(otherwise));
-        if known.is_some() || !self.facts.bounds(rows).nullable {
+        if known.is_some() || !rows.bounds_in(&self.facts).nullable {
             return values;
         }
         let rows = self.of_row(steps, None, rows);

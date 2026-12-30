@@ -20,7 +20,7 @@ use crate::{
     sink::BATCH,
     text::Texts,
 };
-use compiler::{Best, Bounds, Bytes, Column, ColumnBatch, ColumnType, End, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, TextNumbers, TextRange, float_order};
+use compiler::{Best, Bounds, Bytes, Column, ColumnBatch, ColumnType, KeyValues, ROWS_PER_STEP, StoredOrder, TEXT_SLACK, TextEnd, TextNumbers, TextRange, float_order};
 use std::{collections::BTreeSet, ptr::null, sync::Arc};
 
 pub struct StoredTable<'a> {
@@ -116,7 +116,7 @@ fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues>
         // Unlike numbers, they can be long.
         let len: usize = keys().map(|key| Bytes { first: key[at] as u64, rest: 0 }.len()).sum();
         let all = (len <= LONGEST_KEYS).then(|| keys().map(bytes).collect::<BTreeSet<_>>().into_iter().collect());
-        return Some(KeyValues::Texts { range: TextRange { from: Some(End::new(&min, true)), to: Some(End::new(&max, true)) }, all });
+        return Some(KeyValues::Texts { range: TextRange { from: Some(TextEnd::new(&min, true)), to: Some(TextEnd::new(&max, true)) }, all });
     }
     let (min, max) = building.key_range(at)?;
     let all = are_few.then(|| {

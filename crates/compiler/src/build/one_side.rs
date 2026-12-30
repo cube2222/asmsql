@@ -103,10 +103,8 @@ impl Table<'_> {
     }
 }
 
-impl Facts {
-    /// What's known about the rows of all sides together. The types are those of this one.
-    pub fn of_sides(&self, sides: &[Side]) -> Facts {
-        let tables: Vec<Table> = sides.iter().map(|side| Table::known(&side.facts, side.filter.as_ref()).0).collect();
-        super::sides::facts(0, self, sides, &tables, None)
-    }
+/// What's known about the rows of all sides together. The types are those of the first argument.
+pub fn facts_of_sides(facts: &Facts, sides: &[Side]) -> Facts {
+    let tables: Vec<Table> = sides.iter().map(|side| Table::known(&side.facts, side.filter.as_ref()).0).collect();
+    super::sides::facts(0, facts, sides, &tables, None)
 }

@@ -329,7 +329,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
     match function {
         TextFunction::Equals(other) => format!("{within} = {}", constant(other)),
         TextFunction::Within(range) => {
-            let end = |end: &Option<crate::End>, sign: &str| end.as_ref().map(|end| format!("{within} {sign}{} {}", if end.included { "=" } else { "" }, constant(&end.text)));
+            let end = |end: &Option<crate::TextEnd>, sign: &str| end.as_ref().map(|end| format!("{within} {sign}{} {}", if end.included { "=" } else { "" }, constant(&end.text)));
             end(&range.from, ">").into_iter().chain(end(&range.to, "<")).collect::<Vec<_>>().join(" AND ")
         }
         TextFunction::In(list) => format!("{within} IN ({})", some(list.texts().iter().map(|text| constant(text)), list.texts().len())),

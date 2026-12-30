@@ -14,7 +14,8 @@
 //! - **Counts and sums are multiplied** with how many rows a group stands for. For an average, that's a sum divided by a count.
 //! - **A product is taken apart** if some of its factors are about the group, and some about the others: `sum(a.x * b.y)` is `sum(sum(a.x) * b.y)`. And `sum(a.x + b.y)` is one sum
 //!   for each of both.
-//! - **For everything else, it makes no difference how often a row comes,** as for `min`, `max` and `count(DISTINCT x)`. Or it does, and then nothing is changed.
+//! - **For everything else, it makes no difference how often a row comes,** as for `min`, `max` and `count(DISTINCT x)`. Or it does, and then nothing is changed. The same goes if the order
+//!   of the rows decides, as for `string_agg(DISTINCT x, ', ')`.
 //!
 //! These can be several tables with joins of their own, on any side of an outer join. After the group has run, the same is tried again with what's left, and it's known exactly
 //! how many rows there are by then. So this also goes for three tables with the same key, or for several `LEFT JOIN`s next to each other.
@@ -28,9 +29,9 @@
 
 use super::{Planner, duplicates::Groups, joins::{equal_sides, flat}, outer_first::PART, pairs::Sizes};
 use crate::{
-    Aggregate, Arithmetic, Bounds, Column, Comparison, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Type,
+    Aggregate, Arithmetic, Bounds, Column, Comparison, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, TextOfRows, Type,
     front_end::types,
-    plan::{Kept, Numbering, columns_of_keys, conditions_of},
+    plan::{Kept, Numbering, collected, columns_of_keys, conditions_of},
 };
 use std::{cell::{Cell, RefCell}, collections::BTreeSet};
 
@@ -302,6 +303,15 @@ impl Plan {
     }
 }
 
+impl Aggregate {
+    /// Whether the order of the rows can decide about the result. For texts that each count once, that's where they first come, or which one is first if their own order says that they
+    /// are the same. Subqueries about a single table promise that, and can be a join here.
+    fn depends_on_order(&self) -> bool {
+        let is_sorted = |of: &TextOfRows| of.order.iter().any(|key| key.expr == of.text || key.expr == *collected(&of.text).0);
+        matches!(self, Aggregate::Concat(of) if !is_sorted(of)) || self.needs_order_of_table()
+    }
+}
+
 /// Tables of a join that can be grouped before the others are joined with them.
 struct Tables {
     /// Their own joins, and those of all others with [`GROUPED`] in the place of these.
@@ -510,6 +520,8 @@ impl<'a> Grouped<'a> {
                 let partial = self.of_groups(aggregate.clone(), value, self.without_row(value))?;
                 self.total(aggregate.map(&|_| partial.clone()))
             }
+            // Groups come in any order, but the rows of a table don't.
+            aggregate if aggregate.depends_on_order() && aggregate.exprs().into_iter().any(|expr| !expr.column_numbers().is_disjoint(&self.own)) => return None,
             // How often a row comes makes no difference for these.
             aggregate if !aggregate.counts_rows() => self.total(aggregate.map(&|expr| self.moved(expr))),
             _ => return None,

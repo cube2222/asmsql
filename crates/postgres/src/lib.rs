@@ -28,7 +28,7 @@ pub use connection::{Connection, Event, Parameter, Query, Session, Table, Transa
 pub use environment::Environment;
 pub use error::{Error, Result, ServerError};
 pub use messages::{Column, Format};
-pub use rows::Rows;
+pub use rows::{Rows, SLACK};
 pub use secret::Secret;
 pub use server::Server;
 pub use settings::Settings;

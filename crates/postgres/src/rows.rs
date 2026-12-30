@@ -6,6 +6,9 @@ use std::{ops::Range, sync::{Arc, Mutex}};
 /// How much is read before rows are passed on. A few buffers of this size fit into the cache of a core, and it's far more than what passing one on costs.
 pub const SIZE: usize = 256 << 10;
 
+/// How many bytes can be read after the last row. Generated code reads texts in larger steps than single bytes, also at their end.
+pub const SLACK: usize = 64;
+
 /// How many buffers nobody uses right now are kept.
 const KEPT: usize = 8;
 
@@ -14,10 +17,11 @@ const KEPT: usize = 8;
 pub struct Buffers(Arc<Mutex<Vec<Vec<u8>>>>);
 
 impl Buffers {
-    /// Has at least this many bytes.
+    /// Has room for at least this many bytes, and [`SLACK`] after them.
     pub fn take(&self, len: usize) -> Vec<u8> {
-        let kept = if len <= SIZE { self.0.lock().unwrap().pop() } else { None };
-        kept.unwrap_or_else(|| vec![0; len.max(SIZE)])
+        let size = (len + SLACK).max(SIZE);
+        let kept = if size == SIZE { self.0.lock().unwrap().pop() } else { None };
+        kept.unwrap_or_else(|| vec![0; size])
     }
 
     /// One that has grown for a very long row isn't worth keeping.
@@ -44,6 +48,7 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// [`SLACK`] bytes after them can be read as well, but mean nothing.
     pub fn bytes(&self) -> &[u8] {
         &self.buffer[self.range.clone()]
     }

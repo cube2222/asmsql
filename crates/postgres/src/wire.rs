@@ -3,7 +3,7 @@
 use crate::{
     Error, Result,
     messages::{Fields, HEADER, header},
-    rows::{Buffers, Rows, SIZE},
+    rows::{Buffers, Rows, SLACK},
     stream::Stream,
 };
 use std::{future::poll_fn, io, ops::Range, pin::Pin, task::{Context, Poll, ready}, time::Duration};
@@ -47,11 +47,16 @@ pub enum Next {
 impl Wire {
     pub fn new(stream: Stream) -> Wire {
         let buffers = Buffers::default();
-        Wire { stream, outgoing: vec![], sent: 0, failed: None, incoming: buffers.take(SIZE), unread: 0..0, rows: 0, count: 0, until: None, buffers, longest_row: LONGEST_ROW }
+        Wire { stream, outgoing: vec![], sent: 0, failed: None, incoming: buffers.take(0), unread: 0..0, rows: 0, count: 0, until: None, buffers, longest_row: LONGEST_ROW }
     }
 
     pub fn set_longest_row(&mut self, bytes: usize) {
         self.longest_row = bytes;
+    }
+
+    /// How many bytes fit into the buffer.
+    fn room(&self) -> usize {
+        self.incoming.len() - SLACK
     }
 
     /// What's added here is sent with whatever is waited for next.
@@ -67,7 +72,7 @@ impl Wire {
     /// connection breaks, whoever reads next gets to know.
     pub async fn flush(&mut self) {
         poll_fn(|cx| loop {
-            if self.poll_send(cx).is_ready() || self.unread.end == self.incoming.len() {
+            if self.poll_send(cx).is_ready() || self.unread.end == self.room() {
                 return Poll::Ready(());
             }
             if let Err(Error::Lost(error)) = ready!(self.poll_receive(cx)) {
@@ -115,7 +120,7 @@ impl Wire {
                 self.receive().await?;
                 continue;
             }
-            if self.unread.end == self.incoming.len() {
+            if self.unread.end == self.room() {
                 return Ok(Next::Rows(self.take_rows()));
             }
             let until = *self.until.get_or_insert_with(|| Instant::now() + LINGER);
@@ -134,6 +139,7 @@ impl Wire {
         next[..rest.len()].copy_from_slice(&self.incoming[rest.clone()]);
         self.unread = 0..rest.len();
         let count = std::mem::take(&mut self.count);
+        assert!(range.end + SLACK <= self.incoming.len(), "somebody relies on this");
         (self.rows, self.until) = (0, None);
         Rows { buffer: std::mem::replace(&mut self.incoming, next), range, count, buffers: self.buffers.clone() }
     }
@@ -143,12 +149,12 @@ impl Wire {
         if self.unread.is_empty() {
             self.unread = 0..0;
         }
-        if self.unread.start > 0 && self.unread.start + needed > self.incoming.len() {
+        if self.unread.start > 0 && self.unread.start + needed > self.room() {
             self.incoming.copy_within(self.unread.clone(), 0);
             self.unread = 0..self.unread.len();
         }
-        if self.unread.end == self.incoming.len() {
-            self.incoming.resize(needed.min(2 * self.incoming.len()), 0);
+        if self.unread.end == self.room() {
+            self.incoming.resize(needed.min(2 * self.room()) + SLACK, 0);
         }
     }
 
@@ -178,7 +184,8 @@ impl Wire {
     }
 
     fn poll_receive(&mut self, cx: &mut Context) -> Poll<Result<()>> {
-        let mut buffer = ReadBuf::new(&mut self.incoming[self.unread.end..]);
+        let room = self.room();
+        let mut buffer = ReadBuf::new(&mut self.incoming[self.unread.end..room]);
         let result = ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buffer));
         let count = buffer.filled().len();
         self.unread.end += count;

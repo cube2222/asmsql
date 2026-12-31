@@ -170,14 +170,15 @@ fn what_goes_wrong() {
     assert_eq!(with_error(&format!("{ATTACH}SELECT b FROM one.\"1\"")), with_error(&format!("{ATTACH}SELECT b FROM (SELECT a FROM one.\"1\")")));
     assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
     for (sql, expected) in [
-        ("ATTACH 'other://me:secret@x' AS o", "`ATTACH` of `other://`. There's `server://`, `srv://`"),
+        ("ATTACH 'other://me:secret@x' AS o", "`ATTACH` of this kind of URL. There's `server://`, `srv://`"),
         ("ATTACH 'me:secret' AS o", "`ATTACH` of anything but a URL. There's `server://`, `srv://`"),
         ("ATTACH 'server://x' AS o (CONNECTIONS 0)", "this value for `connections` of `ATTACH`. There has to be at least one"),
         ("ATTACH 'server://x' AS o (SPEED 1)", "the option `speed` of `ATTACH`. There are connections, schema, read_only, type"),
         ("ATTACH 'server://x' AS o (THREADS 1, CONNECTIONS 2)", "`ATTACH` with `connections` twice"),
         ("ATTACH 'server://x' AS o (READ_ONLY false)", "writing to something that was attached"),
-        ("ATTACH 'server://x' AS o; ATTACH 'server://y' AS O", "`ATTACH` with the name `o` twice"),
-        ("ATTACH 'server://x'", "the end in place of `AS`"),
+        ("ATTACH 'server://x' AS o (TYPE other)", "this `TYPE` of `ATTACH`, because its URL is of another one"),
+        ("ATTACH 'server://x' AS o; ATTACH 'server://y' AS O", "`ATTACH` with the same name twice"),
+        ("ATTACH 'server://x'", "`ATTACH` without `AS` after the URL. It's written as `ATTACH 'postgres://...' AS shop`"),
     ] {
         assert_eq!(with_error(&format!("{sql}; SELECT 1")), format!("not supported: {expected}"), "{sql}");
     }
@@ -188,6 +189,69 @@ fn what_goes_wrong() {
     assert_eq!(server.take().len(), 2);
     assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.csv")), "there's no table `csv`");
     assert_eq!(rows_of(&engine, "SELECT 1"), [[Some("1".to_string())]]);
+}
+
+/// Whatever is wrong with an `ATTACH`, the error only shows names of options.
+#[test]
+fn passwords_stay_secret() {
+    let engine = Server::default().engine();
+    for (sql, expected) in [
+        ("ATTACH \"server://me:secret@x/shop\" AS o", "`ATTACH` without single quotes around the URL. Double quotes are for names. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH server://me:secret@x/shop AS o", "`ATTACH` without a URL in single quotes. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH secret", "`ATTACH` without a URL in single quotes. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' AS 'server://me:secret@x'", "`ATTACH` without a name after `AS`. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' AS o.secret", "`ATTACH` without a name after `AS`. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' 'server://me:secret@x'", "`ATTACH` without `AS` after the URL. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' AS o 'secret'", "`ATTACH` with something else after it. Maybe there's no semicolon in between"),
+        ("ATTACH 'a' AS o ('secret')", "`ATTACH` with an option that has no name"),
+        ("ATTACH 'a' AS o (schema -'secret')", "this value for `schema` of `ATTACH`. It has to be a constant"),
+        ("ATTACH 'a' AS o (schema 'x' 'secret')", "`ATTACH` without `,` or `)` after the option `schema`"),
+        ("ATTACH 'a:secret' AS o", "`ATTACH` of anything but a URL. There's `server://`, `srv://`"),
+        ("ATTACH 'secret://x' AS o", "`ATTACH` of this kind of URL. There's `server://`, `srv://`"),
+        ("ATTACH 'server://x' AS o (TYPE 'secret')", "this `TYPE` of `ATTACH`, because its URL is of another one"),
+        ("ATTACH 'server://x' AS o (READ_ONLY 'secret')", "writing to something that was attached"),
+        ("ATTACH 'server://x' AS o (CONNECTIONS 'secret')", "this value for `connections` of `ATTACH`. There has to be at least one"),
+        ("ATTACH 'server://x' AS \"a secret\"; ATTACH 'server://x' AS \"a secret\"", "`ATTACH` with the same name twice"),
+        // Without a semicolon, it belongs to the statement before.
+        ("SELECT 1\nATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
+        ("SELECT * FROM x.csv ATTACH DATABASE \"server://me:secret@x\" AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
+        ("CREATE VIEW v AS SELECT 1 ATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
+        ("ATTACH 'server://x' AS a ATTACH 'server://me:secret@x' AS b", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
+        ("EXPLAIN ATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
+    ] {
+        assert_eq!(run(&engine, sql).unwrap_err(), format!("not supported: {expected}"), "{sql}");
+    }
+    for sql in [
+        "'server://me:secret@x'",
+        "\"server://me:secret@x\"",
+        "ATTACH 'server://me:secret@x AS o",
+        "ATTACH \"server://me:secret@x AS o",
+        "ATTACH 'server://me:secret@x AS o; SELECT 'a'",
+        "ATTACH 'a' AS o (schema 'secret",
+        "ATTACH server://me:$secret$@x",
+        "ATTACH server://from/my-secret.csv 'a",
+        "ATTACH server://me:secret@from/* AS o",
+    ] {
+        let error = run(&engine, sql).unwrap_err();
+        assert!(!error.contains("secret"), "{sql}: {error}");
+    }
+}
+
+/// `one.public.orders` is also called `public.orders`, as in PostgreSQL.
+#[test]
+fn columns_with_the_whole_name_of_their_table() {
+    let engine = Server::default().engine();
+    let run = |sql: &str| run(&engine, &format!("{ATTACH}{sql}"));
+    for sql in [
+        "SELECT max(one.public.\"2\".a) FROM one.public.\"2\" WHERE PUBLIC.\"2\".a < 8 AND \"2\".a < 9",
+        "SELECT public.\"1\".* FROM one.public.\"1\" WHERE public.\"1\".a < 8 ORDER BY public.\"1\".a DESC LIMIT 1",
+        "SELECT count(*) - 1 FROM one.public.\"1\" JOIN one.other.\"2\" ON public.\"1\".a = other.\"2\".a WHERE other.\"2\".a < 8",
+        "SELECT (SELECT max(t.a) FROM one.\"2\" AS t WHERE t.a < public.\"1\".a) FROM one.public.\"1\" WHERE a = 8",
+    ] {
+        assert_eq!(run(sql), Ok("7".into()), "{sql}");
+    }
+    // Not if it's called something else.
+    assert!(run("SELECT public.\"1\".a FROM one.public.\"1\" AS x").unwrap_err().contains("there is no column"));
 }
 
 /// Whoever cancels a statement doesn't have to wait for its source for long.

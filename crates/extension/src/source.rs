@@ -10,7 +10,8 @@ pub trait SourceKind: Send + Sync {
     /// Whether these options of `ATTACH` make sense. All of them are among those in the [names](SourceNames::options), and none is there twice.
     fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption>;
 
-    /// For `ATTACH 'postgres://...' AS shop`. It shouldn't connect yet, because maybe no statement needs it.
+    /// For `ATTACH 'postgres://...' AS shop`. It shouldn't connect yet, because maybe no statement needs it. The URL and options can have a password, so no error may show them, also none of
+    /// those that come later.
     fn attach(&self, url: &str, options: &[GivenOption]) -> Result<Arc<dyn Source>>;
 }
 

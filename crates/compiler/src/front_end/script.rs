@@ -78,7 +78,7 @@ fn parsed_commands(sql: &str, zone: Zone, formats: Formats) -> Result<Vec<Comman
     // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
     depth::while_parsing(nodes, || {
         let mut script = Script { views: HashMap::new(), tables: HashSet::new(), attached: HashSet::new(), unchecked: vec![], commands: vec![], zone, formats, seed: Cell::new(random::any_seed()) };
-        statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)))?;
+        statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)).map_err(|error| attached::is_missing_semicolon(tokens, error)))?;
         script.check_views()?;
         Ok(script.commands)
     })
@@ -116,7 +116,7 @@ impl Script<'_> {
         if tokens.take("attach") {
             let attach = attached::parse(tokens)?;
             if !self.attached.insert(attach.name.clone()) {
-                return unsupported(format!("`ATTACH` with the name `{}` twice", attach.name));
+                return unsupported("`ATTACH` with the same name twice");
             }
             self.commands.push(Command::Attach(attach));
             return Ok(());
@@ -137,8 +137,12 @@ impl Script<'_> {
         } else if tokens.starts_query() {
             Command::Query(self.statement(first.to_vec())?)
         } else {
-            let word = tokens.peek().expect("it isn't empty").token.to_string();
-            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `ATTACH`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
+            // Something in quotes could be a URL with a password.
+            let start = match &tokens.peek().expect("it isn't empty").token {
+                Token::Word(word) if word.quote_style.is_none() => format!("starts with `{word}`"),
+                _ => "doesn't start with a word".into(),
+            };
+            return unsupported(format!("a statement that {start}. There are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `ATTACH`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
         };
         self.commands.push(command);
         Ok(())

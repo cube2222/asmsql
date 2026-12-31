@@ -68,7 +68,10 @@ pub fn without_quotes(sql: &str, formats: Formats) -> Option<Error> {
     let is_in_comment = Tokenizer::new(&QueryDialect, sql).tokenize_with_location_into_buf(&mut tokens).is_err_and(|error| error.message.contains("comment"));
     let tokens: Vec<Token> = tokens.into_iter().map(|token| token.token).collect();
     let is_space = |token: &Token| matches!(token, Token::Whitespace(_));
-    let before = tokens.iter().enumerate().filter(|(_, token)| matches!(token, Token::Word(word) if word.quote_style.is_none()) && is_one_of(token, &["from", "join", "describe", "copy"]));
+    // Its URL can have a password.
+    let is_in_attach = |at: usize| tokens[..at].rsplit(|token| *token == Token::SemiColon).next().and_then(|before| before.iter().find(|token| !is_space(token))).is_some_and(|first| is_one_of(first, &["attach"]));
+    let is_before = |token: &Token| matches!(token, Token::Word(word) if word.quote_style.is_none()) && is_one_of(token, &["from", "join", "describe", "copy"]);
+    let before = tokens.iter().enumerate().filter(|(at, token)| is_before(token) && !is_in_attach(*at));
     before.map(|(at, _)| &tokens[at + 1..]).find_map(|rest| {
         let rest = &rest[rest.iter().take_while(|token| is_space(token)).count()..];
         let ends = |token: &Token| is_space(token) || matches!(token, Token::Comma | Token::LParen | Token::RParen | Token::SemiColon);

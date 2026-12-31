@@ -70,7 +70,7 @@ fn unsupported<T>(what: String) -> Result<T> {
 }
 
 impl Engine {
-    /// The errors never have the URL in them, because that can have a password.
+    /// The errors never have anything from the statement in them except for the names of options, because the URL and other options can have a password.
     pub(crate) fn attach(&self, Attach { url, name, options }: Attach, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
         let all: Vec<&str> = self.sources.iter().flat_map(|kind| kind.names().schemes).copied().collect();
         let there_are = if all.is_empty() { "nothing that can be attached".to_string() } else { format!("`{}://`", all.join("://`, `")) };
@@ -79,13 +79,14 @@ impl Engine {
         };
         let has_scheme = |kind: &&Arc<dyn SourceKind>, scheme: &str| kind.names().schemes.contains(&scheme);
         let Some(kind) = self.sources.iter().find(|kind| has_scheme(kind, &scheme)) else {
-            return unsupported(format!("`ATTACH` of `{scheme}://`. There's {there_are}"));
+            return unsupported(format!("`ATTACH` of this kind of URL. There's {there_are}"));
         };
         let mut given: Vec<GivenOption> = vec![];
         for (option, setting) in options {
             match (&option[..], &setting) {
                 // As in DuckDB, where it isn't always clear from the rest.
                 ("type", Setting::Text(ty)) if has_scheme(&kind, &ty.to_lowercase()) => continue,
+                ("type", _) => return unsupported("this `TYPE` of `ATTACH`, because its URL is of another one".into()),
                 ("read_only", setting) if setting.as_bool() == Some(true) => continue,
                 ("read_only", _) => return unsupported("writing to something that was attached".into()),
                 _ => {}

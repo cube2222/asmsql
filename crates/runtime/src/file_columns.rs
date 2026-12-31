@@ -501,7 +501,8 @@ impl Columns for FileBatch<'_, '_> {
     }
 
     fn beside(&mut self, lists: usize, places: usize) -> Result<Option<ColumnBatch>> {
-        self.columns.beside(lists, places)
+        // The places can come from the name of a folder, and nobody below this knows them.
+        if self.of_file.has(lists) || self.of_file.has(places) { Ok(None) } else { self.columns.beside(lists, places) }
     }
 
     fn has_items(&self, column: usize) -> bool {

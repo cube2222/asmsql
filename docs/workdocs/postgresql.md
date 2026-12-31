@@ -212,16 +212,55 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **With as many groups as rows, it costs six times as much,** and everything still has to be sent. With 90,000 groups for 6M rows, it was twice as much, and 2% of the bytes.
 - **The number of different values from `pg_stats` says before** which case it is, and the first ranges say it for sure. If a range with at least 100,000 rows returns more than a tenth of them as groups, the others are sent as rows. These limits are guesses.
 
-**What we'd want of the planner.** The source has everything for it in `groups.rs`:
+### The planner's side of groups
 
-- **A single question,** `Table::grouped(conditions, keys, aggregates)`, which returns another table or nothing. Its columns are the keys and then the partial results, and for each aggregate, the source says how to merge them: add them up, take the smallest or largest, or divide a sum by a count.
-- **A normal grouping on top,** because the same group comes once for each range. Everything after it stays as it is, such as `HAVING` and `ORDER BY ... LIMIT`. If the rows come for some ranges after all, each is a group of its own, with 1 as its count and its value as the sum. So nobody has to know which ones these are.
-- **All conditions of the query have to be a part of the question,** and that's the largest difference to today. For rows, a hint may let too many of them through, because we look at each again. For groups, nobody can do that anymore. So the source has to say no unless each condition means exactly the same there. `Filter` doesn't know that yet: `x = 'a'` isn't exact if the collation ignores capital letters, and a constant that was moved to the next possible value is.
-- **Sums of whole numbers and decimals come with up to 38 digits,** and only the total has to fit. So the grouping on top adds up large decimals, and casts at the end.
-- **The source decides whether it's worth it,** because it has the statistics, and changes its mind after the first ranges.
-- **Before a join as well:** if the planner groups by the key of a join first, as it does for files, that's the same question.
-- **Only columns at first.** `date_trunc('month', placed)` and `price * amount` are common enough to be next, and need a small type for expressions.
-- **`count(DISTINCT x)`** needs nothing new, if the planner groups by `x` first and then counts.
+**A design, not built yet.** The source's side is in `groups.rs`. An example:
+
+```text
+SELECT kind, count(*), avg(amount) FROM shop.events WHERE day >= '2026-01-01' GROUP BY kind HAVING count(*) > 5
+
+today:  events (each row)  →  filter  →  groups by kind  →  HAVING
+then:   groups that the server has made of each range: kind, count(*) AS n, sum(amount) AS s, count(amount) AS c
+        →  groups by kind: sum(n), sum(s) / sum(c)  →  HAVING
+```
+
+**Where it belongs:** a rule of its own in the optimizer, `group_there`, for a query that would run next. `Planner::next` asks `group_first` at the same point, which groups tables before a join. By then, everything about the query is final: subqueries are constants, and conditions are where they belong. And if `group_first` has made groups of a single table, that's a query like any other, so it can run on the server as well. The rule looks for groups over filters over one table, and leaves everything above them as it is. An `Optimization` of its own turns it off for tests.
+
+**How it knows that all conditions mean exactly the same.** For rows, a condition may let too many through. For groups, nobody can correct that anymore. So two sides have to agree, and if either says no, nothing changes:
+
+1. **The planner: nothing is left over.** Today, `build/filter.rs` takes what it can use from a filter, such as a range that only follows from it. The new function returns either all of the filter as conditions or nothing. Each part has to be a comparison of a column with a constant, a list, a single text, a range of texts such as for `LIKE 'abc%'`, or `IS NULL` and `IS NOT NULL`, which are new.
+2. **The source: the server means the same.** `Filter` gets an `is_exact`. It's true if both sides say the same for each value that the server can have in the column. That includes constants that were moved to the next possible value, because there's nothing in between. It's false for `=` with a collation that isn't deterministic, for a `char(n)` and a text with spaces at the end, for a start of a range that isn't UTF-8, and for everything that isn't passed on at all, such as intervals.
+
+The test is the one with random conditions for each type that we have. So far, it checks that no row is missing. Wherever `is_exact` is true, there also may not be one too many.
+
+**What it looks like in the interface:**
+
+```rust
+trait Table {
+    /// A table with groups of these rows, which are made where the rows are. The same group can come several times. `None` if it can't do exactly that, or if it isn't worth it.
+    fn grouped(self: Arc<Self>, _wanted: &Grouping) -> Option<Arc<dyn Table>> { None }
+}
+struct Grouping { conditions: AllConditions, keys: Vec<usize>, partial: Vec<Partial> }
+enum Partial { Rows, Count(usize), Sum(usize), Min(usize), Max(usize) }
+```
+
+- **It's all or nothing,** and answered right away from the catalog and the statistics. So the planner can ask without waiting.
+- **What comes back is a normal table.** Its columns are the keys, with the types that they have in the table, and then one for each partial result. Counts are never null. Sums of whole numbers and decimals have up to 38 digits, so none of them can fail.
+- **It becomes one more table of the statement,** with a number of its own. So pipelines, scans, snapshots and `EXPLAIN` don't have to know anything about it. The planner gets a function in its `Source` for asking, because it doesn't know the tables themselves.
+
+**Putting the ranges together** is a normal grouping on top, by the same keys. `count(*)` and `count(x)` become sums of counts, or 0 if there are no rows. `sum` is a sum of sums, `avg` a sum of sums divided by a sum of counts, and `min` and `max` stay the same. `group_first` already does exactly that for groups that are joined later, so this is the same code with no other tables. A total that doesn't fit is an error as before, because only the total is cast to its type. `count(DISTINCT x)` works by making `x` one more key, and so do `DISTINCT` and `GROUPING SETS`, with all their keys.
+
+**When rows come instead:**
+
+| | Who decides | What happens |
+|---|---|---|
+| **Before:** a type, an aggregate or a condition isn't exactly the same, or the statistics expect more groups than a tenth of the rows | The source returns nothing | The plan stays as it is today, with all its conditions, keys and indexes |
+| **While it runs:** a range with over 100,000 rows has more groups than a tenth of them | The source, for the ranges that are left | Each row comes as a group of its own, with 1 as its count and its value as the sum. That's built already, and the planner doesn't notice |
+| **Nobody knows,** because there are no statistics yet | | It starts with groups, and corrects itself in the same way |
+
+**What it doesn't do at first:** anything that calculates within an aggregate or a key, such as `sum(price * (1 - discount))` or `date_trunc('month', placed)`. So TPC-H Q1 and Q6 stay as they are. Many real queries group by a month, so that's what I'd add next. It needs a small type for expressions in `extension`, and for each function the proof that it means the same there.
+
+**Steps,** each of which can be merged on its own: `is_exact` with its test, then conditions that have everything, then the interface with the rule. The tests are random queries with groups over a server and over files, what the server is asked, and the tests for too many groups with whole queries.
 
 ## What runs there later
 

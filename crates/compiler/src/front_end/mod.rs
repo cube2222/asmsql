@@ -73,7 +73,7 @@ pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, Part
 pub use depth::{DEEPEST, with_levels};
 pub use attached::{Attach, parts_of_name};
 pub use file_options::{FileOptions, FileSource, Formats, moment_format, type_named, value_read_as, without_query};
-pub use script::{Command, commands};
+pub use script::{Command, Entry, Init, commands};
 pub use statement::Statement;
 use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys, number_of_name};

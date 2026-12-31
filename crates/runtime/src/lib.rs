@@ -73,7 +73,7 @@ mod web;
 mod zstd;
 
 pub use batch::Filtering;
-pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, Finished, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, Finished, Init, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
@@ -103,7 +103,7 @@ use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opene
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
-use compiler::{Command, CopyTo, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use compiler::{Command, CopyTo, Entry, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use converted::Casts;
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
@@ -133,7 +133,7 @@ pub enum Error {
     #[error(transparent)]
     Compiler(#[from] compiler::Error),
     #[error("in {place}: {error}")]
-    View { place: String, error: compiler::Error },
+    In { place: String, error: Box<Error> },
     #[error("there is no table `{0}`")]
     UnknownTable(String),
     #[error("there is no file `{0}`")]
@@ -396,6 +396,8 @@ pub struct Options {
     pub time_zone: Zone,
     /// Whether queries can start before all files were found and opened, see [`growing`].
     pub starts_early: bool,
+    /// What runs before each call.
+    pub init: Option<Init>,
 }
 
 impl Default for Options {
@@ -426,6 +428,7 @@ impl Default for Options {
             // As for most programs, it's UTC if the machine has one that doesn't exist.
             time_zone: Zone::local().unwrap_or_else(|_| Zone::utc()),
             starts_early: true,
+            init: None,
         }
     }
 }
@@ -579,37 +582,41 @@ impl Engine {
 
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
-        let commands = compiler::commands(sql, self.options.time_zone, &self.formats)?;
-        if commands.iter().filter(|command| command.returns_rows()).count() != 1 {
+        let entries = self.entries(sql)?;
+        if entries.iter().filter(|entry| entry.command.returns_rows()).count() != 1 {
             return Err(Error::NotASingleQuery);
         }
         let mut result = None;
-        self.run_commands(commands, cancel, |only| result = Some(only))?;
+        self.run_entries(entries, cancel, |only| result = Some(only))?;
         Ok(result.expect("one of them returns something"))
     }
 
     /// Runs any number of statements, one after the other, until one of them fails. Each result is passed on before the next statement starts. Mistakes in the syntax are
     /// found before the first one starts.
     pub fn run_all(&self, sql: &str, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        self.run_commands(compiler::commands(sql, self.options.time_zone, &self.formats)?, cancel, pass_on)
+        self.run_entries(self.entries(sql)?, cancel, pass_on)
     }
 
-    fn run_commands(&self, commands: Vec<Command>, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
+    fn entries(&self, sql: &str) -> Result<Vec<Entry>> {
+        Ok(compiler::commands(sql, self.options.init.as_ref(), self.options.time_zone, &self.formats)?)
+    }
+
+    fn run_entries(&self, entries: Vec<Entry>, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
         let mut opened = Opened::default();
-        let result = self.run_each(commands, &mut opened, cancel, pass_on);
+        let result = self.run_each(entries, &mut opened, cancel, pass_on);
         self.finish_sources(std::mem::take(&mut opened.attached));
         drop(opened);
         result
     }
 
-    fn run_each(&self, commands: Vec<Command>, opened: &mut Opened, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        let mut commands = VecDeque::from(commands);
-        while let Some(command) = commands.pop_front() {
-            opened.later = commands.iter().filter_map(Command::statement).flat_map(|statement| statement.tables()).cloned().collect();
+    fn run_each(&self, entries: Vec<Entry>, opened: &mut Opened, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
+        let mut entries = VecDeque::from(entries);
+        while let Some(Entry { command, views, is_first }) = entries.pop_front() {
+            opened.later = entries.iter().filter_map(|entry| entry.command.statement()).flat_map(|statement| statement.tables()).cloned().collect();
             let result = with_levels(command.statement().map_or(0, Statement::levels), || match command {
                 Command::Query(statement) => self.run_statement(statement, None, self.usual_notes(), opened, cancel).map(Some),
                 Command::Copy { statement, to } => self.run_statement(statement, Some(&to), self.usual_notes(), opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
-                Command::View { place, statement } => self.check_view(place, &statement, &commands, opened, cancel).map(|()| None),
+                Command::View { place, statement } => self.check_view(place, &statement, &entries, opened, cancel).map(|()| None),
                 Command::Table { name, columns, statement } => self.store_table(name, &columns, statement, opened, cancel).map(|()| None),
                 Command::DropTable(name) => {
                     opened.temporary.remove(&name);
@@ -618,7 +625,8 @@ impl Engine {
                 Command::Attach(attach) => self.attach(attach, opened, cancel).map(|()| None),
                 Command::Describe(statement) => self.describe(&statement, opened, cancel).map(Some),
                 Command::Explain { statement, to, runs } => self.explain(statement, to.as_ref(), runs, opened, cancel).map(Some),
-            })?;
+            });
+            let result = result.map_err(|error| self.with_place(error, views, is_first, opened, cancel))?;
             result.into_iter().for_each(&mut pass_on);
         }
         Ok(())

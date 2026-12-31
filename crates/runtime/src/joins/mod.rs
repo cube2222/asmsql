@@ -505,8 +505,8 @@ impl<'a> Run<'a> {
         let Joins { tables, links, keys, .. } = self.joins;
         let is_chosen = self.engine.options.joins.on_disk.is_none_or(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(stage.table as u32) >> 63 == 0);
         let has_key = is_chosen && !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
-        // If only some of the pairs with the same key match, only the last stage can look it up, see `Progress::is_only_at_the_end`. That isn't always possible.
-        let is_only_at_the_end = links.iter().any(|link| link.right == stage.table && link.kind.adds_all() && link.has_rest());
+        // Sometimes, only the last stage can look it up then, see `Progress::is_only_at_the_end`. That isn't always possible.
+        let is_only_at_the_end = links.iter().any(|link| link.kind == LinkKind::Single || link.right == stage.table && link.kind.adds_all() && link.has_rest());
         // What rows carry has the same numbers as they do, which isn't the case anymore if they are read again from the disk.
         let is_possible = has_key && !links.iter().any(|link| link.kind.is_best()) && (!plan.is_read_again || !carries) && !tables.iter().any(|table| table.keeps_order);
         is_possible && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0 && (!is_only_at_the_end || self.joins.can_be_split(&self.finished, at_once))
@@ -538,9 +538,10 @@ impl<'a> Run<'a> {
     }
 
     /// Loads the tables on disk that a stage has to wait for, one part after the other. If there are several, that happens for each combination that some rows wait for. With `first`, all parts
-    /// of that table are loaded, whether rows wait for them or not, and each of them only once. If others look up rows in the tables after that, they are `kept`.
+    /// of that table are loaded, whether rows wait for them or not, and each of them only once. If others look up rows in the tables after that, they are `kept`. `is_alone` says that no other table
+    /// is stored at the same time.
     #[allow(clippy::too_many_arguments)]
-    fn each_round(&self, (waits_for, first, kept): (&[(usize, usize)], Option<usize>, bool), waiting: &mut Waiting, stop: &Stop, cancel: &Cancel, run: &mut dyn FnMut(Round<'_, 'a>, &mut Waiting) -> Result<()>) -> Result<()> {
+    fn each_round(&self, (waits_for, first, kept): (&[(usize, usize)], Option<usize>, bool), is_alone: bool, waiting: &mut Waiting, stop: &Stop, cancel: &Cancel, run: &mut dyn FnMut(Round<'_, 'a>, &mut Waiting) -> Result<()>) -> Result<()> {
         let on_disk = |table: usize| &self.on_disk.iter().find(|(number, _)| *number == table).expect("it's on disk").1;
         cancel.note(|| {
             let of_tables = waits_for.iter().map(|(table, rounds)| format!("{} in {rounds} parts", self.names[*table])).collect::<Vec<_>>().join(" and ");
@@ -560,6 +561,20 @@ impl<'a> Run<'a> {
         let mut all: Vec<usize> = (1..waiting.combinations()).collect();
         all.sort_by_key(|combination| order.iter().map(|number| round_of(*number, *combination)).collect::<Vec<_>>());
         let mut loaded = Loaded { tables: waits_for.iter().map(|_| None).collect(), rows: vec![] };
+        // The buffers of functions count until the end of the query, although those of a round are gone after it. A few of them stay, because they belong to whoever gets the rows. So the most
+        // that a round has taken still counts. If other tables are stored at the same time, nobody knows whose buffers these are.
+        let mut most_kept = 0;
+        let mut run = |round: Round<'_, 'a>, waiting: &mut Waiting| -> Result<()> {
+            let before = self.memory.kept();
+            run(round, waiting)?;
+            if is_alone {
+                let kept = self.memory.kept().saturating_sub(before);
+                let stays = kept.saturating_sub(most_kept);
+                most_kept += stays;
+                self.memory.give_back_kept(kept - stays);
+            }
+            Ok(())
+        };
         let mut position = 0;
         for group in all.chunk_by(|a, b| first.is_none_or(|first| round_of(first, *a) == round_of(first, *b))) {
             let of_first = first.map_or(0, |first| round_of(first, group[0]));
@@ -653,7 +668,7 @@ impl<'a> Run<'a> {
             let mut collected: Vec<_> = workers.into_iter().map(|worker| worker.done).collect();
             if let Some(mut waiting) = waiting {
                 collected.resize_with(engine.options.threads, || Collected::new(collecting.as_ref(), memory));
-                self.each_round((&waits_for, None, false), &mut waiting, &stop, cancel, &mut |Round { stored, step, .. }, waiting| {
+                self.each_round((&waits_for, None, false), at_once.len() == 1, &mut waiting, &stop, cancel, &mut |Round { stored, step, .. }, waiting| {
                     let Step::Rows(round) = step else { return Ok(()) };
                     let across = JoinedColumns::new(&plan.scan.joined, stored, memory)?;
                     let filters = self.filters(&plan.scan, stored, &across, shared.reads(), Pass::Again(waiting.deferring(), round))?;
@@ -834,7 +849,7 @@ impl<'a> Run<'a> {
                 let mut waiting = deferring.waiting(workers.iter_mut().filter_map(|worker| worker.batch.take_deferred()).collect());
                 let own = on_disk(stored);
                 let mut of_round: (usize, Option<Marks>) = (0, None);
-                self.each_round((&waits_for, own.map(|_| stored), true), &mut waiting, &stop, cancel, &mut |Round { stored: now, of_first, step }, waiting| {
+                self.each_round((&waits_for, own.map(|_| stored), true), true, &mut waiting, &stop, cancel, &mut |Round { stored: now, of_first, step }, waiting| {
                     let table = find(now, stored);
                     let check = self.check(condition, scan, table, (now, stored))?;
                     if of_first != of_round.0 {
@@ -1026,7 +1041,7 @@ impl Input for LastTable<'_, '_> {
             // If its rows come last, each part has to be complete once.
             let rest_on_disk = rest_of.filter(|table| waits_for.iter().any(|(other, _)| other == table));
             let mut of_round = (0, marks);
-            run.each_round((&waits_for, rest_on_disk, false), &mut waiting, stop, run.cancel, &mut |Round { stored, of_first, step }, waiting| {
+            run.each_round((&waits_for, rest_on_disk, false), true, &mut waiting, stop, run.cancel, &mut |Round { stored, of_first, step }, waiting| {
                 let copies = Copies::new(self.last, &functions, stored, &run.engine.options.joins, run.memory)?;
                 if of_first != of_round.0 {
                     of_round = (of_first, Some(copies.new_marks(run.memory)?));

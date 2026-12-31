@@ -1,7 +1,7 @@
 //! Several statements in one call, views, and statements about others: `DESCRIBE`, `typeof`, `EXPLAIN` and `EXPLAIN ANALYZE`.
 
 use crate::conveniences::{check_errors_of, rows};
-use runtime::{Cancel, Engine, MemoryColumn, MemoryTable, Options};
+use runtime::{Cancel, Engine, Init, MemoryColumn, MemoryTable, Options};
 
 fn engine() -> Engine {
     let mut engine = Engine::new(Options { threads: 2, ..Default::default() });
@@ -18,6 +18,39 @@ fn results(engine: &Engine, sql: &str) -> (Vec<String>, Option<String>) {
         all.push(format!("{}: {}", result.names.join(" "), rows.join(", ")));
     });
     (all, done.err().map(|error| error.to_string()))
+}
+
+/// Views of a file that runs before each call.
+#[test]
+fn before_each_call() {
+    let with = |sql: &str| Engine::new(Options { threads: 2, init: Some(Init { name: "init.sql".into(), sql: sql.into() }), ..Default::default() });
+    let engine = with("CREATE VIEW v AS SELECT (SELECT 1) AS a, random() AS r;\n-- It uses the one before.\nCREATE VIEW u AS SELECT a + 6 AS b FROM v;");
+    for (sql, expected) in [
+        ("SELECT a, b FROM v, u", "a b: 1 7"),
+        // They have the same place in their files.
+        ("CREATE VIEW w AS SELECT (SELECT 2) AS a, random() AS r; SELECT v.a, w.a AS other, v.r = w.r AS same FROM v, w", "a other same: 1 2 false"),
+        ("SELECT x.r = y.r AS same FROM v AS x, v AS y", "same: false"),
+        ("CREATE OR REPLACE VIEW v AS SELECT 5 AS a; SELECT a FROM v", "a: 5"),
+        ("DROP VIEW v; CREATE VIEW v AS SELECT 6 AS a; SELECT a FROM v", "a: 6"),
+        ("CREATE OR REPLACE VIEW v AS SELECT 5 AS a; SELECT b FROM u", "b: 11"),
+        ("CREATE TEMP TABLE t AS SELECT * FROM u; SELECT b FROM t", "b: 7"),
+    ] {
+        // Nothing is left from the call before.
+        assert_eq!(results(&engine, sql), (vec![expected.to_string()], None), "{sql}");
+    }
+    let error = |init: &str, sql: &str| results(&with(init), sql).1.unwrap();
+    for (init, expected) in [
+        ("SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs before each call"),
+        ("CREATE VIEW v AS SELECT 1; COPY v TO 'x.csv'", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs before each call"),
+        ("CREATE TEMP TABLE t AS SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs before each call"),
+        ("CREATE VIEW v AS SELECT * FROM my-file.csv", "in init.sql: `my-file.csv` needs quotes, as in `FROM 'my-file.csv'`"),
+        ("DROP VIEW v", "in init.sql: there is no view `v`"),
+    ] {
+        assert_eq!(error(init, "SELECT 1"), expected, "{init}");
+    }
+    assert_eq!(error("CREATE VIEW v AS SELECT 1", "CREATE VIEW v AS SELECT 2"), "not supported: a second view called `v`. `CREATE OR REPLACE VIEW` replaces the first one");
+    // A value that's wrong isn't about the view.
+    assert!(!error("CREATE VIEW v AS SELECT 'x' AS s", "SELECT s::INTEGER FROM v").contains("init.sql"));
 }
 
 #[test]

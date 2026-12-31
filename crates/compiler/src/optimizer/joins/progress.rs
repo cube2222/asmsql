@@ -179,11 +179,18 @@ impl<'a> Progress<'a> {
         lookups
     }
 
-    /// Whether only the last stage can look up a stored table: if rows without a match have to be added after that, or if its rows are on disk, and not all with the same key match. A row that
-    /// is stored itself can't carry any of those, because it has to stay once if none of them does.
-    pub fn is_only_at_the_end(&self, link: usize, table: usize, other: usize) -> bool {
-        let of = &self.joins.links[link];
-        self.joins.has_rest_of_rows(link, table) || self.split.contains(&other) && of.right == other && of.kind.adds_all() && of.has_rest()
+    /// Whether only the last stage can look up a stored table:
+    ///
+    /// - if rows without a match have to be added after that,
+    /// - if its rows are on disk, and not all with the same key match. A row that is stored itself can't carry any of those, because it has to stay once if none of them does,
+    /// - if its rows are on disk, a key may have several of them, and this one is from a subquery that's used as a value. A row that's stored comes once for each row that it carries, and then
+    ///   it would look as if there were several values.
+    pub fn is_only_at_the_end(&self, link: Option<usize>, table: usize, other: usize) -> bool {
+        let Joins { tables, links, .. } = self.joins;
+        let is_split = self.split.contains(&other);
+        let has_rest = |link: usize| self.joins.has_rest_of_rows(link, table) || is_split && links[link].right == other && links[link].kind.adds_all() && links[link].has_rest();
+        let is_value = || self.joins.links_around(tables[table].side).any(|link| links[link].kind == LinkKind::Single);
+        link.is_some_and(has_rest) || is_split && !self.single.contains(&other) && is_value()
     }
 
     /// The current stage has looked up a stored table.
@@ -271,7 +278,7 @@ impl<'a> Progress<'a> {
         for other in others.into_iter().chain(of_left) {
             let Some(link) = self.lookup(table, *other) else { return false };
             self.looks_up(*other, link);
-            has_to_end |= link.is_some_and(|link| self.is_only_at_the_end(link, table, *other));
+            has_to_end |= self.is_only_at_the_end(link, table, *other);
         }
         let is_new = |at: usize| !filters[..at].contains(&filters[at]) && !lookups.contains(&filters[at]);
         let is_possible = |at: usize| is_new(at) && self.stored(filters[at]).is_some_and(|filter| self.can_filter(table, filter));

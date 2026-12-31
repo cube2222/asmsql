@@ -359,7 +359,7 @@ impl Joins {
         let is_end = keys.is_empty() && marks.is_none();
         let lookups = progress.lookups(table, &|other, link| {
             let is_ready = Some(other) != marks && (!left.contains(&other) || is_end);
-            is_ready && (is_end || !link.is_some_and(|link| progress.is_only_at_the_end(link, table, other)))
+            is_ready && (is_end || !progress.is_only_at_the_end(link, table, other))
         });
         Candidate { stage: Stage { table, again, lookups, filters: vec![], keys, marks }, covered: vec![], then: None, times: 1 }
     }

@@ -11,6 +11,8 @@ and a build that keeps frame pointers, because `perf` can't follow the stack thr
 import collections, json, os, re, subprocess, sys, tempfile, time
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# What somebody has in `~/.config/asmsql/init.sql` shouldn't change anything here.
+os.environ["XDG_CONFIG_HOME"] = "/nothing"
 asmsql = os.environ.get("SQLASM", f"{root}/target/release/asmsql")
 folder, queries = os.path.abspath(sys.argv[1]), sys.argv[2:]
 cores = sorted(os.sched_getaffinity(0))

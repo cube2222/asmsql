@@ -173,7 +173,7 @@ trait Source {
 
 **`Hints::enough` can be passed on as a `LIMIT`.** It counts rows of the table, before any condition, and is only set if the statement has none.
 
-`postgres_query` and `init.sql` come after that. **What should only stay possible for now:**
+`postgres_query` comes after that. **What should only stay possible for now:**
 
 - **Estimates for the order of joins.** The source could ask the server about all tables at once, before joins are ordered.
 - **The bound of the best rows as a value,** for `WHERE t >= $1` in the next query.
@@ -390,5 +390,7 @@ CREATE VIEW orders AS SELECT * FROM shop.public.orders;
 - **There's no new format to learn,** and views work as well. DuckDB does the same with `~/.duckdbrc`.
 - **Attaching only remembers the address.** A connection is opened once a query needs one of the tables. So a file with ten databases costs nothing, and none of them has to be there.
 - **Only `ATTACH` and `CREATE VIEW` are allowed.** A mistake in the file is an error that says where it is, and `--no-init` leaves the file out.
+- **Its views are only checked if a query that uses them fails.** Then the error says which view is wrong. Checking them before would open connections that nobody needs, and a single broken view would stop all queries.
+- **Only the program reads it,** and passes it on as `Options::init`. Whoever embeds the engine can do the same, or attach something in another way. Tests and benchmarks set `XDG_CONFIG_HOME` to a folder that isn't there.
 - **No file is read from the current folder.** Somebody else could have put it there.
 - **Passwords belong elsewhere:** `~/.pgpass`, `PGPASSWORD` and `pg_service.conf` work as for `psql`. If there's one in the file and others can read that, there's a warning.

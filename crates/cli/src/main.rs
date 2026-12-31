@@ -6,18 +6,24 @@
 //! asmsql "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
-use runtime::{Cancel, Engine, Folder, GroupsFirst, Optimization, Options, QueryResult, SkipOptions, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
+use runtime::{Cancel, Engine, Folder, GroupsFirst, Init, Optimization, Options, QueryResult, SkipOptions, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
-    io::{self, BufWriter, Write},
+    env,
+    fs::File,
+    io::{self, BufWriter, ErrorKind, Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
     process::ExitCode,
     sync::Arc,
     time::Instant,
 };
 
-const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--spill <folder>] [--sample <rows>] [--no-folders] [--union-by-name] [--time-zone <name>] <statements>
+const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--spill <folder>] [--sample <rows>] [--no-folders] [--no-init] [--union-by-name] [--time-zone <name>] <statements>
 
 There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN
 and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
+What should always be there can be in ~/.config/asmsql/init.sql, which runs first, unless there's --no-init. It can have ATTACH
+and CREATE VIEW.
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet', 's3://bucket/hits/*.parquet' or
 'https://example.com/hits.parquet'. For S3, it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an array or many objects
@@ -75,6 +81,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let leaves_out_init = args.iter().position(|a| a == "--no-init").map(|i| args.remove(i)).is_some();
     options.record = args.iter().position(|a| a == "--record").map(|i| args.remove(i)).is_some();
     while let Some(name) = take_value(&mut args, "--without") {
         if options.skip.without(&name) {
@@ -98,6 +105,15 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    if !leaves_out_init {
+        options.init = match init() {
+            Ok(init) => init,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    }
     let can_spill = options.spill.to.is_some();
     let engine = Engine::new(options).with_format(vortex::VortexFormat);
     let (mut start, mut is_first) = (Instant::now(), true);
@@ -123,6 +139,33 @@ fn main() -> ExitCode {
     }
     // Nobody has to wait for closing connections and files, or for freeing memory.
     std::process::exit(0)
+}
+
+/// What runs before each call, if there's a file for that.
+fn init() -> Result<Option<Init>, String> {
+    let folder = env::var_os("XDG_CONFIG_HOME").filter(|folder| !folder.is_empty()).map_or_else(|| env::home_dir().unwrap_or_default().join(".config"), PathBuf::from);
+    let path = folder.join("asmsql/init.sql");
+    let name = path.display().to_string();
+    let read = || {
+        let (mut file, mut sql) = (File::open(&path)?, String::new());
+        file.read_to_string(&mut sql)?;
+        Ok((file.metadata()?.permissions().mode(), sql))
+    };
+    let (mode, sql) = match read() {
+        Ok(read) => read,
+        Err(error) if ErrorKind::NotFound == io::Error::kind(&error) => return Ok(None),
+        Err(error) => return Err(format!("{name}: {error}")),
+    };
+    if mode & 0o044 != 0 && has_password(&sql) {
+        eprintln!("warning: others can read {name}, which has a password. `chmod 600 {name}` changes that.");
+    }
+    Ok(Some(Init { name, sql }))
+}
+
+/// Such as `postgres://me:secret@localhost/shop`, or an option for it.
+fn has_password(sql: &str) -> bool {
+    let of_url = |rest: &str| rest.split(['/', '?', '\'', '"']).next().and_then(|host| host.rsplit_once('@')).is_some_and(|(user, _)| user.contains(':'));
+    sql.split("://").skip(1).any(of_url) || sql.to_lowercase().contains("password")
 }
 
 /// Removes an option and the number after it.

@@ -6,6 +6,8 @@ them do, something is probably made for every process that few statements need, 
 import os, subprocess, sys, time
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# What somebody has in `~/.config/asmsql/init.sql` shouldn't change anything here.
+os.environ["XDG_CONFIG_HOME"] = "/nothing"
 programs = sys.argv[1:] or [f"{root}/target/release/asmsql"]
 row = "(VALUES ('Some Text 12', 7, 2.5::DOUBLE, DATE '2024-02-03', TIMESTAMP '2024-02-03 10:20:30', '{\"a\": 1}', [1, 2], 12.34, NULL::VARCHAR)) AS t (s, n, f, d, t, j, l, m, z)"
 functions = """lower(s);upper(s);initcap(s);strip_accents(s);length(s);trim(s);substr(s, 2, 3);replace(s, 'T', 'x');concat(s, n);s || n;split_part(s, ' ', 1);strpos(s, 'T');reverse(s);md5(s);sha256(s);hash(s)

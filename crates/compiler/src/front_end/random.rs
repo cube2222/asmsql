@@ -316,6 +316,11 @@ impl VisitorMut for Later {
     }
 }
 
+/// Moves a view from another file to where nothing else is, because everything in a statement needs a place of its own. That's after all [`Copies`].
+pub fn as_in_other_file(query: &mut ast::Query) {
+    _ = walk_mut(query, &mut Later((Copies::MOST as u64 + 1) * Copies::LINES));
+}
+
 fn has_sample(query: &ast::Query) -> bool {
     struct Find;
     impl Visitor for Find {

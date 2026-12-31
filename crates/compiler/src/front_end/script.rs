@@ -17,6 +17,23 @@ use sqlparser::{
 };
 use std::{cell::Cell, collections::{HashMap, HashSet}};
 
+/// A file whose statements run before each call, usually `~/.config/asmsql/init.sql`. It only has `ATTACH` and `CREATE VIEW`.
+#[derive(Clone, Debug)]
+pub struct Init {
+    /// What errors call it.
+    pub name: String,
+    pub sql: String,
+}
+
+/// A command, and what helps to say where a mistake is if it fails.
+pub struct Entry {
+    pub command: Command,
+    /// The views of the [`Init`] that it uses, as in [`Command::View`]. Nobody has checked them before, because that could open a connection, although no statement needs it.
+    pub views: Vec<(String, Statement)>,
+    /// Whether it comes from the [`Init`] itself.
+    pub is_first: bool,
+}
+
 /// A statement that something runs for.
 pub enum Command {
     Query(Statement),
@@ -58,6 +75,8 @@ struct View {
     /// Names for its columns, if they get others.
     columns: Vec<Ident>,
     has_filters: bool,
+    /// Whether it comes from the [`Init`].
+    is_first: bool,
 }
 
 /// Whether there may be a filter anywhere in a statement.
@@ -67,20 +86,23 @@ fn has_filters(tokens: &[TokenWithSpan]) -> bool {
 }
 
 /// Everything in a script that something has to run for. The time zone is the one of the session.
-pub fn commands(sql: &str, zone: Zone, formats: Formats) -> Result<Vec<Command>> {
-    parsed_commands(sql, zone, formats).map_err(|error| if let Error::Syntax(_) = error { file_names::without_quotes(sql, formats).unwrap_or(error) } else { error })
-}
-
-fn parsed_commands(sql: &str, zone: Zone, formats: Formats) -> Result<Vec<Command>> {
-    let tokens = tokenized(sql)?;
-    let statements: Vec<&[TokenWithSpan]> = tokens.split(|token| token.token == Token::SemiColon).collect();
-    let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
+pub fn commands(sql: &str, init: Option<&Init>, zone: Zone, formats: Formats) -> Result<Vec<Entry>> {
+    let about_quotes = |sql: &str, error: Error| if let Error::Syntax(_) = error { file_names::without_quotes(sql, formats).unwrap_or(error) } else { error };
+    let in_init = |Init { name, sql }: &Init, error: Error| Error::InFile { name: name.clone(), error: Box::new(about_quotes(sql, error)) };
+    let first = init.map_or(Ok(vec![]), |init| tokenized(&init.sql).map_err(|error| in_init(init, error)))?;
+    let tokens = tokenized(sql).map_err(|error| about_quotes(sql, error))?;
+    let [first, statements] = [&first, &tokens].map(|tokens| tokens.split(|token| token.token == Token::SemiColon).collect::<Vec<_>>());
+    let nodes = first.iter().chain(&statements).map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
     // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
     depth::while_parsing(nodes, || {
-        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), attached: HashSet::new(), unchecked: vec![], commands: vec![], zone, formats, seed: Cell::new(random::any_seed()) };
-        statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)).map_err(|error| attached::is_missing_semicolon(tokens, error)))?;
-        script.check_views()?;
-        Ok(script.commands)
+        let seed = Cell::new(random::any_seed());
+        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), attached: HashSet::new(), unchecked: vec![], used: vec![], entries: vec![], init, is_first: true, zone, formats, seed };
+        if let Some(init) = init {
+            first.into_iter().try_for_each(|tokens| script.add_first(tokens)).map_err(|error| in_init(init, error))?;
+        }
+        script.is_first = false;
+        statements.into_iter().try_for_each(|tokens| script.add(tokens)).and_then(|()| script.check_views()).map_err(|error| about_quotes(sql, error))?;
+        Ok(script.entries)
     })
 }
 
@@ -94,7 +116,12 @@ struct Script<'a> {
     /// The names of the views since the last command. If one of them uses another one, a single command is enough for both. With hundreds of views where each one uses the
     /// one before, their statements would be very large otherwise.
     unchecked: Vec<String>,
-    commands: Vec<Command>,
+    /// The views of the [`Init`] that the last statement uses.
+    used: Vec<String>,
+    entries: Vec<Entry>,
+    init: Option<&'a Init>,
+    /// Whether this is still about the [`Init`].
+    is_first: bool,
     zone: Zone,
     formats: Formats<'a>,
     /// The one of the last statement, see [`random`].
@@ -102,7 +129,32 @@ struct Script<'a> {
 }
 
 impl Script<'_> {
-    fn add(&mut self, mut tokens: Tokens) -> Result<()> {
+    fn add(&mut self, tokens: &[TokenWithSpan]) -> Result<()> {
+        self.add_statement(Tokens(tokens)).map_err(|error| attached::is_missing_semicolon(tokens, error))
+    }
+
+    /// The same for the [`Init`].
+    fn add_first(&mut self, tokens: &[TokenWithSpan]) -> Result<()> {
+        self.add(tokens)?;
+        if self.entries.last().is_some_and(|entry| !matches!(entry.command, Command::Attach(_))) {
+            return unsupported("anything but `ATTACH` and `CREATE VIEW` in a file that runs before each call");
+        }
+        for name in self.unchecked.drain(..) {
+            let view = self.views.get_mut(&name).expect("it was created right now");
+            view.is_first = true;
+            random::as_in_other_file(&mut view.query);
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, command: Command) -> Result<()> {
+        let used = std::mem::take(&mut self.used);
+        let views = self.checks(used)?;
+        self.entries.push(Entry { command, views, is_first: self.is_first });
+        Ok(())
+    }
+
+    fn add_statement(&mut self, mut tokens: Tokens) -> Result<()> {
         if tokens.peek().is_none() {
             return Ok(());
         }
@@ -118,8 +170,7 @@ impl Script<'_> {
             if !self.attached.insert(attach.name.clone()) {
                 return unsupported("`ATTACH` with the same name twice");
             }
-            self.commands.push(Command::Attach(attach));
-            return Ok(());
+            return self.push(Command::Attach(attach));
         }
         let command = if tokens.take("describe") || tokens.take("desc") {
             Command::Describe(self.statement(tokens.of_table_or_query())?)
@@ -144,12 +195,11 @@ impl Script<'_> {
             };
             return unsupported(format!("a statement that {start}. There are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `ATTACH`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
         };
-        self.commands.push(command);
-        Ok(())
+        self.push(command)
     }
 
     /// Everything after `COPY`.
-    fn copy(&self, tokens: Tokens) -> Result<(Statement, CopyTo)> {
+    fn copy(&mut self, tokens: Tokens) -> Result<(Statement, CopyTo)> {
         let (query, file) = copy::split(tokens)?;
         Ok((self.statement(query)?, CopyTo::parse(file)?))
     }
@@ -157,16 +207,26 @@ impl Script<'_> {
     /// Adds the commands that look for mistakes in the latest views.
     fn check_views(&mut self) -> Result<()> {
         let unchecked = std::mem::take(&mut self.unchecked);
-        let used: HashSet<&String> = unchecked.iter().flat_map(|name| self.views[name].tables.iter().filter(move |table| *table != name)).collect();
-        let unused: Vec<&String> = unchecked.iter().filter(|name| !used.contains(name)).collect();
-        for name in unused {
-            let view = &self.views[name];
-            let uses_others = view.tables.iter().any(|table| self.views.contains_key(table));
-            let place = format!("the view `{}`{}", view.name, if uses_others { " or one that it uses" } else { "" });
-            let statement = self.statement(tokenized(&format!("FROM {}", Ident::with_quote('"', name)))?)?;
-            self.commands.push(Command::View { place, statement });
+        for (place, statement) in self.checks(unchecked)? {
+            self.entries.push(Entry { command: Command::View { place, statement }, views: vec![], is_first: self.is_first });
         }
         Ok(())
+    }
+
+    /// Statements that find mistakes in these views, each with what the error says about where it is. If a view uses another one, a single statement is enough for both.
+    fn checks(&mut self, mut names: Vec<String>) -> Result<Vec<(String, Statement)>> {
+        let used: HashSet<String> = names.iter().flat_map(|name| self.views[name].tables.iter().filter(move |table| *table != name)).cloned().collect();
+        names.retain(|name| !used.contains(name));
+        let check = |name: String| {
+            let view = &self.views[&name];
+            let file = self.init.filter(|_| view.is_first).map_or(String::new(), |init| format!(" of {}", init.name));
+            let uses_others = view.tables.iter().any(|table| self.views.contains_key(table));
+            let place = format!("the view `{}`{file}{}", view.name, if uses_others { " or one that it uses" } else { "" });
+            Ok((place, self.statement(tokenized(&format!("FROM {}", Ident::with_quote('"', name)))?)?))
+        };
+        let checks = names.into_iter().map(check).collect();
+        self.used.clear();
+        checks
     }
 
     /// Everything after `CREATE`.
@@ -202,7 +262,7 @@ impl Script<'_> {
             // Those before are about what was there before.
             self.check_views()?;
             let statement = self.statement(tokens.0.to_vec())?;
-            self.commands.push(Command::Table { name: key.clone(), columns: columns.into_iter().map(|name| name.value).collect(), statement });
+            self.push(Command::Table { name: key.clone(), columns: columns.into_iter().map(|name| name.value).collect(), statement })?;
             self.tables.insert(key);
             return Ok(());
         }
@@ -212,7 +272,7 @@ impl Script<'_> {
             self.check_views()?;
         }
         let tables = names_of_tables(&query);
-        self.views.insert(key.clone(), View { name: name.value, query, tables, columns, has_filters });
+        self.views.insert(key.clone(), View { name: name.value, query, tables, columns, has_filters, is_first: false });
         self.unchecked.push(key);
         Ok(())
     }
@@ -231,7 +291,7 @@ impl Script<'_> {
         self.check_views()?;
         let key = name.value.to_lowercase();
         match if is_table { self.tables.remove(&key) } else { self.views.remove(&key).is_some() } {
-            true if is_table => self.commands.push(Command::DropTable(key)),
+            true if is_table => self.push(Command::DropTable(key))?,
             true => {}
             false if if_there => {}
             false => return Err(if is_table { Error::UnknownTemporary(name.value) } else { Error::UnknownView(name.value) }),
@@ -240,10 +300,11 @@ impl Script<'_> {
     }
 
     /// A query with all views that it needs.
-    fn statement(&self, tokens: Vec<TokenWithSpan>) -> Result<Statement> {
+    fn statement(&mut self, tokens: Vec<TokenWithSpan>) -> Result<Statement> {
         let mut has_filters = has_filters(&tokens);
         let mut query = with_attached(tokens, &self.attached)?;
         let needed = self.needed(&names_of_tables(&query))?;
+        self.used = needed.iter().filter(|name| self.views[*name].is_first).cloned().collect();
         if !needed.is_empty() {
             let mut with = parsed("WITH a AS (SELECT 1) SELECT 1").with.expect("it's there");
             let named = with.cte_tables.pop().expect("there's one");

@@ -669,6 +669,53 @@ fn no_match_in_tables_that_were_carried() {
     assert!(result.record.iter().any(|note| note.text.contains("which are loaded: long in ")), "it's on disk: {}", note_of(&result));
 }
 
+/// A row that carries several rows from the disk is stored once for each of them. If it's from a subquery that's used as a value, that mustn't look as if there were several values.
+#[test]
+fn values_with_several_rows_on_disk() {
+    let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
+    for on_disk in [None, Some(1), Some(2), Some(3)] {
+        let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
+        let mut engine = Engine::new(Options { spill, joins: JoinOptions { on_disk, ..Default::default() }, record: true, ..options() });
+        engine.add("t", MemoryTable::new(vec![("id".into(), ints(30_000, &|row| row))]));
+        engine.add("v", MemoryTable::new(vec![("id".into(), ints(20_000, &|row| row)), ("k".into(), ints(20_000, &|row| row * 7 % 5000))]));
+        // Each key has three rows.
+        engine.add("m", MemoryTable::new(vec![("k".into(), ints(6000, &|row| row / 3))]));
+        let query = |sql: &str| engine.query(sql);
+        let result = query("SELECT count(*), count(m.k), sum(m.k) FROM t LEFT JOIN m ON m.k = (SELECT v.k FROM v WHERE v.id = t.id)").unwrap();
+        // Of the 20,000 rows with a value, 8,000 have one below 2,000.
+        assert_eq!(numbers(&result), [30_000 + 2 * 8000, 3 * 8000, 3 * 4 * (0..2000).sum::<i64>()], "{on_disk:?}: {}", note_of(&result));
+        let error = query("SELECT count(*), count(m.k) FROM t LEFT JOIN m ON m.k = (SELECT v.k FROM v WHERE v.k = t.id)").unwrap_err();
+        assert!(error.to_string().contains("more than one row"), "{on_disk:?}: {error}");
+    }
+}
+
+/// Functions of texts need buffers, which each thread has again for each part of the tables on disk. They are gone after that, so they must not count again and again.
+#[test]
+fn functions_with_many_parts() {
+    const ROWS: usize = 60_000;
+    let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
+    let texts = |rows: usize| MemoryColumn::text(&(0..rows).map(|row| Some(format!("{} {row}", "some words ".repeat(20)))).collect::<Vec<Option<String>>>());
+    let tables = [
+        ("t", vec![("a".to_string(), ints(ROWS, &|row| row * 7 % 10_000)), ("b".into(), ints(ROWS, &|row| row * 11 % 10_000)), ("s".into(), texts(ROWS))]),
+        ("a", vec![("a".into(), ints(10_000, &|row| row)), ("s".into(), texts(10_000))]),
+        ("b", vec![("b".into(), ints(10_000, &|row| row)), ("s".into(), texts(10_000))]),
+    ];
+    let sql = "SELECT t.s, regexp_replace(a.s, '[^a-z ]', '', 'g'), replace(t.s, ' ', '  '), upper(substring(b.s, 1, 10)), concat('A: ', a.s, ', B: ', b.s, ', T: ', t.s)
+        FROM t JOIN a ON a.a = t.a JOIN b ON b.b = t.b ORDER BY length(concat(t.s, a.s, b.s)) DESC, t.s LIMIT 100";
+    let query = |options: Options| {
+        let mut engine = Engine::new(Options { record: true, ..options });
+        tables.iter().for_each(|(name, columns)| engine.add(*name, MemoryTable::new(columns.clone())));
+        engine.query(sql).unwrap()
+    };
+    let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, least: 64 << 10, block: 4 << 10..=16 << 10, ..Default::default() };
+    // It needs 48 MB. When all buffers counted, it was 89.
+    let result = query(Options { query_memory: 65 << 20, spill, joins: JoinOptions { largest_round: 200_000, ..Default::default() }, ..options() });
+    assert_eq!(sorted(&result), sorted(&query(options())));
+    let of_parts = result.record.iter().find_map(|note| note.text.split_once("which are loaded: ").filter(|(_, tables)| tables.contains(" and "))).expect("both tables are on disk").1;
+    let parts: Vec<usize> = of_parts.split(' ').filter_map(|word| word.parse().ok()).collect();
+    assert!(parts.iter().product::<usize>() > 100, "{of_parts}");
+}
+
 /// Joins with tables on disk are cancelled whenever something is written or read. Then there's no result, or the right one if that was at the very end, but never a part of it.
 #[test]
 fn joins_that_are_cancelled() {
@@ -712,6 +759,7 @@ fn joins_that_are_cancelled() {
 fn uneven_joins() {
     // How many queries there were with each limit, how many had enough memory, put a table on disk, and split a partition again.
     let mut all: BTreeMap<usize, [usize; 4]> = BTreeMap::new();
+    let (mut asked, mut slow, mut large) = (0, vec![], 0);
     for seed in random::seeds("JOINS_SEED", "JOINS_TABLES", 15) {
         let mut random = Random(seed);
         // The last one has all keys, and is usually the largest. `k` is about the same in all of them, `l` only fits the second one, and `m` the third.
@@ -760,7 +808,14 @@ fn uneven_joins() {
         for _ in 0..8 {
             // Each table is joined to one of those before it, by one or two of the keys.
             let last = count - 1;
-            let from_table = |table: usize, name: &str| format!("{} AS {name}", sources[table]);
+            // Some are subqueries that return one row for each key.
+            let of_table: Vec<String> = sources.iter().map(|source| match random.below(12) {
+                0 => format!("(SELECT DISTINCT ON (k) * FROM {source} ORDER BY k, id)"),
+                1 => format!("(SELECT * FROM {source} QUALIFY row_number() OVER (PARTITION BY l ORDER BY id) = 1)"),
+                2 => format!("(SELECT k, max(id) AS id, max(l) AS l, max(m) AS m, max(t) AS t, max(s) AS s, arg_min(j, id) AS j FROM {source} GROUP BY k)"),
+                _ => source.clone(),
+            }).collect();
+            let from_table = |table: usize, name: &str| format!("{} AS {name}", of_table[table]);
             let key = |random: &mut Random| *random.pick(&["X.k", "X.k", "X.l", "X.m", "X.t", "(X.j->>'k')::BIGINT", "X.j->>'t'", "X.j->'t'", "X.j->'list'", "upper(X.t)"]);
             let on = |key: &str, tables: [usize; 2]| tables.map(|table| key.replace('X', &format!("t{table}"))).join(" = ");
             let mut from = from_table(last, &format!("t{last}"));
@@ -788,7 +843,13 @@ fn uneven_joins() {
                     _ => String::new(),
                 };
                 let kind = *random.pick(&["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "FULL JOIN"]);
-                from += &format!(" {kind} {} ON {}{more}", from_table(table, &format!("t{table}")), on(key(&mut random), [table, other]));
+                let own = from_table(table, &format!("t{table}"));
+                if random.below(8) == 0 && kind != "FULL JOIN" {
+                    // The key is from a subquery that's used as a value, which mustn't have several rows.
+                    from += &format!(" {kind} {own} ON t{table}.k = (SELECT v.k FROM {} WHERE v.id = t{other}.id)", from_table(random.below(count), "v"));
+                    continue;
+                }
+                from += &format!(" {kind} {own} ON {}{more}", on(key(&mut random), [table, other]));
             }
             let mut filter = match random.below(4) {
                 0 => format!(" WHERE t{}.id % 3 = 1", random.below(count)),
@@ -822,10 +883,20 @@ fn uneven_joins() {
             if std::env::var_os("JOINS_PRINT").is_some() {
                 println!("seed {seed}: {sql}");
             }
-            let expected = match enough.query(&sql) {
+            let start = Instant::now();
+            let Some(result) = crate::joins::query_in_time("in memory", &enough, &sql) else {
+                large += 1;
+                continue;
+            };
+            let expected = match result {
                 Err(Error::QueryMemory(_)) => continue,
                 result => sorted(&result.unwrap_or_else(|error| panic!("seed {seed}: {sql}: {error}"))),
             };
+            // Two tables with the same uneven keys can have far too many pairs. With others on disk, that would take a minute.
+            if start.elapsed() > Duration::from_secs(2) {
+                large += 1;
+                continue;
+            }
 
             let block = *random.pick(&[1, 4 << 10, 64 << 10]);
             let from = *random.pick(&[0, 30, 75]);
@@ -849,9 +920,13 @@ fn uneven_joins() {
             let engine: InTime = engine.into();
             let of_size = all.entry(megabytes).or_default();
             of_size[0] += 1;
+            asked += 1;
             // A random order can have far more pairs on the way.
             let result = if is_random { crate::joins::query_in_time("random order", &engine, &sql) } else { Some(engine.query(&sql)) };
-            let Some(result) = result else { continue };
+            let Some(result) = result else {
+                slow.push(format!("seed {seed}: {sql}, {what}"));
+                continue;
+            };
             let result = match result {
                 Err(error) if error.to_string().contains("rows after joining") => continue,
                 Err(Error::QueryMemory(_) | Error::JoinMemory { .. }) => {
@@ -873,7 +948,10 @@ fn uneven_joins() {
             assert!(ours == expected, "seed {seed}: {sql}, {what}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}{}", ours.len(), expected.len(), ours.get(differs), expected.get(differs), note_of(&result));
         }
     }
-    println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}");
+    println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}. {} of {asked} took too long, and {large} more already did in memory", slow.len());
+    // If there are more, something may hang, or got far slower.
+    assert!(large <= 1 + asked / 10, "{large} more than {asked} took too long in memory");
+    assert!(slow.len() <= 1 + asked / 20, "{} of {asked} took too long:\n{}", slow.len(), slow.join("\n"));
 }
 
 /// A few rows with very long texts are sorted by something else, or by these texts. To choose ranges for them on disk, a sample of the rows is copied, which must not have the same texts many times.

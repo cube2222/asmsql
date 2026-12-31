@@ -7,14 +7,31 @@ use crate::{
     program::{Execution, Notes},
     record::{Record, in_ms},
 };
-use compiler::{Command, CopyTo, Known, Program, Statement, grouped};
+use compiler::{CopyTo, Entry, Known, Program, Statement, grouped, with_levels};
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 impl Engine {
     /// Looks for mistakes in a view, such as columns that aren't there, without running anything. `later` are the statements after it. See [`Command::View`].
-    pub(crate) fn check_view(&self, place: String, statement: &Statement, later: &VecDeque<Command>, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
-        let schemas: Vec<_> = self.tables_of_view(statement, later, opened, cancel)?.iter().map(|table| table.schema()).collect();
-        statement.program(&schemas, &Known::default()).map(|_| ()).map_err(|error| Error::View { place, error })
+    pub(crate) fn check_view(&self, place: String, statement: &Statement, later: &VecDeque<Entry>, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
+        let mut check = || {
+            let schemas: Vec<_> = self.tables_of_view(statement, later, opened, cancel)?.iter().map(|table| table.schema()).collect();
+            statement.program(&schemas, &Known::default())?;
+            Ok(())
+        };
+        check().map_err(|error| if let Error::Cancelled = error { error } else { Error::In { place, error: Box::new(error) } })
+    }
+
+    /// The error of a statement that has failed, with where the mistake is if that's in the [`Init`](compiler::Init). See [`Entry`].
+    pub(crate) fn with_place(&self, error: Error, views: Vec<(String, Statement)>, is_first: bool, opened: &mut Opened, cancel: &Cancel) -> Error {
+        if let Error::Cancelled = error {
+            return error;
+        }
+        let mut mistake = |(place, statement): (String, Statement)| with_levels(statement.levels(), || self.check_view(place, &statement, &VecDeque::new(), opened, cancel)).err();
+        match (views.into_iter().find_map(&mut mistake), &self.options.init) {
+            (Some(mistake), _) => mistake,
+            (None, Some(init)) if is_first => Error::In { place: init.name.clone(), error: Box::new(error) },
+            _ => error,
+        }
     }
 
     pub(crate) fn describe(&self, statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {

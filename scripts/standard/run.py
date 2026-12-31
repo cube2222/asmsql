@@ -16,6 +16,8 @@ import argparse, csv, io, math, os, pathlib, re, signal, statistics, subprocess,
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BIN = ROOT / "local/tools/bin"
+# What somebody has in `~/.config/asmsql/init.sql` shouldn't change anything here.
+os.environ["XDG_CONFIG_HOME"] = "/nothing"
 ENGINES = ["asmsql", "duckdb", "datafusion", "clickhouse"]
 BENCHMARKS = ["clickbench", "tpch", "tpcds", "job"]
 UNITS = {"ns": 1e-6, "µs": 1e-3, "ms": 1.0, "s": 1000.0}

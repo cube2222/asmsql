@@ -26,6 +26,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`NaN` in Parquet files from PyArrow](#nan-in-parquet-files-from-pyarrow) | Both | Wrong rows, wrong `max` | Open: [DuckDB](https://github.com/duckdb/duckdb/issues/25521), [DataFusion](https://github.com/apache/datafusion/issues/15812) |
 | [`ASOF RIGHT JOIN` and `ASOF FULL JOIN`](#asof-right-join-loses-rows-or-never-ends) | DuckDB | Rows are missing, or it never ends | [Fixed](https://github.com/duckdb/duckdb/pull/29769), after 2.0.1 |
 | [`LIMIT` with the same grouping twice](#limit-is-ignored-if-there-are-more-groups-than-rows) | DuckDB | Too many rows | None found |
+| [Texts in PostgreSQL with another order](#conditions-and-aggregates-of-texts-go-by-the-order-in-postgresql) | DuckDB | Wrong rows, wrong `max` | None found |
 | [`INTERSECT ALL` and `EXCEPT ALL`](#intersect-all-and-except-all-ignore-how-often-a-row-occurs) | DataFusion | Too many or too few rows | Open: [1](https://github.com/apache/datafusion/issues/12955), [2](https://github.com/apache/datafusion/issues/12956) |
 | [Sums of floats in sliding frames](#sums-of-floats-in-sliding-frames-lose-rows) | DataFusion | Wrong sums | [Related](https://github.com/apache/datafusion/issues/26222), open |
 | [`ROLLUP (1)`](#a-position-in-rollup-isnt-understood) | DataFusion | Wrong value, or an error | None found |
@@ -171,6 +172,25 @@ SELECT x FROM range(3) t(x) GROUP BY GROUPING SETS ((x), (x)) LIMIT 4;  -- 6 row
 - **When:** the same grouping is there twice, also as `GROUP BY x, ROLLUP (x)`, and the limit is higher than the number of rows in the table. It probably thinks that there can't be more groups than rows, so that the limit makes no difference. With `SET disabled_optimizers = 'statistics_propagation'`, it's right.
 - **Found:** 2026-12-28, by the random tests.
 - **Issue:** none found (2026-12-28).
+
+### Conditions and aggregates of texts go by the order in PostgreSQL
+
+PostgreSQL, and then DuckDB with its extension:
+
+```sql
+CREATE TABLE words (w text COLLATE "en-US-x-icu");
+INSERT INTO words VALUES ('apple'), ('Banana'), ('cherry'), ('Zebra');
+```
+
+```sql
+ATTACH 'dbname=...' AS pg (TYPE postgres);
+SELECT max(w), count(*) FILTER (w < 'a') FROM pg.public.words;  -- Zebra and 0, but should be cherry and 2
+```
+
+- **Right:** DuckDB compares texts by their bytes, so all capital letters come first. That's what it returns for the same rows in a table of its own, and with `SET pg_enable_remote_pushdown = false` before `ATTACH`.
+- **When:** the extension hands over the whole query to PostgreSQL, and the collation of the column or the database has another order. That also happens with `WHERE w < 'a'` and `min`. Whether it's handed over depends on the rest of the query: with `approx_count_distinct(w)` next to it, the result is `cherry` and 2.
+- **Found:** 2026-12-31, while we measured what the extension does.
+- **Issue:** none found (2026-12-31). `postgres_fdw` in PostgreSQL has [a similar problem](https://www.postgresql.org/message-id/CACRpqq9Dg0EzcjrzBHzaKJ89OfeGye4Vt7M_oZi8AhLNVB=zaQ@mail.gmail.com) if two servers have different collations.
 
 ### `INTERSECT ALL` and `EXCEPT ALL` ignore how often a row occurs
 

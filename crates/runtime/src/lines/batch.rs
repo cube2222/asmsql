@@ -29,7 +29,7 @@ const ROOM: usize = BATCH + ROWS_PER_STEP;
 
 /// What a query needs of each line.
 pub struct ScanPlan<'a> {
-    pub kernels: &'a TextKernels<'a>,
+    kernels: &'a TextKernels<'a>,
     /// The numbers of the table's columns that it needs.
     pub columns: Vec<usize>,
     fields: Vec<Field>,
@@ -519,7 +519,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
 impl Origin<'_, '_> {
     /// The error for a value that's different from those in the sample.
     fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
-        let LineTable { facts, names, .. } = &*self.scan.table;
+        let LineTable { facts, names, .. } = &self.scan.table;
         let ty = facts.columns[column].ty;
         // Otherwise, it would be the time that's written there, which can be hours away from the right one.
         let loses_zone = matches!(ty, Type::Timestamp | Type::TimestampNs) && parse_value(value, ty.in_zone(Zone::utc())).is_some() && has_zone(value);
@@ -579,7 +579,8 @@ mod tests {
     use crate::{
         Engine, LineFormat, Options, Table,
         limit::unlimited,
-        lines::{OwnOr, State},
+        file_table::{Contents, FileTable},
+        lines::State,
         storage::InMemory,
     };
     use compiler::{LINES_SLACK, Pipelines};
@@ -595,13 +596,13 @@ mod tests {
         for (format, file) in [(LineFormat::Csv { delimiter: None }, csv), (LineFormat::Json, json)] {
             let bytes = [file.as_bytes(), &[0; LINES_SLACK]].concat();
             let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
-            let Table::Lines(table) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
+            let Table::Files(FileTable { contents: Contents::Lines(table), .. }) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
             let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
             let kernels = TextKernels::new(&pipelines.scan.columns, &memory);
             let (pool, failure) = Default::default();
-            let scan = Scan::new(OwnOr::Of(&table), table.pieces(None, 1).0, 0, &pipelines.scan, &kernels, &pool, &failure);
+            let scan = Scan::new(table.clone(), &[true], table.pieces(None, 1).0, 0, &pipelines.scan, &kernels, &pool, &failure);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
             table.format.mark(bytes, &scan.plan.columns, &mut marks);

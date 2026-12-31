@@ -4,6 +4,7 @@
 use crate::{
     Result, Table,
     batch::{Columns, Picked},
+    file_table::{Contents, FileTable},
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, ColumnType, Facts, PLACES_IN_MORSEL, PipelineColumn, ROWS_PER_STEP};
@@ -20,7 +21,7 @@ impl ChosenTable {
     pub fn new(table: Arc<Table>, places: &[&[[u8; 8]]], threads: usize) -> Self {
         let rows = match &*table {
             Table::Memory(table) => ChosenRows::new(places, table.morsels(None, 1).map(|(_, rows)| rows.len()), threads),
-            Table::Parquet(table) => ChosenRows::new(places, table.sizes(), threads),
+            Table::Files(FileTable { contents: Contents::Parquet(table), .. }) => ChosenRows::new(places, table.sizes(), threads),
             _ => unreachable!("only these can be read again fast enough"),
         };
         ChosenTable { table, rows }

@@ -12,12 +12,14 @@ mod broken;
 mod choice;
 mod chosen;
 mod compress;
+mod converted;
 mod copy;
 mod decompress;
 mod each_value;
 mod describe;
 mod extremes;
 mod file_columns;
+mod file_table;
 mod find;
 mod first;
 mod formats;
@@ -72,9 +74,10 @@ pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
 pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
-pub use lines::{LineFormat, LineOptions, LineTable};
+pub use file_table::FileTable;
+pub use lines::{LineFormat, LineOptions};
 pub use memory::{MemoryColumn, MemoryTable};
-pub use parquet::{ParquetTable, SkipOptions, parts::PartOptions};
+pub use parquet::{SkipOptions, parts::PartOptions};
 /// For tests that write files.
 #[doc(hidden)]
 pub use bloom::{add as add_to_bloom_filter, hash as bloom_filter_hash, place as place_in_bloom_filter};
@@ -97,16 +100,18 @@ use bound::Start;
 use broken::catch;
 use chosen::ChosenTable;
 use compiler::{Command, CopyTo, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use converted::Casts;
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
+use file_table::{Contents, NewFiles};
 use find::{File, Opened};
-use formats::{NewTable, TableFiles, TableFormat, TableOpener};
+use formats::{NewTable, TableFormat, TableOpener};
 use futures_util::stream;
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
-use lines::{Failure, LineOpener, OwnOr, Streams};
+use lines::{Failure, LineOpener, Streams};
 use opening::Opening;
-use parquet::{Casts, ParquetFormat, Reading, Skipping, parts::Sharing};
+use parquet::{ParquetFormat, Reading, Skipping, parts::Sharing};
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use record::Record;
@@ -202,8 +207,7 @@ impl From<Error> for extension::Error {
 
 pub enum Table {
     Memory(MemoryTable),
-    Parquet(ParquetTable),
-    Lines(LineTable),
+    Files(FileTable),
     /// Only in queries.
     #[doc(hidden)]
     Union(UnionTable),
@@ -223,9 +227,9 @@ impl From<MemoryTable> for Table {
     }
 }
 
-impl From<ParquetTable> for Table {
-    fn from(table: ParquetTable) -> Self {
-        Table::Parquet(table)
+impl From<FileTable> for Table {
+    fn from(table: FileTable) -> Self {
+        Table::Files(table)
     }
 }
 
@@ -241,18 +245,11 @@ impl From<UnnestTable> for Table {
     }
 }
 
-impl From<LineTable> for Table {
-    fn from(table: LineTable) -> Self {
-        Table::Lines(table)
-    }
-}
-
 impl Table {
     pub fn schema(&self) -> Schema {
         match self {
             Table::Memory(table) => table.schema(),
-            Table::Parquet(table) => table.schema(),
-            Table::Lines(table) => table.schema(),
+            Table::Files(table) => table.schema(),
             Table::Growing(table) => table.schema(),
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }
@@ -261,8 +258,7 @@ impl Table {
     fn facts(&self) -> Facts {
         match self {
             Table::Memory(table) => table.facts(),
-            Table::Parquet(table) => table.facts(),
-            Table::Lines(table) => table.facts(),
+            Table::Files(table) => table.facts(),
             Table::Union(table) => table.facts(),
             Table::Unnest(table) => table.facts(),
             Table::Chosen(table) => table.facts(),
@@ -271,52 +267,18 @@ impl Table {
         }
     }
 
-    /// The names of its files.
-    fn names_of_files(&self) -> Vec<String> {
-        match self {
-            Table::Parquet(table) => table.files().map(|file| file.name()).collect(),
-            Table::Lines(table) => table.files().map(|file| file.name()).collect(),
-            _ => vec![],
-        }
-    }
-
-    fn count_files(&self) -> usize {
-        match self {
-            Table::Parquet(table) => table.files().count(),
-            Table::Lines(table) => table.files().count(),
-            _ => 0,
-        }
-    }
-
-    fn folders(&self) -> Folders {
-        match self {
-            Table::Parquet(table) => table.folders(),
-            Table::Lines(table) => table.folders(),
-            _ => Folders::default(),
-        }
+    /// For those that are nothing else.
+    fn as_files(&self) -> &FileTable {
+        let Table::Files(table) = self else { unreachable!("it's made of files") };
+        table
     }
 
     /// See [`Storage::held`].
     fn held(&self) -> usize {
         match self {
-            Table::Parquet(table) => table.files().map(|file| file.held()).sum(),
-            Table::Lines(table) => table.files().map(|file| file.held()).sum(),
+            Table::Files(table) => table.held(),
             Table::Growing(table) => table.first().held(),
             _ => 0,
-        }
-    }
-
-    /// The names of its columns, but not of those where only other files can say what they are.
-    fn certain_names(&self) -> Vec<String> {
-        if let Table::Lines(table) = self { table.certain_names() } else { self.schema().stored_names() }
-    }
-
-    /// The same files, if the columns of their folders have other types.
-    fn with_folders(&self, folders: &Folders) -> Table {
-        match self {
-            Table::Parquet(table) => table.with_folders(folders.clone()).into(),
-            Table::Lines(table) => table.with_files(table.line_files().cloned().collect(), Some(folders.clone())).into(),
-            _ => unreachable!("only files are in folders"),
         }
     }
 
@@ -324,8 +286,7 @@ impl Table {
     fn is_for_one_thread(&self, scan: &Scan) -> bool {
         match self {
             Table::Memory(table) => table.morsels(None, scan.per_row).nth(1).is_none(),
-            Table::Parquet(table) => table.morsels(scan, None).len() <= 1,
-            Table::Lines(table) => table.has_one_piece(scan),
+            Table::Files(table) => table.is_for_one_thread(scan),
             // Its tables come one after the other.
             Table::Union(table) => table.is_for_one_thread(scan),
             Table::Unnest(table) => table.below().is_for_one_thread(&table.scan_below(scan).scan),
@@ -338,7 +299,7 @@ impl Table {
     /// About how many rows a scan reads after skipping what it can.
     fn needed_rows(&self, scan: &Scan) -> usize {
         match self {
-            Table::Parquet(table) => table.needed_rows(scan),
+            Table::Files(table) => table.needed_rows(scan),
             Table::Union(table) => table.needed_rows(scan),
             Table::Unnest(table) => table.below().needed_rows(&table.scan_below(scan).scan),
             Table::Progression(table) => table.needed_rows(scan),
@@ -349,7 +310,7 @@ impl Table {
     /// For tables that [`Part::Sample`] isn't for: one with some of their rows.
     async fn small_enough(&self) -> Result<Option<Table>> {
         Ok(match self {
-            Table::Lines(table) => Some(table.sample().await?.into()),
+            Table::Files(table) => table.sample().await?.map(Table::Files),
             Table::Union(table) => table.small_enough().await?.map(Table::Union),
             Table::Unnest(table) => table.below().small_enough().await?.map(|below| Table::Unnest(table.with_below(below))),
             _ => None,
@@ -360,8 +321,7 @@ impl Table {
     fn is_remote(&self) -> bool {
         match self {
             Table::Memory(_) | Table::Progression(_) => false,
-            Table::Parquet(table) => table.is_remote(),
-            Table::Lines(table) => table.is_remote(),
+            Table::Files(table) => table.is_remote(),
             Table::Union(table) => table.is_remote(),
             Table::Unnest(table) => table.below().is_remote(),
             Table::Chosen(table) => table.table.is_remote(),
@@ -385,7 +345,7 @@ enum Morsel {
 enum Part {
     /// All that it needs.
     All,
-    /// A few of these, from many places. Not for files with lines, see [`LineTable::sample`].
+    /// A few of these, from many places. Not for files with lines, see [`FileTable::sample`].
     Sample,
 }
 
@@ -541,7 +501,7 @@ impl Engine {
             let files = opening.open_all(files, self.options.threads).await?;
             // The columns from folders, unless the names of the files say which ones there are.
             let folders = (!self.options.folders).then(Folders::default);
-            opener.table(TableFiles { files, in_memory: self.memory_for_files() - opening.left(), folders, like: None }).await
+            FileTable::open(&opener, NewFiles { files, in_memory: self.memory_for_files() - opening.left(), folders }, None).await.map(Table::Files)
         })
     }
 
@@ -689,8 +649,12 @@ impl Engine {
 
     fn filtering(&self, table: &Table) -> Filtering {
         // Finding and converting fields is so expensive that everything else hardly matters.
-        let is_lines = matches!(table, Table::Lines(_)) || matches!(table, Table::Growing(table) if matches!(table.first(), Table::Lines(_)));
-        let is_expensive = is_lines && self.options.filtering == Filtering::Adaptive;
+        let is_text = match table {
+            Table::Files(table) => table.contents.is_text(),
+            Table::Growing(table) => table.first().contents.is_text(),
+            _ => false,
+        };
+        let is_expensive = is_text && self.options.filtering == Filtering::Adaptive;
         if is_expensive { Filtering::First } else { self.options.filtering }
     }
 
@@ -808,12 +772,14 @@ impl Engine {
                 threads = if part == Part::Sample { 1 } else { threads.min(sender.len().max(1)) };
                 drop(sender);
             }
-            Table::Parquet(table) => {
-                let (mut morsels, pool) = (table.morsels(scan, chosen), self.read_buffers.clone());
+            Table::Files(files @ FileTable { contents: Contents::Parquet(table), .. }) => {
+                // Nobody knows where the first of the chosen rows are.
+                let (known, enough) = (files.known().expect("row groups are its pieces"), scan.enough.filter(|_| chosen.is_none()));
+                let (mut morsels, pool) = (table.morsels(scan, known.needed(scan, enough), chosen), self.read_buffers.clone());
                 if part == Part::Sample {
                     table.sample(scan, &mut morsels);
                 }
-                let best = scan.best_first.as_ref().map(|best| table.best_first(&mut morsels, best));
+                let best = scan.best_first.as_ref().map(|best| table.best_first(known, &mut morsels, best));
                 let is_certain = !scan.is_filtered && chosen.is_none() && scan.best_first.as_ref().is_some_and(|best| !best.are_groups);
                 if let Some(bounds) = best.clone().filter(|_| is_certain) {
                     bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
@@ -825,7 +791,7 @@ impl Engine {
                 threads = most.min(morsels.len().max(1));
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 // The network should be busy right away.
-                let most = if table.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };
+                let most = if files.is_remote() { self.options.memory } else { START_MEMORY.max(first(2 * self.options.threads)) };
                 let start = match &best {
                     // At least the ones that can be this good are read in any case.
                     Some(bounds) => {
@@ -836,7 +802,7 @@ impl Engine {
                     None if scan.can_end_early => first(self.options.threads).min(START_MEMORY),
                     None => most,
                 };
-                let budget = Budget::new(start, self.options.memory - table.in_memory());
+                let budget = Budget::new(start, self.options.memory - files.in_memory);
                 counted = best.map(|_| (budget.clone(), morsels.len()));
                 // A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
                 skipping = Skipping::new(table, scan, part == Part::Sample || chosen.is_some(), self.options.skip);
@@ -844,18 +810,18 @@ impl Engine {
                 let fetch = schedule::fetch_all(morsels, |morsel, data| Morsel::Parquet(morsel, Arc::new(data)), sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
-            Table::Lines(table) => {
-                let (pieces, in_order) = table.pieces(*enough, threads);
+            Table::Files(files @ FileTable { contents: Contents::Lines(table), .. }) => {
+                let (needed, (pieces, in_order)) = (&files.needed_files(scan), table.pieces(*enough, threads));
                 if part == Part::All {
-                    stop.note(|| table.reading(scan));
+                    stop.note(|| table.reading(needed));
                 }
                 threads = fitting(threads, table.usual_memory(columns, pieces));
-                lines.get_or_init(|| lines::Scan::new(OwnOr::Of(table), pieces, 0, scan, kernels, &self.read_buffers, &failure));
-                let morsels = table.morsels(scan, pieces, 0);
-                let streamed = table.streams(scan, pieces);
+                lines.get_or_init(|| lines::Scan::new(table.clone(), needed, pieces, 0, scan, kernels, &self.read_buffers, &failure));
+                let morsels = table.morsels(needed, pieces, 0);
+                let streamed = table.streams(needed, pieces);
                 // Those that are decompressed need room for what comes out of them.
                 let for_streams = if streamed.is_empty() { 0 } else { pieces.size + 2 * pieces.chunk };
-                let first = |count: usize| table.morsels(scan, pieces, 0).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams);
+                let first = |count: usize| table.morsels(needed, pieces, 0).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams);
                 let most = self.options.memory - table.in_memory().min(self.options.memory / 2);
                 let budget = match () {
                     // There's only room for one at a time.
@@ -866,11 +832,11 @@ impl Engine {
                     // If the lines are longer than in the sample, it goes on after these.
                     () if let Some(rows) = *enough => Budget::new(table.usual_size(rows).saturating_add(first(1)), most),
                     () if scan.can_end_early => Budget::new(first(threads), most),
-                    () if table.is_remote() => Budget::new(most, most),
+                    () if files.is_remote() => Budget::new(most, most),
                     () => Budget::new(START_MEMORY.max(first(2 * threads)), most),
                 };
                 if !streamed.is_empty() {
-                    let ahead = if in_order { 0 } else if table.is_remote() { 8 } else { 2 };
+                    let ahead = if in_order { 0 } else if files.is_remote() { 8 } else { 2 };
                     streams = Some((streamed, lines::Progress::default(), ahead, budget.clone()));
                     of_streams = Some(sender.clone());
                 }
@@ -889,15 +855,15 @@ impl Engine {
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel, helpers: &Helpers, give: &dyn Fn(Morsel)| match (table, morsel) {
             (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, kernels, sink, stop),
             (Table::Progression(table), Morsel::Progression(number, rows)) => table.run((number, rows), kernels, sink, stop),
-            (Table::Parquet(table), Morsel::Parquet(morsel, data)) => {
+            (Table::Files(files @ FileTable { contents: Contents::Parquet(table), .. }), Morsel::Parquet(morsel, data)) => {
                 let give = |morsel| give(Morsel::Parquet(morsel, data.clone()));
                 let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given: &given };
-                let reading = Reading { chosen, skipping: &skipping, columns: kernels, casts, stop };
-                table.run(morsel, &data, &reading, &mut buffers.parquet, memory, sink, &sharing)
+                let reading = Reading { chosen, skipping: &skipping, columns: kernels, stop };
+                files.read(morsel.file, kernels, casts, sink, |columns, sink| table.run(morsel, &data, &reading, columns, &mut buffers.parquet, memory, sink, &sharing))
             }
-            (Table::Lines(_), Morsel::Lines(morsel, data)) => {
+            (Table::Files(files), Morsel::Lines(morsel, data)) => {
                 let lines = lines.get().expect("the scan has started");
-                lines.run(morsel, data, &mut buffers.lines, memory, sink, stop)
+                files.read(morsel.file, kernels, casts, sink, |_, sink| lines.run(morsel, data, &mut buffers.lines, memory, sink, stop))
             }
             _ => unreachable!("morsels belong to their table"),
         };

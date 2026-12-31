@@ -1,8 +1,8 @@
 //! What the engine needs to know about file formats, and which ones there are.
 
 use crate::{
-    Engine, Options, Result, Table, decompress,
-    file_columns::Folders,
+    Engine, Options, Result, decompress,
+    file_table::Contents,
     lines::{CsvFormat, JsonFormat},
     parquet::ParquetFormat,
     storage::BoxFuture,
@@ -49,18 +49,8 @@ pub trait TableOpener: Opener {
     /// Whether an open file says what its columns are, because opening it has read that. If not, opening it takes no time, but making a table needs a sample of some files.
     fn knows_columns(&self) -> bool;
 
-    fn table(self: Arc<Self>, files: TableFiles) -> BoxFuture<Result<Table>>;
-}
-
-/// Files that become a table, with their rows in this order. There's at least one.
-pub struct TableFiles {
-    pub files: Vec<OpenFile>,
-    /// How much memory these take, because they were read as a whole.
-    pub in_memory: usize,
-    /// The columns that come from their names. Without them, that's up to the names.
-    pub folders: Option<Folders>,
-    /// A table of some of these files that says what the columns are.
-    pub like: Option<Arc<Table>>,
+    /// Of files with their rows in this order. There's at least one. `like` is what this format has made of some of them, and says what the columns are, if that matters.
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Contents>) -> BoxFuture<Result<Contents>>;
 }
 
 impl Engine {

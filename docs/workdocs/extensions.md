@@ -72,6 +72,9 @@ trait Reader {
 - **There's one call for each piece and column.** Asking for many pieces of a column at once was at most a sixth faster, and planning a scan over 10,000 row groups with three conditions only takes 0.2 ms longer than without the interface (measured on 2026-12-30, with 1,000 to 100,000 row groups).
 - **What's known about whole columns** is a part of `schema`. `Facts::of_pieces` puts it together from the statistics, so that a format can't forget nulls that nobody has counted, or a `NaN`. Parquet has a faster way for its own footers, and a test compares the two.
 - **`Reader`** is what the designs for PostgreSQL and Vortex call `TableScan`.
+- **A format only knows about what's in its files.** `filename`, folders such as `year=2024`, the numbers of rows, and casts for files with other types are added by the engine (`runtime/src/file_table.rs`). So a reader is only asked for columns that a file has, with the types that they have there. It gets the row groups or files that are needed, and doesn't look at the names.
+- **For the numbers of rows, a reader says where they are in their file:** the number of the row, or where its line starts. Any number below 2^40 works, as long as no other row of the file has it. The engine adds the number of the file.
+- **A reader says which file it goes on with.** Usually that's the one of its part. But a thread that reads CSV or JSON can also take over a part of another file that had to wait for the ones before it.
 - **Estimates have a type of their own:** about how many rows, different values and nulls there are, and about what the smallest and largest value is. PostgreSQL only has these. If they came through `statistics`, somebody could leave out rows because of them by mistake. With another type, that can't even be compiled. For files, they're calculated from `statistics` by default.
 - **`Wanted`** has the columns, the pieces, and conditions, limits and orders. For files, these are only hints, because the engine checks every row again.
 - **`Scan`** has a stream of parts and a `Reader`. The engine only asks for the next part if not too many are waiting. Each one says what has to be fetched for it, or has its data already. The scan also says how far to read ahead, and how much memory a thread needs.
@@ -174,7 +177,7 @@ The whole design is in [reading Vortex files](vortex.md).
 
 ## What's in the way today
 
-- **`Table` is an enum** that 20 files know about. Most of them ask the same few questions.
+- **`Table` is an enum** that 20 files know about. Most of them ask the same few questions. Since step 3.2, all formats are a single kind there, `Files`, and only `Contents` in `file_table.rs` has one for each.
 - **The engine starts each kind of scan itself:** `scan_one` in `lib.rs` has 100 lines about how Parquet and lines are fetched. That moves to their `parts`.
 - **Starting with a few of many files** opens Parquet and lines in different ways (`growing.rs`). With `parts` as a stream, a table can just get more of them. This is the hardest part.
 - **`find.rs` mixes where bytes come from and what they are.** These have to be separate.

@@ -20,7 +20,7 @@ use super::{
 use crate::{
     Result, Type,
     kernels::{compile, lines, nulls},
-    parquet::ADVICE,
+    converted::ADVICE,
 };
 use backend::Kernel;
 use compiler::{

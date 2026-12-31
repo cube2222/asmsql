@@ -16,7 +16,7 @@ use crate::{
 use backend::Kernel;
 use compiler::{
     Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
-    TextWork, WorkSize, run_rows, run_text,
+    TextWork, Type, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
 };
 use std::{
@@ -96,6 +96,11 @@ pub fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
         }
     }
     stored
+}
+
+/// Whether a column has 128 bits, given what a scan needs of it. The planner decides that, and then functions can also take the place of the column.
+pub fn is_large<'c>(ty: Type, mut outputs: impl Iterator<Item = &'c PipelineColumn>) -> bool {
+    ty.can_be_large() && outputs.any(|output| output.ty == ColumnType::Text || output.function.is_some())
 }
 
 /// The functions of text that a query needs. Each one is only generated once. New strings count towards the memory of the query.

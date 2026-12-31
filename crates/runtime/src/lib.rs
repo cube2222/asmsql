@@ -474,6 +474,12 @@ impl Engine {
         Engine { formats: formats::all(&options, &background), options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
+    /// Adds a file format, such as one from another crate. If there's one with the same name already, this one takes its place. It also comes first if a file doesn't say by its name what it is.
+    pub fn with_format(mut self, format: impl FileFormat + 'static) -> Self {
+        self.formats.insert(0, Arc::new(format));
+        self
+    }
+
     /// As in other engines, it makes no difference how the letters of its name are written.
     pub fn add(&mut self, name: impl Into<String>, table: impl Into<Table>) {
         self.tables.insert(name.into().to_lowercase(), Arc::new(table.into()));

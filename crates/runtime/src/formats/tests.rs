@@ -2,12 +2,11 @@
 
 use super::tiny::Tiny;
 use crate::{Engine, Options};
+use extension::{FileFormat, GivenOption, Names, NewTable, Opener, WrongOption};
 use std::{fmt::Write, fs, path::PathBuf, sync::Arc};
 
 fn engine(threads: usize) -> Engine {
-    let mut engine = Engine::new(Options { threads, ..Options::default() });
-    engine.formats.insert(0, Arc::new(Tiny));
-    engine
+    Engine::new(Options { threads, ..Options::default() }).with_format(Tiny)
 }
 
 fn folder(name: &str) -> PathBuf {
@@ -118,5 +117,52 @@ fn broken_files() {
         fs::write(folder.join(format!("{name}.tiny")), [names.as_bytes(), &row].concat()).unwrap();
     }
     assert_eq!(error(format!("{}/*.tiny", folder.display())), format!("{0}/2.tiny has other columns than {0}/1.tiny", folder.display()));
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// It says that all files are its own, also those of the other formats. But the ending of a file counts more than what it starts with.
+struct Greedy(&'static Names);
+
+impl FileFormat for Greedy {
+    fn names(&self) -> &'static Names {
+        self.0
+    }
+
+    fn recognizes(&self, _: &[u8]) -> bool {
+        true
+    }
+
+    fn check(&self, _: &[GivenOption]) -> Result<(), WrongOption> {
+        Ok(())
+    }
+
+    fn opener(&self, table: &NewTable) -> Arc<dyn Opener> {
+        Tiny.opener(table)
+    }
+}
+
+#[test]
+fn which_format_a_file_gets() {
+    const NAMES: Names = Names { name: "greedy", endings: &["greedy"], can_be_compressed: false, functions: &["read_greedy"], options: &[] };
+    let folder = folder("names");
+    let write = |name: &str, bytes: &[u8]| {
+        fs::write(folder.join(name), bytes).unwrap();
+        format!("SELECT * FROM '{}'", folder.join(name).display())
+    };
+    let tiny = [b"a\n", &5_i64.to_le_bytes()[..]].concat();
+    let new = || Engine::new(Options::default());
+    let five = [[Some("5".to_string())]];
+    let (csv, by_ending) = (write("x.csv", b"b\n7\n"), write("x.greedy", &tiny));
+    write("x.other", &tiny);
+    let engine = new().with_format(Greedy(&NAMES));
+    assert_eq!(rows_of(&engine, &csv), [[Some("7".to_string())]]);
+    assert_eq!(rows_of(&engine, &by_ending), five);
+    assert_eq!(rows_of(&engine, &format!("SELECT * FROM read_greedy('{}')", folder.join("x.other").display())), five);
+    // Pipes and files from the web can come without an ending.
+    assert_eq!((engine.recognize(b"PAR1"), new().recognize(b"PAR1"), new().recognize(b"a,b\n")), (Some("greedy"), Some("parquet"), Some("csv")));
+    // The last one with a name counts, also if it's one of ours.
+    let names = Box::leak(Box::new(Names { name: "csv", endings: &["csv"], functions: &["read_csv"], ..NAMES }));
+    assert_eq!(rows_of(&new().with_format(Greedy(names)), &write("y.csv", &tiny)), five);
+    assert_eq!(rows_of(&new(), &csv), [[Some("7".to_string())]]);
     fs::remove_dir_all(folder).unwrap();
 }

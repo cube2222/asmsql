@@ -123,7 +123,7 @@ struct ReadWith<'s> {
 **What somebody has to do to connect a format:**
 
 1. Implement `FileFormat`, `Opener`, `Table` and `Reader`, in this order. The tiny format has all of them, with comments.
-2. Add it to the list in `all` in `runtime/src/formats.rs`. That's the only place in the engine that names it.
+2. Give it to the engine with `Engine::new(options).with_format(MyFormat)`. So the engine doesn't have to know its crate. Our own formats are still in a list in `runtime/src/formats.rs`, and will be added in the same way.
 3. Compare queries over it with the same rows in CSV, as in `runtime/src/formats/tests.rs`. After that, add what saves work, one function at a time: `Table::pieces` usually helps most.
 
 A source without files, such as PostgreSQL, can't be connected yet. It'll have the same `Table` and `Reader`, and only needs something else in place of `FileFormat` and `Opener`.

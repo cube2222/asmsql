@@ -9,6 +9,7 @@ ALONE=1 scripts/heavy.sh scripts/test.sh                           # the whole s
 scripts/heavy.sh cargo test --workspace --test queries -- joins::  # some tests
 BY_HAND=lists cargo test --workspace --test queries -- by_hand     # one file of the end-to-end suite. All of them take 30 s
 scripts/compare/compare.py main                                    # our speed against an earlier version, in turns
+scripts/quick_check.py <before> <after>                            # whether a change makes any of 21 common queries slower, half a minute on one core
 ALONE=1 scripts/heavy.sh cargo bench -p cli -- tpch                # queries with "tpch" in their name, against the others
 ALONE=1 scripts/heavy.sh cargo bench -p cli -- all                 # all queries, about 15 minutes
 scripts/semantics/compare.py                                       # small queries in PostgreSQL, DuckDB, DataFusion and ours
@@ -38,6 +39,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 
 ## Measuring
 
+- **Run `scripts/quick_check.py` before you hand in a change to what every batch goes through,** also if it's a fix. It takes two programs from `cargo build --release -p cli --bin asmsql`: one from before the change, and one with it. A copy of row numbers with `extend(rows.into_iter().flatten())` in place of `extend_from_slice` once made TPC-H Q1 80% slower, because such an iterator goes through them one by one.
 - Only compare versions in turns, never with numbers from another time. Below about 3%, `compare.py` can't show a difference.
 - Two builds of the same code can differ by up to 12% in CPU time for queries that spend their time on the footers of Parquet files, and they do so in every run. So compare with a second build before looking for a reason in the change. Even the same program can be 3% slower in every run than a copy of it that `cp` made, so copy both before comparing them.
 - **Queries over many small files** depend on which thread gets which file. The best of 100 runs still differed by up to 4% between two measurements of the same programs. Pinned to a single core, such as with `taskset -c 5`, the medians of 60 runs of four versions were within 0.5%.

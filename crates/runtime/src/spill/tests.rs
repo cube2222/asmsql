@@ -224,7 +224,11 @@ fn errors() {
         let spill = Spill::new(&place, UseZstd::Always, io.handle(), &memory, &cancel);
         // It can take some more blocks until somebody knows about a failed write.
         let blocks: Result<Vec<Block>> = (0..200).map(|i| write(&spill, &memory, i * 100, 100)).collect();
-        blocks.and_then(|blocks| blocks.into_iter().try_for_each(|block| spill.read(block, TEXTS).map(drop))).unwrap_err().to_string()
+        let message = blocks.and_then(|blocks| blocks.into_iter().try_for_each(|block| spill.read(block, TEXTS).map(drop))).unwrap_err().to_string();
+        // Whoever has too little memory meanwhile can tell that this is the reason.
+        drop(spill);
+        assert_eq!(memory.take_disk_error().expect("the disk had a problem").to_string(), message);
+        message
     };
     assert_eq!(message(Problem::Full(100_000)), "spilling to a fake: No space left on device (os error 28)");
     assert_eq!(message(Problem::Unreadable), "spilling to a fake: Input/output error (os error 5)");

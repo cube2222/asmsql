@@ -101,10 +101,10 @@ impl Disk for FakeDisk {
 
     fn read(&self, at: u64, bytes: &mut [u8]) -> io::Result<()> {
         self.count();
+        self.read.fetch_add(bytes.len(), Relaxed);
         if self.problem == Problem::Unreadable {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        self.read.fetch_add(bytes.len(), Relaxed);
         bytes.copy_from_slice(&self.blocks.lock().unwrap()[&at]);
         if self.problem == Problem::Broken {
             bytes[bytes.len() / 3] ^= 1;
@@ -269,13 +269,25 @@ fn disks_with_problems() {
         (Problem::Unreadable, "spilling to a fake: Input/output error (os error 5)"),
         (Problem::Broken, "spilling to a fake: the disk returned something else than what was written"),
     ] {
-        for sql in ["SELECT count(*) FROM (SELECT t, count(*) FROM t GROUP BY t)", "SELECT v, t FROM t ORDER BY t LIMIT 10 OFFSET 1400000"] {
+        let [groups, sorted] = ["SELECT count(*) FROM (SELECT t, count(*) FROM t GROUP BY t)", "SELECT v, t FROM t ORDER BY t LIMIT 10 OFFSET 1400000"];
+        for sql in [groups, sorted] {
             let fake = Arc::new(Fake { problem, ..Default::default() });
             let engine = engine_with(32, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table);
             let error = engine.query(sql).err().unwrap();
             assert_eq!(error.to_string(), message, "{sql}");
             fake.is_closed_soon(&format!("{problem:?}: {sql}"));
         }
+        // With so little memory, another thread often runs out of it while one can't read something. Then the disk is still the reason, unless nothing was read before.
+        let mut had_problems = 0;
+        for _ in 0..if matches!(problem, Problem::Full(_)) { 0 } else { 12 } {
+            let fake = Arc::new(Fake { problem, ..Default::default() });
+            let engine = engine_with(16, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table);
+            let error = engine.query(groups).err().unwrap();
+            let has_read = fake.read.load(Relaxed) > 0;
+            assert_eq!(error.to_string(), if has_read { message } else { "the query needs more than the limit of 16 MB of memory" });
+            had_problems += has_read as usize;
+        }
+        assert!(matches!(problem, Problem::Full(_)) || had_problems > 0, "all of them ran out of memory first");
     }
     // A slow one takes longer, but it works, and it can be cancelled.
     let slow = |milliseconds: u64| {

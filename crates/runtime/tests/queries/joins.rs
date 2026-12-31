@@ -831,7 +831,7 @@ impl Asked {
 }
 
 /// Some orders go through far more rows than the usual one. `None` if that takes too long.
-fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Result<runtime::QueryResult>> {
+pub fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Result<runtime::QueryResult>> {
     if name == "default" {
         return Some(engine.query(sql));
     }
@@ -1842,7 +1842,9 @@ fn special_joins() {
     let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
     let queries: Vec<String> = queries.map(String::from).into();
     let expected = expected(&setup, &queries);
-    for (name, mut engine) in joining_engines(1) {
+    // What's on disk depends on the order most of all.
+    let on_disk = (2..60).flat_map(|seed| joining_engines(seed).into_iter().filter(|(name, _)| name.starts_with("on disk, ")).map(move |(name, engine)| (format!("{name}, seed {seed}"), engine)));
+    for (name, mut engine) in joining_engines(1).into_iter().chain(on_disk) {
         tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
         for (sql, expected) in queries.iter().zip(&expected) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);

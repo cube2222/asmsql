@@ -19,7 +19,9 @@ pub fn random_rule(seed: u64) -> JoinRule {
         let stages = if changes { random_stages(joins, finished, &mut Choices(hash(&(seed, finished.len())))) } else { None };
         // It always finds the same ones from the start on, so these go on with what's finished.
         let from_start = || random_stages(joins, &[], &mut Choices(hash(&seed))).filter(|stages| finished.iter().zip(stages).all(|(finished, stage)| finished.stage == *stage));
-        let stages = stages.or_else(|| Some(from_start()?.split_off(finished.len()))).unwrap_or_else(|| joins.smallest_first(finished, None, estimates));
+        // Since then, some tables may have gone to disk, which not all orders can go on with.
+        let is_valid = |stages: &Vec<Stage>| joins.is_valid(finished, stages);
+        let stages = stages.or_else(|| Some(from_start()?.split_off(finished.len())).filter(is_valid)).unwrap_or_else(|| joins.smallest_first(finished, None, estimates));
         // To find out in which order a query fails.
         if std::env::var_os("JOIN_STAGES").is_some() {
             println!("after {} stages: {stages:?}", finished.len());

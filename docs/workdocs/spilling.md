@@ -7,7 +7,7 @@ Designed on 2026-12-29.
 | 1. Groups | Built, see [below](#step-1-groups-built). [How it works](../architecture/grouping-and-sorting.md#groups-on-disk) is in the architecture |
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
-| 4. Joins | Inner and left joins, `EXISTS`, `NOT EXISTS` and `IN` are built, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
+| 4. Joins | Inner, left and full joins, `EXISTS`, `NOT EXISTS` and `IN` are built, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
 | 5. Results between parts | Not started, see [below](#results-between-parts) |
 | 6. Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
 
@@ -213,10 +213,9 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 ## Step 4: joins
 
-**Inner and left joins, `EXISTS`, `NOT EXISTS` and `IN` are built,** if there's an equality, with any number of tables on disk. Still missing are:
+**Inner, left and full joins, `EXISTS`, `NOT EXISTS` and `IN` are built,** if there's an equality, with any number of tables on disk. Still missing are:
 
-- full joins, `ASOF`, periods and tables that are sorted for an inequality, if there's an equality as well,
-- left joins with a condition about both sides, apart from the equality, if the right side is on disk,
+- `ASOF`, periods and tables that are sorted for an inequality, if there's an equality as well,
 - keys with too many rows, and inner joins without an equality.
 
 **Large joins with less and less memory** (TPC-H at scale factor 5, 8 threads, 2026-12-31). Each number is the time in ms, and after it how many MB were written. The better one of two runs, while other jobs ran, with the folder in memory.
@@ -295,13 +294,82 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 **What can't go to disk:** other joins without an equality, totals over ranges without pairs, recursions, and queries where the order of the last table matters, such as `string_agg` without `ORDER BY`. The error says which table has to fit.
 
 <a id="results-between-parts"></a>
-## Step 5: results between parts
+## Step 5: results between parts (a design from 2026-12-31, nothing is built)
 
-A result that another part reads, such as a subquery with groups or a `WITH` that's used twice, goes to disk in blocks, and is read as a table again. Today, it's even in memory twice for a moment: as rows, and as the columns that are made from them. That's needed for as many queries as the joins.
+A result that another part reads, such as a subquery with groups or a `WITH`, has to fit into memory today, even twice for a moment.
+
+### What happens today
+
+1. Each thread collects rows, with 8 bytes for each number and 16 for each text.
+2. Once the part is done, all threads turn the rows into columns, which are often half as large or less. (`MemoryTable::add_rows`)
+3. Only then the rows are gone. So at that moment, both are there.
+
+**What that means for the queries of TPC-DS that fail with 100 MB,** at scale factor 5:
+
+| | Its largest results | Read how often |
+|---|---|---|
+| Q97 | 2.7M and 1.4M rows with two numbers. As rows, that's at least 43 and 23 MB, and as columns 22 and 11 | once |
+| Q78 | 2.4M, 1.3M and 0.7M rows with groups and sums | once |
+| Q51 | 2.3M and 0.7M rows. Its window functions also need all rows at once, which is [step 6](#what-step-3-leaves-open) | once |
+| Q87 | 1.4M and 0.7M rows with names, for `EXCEPT` | once, and smaller ones twice |
+| Q75 | 0.5M, 0.3M and 0.1M rows with seven columns | once |
+| Q14 | lists of items, for a `WITH` | twice |
+
+### The idea: threads make the columns themselves
+
+**As soon as a thread has a chunk full of rows, it turns them into columns, and uses the same memory for its next rows.** They're still in the cache then. So there's never more than one chunk of rows for each thread. That's for everybody, with or without `--spill`.
+
+- **There's a place for that already:** `COPY` gets rows while a part runs, as a `Target`. A stored result becomes a second one of these. It also takes care of the order, because each piece says which part of the table it's from.
+- **Small results stay as they are.** If a thread never fills a chunk, its rows become columns at the end, as today.
+- **Chunks have different lengths then,** because each thread has its own. Today, all but the last one have 128K rows, and the number of a row says in which chunk it is. That needs a list of where each chunk starts.
+
+**If too much memory is in use, a full chunk goes to disk,** with a block for each column. So whoever reads the table only reads the columns that it needs. Blocks are the same as everywhere else, with their own texts.
+
+**What the planner knows stays the same:** how many rows there are, the smallest and largest value of each column, and whether it has nulls. That's collected while the columns are made. Each chunk keeps its own values as well, so a filter can leave out whole chunks, like row groups in a file. Nobody knows how many different values there are, and that's no different today.
+
+**If a result is only read once more, its chunks can be gone as soon as they were read,** in memory and on disk. Today, that's only before the next part starts. (`Planner::is_needed`) It isn't possible if the part that reads it may run again in another way, for example because it needed too much memory.
+
+### Is that the same as passing results on without storing them?
+
+No, but both start in the same place. [That plan](stored-results.md) would add a third target, which gives the rows straight to whoever reads them. Then nothing is known about them before the next part is planned, so it can't replace a table everywhere. I'd build the table first. It helps all of the queries above, and doesn't change any plan.
+
+### What stays in memory
+
+- **What a recursion passes on,** and all of its rows so far. They get new rows at the end after each round, and are read by row numbers.
+- **Constants,** and results that only have a few rows.
+
+### Steps, each a commit of its own
+
+1. **Chunks of different lengths** in tables in memory. Nothing else changes.
+2. **Threads make the columns.** It's measured without `--spill`. In an [old measurement](stored-results.md#what-the-second-copy-costs), the second copy took 16 to 48% of the time for 8.5M groups, and about 1% for up to 100,000. Part of that was getting memory on a single thread, which is fixed, so I expect less now. If anything gets slower, it stops here until we know why.
+3. **Chunks on disk,** and only the columns that are needed are read.
+4. **Chunks are gone once they were read** for the last time.
+
+**Tests:** `uneven_joins` gets a `WITH` that's used once or twice, `UNION ALL`, `INTERSECT` and `EXCEPT`, and groups whose result is joined. The end-to-end suite runs with everything on disk already.
+
+**A small query to measure with:** a `FULL JOIN` with many pairs, and a `NOT EXISTS` above it that runs as a part of its own. It needs over 6,000 MB, although its files only have 29. Its large result is only read once, so it also shows whether passing results on without storing them would be better. `t0` has 100,000 rows and `t1` 150,000, and 30% of their keys are one of 40 numbers.
+
+```sql
+SELECT count(*), sum(t1.id), min(t0.s), max(t1.t) FROM t1 FULL JOIN t0 ON t0.k = t1.k
+WHERE NOT EXISTS (SELECT * FROM t0 AS e WHERE e.j->'t' = t1.j->'t')
+```
+
+### Which code changes
+
+| File | What |
+|---|---|
+| `memory.rs` | most of it: chunks with their own lengths, which can be on disk |
+| `program.rs` | about 50 lines, where a result is stored |
+| `rows.rs` and `group_table.rs` | nothing, or a few lines. They know targets already |
+| `lib.rs` | only what passes the target on |
+| `reader.rs`, and the kinds of tables | nothing. It's still `Table::Memory` |
 
 ## Tests
 
 - **An option says from how much memory on it spills.** With 0, every full chunk is written. The whole end-to-end suite runs like that, and all random tests about groups, sorts, joins and subqueries get it as one more way to run a query.
+- **All queries that we have,** with everything on disk, and twice with only about half of the joined tables: `scripts/on_disk.py`. On 2026-12-31, none of the 234 queries of the Join Order Benchmark, TPC-DS and TPC-H returned anything else, in 702 comparisons.
+
+  **They aren't enough, though.** That day, left joins returned wrong values if a table on disk had found rows of another one in memory, and the row that looked it up had no match. That takes a join of at least three tables on the right side of a left join. Without the fix, TPC-DS, TPC-H and half of the Join Order Benchmark returned the same as well. `uneven_joins` has nested joins of up to four tables for that since then.
 - **Tiny limits:** each query of the suite with the smallest limit that it can have, also with tiny blocks and few partitions, so that partitions are split again.
 - **A fake disk** that's full after some bytes, fails at any read or write, takes long, or returns broken bytes. Each of these has to end with a clear error.
 - **After each test,** also a cancelled one: no memory counts anymore, the folder is empty, and no file is open. The space of partitions that were read has to be free before the query is done.

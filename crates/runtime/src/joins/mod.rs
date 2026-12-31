@@ -75,7 +75,7 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, Link, LinkKind, MarkingStage, PairFilter, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
+use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, PairFilter, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
 use copies::{Copies, PairCount};
 use ends::Ends;
 use estimates::{Asked, Samples};
@@ -451,12 +451,12 @@ impl<'a> Run<'a> {
     #[allow(clippy::type_complexity)]
     fn stored_at_once(&self, stages: &[Stage]) -> Result<Vec<Result<NewTable<'a>>>> {
         if let [stage] = stages {
-            return Ok(vec![self.store(stage, self.cancel)]);
+            return Ok(vec![self.store(stage, stages, self.cancel)]);
         }
         let cancels: Vec<Cancel> = stages.iter().map(|_| self.cancel.inner()).collect();
         // Each has a thread that waits for it, also if there are fewer for the work.
         let results = in_parallel(stages.len(), stages.iter().enumerate(), self.cancel, || Ok(vec![]), |results, (number, stage)| {
-            let result = self.store(stage, &cancels[number]);
+            let result = self.store(stage, stages, &cancels[number]);
             if result.as_ref().map_or(true, |new| self.is_enough(stage.table, new.finished.rows)) {
                 cancels[number + 1..].iter().for_each(Cancel::cancel);
             }
@@ -500,15 +500,16 @@ impl<'a> Run<'a> {
         self.stored.iter().any(|(_, table)| table.elsewhere.is_some())
     }
 
-    /// Whether the rows of a stage may go to disk if they don't fit. Then that has to be possible for everything that comes after it.
-    fn can_be_split(&self, stage: &Stage, plan: &StoredStage, carries: bool) -> bool {
+    /// Whether the rows of a stage may go to disk if they don't fit. Then that has to be possible for everything that comes after it. `at_once` are all that are stored at the same time.
+    fn can_be_split(&self, stage: &Stage, at_once: &[Stage], plan: &StoredStage, carries: bool) -> bool {
         let Joins { tables, links, keys, .. } = self.joins;
         let is_chosen = self.engine.options.joins.on_disk.is_none_or(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(stage.table as u32) >> 63 == 0);
         let has_key = is_chosen && !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
-        // If only some of the pairs with the same key match, a row can't carry all of them, because it has to stay once if none of them does.
-        let is_possible = |link: &Link| !link.kind.keeps_right() && !link.kind.is_best() && !(link.right == stage.table && link.kind.adds_all() && link.has_rest());
+        // If only some of the pairs with the same key match, only the last stage can look it up, see `Progress::is_only_at_the_end`. That isn't always possible.
+        let is_only_at_the_end = links.iter().any(|link| link.right == stage.table && link.kind.adds_all() && link.has_rest());
         // What rows carry has the same numbers as they do, which isn't the case anymore if they are read again from the disk.
-        has_key && links.iter().all(is_possible) && (!plan.is_read_again || !carries) && !tables.iter().any(|table| table.keeps_order) && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0
+        let is_possible = has_key && !links.iter().any(|link| link.kind.is_best()) && (!plan.is_read_again || !carries) && !tables.iter().any(|table| table.keeps_order);
+        is_possible && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0 && (!is_only_at_the_end || self.joins.can_be_split(&self.finished, at_once))
     }
 
     /// The tables on disk that a stage looks up, and in how many rounds each is loaded.
@@ -612,8 +613,8 @@ impl<'a> Run<'a> {
         Ok(stored)
     }
 
-    /// Reads a table, and stores the rows that are left.
-    fn store(&self, stage: &Stage, cancel: &Cancel) -> Result<NewTable<'a>> {
+    /// Reads a table, and stores the rows that are left. `at_once` are all stages that do that right now.
+    fn store(&self, stage: &Stage, at_once: &[Stage], cancel: &Cancel) -> Result<NewTable<'a>> {
         let Run { engine, joins, memory, .. } = *self;
         let plan = joins.stored_stage(stage, &self.finished);
         let waits_for = self.tables_on_disk(stage, cancel)?;
@@ -627,7 +628,7 @@ impl<'a> Run<'a> {
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
         let texts = &plan.key.texts[..plan.key.texts.partition_point(|at| *at < width)];
         let layout = Layout { width, texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted, keeps_places: false };
-        let collecting = self.spill.filter(|_| self.can_be_split(stage, &plan, !shared.carried.is_empty())).map(|spill| {
+        let collecting = self.spill.filter(|_| self.can_be_split(stage, at_once, &plan, !shared.carried.is_empty())).map(|spill| {
             let can_be_null = |kept: Kept| match kept {
                 Kept::Column(number, _) => joins.tables[stage.table].facts.columns[number].bounds.nullable,
                 Kept::Carried(table, Carried::Column(number, _)) => joins.can_be_missing(table) || joins.tables[table].facts.columns[number].bounds.nullable,
@@ -723,6 +724,7 @@ impl<'a> Run<'a> {
         Finished {
             stage: stage.clone(),
             is_stored: true,
+            is_split: table.elsewhere.is_some(),
             rows,
             marked: 0,
             most_matches: table.most_matches(),
@@ -749,7 +751,7 @@ impl<'a> Run<'a> {
         for (table, elsewhere) in elsewhere {
             self.table_mut(table).elsewhere.as_mut().expect("some of its rows are on disk").0 = elsewhere;
         }
-        let nothing = Finished { stage: stage.clone(), is_stored: false, rows: 0, marked: rows, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
+        let nothing = Finished { stage: stage.clone(), is_stored: false, is_split: false, rows: 0, marked: rows, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
         self.finished.push(nothing);
         self.table_mut(stored).add_marks(link, marks, reservation);
         Ok(rows)

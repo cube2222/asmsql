@@ -32,6 +32,7 @@ mod sort;
 mod two;
 
 use super::{Bytes, ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, intervals::unpacked};
+use extension::ListPart;
 pub use concat::{Joined, SplitItems};
 pub use fold::Fold;
 pub use gather::{GatherFn, GatherState, gather, gathered_size};
@@ -291,44 +292,22 @@ pub enum ListKind {
     SplitItems(SplitItems),
 }
 
-/// What some functions need to know about a list. Another list where that's the same is just as good for them, and can have far fewer values.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Needs {
-    All,
-    /// Only how many values there are.
-    Count,
-    /// So many values from the start, or from the end.
-    First(usize),
-    Last(usize),
-}
-
-impl Needs {
-    /// For functions that need either of both.
-    pub fn and(self, other: Needs) -> Needs {
-        match (self, other) {
-            (a, b) if a == b => a,
-            (Needs::First(a), Needs::First(b)) => Needs::First(a.max(b)),
-            (Needs::Last(a), Needs::Last(b)) => Needs::Last(a.max(b)),
-            _ => Needs::All,
-        }
-    }
-}
-
 impl ListFunction {
     /// Whether comparing this value with all others by their bits finds it. The CPU doesn't think that NaN is the same as itself.
     pub fn can_find(&self, wanted: &ConstantItem) -> bool {
         !matches!(wanted, ConstantItem::Number(number) if self.of.is_float() && float_order(*number, self.of.stored()) > self.of.stored().infinity())
     }
 
-    pub fn needs(&self) -> Needs {
+    /// How much of a list it needs.
+    pub fn needs(&self) -> ListPart {
         // No list has more values than that.
         let most = |place: u64| place.min(i32::MAX as u64) as usize;
         match &self.kind {
-            ListKind::Length => Needs::Count,
-            ListKind::Has(place) | ListKind::Get(place) if *place < 0 => Needs::Last(most(place.unsigned_abs())),
-            ListKind::Has(place) | ListKind::Get(place) => Needs::First(most(*place as u64)),
-            ListKind::Slice(1.., to @ 0..) => Needs::First(most(*to as u64)),
-            _ => Needs::All,
+            ListKind::Length => ListPart::Count,
+            ListKind::Has(place) | ListKind::Get(place) if *place < 0 => ListPart::Last(most(place.unsigned_abs())),
+            ListKind::Has(place) | ListKind::Get(place) => ListPart::First(most(*place as u64)),
+            ListKind::Slice(1.., to @ 0..) => ListPart::First(most(*to as u64)),
+            _ => ListPart::All,
         }
     }
 

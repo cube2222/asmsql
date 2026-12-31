@@ -18,7 +18,6 @@ mod wide;
 
 use crate::{
     Bounds, Error, Facts, Result, Schema, Type, Zone,
-    batch::{TextKernels, is_large, stored_columns},
     bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
@@ -34,10 +33,10 @@ use crate::{
     skipping::{BestPieces, Known, Pieces},
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
 };
-use extension::{FileFormat, GivenOption, InPieces, ListValues, Names, OpenFile, Opener, Piece, ReadBatch, Statistics, Values as ColumnValues, WrongOption};
+use extension::{FileFormat, GivenOption, InPieces, ListPart, ListValue, ListValues, Names, OpenFile, Opener, Piece, ReadBatch, Statistics, Values as ColumnValues, Wanted, WantedColumn, WrongOption};
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Conversion, PipelineColumn, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
+use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Conversion, Scan, StructFields, UnsupportedColumn, grouped, lists::values_of};
 use content::{PADDING, PageBuffer};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
 use parts::{Opening, Part, Sharing, Work};
@@ -128,9 +127,9 @@ pub(crate) struct Skipping {
 
 impl Skipping {
     /// If it's known already which rows are needed, there's nothing to find out about them.
-    pub fn new(table: &ParquetTable, scan: &Scan, is_known: bool, options: SkipOptions) -> Self {
-        let searches = if is_known { None } else { Searches::new(table, scan, options) };
-        let pages = if is_known || !options.indexes { None } else { PageFilter::new(table, scan) };
+    pub fn new(table: &ParquetTable, wanted: &Wanted, scan: &Scan, is_known: bool, options: SkipOptions) -> Self {
+        let searches = if is_known { None } else { Searches::new(table, &wanted.hints, options) };
+        let pages = if is_known || !options.indexes { None } else { PageFilter::new(table, &wanted.hints, scan) };
         Skipping { searches: searches.map(Arc::new), pages: pages.map(Arc::new), fetches_less: options.indexes, always: options.always, unread: Arc::default() }
     }
 
@@ -704,8 +703,9 @@ impl ParquetTable {
     }
 
     /// Makes morsels of the row groups that a scan [needs](Known::needed), with the range of each column that they need.
-    pub(crate) fn morsels(&self, scan: &Scan, needed: impl Iterator<Item = usize>, chosen: Option<&ChosenRows>) -> Vec<(Morsel, Fetch)> {
-        let (mut morsels, stored) = (vec![], self.stored_columns(&scan.columns));
+    /// With `finds_places`, the parts that are skipped have a number as well, because somebody looks for the rows again.
+    pub(crate) fn morsels(&self, wanted: &Wanted, needed: impl Iterator<Item = usize>, finds_places: bool, chosen: Option<&ChosenRows>) -> Vec<(Morsel, Fetch)> {
+        let (mut morsels, stored) = (vec![], numbers(wanted));
         let mut next = 0;
         for (place, piece) in self.with_places(needed) {
             let (file, row_group) = (self.pieces[piece].file, piece - self.first_pieces[self.pieces[piece].file]);
@@ -716,7 +716,7 @@ impl ParquetTable {
                 continue;
             }
             let ranges = self.leaves(&stored, file).0.into_iter().map(|leaf| metadata.row_groups[row_group].range(leaf)).collect();
-            let number = if scan.finds_places { place } else { next };
+            let number = if finds_places { place } else { next };
             next += count;
             let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
             let places = chosen.map(|chosen| chosen.stretches(place..place + count, rows).map(Stretch::from).collect());
@@ -726,8 +726,8 @@ impl ParquetTable {
     }
 
     /// The same morsels, but without the data that nobody needs, according to Bloom filters and page indexes.
-    pub(crate) fn narrowed(&self, morsels: Vec<(Morsel, Fetch)>, scan: &Scan, skipping: Skipping, stop: &Stop) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
-        let (table, stored, stop) = (Arc::new(self.clone()), Arc::new(self.stored_columns(&scan.columns)), stop.clone());
+    pub(crate) fn narrowed(&self, morsels: Vec<(Morsel, Fetch)>, wanted: &Wanted, skipping: Skipping, stop: &Stop) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
+        let (table, stored, stop) = (Arc::new(self.clone()), Arc::new(numbers(wanted)), stop.clone());
         let narrow = move |(morsel, fetch): (Morsel, Fetch)| {
             let can_fetch_less = skipping.fetches_less && (skipping.pages.is_some() || morsel.places.is_some());
             if skipping.searches.is_none() && !can_fetch_less {
@@ -743,7 +743,7 @@ impl ParquetTable {
         stream::iter(morsels).map(narrow).buffered(ASKED_AT_ONCE)
     }
 
-    async fn narrow(self: Arc<Self>, mut morsel: Morsel, mut fetch: Fetch, stored: Arc<Vec<(usize, Vec<usize>)>>, skipping: Skipping, stop: Stop) -> (Morsel, Fetch) {
+    async fn narrow(self: Arc<Self>, mut morsel: Morsel, mut fetch: Fetch, stored: Arc<Vec<usize>>, skipping: Skipping, stop: Stop) -> (Morsel, Fetch) {
         let file = &*fetch.file;
         let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
         let mut questions = skipping.searches.as_ref().map_or(vec![], |searches| searches.questions(&self, morsel.file, group, fetch.bytes()));
@@ -771,12 +771,12 @@ impl ParquetTable {
     }
 
     /// Finds out which pages are needed, and only fetches these. Returns whether there are any.
-    async fn fetch_less(&self, morsel: &mut Morsel, fetch: &mut Fetch, group: &RowGroup, stored: &[(usize, Vec<usize>)], skipping: &Skipping, stop: &Stop) -> bool {
+    async fn fetch_less(&self, morsel: &mut Morsel, fetch: &mut Fetch, group: &RowGroup, stored: &[usize], skipping: &Skipping, stop: &Stop) -> bool {
         let file = fetch.file.clone();
         let (leaves, places) = self.leaves(stored, morsel.file);
         // Pages of columns with lists don't say how many values their rows have.
         let mut are_flat = vec![true; leaves.len()];
-        for ((column, _), leaf) in stored.iter().zip(places) {
+        for (column, leaf) in stored.iter().zip(places) {
             let Some(leaf) = leaf else { continue };
             are_flat[leaf] &= match self.columns[*column].files[morsel.file].own() {
                 InFile::Values { nesting, .. } => nesting.is_none(),
@@ -814,8 +814,8 @@ impl ParquetTable {
     }
 
     /// The same with numbers that start here, if others come before this table. Also returns how many numbers they have.
-    pub(crate) fn morsels_after(&self, first: usize, scan: &Scan, needed: impl Iterator<Item = usize>) -> (Vec<(Morsel, Fetch)>, usize) {
-        let mut morsels = self.morsels(scan, needed, None);
+    pub(crate) fn morsels_after(&self, first: usize, wanted: &Wanted, needed: impl Iterator<Item = usize>) -> (Vec<(Morsel, Fetch)>, usize) {
+        let mut morsels = self.morsels(wanted, needed, false, None);
         let count = morsels.last().map_or(0, |(morsel, _)| morsel.number + self.parts_of(&self.files[morsel.file].metadata.row_groups[morsel.row_group]));
         for (morsel, fetch) in &mut morsels {
             (morsel.number, fetch.number) = (morsel.number + first, fetch.number + first);
@@ -830,12 +830,12 @@ impl ParquetTable {
 
     /// The columns of a file that some of these need, each of them once. Whether a struct is there comes from the same one as a field that's read anyway. Also returns
     /// which of them each one needs, if the file has it.
-    fn leaves(&self, stored: &[(usize, Vec<usize>)], file: usize) -> (Vec<usize>, Vec<Option<usize>>) {
+    fn leaves(&self, stored: &[usize], file: usize) -> (Vec<usize>, Vec<Option<usize>>) {
         let in_file = |number: usize| self.columns[number].files[file].own();
-        let of_values = stored.iter().filter(|(number, _)| matches!(in_file(*number), InFile::Values { .. }));
-        let mut leaves: Vec<usize> = of_values.filter_map(|(number, _)| in_file(*number).leaf()).collect();
+        let of_values = stored.iter().filter(|number| matches!(in_file(**number), InFile::Values { .. }));
+        let mut leaves: Vec<usize> = of_values.filter_map(|number| in_file(*number).leaf()).collect();
         let mut places = vec![];
-        for (number, _) in stored {
+        for number in stored {
             let leaf = in_file(*number).leaf_among(&leaves);
             places.push(leaf.map(|leaf| leaves.iter().position(|other| *other == leaf).unwrap_or(leaves.len())));
             leaves.extend(leaf.filter(|leaf| !leaves.contains(leaf)));
@@ -843,26 +843,20 @@ impl ParquetTable {
         (leaves, places)
     }
 
-    /// What some columns need, if the columns of a scan decided about what was fetched. Usually, they are the same.
-    fn wanted<'k>(&self, columns: &'k TextKernels, of_scan: &TextKernels, file: usize) -> Wanted<'k> {
-        let leaves = self.leaves(&of_scan.in_files(self.columns.len()).columns, file).0;
-        let columns = &columns.in_files(self.columns.len()).columns[..];
-        let place = |(number, _): &(usize, Vec<usize>)| {
-            let leaf = self.columns[*number].files[file].leaf_among(&leaves).expect("columns that aren't there are constants");
+    /// What the columns of a file need, if the ones that the table should have decided about what was fetched. Usually, they are the same.
+    fn needed<'k>(&self, columns: &'k [WantedColumn], wanted: &Wanted, file: usize) -> Needed<'k> {
+        let leaves = self.leaves(&numbers(wanted), file).0;
+        let place = |column: &WantedColumn| {
+            let leaf = self.columns[column.number].files[file].leaf_among(&leaves).expect("columns that aren't there are constants");
             leaves.iter().position(|other| *other == leaf).expect("it was fetched")
         };
-        Wanted { places: columns.iter().map(place).collect(), columns, leaves }
-    }
-
-    /// Those that have to be read from the files, see [`stored_columns`].
-    fn stored_columns(&self, columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
-        stored_columns(columns).into_iter().filter(|(number, _)| *number < self.columns.len()).collect()
+        Needed { places: columns.iter().map(place).collect(), columns, leaves }
     }
 
     /// For the record of a statement: how much of it a scan reads.
-    pub(crate) fn reading(&self, scan: &Scan, morsels: &[(Morsel, Fetch)]) -> String {
+    pub(crate) fn reading(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> String {
         let bytes: u64 = morsels.iter().flat_map(|(_, fetch)| &fetch.ranges).map(|range| range.end - range.start).sum();
-        let (columns, more) = (self.stored_columns(&scan.columns).len(), self.files.len() - 1);
+        let (columns, more) = (wanted.columns.len(), self.files.len() - 1);
         let files = if more > 0 { format!(" and {} more files", grouped(more)) } else { String::new() };
         format!("  reading {}{files}: {} of {} row groups, {columns} of {} columns, {:.1} MB", self.files[0].storage.name(), grouped(morsels.len()), grouped(self.row_groups().count()), self.columns.len(), bytes as f64 / 1e6)
     }
@@ -891,7 +885,7 @@ impl ParquetTable {
     }
 
     /// About how much memory a thread needs for its columns while it reads these row groups. That's only a guess, so it doesn't look at all of them.
-    pub(crate) fn usual_memory(&self, scan: &Scan, morsels: &[(Morsel, Fetch)]) -> usize {
+    pub(crate) fn usual_memory(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> usize {
         let of_column = |number: usize| {
             let len = |morsel: &Morsel| {
                 let Some(leaf) = self.columns[number].files[morsel.file].leaf() else { return 0 };
@@ -900,7 +894,7 @@ impl ParquetTable {
             // Buffers can have twice as much room as they need.
             LEAST + 2 * morsels.iter().take(100).map(|(morsel, _)| len(morsel)).max().unwrap_or(0).min(MOST_AT_ONCE)
         };
-        self.stored_columns(&scan.columns).iter().map(|(number, _)| of_column(*number)).sum()
+        wanted.columns.iter().map(|column| of_column(column.number)).sum()
     }
 
     /// How many of these row groups there are, and how many bytes some columns have in them.
@@ -914,15 +908,15 @@ impl ParquetTable {
     }
 
     /// Only keeps some of the rows, from many places.
-    pub(crate) fn sample(&self, scan: &Scan, morsels: &mut Vec<(Morsel, Fetch)>) {
+    pub(crate) fn sample(&self, wanted: &Wanted, morsels: &mut Vec<(Morsel, Fetch)>) {
         // Pages with text are always decompressed as a whole. Of others, that's only the start, but if they are somewhere else, all of
         // them have to get here.
         const START: usize = 64 << 10;
-        let (stored, is_remote) = (self.stored_columns(&scan.columns), self.files.iter().any(|file| file.storage.is_remote()));
+        let (stored, is_remote) = (numbers(wanted), self.files.iter().any(|file| file.storage.is_remote()));
         let most = |number: usize| if is_remote || self.columns[number].ty.is_text() { usize::MAX } else { START };
         let bytes = |range: &Range<u64>, number: usize| ((range.end - range.start) as usize).min(most(number));
         // Several columns can share a range, but then one of them only needs very little of it.
-        let bytes = morsels.iter().flat_map(|(_, fetch)| fetch.ranges.iter().zip(&stored).map(|(range, (number, _))| bytes(range, *number))).sum();
+        let bytes = morsels.iter().flat_map(|(_, fetch)| fetch.ranges.iter().zip(&stored).map(|(range, number)| bytes(range, *number))).sum();
         let all = std::mem::take(morsels);
         let mut wanted = sample::parts(all.len(), bytes).peekable();
         morsels.extend(all.into_iter().enumerate().filter(|(i, _)| wanted.next_if_eq(i).is_some()).map(|(_, morsel)| morsel));
@@ -945,13 +939,12 @@ impl ParquetTable {
         bounds
     }
 
-    /// Passes the needed rows of a morsel on, with `columns` as its file has them. `sharing` can give parts of them to other threads.
+    /// Passes the needed rows of a morsel on, with the columns as its file has them. `sharing` can give parts of them to other threads.
     pub(crate) fn run(
         &self,
         mut morsel: Morsel,
         data: &Fetched,
-        Reading { skipping, columns: of_scan, stop }: &Reading,
-        columns: &TextKernels,
+        Reading { skipping, wanted: of_table, stop }: &Reading,
         buffers: &mut Vec<Buffers>,
         memory: &ReadMemory,
         to: &mut FromFile,
@@ -962,7 +955,7 @@ impl ParquetTable {
         }
         let row_group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
         let count = self.parts_of(row_group);
-        let wanted = self.wanted(columns, of_scan, morsel.file);
+        let wanted = self.needed(to.columns(), of_table, morsel.file);
         buffers.resize_with(wanted.columns.len(), Buffers::default);
         let mut searched = BTreeMap::new();
         let parts = match morsel.parts.take() {
@@ -988,7 +981,7 @@ impl ParquetTable {
         let mut work = Work::new(parts, count);
         // Usually, the parts are in order, and this only happens once.
         while !work.parts.is_empty() {
-            let mut batch = self.readers(&morsel, data, columns, &wanted, buffers, memory, std::mem::take(&mut searched))?;
+            let mut batch = self.readers(&morsel, data, to, &wanted, buffers, memory, std::mem::take(&mut searched))?;
             let mut next = 0;
             while let Some(part) = work.next(next) {
                 next = part.number + 1;
@@ -1021,7 +1014,7 @@ impl ParquetTable {
         morsel: &'d Morsel,
         skipping: &Skipping,
         data: &'d Fetched,
-        wanted: &Wanted,
+        wanted: &Needed,
         buffers: &mut [Buffers],
         memory: &ReadMemory,
         searched: &mut BTreeMap<usize, Vec<Page<'d>>>,
@@ -1029,8 +1022,9 @@ impl ParquetTable {
         let Some(searches) = &skipping.searches else { return Ok(false) };
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
-        let Wanted { columns, leaves, places } = wanted;
-        for (((number, _), range), buffers) in columns.iter().zip(places).zip(buffers).filter(|(((number, _), _), _)| searches.is_about(*number)) {
+        let Needed { columns, leaves, places } = wanted;
+        for ((column, range), buffers) in columns.iter().zip(places).zip(buffers).filter(|((column, _), _)| searches.is_about(column.number)) {
+            let number = &column.number;
             let column = &self.columns[*number];
             let InFile::Values { physical, conversion, level, nesting: None, .. } = &column.files[morsel.file] else { continue };
             let has = HasLevels { repetition: false, definition: *level > 0 };
@@ -1045,7 +1039,7 @@ impl ParquetTable {
     }
 
     /// See [`Opening`].
-    fn opening(&self, morsel: &Morsel, data: &Fetched, wanted: &Wanted, memory: &ReadMemory) -> Result<Opening> {
+    fn opening(&self, morsel: &Morsel, data: &Fetched, wanted: &Needed, memory: &ReadMemory) -> Result<Opening> {
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
         // How much of each page belongs to levels doesn't matter here.
@@ -1061,19 +1055,18 @@ impl ParquetTable {
         &'b self,
         morsel: &'b Morsel,
         data: &'b Fetched,
-        columns: &'b TextKernels,
-        wanted: &'b Wanted,
+        to: &FromFile<'b, '_>,
+        wanted: &Needed<'b>,
         buffers: &'b mut [Buffers],
         memory: &'b ReadMemory,
         mut searched: BTreeMap<usize, Vec<Page<'b>>>,
     ) -> Result<RowGroupBatch<'b>> {
         let file = &self.files[morsel.file];
         let row_group = &file.metadata.row_groups[morsel.row_group];
-        let Wanted { columns: wanted, leaves, places } = wanted;
+        let Needed { columns: wanted, leaves, places } = wanted;
         let mut readers = vec![];
-        for (((number, outputs), range), buffers) in wanted.iter().zip(places.iter().copied()).zip(buffers) {
-            let column = &self.columns[*number];
-            let ty = if let InFile::Converted { from, .. } = &column.files[morsel.file] { from.without_small() } else { column.ty };
+        for (number_in_query, ((WantedColumn { number, ty, needs }, range), buffers)) in wanted.iter().zip(places.iter().copied()).zip(buffers).enumerate() {
+            let (column, ty) = (&self.columns[*number], *ty);
             let place = Place { file, column };
             let Buffers { numbers, text, outputs: output_buffers, lists, present, pages: counted, fixed, .. } = buffers;
             fixed.grow_to(FIXED, memory);
@@ -1094,8 +1087,8 @@ impl ParquetTable {
                     let values = Values::Present(Box::new(PresentValues::new(pages, present, memory)));
                     let (lists, answers) = lists.both();
                     let of = values_of(ty).expect("it's a list");
-                    let questions = if nesting.lists.len() == 1 { Questions::new(of, columns, outputs, answers) } else { None };
-                    ReaderKind::Lists(Box::new(ListReader::new(ty, &nesting, [deepest, most], values, lists, questions, columns.needs(outputs), memory)))
+                    let questions = if nesting.lists.len() == 1 { Questions::new(of, &needs.questions, answers) } else { None };
+                    ReaderKind::Lists(Box::new(ListReader::new(ty, &nesting, [deepest, most], values, lists, questions, needs.lists, memory)))
                 }
                 InFile::Presence(presence) => {
                     let (_, most, lists) = *presence.leaves.iter().find(|(leaf, ..)| *leaf == leaves[range]).expect("it's one of them");
@@ -1105,16 +1098,15 @@ impl ParquetTable {
                 }
                 InFile::Values { physical, conversion, nesting: Some(nesting), .. } => {
                     let of = std::iter::successors(values_of(ty), |ty| values_of(*ty)).last().expect("it's a list");
-                    let needs = columns.needs(outputs);
                     // How many values a list has is at the start of each page.
-                    let pages = pages(HasLevels { repetition: true, definition: true }, morsel.is_sample || needs == Needs::Count)?;
+                    let pages = pages(HasLevels { repetition: true, definition: true }, morsel.is_sample || needs.lists == ListPart::Count)?;
                     let (lists, answers) = lists.both();
                     // The values can be lists as well.
-                    let questions = if nesting.lists.len() == 1 { Questions::new(of, columns, outputs, answers) } else { None };
+                    let questions = if nesting.lists.len() == 1 { Questions::new(of, &needs.questions, answers) } else { None };
                     let values = if of.is_text() {
-                        let is_same = |(column, item): &(usize, ConstantItem)| {
-                            let ConstantItem::Bytes(text) = item else { unreachable!("it's compared with texts") };
-                            (Some(columns.is_same(*column, text)), None, ColumnType::Int32)
+                        let is_same = |(question, value): &(usize, ListValue)| {
+                            let ListValue::Text(text) = value else { unreachable!("it's compared with texts") };
+                            (Some(to.is_same(number_in_query, *question, text)), None, ColumnType::Int32)
                         };
                         let mut of_texts: Vec<_> = questions.iter().flat_map(|questions| questions.wanted.iter().map(is_same)).collect();
                         of_texts.push((None, None, ColumnType::Text));
@@ -1123,17 +1115,13 @@ impl ParquetTable {
                     } else {
                         Values::Numbers(Box::new(ColumnReader::new(of.stored(), *physical, *conversion, None, pages, numbers, memory)))
                     };
-                    ReaderKind::Lists(Box::new(ListReader::new(ty, nesting, [nesting.lists.len() as u8, nesting.value], values, lists, questions, needs, memory)))
+                    ReaderKind::Lists(Box::new(ListReader::new(ty, nesting, [nesting.lists.len() as u8, nesting.value], values, lists, questions, needs.lists, memory)))
                 }
                 InFile::Values { physical, conversion, level, nesting: None, .. } => {
                     let levels = (*level > 0).then_some(Definition { present: *level, most: *level });
                     let pages = pages(HasLevels { repetition: false, definition: levels.is_some() }, morsel.is_sample)?;
-                    let is_large = is_large(ty, outputs.iter().map(|output| &columns.columns[*output]));
-                    if ty.is_text() || is_large {
-                        let wide = if is_large { Some(WideKind::Decimals(*physical)) } else {
-                            let is_part = |output: &usize| matches!(columns.columns[*output].function, Some(compiler::TextFunction::IntervalPart { .. }));
-                            kind_of(ty, *conversion, !outputs.iter().all(is_part))
-                        };
+                    if ty.is_text() {
+                        let wide = if ty.is_large() { Some(WideKind::Decimals(*physical)) } else { kind_of(ty, *conversion, !needs.only_parts) };
                         ReaderKind::Text(Box::new(TextReader::new(levels, wide, pages, text, memory)))
                     } else {
                         ReaderKind::Numbers(Box::new(ColumnReader::new(ty.stored(), *physical, *conversion, levels, pages, numbers, memory)))
@@ -1159,18 +1147,22 @@ impl Morsel {
     }
 }
 
+/// The numbers of the columns.
+fn numbers(wanted: &Wanted) -> Vec<usize> {
+    wanted.columns.iter().map(|column| column.number).collect()
+}
+
 /// What a scan does with all of its morsels.
 pub(crate) struct Reading<'a> {
     pub skipping: &'a Skipping,
-    /// The columns of the table that it wants. What's fetched goes by these, also if a file has them in another way.
-    pub columns: &'a TextKernels<'a>,
+    /// What's fetched goes by the columns in here, also if a file has them in another way.
+    pub wanted: &'a Wanted,
     pub stop: &'a Stop,
 }
 
 /// What a morsel needs from its file.
-struct Wanted<'k> {
-    /// The numbers of the columns, and where they go, see [`stored_columns`].
-    columns: &'k [(usize, Vec<usize>)],
+struct Needed<'k> {
+    columns: &'k [WantedColumn],
     /// Those of the file that were fetched, and which of them each one needs.
     leaves: Vec<usize>,
     places: Vec<usize>,

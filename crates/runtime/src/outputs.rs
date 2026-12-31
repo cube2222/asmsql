@@ -102,6 +102,11 @@ impl<'a> Outputs<'a> {
         self.at_rows(Given::Unread(values.cast(), kernels, from), valid, all, number, rows)
     }
 
+    /// A function of something that the reader has calculated, for so many rows.
+    pub fn of_answer(&mut self, ColumnBatch { values, valid }: ColumnBatch, count: usize, number: usize) -> Result<ColumnBatch> {
+        self.at_rows(Given::Answer(values), valid, count, number, None)
+    }
+
     fn at_rows(&mut self, given: Given, valid: *const u8, all: usize, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
         let source = Source { given, needed: rows, count: rows.map_or(all, |rows| rows.len()), memory: self.memory };
         let values = source.calculate(&mut self.all, number)?;
@@ -155,6 +160,8 @@ impl<'a> Outputs<'a> {
 #[derive(Clone, Copy)]
 enum Given<'a> {
     Texts(TextValues),
+    /// What the first function returns, because the reader has calculated that.
+    Answer(*const u8),
     /// With the kernels for them, and who has them.
     Unread(*const Unread, &'a [&'a OnceLock<Kernel>], &'a dyn ReadBatch),
 }
@@ -172,6 +179,9 @@ impl Source<'_> {
     /// The values of an output, without gaps for nulls.
     fn calculate(&self, outputs: &mut [Output], number: usize) -> Result<*const u8> {
         let (count, of) = (self.count, outputs[number].of);
+        if let (Given::Answer(values), None) = (self.given, of) {
+            return Ok(values);
+        }
         if let Some(values) = outputs[number].buffers.values.get(count) {
             return Ok(values);
         }
@@ -212,7 +222,7 @@ impl Source<'_> {
             return Ok(to);
         }
         let texts = texts.unwrap_or_else(|| match (self.given, self.needed) {
-            (Given::Unread(..), _) => unreachable!("that was before"),
+            (Given::Unread(..) | Given::Answer(_), _) => unreachable!("that was before"),
             (Given::Texts(TextValues::Texts(texts)), None) => texts,
             (Given::Texts(TextValues::Texts(texts)), Some(needed)) => {
                 unsafe { pick(ColumnType::Text, texts, needed, some_texts) };

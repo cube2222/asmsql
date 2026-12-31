@@ -18,7 +18,8 @@ use crate::{
     parquet::thrift::{Field, Reader},
     storage::Storage,
 };
-use compiler::{Comparison, Conversion, Scan, TimeUnit, uuid};
+use compiler::{Comparison, Conversion, TimeUnit, uuid};
+use extension::Hints;
 use std::{
     ops::Range,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -91,12 +92,12 @@ impl Success {
 
 impl Searches {
     /// `None` if there's nothing to ask about.
-    pub fn new(table: &ParquetTable, scan: &Scan, options: SkipOptions) -> Option<Self> {
-        let of_equal = scan.conditions.iter().filter(|condition| condition.op == Comparison::Eq).map(|condition| (condition.column, std::slice::from_ref(&condition.constant)));
-        let of_numbers = scan.key_conditions.iter().map(|condition| (condition.column, &condition.numbers[..]));
+    pub fn new(table: &ParquetTable, hints: &Hints, options: SkipOptions) -> Option<Self> {
+        let of_equal = hints.conditions.iter().filter(|condition| condition.op == Comparison::Eq).map(|condition| (condition.column, std::slice::from_ref(&condition.constant)));
+        let of_numbers = hints.key_conditions.iter().map(|condition| (condition.column, &condition.numbers[..]));
         let numbers = of_equal.chain(of_numbers).filter(|(_, numbers)| numbers.len() <= MOST_VALUES);
         let numbers = numbers.filter_map(|(column, numbers)| Search::new(table, column, |ty, physical, conversion| Values::of_numbers(numbers, ty, physical, conversion)));
-        let texts = scan.text_key_conditions.iter().filter(|condition| condition.texts.len() <= MOST_VALUES);
+        let texts = hints.text_key_conditions.iter().filter(|condition| condition.texts.len() <= MOST_VALUES);
         let texts = texts.filter_map(|condition| Search::new(table, condition.column, |ty, physical, conversion| Values::of_texts(&condition.texts, ty, physical, conversion)));
         let all: Vec<Search> = numbers.chain(texts).collect();
         (!all.is_empty() && (options.filters || options.dictionaries)).then(|| Searches { all, options, filters: Success::default(), dictionaries: Success::default() })

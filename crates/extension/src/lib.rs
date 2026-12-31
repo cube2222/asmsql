@@ -15,6 +15,7 @@ mod memory;
 mod statistics;
 mod storage;
 mod types;
+mod wanted;
 mod zones;
 
 pub use batch::{BATCH, Bytes, ColumnBatch, Dictionary, ListValues, ROWS_PER_STEP, ReadBatch, SHORT_TEXT, TEXT_SLACK, TextValues, Texts, Unread, Values};
@@ -29,4 +30,5 @@ pub use memory::{Buffer, Counted, Memory, ReadMemory};
 pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, Storage};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
+pub use wanted::{Hints, ListPart, ListQuestion, ListValue, Needs, Wanted, WantedColumn};
 pub use zones::{CYCLE, Zone};

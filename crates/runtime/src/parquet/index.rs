@@ -22,7 +22,7 @@ use crate::{
     skipping::ends_by,
     storage::{FileBytes, Storage},
 };
-use extension::Statistics;
+use extension::{Hints, Statistics};
 use compiler::{Condition, FirstKey, KeyCondition, Scan, TextCondition, TextKeyCondition};
 use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
@@ -193,7 +193,8 @@ struct Pages {
 
 impl PageFilter {
     /// `None` if there's nothing to find out.
-    pub fn new(table: &ParquetTable, scan: &Scan) -> Option<Self> {
+    /// The order that decides which rows are the best ones isn't a part of the hints, because it depends on how the engine stores rows for sorting. So this still needs the whole scan.
+    pub fn new(table: &ParquetTable, hints: &Hints, scan: &Scan) -> Option<Self> {
         // The others are the same for a whole file, and lists don't have any bounds.
         let is_known = |column: usize| table.columns.get(column).is_some_and(|column| {
             let has_index = |(number, file): (usize, &ParquetFile)| {
@@ -203,10 +204,10 @@ impl PageFilter {
             };
             table.files.iter().enumerate().any(has_index)
         });
-        let numbers: Vec<Condition> = scan.conditions.iter().filter(|condition| is_known(condition.column)).copied().collect();
-        let keys: Vec<KeyCondition> = scan.key_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
-        let texts: Vec<TextCondition> = scan.text_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
-        let text_keys: Vec<TextKeyCondition> = scan.text_key_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
+        let numbers: Vec<Condition> = hints.conditions.iter().filter(|condition| is_known(condition.column)).copied().collect();
+        let keys: Vec<KeyCondition> = hints.key_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
+        let texts: Vec<TextCondition> = hints.text_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
+        let text_keys: Vec<TextKeyCondition> = hints.text_key_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
         let first = scan.best_first.as_ref().filter(|best| best.keys.iter().all(|key| key.column == best.keys[0].column && is_known(key.column)));
         let first = first.map(|best| First { keys: best.keys.clone(), needed: best.needed, is_certain: !scan.is_filtered && !best.are_groups });
 

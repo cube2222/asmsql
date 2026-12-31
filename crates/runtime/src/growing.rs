@@ -338,6 +338,8 @@ impl Engine {
     pub(crate) fn scan_growing<S: Sink + Send>(&self, table: &GrowingTable, scan: &Scan, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let kernels = &TextKernels::new(&scan.columns, memory);
         let facts = || table.facts();
+        let in_files = &table.first().wanted(scan);
+        let wanted = &in_files.wanted;
         let casts = &Casts::new(scan, &facts, memory);
         let (sender, ready) = crossbeam_channel::unbounded::<Result<Morsel>>();
         let (is_done, rows, failure) = (&Notify::new(), &AtomicUsize::new(0), &Failure::default());
@@ -357,7 +359,7 @@ impl Engine {
                     None if scan.can_end_early => Budget::new(self.options.threads * one, most),
                     None => Budget::new(most, most),
                 };
-                let each = first.usual_memory(&scan.columns, pieces);
+                let each = first.usual_memory(wanted, pieces);
                 (budget, if in_order { 1 } else { self.options.threads.min((memory.left() / 2 / each.max(1)).max(1)) }, Some(pieces))
             }
             Contents::Parquet(_) => (Budget::new(if scan.can_end_early { most.min(self.options.threads << 20) } else { most }, most), self.options.threads, None),
@@ -380,7 +382,7 @@ impl Engine {
             match (&chunk.of, &chunk.table.contents, morsel) {
                 (RunningChunk::Lines(scan), _, MorselOf::Lines(morsel, data)) => {
                     let ColumnBuffers { lines, outputs, .. } = buffers;
-                    chunk.table.read(morsel.file, (kernels, casts), None, (outputs, memory), sink, |_, to| scan.run(morsel, data, lines, memory, to, stop))?;
+                    chunk.table.read(morsel.file, (kernels, in_files, casts), None, (outputs, memory), sink, |to| scan.run(morsel, data, lines, memory, to, stop))?;
                 }
                 (RunningChunk::Parquet(skipping), Contents::Parquet(table), MorselOf::Parquet(morsel, data)) => {
                     let give = |morsel| {
@@ -388,9 +390,9 @@ impl Engine {
                         give(Morsel(number, MorselOf::Parquet(morsel, data.clone())));
                     };
                     let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given };
-                    let reading = Reading { skipping, columns: kernels, stop };
+                    let reading = Reading { skipping, wanted, stop };
                     let ColumnBuffers { parquet, outputs, .. } = buffers;
-                    chunk.table.read(morsel.file, (kernels, casts), None, (outputs, memory), sink, |columns, to| table.run(morsel, &data, &reading, columns, parquet, memory, to, &sharing))?;
+                    chunk.table.read(morsel.file, (kernels, in_files, casts), None, (outputs, memory), sink, |to| table.run(morsel, &data, &reading, parquet, memory, to, &sharing))?;
                 }
                 _ => unreachable!("morsels belong to their chunk"),
             }
@@ -446,7 +448,7 @@ impl Engine {
                             streamed = lines.streams(needed, pieces);
                             let to_read = lines.morsels(needed, pieces, morsels).map(move |(morsel, fetch)| ((number, ToFetch::Lines(morsel)), fetch));
                             let (numbers, count) = lines.count_morsels(needed, pieces);
-                            let scan = lines::Scan::new(lines.clone(), needed, pieces, morsels, scan, kernels, &self.read_buffers, failure).with_limit(rows, MOST_ROWS);
+                            let scan = lines::Scan::new(lines.clone(), needed, pieces, morsels, wanted, memory, &self.read_buffers, failure).with_limit(rows, MOST_ROWS);
                             morsels += numbers;
                             (RunningChunk::Lines(scan), count, stream::iter(to_read).boxed())
                         }
@@ -454,11 +456,11 @@ impl Engine {
                             if rows.fetch_add(parquet.sizes().sum(), Relaxed) > MOST_ROWS {
                                 return Err(Error::NeedsAllFiles);
                             }
-                            let skipping = Skipping::new(parquet, scan, false, self.options.skip);
-                            let (to_read, numbers) = parquet.morsels_after(morsels, scan, table.needed(scan));
+                            let skipping = Skipping::new(parquet, wanted, scan, false, self.options.skip);
+                            let (to_read, numbers) = parquet.morsels_after(morsels, wanted, table.needed(scan));
                             let count = to_read.len();
                             morsels += numbers;
-                            let to_read = parquet.narrowed(to_read, scan, skipping.clone(), stop).map(move |(morsel, fetch)| ((number, ToFetch::Parquet(morsel)), fetch));
+                            let to_read = parquet.narrowed(to_read, wanted, skipping.clone(), stop).map(move |(morsel, fetch)| ((number, ToFetch::Parquet(morsel)), fetch));
                             (RunningChunk::Parquet(skipping), count, to_read.boxed())
                         }
                     };

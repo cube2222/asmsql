@@ -8,13 +8,12 @@ use super::{
 };
 use crate::{
     Bounds, Error, Result,
-    batch::TextKernels,
     kernels::converter,
     limit::{Counted, ReadMemory},
     sink::BATCH,
 };
 use compiler::{Bytes, ColumnBatch, Fields, ROWS_PER_STEP, Type, Zone, has_zone, parse_value};
-use extension::{ReadBatch, Unread, Values};
+use extension::{ReadBatch, Unread, Values, Wanted};
 use std::ptr::null;
 
 /// Kernels can work on a few more rows than there are.
@@ -58,10 +57,8 @@ struct Field {
 }
 
 impl ScanPlan {
-    pub fn new(table: &LineTable, scan: &compiler::Scan, kernels: &TextKernels) -> Self {
-        let filtered = scan.read_by_filters();
-        let field = |(column, outputs): &(usize, Vec<usize>)| Field { column: *column, ty: table.facts.columns[*column].ty, is_first: outputs.iter().any(|output| filtered.contains(output)) };
-        let fields: Vec<Field> = kernels.in_files(table.names.len()).columns.iter().map(field).collect();
+    pub fn new(table: &LineTable, wanted: &Wanted) -> Self {
+        let fields: Vec<Field> = wanted.columns.iter().map(|column| Field { column: column.number, ty: column.ty, is_first: column.needs.is_for_filters }).collect();
         let finders = Finders::new(&fields, &*table.format);
         ScanPlan { columns: fields.iter().map(|field| field.column).collect(), fields, finders }
     }
@@ -470,6 +467,7 @@ mod tests {
         file_table::{Contents, FileTable},
         lines::State,
         storage::InMemory,
+        wanted::InFiles,
     };
     use compiler::{LINES_SLACK, Pipelines};
     use std::sync::Arc;
@@ -488,9 +486,9 @@ mod tests {
             let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
-            let kernels = TextKernels::new(&pipelines.scan.columns, &memory);
+            let of_files = InFiles::new(&pipelines.scan, &table.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
             let (pool, failure) = Default::default();
-            let scan = Scan::new(table.clone(), &[true], table.pieces(None, 1).0, 0, &pipelines.scan, &kernels, &pool, &failure);
+            let scan = Scan::new(table.clone(), &[true], table.pieces(None, 1).0, 0, &of_files.wanted, &memory, &pool, &failure);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
             table.format.mark(bytes, &scan.plan.columns, &mut marks);

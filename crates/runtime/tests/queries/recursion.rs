@@ -5,9 +5,9 @@ use compiler::Error;
 use runtime::{Cancel, Engine, GroupOptions, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, Type};
 use std::time::{Duration, Instant};
 
-/// All of these are quick, unless they have no end.
+/// All of these are quick, but not if many tests run at once. Some have no end if something is wrong.
 fn run(engine: &Engine, sql: &str) -> runtime::Result<runtime::QueryResult> {
-    query_in_time(engine, sql, 5)
+    query_in_time(engine, sql, 120)
 }
 
 /// Each of these tables is a graph: `id` leads to `k`, `m`, or `x`, which can also be a row that doesn't exist, or null.

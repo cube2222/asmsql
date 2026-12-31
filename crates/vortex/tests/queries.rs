@@ -122,6 +122,54 @@ fn groups_by_codes() {
     assert!(found > 100_000, "only {found} rows were grouped by code");
 }
 
+/// Conditions with `LIKE '%x%'`, which are searched for in the codes of texts, about every column with texts. `x` is a part of one of them.
+#[test]
+fn patterns() {
+    let engine = engine(2);
+    let mut state = 1;
+    let mut below = |n: usize| random::next(&mut state) as usize % n;
+    let mut compared = 0;
+    for name in ["many_rows", "many_texts", "texts", "small_texts.0_36", "small_texts.0_54", "duckdb"] {
+        let (vortex, parquet) = (path(&format!("{name}.vortex")), path(&format!("{}.parquet", name.split('.').next().unwrap())));
+        let described = result_of(&engine, &format!("DESCRIBE SELECT * FROM {vortex}")).unwrap();
+        for column in described.iter().filter(|row| row[1].as_deref() == Some("VARCHAR")).map(|row| format!("\"{}\"", row[0].as_ref().unwrap())) {
+            let texts: Vec<String> = result_of(&engine, &format!("SELECT {column} FROM {parquet} WHERE {column} <> ''")).unwrap().into_iter().map(|mut row| row[0].take().unwrap()).collect();
+            for _ in 0..12 {
+                let mut like = || {
+                    let text: Vec<char> = if texts.is_empty() { vec!['a'] } else { texts[below(texts.len())].chars().collect() };
+                    let start = below(text.len());
+                    let part: String = text[start..text.len().min(start + 1 + below(8))].iter().filter(|char| !"%_\\'".contains(**char)).collect();
+                    format!("{column} {}LIKE '%{part}%'", ["", "NOT "][below(2)])
+                };
+                let (first, second) = (like(), like());
+                let condition = match below(5) {
+                    0 | 1 => first.clone(),
+                    2 => format!("{first} OR {second}"),
+                    3 => format!("{first} AND {second}"),
+                    _ => format!("CASE WHEN {first} THEN length({column}) % 2 = 0 ELSE {second} END"),
+                };
+                // With a number for each row, so that some of them can be picked first.
+                let rows = format!("(SELECT {column}, row_number() OVER () AS n FROM t) AS r");
+                let latest = format!("(SELECT * FROM {rows} QUALIFY row_number() OVER (PARTITION BY n % 90 ORDER BY n DESC) = 1) AS w");
+                for sql in [
+                    format!("SELECT {column} FROM t WHERE {condition}"),
+                    format!("SELECT count(*), max({column}), count(*) FILTER (WHERE {second}) FROM t WHERE {condition}"),
+                    format!("SELECT {first}, upper({column}) FROM t"),
+                    format!("SELECT n, {column} FROM {rows} WHERE n % 40 = 3 AND ({condition})"),
+                    format!("SELECT n, {column} FROM {latest} WHERE {condition} ORDER BY n"),
+                    // Only the best rows of the file are read.
+                    format!("SELECT {column} FROM (SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY length({column}) % 7 ORDER BY {column}) = 1) AS w WHERE {condition} ORDER BY ALL"),
+                ] {
+                    assert!(compare(&engine, &sql, &vortex, &parquet), "{sql}");
+                    compared += 1;
+                }
+            }
+        }
+    }
+    println!("compared {compared} queries");
+    assert!(compared > 1000);
+}
+
 /// What the engine adds to every format, over several files.
 #[test]
 fn several_files() {

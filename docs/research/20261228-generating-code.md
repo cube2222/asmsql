@@ -215,7 +215,7 @@ The queries with 25 and 100 results read `orders`, and all others `lineitem`. (G
 
 **The parts of a single date are faster in general purpose registers.** SIMD loops split four dates at once into year, month and day, with an [algorithm by Neri and Schneider](https://doi.org/10.1002/spe.3172) in 45 instructions. Loops over single rows did the same with one lane that counts. With 64 bits, the same algorithm takes 25 instructions, because a product fits without splitting it, and the SIMD units are free for everything else, such as digits. `strftime(time, '%Y-%m-%d')` for 5M timestamps took 117 ms of CPU time before, 59 now, and 207 in DuckDB. A part of that comes from splitting each date only once, and not again for each of its parts. (Graviton5, 2026-12-28)
 
-**Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23)
+**Searching a whole page at once** for `LIKE '%google%'` was only about 8% faster than text by text. (M4, 2026-12-23) On Graviton5, it [isn't worth it](20261230-vortex.md#whole-pages) either.
 
 ### Math functions
 

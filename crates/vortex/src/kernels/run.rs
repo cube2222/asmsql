@@ -321,6 +321,67 @@ impl Tokens {
             kernel(codes.as_ptr(), codes.len(), self.tokens.as_ptr().cast(), self.lengths.as_ptr(), start) - start as usize
         }
     }
+
+    /// How many codes can have one.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// The bytes of a code. Empty if it has none.
+    pub fn get(&self, code: u16) -> &[u8] {
+        self.tokens.get(code as usize).map_or(&[], |token| &token[..self.lengths[code as usize] as usize])
+    }
+
+    /// The same as a number with anything after its bytes, and how many there are.
+    pub fn whole(&self, code: u16) -> (u128, usize) {
+        self.tokens.get(code as usize).map_or((0, 0), |token| (u128::from_le_bytes(*token), self.lengths[code as usize] as usize))
+    }
+
+    /// The codes that have this byte, and possibly a few others.
+    pub fn with(&self, byte: u8) -> impl Iterator<Item = u16> {
+        self.tokens.iter().enumerate().filter(move |(_, token)| token.iter().fold(false, |any, other| any | (*other == byte))).map(|(code, _)| code as u16)
+    }
+}
+
+/// Which codes to look for, see [`texts::search`].
+pub struct SearchTables {
+    /// Two for each four bits of a code.
+    tables: [[u8; 16]; 8],
+    parts: usize,
+}
+
+impl SearchTables {
+    /// The codes are in order, and all are smaller than this.
+    pub fn new(wanted: &[u16], codes: usize) -> Self {
+        let parts = if codes <= 1 << 12 { 3 } else { 4 };
+        let mut tables = [[0; 16]; 8];
+        // Neighbors are in the same group, because they have the same highest bits.
+        for (group, codes) in wanted.chunks(wanted.len().div_ceil(texts::GROUPS).max(1)).enumerate() {
+            for code in codes {
+                (0..parts).for_each(|part| tables[2 * part + group / 8][(code >> (4 * part) & 15) as usize] |= 1 << (group % 8));
+            }
+        }
+        SearchTables { tables, parts }
+    }
+
+    /// Four bits for each code, which are set if it can be one of the wanted ones. After the last one, there can be more.
+    pub fn search(&self, codes: &mut Vec<u16>, found: &mut Vec<u64>) {
+        type Function = unsafe extern "C" fn(codes: *const u16, times: usize, tables: *const u8, out: *mut u64) -> usize;
+        static KERNELS: SharedKernels<usize> = SharedKernels::new();
+        let times = codes.len().div_ceil(texts::SEARCHED_AT_ONCE);
+        found.resize(times, 0);
+        if times == 0 {
+            return;
+        }
+        // It only reads whole rounds.
+        let count = codes.len();
+        codes.resize(times * texts::SEARCHED_AT_ONCE, 0);
+        unsafe {
+            let kernel: Function = KERNELS.get(self.parts, texts::search);
+            kernel(codes.as_ptr(), times, self.tables.as_ptr().cast(), found.as_mut_ptr());
+        }
+        codes.truncate(count);
+    }
 }
 
 /// The symbols of a dictionary for FSST.

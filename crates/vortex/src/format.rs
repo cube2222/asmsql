@@ -8,11 +8,12 @@
 use crate::{
     batch::{Batch, Spaces},
     conditions::Conditions,
+    patterns::Pattern,
     file::{Fetched, Needed, PADDING, VortexFile},
     scan::{PART, SharedPieces},
 };
 use extension::{
-    BestPieces, BoxFuture, ColumnType, Condition, Facts, Fetch, FileColumn, FileFormat, GivenOption, Hints, InFile, KeyCondition, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, Pieces, Preparing, ReadBatch,
+    BestPieces, BoxFuture, ColumnBatch, ColumnType, Condition, Facts, Fetch, FileColumn, FileFormat, GivenOption, Hints, InFile, KeyCondition, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, Pieces, Preparing, ReadBatch,
     ReadWith, Reader, Reading, Result, Schema, SeveralFiles, Start, Statistics, Storage, StoredColumn, Table, TableColumns, TextCondition, TextKeyCondition, Thread, Type, Values, WrongOption, Zone, sample,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -257,6 +258,7 @@ impl Table for VortexTable {
         // With chosen rows, everything is known, and a sample shouldn't only have the parts where something matches.
         let conditions: Vec<Hints> = if chosen.is_some() || is_sample { vec![] } else { self.files.iter().map(|file| file.conditions(&wanted.hints)).collect() };
         let conditions = Arc::new(conditions);
+        let patterns = wanted.columns.iter().filter(|column| !column.needs.patterns.is_empty()).map(|column| (column.number, column.needs.patterns.iter().cloned().map(Pattern::new).collect())).collect();
         let (count, table, of_files) = (planned.len(), self.clone(), conditions.clone());
         let part = move |planned: Planned| table.part(planned, &columns, &of_files);
         let parts = stream::iter(planned.into_iter().map(part)).boxed();
@@ -265,7 +267,7 @@ impl Table for VortexTable {
         let each = wanted.columns.iter().map(|column| if column.ty.stored() == ColumnType::Text { TEXTS } else { NUMBERS }).sum();
         // Every read takes a while there, so the network should be busy right away.
         let start = if is_remote { start.max(most / 4) } else { start };
-        Reading { parts, reader: Box::new(VortexReader { table: self, with, conditions, shared }), count: Some(count), may_share: false, numbers: Some(numbers), each, ahead: [start, most], in_order: false }
+        Reading { parts, reader: Box::new(VortexReader { table: self, with, conditions, patterns, shared }), count: Some(count), may_share: false, numbers: Some(numbers), each, ahead: [start, most], in_order: false }
     }
 
     fn other_types(&self, file: usize, columns: &mut dyn Iterator<Item = usize>) -> Vec<Other> {
@@ -366,6 +368,8 @@ struct VortexReader<'s> {
     with: ReadWith<'s>,
     /// Those of each file, unless they don't matter.
     conditions: Arc<Vec<Hints>>,
+    /// What the texts of some columns are compared with, by the column's number in the table.
+    patterns: Vec<(usize, Vec<Pattern>)>,
     /// What several parts of each file need.
     shared: Vec<SharedPieces>,
 }
@@ -388,7 +392,8 @@ impl Reader for VortexReader<'_> {
         let data = part.data.expect("the engine has fetched it");
         let fetched = Fetched::new(needed, &data.ranges);
         let conditions = self.conditions.get(part.file).map_or(Conditions::default(), |conditions| conditions.into());
-        let scan = of.file.scan(&fetched, self.with.memory).only(conditions).sharing(&self.shared[part.file], self.table.rows_of(part.of_table.start));
+        let patterns = self.patterns.iter().filter_map(|(column, patterns)| Some((of.number(*column)?, &patterns[..]))).collect();
+        let scan = of.file.scan(&fetched, self.with.memory).only(conditions).with_patterns(patterns).sharing(&self.shared[part.file], self.table.rows_of(part.of_table.start));
         let columns: Vec<(usize, Type)> = thread.columns.iter().map(|column| (of.number(column.number).expect("the engine only asks for those that are there"), column.ty)).collect();
         let spaces: &mut Spaces = thread.own.get();
         let mut batches = scan.batches_in(&columns, rows).with(std::mem::take(spaces));
@@ -416,6 +421,10 @@ struct OneBatch<'b, 'a>(Batch<'b, 'a>);
 impl ReadBatch for OneBatch<'_, '_> {
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
         self.0.read(column, rows)
+    }
+
+    fn matching(&mut self, column: usize, pattern: usize, rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
+        self.0.matching(column, pattern, rows)
     }
 
     /// The numbers of the rows.

@@ -25,11 +25,11 @@ use crate::{
     limit::{QueryMemory, ReadMemory},
     opening::Opening,
     parquet::DIFFERENT,
-    reader::{self, Failure, Helping, ReadWith, Reader, Reading, fitting, note_given},
-    schedule::{self, Budget, Fetched, Helpers, Stop},
+    reader::{Giving, ScanProgress, fitting, note_given},
+    schedule::{self, Helpers, Stop},
     sink::Sink,
 };
-use extension::OpenFile;
+use extension::{Budget, Fetched, OpenFile, Progress, ReadWith, Reader, Reading};
 use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then, grouped};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -298,7 +298,7 @@ struct Running<'a> {
 }
 
 /// A part of the chunk with this number.
-struct OfChunk(usize, reader::Part);
+struct OfChunk(usize, extension::Part);
 
 impl Engine {
     /// Reads such a table with several threads, like [`Engine::scan_one`].
@@ -309,7 +309,9 @@ impl Engine {
         let wanted = &in_files.wanted;
         let casts = &Casts::new(scan, &facts, memory);
         let (sender, ready) = crossbeam_channel::unbounded::<Result<OfChunk>>();
-        let (is_done, rows, failure) = (&Notify::new(), &AtomicUsize::new(0), &Failure::default());
+        let (is_done, rows) = (&Notify::new(), &AtomicUsize::new(0));
+        let own_progress = Arc::new(ScanProgress::new(stop));
+        let progress: &Arc<dyn Progress> = &(own_progress.clone() as _);
         let chunks: &Mutex<HashMap<usize, Arc<Running>>> = &Mutex::default();
         let conditions = scan.conditions.iter().map(|condition| condition.column).chain(scan.text_conditions.iter().map(|condition| condition.column));
         let reads: BTreeSet<usize> = scan.reads().into_iter().chain(conditions).chain(scan.key_conditions.iter().map(|condition| condition.column)).chain(scan.text_key_conditions.iter().map(|condition| condition.column)).collect();
@@ -325,19 +327,15 @@ impl Engine {
             threads: self.options.threads,
             most,
             first,
-            limit: Some((rows, MOST_ROWS)),
-            failure,
             memory,
-            pool: &self.read_buffers,
-            io: &self.io,
-            stop,
+            progress,
         };
         // The first files say how far to read ahead.
         let Reading { each, ahead: [start_with, most_ahead], in_order, .. } = table.first().start(scan, with(0));
         let (budget, threads) = (Budget::new(start_with, most_ahead), if in_order { 1 } else { fitting(self.options.threads, each, memory, stop) });
         // Whoever makes the morsels waits if nobody needs them yet.
         let (to_fetch, mut morsels) = mpsc::channel(if scan.can_end_early { 1 } else { 1 << 10 });
-        let make = |(number, part): (usize, reader::Part), data: Fetched| OfChunk(number, reader::Part { data: Some(data), ..part });
+        let make = |(number, part): (usize, extension::Part), data: Fetched| OfChunk(number, extension::Part { data: Some(data), ..part });
         let fetching = self.io.spawn(schedule::fetch_all(poll_fn(move |context| morsels.poll_recv(context)), make, sender.clone(), budget.clone(), self.read_buffers.clone(), stop.clone()));
 
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
@@ -352,8 +350,10 @@ impl Engine {
                 chunk.left.fetch_add(1, Relaxed);
                 give(OfChunk(number, part));
             };
-            let helping = Helping { helpers, give: &give };
-            chunk.table.run((&*chunk.reader, part), (kernels, in_files, casts), None, (buffers, memory), sink, &helping)?;
+            let helping = Giving { helpers, give: &give };
+            // For the others, that's known before anything is read.
+            let limit = chunk.table.known().is_none().then_some((rows, MOST_ROWS));
+            chunk.table.run((&*chunk.reader, part), (kernels, in_files, casts), None, (buffers, memory, limit), sink, &helping)?;
             // Then its files don't take memory anymore.
             if chunk.left.fetch_sub(1, Relaxed) == 1 {
                 chunks.lock().unwrap().remove(&number);
@@ -400,7 +400,6 @@ impl Engine {
                     let Chunk { table, memory: held } = chunk;
                     files += table.files().len();
                     let Reading { parts, reader, count: left, numbers, .. } = table.start(scan, with(morsels));
-                    // They'd know that they have too many rows before anything is read.
                     if table.known().is_some_and(|known| rows.fetch_add(known.table.pieces().iter().map(|piece| piece.rows).sum(), Relaxed) > MOST_ROWS) {
                         return Err(Error::NeedsAllFiles);
                     }
@@ -415,7 +414,7 @@ impl Engine {
                             streaming.drain(..).for_each(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
                             for _ in 0..feeders.min(threads) {
                                 let (chunk, sender, budget) = (chunk.clone(), sender.clone(), budget.clone());
-                                streaming.push(scope.spawn(move || chunk.reader.feed(&budget, threads, &|part| sender.send(part.map(|part| OfChunk(number, part))).is_ok())));
+                                streaming.push(scope.spawn(move || chunk.reader.feed(&budget, threads, &|part| sender.send(part.map(|part| OfChunk(number, part)).map_err(Error::from)).is_ok())));
                             }
                         }
                     }
@@ -451,6 +450,6 @@ impl Engine {
         note_given(given, stop);
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);
-        failure.take().map_or(Ok(sinks), Err)
+        own_progress.take_failure().map_or(Ok(sinks), Err)
     }
 }

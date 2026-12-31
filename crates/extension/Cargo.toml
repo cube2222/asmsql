@@ -5,4 +5,9 @@ edition.workspace = true
 
 [dependencies]
 backend = { path = "../backend" }
+futures-core = "0.3.34"
 thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt"] }

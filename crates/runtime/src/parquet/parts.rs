@@ -16,9 +16,9 @@ use super::{
 };
 use crate::{
     Result,
-    schedule::Helpers,
     sink::BATCH,
 };
+use extension::Helping;
 use std::{
     collections::VecDeque,
     time::Duration,
@@ -135,9 +135,8 @@ impl Opening {
 
 /// Decides when a thread gives away parts of its row group.
 pub struct Sharing<'a> {
-    pub helpers: &'a Helpers<'a>,
-    /// Puts a morsel into the queue.
-    pub give: &'a dyn Fn(Morsel),
+    pub helping: &'a dyn Helping,
+    pub part: &'a dyn Fn(Morsel) -> extension::Part,
     pub least: Duration,
 }
 
@@ -175,7 +174,7 @@ impl Work {
 impl Sharing<'_> {
     /// Gives away some of the parts that a thread has left, after a batch with this many rows. `opening` looks at all pages, and `with` makes a morsel of some parts.
     pub fn share(&self, work: &mut Work, rows: usize, opening: impl FnOnce() -> Result<Opening>, with: impl Fn(VecDeque<Part>) -> Morsel) -> Result<()> {
-        let mut helpers = self.helpers.count();
+        let mut helpers = self.helping.count();
         if work.parts.is_empty() || helpers == 0 {
             work.since = None;
             return Ok(());
@@ -228,10 +227,7 @@ impl Sharing<'_> {
         for _ in 0..helpers {
             let given = work.parts.split_off(work.parts.len() - each);
             work.left -= given.iter().map(Part::rows).sum::<usize>();
-            (self.give)(with(given));
-        }
-        if helpers > 0 {
-            self.helpers.call();
+            self.helping.give((self.part)(with(given)));
         }
     }
 }

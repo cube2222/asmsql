@@ -7,6 +7,7 @@ use crate::{
     sink::{BATCH, Sink},
 };
 use compiler::{ColumnBatch, ColumnType, Facts, PLACES_IN_MORSEL, PipelineColumn, ROWS_PER_STEP};
+use extension::Chosen;
 use std::{ops::Range, sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}}};
 
 pub struct ChosenTable {
@@ -70,30 +71,32 @@ impl ChosenRows {
         &self.bits[self.starts[morsels.start]..self.starts[morsels.end]]
     }
 
-    /// Whether anything of these morsels is needed.
-    pub fn has_any(&self, morsels: Range<usize>) -> bool {
-        self.bits(morsels).iter().any(|word| word.load(Relaxed) != 0)
+    /// `columns` are those of the scan.
+    pub fn of_morsels<'a>(&'a self, morsels: Range<usize>, columns: &'a [PipelineColumn]) -> OfMorsel<'a> {
+        OfMorsel { bits: self.bits(morsels), rows: vec![], columns, picked: columns.iter().map(|_| Picked::default()).collect() }
+    }
+}
+
+impl Chosen for ChosenRows {
+    fn has_any(&self, parts: Range<usize>) -> bool {
+        self.bits(parts).iter().any(|word| word.load(Relaxed) != 0)
     }
 
-    /// The parts of some morsels with chosen rows, and with few others in between. They start at whole words. `rows` is how many there are in total.
-    pub fn stretches(&self, morsels: Range<usize>, rows: usize) -> impl Iterator<Item = Range<usize>> {
+    /// They start at whole words.
+    fn stretches(&self, parts: Range<usize>, rows: usize) -> Vec<Range<usize>> {
         /// Nothing is gained from skipping fewer words than this, because pages have thousands of rows.
         const FEWEST: usize = 16;
-        let bits = self.bits(morsels);
+        let bits = self.bits(parts);
         let mut words = (0..bits.len()).filter(|word| bits[*word].load(Relaxed) != 0).peekable();
-        std::iter::from_fn(move || {
-            let start = words.next()?;
+        let mut stretches = vec![];
+        while let Some(start) = words.next() {
             let mut end = start + 1;
             while let Some(word) = words.next_if(|word| *word < end + FEWEST) {
                 end = word + 1;
             }
-            Some(64 * start..rows.min(64 * end))
-        })
-    }
-
-    /// `columns` are those of the scan.
-    pub fn of_morsels<'a>(&'a self, morsels: Range<usize>, columns: &'a [PipelineColumn]) -> OfMorsel<'a> {
-        OfMorsel { bits: self.bits(morsels), rows: vec![], columns, picked: columns.iter().map(|_| Picked::default()).collect() }
+            stretches.push(64 * start..rows.min(64 * end));
+        }
+        stretches
     }
 }
 

@@ -4,34 +4,10 @@ use crate::{
     bound::{Bound, Start},
     extremes::Extremes,
     file_columns::FileColumns,
-    reader::BestPieces,
 };
 use compiler::{BestFirst, Condition, ExtremeColumn, FirstKey, Scan, Type};
-use extension::{BestKey, BestRows, KeyOrder, Piece, Statistics};
-use std::{
-    collections::{BTreeSet, HashSet},
-    sync::Arc,
-};
-
-/// A table that knows something about its pieces.
-pub trait Pieces {
-    fn pieces(&self) -> &[Piece];
-
-    /// Of one of its own columns, and not of those that come from the names of files. The same goes for its type.
-    fn statistics(&self, piece: usize, column: usize) -> Statistics<'_>;
-
-    fn type_of(&self, column: usize) -> Type;
-
-    /// How many bytes some of its columns have in a piece, or 0 if nobody knows.
-    fn bytes(&self, _piece: usize, _columns: &BTreeSet<usize>) -> u64 {
-        0
-    }
-
-    /// How many rows each part of the table has, in order. If single rows are read again, a reader leaves out the parts without any of them. A piece can have several.
-    fn parts(&self) -> Box<dyn Iterator<Item = usize> + '_> {
-        Box::new(self.pieces().iter().map(|piece| piece.rows))
-    }
-}
+use extension::{BestKey, BestPieces, BestRows, KeyOrder, Piece, Pieces, Statistics};
+use std::{collections::HashSet, sync::Arc};
 
 /// Everything that's known about the pieces of a table.
 #[derive(Clone, Copy)]

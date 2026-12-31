@@ -17,10 +17,9 @@ use super::{
 };
 use crate::{
     broken::{catch, require},
-    schedule::Stop,
     storage::{FileBytes, Storage},
 };
-use extension::{BestKey, BestRows, Bound, Hints, Start, Statistics};
+use extension::{BestKey, BestRows, Bound, Hints, Progress, Start, Statistics};
 use compiler::{Condition, KeyCondition, TextCondition, TextKeyCondition};
 use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
@@ -47,7 +46,7 @@ pub struct PageFilter {
 #[derive(Clone)]
 pub struct Stretch {
     pub rows: Range<usize>,
-    /// The smallest start that they can have by each key. See [`Stop::is_needed`].
+    /// The smallest start that they can have by each key. See [`Progress::is_needed`].
     pub least: Vec<Start>,
 }
 
@@ -222,7 +221,7 @@ impl PageFilter {
     }
 
     /// Which rows of a row group can be needed, in their order. `None` if nothing says that, or if it's nearly all of them. `read` returns a part of the file, if that's possible.
-    pub fn select(&self, table: &ParquetTable, file: usize, group: &RowGroup, stop: &Stop, read: impl Fn(&Range<u64>) -> Option<FileBytes>) -> Option<Vec<Stretch>> {
+    pub fn select(&self, table: &ParquetTable, file: usize, group: &RowGroup, progress: &dyn Progress, read: impl Fn(&Range<u64>) -> Option<FileBytes>) -> Option<Vec<Stretch>> {
         if !self.success.is_worth_it() {
             return None;
         }
@@ -240,7 +239,7 @@ impl PageFilter {
         }
         let count = |rows: &[Stretch]| rows.iter().map(|stretch| stretch.rows.len()).sum::<usize>();
         let (selected, probably) = match self.best.as_ref().zip(of_best) {
-            Some((best, pages)) => stretches(best, &rows, &pages, table, file, group, stop),
+            Some((best, pages)) => stretches(best, &rows, &pages, table, file, group, progress),
             None => {
                 let selected: Vec<Stretch> = rows.into_iter().map(Stretch::from).collect();
                 let count = count(&selected);
@@ -276,7 +275,7 @@ impl PageFilter {
 
 /// Splits rows by the pages of the column that decides about their order, and leaves out what can't be among the first ones. Also returns how many rows are probably needed
 /// once some of these pages were read.
-fn stretches(best: &BestRows, rows: &[Range<usize>], pages: &Pages, table: &ParquetTable, file: usize, group: &RowGroup, stop: &Stop) -> (Vec<Stretch>, usize) {
+fn stretches(best: &BestRows, rows: &[Range<usize>], pages: &Pages, table: &ParquetTable, file: usize, group: &RowGroup, progress: &dyn Progress) -> (Vec<Stretch>, usize) {
     let of_table = &table.columns[best.keys[0].column];
     // Pages don't say it if the whole row group has none.
     let nullable = of_table.files[file].statistics(group, &table.files[file].metadata, of_table.ty).can_have_nulls();
@@ -298,11 +297,11 @@ fn stretches(best: &BestRows, rows: &[Range<usize>], pages: &Pages, table: &Parq
         Bound::of_enough(ends, best.needed, key.descending)
     }).collect();
     if best.is_certain {
-        bounds.iter().enumerate().for_each(|(number, bound)| stop.tighten(number, Some(bound.clone())));
+        bounds.iter().enumerate().for_each(|(number, bound)| progress.tighten(number, bound.clone()));
     }
     let is_among_first = |stretch: &Stretch| stretch.least.iter().zip(&bounds).any(|(least, bound)| bound.admits(least));
-    let probably = all.iter().filter(|(stretch, _)| is_among_first(stretch) && stop.is_needed(&stretch.least)).map(|(stretch, _)| stretch.rows.len()).sum();
-    all.retain(|(stretch, _)| (!best.is_certain || is_among_first(stretch)) && stop.is_needed(&stretch.least));
+    let probably = all.iter().filter(|(stretch, _)| is_among_first(stretch) && progress.is_needed(&stretch.least)).map(|(stretch, _)| stretch.rows.len()).sum();
+    all.retain(|(stretch, _)| (!best.is_certain || is_among_first(stretch)) && progress.is_needed(&stretch.least));
     (all.into_iter().map(|(stretch, _)| stretch).collect(), probably)
 }
 

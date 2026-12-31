@@ -8,6 +8,7 @@ use crate::{
     reduce::{ReduceBuffers, ReduceKernels},
     joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
+    broken::fail,
     limit::QueryMemory,
     pick::pick_bits,
     order::{Order, Shared},
@@ -21,13 +22,13 @@ use compiler::{
     compare_columns,
     json_values::{find_kernel, find_unusual},
 };
-use extension::{ListValues, Unread};
+use extension::{ListValues, Memory, Unread};
 use std::{
     ops::Range,
     ptr::null,
     slice::from_raw_parts,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::Instant,
@@ -101,29 +102,31 @@ pub struct TextKernels<'a> {
     kernels: Vec<OnceLock<Kernel>>,
     /// For strings that those can't do.
     others: Vec<OnceLock<Kernel>>,
-    /// For columns with lists of which only one text matters: whether a text is that one.
-    of_values: Vec<OnceLock<ValueKernel>>,
 }
 
-struct ValueKernel {
-    function: TextFunction,
-    kernel: Kernel,
-    other: OnceLock<Kernel>,
+/// Whether a text is one that a query [asks](extension::ListQuestion) for, among the values of a list. Each function is only generated once.
+pub struct SameTexts<'a> {
+    all: Vec<(TextFunction, [OnceLock<Kernel>; 2])>,
+    memory: &'a dyn Memory,
+}
+
+impl<'a> SameTexts<'a> {
+    pub fn new(texts: impl Iterator<Item = Arc<[u8]>>, memory: &'a dyn Memory) -> Self {
+        SameTexts { all: texts.map(|text| (TextFunction::Equals(text), Default::default())).collect(), memory }
+    }
+
+    /// For one of these.
+    pub fn get(&'a self, text: &[u8]) -> TextKernel<'a> {
+        let is_same = |(function, _): &&(TextFunction, _)| matches!(function, TextFunction::Equals(other) if **other == *text);
+        let (function, [kernel, other]) = self.all.iter().find(is_same).expect("the query asks for it");
+        TextKernel::new(function, kernel.get_or_init(|| compile(|| function.generate())), other, self.memory)
+    }
 }
 
 impl<'a> TextKernels<'a> {
     pub fn new(columns: &'a [PipelineColumn], memory: &'a QueryMemory) -> Self {
         let kernels = || columns.iter().map(|_| OnceLock::new()).collect();
-        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect() }
-    }
-
-    /// Whether a value of a list in this column is the same as a text. It has to be the same one every time.
-    pub fn is_same(&'a self, column: usize, text: &[u8]) -> TextKernel<'a> {
-        let ValueKernel { function, kernel, other } = self.of_values[column].get_or_init(|| {
-            let function = TextFunction::Equals(text.into());
-            ValueKernel { kernel: compile(|| function.generate()), function, other: OnceLock::new() }
-        });
-        TextKernel::new(function, kernel, other, self.memory)
+        TextKernels { columns, memory, kernels: kernels(), others: kernels() }
     }
 
     /// The function that takes the place of a column, if there is one.
@@ -154,7 +157,7 @@ pub struct TextKernel<'a> {
     function: &'a TextFunction,
     kernel: TextFn,
     other: &'a OnceLock<Kernel>,
-    memory: &'a QueryMemory,
+    memory: &'a dyn Memory,
 }
 
 /// Memory for functions that need some, see [`TextWork`]. New strings stay there until it's used again.
@@ -166,14 +169,14 @@ pub struct WorkBuffers {
 }
 
 impl WorkBuffers {
-    pub fn reserve(&mut self, size: WorkSize, memory: &QueryMemory) -> TextWork {
+    pub fn reserve(&mut self, size: WorkSize, memory: &dyn Memory) -> TextWork {
         let WorkBuffers { strings, stack, bitmap } = self;
         for (buffer, size) in [(&mut *strings, size.strings), (stack, size.stack), (bitmap, size.bitmap)] {
             let before = buffer.capacity();
             if size > before {
                 // At least twice as much, so that it rarely has to grow. Nothing is ever in there, so the old one can go first.
                 let size = size.max(2 * before);
-                memory.keep(size - before);
+                memory.take(size - before).unwrap_or_else(|error| fail(error));
                 *buffer = Vec::new();
                 buffer.reserve_exact(size);
             }
@@ -215,7 +218,7 @@ impl Results {
 }
 
 impl<'a> TextKernel<'a> {
-    pub fn new(function: &'a TextFunction, kernel: &Kernel, other: &'a OnceLock<Kernel>, memory: &'a QueryMemory) -> Self {
+    pub fn new(function: &'a TextFunction, kernel: &Kernel, other: &'a OnceLock<Kernel>, memory: &'a dyn Memory) -> Self {
         TextKernel { function, kernel: unsafe { kernel.function() }, other, memory }
     }
 

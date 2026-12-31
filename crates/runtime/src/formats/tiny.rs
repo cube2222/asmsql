@@ -10,23 +10,16 @@
 //! only answers these questions, in the order in which they come up here:
 //!
 //! 1. What is it called? ([`FileFormat`])
-//! 2. What does the engine have to know about a single file? ([`Opener`])
-//! 3. What do some files look like as a table? ([`TableOpener`], and the [`schema`](Contents::schema) of [`Contents`])
-//! 4. Which parts can threads read on their own, and which bytes do they need? ([`Contents::read`])
+//! 2. What does the engine have to know about a single file? ([`Opener::open`])
+//! 3. What do some files look like as a table? ([`Opener::table`] and [`Table::schema`])
+//! 4. Which parts can threads read on their own, and which bytes do they need? ([`Table::read`])
 //! 5. Which rows are in such a part? ([`Reader`], and [`ReadBatch`] for up to 2,048 rows at once)
 //!
 //! With `read`, it also gets hints, such as conditions. A format can ignore them, and this one ignores all of them.
 
-// What's still missing in the crate `extension`.
-use super::{Contents, NewTable, TableFormat, TableOpener};
-use crate::{
-    Result,
-    from_file::FromFile,
-    reader::{Helping, NeededFiles, Own, Part, ReadWith, Reader, Reading},
-    schedule::Fetch,
-};
 use extension::{
-    BATCH, BoxFuture, ColumnBatch, Error, FileFormat, GivenOption, Names, OpenFile, Opener, ROWS_PER_STEP, ReadBatch, ReadMemory, Schema, Storage, Type, Values, WrongOption,
+    BATCH, BoxFuture, ColumnBatch, Error, Fetch, FileFormat, GivenOption, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, ROWS_PER_STEP, ReadBatch, ReadWith, Reader, Reading, Result, Schema, Storage, Table, Thread, Type, Values,
+    WrongOption,
 };
 use futures_util::{StreamExt, stream};
 use std::{future::ready, ops::Range, ptr::null, sync::Arc};
@@ -51,10 +44,8 @@ impl FileFormat for Tiny {
     fn check(&self, _options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
         Ok(())
     }
-}
 
-impl TableFormat for Tiny {
-    fn opener(&self, _table: &NewTable) -> Arc<dyn TableOpener> {
+    fn opener(&self, _table: &NewTable) -> Arc<dyn Opener> {
         Arc::new(Tiny)
     }
 }
@@ -80,7 +71,7 @@ impl Header {
 }
 
 impl Opener for Tiny {
-    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>> {
         Box::pin(async move {
             let failed = |source| Error::Io { name: file.name(), source };
             let size = file.size().await.map_err(failed)?;
@@ -98,20 +89,19 @@ impl Opener for Tiny {
             Ok(OpenFile { file, size, content: Arc::new(header), again: None })
         })
     }
-}
 
-// 3. What do some files look like as a table?
+    // 3. What do some files look like as a table?
 
-impl TableOpener for Tiny {
+    /// Yes, because the first line was read.
     fn knows_columns(&self) -> bool {
         true
     }
 
-    fn table(self: Arc<Self>, files: Vec<OpenFile>, _like: Option<Arc<dyn Contents>>) -> BoxFuture<Result<Arc<dyn Contents>>> {
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, _like: Option<Arc<dyn Table>>) -> BoxFuture<Result<Arc<dyn Table>>> {
         let table = TinyTable { files };
         let different = (1..table.files.len()).find(|file| table.header(*file).names != table.header(0).names);
         Box::pin(ready(match different {
-            Some(file) => Err(Error::Unreadable(format!("{} has other columns than {}", table.files[file].file.name(), table.files[0].file.name())).into()),
+            Some(file) => Err(Error::Unreadable(format!("{} has other columns than {}", table.files[file].file.name(), table.files[0].file.name()))),
             None => Ok(Arc::new(table) as _),
         }))
     }
@@ -128,7 +118,7 @@ impl TinyTable {
     }
 }
 
-impl Contents for TinyTable {
+impl Table for TinyTable {
     /// It doesn't know anything about the numbers in there, or how many there are.
     fn schema(&self) -> Schema {
         Schema::unknown(self.header(0).names.iter().map(|name| (name.clone(), Type::Int64)))
@@ -155,7 +145,7 @@ struct TinyReader {
 }
 
 impl Reader for TinyReader {
-    fn run(&self, part: Part, _own: &mut Own, _memory: &ReadMemory, to: &mut FromFile, _helping: &Helping) -> Result<()> {
+    fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
         let number = part.own.downcast_ref::<usize>().expect("`read` has put it there");
         let fetched = part.data.expect("the engine has fetched it");
         let row = self.table.header(part.file).row();
@@ -167,7 +157,7 @@ impl Reader for TinyReader {
                 // Generated code goes through whole steps, also at the end.
                 numbers.chain([0; ROWS_PER_STEP]).collect()
             };
-            let columns = to.columns().iter().map(|wanted| column(wanted.number)).collect();
+            let columns = thread.columns.iter().map(|wanted| column(wanted.number)).collect();
             let rows = i * BATCH..i * BATCH + rows.len() / row;
             // SAFETY: each column has a number for all of these rows, and for one more step.
             unsafe { to.batch(&mut TinyBatch { columns, rows: rows.clone() }, rows)? };
@@ -186,7 +176,7 @@ struct TinyBatch {
 }
 
 impl ReadBatch for TinyBatch {
-    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<Values>> {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
         // If only some rows are needed, it isn't faster to return just these.
         let all = ColumnBatch { values: self.columns[column].as_ptr().cast(), valid: null() };
         Ok(rows.is_none().then_some(Values::Rows(all)))

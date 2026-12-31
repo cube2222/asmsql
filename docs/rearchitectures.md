@@ -4,6 +4,7 @@ A history of major changes to how the codebase is organized, such as its layout 
 
 Newest first. Each entry has a date and one or two sentences on what changed and why:
 
+- **2026-12-31:** Parquet, CSV and JSON are formats behind an interface, which is the crate `extension`. They only turn files into batches of columns, and the engine does everything else once for all of them, such as fetching, skipping row groups, functions of texts and casts. Extensions need that. Before, each format had its own way through the engine, from finding files to starting threads.
 - **2026-12-26:** Everything that makes plans better is in one module, `optimizer/`, as a list of small rules that look at a whole statement. A planner in the compiler says which part runs next, and plans the rest again when it's finished. The runtime only runs what it's told. Before, these decisions were spread over the front end, the compiler and the runtime, and each one only saw its own part of a statement.
 - **2026-12-25:** A statement is a program of several queries, whose results other queries can use as constants or tables, and each table in a plan says where its rows come from. Subqueries need that. Before, a statement was exactly one query over real tables.
 - **2026-12-25:** Joins are a tree in the plan, with a kind and a condition for each join. Before, a plan only had a list of tables, and all conditions came in a filter after them, which only works for inner joins.

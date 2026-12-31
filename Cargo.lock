@@ -190,7 +190,9 @@ name = "extension"
 version = "0.1.0"
 dependencies = [
  "backend",
+ "futures-core",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -18,7 +18,8 @@
 //! thrown away, and the piece starts again, now with all it needs.
 
 use super::compressed::PieceStart;
-use crate::{broken::require, compress::deflate::Checksum, decompress::{Checks, Decompressor, LastBytes, Start, WRONG_CHECKSUM, find_start}, schedule::Fetched};
+use crate::{broken::require, compress::deflate::Checksum, decompress::{Checks, Decompressor, LastBytes, Start, WRONG_CHECKSUM, find_start}};
+use extension::Fetched;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Condvar, Mutex},
@@ -310,7 +311,8 @@ impl Drop for Part {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{broken::reading, decompress::tests::Folder, guard::{Side, protect_here}, schedule::BufferPool, storage::FileBytes};
+    use crate::{broken::reading, decompress::tests::Folder, guard::{Side, protect_here}};
+    use extension::{BufferPool, FileBytes};
     use std::{fs, process::Command, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
 
     /// Decompresses a file with several threads, and maybe with memory that can't be accessed on one side of all buffers. Some pieces can have a start that was found, but is wrong. Also returns

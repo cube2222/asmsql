@@ -8,6 +8,17 @@ How Parquet, JSON and CSV files are read, also from S3.
 - **A column is only read once something asks for it.** Filters go first, so all others are only needed in the rows that are left.
 - **Threads that process data don't wait for files.** IO tasks fetch it ahead of them.
 
+## What formats do, and what the engine does
+
+Parquet, CSV and JSON are only known to the engine as a list of formats (`runtime/src/formats.rs`). Everything that they share with it is in the crate `extension`. `runtime/src/formats/tiny.rs` is a whole format in 200 lines, and shows how to write one.
+
+| | Does |
+|---|---|
+| **A format** | Opens files, says what their columns are, splits them into parts, and turns the bytes of a part into batches of columns |
+| **The engine** | Finds the files, decides which of them and which row groups are needed, fetches the bytes, and counts memory. It calculates functions of texts, and adds `filename`, folders, row numbers, and casts for files with other types |
+
+A format also gets hints, such as conditions, a limit, or which rows can be the best ones. It can ignore them, because the engine looks at every row again.
+
 ## How a Parquet file is read
 
 A Parquet file has **row groups**, where every column has its own **pages**. The **footer** at the end says where they are. An example with [TPC-H's tables](../development.md#data-and-tools):
@@ -203,6 +214,7 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 - **The smallest and largest values in a footer are only bounds.** Long texts can be cut off, and some writers don't mention `NaN`. Nobody checks them, so wrong ones give wrong results. Sizes of memory must never come from them.
 - **Strings point into pages,** and are only valid until the next batch, unless they're copied.
 - **Nothing is read twice.** Rows that were removed never come back.
+- **A format reads each row group that's needed exactly once, and no other one.** What the engine knows about the others can be a part of the result already. Nobody would notice a row group that was lost while they are sorted, so Parquet checks that none is left.
 - **Every part has a number, in the order of the file,** also those without any needed rows. A `LIMIT` and everything else that keeps the order waits for all of them.
 - **The order of filters never decides whether a query fails.** One that fails waits for the others, which may remove that row.
 
@@ -217,6 +229,8 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 
 ## Where things are
 
+- `crates/extension/src/`: `format.rs`, `table.rs`, `reader.rs`, `batch.rs`, `wanted.rs`, `best.rs`, `fetch.rs`
+- `crates/runtime/src/`: `file_table.rs`, `from_file.rs`, `skipping.rs`, `growing.rs` for everything around formats
 - `crates/runtime/src/`: `parquet/`, `broken.rs`, `lines/`, `web/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
 - `crates/compiler/src/`: `decode.rs`, `decode_text.rs`, `levels.rs`, `snappy.rs`, `zstd/`, `lines/`
 - `crates/runtime/tests/broken/`: broken files

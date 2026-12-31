@@ -12,12 +12,12 @@ use super::{
     search::{count, find, find_far},
     split::{After, Before, STATES, State},
 };
-use crate::{Result, Type, kernels, schedule::{BufferPool, Fetched}};
+use crate::{Result, Type, kernels};
 use compiler::{
     Bytes, Converter, Fields, Guess, NullsFn, ReadAs, Zone, ends, type_named,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
 };
-use extension::Unread;
+use extension::{BufferPool, Fetched, Unread};
 use std::{
     collections::HashMap,
     ops::Range,

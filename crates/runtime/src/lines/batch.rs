@@ -466,13 +466,13 @@ mod tests {
         limit::{QueryMemory, unlimited},
         lines::State,
         storage::InMemory,
-        reader::ReadWith,
+        reader::ScanProgress,
         schedule::{Cancel, Stop},
         wanted::InFiles,
     };
     use compiler::{LINES_SLACK, Pipelines};
+    use extension::{Progress, ReadWith};
     use std::sync::Arc;
-    use tokio::runtime::Runtime;
 
     /// Others may look at what's in place of a null. That's never a string from an earlier batch, which may not exist anymore,
     /// and never a number that something could fail for.
@@ -490,8 +490,7 @@ mod tests {
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
             let of_files = InFiles::new(&pipelines.scan, &files.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
-            let (pool, failure) = Default::default();
-            let (io, stop) = (Runtime::new().unwrap(), Stop::new(&Cancel::new()));
+            let progress: Arc<dyn Progress> = Arc::new(ScanProgress::new(&Stop::new(&Cancel::new())));
             let with = ReadWith {
                 wanted: &of_files.wanted,
                 chosen: None,
@@ -501,12 +500,8 @@ mod tests {
                 threads: 1,
                 most: usize::MAX,
                 first: 0,
-                limit: None,
-                failure: &failure,
                 memory: &memory,
-                pool: &pool,
-                io: &io,
-                stop: &stop,
+                progress: &progress,
             };
             let scan = Scan::new(table.clone(), &[true], table.pieces(None, 1).0, with);
             let start = if format == LineFormat::Json { 0 } else { 4 };

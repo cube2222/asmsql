@@ -159,11 +159,6 @@ impl Link {
     pub fn has_rest(&self) -> bool {
         !self.rest.is_empty()
     }
-
-    /// Whether a table on its left can have all of its keys.
-    pub fn connects_left(&self, table: usize) -> bool {
-        self.left.contains(&table)
-    }
 }
 
 /// Which row of a table is the best match. See [`BestMatch`](crate::BestMatch).

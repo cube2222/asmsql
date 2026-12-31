@@ -610,6 +610,27 @@ fn rows_that_are_marked_twice() {
     }
 }
 
+/// If rows of a stored table come at the end because they had no match, each of its parts is complete at some time. After that, other tables are still needed for the next part.
+#[test]
+fn parts_of_two_tables_that_are_needed_again() {
+    let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
+    // Every third row of `left` has a match, and each one has two of them.
+    let left = vec![("k".to_string(), ints(3000, &|row| row))];
+    let right = vec![("k".to_string(), ints(20_000, &|row| if row < 2000 { row / 2 * 3 } else { 10_000 + row })), ("m".into(), ints(20_000, &|row| row % 5000))];
+    let other = vec![("m".to_string(), ints(5000, &|row| row))];
+    for largest_round in [usize::MAX, 20_000] {
+        let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
+        let joins = JoinOptions { largest_round, ..Default::default() };
+        let mut engine = Engine::new(Options { spill, joins, record: true, ..options() });
+        for (name, columns) in [("l", &left), ("r", &right), ("o", &other)] {
+            engine.add(name, MemoryTable::new(columns.clone()));
+        }
+        let result = engine.query("SELECT count(*), count(r.k), count(o.m), sum(l.k) FROM l LEFT JOIN (r JOIN o ON o.m = r.m) ON l.k = r.k").unwrap();
+        assert_eq!(numbers(&result), [4000, 2000, 2000, (0..3000).sum::<i64>() + (0..1000).map(|row| 3 * row).sum::<i64>()]);
+        assert!(result.record.iter().any(|note| note.text.contains("l in ") && note.text.contains("o in ")), "both tables are on disk");
+    }
+}
+
 /// Joins of tables with uneven keys, some of which are on disk, with any limits and options. They have to return the same as with enough memory.
 #[test]
 fn uneven_joins() {

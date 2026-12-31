@@ -188,7 +188,7 @@ impl FileBatch<'_, '_> {
                 let only = rows.filter(|_| are_last || wanted.len() == 1);
                 let asked = only.map_or(self.rows, |only| only.len());
                 read_rows.clear();
-                read_rows.extend(only.into_iter().flatten());
+                read_rows.extend_from_slice(only.unwrap_or_default());
                 let unread = if self.in_files.is_within_json(self.kernels.columns, number) { self.columns.unread(number, only)? } else { None };
                 let read = match unread {
                     Some(unread) => (Loaded::Unread(unread), asked),

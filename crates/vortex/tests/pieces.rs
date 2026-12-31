@@ -2,6 +2,15 @@
 
 #[allow(dead_code)]
 mod common;
+#[path = "../src/flat.rs"]
+#[allow(dead_code)]
+mod flat;
+#[path = "broken/handmade.rs"]
+#[allow(dead_code)]
+mod handmade;
+#[path = "broken/model.rs"]
+#[allow(dead_code)]
+mod model;
 
 use common::{InMemory, Limited, block_on, file, in_rows, printed};
 use extension::{
@@ -96,9 +105,13 @@ impl PassOn for Remembers<'_> {
 }
 
 fn open(name: &str, rows_of_piece: usize) -> Arc<dyn Table> {
+    open_bytes(file(name), rows_of_piece)
+}
+
+fn open_bytes(bytes: Vec<u8>, rows_of_piece: usize) -> Arc<dyn Table> {
     let format = VortexFormat { rows_of_piece };
-    let opener = format.opener(&NewTable { path: format!("{name}.vortex"), options: &[], by_name: false, zone: Zone::utc() });
-    let opened = block_on(opener.clone().open(Arc::new(InMemory(Arc::new(file(name)))))).unwrap();
+    let opener = format.opener(&NewTable { path: "x.vortex".into(), options: &[], by_name: false, zone: Zone::utc() });
+    let opened = block_on(opener.clone().open(Arc::new(InMemory(Arc::new(bytes))))).unwrap();
     block_on(opener.table(vec![opened], None)).unwrap()
 }
 
@@ -112,12 +125,21 @@ fn read(table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usi
     let Reading { parts, reader, .. } = table.clone().read(needed, with);
     let pool = Arc::new(BufferPool::default());
     let mut to = Remembers { types: &types, morsel: 0, rows: vec![], values: vec![vec![]; columns.len()] };
-    let (mut own, of_thread) = (Own::default(), ReadMemory::new(memory));
+    let (mut own, of_thread, mut used) = (Own::default(), ReadMemory::new(memory), vec![]);
     block_on(parts.for_each(|part| {
         let (mut part, fetch) = part.unwrap();
         part.data = Some(block_on(fetch.run(pool.clone(), None)).unwrap());
-        // Every other part could be the last one with the same bytes, so nothing may refer to these afterwards.
         reader.run(part, Thread { columns: &wanted.columns, own: &mut own, memory: &of_thread, helping: &Nobody }, &mut to).unwrap();
+        // Nothing may refer to the bytes of a part once it's done. The next one would read the same ones to the same place, and hide that.
+        loop {
+            let mut buffer = pool.take(0);
+            if buffer.capacity() == 0 {
+                break;
+            }
+            buffer.resize(buffer.capacity(), 0);
+            buffer.fill(0xee);
+            used.push(buffer);
+        }
         ready(())
     }));
     (to.rows, to.values)
@@ -175,6 +197,15 @@ fn parts_share_dictionaries() {
         }
         assert_eq!(memory.used.load(Relaxed), 0);
     }
+}
+
+/// The same if the entries aren't compressed, and only a part of a piece. They would be right in the bytes of the first part that needs them.
+#[test]
+fn parts_share_plain_texts() {
+    let memory = Limited::new(1 << 20);
+    let (_, values) = read(&open_bytes(handmade::plain_texts(200), 64), &[0], Hints::default(), vec![0, 1, 2, 3], &memory);
+    let expected: Vec<&str> = handmade::PLAIN.into_iter().cycle().take(200).collect();
+    assert_eq!(values[0], expected);
 }
 
 /// Zones only save work. If there's no memory for them, or if they can't be read, all rows come.

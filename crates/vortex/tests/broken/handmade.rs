@@ -46,6 +46,7 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
         single_of(ty.write(), &[(CONSTANT, vec![], vec![], value)], 1, &[])
     }),
     ("very many rows with a dictionary of very many equal texts", true, || single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &[("vortex.dict", vec![(1, 1 << 38), (2, 3)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], vec![0x3a, 1, b'a'])], 1 << 39, &[])),
+    ("a dictionary of plain texts", true, || plain_texts(200)),
     ("an empty dictionary, and only nulls", true, || single(&[("vortex.dict", vec![(1, 0), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x08, 0]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
     ("a code that isn't in its dictionary", false, || single(&[("vortex.dict", vec![(1, 5), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
 ];
@@ -87,8 +88,23 @@ fn text_as(kind: u64, fields: Vec<Option<Flat>>) -> Vec<u8> {
     single_of(Flat::Table(vec![Some(Flat::Number(kind, 1)), Some(Flat::Table(fields))]).write(), &[("vortex.varbinview", vec![], vec![], text)], 1, &[])
 }
 
+/// A file with [`PLAIN`] texts in turns, in a dictionary that has them as they are. The official writer would compress them.
+pub fn plain_texts(rows: u64) -> Vec<u8> {
+    let ends = (0..=PLAIN.len()).map(|count| PLAIN[..count].iter().map(|text| text.len() as u32).sum::<u32>());
+    let nodes: Vec<Node> = vec![
+        ("vortex.dict", vec![(1, PLAIN.len() as u64), (2, 0)], vec![1, 2], vec![]),
+        ("vortex.primitive", vec![], vec![], (0..rows).map(|row| (row % PLAIN.len() as u64) as u8).collect()),
+        ("vortex.varbin", vec![(1, 2)], vec![3], PLAIN.concat().into()),
+        ("vortex.primitive", vec![], vec![], ends.flat_map(u32::to_le_bytes).collect()),
+    ];
+    single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &nodes, rows, &[])
+}
+
+pub const PLAIN: [&str; 3] = ["a text that's too long for sixteen bytes", "short", "another one that has to be somewhere else"];
+
 fn single_of(ty: Vec<u8>, nodes: &[Node], rows: u64, settings: &[(usize, Vec<u8>)]) -> Vec<u8> {
     let mut names: Vec<&str> = nodes.iter().map(|node| node.0).collect();
+    names.sort_unstable();
     names.dedup();
     fn tree(number: usize, nodes: &[Node], names: &[&str], settings: &[(usize, Vec<u8>)], buffers: &mut Vec<Vec<u8>>, left: &mut usize) -> Flat {
         let (name, fields, children, buffer) = &nodes[number];

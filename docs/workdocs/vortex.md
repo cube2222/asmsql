@@ -218,8 +218,8 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 
 **Built, before texts were done, so that people can use it:** `FROM 'x.vortex'` and `read_vortex(...)`. All of it is in `src/format.rs`, which only needs `extension`. `main.rs` of the program is the only other place that names Vortex.
 
-- **The simplest way came first:** a part has up to 65,536 rows, and says which bytes these need. Zones, conditions, and a better way to choose parts come next, with a measurement.
-- **Every column of all test files returns the same as over Parquet,** in more than 1,000 queries: as it is, sorted, grouped, filtered, cast to text, and with a `LIMIT`. If a query is an error, it has to be the same one.
+- **The simplest way came first:** a part has up to 65,536 rows, and says which bytes these need. Everything that saves work came after that.
+- **Every column of all test files returns the same as over Parquet,** in more than 2,000 queries: as it is, sorted, grouped, joined, filtered in several ways, cast to text, and with a `LIMIT`. If a query is an error, it has to be the same one.
 - **Folders, `filename`, row numbers and joins over several files** worked at the first attempt, because all of that is in the engine.
 - **Broken files go through the engine as well.** That found that a list of parts, made in advance, is dangerous: a file with a few hundred bytes can say that it has 2^47 rows. Now each part is made when it's needed. And a file with 2^40 rows or more is an error, because the engine can't number them.
 - **What was missing in the interface is there now:** a common way to match the columns of several files, how to choose rows for a sample, memory for `prepare`, and parts that fail.
@@ -241,11 +241,15 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **Whatever has few different texts becomes codes with entries,** also runs and sparse columns. So the engine calculates a function such as `LIKE` only once for each of them.
 - **Lengths, starts and codes are columns of numbers,** and use the kernels that were there already.
 - **Only some rows** are the same as all of them, with more ranges of codes. Blocks of 1,024 codes without any wanted row aren't unpacked.
-- **Entries have to own what they refer to.** Twice, they pointed to memory that was gone: a constant text that belonged to a column, and texts that weren't compressed, in the bytes of a part that was done. The first one was found by a check, and the second one was only noticed while writing it. A test for that now looks at every address.
+- **Entries have to own what they refer to,** because they're needed for longer than the bytes of a part. At first, a constant text belonged to a column that was gone. No test noticed what would happen if uncompressed texts stayed in the bytes of the part: the next part got the same buffer, with the same bytes at the same address. So one test looks at every address now, and another one overwrites the buffers of each part that's done. That one needed a file made by hand, because the official writer compresses such texts.
 - **Codes aren't compared one by one:** a kernel for OnPair only looks at as many bits as its dictionary has entries for, so any code is fine.
 - **A thousand random texts** with random encodings are compared with the simple decoder. Mistakes on purpose, such as leaving out the copies, are all noticed.
 
-**Not decided yet:** patterns on codes. That depends on how queries over Vortex compare with those over Parquet.
+**What's next, by the [numbers](../research/20261230-vortex.md#queries):** the four queries where others are still faster over the same files are all about texts.
+
+1. **Comparing with a text,** such as `URL = 'x'`: the lengths are known without decoding anything, so only texts with the right one have to be decoded. That would work for all encodings.
+2. **Few rows of a column with a shared dictionary:** only decode the entries that these need. Today, `Title` and `URL` of a single user take twice as long as over Parquet.
+3. **`LIKE '%x%'` on codes** of OnPair. DataFusion takes 31 ms for `'%express%'` and 16 for `'%google%'`, and we take 52 and 35. Our test kernel for it took 19 for the first one, including finding the rows.
 
 ## Choices
 

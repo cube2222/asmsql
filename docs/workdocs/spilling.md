@@ -45,7 +45,7 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 
 **Addresses of texts** are the only thing that isn't valid anymore after reading. Texts are copied into the block as it's written, by the kernel that copies them today (`Sorter::CopyTexts`), so rows have addresses within the block. The block also says at which address it was. After reading, a small kernel adds the difference to each address, and generated code works on the rows as if nothing had happened. That's cheaper than DuckDB's way, which keeps a list of all pages with texts, and only texts that are still needed are written.
 
-**One file for each run of a query.** On Linux, it never has a name (`O_TMPFILE`), and elsewhere it's deleted right after it's created. Only its owner could open it. It exists until we close it, so no files are ever left behind, also if the process is killed. A partition gives its space back as soon as it's read, by punching holes. If something runs a second time, such as sums that need 128 bits or joins that are planned again, the first run closes its file before that.
+**One file for each run of a query.** On Linux, it never has a name (`O_TMPFILE`), and elsewhere it's deleted right after it's created. Only its owner could open it. It exists until we close it, so no files are ever left behind, also if the process is killed. As soon as a block is read, others can use its space. And for every 64 MB that nobody needs anymore, the system is told, by punching holes in the background. If something runs a second time, such as sums that need 128 bits or joins that are planned again, the first run closes its file before that.
 
 **Writing:** a thread that has a full block hands it to an IO task, and goes on. Blocks on their way count towards the limit. If there are too many, the thread waits for one of them, so a slow disk slows down the query and doesn't fill the memory.
 
@@ -146,6 +146,32 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 **The table for merging a partition block by block has to be large from the start.** It used to begin small and grow. But blocks are pieces of a partition in the order of their hashes, so in a small table, all of their groups go to the same corner, and each one walks past many others. With `GROUP BY l_comment` and 500 MB, that took 9.1 to 11.0 s of CPU time, and 5.2 to 8.0 with a table that's as large as it may get. Generated code went from 8,900 samples in a profile to 1,700. (Other jobs ran meanwhile)
 
 **Left out:** packing numbers into bits, which would save a third more than splitting for the first query, but then zstd finds hardly anything. And Snappy, because both others are better.
+
+### On the real disk of the Linux machine
+
+This is ext4 on EBS, which does 130 MB/s. Measured on 2026-12-30 and 31, with 30M rows (TPC-H at scale factor 5). Each number is the time in ms for a single run, while other jobs used the same disk, so they differ a lot.
+
+| | Limit | Ours | DuckDB | DataFusion |
+|---|---|---|---|---|
+| Groups by two numbers | 500 MB | 757 | 1,571 | 3,315 |
+| | 250 MB | 677 | 2,800 | 2,326 |
+| Groups by comments | 500 MB | 4,506 | 4,395 | 8,307 |
+| | 250 MB | 3,063 | fails | 10,272 |
+| 5 numbers sorted by date, into a file | 500 MB | 5,867 | 7,558 | 9,838 |
+| | 250 MB | 2,574 | 9,679 | 10,771 |
+| Sorted comments, into a file | 500 MB | 6,358 | 11,513 | fails |
+| | 250 MB | 3,883 | fails | fails |
+
+- **Threads hardly wait for what they write,** because it fits into the page cache, and most of it is read again before the system has written it. They wait more for the files that the query reads.
+- **Punching a hole waits** if something is just being written to the file. Up to 3 of 8 threads did that at once if the disk was busy, and as many waited for the same lock with a new block. Each block had a hole of its own.
+- **Using the same space again** needs no such call. But then pages stay in the cache that nobody needs, and the system writes them to the disk at some time. So with holes alone, groups are slow on a busy disk, and with used space alone, sorts are. Both together are as good as the better one for each. That's how it works now:
+
+  | With 250 MB, while something else writes all the time | A hole for each block | Only use space again | Both, with holes in the background |
+  |---|---|---|---|
+  | Groups by comments, median of 8 runs | 3,440 | 1,972 | 1,762 |
+  | Sorted comments, median of 4 runs | 8,712 | 11,072 | 8,166 |
+
+- **There are no tiny blocks.** Before compressing, all but the last ones of a thread have at least 64 KB, also with 256 partitions and little memory, because there are fewer partitions then. After that, most have 20 to 140 KB. But the checksum of each block was written by a call of its own, so half of all writes had 8 bytes. Now it's a single call for each block.
 
 ## Step 3: sorts (built)
 

@@ -866,21 +866,24 @@ fn with_small_tables(delays: [u64; 3], fails: Fails, threads: usize, at_once: At
 }
 
 #[test]
-fn waiting_for_three_tables_takes_as_long_as_for_one() {
+fn three_tables_are_read_at_the_same_time_or_one_by_one() {
     const THREE: &str = "SELECT count(*), sum(first.x + second.x + third.y) FROM large, first, second, third WHERE a = first.id AND b = second.id AND c = third.id";
-    let time = |threads: usize, at_once: AtOnce| {
-        let (engine, _) = with_small_tables([100; 3], Fails::Never, threads, at_once);
-        let run = || {
-            let start = Instant::now();
-            assert_eq!(rows_of_one(&engine.query(THREE).unwrap()), 100);
-            start.elapsed()
-        };
-        (0..3).map(|_| run()).min().unwrap()
-    };
-    for threads in [1, 3] {
-        let [at_once, one_by_one] = [AtOnce::Small, AtOnce::Never].map(|at_once| time(threads, at_once));
-        // That's three times as long, apart from what else the machine does.
-        assert!(at_once.mul_f64(1.8) < one_by_one, "{threads} threads: {at_once:?} at once, {one_by_one:?} one by one");
+    for (threads, at_once, expected) in [(1, AtOnce::Small, 3), (3, AtOnce::Small, 3), (1, AtOnce::Never, 1), (3, AtOnce::Never, 1)] {
+        let (engine, files) = with_small_tables([200; 3], Fails::Never, threads, at_once);
+        let are_read = || [0, 1, 2].map(|number| files[number].0.reads.load(SeqCst) > 0);
+        let most = std::thread::scope(|scope| {
+            let query = scope.spawn(|| engine.query(THREE).unwrap());
+            let mut most = 0;
+            while !query.is_finished() {
+                // If one ends while another one starts, a single look could see both.
+                let (before, after) = (are_read(), are_read());
+                most = most.max((0..3).filter(|number| before[*number] && after[*number]).count());
+                std::thread::yield_now();
+            }
+            assert_eq!(rows_of_one(&query.join().unwrap()), 100);
+            most
+        });
+        assert_eq!(most, expected, "with {threads} threads");
     }
 }
 

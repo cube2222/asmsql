@@ -60,6 +60,7 @@
 - A `FULL JOIN` in a subquery that depends on others, if one side is a join whose condition is always false: `SELECT id, (SELECT 3 FROM (SELECT d.m FROM b JOIN d ON b.x = 5 AND false) AS t FULL JOIN (SELECT 6 AS n) AS u ON t.m = 1 WHERE u.n = c.k) FROM c`.
 
 - **Rare functions:** `jaro_winkler_similarity`, `sem`, `entropy` and `geomean` with `DISTINCT`, `histogram` of lists and structs, and in frames that slide over the rows `mode`, `sum(DISTINCT x)`, `median(DISTINCT x)` and quantiles of texts.
+- **Two tables with the same name from different schemas,** as in `FROM shop.public.orders JOIN shop.archive.orders ON public.orders.id = archive.orders.id`. The error says that `orders` is ambiguous, and `AS` helps. With different names, `public.orders.id` works.
 - **`CREATE TABLE` with types, and `INSERT INTO`.** There are only temporary tables that are made from a query.
 - **In JSON:** `json_tree`, `json_structure`, `@>` and `?` with something that isn't a constant, `JSON_TABLE` with `ERROR ON ERROR`, defaults or nested columns, and in the conditions of paths, methods such as `@.size()` and calculations. `json_structure` is only useful with `from_json`, which needs `STRUCT`.
 - An aggregate in the `FROM` of a subquery that's about the query around it: `SELECT k, (SELECT count(*) FROM unnest(array_agg(x)) AS u (v)) FROM t GROUP BY k`. It works in the `SELECT` of another subquery in there: `FROM (SELECT unnest(array_agg(x)) AS v)`.

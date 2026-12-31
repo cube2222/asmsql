@@ -1,7 +1,7 @@
 //! What the engine needs to know about file formats, and which ones there are.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod tiny;
 

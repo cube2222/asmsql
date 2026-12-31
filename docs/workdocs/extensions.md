@@ -128,14 +128,12 @@ struct ReadWith<'s> {
 
 ### A source, such as a server
 
-(Design of 2026-12-31, not built yet. Whoever builds [PostgreSQL](postgresql.md) has read it.) It has the same `Table` and `Reader` as a format. Only finding the tables is different:
+It has the same `Table` and `Reader` as a format. Only finding the tables is different (`extension/src/source.rs`):
 
 ```rust
-/// Given to the engine with `with_source`, like a format.
 trait SourceKind {
-    /// What its URLs start with, such as `postgres`.
-    fn schemes(&self) -> &'static [&'static str];
-    /// Options of `ATTACH`, checked in the same way as those of a format.
+    /// What its URLs start with, such as `postgres`, and its options for `ATTACH`.
+    fn names(&self) -> &'static SourceNames;
     fn check(&self, options: &[GivenOption]) -> Result<(), WrongOption>;
     /// For `ATTACH 'postgres://...' AS shop (CONNECTIONS 2)`. It doesn't connect yet.
     fn attach(&self, url: &str, options: &[GivenOption]) -> Result<Arc<dyn Source>>;
@@ -149,21 +147,29 @@ trait Source {
 }
 ```
 
+**What somebody has to do to connect a source:**
+
+1. Implement `SourceKind`, `Source`, `Table` and `Reader`. The tests have a small one of each: `runtime/src/attach/tests.rs`, and `FromServer` in `runtime/src/formats/tests.rs`.
+2. Give it to the engine with `Engine::new(options).with_source(MySource)`.
+3. Compare queries over it with the same rows in a file.
+
 **What the engine promises to a source:**
 
-- **`open` gets all names at once,** also those of tables within views. If a statement has tables of two sources, both open them at the same time.
+- **`open` gets all names at once,** also those of tables within views. If a statement has tables of two sources, both open them at the same time. Each statement opens its tables again, also if the one before had the same ones.
+- **Names are in lowercase, unless they are in quotes,** as in PostgreSQL. In `FROM shop.public.orders`, the table is called `orders` in the rest of the query.
+- **No error of the engine has the URL in it,** because that can have a password.
 - **`open`, the stream of parts and `finish` run on the same `tokio` runtime,** which lives until `finish` has returned. So a source can start tasks of its own whenever something is dropped, and only has to wait for them in `finish`. The engine doesn't have to know them.
-- **`finish` is always called,** also after an error or Ctrl-C. It gets a few seconds.
+- **`finish` is always called,** also after an error. It gets a few seconds. That's also the case at Ctrl-C in our own program, and in any other one that calls `clean_up_at_signals`: the signal cancels the query first, and only ends the process after that.
 
-**What else changes for it:**
+**What else is different for it:**
 
 | | |
 |---|---|
 | **A part that brings its data along** | It's in `Part::own`, and `Fetch::brought(number, bytes)` says how many bytes that is. The engine counts them like what it fetches, and gives them back when the part is dropped. So the source can't forget it, and the next part is only asked for if there's room |
-| **Parts can fail** | The stream has a `Result` for each of them |
-| **Nobody knows how many parts there are, or in which order they come** | `Reading::count` and `numbers` become an `Option`. No order is promised for the rows of a source |
+| **Parts can fail** | The stream has a `Result` for each of them. That's also for a file where something is broken |
+| **Nobody knows how many parts there are, or in which order they come** | `Reading::count` and `numbers` are an `Option`. Only tables of files always have to know them. No order is promised for the rows of a source |
 | **Everything that a statement shares** | Is in the tables that `open` returns, such as an `Arc` of the snapshot. It ends when the last of them is dropped |
-| **A table without files** | The engine treats it like a single file with this name that's somewhere else. So casts, filters and row numbers work in the same way |
+| **A table without files** | The engine treats it like a single file with this name that's somewhere else. So casts, filters and row numbers work in the same way. It has no column `filename` |
 
 **`Hints::enough` can be passed on as a `LIMIT`.** It counts rows of the table, before any condition, and is only set if the statement has none.
 

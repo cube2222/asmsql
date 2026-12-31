@@ -387,7 +387,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn whoever_has_read_bytes_gives_their_pages_back() {
-        const PART: usize = 256 << 10;
+        // With each page, the kernel can map others next to it: up to 2 MB, if the page cache has these in one piece. Each part has far more than that.
+        const PART: usize = 8 << 20;
         let path = Path::new("/var/tmp").join(format!("pages-test-{}", std::process::id()));
         let page = page_size();
         let bytes: Vec<u8> = (0..4 * PART).map(|i| (i / 1000) as u8).collect();
@@ -410,13 +411,12 @@ mod tests {
         drop(first);
         assert_eq!(mapped_pages(map), all);
         drop(other);
-        // With each page, the kernel maps a few more next to it.
         let left = mapped_pages(map);
         assert!(left < all - PART / page / 2, "{left} of {all} pages");
         assert_eq!(sum(&second), sum(&bytes[ranges[1].clone()]));
         drop(second);
         let left = mapped_pages(map);
-        assert!((1..PART / page).contains(&left), "{left} pages");
+        assert!((1..PART / page / 2).contains(&left), "{left} pages");
         assert_eq!(sum(&short), sum(&bytes[ranges[2].clone()]));
         // Asking whether they're there doesn't change anything.
         drop(file.cached(0..3 * PART as u64, 0));

@@ -1,0 +1,118 @@
+//! `ATTACH`, which makes the tables of a [source](Source) available until the last statement of a call.
+
+#[cfg(test)]
+mod tests;
+
+use crate::{Cancel, Engine, Result, find::Opened};
+use compiler::{Attach, Error};
+use extension::{GivenOption, Setting, Source, SourceKind, WrongOption};
+use futures_util::future::join_all;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Condvar, Mutex},
+    thread::park,
+    time::Duration,
+};
+use tokio::time::timeout;
+
+/// How long sources can take at the end.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// Calls that have attached something and aren't over yet.
+#[derive(Default)]
+struct Calls {
+    cancels: Vec<(usize, Cancel)>,
+    next: usize,
+    /// Whether the process ends as soon as all of them are over.
+    is_ending: bool,
+}
+
+static CALLS: Mutex<Calls> = Mutex::new(Calls { cancels: vec![], next: 0, is_ending: false });
+static CHANGED: Condvar = Condvar::new();
+
+/// One of these calls. It's over once this is dropped.
+pub struct Call(usize);
+
+impl Call {
+    fn new(cancel: &Cancel) -> Call {
+        let calls = &mut *CALLS.lock().unwrap();
+        calls.next += 1;
+        calls.cancels.push((calls.next, cancel.clone()));
+        Call(calls.next)
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let mut calls = CALLS.lock().unwrap();
+        calls.cancels.retain(|(number, _)| *number != self.0);
+        CHANGED.notify_all();
+        let is_ending = calls.is_ending;
+        drop(calls);
+        // Whoever has started the call shouldn't go on, such as with an error about a query that was cancelled. The signal ends the process in a moment.
+        while is_ending {
+            park();
+        }
+    }
+}
+
+/// For a signal that ends the process: cancels all calls that have attached something, and waits until their sources have finished. Otherwise, a server could go on with a query for a long time.
+pub(crate) fn finish_all() {
+    let mut calls = CALLS.lock().unwrap();
+    calls.is_ending = true;
+    calls.cancels.iter().for_each(|(_, cancel)| cancel.cancel());
+    // Cancelling a statement takes a moment as well.
+    drop(CHANGED.wait_timeout_while(calls, 2 * PATIENCE, |calls| !calls.cancels.is_empty()).unwrap());
+}
+
+fn unsupported<T>(what: String) -> Result<T> {
+    Err(Error::Unsupported(what).into())
+}
+
+impl Engine {
+    /// The errors never have anything from the statement in them except for the names of options, because the URL and other options can have a password.
+    pub(crate) fn attach(&self, Attach { url, name, options }: Attach, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
+        let all: Vec<&str> = self.sources.iter().flat_map(|kind| kind.names().schemes).copied().collect();
+        let there_are = if all.is_empty() { "nothing that can be attached".to_string() } else { format!("`{}://`", all.join("://`, `")) };
+        let Some(scheme) = url.split_once("://").map(|(scheme, _)| scheme.to_lowercase()) else {
+            return unsupported(format!("`ATTACH` of anything but a URL. There's {there_are}"));
+        };
+        let has_scheme = |kind: &&Arc<dyn SourceKind>, scheme: &str| kind.names().schemes.contains(&scheme);
+        let Some(kind) = self.sources.iter().find(|kind| has_scheme(kind, &scheme)) else {
+            return unsupported(format!("`ATTACH` of this kind of URL. There's {there_are}"));
+        };
+        let mut given: Vec<GivenOption> = vec![];
+        for (option, setting) in options {
+            match (&option[..], &setting) {
+                // As in DuckDB, where it isn't always clear from the rest.
+                ("type", Setting::Text(ty)) if has_scheme(&kind, &ty.to_lowercase()) => continue,
+                ("type", _) => return unsupported("this `TYPE` of `ATTACH`, because its URL is of another one".into()),
+                ("read_only", setting) if setting.as_bool() == Some(true) => continue,
+                ("read_only", _) => return unsupported("writing to something that was attached".into()),
+                _ => {}
+            }
+            let known = kind.names().options;
+            let Some((own, _)) = known.iter().find(|(own, others)| *own == option || others.contains(&&option[..])) else {
+                let known: Vec<&str> = known.iter().map(|(own, _)| *own).chain(["read_only", "type"]).collect();
+                return unsupported(format!("the option `{option}` of `ATTACH`. There are {}", known.join(", ")));
+            };
+            if given.iter().any(|other| other.name == *own) {
+                return unsupported(format!("`ATTACH` with `{own}` twice"));
+            }
+            given.push(GivenOption { name: own, setting });
+        }
+        if let Err(WrongOption { number, why }) = kind.check(&given) {
+            return unsupported(format!("this value for `{}` of `ATTACH`. {why}", given[number].name));
+        }
+        opened.attached.insert(name, kind.attach(&url, &given)?);
+        opened.call.get_or_insert_with(|| Call::new(cancel));
+        Ok(())
+    }
+
+    /// Nothing that they have opened is there anymore.
+    pub(crate) fn finish_sources(&self, attached: HashMap<String, Arc<dyn Source>>) {
+        if !attached.is_empty() {
+            _ = self.io.block_on(async { timeout(PATIENCE, join_all(attached.into_values().map(|source| source.finish()))).await });
+        }
+    }
+}

@@ -211,7 +211,7 @@ impl Stop {
 }
 
 /// Reads one range after the other into the ready queue, several at once, as far as the budget
-/// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed.
+/// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed. After that, it has nothing of any morsel anymore.
 pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     morsels: impl Stream<Item = extension::Result<(M, Fetch)>> + Send + 'static,
     make: fn(M, Fetched) -> R,
@@ -220,7 +220,6 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     pool: Arc<BufferPool>,
     stop: Stop,
 ) {
-    // Dropping this aborts all reads that aren't done.
     let mut reads = JoinSet::new();
     let all = async {
         let mut morsels = pin!(morsels);
@@ -265,6 +264,8 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
         () = stop.stopped() => {}
         () = all => {}
     }
+    // Aborts all reads that aren't done. One of them can be busy with its morsel at this moment.
+    reads.shutdown().await;
 }
 
 /// Runs a function on several threads, which all take morsels from the queue, and returns their
@@ -479,6 +480,33 @@ mod tests {
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap()
+    }
+
+    /// Whoever has made the morsels can rely on all of them being gone, also if a read is just about to drop one when it's stopped.
+    #[test]
+    fn nothing_is_left_after_stopping() {
+        struct Slow(Arc<AtomicUsize>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(20));
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let left = Arc::new(AtomicUsize::new(0));
+        let made = left.clone();
+        let morsels = futures_util::stream::iter(0..3).map(move |number| {
+            made.fetch_add(1, SeqCst);
+            Ok((Slow(made.clone()), Fetch::brought(number, 8)))
+        });
+        // Nobody takes them from the queue, so each read drops its own.
+        let (ready, _) = crossbeam_channel::unbounded();
+        let (stop, pool) = (Stop::new(&Cancel::new()), Arc::new(BufferPool::default()));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(3).build().unwrap();
+        let fetching = runtime.spawn(fetch_all(morsels, |morsel, _| morsel, ready, Budget::new(1 << 20, 1 << 20), pool, stop.clone()));
+        wait_until(|| left.load(SeqCst) > 0);
+        stop.enough();
+        runtime.block_on(fetching).unwrap();
+        assert_eq!(left.load(SeqCst), 0);
     }
 
     /// Others may still use what a thread has when it fails or panics.

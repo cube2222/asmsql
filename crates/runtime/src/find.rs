@@ -8,6 +8,7 @@
 
 use crate::{
     Cancel, Engine, Error, Result, Table,
+    attach::Call,
     decompress::START,
     file_columns::{self, Folders},
     growing::GrowingTable,
@@ -18,11 +19,11 @@ use crate::{
     opening::Opening,
     storage::Storage,
 };
-use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, without_query};
-use extension::{OpenFile, Opener};
+use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, parts_of_name, without_query};
+use extension::{OpenFile, Opener, Source};
 use futures_util::future::try_join_all;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -38,6 +39,10 @@ pub struct Opened {
     pub temporary: HashMap<String, (Arc<Table>, usize)>,
     /// The tables that later statements need.
     pub later: HashSet<String>,
+    /// By their names in lowercase.
+    pub attached: HashMap<String, Arc<dyn Source>>,
+    /// If anything was.
+    pub call: Option<Call>,
 }
 
 impl Opened {
@@ -56,6 +61,8 @@ impl Opened {
 enum Found {
     Table(Arc<Table>),
     Files(Arc<Files>),
+    /// A table of something that was attached: the name of that, and its own one.
+    InSource(String, Vec<String>),
 }
 
 #[derive(Clone)]
@@ -429,13 +436,19 @@ impl Engine {
         let names = statement.tables();
         let mut wanted: Vec<Wanted> = names.iter().map(|_| Wanted::all()).collect();
         let mut first = vec![];
-        if self.may_leave_out(statement, found) {
+        let (mut found, mut in_sources) = (found.to_vec(), HashMap::new());
+        if self.may_leave_out(statement, &found) {
+            // Planning needs to know the columns of all tables.
+            for (number, table) in self.open_in_sources(&found, &opened.attached).await? {
+                found[number] = Found::Table(table);
+            }
             let open = |found: &Found| {
                 let found = found.clone();
                 async move {
                     match found {
                         Found::Table(table) => Ok(table),
                         Found::Files(files) => files.first(self, None, true).await,
+                        Found::InSource(..) => unreachable!("it was opened first"),
                     }
                 }
             };
@@ -449,19 +462,22 @@ impl Engine {
                 files.restrict(&mut wanted[number], |folders| self.filters_with(statement, &first, number, folders)).await?;
             }
         }
-        let first = &first;
+        let (found, first) = (&found, &first);
         let all = found.iter().zip(&mut wanted).enumerate().map(|(number, (found, wanted))| async move {
             match found {
-                Found::Table(table) => Ok(table.clone()),
+                Found::Table(table) => Ok(Some(table.clone())),
+                Found::InSource(..) => Ok(None),
                 Found::Files(files) => {
                     if !wanted.is_all() {
                         files.first(self, Some(wanted), true).await?;
                     }
-                    files.all(self, wanted, |folders| self.filters_with(statement, first, number, folders)).await
+                    files.all(self, wanted, |folders| self.filters_with(statement, first, number, folders)).await.map(Some)
                 }
             }
         });
-        let mut tables = try_join_all(all).await?;
+        let others = async { in_sources.extend(self.open_in_sources(found, &opened.attached).await?); Ok(()) };
+        let (tables, ()) = tokio::try_join!(try_join_all(all), others)?;
+        let mut tables: Vec<Arc<Table>> = tables.into_iter().enumerate().map(|(number, table)| table.unwrap_or_else(|| in_sources[&number].clone())).collect();
         for (number, found) in found.iter().enumerate() {
             let Found::Files(files) = found else { continue };
             if wanted[number].is_all() {
@@ -482,6 +498,27 @@ impl Engine {
             }
         }
         Ok(tables)
+    }
+
+    /// Opens the tables that are in something that was attached, by their numbers. Each source gets all of its own ones at once, and all sources at the same time.
+    async fn open_in_sources(&self, found: &[Found], attached: &HashMap<String, Arc<dyn Source>>) -> Result<Vec<(usize, Arc<Table>)>> {
+        let mut by_source = BTreeMap::<&String, Vec<(usize, &Vec<String>)>>::new();
+        for (number, found) in found.iter().enumerate() {
+            if let Found::InSource(source, name) = found {
+                by_source.entry(source).or_default().push((number, name));
+            }
+        }
+        let open = |(source, tables): (&String, Vec<(usize, &Vec<String>)>)| {
+            let opening = attached[source].clone().open(tables.iter().map(|(_, name)| (*name).clone()).collect(), self.options.time_zone);
+            let name = |own: &[String]| [&[source.clone()], own].concat().join(".");
+            let tables: Vec<(usize, String)> = tables.into_iter().map(|(number, own)| (number, name(own))).collect();
+            async move {
+                let opened = opening.await?;
+                assert_eq!(opened.len(), tables.len(), "a source opens all of its tables, or none");
+                Ok::<_, Error>(tables.into_iter().zip(opened).map(|((number, name), table)| (number, Arc::new(FileTable::without_files(&name, table).into()))).collect::<Vec<_>>())
+            }
+        };
+        Ok(try_join_all(by_source.into_iter().map(open)).await?.concat())
     }
 
     /// Whether a filter can say that some files aren't needed.
@@ -524,6 +561,7 @@ impl Engine {
         let needed: HashSet<&String> = statements.filter(|statement| !statement.has_filters() && !statement.may_end_early()).flat_map(|statement| statement.tables()).collect();
         let mut open = |name: &String| match self.find(name, opened, cancel)? {
             Found::Table(table) => Ok(table),
+            found @ Found::InSource(..) => self.open_one(found, opened, cancel),
             Found::Files(files) if files.are_by_name() => self.table(name, opened, cancel),
             Found::Files(files) => self.wait_for(files.first(self, Some(&Wanted::all()), needed.contains(name)), cancel),
         };
@@ -593,6 +631,7 @@ impl Engine {
     pub(crate) fn table(&self, name: &str, opened: &mut Opened, cancel: &Cancel) -> Result<Arc<Table>> {
         match self.find(name, opened, cancel)? {
             Found::Table(table) => Ok(table),
+            found @ Found::InSource(..) => self.open_one(found, opened, cancel),
             Found::Files(files) => {
                 opened.tables.remove(name);
                 self.wait_for(files.all(self, &mut Wanted::all(), |_| vec![vec![]]), cancel)
@@ -600,7 +639,18 @@ impl Engine {
         }
     }
 
+    /// A single table of something that was attached.
+    fn open_one(&self, found: Found, opened: &Opened, cancel: &Cancel) -> Result<Arc<Table>> {
+        let tables = self.wait_for(self.open_in_sources(&[found], &opened.attached), cancel)?;
+        Ok(tables.into_iter().next().expect("it has asked for one").1)
+    }
+
     fn find(&self, name: &str, opened: &mut Opened, cancel: &Cancel) -> Result<Found> {
+        if let [source, table @ ..] = &parts_of_name(name)[..]
+            && opened.attached.contains_key(source)
+        {
+            return Ok(Found::InSource(source.clone(), table.to_vec()));
+        }
         let temporary = opened.temporary.get(&name.to_lowercase()).map(|(table, _)| table);
         if let Some(table) = temporary.or_else(|| self.added(name)) {
             return Ok(Found::Table(table.clone()));

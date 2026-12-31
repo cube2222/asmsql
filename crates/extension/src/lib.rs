@@ -18,6 +18,7 @@ mod kernels;
 mod memory;
 mod reader;
 pub mod sample;
+mod source;
 mod statistics;
 mod storage;
 mod table;
@@ -39,6 +40,7 @@ pub use format::{FileFormat, GivenOption, Names, NewTable, OpenFile, Opener, Set
 pub use kernels::{Compiled, SharedKernels, compile, time_of_thread, working_time};
 pub use memory::{Buffer, Counted, Memory, ReadMemory, Taken};
 pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, Thread};
+pub use source::{Source, SourceKind, SourceNames};
 pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, Storage};
 pub use table::{MOST_PLACES, Other, Pieces, Preparing, Sample, Table};

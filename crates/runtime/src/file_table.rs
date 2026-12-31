@@ -31,6 +31,8 @@ pub struct FileTable {
     first: Arc<str>,
     files: Arc<[Arc<dyn Storage>]>,
     columns: FileColumns,
+    /// If not, it's from a [source](Self::without_files).
+    pub has_files: bool,
     /// How much memory the files take that were read as a whole.
     pub in_memory: usize,
     /// Pieces that no scan reads, because everything about them is known.
@@ -83,7 +85,7 @@ impl FileTable {
         let contents = format.clone().table(files, like.map(|like| like.contents.clone())).await?;
         let own = contents.schema();
         let columns = columns_of(&own, folders, &storages);
-        let table = FileTable { contents, first, files: storages, columns, in_memory, left_out: Default::default(), schema: OnceLock::new() };
+        let table = FileTable { contents, first, files: storages, columns, has_files: true, in_memory, left_out: Default::default(), schema: OnceLock::new() };
         // Nobody has to find that out again.
         table.schema.get_or_init(|| table.with_columns_of_files(own));
         Ok(table)
@@ -92,7 +94,7 @@ impl FileTable {
     /// A table that isn't made of files, such as one from a server. Everything here treats it like a single file with this name, which is somewhere else. `filename` isn't one of its columns.
     pub fn without_files(name: &str, contents: Arc<dyn Table>) -> FileTable {
         let columns = FileColumns::nothing(contents.schema().facts.columns.len());
-        FileTable { contents, first: name.into(), files: Arc::new([Arc::new(NoFile(name.into()))]), columns, in_memory: 0, left_out: Default::default(), schema: OnceLock::new() }
+        FileTable { contents, first: name.into(), files: Arc::new([Arc::new(NoFile(name.into()))]), columns, has_files: false, in_memory: 0, left_out: Default::default(), schema: OnceLock::new() }
     }
 
     /// More files with the same columns, of which a scan only needs some.
@@ -110,7 +112,7 @@ impl FileTable {
     /// The same with other files, of which a format has made this.
     fn with_contents(&self, contents: Arc<dyn Table>, files: Arc<[Arc<dyn Storage>]>) -> FileTable {
         let names: Vec<String> = files.iter().map(|file| file.name()).collect();
-        FileTable { contents, first: self.first.clone(), files, columns: self.columns.of_files(&names), in_memory: 0, left_out: Default::default(), schema: OnceLock::new() }
+        FileTable { contents, first: self.first.clone(), files, columns: self.columns.of_files(&names), has_files: self.has_files, in_memory: 0, left_out: Default::default(), schema: OnceLock::new() }
     }
 
     /// The same files, if the columns of their folders have other types.

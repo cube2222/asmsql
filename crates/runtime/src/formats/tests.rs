@@ -29,7 +29,7 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
-fn rows_of(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
+pub(crate) fn rows_of(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     result.rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect()).collect()
 }
@@ -474,14 +474,14 @@ fn more_rows_than_a_table_says() {
 
 /// A table that has no files to read: its parts bring their numbers along, as if they had come from a server. They come in any order, nobody knows how many there will be, and one of them can fail.
 #[derive(Default)]
-struct FromServer {
-    parts: usize,
+pub(crate) struct FromServer {
+    pub parts: usize,
     /// How long each part takes until it's there.
-    takes: Duration,
+    pub takes: Duration,
     /// If one of the parts fails, the number of that.
-    fails: Option<usize>,
+    pub fails: Option<usize>,
     /// How many bytes the parts have that aren't dropped yet, and at most at the same time.
-    held: Arc<[AtomicUsize; 2]>,
+    pub held: Arc<[AtomicUsize; 2]>,
 }
 
 /// The number of the part comes first.
@@ -494,7 +494,7 @@ impl Drop for Numbers {
 }
 
 /// How many numbers each part has.
-const NUMBERS: usize = 4096;
+pub(crate) const NUMBERS: usize = 4096;
 
 /// How many bytes can be there ahead of what's processed.
 const AHEAD: usize = 1 << 20;

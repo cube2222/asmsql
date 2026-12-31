@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** for [PostgreSQL](workdocs/postgresql.md) (step 14) keeping connections between statements, more keys of joins, and groups. For [Vortex](workdocs/vortex.md), conditions about texts. A trial of joins that [look up each entry of a dictionary only once](workdocs/dictionary-codes.md) (step 13), and results between the parts of a statement [on disk](workdocs/spilling.md). SQLStorm runs next to it, with tables on disk.
 
-**The whole suite** passed on 2026-12-31, with 1,424 tests, after `init.sql` and two fixes for joins on disk.
+**The whole suite** passed on 2026-12-31, with 1,441 tests, after threads make the columns of stored results themselves.
 
 **Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
 
@@ -44,8 +44,8 @@ They're [described here](workdocs/stored-results.md): passing them on without st
 
 Where our lead comes from, and what's left, is [measured](research/20261230-where-the-time-goes.md). Done are queries that find few rows, opening many files, gzip, reading arrays in JSON only once, and grouping before joins. Left are:
 
-- **[Spill to disk](workdocs/spilling.md)** with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS` and `IN` are done. Next are [results between the parts of a statement](workdocs/spilling.md#results-between-parts), and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
-- **[Working with dictionary codes instead of values](workdocs/dictionary-codes.md):** joins that look up each entry only once, then groups by code. (Kuba, 2026-12-31: "great regardless, and we should likely do them") The design is done, and measuring has changed the order: joins gain the most, and counting codes for a sum isn't faster. It goes to `main` after step 14.
+- **[Spill to disk](workdocs/spilling.md)** with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS` and `IN` are done. Next are [results between the parts of a statement](workdocs/spilling.md#results-between-parts), whose first two steps are done: threads make their columns right away. After that come window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+- **[Working with dictionary codes instead of values](workdocs/dictionary-codes.md):** joins that look up each entry only once, then groups by code. (Kuba, 2026-12-31: "great regardless, and we should likely do them") The design is done, and measuring has changed the order: joins gain the most, and counting codes for a sum isn't faster. The first step is a trial, which only goes to `main` if TPC-DS takes at least 3% less CPU time.
 - **Grouping many different values on many cores:** from 16 to 32, it hardly gets faster, because [each access to memory takes three times as long](workdocs/many-cores-profile.md#counters-on-32-cores-2026-12-29). So less data has to be moved: smaller rows in partitions, whole cache lines that are written without reading them, and fewer passes.
 - **Run independent parts of a statement at the same time.** That would save about 12% in TPC-DS, 6% with ten times as much data, and nothing in TPC-H and the Join Order Benchmark. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. The same scheduler could store larger tables of a join at the same time, which would save up to 6%.
 - **Read a table only once** for several subqueries.

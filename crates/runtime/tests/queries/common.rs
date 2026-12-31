@@ -863,6 +863,7 @@ pub fn sql_type(ty: Type) -> String {
         Type::Float32 => "FLOAT".into(),
         Type::Float64 => "DOUBLE".into(),
         Type::Text => "VARCHAR".into(),
+        Type::Blob => "BLOB".into(),
         Type::Json => "JSON".into(),
         Type::List(of) => format!("{}[]", sql_type(*of)),
         Type::Struct(_) | Type::Map(_) | Type::Small(_) => ty.name(),

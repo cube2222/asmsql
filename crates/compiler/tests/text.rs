@@ -4,7 +4,7 @@ mod kernels;
 
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
-    Bytes, CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecodeFn, TextDecoder, TextEnd, TextFn,
+    Bytes, CalculatedRegex, Case, blobs, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecodeFn, TextDecoder, TextEnd, TextFn,
     TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Translate, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
 use kernels::{Random, Row, Views, applied, check, check_rows, text};
@@ -766,6 +766,75 @@ fn upper_and_lower() {
     }
 }
 
+/// Casts between texts and bytes, and whether bytes are text.
+#[test]
+fn bytes() {
+    let mut random = Random(14);
+    const PARTS: [&str; 16] = ["\\x", "\\x41", "\\xfF", "\\xzz", "\\\\", "\\", "\\101", "\\377", "\\400", " ", "41", "a", "é", "x", "0", "a longer part of a text"];
+    for round in 0..200 {
+        let is_usual = round % 2 == 0;
+        let written = |random: &mut Random| -> Vec<u8> {
+            let bytes: Vec<u8> = (0..random.below(50)).map(|_| random.next() as u8).collect();
+            match random.below(if is_usual { 2 } else { 4 }) {
+                0 => blobs::written(&bytes),
+                // Without a backslash.
+                1 => bytes.into_iter().map(|byte| if byte == b'\\' { b'/' } else { byte }).collect(),
+                2 => (0..random.below(6)).map(|_| PARTS[random.below(PARTS.len())]).collect::<String>().into_bytes(),
+                _ => {
+                    let mut text = blobs::written(&bytes);
+                    let at = random.below(text.len());
+                    text[at] = b"gG \\x0\xff"[random.below(7)];
+                    text
+                }
+            }
+        };
+        let texts: Vec<Vec<u8>> = (0..30).map(|_| written(&mut random)).collect();
+        let views = Views::new(&texts, &mut random);
+        check(&TextFunction::ReadBytes, &texts, &views, is_usual, |_| true);
+        for explains in [true, false] {
+            let function = TextFunction::Parse { ty: Type::Blob, explains };
+            let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
+            let mut memory = vec![0u8; function.work_size(texts.iter().map(Vec::len)).strings];
+            let mut work = TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
+            let mut results = vec![[7u64; 2]; texts.len()];
+            unsafe { run_text(&function, kernel.function(), || unreachable!("it has no other one"), &views.views[..texts.len()], results.as_mut_ptr().cast(), &mut work) };
+            for (text, [_, error]) in texts.iter().zip(results) {
+                let context = String::from_utf8_lossy(text);
+                assert_eq!(error == 0, blobs::read(text).is_some(), "{context}");
+                if error != 0 && explains {
+                    let error = unsafe { error_at(error) }.to_string();
+                    assert!(error.contains("to BLOB. `convert_to(s, 'UTF8')`"), "{error}");
+                }
+            }
+        }
+    }
+    // Texts where a single byte is different, at any place.
+    for round in 0..400 {
+        let mut texts = texts(&mut random);
+        for text in texts.iter_mut().filter(|text| !text.is_empty()) {
+            let at = random.below(text.len());
+            match random.below(4) {
+                0 => text[at] = [0x80, 0xbf, 0xc0, 0xc1, 0xc2, 0xe0, 0xed, 0xef, 0xf0, 0xf4, 0xf5, 0xff, random.next() as u8][random.below(13)],
+                1 => text.truncate(at),
+                2 => drop(text.remove(at)),
+                _ => {}
+            }
+        }
+        check(&TextFunction::IsUtf8, &texts, &Views::new(&texts, &mut random), round % 8 == 0, |_| true);
+    }
+    // All pairs of bytes, and the first bytes that matter with all others after them.
+    let all = (0..=u16::MAX).map(|pair| pair.to_le_bytes().to_vec());
+    let longer = [0xe0u8, 0xe1, 0xed, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5].into_iter().flat_map(|first| (0..=u8::MAX).flat_map(move |second| [0x7f, 0x80, 0xbf, 0xc0].into_iter().flat_map(move |third| {
+        [vec![first, second, third], vec![first, second, third, 0x80], vec![first, second, 0x80, third, b'a']]
+    })));
+    for texts in all.chain(longer).collect::<Vec<_>>().chunks(1000) {
+        for before in [0, 13, 14, 15] {
+            let texts: Vec<Vec<u8>> = texts.iter().map(|text| [&vec![b'a'; before][..], text].concat()).collect();
+            check(&TextFunction::IsUtf8, &texts, &Views::new(&texts, &mut random), false, |_| true);
+        }
+    }
+}
+
 /// Something like a value of this type. The usual ways to write it if `usual`, where the kernel can't leave it to the simple version.
 fn written(ty: Type, usual: bool, random: &mut Random) -> String {
     let digits = |random: &mut Random, most: usize| (0..1 + random.below(most)).map(|_| char::from(b'0' + random.below(10) as u8)).collect::<String>();
@@ -802,7 +871,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
             let after = if random.below(2) == 0 { format!(".{}", digits(random, 9)) } else { String::new() };
             format!("{:02}:{:02}:{:02}{after}", random.below(24), random.below(60), random.below(60))
         }
-        Type::Text | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!(),
+        Type::Text | Type::Blob | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!(),
     };
     if usual {
         return text;

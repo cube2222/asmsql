@@ -1,9 +1,9 @@
 //! `try(x::DATE)`, which is null if its value can't be calculated, as in DuckDB.
 //!
-//! So far, that's possible for casts and `strptime`, also as a part of a calculation or comparison, and for sums of whole numbers. Each of them becomes null instead, and so does
+//! So far, that's possible for casts, `strptime` and `decode`, also as a part of a calculation or comparison, and for sums of whole numbers. Each of them becomes null instead, and so does
 //! everything around it.
 
-use super::{expression::{Scope, exact}, unsupported, walk::{walk, walk_mut}};
+use super::{blobs::TRY_DECODE, expression::{Scope, exact}, unsupported, walk::{walk, walk_mut}};
 use crate::{Arithmetic, Comparison, Expr, ExprKind, Result, Type};
 use sqlparser::ast::{self, BinaryOperator, CastKind, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Visitor, VisitorMut};
 use std::ops::ControlFlow;
@@ -23,6 +23,7 @@ pub fn value(expr: &ast::Expr, inner: &ast::Expr, scope: &mut dyn Scope) -> Resu
             match expr {
                 ast::Expr::Cast { kind, .. } => *kind = CastKind::TryCast,
                 ast::Expr::Function(function) if is_strptime(function) => function.name = vec![Ident::new("try_strptime")].into(),
+                ast::Expr::Function(function) if is_decode(function) => function.name = vec![Ident::new(TRY_DECODE)].into(),
                 _ => {}
             }
             ControlFlow::Continue(())
@@ -78,11 +79,16 @@ fn or_null(expr: &Expr) -> Option<Expr> {
 }
 
 fn no_way(expr: &ast::Expr) -> Result<Expr> {
-    unsupported(format!("`{expr}`, because `try` is only possible for casts, `strptime` and sums of whole numbers"))
+    unsupported(format!("`{expr}`, because `try` is only possible for casts, `strptime`, `decode` and sums of whole numbers"))
 }
 
 fn is_strptime(function: &ast::Function) -> bool {
     function.name.to_string().eq_ignore_ascii_case("strptime")
+}
+
+/// `decode(b)`, which fails for bytes that aren't valid UTF-8.
+fn is_decode(function: &ast::Function) -> bool {
+    function.name.to_string().eq_ignore_ascii_case("decode") && matches!(&function.args, FunctionArguments::List(list) if list.args.len() == 1)
 }
 
 /// Whether the whole expression is null as soon as something in it that can be tried is.
@@ -91,7 +97,7 @@ fn passes_nulls_on(expr: &ast::Expr) -> bool {
         ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_) | ast::Expr::Value(_) | ast::Expr::TypedString(_) => true,
         ast::Expr::Nested(inner) | ast::Expr::Cast { expr: inner, .. } | ast::Expr::UnaryOp { expr: inner, .. } | ast::Expr::Extract { expr: inner, .. } => passes_nulls_on(inner),
         ast::Expr::BinaryOp { left, op, right } => !matches!(op, BinaryOperator::And | BinaryOperator::Or) && passes_nulls_on(left) && passes_nulls_on(right),
-        ast::Expr::Function(function) if is_strptime(function) => {
+        ast::Expr::Function(function) if is_strptime(function) || is_decode(function) => {
             let FunctionArguments::List(list) = &function.args else { return false };
             list.args.iter().all(|argument| matches!(argument, FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) if passes_nulls_on(argument)))
         }
@@ -106,7 +112,7 @@ fn has_tried(expr: &ast::Expr) -> bool {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
-            let is_tried = matches!(expr, ast::Expr::Cast { .. }) || matches!(expr, ast::Expr::Function(function) if is_strptime(function));
+            let is_tried = matches!(expr, ast::Expr::Cast { .. }) || matches!(expr, ast::Expr::Function(function) if is_strptime(function) || is_decode(function));
             if is_tried { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         }
     }

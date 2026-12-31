@@ -1,6 +1,7 @@
 //! Functions of texts that hardly need anything from the rest of the front end.
 
 use super::{
+    blobs,
     expression::{Scope, constant_text, integer, invalid, is_null, like, of_regex, of_text, text, unnamed_arguments, whole_number},
     lists, patterns,
     running_texts::PART_OF_TEXT,
@@ -28,6 +29,12 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("glob", [_, pattern]) if is_null(pattern) => Ok(Expr::null(Type::Boolean)),
         ("glob", [_, _]) => unsupported(format!("`{expr}`, because its pattern isn't a constant")),
         ("levenshtein", [first, second]) => [first, second].map(|value| text(expr, value, scope)).into_iter().collect::<Result<_>>().map(|texts| Expr::of_row(RowFunction::Levenshtein, texts)),
+        // With a single argument, both are the ones of DuckDB.
+        ("encode", [value]) => text(expr, value, scope).map(|value| value.as_text(Type::Blob)),
+        ("convert_to", [value, encoding]) if blobs::is_utf8(encoding) => text(expr, value, scope).map(|value| value.as_text(Type::Blob)),
+        ("decode", [value]) => blobs::expected(expr, value, scope).and_then(|value| blobs::characters(value, false)),
+        ("convert_from", [value, encoding]) if blobs::is_utf8(encoding) => blobs::expected(expr, value, scope).and_then(|value| blobs::characters(value, false)),
+        (blobs::TRY_DECODE, [value]) => blobs::expected(expr, value, scope).and_then(|value| blobs::characters(value, true)),
         ("encode", [value, encoding]) => encoding_of(expr, encoding).and_then(|encoding| encoded(expr, value, encoding, scope)),
         ("decode", [value, encoding]) => encoding_of(expr, encoding).and_then(|encoding| decoded(text(expr, value, scope)?, encoding)),
         ("to_base64" | "base64", [value]) => encoded(expr, value, Encoding::Base64, scope),
@@ -70,7 +77,7 @@ fn encoding_of(expr: &ast::Expr, name: &ast::Expr) -> Result<Encoding> {
 fn encoded(expr: &ast::Expr, value: &ast::Expr, encoding: Encoding, scope: &mut dyn Scope) -> Result<Expr> {
     // In PostgreSQL, digests are bytes, and people get their digits in this way. Here, they have them already.
     let is_digest = matches!(value, ast::Expr::Function(function) if ["sha224", "sha256", "sha384", "sha512"].iter().any(|name| function.name.to_string().eq_ignore_ascii_case(name)));
-    let value = text(expr, value, scope)?;
+    let value = blobs::or_text(expr, value, scope)?;
     Ok(match (is_digest, encoding) {
         (true, Encoding::Hex) => value,
         (true, _) => Expr::of_text(TextFunction::Encode(encoding), Expr::of_text(TextFunction::Decode(Encoding::Hex), value)),
@@ -78,10 +85,11 @@ fn encoded(expr: &ast::Expr, value: &ast::Expr, encoding: Encoding, scope: &mut 
     })
 }
 
+/// The bytes, as a `BLOB`.
 fn decoded(value: Expr, encoding: Encoding) -> Result<Expr> {
     let is_wrong = Expr::of_text(TextFunction::IsEncoded(encoding), value.clone()).negated();
     let error = if encoding == Encoding::Base64 { "a text isn't valid base64" } else { "a text doesn't only have pairs of hexadecimal digits" };
-    unless(is_wrong, error, Expr::of_text(TextFunction::Decode(encoding), value))
+    unless(is_wrong, error, Expr::of_text(TextFunction::Decode(encoding), value).as_text(Type::Blob))
 }
 
 /// Something that's made from all matches of a constant pattern.

@@ -218,7 +218,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `overlay('abc' PLACING 'x' FROM 0)` | Error | `xabc` | Error | Error |
 | `overlay('abcdef' PLACING 'x' FROM 2 FOR -1)` | `axabcdef` | `axcdef` | `axabcdef` | `axabcdef` |
 | `octet_length('é')` | 2 | Error | 2 | 2 |
-| `sha256('abc')` | Bytes, and only takes such | Text | Text | Text |
+| `sha256('abc')` | Bytes, and only takes such | Text | Bytes | Text |
 | `sha512('abc')`, `sha224`, `sha384` | Bytes | None | Text | Text |
 | `encode(sha256('abc'), 'hex')` | The digits | Error | The digits | The digits |
 | `encode('ab', 'base64')` | `YWI=`, only takes bytes, and with a line break after 76 characters | None, `to_base64` | `YWI` | `YWI=`, both names |
@@ -235,9 +235,41 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 - **`ILIKE`:** two characters match if they have the same lowercase.
 - **Patterns that are calculated** mean the same as constants. In all of them, a value in a pattern can have wildcards in it, so for `'%' || x || '%'` with `x = '50%'`, `500` matches. `contains(s, x)` takes `x` as it is.
 - **`SIMILAR TO`** is standard SQL: `%` and `_` as in `LIKE`, and `|`, `*`, `+`, `?`, `{2,3}`, `()` and `[a-z]` as in regular expressions. It's always about all of the text. In DuckDB, the pattern is just a regular expression, so `.` stands for any character there, and `%` for itself.
-- **`decode` returns text,** because we have no type for bytes. It can be text that isn't valid.
 - **`~` and `LIKE` are equally strong** for us, and come before `=` but after `||`. For PostgreSQL, `~` comes before `||`.
 - **Text that isn't valid UTF-8** can give any result, as long as it's safe.
+
+## Bytes
+
+They agree on how bytes are compared: one after the other, from 0 to 255, and shorter ones first. For everything else, asked on 2026-12-31:
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| Name of the type | `BYTEA` | `BLOB`, `BYTEA`, `BINARY`, `VARBINARY` | The same, and `BYTES` | All of these |
+| `BINARY(5)` | No such type | Error | Error | Error |
+| How many bytes `'\x00ff'::BYTEA` has | 2 | **3** | **6**, the text itself | 2 |
+| `'\x00\xff'` | Error | 2 bytes | 8 bytes | 2 bytes |
+| `'\000\377'`, `'a\\b'` | 2 and 3 bytes | Error | 8 and 4 bytes | Like PostgreSQL |
+| `'aü'` | 3 bytes | Error | 3 bytes | 3 bytes |
+| `'C:\temp'` | Error | Error | The text itself | Error |
+| `X'00ff'` | A `BIT` | Bytes | Bytes | Bytes |
+| How 0, 255 and `A` look | `\x00ff41` | `\x00\xFFA` | `00ff41` | Like PostgreSQL |
+| The same as a cast to text | `\x00ff41` | `\x00\xFFA` | Error, unless it's valid UTF-8 | Like PostgreSQL |
+| In a list | `{"\\x00ff41"}` | `['\\x00\\xFFA']` | `[00ff41]` | `[\x00ff41]` |
+| As text, going by the characters | `convert_from(b, 'UTF8')` | `decode(b)` | `b::VARCHAR` | The first two |
+| From text, as it is | `convert_to(s, 'UTF8')` | `encode(s)` | `s::BYTEA` | The first two |
+| `b = '\x41'`, or `UNION` with such a text | The text becomes bytes | The same | The same | The same |
+| `b = s` with a column | Error | The text becomes bytes | The same | The same |
+| `b \|\| 'x'` | Bytes | Text | Text | Bytes |
+| `b \|\| s` with a column | Text, with the digits of `b` | Text | Text | Like PostgreSQL |
+| `concat(b, 'x')` | Text | Text | Text | Text |
+| `length(b)`, `substring(b, 2, 1)` | In bytes | Error, only `octet_length` | The same | In bytes |
+| `string_agg(b, ',')` | Bytes | Text | Text | Bytes |
+| `decode(x, 'base64')`, `decode(x, 'hex')` | Bytes | `from_base64`, `unhex`: bytes | Bytes | Bytes, with all names |
+| `upper(b)`, `trim(b)`, `b ~ 'x'` | Error, apart from `trim` | Error | Error | Error |
+| `b LIKE 'A%'` | Works | Error | Works | Error |
+| `1234::BYTEA` | `\x000004d2` | Error | **`d204000000000000`** | Error |
+
+- **`substring` with a negative start** counts from the end, as for texts. In PostgreSQL, these are bytes before the first one.
 
 ## Numbers as text
 
@@ -919,6 +951,8 @@ Everybody reads an empty field in CSV as null, and also `""`.
 | Intervals in Parquet with a number from 2^31 on, which has no sign in the format | - | Negative | - | Like DuckDB |
 | Intervals with microseconds in Parquet | - | Cut to milliseconds | Error for all intervals | Like DuckDB, because the format has nothing smaller |
 | Texts that aren't valid UTF-8 in Parquet | - | - | - | The column is declared as bytes |
+| A `BLOB` in CSV and JSON | `\x00ff` | `\x00\xFF` | `00ff` | Like PostgreSQL |
+| A `BLOB` that's written to Parquet and read again | - | A `BLOB` | A `BYTEA` | A text, because bytes without a label [are read as text](clarifications.md#parquet) |
 
 ## Names from other databases
 

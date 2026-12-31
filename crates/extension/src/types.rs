@@ -81,6 +81,8 @@ pub enum Type {
     Float32,
     Float64,
     Text,
+    /// Any bytes. They are compared, sorted and grouped like those of texts, but only functions that make sense for bytes take them.
+    Blob,
     /// Any value in JSON, as text. It's compared, sorted and grouped as that, so `1` and `1.0` are different.
     Json,
     /// A decimal that can need more than 64 bits. To the outside, it's the same type as the other one.
@@ -214,7 +216,7 @@ impl Type {
             Type::Decimal { digits, .. } if digits <= 9 => ColumnType::Int32,
             Type::Int64 | Type::UInt64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Interval(kind) if !kind.has_parts() => ColumnType::Int64,
-            Type::Text | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
+            Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
             Type::Small(_) => unreachable!("another type stands for it"),
             Type::Struct(_) | Type::Map(_) => unreachable!("a struct is several values, and so is a map"),
         }
@@ -460,6 +462,7 @@ impl fmt::Display for Type {
             Type::Float64 => write!(f, "DOUBLE"),
             Type::Text => write!(f, "VARCHAR"),
             Type::Json => write!(f, "JSON"),
+            Type::Blob => write!(f, "BLOB"),
             Type::List(of) => write!(f, "{of}[]"),
             Type::Small(small) => write!(f, "{small}"),
             Type::Map((key, value)) => write!(f, "MAP({key}, {value})"),

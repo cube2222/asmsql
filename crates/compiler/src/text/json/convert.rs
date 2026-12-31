@@ -160,7 +160,7 @@ pub fn convert(texts: &mut Texts, ty: Type) {
             source.f().place(has_time);
             timestamp(&mut source, at.fixed(), ty, true);
         }
-        Type::Text | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!("these are strings, or never read"),
+        Type::Text | Type::Blob | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!("these are strings, or never read"),
     }
 }
 

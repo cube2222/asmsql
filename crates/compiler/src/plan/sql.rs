@@ -3,7 +3,7 @@
 
 use super::{Aggregate, Arithmetic, Comparison, Each, Expr, ExprKind, OfCounts, OfPairs, Precision, Rank, Reduce, SortKey, Spread, Type, WindowFunction, WindowPlace, WindowValue, aggregates::collected};
 use crate::{
-    Case, FloatFunction, NumberForm, RowFunction, TextFunction, ZoneKind,
+    Case, Encoding, FloatFunction, NumberForm, RowFunction, TextFunction, ZoneKind,
     calendar::DateFunction, from_float_order,
     intervals::{IntervalPart, simple_text},
     json_values::{Form, Shape},
@@ -67,6 +67,7 @@ impl Expr {
                     list
                 }
                 Type::Interval(_) => quoted(&simple_text(text.bytes())),
+                Type::Blob => bytes_in_sql(text.bytes()),
                 _ => quoted(text.bytes()),
             },
             ExprKind::Concat(parts) => parts.iter().map(|part| part.within(column)).collect::<Vec<_>>().join(" || "),
@@ -336,7 +337,11 @@ fn is_about_json(condition: &Expr) -> bool {
 
 fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
     let (within, text) = (value.within(column), value.sql(column));
-    let constant = |text: &[u8]| if let Type::LargeDecimal { scale, .. } = value.ty { large::printed(large::from_bytes(text), scale) } else { quoted(text) };
+    let constant = |text: &[u8]| match value.ty {
+        Type::LargeDecimal { scale, .. } => large::printed(large::from_bytes(text), scale),
+        Type::Blob => bytes_in_sql(text),
+        _ => quoted(text),
+    };
     match function {
         TextFunction::Equals(other) => format!("{within} = {}", constant(other)),
         TextFunction::Within(range) => {
@@ -358,7 +363,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::Regex(regex) if regex.is_condition() => format!("{within} ~ '{}'", regex.pattern()),
         TextFunction::Regex(regex) => format!("regexp({text}, '{}')", regex.pattern()),
         TextFunction::Parse { ty, .. } => format!("{within}::{}", ty.name()),
-        TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } => format!("{within}::{}", function.ty().name()),
+        TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } | TextFunction::ReadBytes => format!("{within}::{}", function.ty().name()),
         TextFunction::IntervalPart { part: IntervalPart::Months, .. } => format!("months({text})"),
         TextFunction::IntervalPart { part: IntervalPart::Days, .. } => format!("days({text})"),
         TextFunction::IntervalPart { part: IntervalPart::Micros, .. } => format!("time({text})"),
@@ -447,6 +452,11 @@ fn constant_next_to(number: i64, value: &Expr) -> String {
         ExprKind::FloatOrder(float) => constant(from_float_order(number, float.ty.stored()), float.ty),
         _ => constant(number, value.ty),
     }
+}
+
+/// `X'00ff'`
+fn bytes_in_sql(bytes: &[u8]) -> String {
+    format!("X'{}'", String::from_utf8_lossy(&Encoding::Hex.simple_encode(bytes)))
 }
 
 fn quoted(text: &[u8]) -> String {

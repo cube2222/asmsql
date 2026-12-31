@@ -31,7 +31,7 @@ mod series;
 mod sort;
 mod two;
 
-use super::{Bytes, ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, intervals::unpacked};
+use super::{Bytes, ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, blobs, intervals::unpacked};
 pub use concat::{Joined, SplitItems};
 pub use fold::Fold;
 pub use gather::{GatherFn, GatherState, gather, gathered_size};
@@ -180,6 +180,7 @@ pub fn write_list(f: &mut dyn fmt::Write, list: List) -> fmt::Result {
             (None, _) => f.write_str("NULL")?,
             (Some(Item::Bytes(bytes)), Type::List(of)) => write_list(f, List::new(*of, bytes))?,
             (Some(Item::Bytes(bytes)), Type::Text) => write_quoted(f, &String::from_utf8_lossy(bytes))?,
+            (Some(Item::Bytes(bytes)), Type::Blob) => f.write_str(&String::from_utf8_lossy(&blobs::written(bytes)))?,
             (Some(Item::Bytes(bytes)), Type::Interval(_)) => {
                 let mut text = String::new();
                 write_interval(&mut text, unpacked(bytes))?;

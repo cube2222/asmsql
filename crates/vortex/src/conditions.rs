@@ -2,7 +2,7 @@
 //!
 //! These are only hints: the engine looks at each row again that comes out. So a row that can't match may still come, but no row that matches may be missing, unless the file says something wrong.
 
-use extension::{Comparison, Condition, KeyCondition, Statistics, TextCondition, TextKeyCondition};
+use extension::{Comparison, Condition, Hints, KeyCondition, Statistics, TextCondition, TextKeyCondition};
 use std::ops::Range;
 
 /// All of these have to be true. The numbers of their columns are those of the file.
@@ -12,6 +12,12 @@ pub struct Conditions<'q> {
     pub texts: &'q [TextCondition],
     pub keys: &'q [KeyCondition],
     pub text_keys: &'q [TextKeyCondition],
+}
+
+impl<'q> From<&'q Hints> for Conditions<'q> {
+    fn from(hints: &'q Hints) -> Self {
+        Conditions { numbers: &hints.conditions, texts: &hints.text_conditions, keys: &hints.key_conditions, text_keys: &hints.text_key_conditions }
+    }
 }
 
 impl Conditions<'_> {

@@ -95,7 +95,7 @@ In this order, and each one only for the rows that are left:
 |---|---|
 | Integers with and without a sign, `f32`, `f64`, `bool`, `utf8` | The same |
 | `f16` | `FLOAT` |
-| `binary` | `BLOB`, once we have it. Until then, it's text, in `DType::ty` in `crates/vortex/src/types.rs` |
+| `binary` | `BLOB` |
 | `decimal` with up to 38 digits | A decimal |
 | `vortex.date` in days or milliseconds | `DATE` |
 | `vortex.time`, `vortex.timestamp` | `TIME`, `TIMESTAMP`, or with nanoseconds `TIME_NS` and `TIMESTAMP_NS`. With a time zone, `TIMESTAMPTZ` |
@@ -210,7 +210,7 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **Finding `l_orderkey = 3000000` in 6M rows takes 55 µs,** and nearly all of that is for the zones.
 - **Texts are included,** if a piece has few different ones: up to an eighth of its rows, and at most 65,536.
 - **Comparing packed numbers is left out.** The reasons and numbers are in the [notes](../research/20261230-vortex.md#conditions-on-packed-numbers).
-- **Random conditions of all kinds** are tested over each column of all files, and broken files are read with conditions as well.
+- **Random conditions of all kinds** are tested over each column of all files. Broken files are read with conditions as well, and all 441,550 with a wrong number and 20,000 with random changes are fine.
 - **For the interface:** `Statistics::known` gives what the engine's rules want for each zone. So zones can also be [pieces](extensions.md#a-table-says-what-it-knows-and-the-engine-does-the-skipping), once they were read.
 
 ## Choices

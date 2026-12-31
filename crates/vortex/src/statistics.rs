@@ -47,7 +47,7 @@ impl Limit {
                 let value = clamped as i64;
                 (LimitValue::Number(if as_type.is_float() { float_order(value, as_type.stored()) } else { value }), is_exact && clamped == value as i128)
             }
-            Scalar::Text(bytes) if as_type == Type::Text => (LimitValue::Text(bytes.to_vec()), is_exact),
+            Scalar::Text(bytes) if matches!(as_type, Type::Text | Type::Blob) => (LimitValue::Text(bytes.to_vec()), is_exact),
             _ => return None,
         };
         Some(Limit { value, is_exact })

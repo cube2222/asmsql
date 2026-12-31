@@ -53,6 +53,10 @@ until flock 8; starts; do flock -u 8; sleep 1 8>&- 9>&-; done
 exec 8>&-
 while [ "$(memory MemAvailable)" -lt $needed ]; do sleep 2 9>&-; done
 
+# Cargo never removes what it keeps for building a crate again faster. Whenever something that the crate depends on changes, there's a new set of several hundred MB, and mostly, nobody
+# needs the old one anymore.
+[ "$1" = cargo ] && find target/*/incremental -mindepth 1 -maxdepth 1 -mmin +180 -exec rm -rf {} + 2> /dev/null
+
 started=$(date +%s)
 # It can be the second time for the same process, see below.
 unit=heavy-$$-$started.scope

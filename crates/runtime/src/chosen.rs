@@ -167,6 +167,17 @@ impl Columns for ChosenBatch<'_> {
         self.columns.some(column, &self.some, are_last)
     }
 
+    fn places(&mut self, rows: Option<&[u32]>, places: &mut Vec<i64>) {
+        match rows {
+            None => self.columns.places(Some(self.rows), places),
+            Some(rows) => {
+                self.some.clear();
+                self.some.extend(rows.iter().map(|row| self.rows[*row as usize]));
+                self.columns.places(Some(&self.some), places);
+            }
+        }
+    }
+
     fn has_list_values(&self, _: usize) -> bool {
         // These would be the ones of all rows.
         false

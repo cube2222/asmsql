@@ -32,7 +32,7 @@ use crate::{
     batch::{TextKernels, stored_columns},
     broken::{broken, catch, fail},
     decompress::{self, Decompressor},
-    file_columns::{self, FileColumns, Folders},
+    file_columns::{self, FileColumns, Folders, with_file},
     formats::{NewTable, TableFiles, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
@@ -714,7 +714,7 @@ impl LineTable {
     pub(crate) async fn sample(&self) -> Result<LineTable> {
         let files = sample::lines(&self.files, self.density, &self.format, self.ratio.is_some(), self.are_apart).await?;
         let file_columns = self.file_columns.of_files(&names_of(&files));
-        Ok(LineTable { files, first: self.first.clone(), format: self.format.clone(), names: vec![], file_columns, facts: self.facts.clone(), density: self.density, shortest: self.shortest, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart, read_as: BTreeMap::new(), checks: self.checks.clone(), uncertain: vec![], is_exact: self.is_exact })
+        Ok(LineTable { files, first: self.first.clone(), format: self.format.clone(), names: self.names.clone(), file_columns, facts: self.facts.clone(), density: self.density, shortest: self.shortest, piece: self.piece, in_memory: 0, ratio: None, are_apart: self.are_apart, read_as: BTreeMap::new(), checks: self.checks.clone(), uncertain: vec![], is_exact: self.is_exact })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.
@@ -869,7 +869,11 @@ impl<'a> Scan<'a> {
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
-    pub fn run(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
+    pub fn run(&self, morsel: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
+        with_file(self.plan.kernels, &self.table.file_columns, morsel.file, sink, |sink| self.run_morsel(morsel, data, buffers, memory, sink, stop))
+    }
+
+    fn run_morsel(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
         let FileScan { split, first, .. } = &self.files[file];
         if !stop.needs(first + 2 * piece) {
             // Neither are those after it.
@@ -891,6 +895,8 @@ impl<'a> Scan<'a> {
             if stop.is_stopped() {
                 break;
             }
+            // It can be from another one than the morsel.
+            sink.start_file(piece.file);
             if let More::Nothing = piece.more { self.run_piece(&mut piece, before, buffers, memory, sink, stop)? } else {
                 let others = self.run_chunks(&mut piece, before, buffers, memory, sink, stop)?;
                 self.ready.lock().unwrap().extend(others.into_iter().rev());

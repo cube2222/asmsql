@@ -45,6 +45,12 @@ pub trait Columns {
     /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
 
+    /// Where rows are in their file, for all of the batch or for some of them, after what's in there already. No other row of the file has the same place, and later ones have larger places.
+    /// That can be the number of the row, or where its line starts, up to 2^40. Only readers of files need it.
+    fn places(&mut self, _rows: Option<&[u32]>, _places: &mut Vec<i64>) {
+        unreachable!("only files have places")
+    }
+
     /// Whether the values of the lists in a column can be read without making the lists.
     fn has_list_values(&self, _column: usize) -> bool {
         false

@@ -23,7 +23,7 @@ use crate::{
     bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
-    file_columns::{self, FileColumns, Folders, OfFile},
+    file_columns::{self, FileColumns, Folders, with_file},
     formats::{NewTable, TableFiles, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
     sample,
@@ -36,7 +36,7 @@ use crate::{
 use extension::{FileFormat, GivenOption, InPieces, Names, OpenFile, Opener, Piece, Statistics, WrongOption};
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Conversion, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
+use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Conversion, PipelineColumn, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::{PADDING, PageBuffer};
 pub(crate) use converted::Casts;
 pub(crate) use converted::{ADVICE, ADVICE_FOR_NAMES};
@@ -54,7 +54,6 @@ use std::{
     fmt,
     future::ready,
     ops::{Index, Range},
-    ptr::null,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -996,11 +995,11 @@ impl ParquetTable {
     pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, reading: &Reading, buffers: &mut Vec<Buffers>, memory: &ReadMemory, sink: &mut dyn Sink, sharing: &Sharing) -> Result<()> {
         let file = morsel.file;
         let Some(cast) = reading.casts.of_file(self, file) else {
-            return self.run_as_stored(morsel, data, reading, reading.columns, buffers, memory, sink, sharing);
+            return with_file(reading.columns, &self.file_columns, file, sink, |sink| self.run_as_stored(morsel, data, reading, reading.columns, buffers, memory, sink, sharing));
         };
         let explain = |column: usize, error: Error| cast.explained(reading.casts.scan, self, file, column, error);
         let sink = &mut SideSink::new(&cast.shared, sink, Some(&explain));
-        self.run_as_stored(morsel, data, reading, &cast.kernels, buffers, memory, sink, sharing)
+        with_file(&cast.kernels, &self.file_columns, file, sink, |sink| self.run_as_stored(morsel, data, reading, &cast.kernels, buffers, memory, sink, sharing))
     }
 
     /// The same with the columns as the file has them. What was fetched goes by those of the scan.
@@ -1205,12 +1204,8 @@ impl ParquetTable {
             readers.push(Reader { kind, next: 0, place });
         }
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
-        let places = (0..columns.columns.len()).map(find).collect();
-        let numbers = columns.columns.iter().position(|column| !column.is_calculated(columns.columns) && self.file_columns.numbers_rows(column.number)).map(|column| {
-            let before = file.metadata.row_groups[..morsel.row_group].iter().map(|group| group.rows).sum::<usize>();
-            RowNumbers { column, first: file_columns::first_number(morsel.file) + before as i64, numbers: vec![] }
-        });
-        Ok(RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), numbers, start: 0, rows: 0 })
+        let outputs = (0..columns.columns.len()).map(find).collect();
+        Ok(RowGroupBatch { readers, outputs, row_groups: &file.metadata.row_groups, row_group: morsel.row_group, before: None, start: 0, rows: 0 })
     }
 }
 
@@ -1272,23 +1267,16 @@ enum ReaderKind<'a> {
     Lists(Box<ListReader<'a>>),
 }
 
-/// The [numbers of the rows](file_columns::first_number), if a query needs them.
-struct RowNumbers {
-    /// Which column of the query they are.
-    column: usize,
-    /// Of the first row in the row group.
-    first: i64,
-    numbers: Vec<i64>,
-}
-
 /// The current batch of a row group.
 struct RowGroupBatch<'a> {
     readers: Vec<Reader<'a>>,
-    /// Where each column of the query is: its reader, and which of its outputs it is. The others are the same for the whole file, or nothing asks for them, because they
-    /// are calculated from others.
-    places: Vec<Option<(usize, usize)>>,
-    of_file: OfFile<'a>,
-    numbers: Option<RowNumbers>,
+    /// Where each column of the query is: its reader, and which of its outputs it is. Nothing asks for the others, because they aren't in the file, or are calculated from others.
+    outputs: Vec<Option<(usize, usize)>>,
+    /// All row groups of its file, and the number of its own.
+    row_groups: &'a [RowGroup],
+    row_group: usize,
+    /// How many rows are in those before it, once something needs that.
+    before: Option<usize>,
     /// Its first row in the row group, and how many it has.
     start: usize,
     rows: usize,
@@ -1302,19 +1290,7 @@ impl RowGroupBatch<'_> {
 
     /// `are_last` is whether nothing will need other rows of the batch, if there are some.
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
-        let Some((reader, output)) = self.places[column] else {
-            if let Some(RowNumbers { first, numbers, .. }) = self.numbers.as_mut().filter(|numbers| numbers.column == column) {
-                let first = *first + self.start as i64;
-                numbers.clear();
-                numbers.reserve(BATCH + ROWS_PER_STEP);
-                match rows {
-                    None => numbers.extend(first..first + self.rows as i64),
-                    Some(rows) => numbers.extend(rows.iter().map(|row| first + *row as i64)),
-                }
-                return Ok(Some(ColumnBatch { values: numbers.as_ptr().cast(), valid: null() }));
-            }
-            return self.of_file.column(column).map(Some);
-        };
+        let (reader, output) = self.outputs[column].expect("it's a column of the file");
         let place = self.readers[reader].place;
         reading(|| place.to_string(), || self.read_trusted((reader, output), rows, are_last))
     }
@@ -1372,16 +1348,26 @@ impl Columns for RowGroupBatch<'_> {
         self.read(column, Some(rows), are_last)
     }
 
+    /// They are the numbers of the rows.
+    fn places(&mut self, rows: Option<&[u32]>, places: &mut Vec<i64>) {
+        let before = *self.before.get_or_insert_with(|| self.row_groups[..self.row_group].iter().map(|group| group.rows).sum());
+        let first = (before + self.start) as i64;
+        match rows {
+            None => places.extend(first..first + self.rows as i64),
+            Some(rows) => places.extend(rows.iter().map(|row| first + *row as i64)),
+        }
+    }
+
     fn has_list_values(&self, column: usize) -> bool {
-        self.places[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.needs_only_lists()))
+        self.outputs[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.needs_only_lists()))
     }
 
     fn has_items(&self, column: usize) -> bool {
-        self.places[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.has_values_at_places()))
+        self.outputs[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.has_values_at_places()))
     }
 
     fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
-        let (reader, _) = self.places[column].expect("it's a column of the file");
+        let (reader, _) = self.outputs[column].expect("it's a column of the file");
         let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
         let read = || {
             assert!(*next <= self.start, "nothing is read twice");
@@ -1392,7 +1378,7 @@ impl Columns for RowGroupBatch<'_> {
     }
 
     fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
-        let (reader, _) = self.places[column].expect("it's a column of the file");
+        let (reader, _) = self.outputs[column].expect("it's a column of the file");
         let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
         let read = || {
             let end = self.start + self.rows;

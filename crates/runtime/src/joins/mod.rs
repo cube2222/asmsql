@@ -505,8 +505,8 @@ impl<'a> Run<'a> {
         let Joins { tables, links, keys, .. } = self.joins;
         let is_chosen = self.engine.options.joins.on_disk.is_none_or(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(stage.table as u32) >> 63 == 0);
         let has_key = is_chosen && !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
-        // If only some of the pairs with the same key match, only the last stage can look it up, see `Progress::is_only_at_the_end`. That isn't always possible.
-        let is_only_at_the_end = links.iter().any(|link| link.right == stage.table && link.kind.adds_all() && link.has_rest());
+        // Sometimes, only the last stage can look it up then, see `Progress::is_only_at_the_end`. That isn't always possible.
+        let is_only_at_the_end = links.iter().any(|link| link.kind == LinkKind::Single || link.right == stage.table && link.kind.adds_all() && link.has_rest());
         // What rows carry has the same numbers as they do, which isn't the case anymore if they are read again from the disk.
         let is_possible = has_key && !links.iter().any(|link| link.kind.is_best()) && (!plan.is_read_again || !carries) && !tables.iter().any(|table| table.keeps_order);
         is_possible && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0 && (!is_only_at_the_end || self.joins.can_be_split(&self.finished, at_once))

@@ -50,7 +50,7 @@ impl Search<'_> {
             let stage = |keys: BTreeSet<usize>, marks: Option<usize>| {
                 let is_end = keys.is_empty() && marks.is_none();
                 // Rows without a match can only be added at the end.
-                let lookups = progress.lookups(table, &|other, link| Some(other) != marks && (is_end || !link.is_some_and(|link| progress.is_only_at_the_end(link, table, other))));
+                let lookups = progress.lookups(table, &|other, link| Some(other) != marks && (is_end || !progress.is_only_at_the_end(link, table, other)));
                 Stage { table, again, lookups, filters: vec![], keys, marks }
             };
             let marked = progress.waiting.iter().filter(|other| progress.marks(table, **other).is_some());

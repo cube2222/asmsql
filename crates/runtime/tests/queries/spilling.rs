@@ -669,6 +669,26 @@ fn no_match_in_tables_that_were_carried() {
     assert!(result.record.iter().any(|note| note.text.contains("which are loaded: long in ")), "it's on disk: {}", note_of(&result));
 }
 
+/// A row that carries several rows from the disk is stored once for each of them. If it's from a subquery that's used as a value, that mustn't look as if there were several values.
+#[test]
+fn values_with_several_rows_on_disk() {
+    let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
+    for on_disk in [None, Some(1), Some(2), Some(3)] {
+        let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
+        let mut engine = Engine::new(Options { spill, joins: JoinOptions { on_disk, ..Default::default() }, record: true, ..options() });
+        engine.add("t", MemoryTable::new(vec![("id".into(), ints(30_000, &|row| row))]));
+        engine.add("v", MemoryTable::new(vec![("id".into(), ints(20_000, &|row| row)), ("k".into(), ints(20_000, &|row| row * 7 % 5000))]));
+        // Each key has three rows.
+        engine.add("m", MemoryTable::new(vec![("k".into(), ints(6000, &|row| row / 3))]));
+        let query = |sql: &str| engine.query(sql);
+        let result = query("SELECT count(*), count(m.k), sum(m.k) FROM t LEFT JOIN m ON m.k = (SELECT v.k FROM v WHERE v.id = t.id)").unwrap();
+        // Of the 20,000 rows with a value, 8,000 have one below 2,000.
+        assert_eq!(numbers(&result), [30_000 + 2 * 8000, 3 * 8000, 3 * 4 * (0..2000).sum::<i64>()], "{on_disk:?}: {}", note_of(&result));
+        let error = query("SELECT count(*), count(m.k) FROM t LEFT JOIN m ON m.k = (SELECT v.k FROM v WHERE v.k = t.id)").unwrap_err();
+        assert!(error.to_string().contains("more than one row"), "{on_disk:?}: {error}");
+    }
+}
+
 /// Functions of texts need buffers, which each thread has again for each part of the tables on disk. They are gone after that, so they must not count again and again.
 #[test]
 fn functions_with_many_parts() {
@@ -788,7 +808,14 @@ fn uneven_joins() {
         for _ in 0..8 {
             // Each table is joined to one of those before it, by one or two of the keys.
             let last = count - 1;
-            let from_table = |table: usize, name: &str| format!("{} AS {name}", sources[table]);
+            // Some are subqueries that return one row for each key.
+            let of_table: Vec<String> = sources.iter().map(|source| match random.below(12) {
+                0 => format!("(SELECT DISTINCT ON (k) * FROM {source} ORDER BY k, id)"),
+                1 => format!("(SELECT * FROM {source} QUALIFY row_number() OVER (PARTITION BY l ORDER BY id) = 1)"),
+                2 => format!("(SELECT k, max(id) AS id, max(l) AS l, max(m) AS m, max(t) AS t, max(s) AS s, arg_min(j, id) AS j FROM {source} GROUP BY k)"),
+                _ => source.clone(),
+            }).collect();
+            let from_table = |table: usize, name: &str| format!("{} AS {name}", of_table[table]);
             let key = |random: &mut Random| *random.pick(&["X.k", "X.k", "X.l", "X.m", "X.t", "(X.j->>'k')::BIGINT", "X.j->>'t'", "X.j->'t'", "X.j->'list'", "upper(X.t)"]);
             let on = |key: &str, tables: [usize; 2]| tables.map(|table| key.replace('X', &format!("t{table}"))).join(" = ");
             let mut from = from_table(last, &format!("t{last}"));
@@ -816,7 +843,13 @@ fn uneven_joins() {
                     _ => String::new(),
                 };
                 let kind = *random.pick(&["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "FULL JOIN"]);
-                from += &format!(" {kind} {} ON {}{more}", from_table(table, &format!("t{table}")), on(key(&mut random), [table, other]));
+                let own = from_table(table, &format!("t{table}"));
+                if random.below(8) == 0 && kind != "FULL JOIN" {
+                    // The key is from a subquery that's used as a value, which mustn't have several rows.
+                    from += &format!(" {kind} {own} ON t{table}.k = (SELECT v.k FROM {} WHERE v.id = t{other}.id)", from_table(random.below(count), "v"));
+                    continue;
+                }
+                from += &format!(" {kind} {own} ON {}{more}", on(key(&mut random), [table, other]));
             }
             let mut filter = match random.below(4) {
                 0 => format!(" WHERE t{}.id % 3 = 1", random.below(count)),

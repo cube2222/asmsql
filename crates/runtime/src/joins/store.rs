@@ -28,6 +28,10 @@ pub struct Shared<'a> {
 /// What's stored of each row. After the last one, each table has one more row that stands for no match. Whoever finds nothing there gets that one, so it needs the right value for everything here.
 /// Most of these values are from [`Run::with_no_match`](super::Run::with_no_match), and those that are added later are from whoever does that: [`StoredTable::split_carried`], marks, and the best
 /// matches of [another table](super::slots::matches).
+///
+/// **A row can be there several times:** once for each row that it carries from the same table on disk. That's right for everything that's about pairs, because each of these is one row of the join. How
+/// many matches a key has, and so also how many rows there can be, is only counted after that. The one exception are subqueries that are used as a value, where a second row is an error. They never
+/// carry rows of a table with several for a key, see `Progress::is_only_at_the_end`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kept {
     /// A column by its number in the table, and its type. Without a match, it's null.

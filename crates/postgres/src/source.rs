@@ -1,0 +1,74 @@
+//! PostgreSQL as a [kind of source](SourceKind) of the engine: `ATTACH 'postgres://...' AS shop`.
+
+use crate::{Environment, Error, RemoteTable, Server, Settings, catalog::Name, scan::{CONNECTIONS, Snapshot}};
+use extension::{BoxFuture, GivenOption, Result, Setting, Source, SourceKind, SourceNames, Table, WrongOption, Zone};
+use std::sync::Arc;
+
+/// How many connections somebody can ask for. PostgreSQL itself allows 100 for everybody, unless it's told otherwise.
+const MOST_CONNECTIONS: i64 = 64;
+
+/// It has nothing to remember.
+pub struct Postgres;
+
+impl From<Error> for extension::Error {
+    fn from(error: Error) -> Self {
+        extension::Error::Unreadable(error.to_string())
+    }
+}
+
+/// How many connections there are at most.
+fn connections(option: &GivenOption) -> Option<usize> {
+    if let Setting::Number(number @ 1..=MOST_CONNECTIONS) = option.setting { Some(number as usize) } else { None }
+}
+
+impl SourceKind for Postgres {
+    fn names(&self) -> &'static SourceNames {
+        &SourceNames { schemes: &["postgres", "postgresql"], options: &[("connections", &[])] }
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        match options.iter().position(|option| connections(option).is_none()) {
+            Some(number) => Err(WrongOption { number, why: format!("It has to be a number from 1 to {MOST_CONNECTIONS}") }),
+            None => Ok(()),
+        }
+    }
+
+    fn attach(&self, url: &str, options: &[GivenOption]) -> Result<Arc<dyn Source>> {
+        let server = Server::new(Settings::new(url, "asmsql", &Environment::of_process())?)?;
+        Ok(Arc::new(Database { server: Arc::new(server), connections: options.first().and_then(connections).unwrap_or(CONNECTIONS) }))
+    }
+}
+
+/// A database that was attached.
+struct Database {
+    server: Arc<Server>,
+    connections: usize,
+}
+
+/// `shop.orders`, or `shop.public.orders`.
+fn name(parts: Vec<String>) -> Result<Name> {
+    match <[String; 1]>::try_from(parts) {
+        Ok([table]) => Ok(Name { schema: None, table }),
+        Err(parts) => match <[String; 2]>::try_from(parts) {
+            Ok([schema, table]) => Ok(Name { schema: Some(schema), table }),
+            Err(parts) if parts.is_empty() => Err(Error::Table("that's a database in PostgreSQL, and not a table. A table is `<database>.<schema>.<table>`".into()).into()),
+            Err(parts) => Err(Error::Table(format!("`{}` isn't a table in PostgreSQL. After the name of the database, there's a schema and a table", parts.join("."))).into()),
+        },
+    }
+}
+
+impl Source for Database {
+    fn open(self: Arc<Self>, names: Vec<Vec<String>>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
+        Box::pin(async move {
+            let names = names.into_iter().map(name).collect::<Result<Vec<Name>>>()?;
+            let (snapshot, relations) = Snapshot::open(self.server.clone(), &names, self.connections).await?;
+            let mut tables: Vec<RemoteTable> = relations.into_iter().map(|relation| RemoteTable::new(snapshot.clone(), relation, zone)).collect();
+            RemoteTable::estimate(&snapshot, &mut tables).await;
+            Ok(tables.into_iter().map(|table| Arc::new(table) as _).collect())
+        })
+    }
+
+    fn finish(self: Arc<Self>) -> BoxFuture<()> {
+        Box::pin(async move { self.server.finish().await })
+    }
+}

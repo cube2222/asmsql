@@ -78,9 +78,12 @@ impl Filter {
         }
         for TextCondition { range, negated, column: number } in hints.text_conditions.iter().filter(|condition| !has_keys.contains(&condition.column)) {
             let (remote, reading) = column(*number);
-            if let Some(of) = Texts::new(remote, reading, is_utf8) {
-                filter.add_range(&of, range, *negated);
+            let Some(of) = Texts::new(remote, reading, is_utf8) else { continue };
+            // An index in any order can find a single text, but not a range of them.
+            if !*negated && let Some(text) = only(range) && filter.add_text_keys(&of, std::slice::from_ref(text)) {
+                continue;
             }
+            filter.add_range(&of, range, *negated);
         }
         filter
     }
@@ -179,6 +182,14 @@ impl Filter {
             _ if negated => self.conditions.push(format!("({})", parts.join(" OR "))),
             _ => self.conditions.extend(parts),
         }
+    }
+}
+
+/// If there's a single text in a range, that one.
+pub(crate) fn only(range: &TextRange) -> Option<&Arc<[u8]>> {
+    match (&range.from, &range.to) {
+        (Some(from), Some(to)) if from.included && to.included && from.text == to.text => Some(&from.text),
+        _ => None,
     }
 }
 

@@ -46,6 +46,10 @@ impl Converted {
         Ok(())
     }
 
+    pub fn memory(&self) -> usize {
+        8 * (self.values.len() + self.ends.capacity()) + self.bytes.capacity()
+    }
+
     /// For generated code, until the next batch. Whether a value is null is only known to the reader.
     pub fn batch(&self, valid: *const u8) -> ColumnBatch {
         ColumnBatch { values: self.values.as_ptr().cast(), valid }

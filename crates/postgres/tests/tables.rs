@@ -13,6 +13,7 @@ use postgres::{
     types::{readable, schema},
 };
 use std::{collections::BTreeSet, sync::{Arc, LazyLock}, time::Duration};
+use tokio::time::timeout;
 
 static SERVER: LazyLock<Option<Postgres>> = LazyLock::new(|| Postgres::start("ssl = off", |_| {}));
 
@@ -61,6 +62,10 @@ async fn rows(snapshot: &Arc<Snapshot>, plan: &Arc<Plan>) -> Result<Vec<(i64, Ve
     while let Some(part) = scan.next().await? {
         reader.start(part);
         while reader.next()? > 0 {
+            for column in 0..plan.columns.len() {
+                // The engine would read from there otherwise.
+                assert_eq!(reader.column(column).valid.is_null(), !plan.shape.fields[plan.columns[column].place].nullable);
+            }
             let mut places = vec![];
             reader.places(None, &mut places);
             for (row, place) in places.into_iter().enumerate() {
@@ -417,6 +422,33 @@ async fn stopping_early() {
     assert_eq!(value(&mut connection, busy).await, "1");
     scan.stop().await;
     until("the server should stop", async || value(&mut connection, busy).await == "0").await;
+}
+
+/// Somebody wants to change a table while we read it. They have to wait for us, and then everybody who comes later waits for them, also other connections of ours. The server can't see that as a deadlock.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_have_to_wait() {
+    let Some(server) = &*SERVER else { return };
+    let (url, mut connection) = database(server, "waiting", &["CREATE TABLE large AS SELECT n AS id, repeat('x', 100) AS filler FROM generate_series(1, 1000000) AS s(n)"]).await;
+    let (snapshot, relation) = snapshot(&url, "large").await;
+    let plan = everything(&relation);
+    let mut scan = Scan::new(snapshot.clone(), plan.clone());
+    let mut found = scan.next().await.unwrap().unwrap().rows.len();
+    let change = tokio::spawn({
+        let url = url.clone();
+        async move { ask(&mut open(&url).await, "ALTER TABLE large ADD COLUMN more integer").await.map(|_| ()) }
+    });
+    until("somebody should wait", async || value(&mut connection, "SELECT count(*) FROM pg_locks WHERE NOT granted").await == "1").await;
+    let everything = timeout(Duration::from_secs(20), async {
+        while let Some(part) = scan.next().await.unwrap() {
+            found += part.rows.len();
+        }
+        // The second time, connections are there already that haven't read it yet.
+        rows(&snapshot, &plan).await.unwrap().len()
+    });
+    assert_eq!((everything.await.expect("it waits for itself"), found), (1_000_000, 1_000_000));
+    assert!(!change.is_finished());
+    drop((scan, snapshot));
+    change.await.unwrap().unwrap();
 }
 
 /// A server that doesn't want as many connections, and one that has changed its tables.

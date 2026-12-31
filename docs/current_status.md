@@ -62,7 +62,7 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
 
 1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
-2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and passes on conditions, keys, limits and groups. Next are queries over it. [Measurements](research/20261230-postgresql.md)
+2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and queries only ask for the rows and columns that they need. Next are keeping connections between statements, more keys of joins, and groups that the server calculates. [Measurements](research/20261230-postgresql.md)
 3. **[Vortex](workdocs/vortex.md):** queries can read these files, with kernels for numbers and texts. Next is leaving out rows and opening each dictionary only once, and then it's measured. Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. [Measurements](research/20261230-vortex.md)
 
 ### Step 15: An interactive mode
@@ -106,7 +106,7 @@ crates/compiler/       SQL → functions for the backend
   tests/                 random pipelines and kernels, compared with simple versions
 
 crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
-crates/postgres/       tables of PostgreSQL: the protocol, rows, conditions and groups. No query uses it yet
+crates/postgres/       tables of PostgreSQL: the protocol, rows, conditions and groups
 crates/vortex/         Vortex files, as a format that only `crates/cli/src/main.rs` names
 
 crates/runtime/        everything around generated code: files, threads, memory

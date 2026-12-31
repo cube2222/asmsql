@@ -104,6 +104,7 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "postgres",
  "runtime",
  "vortex",
 ]
@@ -552,8 +553,10 @@ dependencies = [
  "backend",
  "base64",
  "extension",
+ "futures-util",
  "libc",
  "random",
+ "runtime",
  "stringprep",
  "thiserror",
  "tokio",

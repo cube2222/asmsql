@@ -103,9 +103,11 @@ They come from the [hints](extensions.md) of a scan, and the engine looks at eve
 
 1. **Small tables,** up to 1,000 pages: one query with all conditions.
 2. **Without a condition that's passed on:** ranges of pages.
-3. **Otherwise, ask `EXPLAIN`.** That takes one round trip, for all tables together. If PostgreSQL would use an index and expects at most 5% of the rows, it's one query, and otherwise ranges with the conditions.
+3. **Otherwise, ask `EXPLAIN`.** If PostgreSQL would use an index and has to look at no more than 5% of the rows for that, it's one query, and otherwise ranges with the conditions. That's the largest number of rows in its plan, and not what's left after all conditions.
 
-In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server. (`Snapshot::explain` and `Expected` in `scan.rs`. The engine doesn't call it yet.)
+In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server. (`RemoteTable::prepare`)
+
+**Each table asks on its own,** right before it's read, because only then are the keys of other tables known. That's a round trip for each, but only if the answer isn't clear: the table has more than 1,000 pages, a condition is about a column of an index, and it's not just a few values of a unique key. Reading such a table takes much longer than a round trip.
 
 **Views, foreign tables and servers before version 14** have no ranges of pages, so it's always one query. Partitioned tables are read partition by partition.
 
@@ -115,8 +117,8 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 | | What we do |
 |---|---|
-| There's an index, and at most 5% of the rows are expected | 1,000 keys for each query, on all connections |
-| At most 10,000 keys, and at most a quarter of the rows | Ranges of pages, with the keys as a condition |
+| There's an index, and at most 5% of the rows are expected | 1,000 keys for each query, on all connections (done) |
+| At most 10,000 keys, and at most a quarter of the rows | Ranges of pages, with the keys as a condition (done, without looking at the part of the rows) |
 | Everything else | Ranges of pages, and our own lookup |
 
 - **If the rows of a key are next to each other,** an index is worth it for up to a quarter of the rows. `pg_stats.correlation` says how much that's the case, as an estimate.
@@ -196,7 +198,16 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **With as many groups as rows, it costs six times as much,** and everything still has to be sent. With 90,000 groups for 6M rows, it was twice as much, and 2% of the bytes.
 - **The number of different values from `pg_stats` says before** which case it is, and the first ranges say it for sure. If a range with at least 100,000 rows returns more than a tenth of them as groups, the others are sent as rows. These limits are guesses.
 
-**What the planner would have to ask,** as a part of `takes`: can you do these groups and these aggregates, after these conditions? Groups and arguments are columns at first, and later expressions of the small type for conditions. The source answers for each aggregate: yes, or in which other form, such as sum and count. And for all of it: about how many rows come back. The result is a table again, with the groups and the partial aggregates as columns, where the same group can come several times. So the planner puts a normal grouping on top, which merges with `sum`, `min` and `max`. If the rows themselves come for some ranges, each is a group of its own, with 1 as its count and its value as the sum. So nobody has to know which ones these are.
+**What we'd want of the planner.** The source has everything for it in `groups.rs`:
+
+- **A single question,** `Table::grouped(conditions, keys, aggregates)`, which returns another table or nothing. Its columns are the keys and then the partial results, and for each aggregate, the source says how to merge them: add them up, take the smallest or largest, or divide a sum by a count.
+- **A normal grouping on top,** because the same group comes once for each range. Everything after it stays as it is, such as `HAVING` and `ORDER BY ... LIMIT`. If the rows come for some ranges after all, each is a group of its own, with 1 as its count and its value as the sum. So nobody has to know which ones these are.
+- **All conditions of the query have to be a part of the question,** and that's the largest difference to today. For rows, a hint may let too many of them through, because we look at each again. For groups, nobody can do that anymore. So the source has to say no unless each condition means exactly the same there. `Filter` doesn't know that yet: `x = 'a'` isn't exact if the collation ignores capital letters, and a constant that was moved to the next possible value is.
+- **Sums of whole numbers and decimals come with up to 38 digits,** and only the total has to fit. So the grouping on top adds up large decimals, and casts at the end.
+- **The source decides whether it's worth it,** because it has the statistics, and changes its mind after the first ranges.
+- **Before a join as well:** if the planner groups by the key of a join first, as it does for files, that's the same question.
+- **Only columns at first.** `date_trunc('month', placed)` and `price * amount` are common enough to be next, and need a small type for expressions.
+- **`count(DISTINCT x)`** needs nothing new, if the planner groups by `x` first and then counts.
 
 ## What runs there later
 
@@ -231,15 +242,18 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Left out: certificates of version 1 for `verify-ca` and `verify-full`, unless the same one is in `sslrootcert`. Old instructions for `openssl` made those, and `rustls` can't check them. The error says so.
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
    - Done, also in `crates/postgres`: everything about the tables of a statement in one round trip (`catalog.rs`), our types for theirs (`types.rs`), the kernel for rows (`kernels/`), and reading in ranges over several connections with the same snapshot (`scan.rs` and `read.rs`).
-   - Left: `ATTACH`, and fitting it onto `Table` and `Reader`, once these are there.
+   - Done: `ATTACH` (`source.rs`), and tables and views for the engine (`table.rs`). 53 queries return the same as over Parquet files, alone, joined with each other and twice in the same one. At Ctrl-C, the server has stopped after a few milliseconds.
+   - Left out: each statement connects again. With several of them and a server far away, keeping the connection would save two or three round trips for each.
 3. **Conditions and `LIMIT`,** with `EXPLAIN`.
-   - Done: SQL out of the hints, and the server's own estimates. For each type, random conditions return at least what ours do.
-   - Left: `prepare` in the interface has to call it. Then the random queries run over tables in PostgreSQL as well, and have to return the same as over files.
+   - Done: SQL out of the hints, and the server's own estimates. For each type, random conditions return at least what ours do. Random queries return the same as over files, with each table here or there.
+   - Also done: samples for the order of joins, with `TABLESAMPLE SYSTEM`, and an estimate for views, with one `EXPLAIN` for all of them when they are opened.
 4. **[Groups and totals](#groups-and-totals)** for each range of pages, which includes `count(*)`.
    - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
    - Left: the planner.
 5. **Keys from joins.**
-6. **Cancelling, replicas, PgBouncer and `postgres_query`.**
+   - Done: 1,000 at a time over an index, or as a condition for each range.
+   - Left: more than 10,000. The engine doesn't list them, because of `FEW_KEYS` in `runtime/src/joins/table.rs`. For PostgreSQL, 100,000 would be [worth it](../research/20261230-postgresql.md#whole-queries-of-ours). Correcting itself is also left.
+6. **Replicas, PgBouncer and `postgres_query`.** Cancelling is done.
 7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 
 ## Choices

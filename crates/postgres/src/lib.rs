@@ -15,6 +15,8 @@
 //! - [`scan`] reads a table in ranges of pages, over several connections that all see the same data. What comes back are parts.
 //! - [`read`] goes through a part, and makes columns of it with [`kernels`] that are generated for exactly these.
 //!
+//! **For the engine,** [`Postgres`] is a kind of source, and [`RemoteTable`] is one of its tables.
+//!
 //! **A server isn't trusted more than a file.** Whatever it sends, the result is an error at worst, and never takes more memory than a limit. **Passwords never show up anywhere,** see
 //! [`Secret`].
 
@@ -36,7 +38,9 @@ pub mod scan;
 mod secret;
 mod server;
 pub mod settings;
+mod source;
 mod stream;
+mod table;
 mod tls;
 pub mod types;
 mod wire;
@@ -50,3 +54,5 @@ pub use rows::{Rows, SLACK};
 pub use secret::Secret;
 pub use server::Server;
 pub use settings::Settings;
+pub use source::Postgres;
+pub use table::RemoteTable;

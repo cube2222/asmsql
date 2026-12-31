@@ -6,6 +6,12 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
+- **Bytes are written and shown as in PostgreSQL,** because the three others don't agree on anything there: `'\x00ff'::BLOB` has two bytes, and that's also how they look in the output, in CSV and in JSON. In DuckDB, `'\x00ff'` has three bytes, and `X'4142'` is shown as `AB`. DuckDB's `'\x00\xff'` works as well. The [design](blob.md) has a table with all of this.
+- **`X'00ff'` is a `BLOB`,** as in DuckDB and DataFusion. In PostgreSQL, it's a `BIT`, which we don't have.
+- **`b::VARCHAR` returns the digits, and `decode(b)` or `convert_from(b, 'UTF8')` the characters.** In DuckDB and DataFusion, the cast returns the characters if all bytes are ASCII.
+- **`decode(x, 'base64')`, `from_base64` and `unhex` return a `BLOB` now,** as in the others. Before, it was text, so `from_base64(x) LIKE '%a%'` needs a `decode` around it.
+- **`sha256` and its relatives still return digits as text,** as in DuckDB. In PostgreSQL and DataFusion, they're bytes. With those, `sha256(email) = 'ba78...'` would silently never be true.
+- **A `BLOB` next to a text makes a `BLOB` of the text,** also if it's a column, as in DuckDB and DataFusion. PostgreSQL only does that for constants.
 - **A few things don't work yet for intervals with several parts,** such as `1 month 2 hours`: `mode`, `sum(DISTINCT ...)`, `array_agg(DISTINCT ...)`, comparing lists of them, and `UNION` without `ALL` in a recursion. They're clear errors.
 - **An `ASOF JOIN` by null has no matches,** instead of being an error.
 - **`GROUP BY` with a `LIMIT` and no order returns the groups with the smallest keys,** and they come sorted. That's up to a limit of 10,000, and if one of the keys is a number, a date or the like. Otherwise, it's any groups, as before.
@@ -56,7 +62,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **Angles from 2^45 on are calculated by Rust,** and not by generated code. Nobody has such angles on purpose, and otherwise all others would get slower.
 - **`gcd` and `lcm` always return a `BIGINT`,** and `factorial` a decimal with up to 38 digits, so it's an error from 34 on, as in DuckDB.
 - **`regexp_count('aaa', 'a*')` is 1,** as in DataFusion. PostgreSQL says 2, because it also counts the empty text at the end.
-- **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`. `decode` returns text, because we have no type for bytes.
+- **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`.
 - **`version()` returns `asmsql 0.1.0`.**
 - **A large gzip file takes more CPU time than before if several threads share it.** A query that hardly does anything takes 120 instead of 390 ms with 8 threads, but 840 instead of 590 ms of CPU time. That's only done if there are fewer than half as many large files as threads, and if the query has little to do for each row. Otherwise, it costs what it did.
 - **If a gzip file has several mistakes, it can change which one the error is about.** Threads look for lines in one part while others are still checking the parts before. So a broken file can fail because of a line that isn't really there, instead of its checksum.

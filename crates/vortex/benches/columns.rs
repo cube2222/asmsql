@@ -4,7 +4,10 @@
 //! ALONE=1 scripts/heavy.sh cargo bench -p vortex -- lineitem.vortex [lineitem.parquet] [columns...]
 //! ```
 //!
-//! Texts with a dictionary are codes, so there's also how long it takes if each row gets its text. For all texts, it says how many bytes they have on average.
+//! Each batch reuses the memory of the one before, so its results are in the first or second cache. That's what the engine does as well. `new memory` is how long it takes if everything stays where it
+//! was written to until the last row, as in a library that returns whole columns.
+//!
+//! Texts with a dictionary are codes, so there's also how long it takes if each row gets its text, `in rows`. For all texts, it says how many bytes they have on average.
 //!
 //! With a Parquet file that has the same values, it's compared with our engine: the time for `sum(x)`, without what the same takes over a table in memory. For texts, it's the sum of their lengths.
 
@@ -78,6 +81,11 @@ fn best(mut run: impl FnMut()) -> f64 {
 }
 
 fn main() {
+    // Memory that was freed is kept, so that nothing here measures how long the system takes to give us new pages.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 30);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
+    }
     let arguments: Vec<String> = std::env::args().skip(1).filter(|argument| argument != "--bench").collect();
     let (files, wanted): (Vec<_>, Vec<_>) = arguments.iter().partition(|argument| argument.contains('.'));
     let Some(path) = files.iter().find(|path| path.ends_with(".vortex")) else { return println!("Which file?") };
@@ -91,7 +99,7 @@ fn main() {
         let table = engine.open(&[path]).unwrap();
         engine.add("t", table);
     }
-    println!("{} MB, {} rows\n\n{:28} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>12}", size / 1_000_000, file.rows(), "column", "bytes", "ns/value", "in parts", "one in 50", "in rows", "Parquet", "kernels", "compiled, µs");
+    println!("{} MB, {} rows\n\n{:28} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>12}", size / 1_000_000, file.rows(), "column", "bytes", "ns/value", "new memory", "in parts", "one in 50", "in rows", "Parquet", "kernels", "compiled, µs");
     let mut all_compiled = Compiled::default();
     let columns = &file.schema().facts.columns;
     for (number, column) in columns.iter().enumerate() {
@@ -114,6 +122,15 @@ fn main() {
         let time = best(|| decode(file.rows())) / file.rows() as f64;
         let compiled = Compiled::so_far().since(before);
         let in_parts = best(|| decode(PART)) / file.rows() as f64;
+        let in_new_memory = best(|| {
+            let scan = file.scan(&fetched, &Unlimited);
+            let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows());
+            while let Some(mut batch) = batches.next() {
+                black_box(batch.read(0, None).unwrap());
+                // So the next one can't reuse what it has. All of it is freed together with the batches.
+                std::mem::forget(batch);
+            }
+        }) / file.rows() as f64;
         // One row in 50, for each of these.
         let some: Vec<u32> = (0..BATCH as u32).filter(|row| row.wrapping_mul(0x9e37_79b9) >> 16 < 65_536 / 50).collect();
         let few = best(|| {
@@ -171,9 +188,9 @@ fn main() {
         }).flatten();
         let maybe = |time: Option<f64>| time.map_or("-".into(), |time| format!("{time:.3}"));
         let bytes = maybe(is_text.then(|| bytes as f64 / file.rows() as f64));
-        println!("{name:28} {bytes:>10} {time:10.3} {in_parts:10.3} {few:10.3} {:>10} {:>10} {:10} {:12}", maybe(in_rows), maybe(parquet), compiled.kernels, compiled.time.as_micros());
+        println!("{name:28} {bytes:>10} {time:10.3} {in_new_memory:10.3} {in_parts:10.3} {few:10.3} {:>10} {:>10} {:10} {:12}", maybe(in_rows), maybe(parquet), compiled.kernels, compiled.time.as_micros());
     }
-    println!("{:94} {:10} {:12}", "together", all_compiled.kernels, all_compiled.time.as_micros());
+    println!("{:105} {:10} {:12}", "together", all_compiled.kernels, all_compiled.time.as_micros());
 }
 
 /// The same for our engine over Parquet.

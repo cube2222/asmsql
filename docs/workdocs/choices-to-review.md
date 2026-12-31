@@ -170,4 +170,4 @@ These are from the [design](vortex.md). Its first two steps are built, but no qu
 
 ## Waiting for Kuba
 
-Nothing yet.
+- **May `asmsql` remember between two calls how a PostgreSQL server lets us in?** That goes against your decision that nothing is stored between calls, so we don't. It would save the first connection up to three of its eight round trips: three with SCRAM, TLS and `sslmode=require`, two if the certificate is checked, and one without TLS. With 50 ms for each, that's 150 ms for every call. The file would say which address answered, whether it can encrypt, and which way of logging in it wants, but no passwords.

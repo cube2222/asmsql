@@ -133,6 +133,12 @@ The first three together made whole queries 15% faster on average, and none slow
 - **A hash with the CPU's AES instructions** takes 2.4 ns for a string of 13 to 64 bytes, instead of 3.8 for our first one.
 - **Sharing the copies of equal strings** in a result halved the memory for ClickBench's `Title` (230 instead of 458 MB for 1M rows), but took 23% more CPU time. So we don't.
 
+### Pages that end within a batch
+
+We process 2,048 rows at once. In files from DuckDB and in our own, pages always end at a multiple of that. PyArrow starts a new page after 20,000 rows, so some batches need two pages, and then all of their values are read, also if only a few rows are left.
+
+That costs next to nothing. The same `lineitem` with 6M rows from PyArrow 27, once with its defaults, and once with pages of 20,480 rows (2026-12-31, Graviton5, the best of 20 runs): eight queries take between 0.5% less and 3.1% more CPU time, apart from one of 10 ms that was 8% faster. The two with only numbers take 3% more, and those with texts at most 0.6%. PyArrow's page size comes from [`max_rows_per_page`](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html).
+
 ## Fields that a query doesn't use, in JSON and CSV
 
 Hand-written code on one core of the Graviton5, in ms (2026-12-24). The JSON file has 852,000 [book reviews](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Books_5.json.gz) with 1.2 KB each, and the CSV file is TPC-H's `lineitem` with 6M rows:

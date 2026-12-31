@@ -21,6 +21,7 @@ mod copy_s3;
 mod csv;
 mod dates;
 mod decimal_bits;
+mod every_query;
 mod expressions;
 mod file_names;
 mod file_options;

@@ -125,6 +125,8 @@ pub struct JoinOptions {
     pub most_stored: usize,
     /// The most bytes of a stored table that are loaded from disk at once. It's always less if there's too little memory.
     pub largest_round: usize,
+    /// For tests, where everything goes to disk that can: only about half of the tables do, depending on this number. Rows on disk can have found others in memory, or the other way around.
+    pub on_disk: Option<u64>,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,
 }
@@ -148,6 +150,7 @@ impl Default for JoinOptions {
             many_pairs: ManyPairs::default(),
             most_stored: 50,
             largest_round: usize::MAX,
+            on_disk: None,
             hash_mask: u64::MAX,
         }
     }
@@ -500,7 +503,8 @@ impl<'a> Run<'a> {
     /// Whether the rows of a stage may go to disk if they don't fit. Then that has to be possible for everything that comes after it.
     fn can_be_split(&self, stage: &Stage, plan: &StoredStage, carries: bool) -> bool {
         let Joins { tables, links, keys, .. } = self.joins;
-        let has_key = !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
+        let is_chosen = self.engine.options.joins.on_disk.is_none_or(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(stage.table as u32) >> 63 == 0);
+        let has_key = is_chosen && !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
         // If only some of the pairs with the same key match, a row can't carry all of them, because it has to stay once if none of them does.
         let is_possible = |link: &Link| !link.kind.keeps_right() && !link.kind.is_best() && !(link.right == stage.table && link.kind.adds_all() && link.has_rest());
         // What rows carry has the same numbers as they do, which isn't the case anymore if they are read again from the disk.
@@ -691,11 +695,13 @@ impl<'a> Run<'a> {
         Ok(NewTable { finished: self.finished_with(stage, &plan, &table), table, on_disk, carried, waited_for: waits_for.into_iter().map(|(table, _)| table).collect() })
     }
 
-    /// What's stored in each column, with the value for the row that stands for no match.
+    /// What's stored in each column, with the value for the row that stands for no match, see [`Kept`].
     fn with_no_match(&self, columns: impl Iterator<Item = Kept>) -> Vec<(Kept, u32)> {
         let without_match = |kept: Kept| match kept {
             Kept::Match(table) | Kept::Carried(_, Carried::Match(table)) => find(&self.stored, table).no_match(),
-            _ => 0,
+            Kept::Mark(_) | Kept::Carried(_, Carried::Mark(_) | Carried::HasRow | Carried::HasMatch(_)) => 0,
+            // These are null, whatever is there.
+            Kept::Column(..) | Kept::Carried(_, Carried::Column(..)) => 0,
         };
         columns.map(|kept| (kept, without_match(kept))).collect()
     }

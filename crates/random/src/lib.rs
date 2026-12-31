@@ -10,7 +10,7 @@ static SEED: LazyLock<u64> = LazyLock::new(|| {
     seed
 });
 
-fn number(name: &str, usual: u64) -> u64 {
+pub fn number(name: &str, usual: u64) -> u64 {
     std::env::var(name).map_or(usual, |value| value.parse().unwrap_or_else(|_| panic!("{name} is a number")))
 }
 

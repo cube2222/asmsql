@@ -828,9 +828,9 @@ fn uneven_joins() {
                 zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
             };
             let rule = if random.below(2) == 0 { crate::orders::random_rule(random.next()) } else { JoinOptions::default().rule };
-            let joins = JoinOptions { rule, largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), hash_mask: *random.pick(&[u64::MAX, u64::MAX, 0xfff0_0000_0000_0fff, 0xc000_0000_0000_001f]), ..Default::default() };
+            let joins = JoinOptions { rule, largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), on_disk: (random.below(2) == 0).then(|| random.next()), hash_mask: *random.pick(&[u64::MAX, u64::MAX, 0xfff0_0000_0000_0fff, 0xc000_0000_0000_001f]), ..Default::default() };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 1000]));
-            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd);
+            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}, tables {:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd, joins.on_disk);
             let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins, spill, record: true, ..options() });
             add(&mut engine);
             let engine: InTime = engine.into();

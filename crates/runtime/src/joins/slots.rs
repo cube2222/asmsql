@@ -278,10 +278,11 @@ pub fn best_rows<'m>(shared: &Slots<'_, 'm>, workers: Vec<Worker<'_, 'm>>, threa
     Ok(all.into_iter().chain(texts.into_iter().map(of_texts)).collect())
 }
 
-/// For each row of the stored table, the number of its match in the table with the best rows, or of the one that stands for none. Rows whose number is `null` never have a match.
+/// For each row of the stored table, the number of its match in the table with the best rows, or of the one that stands for none. The row that stands for no match has none, either, and neither do
+/// those whose number is `null`.
 pub fn matches(stored: &StoredTable, null: Option<i64>, best: &StoredTable, slots: &[i64], is_largest: bool) -> Vec<u32> {
     let none = best.no_match();
-    let mut matches = vec![none; stored.rows];
+    let mut matches = vec![none; stored.rows + 1];
     unsafe { best.look_up(slots, |slot, row| matches[slots[slot] as usize] = row) };
     let (starts, order) = stored.sorted().expect("it was sorted for that");
     // Those without a key come after all others, and have no match.

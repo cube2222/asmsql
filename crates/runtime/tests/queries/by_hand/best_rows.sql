@@ -32,3 +32,8 @@ SELECT o_custkey, o_orderkey, first(o_orderkey) OVER w AS first, last(o_orderkey
 SELECT count(*), sum(o_totalprice) FROM orders WHERE o_orderkey IN (SELECT DISTINCT ON (o_custkey) o_orderkey FROM orders ORDER BY o_custkey, o_totalprice, o_orderkey)
 ;
 SELECT s_name, p_name, ps_supplycost FROM (SELECT ps_partkey, ps_suppkey, ps_supplycost FROM partsupp QUALIFY row_number() OVER (PARTITION BY ps_partkey ORDER BY ps_supplycost, ps_suppkey) = 1) AS t JOIN part ON p_partkey = ps_partkey JOIN supplier ON s_suppkey = ps_suppkey WHERE p_size = 15 AND p_type LIKE '%BRASS'
+;
+-- Something else needs a text of the best rows after a function of it has left some of them out
+SELECT o_custkey, o_orderkey, o_comment FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey) = 1) AS latest WHERE upper(o_comment) LIKE '%SPECIAL%'
+;
+SELECT latest.o_orderkey, latest.o_clerk, latest.o_comment, c_name FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_clerk ORDER BY o_totalprice DESC, o_orderkey) = 1) AS latest JOIN customer ON substring(c_name, 10) = lpad(substring(latest.o_clerk, 7), 9, '0') WHERE length(latest.o_comment) > 40

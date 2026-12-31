@@ -11,7 +11,7 @@ use crate::{
     sink::Sink,
     wanted::InFiles,
 };
-use compiler::{ColumnBatch, grouped};
+use compiler::{ColumnBatch, ROWS_PER_STEP, grouped};
 use extension::{ListValues, PassOn, ReadBatch, Values};
 use std::{
     ops::Range,
@@ -63,6 +63,10 @@ struct StoredColumn<'a> {
     buffers: Option<&'a mut OutputsBuffers>,
     /// What was read of it in the current batch, if something is calculated from it, and for how many rows.
     loaded: Option<(Loaded, usize)>,
+    /// Which rows these are, if it isn't all of them.
+    only: Vec<u32>,
+    /// Where the rows are among those that something needs now.
+    positions: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,12 +83,25 @@ fn made<'o, 'a>(outputs: &'o mut Option<Outputs<'a>>, buffers: &mut Option<&'a m
     outputs.get_or_insert_with(|| Outputs::new(outputs_of(kernels, wanted), buffers.take().expect("it's only made once"), memory))
 }
 
+/// Where some rows are among others. Both are in order, and have the same after their end as in [`Columns::some`].
+fn find_among<'p>(all: &[u32], some: &[u32], positions: &'p mut Vec<u32>) -> &'p [u32] {
+    let mut at = 0;
+    positions.clear();
+    positions.extend(some.iter().map(|row| {
+        at += all[at..].iter().position(|other| other == row).expect("nothing needs a row later that wasn't needed before");
+        at as u32
+    }));
+    positions.extend([0; ROWS_PER_STEP]);
+    positions.truncate(some.len());
+    positions
+}
+
 impl<'a, 's> FromFile<'a, 's> {
     /// For a single file, given which of its rows are chosen, unless that's all of them.
     pub fn new((kernels, in_files): (&'a TextKernels<'a>, &'a InFiles), (columns, file): (&'a FileColumns, usize), chosen: Option<OfMorsel<'a>>, buffers: &'a mut Vec<OutputsBuffers>, (memory, limit): (&'a ReadMemory<'a>, RowLimit<'a>), sink: &'s mut dyn Sink) -> Self {
         let count = in_files.outputs.len();
         buffers.resize_with(count.max(buffers.len()), Default::default);
-        let stored = buffers.iter_mut().take(count).map(|buffers| StoredColumn { outputs: None, buffers: Some(buffers), loaded: None }).collect();
+        let stored = buffers.iter_mut().take(count).map(|buffers| StoredColumn { outputs: None, buffers: Some(buffers), loaded: None, only: vec![], positions: vec![] }).collect();
         FromFile { of_file: OfFile::new(kernels, columns, file), chosen, kernels, in_files, columns: stored, memory, limit, passed: 0, sink }
     }
 
@@ -163,13 +180,15 @@ impl FileBatch<'_, '_> {
         if self.columns.answers(number) {
             return self.answer(number, output, rows, are_last).map(Some);
         }
-        let StoredColumn { outputs, buffers, loaded } = &mut self.stored[number];
+        let StoredColumn { outputs, buffers, loaded, only: read_rows, positions } = &mut self.stored[number];
         let (values, read) = match *loaded {
             Some(loaded) => loaded,
             None => {
                 // Nothing needs the rest of the batch later.
                 let only = rows.filter(|_| are_last || wanted.len() == 1);
                 let asked = only.map_or(self.rows, |only| only.len());
+                read_rows.clear();
+                read_rows.extend(only.into_iter().flatten());
                 let unread = if self.in_files.is_within_json(self.kernels.columns, number) { self.columns.unread(number, only)? } else { None };
                 let read = match unread {
                     Some(unread) => (Loaded::Unread(unread), asked),
@@ -184,8 +203,13 @@ impl FileBatch<'_, '_> {
                 *loaded.insert(read)
             }
         };
-        // If these aren't all rows, they are exactly those that something needs now or later.
-        let rows = rows.filter(|_| read == self.rows);
+        let rows = match rows {
+            Some(rows) if read < self.rows => {
+                // If it's known which rows of the table are needed, a filter can come after that, and then something else only needs some of these.
+                (rows.len() < read).then(|| find_among(read_rows, rows, positions))
+            }
+            rows => rows,
+        };
         let outputs = outputs.as_mut().expect("something is calculated from it");
         match values {
             Loaded::Values(Values::Rows(values)) => outputs.in_place(values, read, output, rows),
@@ -204,7 +228,7 @@ impl FileBatch<'_, '_> {
     /// Something that the reader calculates, or a function of that.
     fn answer(&mut self, number: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
         let (columns, wanted) = (self.kernels.columns, &self.in_files.outputs[number]);
-        let StoredColumn { outputs, buffers, loaded } = &mut self.stored[number];
+        let StoredColumn { outputs, buffers, loaded, .. } = &mut self.stored[number];
         let mut asked = wanted[output];
         while let Some(of) = columns[asked].of {
             asked = of;

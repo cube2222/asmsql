@@ -2,20 +2,25 @@
 //!
 //! ```text
 //! cargo bench -p postgres --bench read -- postgres://... orders id,amount 4
+//! cargo bench -p postgres --bench read -- postgres://... orders id,amount 4 totals
+//! cargo bench -p postgres --bench read -- postgres://... orders id,amount 4 groups:kind
 //! cargo bench -p postgres --bench read -- postgres://... "SELECT ..." int8,decimal(15.2),text?
 //! ```
 //!
-//! For a table, there are its columns and how many connections there may be. For a query, the last argument says what the columns are, and a `?` that one can be null. Without it, rows are only
+//! For a table, there are its columns and how many connections there may be. With `totals`, the server calculates the sum or the largest value of each, and with `groups`, that's for each value of
+//! another column. For a query, the last argument says what the columns are, and a `?` that one can be null. Without it, rows are only
 //! received.
 
 use extension::Zone;
 use postgres::{
     Environment, Event, Query, Server, Settings,
     catalog::Name,
+    conditions::Filter,
+    groups::{Aggregate, Grouped, Grouping},
     kernels::{Field, Found, Kind, Reader, Shape},
     read::PartReader,
     scan::{Plan, Scan, Snapshot},
-    types::Reading,
+    types::{Reading, Sent},
 };
 use std::{sync::Arc, time::Instant};
 
@@ -47,16 +52,28 @@ fn field(name: &str) -> Field {
 }
 
 /// Everything with a single thread, apart from the server.
-async fn table(server: Arc<Server>, table: &str, columns: &str, connections: usize) -> Result<(), Box<dyn std::error::Error>> {
+async fn table(server: Arc<Server>, table: &str, columns: &str, connections: usize, totals: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..3 {
         let (start, before) = (Instant::now(), cpu());
         let (snapshot, relations) = Snapshot::open(server.clone(), &[Name { schema: None, table: table.into() }], connections).await?;
         let known = start.elapsed();
-        let wanted = columns.split(',').map(|name| {
+        let column = |name: &str| {
             let number = relations[0].columns.iter().position(|column| column.name == name).unwrap_or_else(|| panic!("there's no column `{name}`"));
             (number, Reading::new(&relations[0].columns[number], Zone::utc()).unwrap())
+        };
+        let mut wanted: Vec<_> = columns.split(',').map(column).collect();
+        let plan = Arc::new(match totals {
+            None => Plan::new(&relations[0], &wanted, Filter::default(), None),
+            Some(totals) => {
+                let aggregates = wanted.iter().enumerate().map(|(number, (_, reading))| {
+                    let is_number = matches!(reading.sent, Sent::Value(Kind::Number { .. } | Kind::Decimal { .. }));
+                    if is_number { Aggregate::Sum(number) } else { Aggregate::Max(number) }
+                });
+                let aggregates = aggregates.collect();
+                let keys: Vec<usize> = totals.strip_prefix("groups:").map(|key| { wanted.push(column(key)); wanted.len() - 1 }).into_iter().collect();
+                Grouped::new(&relations[0], &wanted, &Grouping { keys, aggregates }, Filter::default()).expect("the server can do that").plan
+            }
         });
-        let plan = Arc::new(Plan::new(&relations[0], &wanted.collect::<Vec<_>>()));
         let (mut scan, mut reader) = (Scan::new(snapshot, plan.clone()), PartReader::new(plan));
         let (mut rows, mut first, mut parsing) = (0, None, 0.0);
         while let Some(part) = scan.next().await? {
@@ -86,8 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).filter(|argument| argument != "--bench").collect();
     let [url, sql, rest @ ..] = &arguments[..] else { panic!("it needs a URL and a query") };
     let server = Server::new(Settings::new(url, "read", &Environment::of_process())?)?;
-    if let ([columns, connections], false) = (rest, sql.contains(' ')) {
-        return table(Arc::new(server), sql, columns, connections.parse()?).await;
+    if let ([columns, connections, totals @ ..], false) = (rest, sql.contains(' ')) {
+        return table(Arc::new(server), sql, columns, connections.parse()?, totals.first().map(|totals| &totals[..])).await;
     }
     let shape = rest.first().map(|fields| Shape { fields: fields.split(',').map(field).collect() });
     for _ in 0..3 {

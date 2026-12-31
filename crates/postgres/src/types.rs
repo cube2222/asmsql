@@ -139,6 +139,11 @@ impl Reading {
     }
 }
 
+/// The columns that can be read, with their numbers in the table. They are in the same order as in the [`schema`].
+pub fn readable(columns: &[RemoteColumn], zone: Zone) -> Vec<(usize, Reading)> {
+    columns.iter().enumerate().filter_map(|(number, column)| Some((number, Reading::new(column, zone).ok()?))).collect()
+}
+
 /// What queries can use of a table. Columns that can't be read are only an error if a query needs them.
 pub fn schema(columns: &[RemoteColumn], most_rows: usize, zone: Zone) -> Schema {
     let (mut names, mut types, mut nullable, mut unsupported) = (vec![], vec![], vec![], vec![]);

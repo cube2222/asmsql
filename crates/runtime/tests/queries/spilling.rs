@@ -647,6 +647,28 @@ fn parts_of_two_tables_that_are_needed_again() {
     }
 }
 
+/// Rows that aren't in memory for long are carried along by those that match them, together with what they have found themselves. If a row has no match, that's also about what's been carried.
+#[test]
+fn no_match_in_tables_that_were_carried() {
+    const ROWS: usize = 40_000;
+    let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
+    let texts: Vec<Option<String>> = (0..ROWS).map(|row| Some(format!("{row} {}", "with a long comment ".repeat(20)))).collect();
+    // Every third row of `all_rows` has a match.
+    let tables = [
+        ("all_rows", vec![("k".to_string(), ints(3 * ROWS, &|row| row))]),
+        ("matched", vec![("k".into(), ints(ROWS, &|row| 3 * row)), ("l".into(), ints(ROWS, &|row| row * 7919 % ROWS))]),
+        ("long", vec![("l".into(), ints(ROWS, &|row| row)), ("m".into(), ints(ROWS, &|row| row % 5)), ("t".into(), MemoryColumn::text(&texts))]),
+        ("few", vec![("m".into(), ints(5, &|row| row)), ("v".into(), ints(5, &|row| row + 100))]),
+    ];
+    // Only the table with the long texts doesn't fit.
+    let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
+    let mut engine = Engine::new(Options { query_memory: 16 << 20, spill, record: true, ..options() });
+    tables.into_iter().for_each(|(name, columns)| engine.add(name, MemoryTable::new(columns)));
+    let result = engine.query("SELECT count(*), count(v), sum(v), count(t) FROM all_rows LEFT JOIN (matched JOIN long ON long.l = matched.l JOIN few ON few.m = long.m) ON matched.k = all_rows.k").unwrap();
+    assert_eq!(numbers(&result), [3 * ROWS as i64, ROWS as i64, 102 * ROWS as i64, ROWS as i64], "{}", note_of(&result));
+    assert!(result.record.iter().any(|note| note.text.contains("which are loaded: long in ")), "it's on disk: {}", note_of(&result));
+}
+
 /// Joins with tables on disk are cancelled whenever something is written or read. Then there's no result, or the right one if that was at the very end, but never a part of it.
 #[test]
 fn joins_that_are_cancelled() {
@@ -693,7 +715,7 @@ fn uneven_joins() {
     for seed in random::seeds("JOINS_SEED", "JOINS_TABLES", 15) {
         let mut random = Random(seed);
         // The last one has all keys, and is usually the largest. `k` is about the same in all of them, `l` only fits the second one, and `m` the third.
-        let (count, mut sizes) = (2 + random.below(3), vec![]);
+        let (count, mut sizes) = (2 + random.below(4), vec![]);
         let tables: Vec<Vec<(String, MemoryColumn)>> = (0..count).map(|table| {
             let rows = if table == count - 1 { *random.pick(&[1000, 30_000, 150_000]) } else { *random.pick(&[0, 100, 5000, 40_000, 100_000]) };
             sizes.push(rows);
@@ -742,14 +764,22 @@ fn uneven_joins() {
             let on = |key: &str, tables: [usize; 2]| tables.map(|table| key.replace('X', &format!("t{table}"))).join(" = ");
             let mut from = from_table(last, &format!("t{last}"));
             // Now and then, the right side of an outer join is a join itself.
-            let is_nested = count > 2 && random.below(3) == 0;
-            if is_nested {
+            let mut joined = 0;
+            if count > 2 && random.below(3) == 0 {
+                joined = 2;
                 let (kind, of) = (*random.pick(&["JOIN", "LEFT JOIN"]), random.below(2));
                 let [both, inner, outer] = [(); 3].map(|()| key(&mut random));
                 let [a, b] = [0, 1].map(|table| from_table(table, &format!("t{table}")));
-                from += &format!(" LEFT JOIN ({a} {kind} {b} ON {} AND {}) ON {} AND {}", on(both, [0, 1]), on(inner, [0, 1]), on(both, [of, last]), on(outer, [of, last]));
+                // With more than two, one that's on disk can have found rows of another one that isn't.
+                let mut more = String::new();
+                while joined < last && random.below(3) > 0 {
+                    let (kind, other) = (*random.pick(&["JOIN", "LEFT JOIN"]), random.below(joined));
+                    more += &format!(" {kind} {} ON {}", from_table(joined, &format!("t{joined}")), on(key(&mut random), [joined, other]));
+                    joined += 1;
+                }
+                from += &format!(" LEFT JOIN ({a} {kind} {b} ON {} AND {}{more}) ON {} AND {}", on(both, [0, 1]), on(inner, [0, 1]), on(both, [of, last]), on(outer, [of, last]));
             }
-            for table in if is_nested { 2 } else { 0 }..last {
+            for table in joined..last {
                 let other = if table > 0 && random.below(3) == 0 { random.below(table) } else { last };
                 let more = if random.below(6) == 0 { format!(" AND t{table}.m = t{other}.m") } else { String::new() };
                 let kind = *random.pick(&["JOIN", "JOIN", "LEFT JOIN"]);

@@ -86,8 +86,11 @@ pub struct Joins {
     /// Conditions about several tables that aren't keys. They are for the columns of all inputs, and only about tables whose rows all have
     /// to match.
     pub(crate) others: Vec<Expr>,
+    /// The same for conditions that are also about tables of which a row may have nothing, because of an outer join, such as `b.x IS NULL OR b.x < a.y` after `a LEFT JOIN b`. None of them can
+    /// fail. They are checked as soon as it's known what a row has in each of these tables.
+    pub(crate) outer: Vec<Expr>,
     /// The same, but these are only checked after the last stage: if they can fail, because a row without a match never causes an error, or
-    /// if they are about what an outer join adds.
+    /// if they are about whether there was a match.
     pub(crate) late: Vec<Expr>,
     /// What comes after the joins. It starts with a table that has the columns of all.
     pub(crate) rest: Plan,
@@ -303,7 +306,7 @@ impl Joins {
     /// The columns of a table with text that its filter doesn't need, but something after it does.
     pub fn texts_after_filter(&self, table: usize) -> BTreeSet<usize> {
         let JoinTable { facts, first, filter, then, .. } = &self.tables[table];
-        let needed = self.needed.iter().copied().chain(self.others.iter().flat_map(|condition| condition.column_numbers()));
+        let needed = self.needed.iter().copied().chain(self.others.iter().chain(&self.outer).flat_map(|condition| condition.column_numbers()));
         let of_table = needed.filter(|column| self.columns[*column] == ColumnOf::Table(table)).map(|column| column - first);
         let is_filtered = |column: usize| filter.iter().chain(then).any(|condition| condition.column_numbers().contains(&column));
         of_table.filter(|column| facts.columns[*column].ty.is_text() && !is_filtered(*column)).collect()

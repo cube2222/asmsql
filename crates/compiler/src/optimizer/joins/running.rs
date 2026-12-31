@@ -64,7 +64,7 @@ impl Joins {
     fn running(&self) -> Option<Running> {
         let above = self.rest.operators();
         let [Plan::Aggregate { keys, sets, aggregates, .. }, above @ ..] = &above[..] else { return None };
-        if !sets.is_empty() || !self.late.is_empty() {
+        if !sets.is_empty() || !self.outer.is_empty() || !self.late.is_empty() {
             return None;
         }
         let owner = |column: usize| if let ColumnOf::Table(table) = self.columns[column] { Some(table) } else { None };

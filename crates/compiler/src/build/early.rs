@@ -141,7 +141,7 @@ impl Joins {
         let checks = self.checks(stage, finished);
         let late = stage.lookups.iter().map(|table| find(*table, finished)).filter(|stored| self.is_after_others(stage.table, stored));
         let keys: Vec<Expr> = late.flat_map(|stored| self.keys_to_look_up(stored, stage, finished)).collect();
-        let conditions = self.others.iter().chain(&checks).chain(&keys).chain(self.links.iter().filter(|link| link.kind.adds_all()).flat_map(|link| &link.rest));
+        let conditions = self.others.iter().chain(&self.outer).chain(&checks).chain(&keys).chain(self.links.iter().filter(|link| link.kind.adds_all()).flat_map(|link| &link.rest));
         let mut needed: BTreeSet<usize> = last.sources.iter().filter_map(of_source).chain(conditions.flat_map(|condition| self.tables_of(condition))).collect();
         // Their rows are found by those of the tables that have looked them up, which come later.
         for table in finished {

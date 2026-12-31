@@ -26,7 +26,7 @@ pub struct ColumnBatch {
 /// What a reader has of a column for the rows of a batch. Everything that these point to stays as it is until the next batch.
 #[derive(Clone, Copy, Debug)]
 pub enum Values {
-    /// A value for each row.
+    /// A value for each row that was asked for. Texts are empty in place of nulls.
     Rows(ColumnBatch),
     Texts(Texts),
 }
@@ -61,6 +61,15 @@ pub struct Dictionary {
     pub number: u64,
 }
 
+/// The text of some JSON where nobody has looked for its end yet.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Unread {
+    pub start: *const u8,
+    /// Where it ends at the latest, such as the end of its line. There can be anything after the value. If there's no value, that's the same as the start.
+    pub end: *const u8,
+}
+
 /// The rows that a reader of a file is at. The engine only asks for a column once something needs it. The columns are those of the file that a scan needs, in the order in which they first
 /// come among the columns of the scan.
 pub trait ReadBatch {
@@ -69,6 +78,22 @@ pub trait ReadBatch {
     ///
     /// It's called once for each column that isn't [answered](Self::answers), or a second time for all rows if it was `None`.
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>>;
+
+    /// The same for JSON, if the query only needs some values within it: an [`Unread`] for each of these rows, so that nobody has to go through the rest. `None` if the column isn't JSON, or if
+    /// the format doesn't have it as text. Then it's read like any other.
+    fn unread(&mut self, _column: usize, _rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
+        Ok(None)
+    }
+
+    /// The exact text of one of these, or what's wrong with it. The engine only needs that for a few unusual ones.
+    fn text_of(&self, _unread: Unread) -> Result<&[u8]> {
+        unreachable!("nothing is unread")
+    }
+
+    /// Whether all rows can be read. If not, that's only an error if one of those that can't is left after filtering.
+    fn can_read_all(&mut self) -> bool {
+        true
+    }
 
     /// Where rows are in their file, for all of the batch or for some of them, after what's in there already. No other row of the file has the same place, and later ones have larger places.
     /// That can be the number of the row, or where its line starts, up to 2^40.

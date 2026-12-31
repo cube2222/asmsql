@@ -1,13 +1,14 @@
 //! Conditions about several tables, such as `a.x < b.y`, and keys that were left out because the joins form a cycle.
 //!
 //! They are checked as soon as a row has a single match in each of these tables. Then that's one more filter, which runs after the
-//! lookups. If there can be several matches, it's too early for that, and they have to wait until these are copied at the end.
+//! lookups. If there can be several matches, it's too early for that, and they have to wait until these are copied at the end. For tables on the right of an outer join,
+//! it's enough to know that there's one match at most: the stored row that stands for no match has null everywhere.
 //!
 //! A key that was left out can also be a part of the key for another table. In `a.store = s.store AND b.store = t.store AND s.id = t.id AND a.week = b.week`, the rows of `b` are stored by
 //! the week and the id of their store in `t`. Then `a` first looks up its own store in `s`, and that one's id and the week in `b`. See [`Progress`](crate::Progress).
 
 use super::{Table, keys::key_rows, steps::Steps};
-use crate::{Bounds, ColumnType, Comparison, Expr, ExprKind, Facts, Finished, Input, JoinedColumn, JoinedValue, Joins, KeyRows, Pipeline, PipelineColumn, Stage, Step, Type, Value, optimizer::joins::find};
+use crate::{Bounds, ColumnType, Comparison, Expr, ExprKind, Facts, Finished, Input, JoinedColumn, JoinedValue, Joins, KeyRows, LinkKind, Pipeline, PipelineColumn, Stage, Step, Type, Value, optimizer::joins::find};
 use std::collections::BTreeSet;
 
 impl Joins {
@@ -17,10 +18,21 @@ impl Joins {
         children.filter(|table| self.tables[*table].side == self.tables[stage.table].side).collect()
     }
 
-    /// The tables in which every row of a stage has exactly one match, and its own one.
+    /// The tables in which every row of a stage has exactly one match, and its own one. Those that an outer join adds are in there as well, where it's one at most.
     fn single(&self, stage: &Stage, finished: &[Finished]) -> BTreeSet<usize> {
-        let others = self.joined(stage, finished).into_iter().map(|table| find(table, finished)).filter(|other| other.most_matches <= 1);
+        let is_joined = |table: &usize| self.tables[*table].side == self.tables[stage.table].side || self.is_added(stage.table, *table);
+        let others = self.children(stage, finished).into_iter().filter(is_joined).map(|table| find(table, finished)).filter(|other| other.most_matches <= 1);
         others.flat_map(|other| self.single(&other.stage, finished)).chain([stage.table]).collect()
+    }
+
+    /// Whether an outer join adds the rows of a table to those of another one that looks them up, so that these know their match from then on.
+    fn is_added(&self, own: usize, other: usize) -> bool {
+        self.link_between(own, other).map(|link| &self.links[link]).is_some_and(|link| {
+            // For an `ASOF JOIN`, the left table can also be stored first, and get its matches later. Then nothing could check the condition when it was stored.
+            let is_outer = matches!(link.kind, LinkKind::Left | LinkKind::Single);
+            // The rest is only checked when the matches are copied.
+            is_outer && link.right == other && (link.rest.is_empty() || !link.kind.adds_all())
+        })
     }
 
     pub(super) fn tables_of(&self, expr: &Expr) -> BTreeSet<usize> {
@@ -71,7 +83,9 @@ impl Joins {
     /// The same, also those that an earlier stage of the same table has checked already.
     fn all_checks(&self, stage: &Stage, finished: &[Finished]) -> Vec<Expr> {
         let below = |condition: &Expr| self.joined(stage, finished).into_iter().any(|table| self.is_checked(condition, &find(table, finished).stage, finished));
-        let others = self.others.iter().filter(|condition| self.is_checked(condition, stage, finished) && !below(condition));
+        // A row that an outer join adds has to be found before a condition leaves it out. Otherwise, there would be no match instead.
+        let outer = self.outer.iter().filter(|_| self.tables[stage.table].side.is_none());
+        let others = self.others.iter().chain(outer).filter(|condition| self.is_checked(condition, stage, finished) && !below(condition));
         others.cloned().chain((0..self.keys.len()).flat_map(|key| self.different(key, stage, finished).1)).collect()
     }
 
@@ -83,7 +97,7 @@ impl Joins {
 
     /// The conditions that are left for the end. `covered` are those that hold anyway, because of how matches are copied.
     pub(super) fn left_for_the_end(&self, last: &Stage, finished: &[Finished], covered: &[Expr]) -> Vec<Expr> {
-        let others = self.others.iter().filter(|condition| !self.is_checked_before_the_end(condition, last, finished) && !covered.contains(condition));
+        let others = self.others.iter().chain(&self.outer).filter(|condition| !self.is_checked_before_the_end(condition, last, finished) && !covered.contains(condition));
         // If the right side of a link comes last, everything else is below the table that it looks up.
         let last = if self.tables[last.table].side.is_some() { &find(self.rest_of(last).expect("it's an outer join"), finished).stage } else { last };
         let keys = (0..self.keys.len()).flat_map(|key| {
@@ -101,6 +115,10 @@ impl Joins {
         let mut needed = self.needed.clone();
         let is_first = self.tables[stage.table].side.is_none();
         for condition in self.others.iter().filter(|condition| is_first && !self.is_checked(condition, stage, finished)) {
+            needed.append(&mut condition.column_numbers());
+        }
+        // Only a table that these are added to can check them.
+        for condition in self.outer.iter().filter(|condition| !is_first || !self.is_checked(condition, stage, finished)) {
             needed.append(&mut condition.column_numbers());
         }
         // Outer joins only check them at the end, and others when they look up the right side.
@@ -226,7 +244,7 @@ impl Joins {
         }
         let rows = self.stored_rows(table, stage, finished, owner);
         let number = column - self.tables[owner].first;
-        let nullable = find(owner, finished).columns[&number].nullable;
+        let nullable = find(owner, finished).columns[&number].nullable || self.is_optional(stage.table, owner);
         // Results of functions can be narrower than their type.
         let ty = functions.last().map_or(value.ty.stored(), |function| function.stored());
         table.joined_position(JoinedColumn { value: JoinedValue::Column { rows, table: owner, column: number, functions }, ty, nullable })

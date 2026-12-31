@@ -46,7 +46,7 @@ Unmapping takes about 20 µs for each MB that was read. When a single thread did
 | TPC-DS, scale factor 10, without Q22 | -5.2% | -31% |
 | `count(*)` over a CSV file with 0.8 GB | -33% | 66 MB instead of 800 |
 
-The CPU time stays within 1%. Q22 of TPC-DS is left out, because it takes 85 to 240 ms from one run to the next, with and without this.
+The CPU time stays within 1%. Q22 of TPC-DS is left out, because it took 85 to 240 ms from one run to the next at that time, with and without this. That was [something else](20261228-planning.md#when-it-pays-off).
 
 - **Only from 128 KB on.** With 64 KB, the clock was at most 0.4% faster, and with 256 KB, 1% slower. In a small C program, giving back 16 KB at a time took twice as long as unmapping everything at the end.
 - **If another part of the statement reads the same table, its pages stay.** Without that, queries that read a table many times, such as Q9 and Q28 of TPC-DS, took 4 to 5% longer.
@@ -153,6 +153,12 @@ The first three together made whole queries 15% faster on average, and none slow
 - **Plain strings gain nothing if few rows are left,** because finding one means going through all lengths before it.
 - **A hash with the CPU's AES instructions** takes 2.4 ns for a string of 13 to 64 bytes, instead of 3.8 for our first one.
 - **Sharing the copies of equal strings** in a result halved the memory for ClickBench's `Title` (230 instead of 458 MB for 1M rows), but took 23% more CPU time. So we don't.
+
+### Pages that end within a batch
+
+We process 2,048 rows at once. In files from DuckDB and in our own, pages always end at a multiple of that. PyArrow starts a new page after 20,000 rows, so some batches need two pages, and then all of their values are read, also if only a few rows are left.
+
+That costs next to nothing. The same `lineitem` with 6M rows from PyArrow 27, once with its defaults, and once with pages of 20,480 rows (2026-12-31, Graviton5, the best of 20 runs): eight queries take between 0.5% less and 3.1% more CPU time, apart from one of 10 ms that was 8% faster. The two with only numbers take 3% more, and those with texts at most 0.6%. PyArrow's page size comes from [`max_rows_per_page`](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html).
 
 ## Fields that a query doesn't use, in JSON and CSV
 

@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the interface of extensions, at the step where [formats become a `Table`](workdocs/extensions.md#steps) (step 14), and kernels for numbers in [Vortex](workdocs/vortex.md) files. Next to it: [joins on disk](workdocs/spilling.md), and what a new process does [before its query runs](research/20261230-where-the-time-goes.md). [PostgreSQL](workdocs/postgresql.md) goes on once the interface has tables.
+**Running now:** the interface of extensions, at the step where [CSV and JSON](workdocs/extensions.md#steps) use the same readers as Parquet (step 14), kernels for numbers in [Vortex](workdocs/vortex.md) files, and the type `BLOB`. Next to it: [joins on disk](workdocs/spilling.md), now less space on disk, TPC-H Q10 with little memory, and then the other kinds of joins. [PostgreSQL](workdocs/postgresql.md) goes on once the interface has tables.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** ran on 2026-12-31, with 1,341 tests, after Parquet passes on codes with their dictionary. One failed: with `--spill`, a join on disk [loses a row](workdocs/spilling.md) if its key is calculated from JSON. That's being fixed. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-31, with 1,345 tests, after CSV and JSON use the same readers as Parquet, and joins on disk keep texts from JSON. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).

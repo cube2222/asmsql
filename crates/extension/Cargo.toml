@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 backend = { path = "../backend" }
+libc = "0.2.192"
 thiserror = "2.0.21"

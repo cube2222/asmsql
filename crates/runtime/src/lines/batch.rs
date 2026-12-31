@@ -2,40 +2,29 @@
 
 use super::{
     compressed::Decompressing,
-    Broken, Finder, Format, Found, LineTable, Lines, Marks, Read, Scan, Unescaped, Value,
+    Broken, Finder, Format, Found, LineTable, Lines, Marks, Scan, Unescaped, Value,
     json::{locate, raw},
     reading::Check,
 };
 use crate::{
     Bounds, Error, Result,
-    batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
-    kernels::{compile, converter},
-    limit::{Counted, QueryMemory, ReadMemory},
+    batch::TextKernels,
+    kernels::converter,
+    limit::{Counted, ReadMemory},
     sink::BATCH,
 };
-use backend::Kernel;
-use compiler::{
-    Bytes, ColumnBatch, ColumnType, Fields, PipelineColumn, ROWS_PER_STEP, TextFunction, TextWork, Type, Zone, has_zone,
-    json_values::{InLine, find_kernel, find_unusual},
-    parse_value,
-};
-use std::{ptr::null, sync::OnceLock};
-
-/// Like [`TextFn`](compiler::TextFn), but for JSON in lines.
-type FindFn = unsafe extern "C" fn(*const InLine, usize, *mut u8, *mut TextWork) -> usize;
+use compiler::{Bytes, ColumnBatch, Fields, ROWS_PER_STEP, Type, Zone, has_zone, parse_value};
+use extension::{ReadBatch, Unread, Values};
+use std::ptr::null;
 
 /// Kernels can work on a few more rows than there are.
 const ROOM: usize = BATCH + ROWS_PER_STEP;
 
 /// What a query needs of each line.
-pub struct ScanPlan<'a> {
-    kernels: &'a TextKernels<'a>,
+pub struct ScanPlan {
     /// The numbers of the table's columns that it needs.
     pub columns: Vec<usize>,
     fields: Vec<Field>,
-    /// Where each column of the query is: its field, and which of the outputs it is. The others are about the name of the file, or nothing asks for them, because they
-    /// are calculated from others.
-    outputs: Vec<Option<(usize, usize)>>,
     pub finders: Finders,
 }
 
@@ -64,31 +53,17 @@ struct Field {
     /// Its number in the table.
     column: usize,
     ty: Type,
-    /// The columns of the query that need it, by number. There can only be several if it's text.
-    outputs: Vec<usize>,
     /// Whether a filter needs it.
     is_first: bool,
-    /// If a query only needs values from within some JSON, the kernel for each output that looks for them right in the lines. Then nobody
-    /// has to go through the rest of it.
-    paths: Option<Vec<OnceLock<Kernel>>>,
 }
 
-impl<'a> ScanPlan<'a> {
-    pub fn new(table: &LineTable, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
+impl ScanPlan {
+    pub fn new(table: &LineTable, scan: &compiler::Scan, kernels: &TextKernels) -> Self {
         let filtered = scan.read_by_filters();
-        let field = |(column, outputs): (usize, Vec<usize>)| {
-            let ty = table.facts.columns[column].ty;
-            // The others are functions of these.
-            let mut first = outputs.iter().map(|output| &kernels.columns[*output]).filter(|column| column.of.is_none());
-            let has_paths = ty == Type::Json && first.all(|column| column.function.as_ref().is_some_and(|function| function.in_json().is_some()));
-            let paths = has_paths.then(|| outputs.iter().map(|_| OnceLock::new()).collect());
-            Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), paths, outputs }
-        };
-        let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().filter(|(column, _)| *column < table.names.len()).map(field).collect();
-        let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
-        let outputs = (0..kernels.columns.len()).map(place).collect();
+        let field = |(column, outputs): &(usize, Vec<usize>)| Field { column: *column, ty: table.facts.columns[*column].ty, is_first: outputs.iter().any(|output| filtered.contains(output)) };
+        let fields: Vec<Field> = kernels.in_files(table.names.len()).columns.iter().map(field).collect();
         let finders = Finders::new(&fields, &*table.format);
-        ScanPlan { kernels, columns: fields.iter().map(|field| field.column).collect(), fields, outputs, finders }
+        ScanPlan { columns: fields.iter().map(|field| field.column).collect(), fields, finders }
     }
 
     /// For a file that has its own format.
@@ -120,23 +95,6 @@ struct FieldBuffers {
     valid: Vec<u8>,
     unusual: Vec<u32>,
     unescaped: Unescaped,
-    converted: Option<Converted>,
-    outputs: Vec<OutputBuffers>,
-}
-
-/// What's in the buffers of a field.
-#[derive(Clone, Copy)]
-struct Converted {
-    rows: usize,
-    /// Whether these are all rows of the batch.
-    has_all: bool,
-    has_nulls: bool,
-}
-
-#[derive(Default)]
-struct OutputBuffers {
-    picked: Picked,
-    results: Results,
 }
 
 /// In which rows the fields that no filter needs were found.
@@ -155,65 +113,6 @@ const MANY_LEFT: usize = 80;
 
 /// Batches with fewer rows than this don't say much about the next ones.
 const SMALL: usize = 64;
-
-/// What the outputs of a field are calculated from.
-#[derive(Clone, Copy)]
-enum Source<'q, 'a> {
-    Texts(*const Bytes),
-    /// The text of the field hasn't been looked at yet.
-    InLines { from: *const InLine, paths: &'a [OnceLock<Kernel>], lines: Lines<'a>, origin: Origin<'q, 'a> },
-}
-
-/// Calculates an output of a field: a function of its strings, or of what another function makes of them. `columns` has the
-/// column of the query for each output.
-fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuffers], number: usize, source: Source, count: usize) -> Result<*const u8> {
-    // Several functions can need the same one first.
-    if let Some(results) = outputs[number].results.get(count) {
-        return Ok(results);
-    }
-    let PipelineColumn { function, of, ty, .. } = &kernels.columns[columns[number]];
-    let texts = match (of, source) {
-        (Some(of), _) => {
-            let of = columns.iter().position(|column| column == of).expect("it's about the same field");
-            calculate(kernels, columns, outputs, of, source, count)?.cast()
-        }
-        (None, Source::Texts(texts)) => texts,
-        (None, Source::InLines { from, paths, lines, origin }) => {
-            let function = function.as_ref().expect("only functions are needed");
-            let (results, work) = outputs[number].results.add(count, *ty);
-            let texts = unsafe { std::slice::from_raw_parts(from, count) };
-            let found = unsafe { find_in_lines(function, &paths[number], texts, results, work, lines, kernels.memory) };
-            return found.map(|()| results.cast_const()).map_err(|broken| origin.broken(broken));
-        }
-    };
-    let Some(function) = kernels.get(columns[number]) else { return Ok(texts.cast()) };
-    let (results, work) = outputs[number].results.add(count, *ty);
-    unsafe { function.run(texts, count, results, work)? };
-    Ok(results)
-}
-
-/// Runs a function of JSON that is still in its lines.
-///
-/// # Safety
-/// There has to be room for the results.
-unsafe fn find_in_lines(function: &TextFunction, kernel: &OnceLock<Kernel>, texts: &[InLine], results: *mut u8, buffers: &mut WorkBuffers, lines: Lines, memory: &QueryMemory) -> Read<()> {
-    let functions = function.in_json().expect("it looks for values in JSON");
-    let find = unsafe { kernel.get_or_init(|| compile(|| find_kernel(functions, true))).function::<FindFn>() };
-    let mut work = buffers.reserve(function.work_size(texts.iter().map(|text| unsafe { text.end.offset_from_unsigned(text.start) })), memory);
-    let mut left = texts;
-    loop {
-        let to = unsafe { results.add((texts.len() - left.len()) * function.stored().width()) };
-        let count = unsafe { find(left.as_ptr(), left.len(), to, &mut work) };
-        left = &left[left.len() - count..];
-        let Some((unusual, others)) = left.split_first() else { return Ok(()) };
-        // This looks at the whole value, if there is one, and also finds out what's wrong with it.
-        let is_there = unusual.start != unusual.end;
-        let text = if is_there { raw(lines.bytes, unsafe { unusual.start.offset_from_unsigned(lines.bytes.as_ptr()) })? } else { b"" };
-        let to = unsafe { results.add((texts.len() - left.len()) * function.stored().width()) };
-        find_unusual(functions, &[Bytes::new(text)], to, &mut work);
-        left = others;
-    }
-}
 
 /// Where some lines come from.
 #[derive(Clone, Copy)]
@@ -271,10 +170,6 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         if self.at == self.lines.bytes.len() {
             return Ok(None);
         }
-        for field in &mut self.buffers.fields {
-            field.converted = None;
-            field.outputs.iter_mut().for_each(|output| output.results.start_batch());
-        }
         self.left = 0;
         let (finder, others) = match &self.finders.separate {
             Some([first, _]) if !self.buffers.together => (first, Others::Nowhere),
@@ -317,9 +212,8 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
             if ty.is_text() && check.is_none() {
                 continue;
             }
-            self.convert(number, None, Some(&mut misfits))?;
-            let FieldBuffers { values, valid, converted, .. } = &mut self.buffers.fields[number];
-            let has_nulls = converted.take().is_some_and(|converted| converted.has_nulls);
+            let has_nulls = self.convert(number, None, Some(&mut misfits))?;
+            let FieldBuffers { values, valid, .. } = &self.buffers.fields[number];
             let is_there = |row: usize| !has_nulls || valid[row / 8] >> (row % 8) & 1 == 1;
             let fits = |row: usize| match check {
                 None => true,
@@ -357,35 +251,19 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         self.at = self.begin;
     }
 
-    fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
-        let (number, output) = self.scan.plan.outputs[column].expect("it's a column of the file");
-        let field = &self.scan.plan.fields[number];
-        if self.buffers.fields[number].converted.is_none() {
-            let only = rows.filter(|_| are_last || field.outputs.len() == 1);
-            if !field.is_first {
-                self.left = self.left.max(rows.map_or(self.rows, |rows| rows.len()));
-                self.find_others(only)?;
-            }
-            if field.paths.is_some() { self.locate(number, only) } else { self.convert(number, only, None)? }
+    /// Finds a field, if no filter needs it, so that nobody has yet.
+    fn find(&mut self, number: usize, only: Option<&[u32]>) -> Result<()> {
+        if self.scan.plan.fields[number].is_first {
+            return Ok(());
         }
+        self.left = self.left.max(only.map_or(self.rows, |rows| rows.len()));
+        self.find_others(only)
+    }
 
-        let FieldBuffers { values, valid, outputs, converted, .. } = &mut self.buffers.fields[number];
-        let Converted { has_all, has_nulls, rows: count } = converted.expect("it was converted before");
-        let values = ColumnBatch { values: values.as_ptr(), valid: if has_nulls { valid.as_ptr() } else { null() } };
-        if !field.ty.is_text() {
-            return Ok(values);
-        }
-        outputs.resize_with(field.outputs.len(), Default::default);
-        let (texts, count) = match rows {
-            Some(rows) if has_all => (outputs[output].picked.pick(values, ColumnType::Text, rows), rows.len()),
-            _ => (values, count),
-        };
-        let source = match &field.paths {
-            Some(paths) => Source::InLines { from: texts.values.cast(), paths, lines: self.lines, origin: self.origin },
-            None => Source::Texts(texts.values.cast()),
-        };
-        let results = calculate(self.scan.plan.kernels, &field.outputs, outputs, output, source, count)?;
-        Ok(ColumnBatch { values: results, ..texts })
+    /// The values of a field that was converted, or only located.
+    fn values(&self, number: usize, has_nulls: bool) -> ColumnBatch {
+        let FieldBuffers { values, valid, .. } = &self.buffers.fields[number];
+        ColumnBatch { values: values.as_ptr(), valid: if has_nulls { valid.as_ptr() } else { null() } }
     }
 
     /// Finds the fields that no filter needs, if they weren't found in these rows yet.
@@ -411,18 +289,17 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         found.map_err(|broken| self.origin.broken(broken))
     }
 
-    /// The same as [`Self::convert`] for a field with [`Field::paths`]. All that's needed is where it starts.
-    fn locate(&mut self, number: usize, rows: Option<&[u32]>) {
-        let FieldBuffers { values, valid, converted, .. } = &mut self.buffers.fields[number];
-        let count = rows.map_or(self.rows, |rows| rows.len());
-        values.resize(ROOM * size_of::<InLine>(), 0);
-        valid.resize(count.div_ceil(64) * 8, 0);
-        let has_nulls = locate(self.lines, &self.buffers.found.starts, &self.buffers.found.places[number], rows, values.as_chunks_mut().0, valid.as_chunks_mut().0);
-        *converted = Some(Converted { rows: count, has_all: rows.is_none(), has_nulls });
+    /// Writes down where a field is, without looking at the rest of it. Returns whether some rows don't have one.
+    fn locate(&mut self, number: usize, rows: Option<&[u32]>) -> bool {
+        let FieldBuffers { values, valid, .. } = &mut self.buffers.fields[number];
+        values.resize(ROOM * size_of::<Unread>(), 0);
+        valid.resize(rows.map_or(self.rows, |rows| rows.len()).div_ceil(64) * 8, 0);
+        locate(self.lines, &self.buffers.found.starts, &self.buffers.found.places[number], rows, values.as_chunks_mut().0, valid.as_chunks_mut().0)
     }
 
     /// Converts a field in all rows of the batch, or only in some of them. With `misfits`, a value that doesn't fit isn't an error, but its row is added there.
-    fn convert(&mut self, number: usize, rows: Option<&[u32]>, mut misfits: Option<&mut Vec<u32>>) -> Result<()> {
+    /// Returns whether there are nulls.
+    fn convert(&mut self, number: usize, rows: Option<&[u32]>, mut misfits: Option<&mut Vec<u32>>) -> Result<bool> {
         let Field { ty, column, .. } = self.scan.plan.fields[number];
         let (format, origin) = (&*self.scan.table.format, self.origin);
         let FieldBuffers { places: some_places, string_ends: some_ends, values, valid, unusual, unescaped, .. } = &mut self.buffers.fields[number];
@@ -511,8 +388,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
             }
         }
         unescaped.count(self.memory);
-        self.buffers.fields[number].converted = Some(Converted { rows: count, has_all: rows.is_none(), has_nulls });
-        Ok(())
+        Ok(has_nulls)
     }
 }
 
@@ -549,13 +425,25 @@ impl Origin<'_, '_> {
     }
 }
 
-impl Columns for Batch<'_, '_, '_> {
-    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        self.read(column, None, false)
+impl ReadBatch for Batch<'_, '_, '_> {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<Values>> {
+        self.find(column, rows)?;
+        let has_nulls = self.convert(column, rows, None)?;
+        Ok(Some(Values::Rows(self.values(column, has_nulls))))
     }
 
-    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
-        self.read(column, Some(rows), are_last).map(Some)
+    fn unread(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<ColumnBatch>> {
+        if self.scan.plan.fields[column].ty != Type::Json {
+            return Ok(None);
+        }
+        self.find(column, rows)?;
+        let has_nulls = self.locate(column, rows);
+        Ok(Some(self.values(column, has_nulls)))
+    }
+
+    fn text_of(&self, Unread { start, .. }: Unread) -> extension::Result<&[u8]> {
+        let place = unsafe { start.offset_from_unsigned(self.lines.bytes.as_ptr()) };
+        Ok(raw(self.lines.bytes, place).map_err(|broken| self.origin.broken(broken))?)
     }
 
     fn can_read_all(&mut self) -> bool {
@@ -578,7 +466,7 @@ mod tests {
     use super::*;
     use crate::{
         Engine, LineFormat, Options, Table,
-        limit::unlimited,
+        limit::{QueryMemory, unlimited},
         file_table::{Contents, FileTable},
         lines::State,
         storage::InMemory,
@@ -611,7 +499,10 @@ mod tests {
             let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, before: 0, marks: &marks }, 0, &mut buffers, unlimited());
             let mut row = 0;
             while let Some(rows) = batch.next().unwrap() {
-                let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());
+                let [numbers, texts] = [0, 1].map(|column| {
+                    let Some(Values::Rows(values)) = batch.read(column, None).unwrap() else { panic!("there's a value in each row") };
+                    values
+                });
                 for i in 0..rows {
                     let is_valid = |column: ColumnBatch| column.valid.is_null() || unsafe { *column.valid.add(i / 8) } >> (i % 8) & 1 == 1;
                     let (number, text) = unsafe { (*numbers.values.cast::<i64>().add(i), *texts.values.cast::<Bytes>().add(i)) };

@@ -239,6 +239,18 @@ pub struct TextWork {
 /// Without the sign, the order of numbers is the one of their bits.
 const SIGN: u64 = 1 << 63;
 
+/// What a value is, for whoever wants to keep it for longer than what it's made of. Everything but a single number is stored like a text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Contents {
+    Number,
+    /// A text, a list, JSON, or anything else that's stored like them. If a value in JSON isn't there, the second number says so instead of having an address.
+    Text,
+    /// A number, and next to it one that says whether it's there.
+    TwoNumbers,
+    /// The same, but the second one can also be the address of an [error](error_at).
+    NumberOrError,
+}
+
 impl TextFunction {
     /// Whether it matches a pattern.
     pub fn like(pattern: Pattern) -> TextFunction {
@@ -379,6 +391,18 @@ impl TextFunction {
         self.is_list_that_can_fail() || matches!(self, TextFunction::Parse { explains: true, .. } | TextFunction::ParseMoment { explains: true, .. } | TextFunction::Json(JsonFunction { form: json::Form::Cast(_) | json::Form::Is(_), .. }))
     }
 
+    /// What the result is. Several functions at once have no single one.
+    pub fn contents(&self) -> Contents {
+        match self {
+            TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => unreachable!("only the single values are used"),
+            TextFunction::Json(function) if function.ty().is_text() => Contents::Text,
+            _ if self.has_errors() => Contents::NumberOrError,
+            _ if self.has_second_number() => Contents::TwoNumbers,
+            _ if self.stored() == ColumnType::Text => Contents::Text,
+            _ => Contents::Number,
+        }
+    }
+
     /// The kernel for strings that [the first one](Self::generate) can't do, if there are such.
     pub fn generate_other(&self) -> Option<Function> {
         if let TextFunction::Regex(regex) = self { regex.generate_other() } else { None }
@@ -435,7 +459,7 @@ impl TextFunction {
         f.finish()
     }
 
-    /// If it only looks for values in JSON, what it does for each text. Then it can also run [right in a file](json::InLine).
+    /// If it only looks for values in JSON, what it does for each text. Then it can also run [right in a file](extension::Unread).
     pub fn in_json(&self) -> Option<&[JsonFunction]> {
         match self {
             TextFunction::Json(function) => Some(std::slice::from_ref(function)),

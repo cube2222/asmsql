@@ -6,7 +6,7 @@ use crate::{
     batch::TextKernels,
     chosen::ChosenRows,
     converted::{Casts, Other},
-    file_columns::{self, FileColumns, Folders, with_file},
+    file_columns::{self, FileColumns, Folders},
     formats::TableOpener,
     from_file::FromFile,
     limit::ReadMemory,
@@ -90,7 +90,7 @@ impl Contents {
         }
     }
 
-    /// How many [places](crate::batch::Columns::places) for rows the last file has at most.
+    /// How many [places](extension::ReadBatch::places) for rows the last file has at most.
     fn places_in_last(&self) -> usize {
         match self {
             Contents::Parquet(table) => table.places_in_last(),
@@ -259,6 +259,8 @@ impl FileTable {
 
     /// Reads a morsel of a file for a sink that wants the columns of the table. `read` is only asked for those that are in the file, with the types that they have there. If it's known which
     /// rows are needed, `chosen` also has the numbers of the parts that the morsel is made of.
+    ///
+    /// If files have different types, each of them needs a call of its own. Otherwise, `read` can go on with [another one](FromFile::start_file).
     pub fn read(
         &self,
         file: usize,
@@ -268,21 +270,10 @@ impl FileTable {
         sink: &mut dyn Sink,
         read: impl FnOnce(&TextKernels, &mut FromFile) -> Result<()>,
     ) -> Result<()> {
-        self.with_types(file, kernels, casts, sink, |kernels, sink| {
+        let read = |kernels: &TextKernels, sink: &mut dyn Sink| {
             let chosen = chosen.map(|(chosen, parts)| chosen.of_morsels(parts, kernels.columns));
             read(kernels, &mut FromFile::new(kernels, (&self.columns, file), chosen, buffers, memory, sink))
-        })
-    }
-
-    /// The same for a reader that calculates functions itself.
-    ///
-    /// If files have different types, each of them needs a call of its own. Otherwise, `read` can go on with [another one](Sink::start_file).
-    pub fn read_calculated(&self, file: usize, kernels: &TextKernels, casts: &Casts, sink: &mut dyn Sink, read: impl FnOnce(&mut dyn Sink) -> Result<()>) -> Result<()> {
-        self.with_types(file, kernels, casts, sink, |kernels, sink| with_file(kernels, &self.columns, file, sink, read))
-    }
-
-    /// Casts the columns that have another type in a file.
-    fn with_types(&self, file: usize, kernels: &TextKernels, casts: &Casts, sink: &mut dyn Sink, read: impl FnOnce(&TextKernels, &mut dyn Sink) -> Result<()>) -> Result<()> {
+        };
         let Some(cast) = casts.of_file(self, file) else { return read(kernels, sink) };
         let explain = |column: usize, error: Error| cast.explained(casts.scan, self, file, column, error);
         read(&cast.kernels, &mut SideSink::new(&cast.shared, sink, Some(&explain)))

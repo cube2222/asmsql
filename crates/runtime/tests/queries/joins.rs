@@ -1724,6 +1724,12 @@ fn special_joins() {
         "SELECT a.l FROM a WHERE a.i > 1 OR NOT EXISTS (SELECT * FROM b LEFT JOIN c ON b.i = c.i WHERE a.i = b.k AND c.i IS NULL AND c.z > 7)",
         "SELECT a.l, s.k, s.z FROM a LEFT JOIN (SELECT b.k, c.z FROM b LEFT JOIN c ON b.i = c.i WHERE c.i IS NULL AND c.z IS NULL) AS s ON a.i = s.k",
         "SELECT a.l, s.k, s.z FROM a LEFT JOIN (SELECT b.k, c.z FROM b LEFT JOIN c ON b.i = c.i WHERE c.i IS NULL AND c.z > 7) AS s ON a.i = s.k",
+        // Conditions about what an outer join adds. They leave out rows with a match, and not the matches.
+        "SELECT c.z, b.k FROM c LEFT JOIN b ON c.i = b.k WHERE b.s IS NULL",
+        "SELECT c.z, b.k, a.l FROM c LEFT JOIN b ON c.i = b.k JOIN a ON a.i <= c.i WHERE b.s IS NULL OR b.k * 5 < a.l",
+        "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.k LEFT JOIN c ON a.i = c.i WHERE coalesce(b.i, c.i, 7) = 7 OR upper(b.s) = 'X' OR b.s < a.s",
+        "SELECT a.l, s.k, s.z FROM a LEFT JOIN (SELECT b.k, b.s, c.z FROM b LEFT JOIN c ON b.k = c.i) AS s ON a.i = s.k JOIN c AS d ON d.i = a.i WHERE s.z IS NULL OR s.z > d.z - 5 AND length(s.s) IS NULL",
+        "SELECT c.z, s.t FROM c LEFT JOIN LATERAL (SELECT sum(b.i) AS t FROM b WHERE b.k = c.i) AS s ON true WHERE s.t IS NULL OR s.t < c.z",
         // Two tables on the left have the key, but the other condition is only about one of them.
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND b.k + 5 < c.z",
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i LEFT JOIN c ON b.i = c.i AND a.l < c.z",

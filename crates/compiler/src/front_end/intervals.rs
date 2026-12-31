@@ -102,6 +102,11 @@ impl Interval {
         Interval { has_common_nulls: true, ..Interval::new(months, days, micros) }
     }
 
+    /// The same, if it's known how long its days and its time are together. Its length is only the months and that then, and not both parts of it again.
+    pub fn with_days_and_time(self, micros: Expr) -> Interval {
+        Interval { length: Some(sum(product(self.months.clone(), number(MONTH), Type::Int64), micros, Type::Int64)), ..self }
+    }
+
     /// Of a value that's stored.
     pub fn of(value: Expr) -> Interval {
         let Type::Interval(kind) = value.ty else { unreachable!("it's an interval") };

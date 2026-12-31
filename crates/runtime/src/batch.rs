@@ -9,6 +9,7 @@ use crate::{
     joins::{Deferred, Deferring, DefersAgain, Lookup, LookupBuffers, Room},
     kernels::{compile, decode},
     limit::QueryMemory,
+    pick::pick_bits,
     order::{Order, Shared},
     patterns::{PatternBuffers, Patterns},
     sink::{BATCH, BatchKernel, NO_STATE},
@@ -18,8 +19,9 @@ use compiler::{
     Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
     TextWork, Type, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
+    json_values::{find_kernel, find_unusual},
 };
-use extension::ListValues;
+use extension::{ListValues, Unread};
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -46,12 +48,6 @@ pub trait Columns {
     /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
     /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
-
-    /// Where rows are in their file, for all of the batch or for some of them, after what's in there already. No other row of the file has the same place, and later ones have larger places.
-    /// That can be the number of the row, or where its line starts, up to 2^40. Only readers of files need it.
-    fn places(&mut self, _rows: Option<&[u32]>, _places: &mut Vec<i64>) {
-        unreachable!("only files have places")
-    }
 
     /// Whether the values of the lists in a column can be read without making the lists.
     fn has_list_values(&self, _column: usize) -> bool {
@@ -108,6 +104,17 @@ pub struct TextKernels<'a> {
     others: Vec<OnceLock<Kernel>>,
     /// For columns with lists of which only one text matters: whether a text is that one.
     of_values: Vec<OnceLock<ValueKernel>>,
+    in_files: OnceLock<InFiles>,
+}
+
+/// See [`TextKernels::in_files`].
+pub struct InFiles {
+    /// See [`stored_columns`].
+    pub columns: Vec<(usize, Vec<usize>)>,
+    /// Which of these each column of the query is made of, and which of its outputs it is. The others aren't in the files, or are calculated from others.
+    pub places: Vec<Option<(usize, usize)>>,
+    /// The kernels for functions of JSON that's still [unread](Unread).
+    pub of_unread: Vec<OnceLock<Kernel>>,
 }
 
 struct ValueKernel {
@@ -119,7 +126,31 @@ struct ValueKernel {
 impl<'a> TextKernels<'a> {
     pub fn new(columns: &'a [PipelineColumn], memory: &'a QueryMemory) -> Self {
         let kernels = || columns.iter().map(|_| OnceLock::new()).collect();
-        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect() }
+        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect(), in_files: OnceLock::new() }
+    }
+
+    /// What a scan needs of its files, given how many columns these have. That's the same for all of them, and only found out once, because there can be thousands of small ones.
+    pub fn in_files(&self, count: usize) -> &InFiles {
+        self.in_files.get_or_init(|| {
+            let columns: Vec<_> = stored_columns(self.columns).into_iter().filter(|(number, _)| *number < count).collect();
+            let mut places = vec![None; self.columns.len()];
+            for (number, (_, outputs)) in columns.iter().enumerate() {
+                outputs.iter().enumerate().for_each(|(output, column)| places[*column] = Some((number, output)));
+            }
+            InFiles { columns, places, of_unread: self.columns.iter().map(|_| OnceLock::new()).collect() }
+        })
+    }
+
+    /// Whether a query only needs values within some JSON. Then it doesn't have to be read as a whole.
+    pub fn is_within_json(&self, InFiles { columns, .. }: &InFiles, number: usize) -> bool {
+        // The others are functions of these.
+        let mut first = columns[number].1.iter().map(|output| &self.columns[*output]).filter(|column| column.of.is_none());
+        first.all(|column| column.function.as_ref().is_some_and(|function| function.in_json().is_some()))
+    }
+
+    /// Whether this column is needed as it is in the file, and nothing else is calculated from the same one.
+    pub fn is_plain(&self, InFiles { columns, .. }: &InFiles, number: usize) -> bool {
+        matches!(columns[number].1[..], [column] if self.columns[column].function.is_none())
     }
 
     /// Whether a value of a list in this column is the same as a text. It has to be the same one every time.
@@ -249,6 +280,33 @@ impl<'a> TextKernel<'a> {
         let other = || unsafe { self.other.get_or_init(|| compile(generate)).function() };
         unsafe { run_text(self.function, self.kernel, other, texts, results, &mut work) };
         Ok(())
+    }
+}
+
+/// Like [`TextFn`], but for [`Unread`].
+type UnreadFn = unsafe extern "C" fn(*const Unread, usize, *mut u8, *mut TextWork) -> usize;
+
+impl TextKernel<'_> {
+    /// The same for a function of JSON that nobody has read yet. `text_of` returns the text of a single value, or what's wrong with it.
+    ///
+    /// # Safety
+    /// See [`Self::run`].
+    pub unsafe fn run_unread<'t>(self, kernel: &OnceLock<Kernel>, texts: &[Unread], results: *mut u8, buffers: &mut WorkBuffers, text_of: impl Fn(Unread) -> extension::Result<&'t [u8]>) -> Result<()> {
+        let functions = self.function.in_json().expect("it looks for values in JSON");
+        let find = unsafe { kernel.get_or_init(|| compile(|| find_kernel(functions, true))).function::<UnreadFn>() };
+        let mut work = buffers.reserve(self.function.work_size(texts.iter().map(|text| unsafe { text.end.offset_from_unsigned(text.start) })), self.memory);
+        let mut left = texts;
+        loop {
+            let to = unsafe { results.add((texts.len() - left.len()) * self.function.stored().width()) };
+            let count = unsafe { find(left.as_ptr(), left.len(), to, &mut work) };
+            left = &left[left.len() - count..];
+            let Some((unusual, others)) = left.split_first() else { return Ok(()) };
+            // This looks at the whole value, if there is one, and also finds out what's wrong with it.
+            let text = if unusual.start == unusual.end { b"" } else { text_of(*unusual)? };
+            let to = unsafe { results.add((texts.len() - left.len()) * self.function.stored().width()) };
+            find_unusual(functions, &[Bytes::new(text)], to, &mut work);
+            left = others;
+        }
     }
 }
 
@@ -575,8 +633,12 @@ impl<'a> Filters<'a> {
         }
         with_bound.splice(own_any_order..own_any_order, of_lookups.iter().map(|_| false));
         filters.splice(own_any_order..own_any_order, of_lookups);
-        filters.extend(last.into_iter().map(of_lookup));
-        with_bound.resize(filters.len(), false);
+        // Conditions about what the last ones find have to wait for that.
+        let found: Vec<usize> = last.iter().map(|(number, _)| first_match + number).collect();
+        let is_before = |filter: &Filter| !filter.reads().iter().any(|column| is_from(*column, &found, first_match + count, joined));
+        let (mut before, after): (Vec<_>, Vec<_>) = filters.into_iter().zip(with_bound).partition(|(filter, _)| is_before(filter));
+        before.extend(last.into_iter().map(|lookup| (of_lookup(lookup), false)));
+        let (filters, with_bound): (Vec<Filter>, Vec<bool>) = before.into_iter().chain(after).unzip();
         let time = |filter: &Filter| {
             let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
             reads + if let Filter::Lookup(_, lookup) = filter { lookup.guess() } else { 0.0 }
@@ -652,6 +714,15 @@ fn levels(lookups: &[Lookup], first: usize, joined: &[Joined], is_on_disk: &dyn 
     levels
 }
 
+/// Whether a column is one of these, or read from a row that one of them says. `first` is the number of the first joined one.
+fn is_from(column: usize, others: &[usize], first: usize, joined: &[Joined]) -> bool {
+    others.contains(&column) || match column.checked_sub(first).map(|number| &joined[number]) {
+        Some(Joined::Row { rows, .. }) => is_from(*rows, others, first, joined),
+        Some(Joined::Comparison(_, sides)) => sides.iter().any(|side| is_from(*side, others, first, joined)),
+        None => false,
+    }
+}
+
 /// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
 fn guess(column: &PipelineColumn) -> f64 {
     match (&column.function, column.comparison) {
@@ -706,12 +777,7 @@ impl Picked {
         if from.valid.is_null() {
             return ColumnBatch { values: self.values.as_ptr(), valid: null() };
         }
-        self.valid.clear();
-        for positions in positions.chunks(64) {
-            let bit = |at: &u32| unsafe { *from.valid.add(*at as usize / 8) } as u64 >> (at % 8) & 1;
-            let word = positions.iter().enumerate().fold(0, |word, (i, at)| word | bit(at) << i);
-            self.valid.extend(word.to_le_bytes());
-        }
+        unsafe { pick_bits(from.valid, positions, &mut self.valid) };
         ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
     }
 

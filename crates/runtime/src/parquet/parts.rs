@@ -19,6 +19,7 @@ use crate::{
     schedule::{Helpers, Stop},
     sink::BATCH,
 };
+use extension::time_of_thread;
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -251,13 +252,6 @@ impl Sharing<'_> {
 
 /// How many batches a thread processes before it looks at the time again.
 const INTERVAL: usize = 4;
-
-/// How long this thread has worked so far. Other programs may take time as well, but nobody can help with that.
-fn time_of_thread() -> Duration {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
-}
 
 /// How many parts each helper gets, if there are at least as many. The thread itself keeps as much, together with the part that it's at.
 fn each(parts: usize, helpers: usize) -> usize {

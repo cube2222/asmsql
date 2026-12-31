@@ -11,9 +11,6 @@ pub trait Sink {
     /// Called before the first morsel of a table, if there are several of them, with its number. Starts with the first one.
     fn start_table(&mut self, _number: usize) {}
 
-    /// Called by whoever reads files, if the next morsels are from this one. A thread can also go on with a morsel of another file that had to wait.
-    fn start_file(&mut self, _file: usize) {}
-
     /// Called before the first batch of a morsel, with its number in the order of the table.
     fn start_morsel(&mut self, _number: usize) {}
 
@@ -41,10 +38,6 @@ pub trait Sink {
 impl<S: Sink + ?Sized> Sink for &mut S {
     fn start_table(&mut self, number: usize) {
         (**self).start_table(number);
-    }
-
-    fn start_file(&mut self, file: usize) {
-        (**self).start_file(file);
     }
 
     fn start_morsel(&mut self, number: usize) {

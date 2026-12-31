@@ -36,6 +36,19 @@ pub unsafe fn pick<T: Copy + Default>(ty: ColumnType, from: *const T, positions:
     unsafe { pick_at(ty, from.cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
 }
 
+/// The bits at some positions, for a bitmap of nulls.
+///
+/// # Safety
+/// All of these have to be there.
+pub unsafe fn pick_bits(from: *const u8, positions: &[u32], to: &mut Vec<u8>) {
+    to.clear();
+    for positions in positions.chunks(64) {
+        let bit = |at: &u32| unsafe { *from.add(*at as usize / 8) } as u64 >> (at % 8) & 1;
+        let word = positions.iter().enumerate().fold(0, |word, (i, at)| word | bit(at) << i);
+        to.extend(word.to_le_bytes());
+    }
+}
+
 /// Finds out which rows have a value, given the bits of all rows, and where these values are among those that come after the
 /// row `first`. The rows are in order. Sets their bits by their places in `rows`, but only looks at those in the range.
 pub fn find_present(valid: &[u8], first: usize, rows: &[u32], range: Range<usize>, positions: &mut Vec<u32>, bits: &mut [u8]) {

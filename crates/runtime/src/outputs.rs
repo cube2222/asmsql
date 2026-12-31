@@ -6,14 +6,17 @@ use crate::{
     batch::{Results, TextKernel, TextKernels, WorkBuffers},
     kernels::decode,
     limit::{Buffer, ReadMemory},
-    pick::{ROOM, find_some, pick, pick_at},
+    pick::{ROOM, find_some, pick, pick_at, pick_bits},
 };
+use backend::Kernel;
 use compiler::{Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK};
-use extension::{Dictionary, TextValues, Texts};
-use std::{ptr::null, slice::from_raw_parts};
+use extension::{Dictionary, ReadBatch, TextValues, Texts, Unread};
+use std::{ptr::null, slice::from_raw_parts, sync::OnceLock};
 
 // Functions of text can also read this many bytes after the last string.
 const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Bytes>());
+// Both are picked in the same way.
+const _: () = assert!(size_of::<Unread>() == size_of::<Bytes>());
 
 /// For something that a query needs of the column: the strings themselves, or a function of them.
 #[derive(Default)]
@@ -84,22 +87,36 @@ impl<'a> Outputs<'a> {
         self.all.iter_mut().for_each(|output| output.buffers.values.start_batch());
     }
 
-    /// Whether nothing is calculated from the values, and there's only a single output.
-    pub fn are_only_values(&self) -> bool {
-        matches!(&self.all[..], [Output { function: None, .. }])
-    }
-
-    /// Whether the rest of the batch isn't needed if only some rows are asked for. `are_last` is whether no other column needs it.
-    pub fn need_only_some(&self, are_last: bool) -> bool {
-        are_last || self.all.len() == 1
-    }
-
     /// Something that the query needs of texts without nulls.
     pub fn of_all(&mut self, texts: Texts, number: usize) -> Result<*const u8> {
         Ok(self.output(texts, number, None)?.values)
     }
 
-    /// Something that the query needs, for all rows of these texts, or only for some of them. If it's called again for the same batch, it can only be for fewer rows.
+    /// Something that the query needs of a text in each of so many rows, or only in some of them. In place of nulls, there are empty ones.
+    pub fn in_place(&mut self, ColumnBatch { values, valid }: ColumnBatch, all: usize, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
+        self.at_rows(Given::Texts(TextValues::Texts(values.cast())), valid, all, number, rows)
+    }
+
+    /// The same for JSON that nobody has read yet. `kernels` has one for each output.
+    pub fn within_json(&mut self, ColumnBatch { values, valid }: ColumnBatch, (kernels, from): (&[&OnceLock<Kernel>], &dyn ReadBatch), all: usize, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
+        self.at_rows(Given::Unread(values.cast(), kernels, from), valid, all, number, rows)
+    }
+
+    fn at_rows(&mut self, given: Given, valid: *const u8, all: usize, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
+        let source = Source { given, needed: rows, count: rows.map_or(all, |rows| rows.len()), memory: self.memory };
+        let values = source.calculate(&mut self.all, number)?;
+        let valid = match rows {
+            Some(rows) if !valid.is_null() => {
+                let some = &mut self.all[number].buffers.valid;
+                unsafe { pick_bits(valid, rows, some) };
+                some.as_ptr()
+            }
+            _ => valid,
+        };
+        Ok(ColumnBatch { values, valid })
+    }
+
+    /// The same for texts without gaps for nulls, for all of their rows or only for some of them. If it's called again for the same batch, it can only be for fewer rows.
     pub fn output(&mut self, Texts { values, count: present, rows: all, valid }: Texts, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
         let has_nulls = !valid.is_null();
         let mut positions = std::mem::take(&mut self.all[number].buffers.positions);
@@ -114,7 +131,7 @@ impl<'a> Outputs<'a> {
             }
         };
         let count = needed.map_or(present, |needed| needed.len());
-        let out = Source { values, needed, count, memory: self.memory }.calculate(&mut self.all, number)?;
+        let out = Source { given: Given::Texts(values), needed, count, memory: self.memory }.calculate(&mut self.all, number)?;
 
         let Output { ty, buffers, .. } = &mut self.all[number];
         (buffers.positions, buffers.valid) = (positions, some_valid);
@@ -134,9 +151,17 @@ impl<'a> Outputs<'a> {
     }
 }
 
+/// What everything is calculated from.
+#[derive(Clone, Copy)]
+enum Given<'a> {
+    Texts(TextValues),
+    /// With the kernels for them, and who has them.
+    Unread(*const Unread, &'a [&'a OnceLock<Kernel>], &'a dyn ReadBatch),
+}
+
 /// The texts of a batch.
 struct Source<'a> {
-    values: TextValues,
+    given: Given<'a>,
     /// The ones that are needed, or `None` for all, and how many that is.
     needed: Option<&'a [u32]>,
     count: usize,
@@ -151,15 +176,15 @@ impl Source<'_> {
             return Ok(values);
         }
         // If the dictionary is large and few values are needed, it's not worth calculating all of it.
-        let coded = match self.values {
-            TextValues::Codes(codes, dictionary) => Some((codes, dictionary)).filter(|_| {
+        let coded = match self.given {
+            Given::Texts(TextValues::Codes(codes, dictionary)) => Some((codes, dictionary)).filter(|_| {
                 let Output { function, has_entries, calculated, .. } = outputs[number].with(&dictionary);
                 function.is_none() || *has_entries || {
                     *calculated += count;
                     *calculated >= dictionary.count
                 }
             }),
-            TextValues::Texts(_) => None,
+            _ => None,
         };
         if let Some((codes, dictionary)) = coded {
             let entries = self.entries(&dictionary, outputs, number)?;
@@ -176,13 +201,24 @@ impl Source<'_> {
         let texts = of.map(|of| self.calculate(outputs, of)).transpose()?.map(|texts| texts.cast::<Bytes>());
         let Output { function, ty, buffers, .. } = &mut outputs[number];
         let OutputBuffers { codes: some_codes, texts: some_texts, values, .. } = &mut **buffers;
-        let texts = texts.unwrap_or_else(|| match (self.values, self.needed) {
-            (TextValues::Texts(texts), None) => texts,
-            (TextValues::Texts(texts), Some(needed)) => {
+        if let (Given::Unread(unread, kernels, from), None) = (self.given, texts) {
+            let unread = self.needed.map_or(unread, |needed| {
+                unsafe { pick(ColumnType::Text, unread.cast(), needed, some_texts) };
+                some_texts.as_ptr().cast()
+            });
+            let (to, work) = values.add(count, *ty);
+            let function = function.expect("only values within it are needed");
+            unsafe { function.run_unread(kernels[number], from_raw_parts(unread, count), to, work, |unread| from.text_of(unread))? };
+            return Ok(to);
+        }
+        let texts = texts.unwrap_or_else(|| match (self.given, self.needed) {
+            (Given::Unread(..), _) => unreachable!("that was before"),
+            (Given::Texts(TextValues::Texts(texts)), None) => texts,
+            (Given::Texts(TextValues::Texts(texts)), Some(needed)) => {
                 unsafe { pick(ColumnType::Text, texts, needed, some_texts) };
                 some_texts.as_ptr()
             }
-            (TextValues::Codes(codes, Dictionary { entries, .. }), needed) => {
+            (Given::Texts(TextValues::Codes(codes, Dictionary { entries, .. })), needed) => {
                 let codes = needed.map_or(codes, |needed| {
                     unsafe { pick(ColumnType::Int32, codes, needed, some_codes) };
                     some_codes.as_ptr()

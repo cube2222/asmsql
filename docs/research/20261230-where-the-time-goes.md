@@ -127,14 +127,14 @@ Within a join, small tables that don't need each other are [stored at the same t
 
 ## What we suggest
 
-In the order of how much it would help, compared with the work. The first two are done since 2026-12-31, and all numbers above are from before that:
+In the order of how much it would help, compared with the work. The first two and the sixth are done since 2026-12-31, and all numbers above are from before that:
 
 1. **Give pages back in all threads.** Done, which made whole benchmarks [1 to 8% faster](20261228-reading-files.md#who-unmaps-a-file), and queries that read much of large files up to 15%.
 2. **Only parse the other name that a statement uses.** Done, and it's 9% in TPC-H and 8% in TPC-DS. There were more lists like that: the first `lower` or `upper` in a process took 9 ms, to find out which characters have another case.
 3. **Independent parts at the same time.** 12% in TPC-DS. It's the largest piece of work here, because memory, errors and cancelling have to work for several parts. It would also help for statements with many small subqueries, as people write them for dashboards.
 4. **Samples with several threads, or while the first tables are stored.** 1 to 6%.
 5. **Larger tables of a join at the same time.** 1 to 6%, and up to a third. The same scheduler as for parts could do both.
-6. **Conditions about a table with a `LEFT JOIN` as soon as all of their tables are there.** It's rare in benchmarks, but `LEFT JOIN blocked b ... WHERE b.id IS NULL OR b.until < o.day` is an ordinary thing to write, and it can be the difference between everything and nothing.
+6. **Conditions about a table with a `LEFT JOIN` as soon as all of their tables are there.** Done: `tpch/30216` stops after 3 ms, before it reads any of the large tables. It's rare in benchmarks, but `LEFT JOIN blocked b ... WHERE b.id IS NULL OR b.until < o.day` is an ordinary thing to write, and it can be the difference between everything and nothing.
 7. **Reading a table once for several parts.** In Q38, that's about 4 of 33 ms. With independent parts at the same time, it's worth less.
 
 With more data, reading takes over: at scale factor 5, 56% of the CPU time in TPC-H is Snappy.

@@ -117,6 +117,11 @@ impl Joins {
         can_be_missing(&self.links, self.tables[table].side)
     }
 
+    /// Whether a row of a table can have none of another one, because that's on another side of an outer join.
+    pub(crate) fn is_optional(&self, own: usize, other: usize) -> bool {
+        self.tables[own].side != self.tables[other].side && self.can_be_missing(other)
+    }
+
     /// Whether the rows of a table become a part of the result, and not only whether there are some that match.
     pub(crate) fn is_copied(&self, table: usize) -> bool {
         self.links_around(self.tables[table].side).all(|link| self.links[link].kind.adds_right())
@@ -221,6 +226,7 @@ pub(super) struct Split {
     /// Each of these becomes a key.
     same: Vec<Same>,
     others: Vec<Expr>,
+    outer: Vec<Expr>,
     late: Vec<Expr>,
     links: Vec<Link>,
     /// The conditions of each link, as long as they aren't split.
@@ -264,6 +270,7 @@ impl Split {
             conditions: vec![],
             same: vec![],
             others: vec![],
+            outer: vec![],
             late: vec![],
             links: vec![],
             on: vec![],
@@ -507,12 +514,14 @@ impl Split {
         if (can_fail || !is_own) && !is_alone {
             return match side {
                 _ if let Some(tables) = &of_full => self.separate(tables),
+                None if self.is_of_tables(condition) && !can_fail => {
+                    self.imply(side, condition, &tables);
+                    self.outer.push(condition.clone());
+                    Ok(())
+                }
                 // Only rows that have a match everywhere may cause an error.
                 None => {
                     self.late.push(condition.clone());
-                    if self.is_of_tables(condition) && !can_fail {
-                        self.imply(side, condition, &tables);
-                    }
                     Ok(())
                 }
                 Some(link) if self.is_of_tables(condition) => {
@@ -586,15 +595,15 @@ impl Split {
     fn finish(self, keys: Vec<JoinKey>, rest: Plan, hashing: Hashing) -> Result<Joins> {
         let source = rest.source().clone();
         let rest = rest.over_tables(source, &|expr| expr.with_columns(&|column| self.column(column)));
-        let Split { tables, columns, others, late, links, filters_early, .. } = self;
+        let Split { tables, columns, others, outer, late, links, filters_early, .. } = self;
         let facts = facts(&tables, &columns, &|table| can_be_missing(&links, tables[table].side));
         let pipelines = |conditions: &[Expr]| Pipelines::new(&plan_over(&rest, facts.clone(), conditions.iter().cloned()), hashing);
-        let without_rows = pipelines(&[&others[..], &late].concat())?;
+        let without_rows = pipelines(&[&others[..], &outer, &late].concat())?;
         // Usually, knowing more about the columns later means that fewer of them are needed. If not, the last stage goes by these facts again. Conditions may be
         // checked before the end.
         let needed = pipelines(&late)?.scan.reads();
         let counts_rows = rest.counts_rows() != Some(false);
-        Joins { tables, keys, links, columns, others, late, rest, without_rows, needed, counts_rows, running: None, filters_early, counts_pairs: false, hashing }.with_open_ends().with_rows().with_best().with_running()
+        Joins { tables, keys, links, columns, others, outer, late, rest, without_rows, needed, counts_rows, running: None, filters_early, counts_pairs: false, hashing }.with_open_ends().with_rows().with_best().with_running()
     }
 
     /// Finds the keys of a link, and the tables that have them.
@@ -831,7 +840,7 @@ impl Split {
             let is_of_others = |tables: &&BTreeSet<usize>| {
                 let own: Vec<usize> = tables.iter().map(|input| self.numbers[input]).collect();
                 let is_about = |condition: &Expr| self.tables_of(condition).iter().any(|table| own.contains(table) && self.tables[*table].side.is_some());
-                own.len() > 1 && self.late.iter().any(is_about)
+                own.len() > 1 && self.outer.iter().chain(&self.late).any(is_about)
             };
             if let Some(part) = self.parts.iter().filter(|_| side.is_none() && self.parts.len() > 1).find(is_of_others) {
                 return self.separate(part);

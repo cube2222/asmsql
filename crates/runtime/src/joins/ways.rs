@@ -209,6 +209,8 @@ impl Choice {
                 }
                 state.usual.add(all.as_secs_f64() / rows);
             }
+            // Without any row left after the filters, it says nothing about groups.
+            Turn { is_trial: true, .. } if taken.groups == 0 => {}
             // Later, there are fewer groups for each row than after such a short time.
             Turn { is_trial: true, .. } => {
                 let (groups, all_rows) = (taken.groups as f64, self.rows.max(rows));
@@ -360,7 +362,7 @@ impl<'a, S: Sink> Worker<'a, S> {
             self.usual.inner.start_table(0);
         }
         if next.is_early && next.is_trial {
-            self.groups.start_trial();
+            self.groups.start_trial(next.batches * BATCH)?;
         }
         // Nothing has run yet before the first one.
         let is_first = self.turn.batches == 0;
@@ -390,12 +392,15 @@ impl<'a, S: Sink> Worker<'a, S> {
         // A trial has to show how long all of it takes. Otherwise, groups can still get more rows.
         if let Worker { groups, after: Some(after), taken, turn: Turn { is_early: true, is_trial: true, .. }, .. } = self {
             groups.pass_on(&mut |columns, rows| look_up(after, taken, columns, rows))?;
-            groups.end_trial()?;
+            assert!(taken.groups <= taken.rows, "all of them are from this trial");
         }
         self.taken.time = (self.taken.time + working_time() - self.start).saturating_sub(self.taken.after);
         (self.taken.capacity, self.taken.has_partitions) = (self.groups.capacity(), self.groups.has_partitions());
         self.taken.new = (self.taken.groups + self.groups.groups()).saturating_sub(self.had_groups);
         self.taken.has_new_partitions = self.taken.has_partitions && !self.had_partitions;
+        if self.turn.is_early && self.turn.is_trial {
+            self.groups.end_trial();
+        }
         self.shared.choice.finished(&self.turn, &self.taken);
         Ok(())
     }
@@ -518,5 +523,22 @@ mod tests {
             turns[turns.len() - 1].0
         };
         assert_eq!([54_000, usize::MAX].map(last_way), [true, false]);
+    }
+
+    /// If the filters leave nothing of the rows of a trial, that took hardly any time. But it doesn't mean that grouping others is as fast.
+    #[test]
+    fn a_trial_without_any_groups() {
+        let choice = Choice::new(GroupsFirst::Adaptive, 10_000_000, usize::MAX);
+        let turn = loop {
+            let turn = choice.next();
+            if turn.is_trial {
+                break turn;
+            }
+            let rows = turn.batches * BATCH;
+            choice.finished(&turn, &Taken { batches: turn.batches, rows, time: Duration::from_nanos(rows as u64 * 130), ..Taken::default() });
+        };
+        choice.finished(&turn, &Taken { batches: turn.batches, rows: turn.batches * BATCH, time: Duration::from_micros(20), capacity: usize::MAX, ..Taken::default() });
+        assert_eq!(choice.state.lock().unwrap().early, None);
+        assert!(choice.next().is_trial);
     }
 }

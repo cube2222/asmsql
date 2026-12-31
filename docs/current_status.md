@@ -4,116 +4,77 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 ## Action plan
 
-**Everything up to and including step 13 can go ahead without waiting for Kuba,** who agreed to that on 2026-12-28 and is mostly hands-off for a while. That also holds after a compaction, and in a new session:
+**Everything up to and including step 13 can go ahead without waiting for Kuba,** who agreed to that on 2026-12-28 and is mostly hands-off for a while. Step 14 comes before the rest of step 13, so it's included, and its design has been approved. That also holds after a compaction, and in a new session:
 
-- **Steps 10 to 13 need a design each,** as always. The main agent writes it as a workdoc and then goes ahead, without waiting for an approval.
-- **Where engines disagree,** check PostgreSQL, DuckDB and DataFusion, and pick the most reasonable.
+- **Each larger step needs a design,** as always. The main agent writes it as a workdoc and then goes ahead, without waiting for an approval.
+- **Where engines disagree,** check PostgreSQL, DuckDB and DataFusion, and pick the most reasonable. If all three agree, do the same.
 - **Every choice that Kuba would normally have been asked about** goes to [choices to review](workdocs/choices-to-review.md), so that Kuba can look at them at any time.
 - **What goes against one of Kuba's [decisions](clarifications.md) waits,** and is listed there, too.
 - **Experiments without a clear gain stay out of `main`,** as a parked commit.
-- **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md).
-- **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works since 2026-12-30](development.md#machines), but each request costs money, so only measure what's needed.
+- **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
+- **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-The machine has 8 cores and 32 GB since 2026-12-28.
+**Running now:** `ATTACH` and the interface for [sources](workdocs/extensions.md) (step 14), queries over [PostgreSQL](workdocs/postgresql.md) through it, and leaving out rows in [Vortex](workdocs/vortex.md) files. Next to it: two mistakes that SQLStorm has found with [tables on disk](workdocs/spilling.md), and then results between the parts of a statement.
 
-**Running now:** `ATTACH` and the interface for [sources](workdocs/extensions.md) (step 14), queries over [PostgreSQL](workdocs/postgresql.md) through it, and leaving out rows in [Vortex](workdocs/vortex.md) files. Next to it: queries that need more memory with [everything on disk](workdocs/spilling.md) than without, and then results between the parts of a statement.
+**The whole suite** passed on 2026-12-31, with 1,404 tests, after full joins on disk, the common rules for several files, and tables without files.
 
-**Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
+**Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
 
-- **TPC-H Q21 took over 120 s,** which is fixed. Joins copied a list with a number for each stored key, again for each batch of rows.
-- **TPC-H Q1 failed, and Q11 from scale factor 5 on,** because decimals only had 64 bits. Sums and everything that's calculated from them have up to 38 digits now.
-- **`scripts/growth.py`** compares scale factor 1 and 5, and finds nothing else in TPC-H and TPC-DS that fails or gets far too slow.
-- **TPC-DS Q95 took 6.2 s,** and 0.55 in DuckDB. That was the same mistake as in Q21. Now it's 0.36 s, and Q21 0.67 s, both faster than all others.
-- **Slower than the fastest other engine, on 32 cores,** in ms. How each of them uses the cores is in [benchmarks-large.md](benchmarks-large.md).
+**Steps 1 to 5, 7 and 9 to 12 are done:** the features that were missing for everyday queries, all types, files in and out, and long runs of random tests. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for numbers and intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
 
-  | | DuckDB | DataFusion | ClickHouse | Ours | Why |
-  |---|---|---|---|---|---|
-  | ClickBench Q18 | 210 | 298 | 15 | 81 | All groups were made, although only 10 are needed. Now rows of others are [skipped](architecture/grouping-and-sorting.md), also for `GROUP BY day ORDER BY day DESC LIMIT 7` |
-  | TPC-DS Q87 | 502 | 515 | 745 | 1,600 | The result of a grouping was grouped again, and both used the same hashes. Fixed |
-  | TPC-DS Q76 | 503 | 431 | 303 | 554 | All threads took a lock for each batch, to look up a kernel. Fixed |
-  | ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Small pages aren't the reason: on this machine, 474 of 477 MB of a grouping are in pages of 2 MB already. Since `41163dcf`, groups take much less memory, which makes both 9% faster. What's left is in step 13 |
-  | TPC-DS Q59 | 537 | 1,291 | 503 | 637 | If joins formed a cycle, a key was left out and only compared at the end. Fixed |
-  | ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so several threads share a row group now. On 8 cores, it takes half the time |
-- **Slower than on 2026-12-28, on 32 cores,** with `41163dcf` instead of `13832b0b`. What versions in between showed on 8 cores, on 2026-12-30:
+- **`scripts/semantics/differences.py`** asks all four engines 51,000 questions, and finds where all others agree and we do something else.
+- **`scripts/growth.py`** finds queries that get far slower with more data.
+- **`scripts/on_disk.py`** compares all queries with some of their tables on disk to those in memory.
 
-  | | On 32 cores | On 8 cores | Why |
-  |---|---|---|---|
-  | ClickBench Q32 | 65% longer | 5% | The small pieces of partitions in `41163dcf`. Fixed since. Whether that's all of it on 32 cores is open |
-  | ClickBench Q5 and Q16 | 11, 14% | 4 to 6% | The same |
-  | TPC-DS Q72 | 29% | 1 to 2% at scale factor 10, on one core | Not known. It's not another plan, and not how row groups are handed out |
-  | TPC-DS Q11 | 16% | 1 to 2% at scale factor 10, on one core | Not known |
-  | Join Order Benchmark | 7% | 4%, but not in CPU time | Since threads can share a row group (`6481787f`), those with nothing to do waited until the end of each step. That was about 1.4%, and is fixed. Starting the program takes 0.3 to 0.5 ms longer, because it has grown. For the rest, there's no single cause |
-- **To measure the next time that the large machine runs:** Q72 and Q11 at scale factor 100, in turns with `13832b0b`, `76afffce`, `08f2ed4c`, `6481787f`, `e84cca5e`, `41163dcf` and `235fdd31`. These programs are in `local/experiments/large-machine/`, built for Graviton5. If one of them stands out, then `PERF=1 scripts/scaling.py` for that one and the one before.
-- **Nothing fails in TPC-DS and the Join Order Benchmark.** All times are in [benchmarks-large.md](benchmarks-large.md).
+### Step 6: A full benchmark
 
-**Next, in this order:**
+On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. These points are left for it:
 
-1. **The whole suite** passed on 2026-12-31, with 1,404 tests, after full joins on disk, the common rules for several files, and tables without files. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
-2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
-3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
-4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
-5. **`Text` is `Bytes` now,** the 16 bytes for a string, a list or JSON. The tests for three older fixes are a part of step 4: `0996ebf5` (constants in registers), `72664cac` (casting text to decimals) and `d940a126` (conditions with text functions over several tables).
-6. **A full benchmark.** On the new machine, DuckDB and DataFusion have to be measured again first, which takes over an hour. These points are left for it:
-   - How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
-   - Does counting the reader's memory cost speed? Compare with `427fb42f`, mainly for texts, many columns, very short queries, zstd and lists.
-   - Did joins or `CASE` get slower because of step 2?
-   - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
-7. **SQLStorm** with 1,000 random queries is done, on 2026-12-30. No result was wrong, and we're about 3.7 times as fast as DuckDB on average, though other jobs ran meanwhile. Only we have a result for 53, mostly because DuckDB runs out of memory. In 23, only DuckDB has one. It found a query that sometimes hangs, because groups before and after a join used the same hashes, and joins `ON x IN (SELECT ...)` about the other table, which needed far too much memory. Both are fixed. What's left is in the [small fixes](workdocs/small-fixes.md).
-8. **[Two experiments with stored results](workdocs/stored-results.md):** passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
-9. **Calculated patterns** are done: every `LIKE`, and regular expressions with `~`, `regexp_matches`, `regexp_extract` and `regexp_replace`. Later, maybe: [searching for many patterns at the same time](research/20261228-generating-code.md#patterns-that-are-calculated), for joins such as `s LIKE '%' || name || '%'` with thousands of names.
+- How fast is `array_agg(DISTINCT x)`? The queries are in `local/experiments/lists/distinct.sql`.
+- Does counting the reader's memory cost speed? Compare with `427fb42f`, mainly for texts, many columns, very short queries, zstd and lists.
+- Did joins or `CASE` get slower because of subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s?
+- Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
+- On 32 cores: [what got slower](benchmarks-large.md#what-has-changed-since) and isn't explained yet, and opening many files.
 
-**After that, breadth comes first.** (Kuba, 2026-12-28) Of 33 common features that Claude tried, 32 don't work yet. Each step gets a design first.
+### Step 8: Two experiments with stored results
 
-10. **The gaps for everyday queries:**
-    - Dates and times are done: functions, time zones, formats, `TIME` and `TIME_NS`, and intervals that keep their months, days and hours. Left out are `to_char` for numbers and intervals, some of PostgreSQL's formats (`BC`, `RM`, `TZ`), formats and time zones from a column, and `TIMETZ`. More is in the [notes](research/20261228-dates-and-times.md).
-    - Aggregates are done: `arg_max`, `first`, `bool_and`, quantiles, `mode`, `corr`, bits and approximate counts, and "the latest row for each customer" with `row_number() = 1` or `DISTINCT ON` is a grouping now. Rare ones are left, such as `histogram`, `skewness`, `approx_top_k`, and quantiles in sliding frames.
-    - Conveniences are done: names from the same `SELECT`, `SELECT * EXCLUDE`, `COLUMNS`, `GROUP BY ALL`, `generate_series`, `filename`, several statements in one call, views, `DESCRIBE`, and `EXPLAIN` in words.
-    - Joins by time are done: as-of joins, periods that overlap, and totals for each point in time, such as how many sessions were active in each minute. All of them also work by text. In our measurements, most took between a quarter and a fiftieth of DuckDB's CPU time. They're in our benchmark as `periods`. What's left is in the [notes on joins](research/20261228-joins-and-subqueries.md).
-    - JSON is done: `unnest` for arrays, paths with wildcards and conditions, making and changing JSON, whole rows, `ARRAY(SELECT ...)`, and what people from PostgreSQL write, such as `jsonb_to_recordset`, `jsonb_set` and `@>`. Left are `json_structure` and `json_tree`. All of it has generated code, except for a few rare cases.
-    - A second round is done: `SUMMARIZE`, `USING SAMPLE`, `max(x, 3)`, `LIKE ANY`, `GLOB`, `WITH TIES`, `POSITIONAL JOIN`, `format`, `histogram` and other rare aggregates, `median` and `count(DISTINCT x)` over sliding frames, and temporary tables within one call. (Kuba, 2026-12-30)
-11. **The missing types** are done: unsigned and small integers, large decimals, `STRUCT`, `MAP`, and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. (Kuba) Left are lists of large decimals, sums of lists beyond 64 bits, and rare ones.
+They're [described here](workdocs/stored-results.md): passing them on without storing them, and possibly kernels that work directly on rows. `UNION ALL` over joins, `INTERSECT` and `EXCEPT` are the test cases, because we're slower than DuckDB there.
 
-    **`BLOB` is done,** also for bytes with a fixed length in Parquet. What it does is in the [note on semantics](sql-semantics.md#bytes). PostgreSQL and Vortex get it with their next steps.
+### Step 13: Faster and larger
 
-    **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. So do 233 more from other areas, also with names from other databases, such as `nvl` and `dateadd`.
-12. **Files in and out:**
-    - `COPY TO` is done: Parquet, CSV and JSON, on all cores and with generated code, a folder for each value of a column, zstd and gzip, a page index and Bloom filters, and S3. How it works is in [writing files](architecture/writing-files.md), and what's left to measure on real S3 is in the [notes](research/20261229-writing-files.md).
-    - [More kinds of files](workdocs/more-files.md): folders such as `year=2024/` and compressed CSV and JSON work. So do JSON files with one large array, or with objects over several lines. Queries over many files start with the first ones, so a `LIMIT` over 10,000 files on S3 takes 64 ms instead of 963. `read_csv` and the like have options, such as other delimiters, and pipes and `/dev/stdin` can be read. So can files with different columns, with `union_by_name`, and files from `https://`. **That's all of this step.** What's left out is in the notes on more kinds of files. (Kuba)
-13. **Faster and larger.** What's being built now gets finished first. Then [extensions](#extensions) (step 14) come before the rest of this list:
-    - **Where our lead comes from, and what's left,** is [measured](research/20261230-where-the-time-goes.md), as Kuba had asked for. We're faster because we do less work for each row, not because we use more cores. With little data, half of our time has at most one busy thread. Closing files and parsing a list of other names for functions took 14 to 19% of the time on the clock. The names are fixed, together with three lists that only text functions need: TPC-H takes 9% less time at scale factor 1, and TPC-DS 8%. Files also [give their memory back](research/20261228-reading-files.md#who-unmaps-a-file) while a query runs now, and no longer at the end. That's 1 to 8% of the time in whole benchmarks, and up to half of the memory.
-    - Reading each array in JSON only once is done for `unnest` and everything that becomes one: three fields of each item take 100 ms instead of 150, and 552 in DuckDB. So is generated code for conditions in paths, such as `$[*] ? (@.price > 990)`: 45 ms instead of 713. The same goes for changing values: `jsonb_set` takes 45 ms instead of 361, and 158 in DuckDB.
-    - Queries that find few rows are done: Bloom filters, dictionaries and the page index leave out what nobody needs, and several threads share a row group if others have nothing to do. How it works is in [reading files](architecture/reading-files.md), and what's left is in the [notes](research/20261228-reading-files.md), such as passing on decompressed pages for files from DuckDB.
-    - Opening many local files is done: 100 Parquet files take 3 ms instead of 11.5 before a query starts, and 1,000 take 14 instead of 98. It isn't measured on 32 cores yet.
-    - **Grouping many different values on many cores:** from 16 to 32, it hardly gets faster, because [each access to memory takes three times as long](workdocs/many-cores-profile.md#counters-on-32-cores-2026-12-29). So less data has to be moved: smaller rows in partitions, whole cache lines that are written without reading them, and fewer passes.
-    - Run independent parts of a statement at the same time. That would save about 12% in TPC-DS, 6% with ten times as much data, and nothing in TPC-H and the Join Order Benchmark. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. The same scheduler could store larger tables of a join at the same time, which would save up to 6%.
-    - Use the approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project) on a kernel that waits for its own results, once profiling shows which one.
-    - Read a table only once for several subqueries.
-    - gzip is done: with kernels, and with several threads for one large file. The kernels take about half the CPU time, and with 8 threads for one CSV file with 773 MB, it's 120 ms instead of 391 on top of that. Files with zstd that only have a single frame still have one thread for decompressing.
-    - Subqueries over `unnest(a)` as functions of the list, such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
-    - Grouping before joins that multiply rows is done, for `count`, `sum`, `avg` and all aggregates where repeated rows make no difference. How it works is in [joins and subqueries](architecture/joins-and-subqueries.md).
-    - **Working with dictionary codes instead of values,** once dictionaries are a part of the engine: conditions on codes, and sums that count how often each code comes. Both leave out work. (Kuba, 2026-12-31: "great regardless, and we should likely do them")
-    - **An experiment, after the extensions: does it pay off to unpack values and use them in the same loop?** Only if many queries get 10 to 20% faster, because it adds a lot of complexity. One or two queries aren't enough. (Kuba, 2026-12-31) Plain numbers are already used right where they are in the page, and for most other columns, decompressing takes the most time. We expect 2 to 5%.
-      1. Measure which share of the CPU time the kernels for unpacking take, in all queries of our benchmarks. Merging can't save more than that and a bit of storing and loading. If it's below 10% in most queries, that's the end of it.
-      2. Only otherwise, write a few loops by hand, for the packed columns of TPC-H Q1 and Q6. The numbers go into the [notes](research/20261228-generating-code.md) either way.
-    - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
-    - Try to merge all filters into one kernel.
-    - [Spill to disk](workdocs/spilling.md) with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS` and `IN` are done. `scripts/on_disk.py` compares all queries with some of their tables on disk to those in memory, and none of the 234 in the Join Order Benchmark, TPC-DS and TPC-H differs. 30M groups take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Sorting 30M rows into a file takes 1.7 s with 250 MB, and 3.5 in DuckDB. 30M items with their orders take 363 ms with 250 MB, and 1,197 in DuckDB. Next are [results between the parts of a statement](workdocs/spilling.md#results-between-parts), and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+Where our lead comes from, and what's left, is [measured](research/20261230-where-the-time-goes.md). Done are queries that find few rows, opening many files, gzip, reading arrays in JSON only once, and grouping before joins. Left are:
+
+- **[Spill to disk](workdocs/spilling.md)** with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS` and `IN` are done. Next are [results between the parts of a statement](workdocs/spilling.md#results-between-parts), and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+- **Working with dictionary codes instead of values:** conditions on codes, groups, and sums that count how often each code comes. (Kuba, 2026-12-31: "great regardless, and we should likely do them") A design comes first.
+- **Grouping many different values on many cores:** from 16 to 32, it hardly gets faster, because [each access to memory takes three times as long](workdocs/many-cores-profile.md#counters-on-32-cores-2026-12-29). So less data has to be moved: smaller rows in partitions, whole cache lines that are written without reading them, and fewer passes.
+- **Run independent parts of a statement at the same time.** That would save about 12% in TPC-DS, 6% with ten times as much data, and nothing in TPC-H and the Join Order Benchmark. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. The same scheduler could store larger tables of a join at the same time, which would save up to 6%.
+- **Read a table only once** for several subqueries.
+- **Subqueries over `unnest(a)` as functions of the list,** such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
+- **Arrays with a fixed length,** such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
+- **Several threads for zstd files** that only have a single frame.
+- **All filters in one kernel.** Try whether that helps.
+- **The approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project)** for a kernel that waits for its own results, once profiling shows which one.
+- **An experiment: does it pay off to unpack values and use them in the same loop?** Only if many queries get 10 to 20% faster, because it adds a lot of complexity. One or two queries aren't enough. (Kuba, 2026-12-31) First measure which share of the CPU time the kernels for unpacking take, in all queries of our benchmarks. If it's below 10% in most, that's the end of it. Only otherwise, write a few loops by hand, for TPC-H Q1 and Q6. The numbers go into the [notes](research/20261228-generating-code.md) either way.
 
 <a id="extensions"></a>
-14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
-    1. **[A design for the interface](workdocs/extensions.md)** is written, and Kuba agreed to it on 2026-12-30. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
-    2. **Everything has its new name:** `Text` is `Bytes`, because that becomes a part of the interface, and the program is `asmsql` everywhere in the code, the scripts and the docs.
-    3. **Move Parquet, CSV and JSON behind the interface,** in the steps that are in the [design](workdocs/extensions.md#steps). All of them are read in the same way now, and `runtime/src/formats/tiny.rs` is the example of a whole format. It only uses the crate `extension`, and others give the engine a format with `Engine::with_format`. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. (Kuba agreed on 2026-12-30 how dictionaries should work. Grouping and joining by their codes waits until the extensions are done.)
-    4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
-    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. The first four [steps](workdocs/vortex.md#steps) are done: `crates/vortex` reads all encodings, numbers with kernels, leaves out rows that can't match, and is safe with broken files. Queries can read them since 2026-12-31, as a format from outside, but nothing saves work there yet: leaving out rows, conditions, and opening each dictionary only once come next. Then it's measured.
+### Step 14: Extensions
 
-15. **An interactive mode,** as in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
-    - **Everything lasts for the session:** views, temporary tables, attached databases and their connections, generated code, and the footers of files, as long as these haven't changed. So macros and `SHOW TABLES` make sense then.
-    - **Editing:** a history, statements over several lines until the `;`, and the tab key for names of files, columns and functions. Ctrl-C stops the query, and not the program.
-    - **Results are aligned tables,** with types, the number of rows and the time, and only the first and last rows of long ones. Single calls do that as well if their output goes to a terminal. In files and pipes, it's still tabs. (Kuba)
-    - `init.sql` runs once at the start.
+They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
 
-**Later, without an order:**
+1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, it's written. Then comes `~/.config/asmsql/init.sql`. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
+2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and passes on conditions, keys, limits and groups. Next are queries over it. [Measurements](research/20261230-postgresql.md)
+3. **[Vortex](workdocs/vortex.md):** queries can read these files, with kernels for numbers and texts. Next is leaving out rows and opening each dictionary only once, and then it's measured. Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. [Measurements](research/20261230-vortex.md)
+
+### Step 15: An interactive mode
+
+As in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
+
+- **Everything lasts for the session:** views, temporary tables, attached databases and their connections, generated code, and the footers of files, as long as these haven't changed. So macros and `SHOW TABLES` make sense then.
+- **Editing:** a history, statements over several lines until the `;`, and the tab key for names of files, columns and functions. Ctrl-C stops the query, and not the program.
+- **Results are aligned tables,** with types, the number of rows and the time, and only the first and last rows of long ones. Single calls do that as well if their output goes to a terminal. In files and pipes, it's still tabs. (Kuba)
+- `init.sql` runs once at the start.
+
+### Later, without an order
 
 - On the M4: why sorting data that's already in order [got slower](benchmarks-m4.md#in-short), the groups that [weren't measured on 2026-12-30](benchmarks-m4.md#what-was-measured), and the [limits for joins and groups](research/20261228-joins-and-subqueries.md#limits-to-measure-on-the-m4) that come from Graviton5 or are guesses. Also the best size of the parts when sorting.
 
@@ -145,7 +106,7 @@ crates/compiler/       SQL → functions for the backend
   tests/                 random pipelines and kernels, compared with simple versions
 
 crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
-crates/postgres/       the protocol of PostgreSQL. No query uses it yet
+crates/postgres/       tables of PostgreSQL: the protocol, rows, conditions and groups. No query uses it yet
 crates/vortex/         Vortex files, as a format that only `crates/cli/src/main.rs` names
 
 crates/runtime/        everything around generated code: files, threads, memory

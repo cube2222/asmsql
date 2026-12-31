@@ -96,6 +96,33 @@ How many times as fast we are, as a geometric average over each query that both 
 | ClickBench, Q7 | 15 | 1 | 6 | 1.6 | 0.62x |
 | ClickBench, Q16 | 107 | 139 | 38 | 45.2 | 0.84x |
 
+### What has changed since
+
+**Why we were slower in some queries,** in ms on 32 cores, with `41163dcf`:
+
+| | DuckDB | DataFusion | ClickHouse | Ours | Why |
+|---|---|---|---|---|---|
+| ClickBench Q18 | 210 | 298 | 15 | 81 | All groups were made, although only 10 are needed. Now rows of others are [skipped](architecture/grouping-and-sorting.md), also for `GROUP BY day ORDER BY day DESC LIMIT 7` |
+| TPC-DS Q87 | 502 | 515 | 745 | 1,600 | The result of a grouping was grouped again, and both used the same hashes. Fixed |
+| TPC-DS Q76 | 503 | 431 | 303 | 554 | All threads took a lock for each batch, to look up a kernel. Fixed |
+| ClickBench Q5 and Q16 | 82, 107 | 119, 139 | 27, 38 | 40, 41 | From 16 cores on, more of them hardly help. No lock is in the way: writing rows to partitions just [takes longer](workdocs/many-cores-profile.md), probably because of the memory. Small pages aren't the reason: on this machine, 474 of 477 MB of a grouping are in pages of 2 MB already. Since `41163dcf`, groups take much less memory, which makes both 9% faster. What's left is in step 13 |
+| TPC-DS Q59 | 537 | 1,291 | 503 | 637 | If joins formed a cycle, a key was left out and only compared at the end. Fixed |
+| ClickBench Q40 | 96 | 106 | 31 | 39 | Only 4 row groups are read, and each of them by a single thread. That goes for all selective queries, so several threads share a row group now. On 8 cores, it takes half the time |
+
+**Slower than on 2026-12-28,** with `41163dcf` instead of `13832b0b`. What the versions in between showed on 8 cores, on 2026-12-30:
+
+| | On 32 cores | On 8 cores | Why |
+|---|---|---|---|
+| ClickBench Q32 | 65% longer | 5% | The small pieces of partitions in `41163dcf`. Fixed since. Whether that's all of it on 32 cores is open |
+| ClickBench Q5 and Q16 | 11, 14% | 4 to 6% | The same |
+| TPC-DS Q72 | 29% | 1 to 2% at scale factor 10, on one core | Not known. It's not another plan, and not how row groups are handed out |
+| TPC-DS Q11 | 16% | 1 to 2% at scale factor 10, on one core | Not known |
+| Join Order Benchmark | 7% | 4%, but not in CPU time | Since threads can share a row group (`6481787f`), those with nothing to do waited until the end of each step. That was about 1.4%, and is fixed. Starting the program takes 0.3 to 0.5 ms longer, because it has grown. For the rest, there's no single cause |
+
+**To measure the next time that the large machine runs:** Q72 and Q11 at scale factor 100, in turns with `13832b0b`, `76afffce`, `08f2ed4c`, `6481787f`, `e84cca5e`, `41163dcf` and `235fdd31`. These programs are in `local/experiments/large-machine/`, built for Graviton5. If one of them stands out, then `PERF=1 scripts/scaling.py` for that one and the one before.
+
+**What failed or was far too slow in the first run,** and has been fixed since: TPC-H Q21 took over 120 s and TPC-DS Q95 6.2, because joins copied a list with a number for each stored key, again for each batch of rows. Now it's 0.67 and 0.36 s, both faster than all others. TPC-H Q1 failed, and Q11 from scale factor 5 on, because decimals only had 64 bits. `scripts/growth.py` compares scale factor 1 and 5, and finds nothing else that fails or gets far too slow.
+
 ### With fewer cores
 
 ClickBench on the same machine, with only some of its cores. In brackets is how many times as fast that is as with the number before it, as a geometric average:

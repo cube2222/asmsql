@@ -139,7 +139,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 <a id="reading-from-postgresql"></a>
 ## Reading from PostgreSQL
 
-These are from the [design](postgresql.md). Queries can read whole tables and views with `ATTACH`. Passing on conditions, limits and groups is built, but no query uses that yet.
+These are from the [design](postgresql.md). Queries can read tables and views with `ATTACH`, and pass on conditions and limits. Passing on groups is built, but no query uses that yet.
 
 - **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
 - **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.

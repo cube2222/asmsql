@@ -62,7 +62,9 @@ impl Source for Database {
         Box::pin(async move {
             let names = names.into_iter().map(name).collect::<Result<Vec<Name>>>()?;
             let (snapshot, relations) = Snapshot::open(self.server.clone(), &names, self.connections).await?;
-            Ok(relations.into_iter().map(|relation| Arc::new(RemoteTable::new(snapshot.clone(), relation, zone)) as _).collect())
+            let mut tables: Vec<RemoteTable> = relations.into_iter().map(|relation| RemoteTable::new(snapshot.clone(), relation, zone)).collect();
+            RemoteTable::estimate(&snapshot, &mut tables).await;
+            Ok(tables.into_iter().map(|table| Arc::new(table) as _).collect())
         })
     }
 

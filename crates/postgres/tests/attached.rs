@@ -3,6 +3,8 @@
 mod common;
 
 use common::{Postgres, ask, open, value};
+use random::number;
+use extension::{Facts, SourceKind, Zone};
 use postgres::Postgres as Source;
 use runtime::{Cancel, Engine, Options};
 use std::{fs, sync::{LazyLock, Mutex, MutexGuard}, thread::available_parallelism};
@@ -82,14 +84,26 @@ impl Data {
 
     /// The same with files. A view and partitions are just orders there.
     fn in_files(&self, sql: &str) -> String {
-        let recent = "(SELECT * FROM {orders} WHERE day > '2024-06-01') AS r";
-        let sql = sql.replace("{recent} AS r", recent).replace("{recent}", recent).replace("{by_day}", "{orders}");
+        let recent = "(SELECT * FROM {orders} WHERE day > '2024-06-01')";
+        let sql = sql.replace("{recent} AS", &format!("{recent} AS")).replace("{recent}", &format!("{recent} AS r")).replace("{by_day}", "{orders}");
         sql.replace('{', &format!("'{}/", self.server.folder.display())).replace('}', ".parquet'")
     }
 
     /// The rows of a query, in any order.
     fn compare(&self, engine: &Engine, sql: &str) -> Rows {
-        let [found, expected] = [self.on_server(sql), self.in_files(sql)].map(|sql_there| {
+        self.compare_mixed(engine, sql, &[])
+    }
+
+    /// The same, but only those of its tables are on the server for which it says so.
+    fn compare_mixed(&self, engine: &Engine, sql: &str, places: &[bool]) -> Rows {
+        let mut mixed = sql.to_string();
+        // From the last one on, so that the others stay where they are.
+        for (at, _) in sql.match_indices('{').zip(places).filter(|(_, on_server)| !**on_server).map(|(found, _)| found).collect::<Vec<_>>().into_iter().rev() {
+            let end = at + sql[at..].find('}').unwrap() + 1;
+            let end = if sql[end..].starts_with(" AS ") { end + sql[end + 4..].find(' ').map_or(sql.len() - end, |len| len + 4) } else { end };
+            mixed.replace_range(at..end, &self.in_files(&sql[at..end]));
+        }
+        let [found, expected] = [self.on_server(&mixed), self.in_files(sql)].map(|sql_there| {
             let mut rows = rows(engine, &sql_there).unwrap_or_else(|error| panic!("{sql}: {error}"));
             rows.sort();
             rows
@@ -200,6 +214,14 @@ fn passwords_stay_hidden() {
         "postgres://anna:hunter2@127.0.0.1:many/x".into(),
         "postgres://anna:hunter2@[::1/x".into(),
         "postgres://anna:hunter2@127.0.0.1:1/x?connect_timeout=soon".into(),
+        "postgres://anna:hunter2@127.0.0.1:0/x".into(),
+        "postgres://anna:hunter2@127.0.0.1:99999/x".into(),
+        "postgres://:hunter2@127.0.0.1:1/x".into(),
+        "postgres://anna:hunter2@127.0.0.1:1,127.0.0.1:2/x?port=3,4,5".into(),
+        "postgres://anna@127.0.0.1:1/x?sslpassword=hunter2".into(),
+        "postgres://anna@127.0.0.1:1/x?password=1&hunter2=3".into(),
+        "postgres://anna@127.0.0.1:1/x?password=hunter2%".into(),
+        "postgres://anna@127.0.0.1:1/x?password=1&password=hunter2".into(),
         "postgres:/anna:hunter2@127.0.0.1/x".into(),
         "mysql://anna:hunter2@127.0.0.1/x".into(),
         "anna:hunter2@127.0.0.1/x".into(),
@@ -210,7 +232,7 @@ fn passwords_stay_hidden() {
     for sql in ["SELECT * FROM pg.public.missing", "SELECT * FROM pg.public.orders", "SELECT missing FROM pg.public.orders", "SELECT * FROM pg", "SELECT FROM WHERE"] {
         errors.push((sql.into(), engine.query(&format!("ATTACH '{right}' AS pg; {sql}")).err()));
     }
-    for options in ["SPEED 5", "CONNECTIONS 0", "READ_ONLY false", "TYPE mysql", "5"] {
+    for options in ["SPEED 5", "CONNECTIONS 0", "READ_ONLY false", "TYPE mysql", "5", "PASSWORD 'hunter2'", "CONNECTIONS 'hunter2'"] {
         errors.push((options.into(), engine.query(&format!("ATTACH '{right}' AS pg ({options}); SELECT 5")).err()));
     }
     for (what, error) in errors {
@@ -224,4 +246,189 @@ fn passwords_stay_hidden() {
         let shown = format!("{:?}", rows(&engine, &format!("ATTACH '{right}' AS pg; {sql}")).unwrap());
         assert!(!shown.contains("hunter"), "{shown}");
     }
+}
+
+/// About how many rows there are, also in a view.
+#[test]
+fn estimates() {
+    let Some(data) = &*DATA else { return };
+    let _turn = data.turn();
+    let names = ["orders", "customers", "nothing", "recent", "by_day"].map(|name| vec!["public".to_string(), name.to_string()]);
+    let source = Source.attach(&data.server.url("trusted"), &[]).unwrap();
+    let facts: Vec<Facts> = data.runtime.block_on(async {
+        let tables = source.clone().open(names.into(), Zone::utc()).await.unwrap();
+        let facts = tables.iter().map(|table| table.schema().facts).collect();
+        drop(tables);
+        source.finish().await;
+        facts
+    });
+    for (facts, [least, most]) in facts.iter().zip([[ORDERS; 2], [2000; 2], [0, 0], [100_000, 200_000], [ORDERS; 2]]) {
+        assert!((least..=most).contains(&facts.estimated_rows.0) && facts.most_rows >= least, "{} of {}", facts.estimated_rows.0, facts.most_rows);
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, most: usize) -> usize {
+        (random::next(&mut self.0) % most as u64) as usize
+    }
+
+    fn one_of<T: Copy>(&mut self, all: &[T]) -> T {
+        all[self.below(all.len())]
+    }
+}
+
+/// The columns of orders, with constants that some, all or none of their values are close to.
+const COLUMNS: [(&str, &[&str]); 12] = [
+    ("id", &["5", "77777", "299990", "300000", "3000000000", "150000.5", "-1"]),
+    ("customer", &["0", "7", "1999", "2002", "1000", "5000000000"]),
+    ("status", &["'open'", "'paid'", "''", "'zzz'", "'Open'", "'p'"]),
+    ("price_as_float", &["0", "9.99", "500.5", "999.99", "1e300"]),
+    ("price", &["0", "999.99", "500.005", "1000", "12.3"]),
+    ("placed", &["TIMESTAMP '2024-01-01 00:01:37'", "TIMESTAMP '2024-02-01'", "TIMESTAMP 'infinity'", "TIMESTAMP '1900-01-01'", "DATE '2024-11-30'"]),
+    ("day", &["DATE '2024-03-01'", "DATE '2024-01-01'", "DATE '2024-11-29'", "DATE '-infinity'", "TIMESTAMP '2024-05-05 12:00'"]),
+    ("ratio", &["0", "62.5", "124.875", "0.3", "-1"]),
+    ("note", &["'order 1 x'", "'order 12'", "'order 299999'", "'P'", "'order'"]),
+    ("large", &["0", "12345678901", "1000000000000000", "3703703670300000.000", "98765431208.5"]),
+    ("small", &["0", "199", "100", "100000", "-5"]),
+    ("number", &["1000000007", "7", "4500000", "9000000", "1"]),
+];
+
+const PATTERNS: [&str; 6] = ["order 12%", "%x x", "order 7_", "%", "o%99 x%", "O%"];
+
+fn condition(random: &mut Random, depth: usize) -> String {
+    match random.below(if depth == 0 { 7 } else { 10 }) {
+        0 => format!("o.{} IS {}NULL", random.one_of(&COLUMNS).0, random.one_of(&["", "NOT "])),
+        1 => {
+            let (column, values) = random.one_of(&COLUMNS);
+            let list: Vec<&str> = (0..1 + random.below(4)).map(|_| random.one_of(values)).collect();
+            format!("o.{column} {}IN ({})", random.one_of(&["", "", "NOT "]), list.join(", "))
+        }
+        2 => {
+            let (column, values) = random.one_of(&COLUMNS);
+            format!("o.{column} BETWEEN {} AND {}", random.one_of(values), random.one_of(values))
+        }
+        3 => format!("o.{} {}LIKE '{}'", random.one_of(&["note", "note", "status"]), random.one_of(&["", "", "NOT "]), random.one_of(&PATTERNS)),
+        4..7 => {
+            let (column, values) = random.one_of(&COLUMNS);
+            format!("o.{column} {} {}", random.one_of(&["=", "<>", "<", "<=", ">", ">="]), random.one_of(values))
+        }
+        7 => format!("NOT ({})", condition(random, depth - 1)),
+        8 => format!("({} OR {})", condition(random, depth - 1), condition(random, depth - 1)),
+        _ => format!("{} AND {}", condition(random, depth - 1), condition(random, depth - 1)),
+    }
+}
+
+/// Totals that don't depend on the order of the rows.
+fn totals(random: &mut Random) -> String {
+    let totals: Vec<String> = (0..1 + random.below(3)).map(|_| {
+        let column = random.one_of(&COLUMNS).0;
+        match random.below(6) {
+            0 => "count(*)".into(),
+            1 => format!("count(o.{column})"),
+            2 => format!("min(o.{column})"),
+            3 => format!("max(o.{column})"),
+            4 => format!("count(DISTINCT o.{column})"),
+            _ => format!("sum(o.{})", random.one_of(&["id", "price", "large", "ratio", "small", "number"])),
+        }
+    }).collect();
+    totals.join(", ")
+}
+
+fn query(random: &mut Random) -> String {
+    let (orders, filter, totals) = (random.one_of(&["{orders}", "{orders}", "{by_day}", "{recent}"]), condition(random, 2), totals(random));
+    let about_customers = random.one_of(&["c.country = 'PL'", "c.id < 40", "c.since > DATE '2022-08-01'", "c.name LIKE '%77%'", "c.country IS NULL", "true"]);
+    let key = random.one_of(&["status", "day", "small", "customer", "urgent"]);
+    match random.below(9) {
+        0 | 1 => format!("SELECT {totals} FROM {orders} AS o WHERE {filter}"),
+        2 => format!("SELECT o.{key}, {totals} FROM {orders} AS o WHERE {filter} GROUP BY o.{key}"),
+        3 => format!("SELECT {totals}, count(c.name) FROM {orders} AS o JOIN {{customers}} AS c ON o.customer = c.id WHERE {filter} AND {about_customers}"),
+        4 => format!("SELECT c.country, {totals} FROM {{customers}} AS c LEFT JOIN {orders} AS o ON o.customer = c.id AND {filter} WHERE {about_customers} GROUP BY c.country"),
+        5 => format!("SELECT {totals} FROM {orders} AS o WHERE o.customer {}IN (SELECT c.id FROM {{customers}} AS c WHERE {about_customers}) AND {filter}", random.one_of(&["", "", "NOT "])),
+        6 => format!("SELECT {totals} FROM {orders} AS o JOIN {{orders}} AS p ON o.number = p.id WHERE {filter} AND p.small < {}", random.one_of(&[1, 20, 200])),
+        7 => format!("SELECT o.id, o.note, o.large, o.placed FROM {orders} AS o WHERE {filter} ORDER BY o.{}, o.id LIMIT {}", random.one_of(&COLUMNS).0, random.one_of(&[1, 10, 3000])),
+        _ => format!("SELECT count(*), count(DISTINCT id) FROM (SELECT o.id FROM {orders} AS o WHERE {filter} LIMIT {}) AS s", random.one_of(&[1, 10, 3000, 200000])),
+    }
+}
+
+#[test]
+fn random_queries() {
+    let Some(data) = &*DATA else { return };
+    let _turn = data.turn();
+    let (mut random, mut found) = (Random(1), 0);
+    let engines = [1, 4].map(|threads| data.engine(threads));
+    for _ in 0..number("QUERIES", 150) {
+        let (sql, engine) = (query(&mut random), random.one_of(&[0, 1]));
+        // Each table is on the server, or some of them are files.
+        let places: Vec<bool> = sql.matches('{').map(|_| random.below(4) > 0).collect();
+        found += data.compare_mixed(&engines[engine], &sql, &places).iter().any(|row| row.iter().any(|value| value.as_ref().is_some_and(|value| value != "0"))) as usize;
+    }
+    assert!(found > 50, "most queries should find something: {found}");
+}
+
+/// What the server gets, as it writes it down itself.
+#[test]
+fn asks_for_little() {
+    let Some(server) = Postgres::start("ssl = off\nlog_statement = 'all'", |_| {}) else { return };
+    let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
+    data.ask("CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text COLLATE \"en-US-x-icu\", filler text)");
+    data.ask("INSERT INTO t SELECT n, n % 1000, n % 7, 'text ' || n, repeat('x', 100) FROM generate_series(1, 400000) AS s(n); CREATE INDEX ON t (a); CREATE INDEX ON t (c); VACUUM ANALYZE t; CREATE VIEW v AS SELECT id, b FROM t WHERE b < 5");
+    let (engine, seen) = (data.engine(4), Mutex::new(0));
+    // Everything that it was asked about these tables, apart from the catalog.
+    let asked = |sql: &str| -> (Rows, Vec<String>) {
+        let log = data.server.log();
+        *seen.lock().unwrap() = log.len();
+        let rows = rows(&engine, &format!("ATTACH '{}' AS pg; {sql}", data.server.url("trusted"))).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let log = data.server.log()[*seen.lock().unwrap()..].to_string();
+        let asked = log.lines().filter_map(|line| Some(line.split_once("execute <unnamed>: ")?.1)).filter(|sql| sql.contains("\"public\".")).map(String::from).collect();
+        (rows, asked)
+    };
+    let one = |number: i64| vec![vec![Some(number.to_string())]];
+
+    // A single row, by its key. Nobody has to ask whether there's an index for that.
+    let (rows, sql) = asked("SELECT a FROM pg.t WHERE id = 77777");
+    assert_eq!((rows, &sql[..]), (one(777), &["SELECT \"id\", \"a\" FROM \"public\".\"t\" WHERE \"id\" = $1".to_string()][..]));
+    // Another index, where the server says that it uses it.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a = 5");
+    assert_eq!(rows, one(400));
+    assert!(sql.len() == 2 && sql[0].starts_with("EXPLAIN SELECT") && !sql[1].contains("ctid") && sql[1].contains("\"a\" = $1"), "{sql:?}");
+    // The order of this index is another one than ours, but it can still find a single text.
+    let (rows, sql) = asked("SELECT a FROM pg.t WHERE c = 'text 5005'");
+    assert_eq!(rows, one(5));
+    assert!(sql.len() == 2 && sql[1] == "SELECT \"c\", \"a\" FROM \"public\".\"t\" WHERE \"c\" = $1" || sql[1] == "SELECT \"a\", \"c\" FROM \"public\".\"t\" WHERE \"c\" = $1", "{sql:?}");
+    // And where it isn't worth it.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a > 100");
+    assert_eq!(rows, one(400 * 899));
+    assert!(sql[0].starts_with("EXPLAIN") && sql.len() > 3 && sql[1..].iter().all(|sql| sql.contains("ctid") && sql.contains("\"a\" > $1")), "{sql:?}");
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE b = 3 AND c LIKE 'text 1%'");
+    assert_eq!(rows.len(), 1);
+    assert!(sql[1..].iter().all(|sql| sql.starts_with("SELECT \"b\", \"c\" FROM") && sql.contains("ctid") && sql.contains("\"b\" = $1") && sql.contains("\"c\" COLLATE \"C\" >= $2")), "{sql:?}");
+    // Without an index, there's nothing to ask.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE b = 3");
+    assert_eq!(rows.len(), 1);
+    assert!(sql.iter().all(|sql| sql.starts_with("SELECT \"b\" FROM") && sql.contains("ctid")), "{sql:?}");
+    // Only the first rows, from a single connection.
+    let (rows, sql) = asked("SELECT c FROM pg.t LIMIT 10");
+    assert_eq!(rows.len(), 10);
+    assert_eq!(sql, ["SELECT \"c\" FROM \"public\".\"t\" LIMIT 10"]);
+    // Somebody who finds enough stops.
+    let (rows, sql) = asked("SELECT count(*) FROM (SELECT c FROM pg.t WHERE b = 3 LIMIT 10) AS s");
+    assert_eq!(rows, one(10));
+    assert!(sql.len() < 9, "{sql:?}");
+    // Nothing can match.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a > 3000000000");
+    assert_eq!((rows, sql), (one(0), vec![]));
+    // The keys of a join.
+    let (rows, sql) = asked("SELECT sum(t.a) FROM (VALUES (5), (50), (500)) AS k(id) JOIN pg.t AS t ON t.id = k.id");
+    assert_eq!(rows, one(555));
+    assert!(sql.last().unwrap().contains("\"id\" = ANY ($1)") && !sql.last().unwrap().contains("ctid"), "{sql:?}");
+    // A view.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.v WHERE id <= 70");
+    assert_eq!(rows, one(50));
+    assert!(sql.last().unwrap().contains("FROM \"public\".\"v\" WHERE \"id\" <= $1"), "{sql:?}");
+    // Every page is read once.
+    let (rows, sql) = asked("SELECT count(DISTINCT id) FROM pg.t");
+    assert_eq!(rows, one(400_000));
+    assert!(sql.len() > 4 && sql.iter().all(|sql| sql.contains("ctid >=")), "{sql:?}");
 }

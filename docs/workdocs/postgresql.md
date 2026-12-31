@@ -103,9 +103,11 @@ They come from the [hints](extensions.md) of a scan, and the engine looks at eve
 
 1. **Small tables,** up to 1,000 pages: one query with all conditions.
 2. **Without a condition that's passed on:** ranges of pages.
-3. **Otherwise, ask `EXPLAIN`.** That takes one round trip, for all tables together. If PostgreSQL would use an index and expects at most 5% of the rows, it's one query, and otherwise ranges with the conditions.
+3. **Otherwise, ask `EXPLAIN`.** If PostgreSQL would use an index and expects at most 5% of the rows, it's one query, and otherwise ranges with the conditions.
 
-In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server. (`Snapshot::explain` and `Expected` in `scan.rs`. The engine doesn't call it yet.)
+In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server. (`RemoteTable::prepare`)
+
+**Each table asks on its own,** right before it's read, because only then are the keys of other tables known. That's a round trip for each, but only if the answer isn't clear: the table has more than 1,000 pages, a condition is about a column of an index, and it's not just a few values of a unique key. Reading such a table takes much longer than a round trip.
 
 **Views, foreign tables and servers before version 14** have no ranges of pages, so it's always one query. Partitioned tables are read partition by partition.
 
@@ -234,8 +236,8 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: `ATTACH` (`source.rs`), and tables and views for the engine (`table.rs`). 53 queries return the same as over Parquet files, alone, joined with each other and twice in the same one. At Ctrl-C, the server has stopped after a few milliseconds.
    - Left out: each statement connects again. With several of them and a server far away, keeping the connection would save two or three round trips for each.
 3. **Conditions and `LIMIT`,** with `EXPLAIN`.
-   - Done: SQL out of the hints, and the server's own estimates. For each type, random conditions return at least what ours do.
-   - Left: `prepare` in the interface has to call it. Then the random queries run over tables in PostgreSQL as well, and have to return the same as over files.
+   - Done: SQL out of the hints, and the server's own estimates. For each type, random conditions return at least what ours do. Random queries return the same as over files, with each table here or there.
+   - Also done: samples for the order of joins, with `TABLESAMPLE SYSTEM`, and an estimate for views, with one `EXPLAIN` for all of them when they are opened.
 4. **[Groups and totals](#groups-and-totals)** for each range of pages, which includes `count(*)`.
    - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
    - Left: the planner.

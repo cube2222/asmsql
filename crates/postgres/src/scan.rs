@@ -18,7 +18,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, time::timeout};
+use tokio::{runtime::Handle, sync::oneshot, time::timeout};
 
 /// Only reading, and always the same data.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
@@ -53,6 +53,9 @@ const ROWS_FOR_JUDGING: f64 = 100_000.0;
 
 /// The largest part of the rows for which an index is used.
 const MOST_BY_INDEX: f64 = 0.05;
+
+/// If no more than this is enough, a single query is faster than several connections.
+const FEW_ROWS: usize = 100_000;
 
 /// How long to wait for a server that has to stop. What's on its way still has to be read. This only happens next to something else, and whoever waits for it at the end can have a limit of their own.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -117,17 +120,27 @@ impl Snapshot {
         self.is_utf8
     }
 
-    /// What the server expects of some plans that have a filter. For all of them, that's one round trip.
-    pub async fn explain(&self, plans: &[&Plan]) -> Result<Vec<Expected>> {
-        let idle = self.idle.lock().unwrap().pop();
-        let mut open = idle.ok_or(Error::Table("all connections are busy, so the server can't be asked".into()))?;
-        let everything = Range { first: 0, end: None, is_all: true, as_rows: false };
-        let sql: Vec<String> = plans.iter().map(|plan| format!("EXPLAIN {}", plan.sql(everything))).collect();
+    /// What the server expects of some plans. For all of them, that's one round trip. If other scans have all connections right now, nobody waits for that, and there's nothing.
+    ///
+    /// Whoever drops this doesn't stop it, because others need the connection.
+    pub async fn explain(self: &Arc<Self>, plans: &[&Plan]) -> Result<Vec<Expected>> {
+        let Some(mut open) = self.idle.lock().unwrap().pop() else { return Ok(vec![]) };
+        let sql: Vec<String> = plans.iter().map(|plan| format!("EXPLAIN {}", plan.sql(Range::ALL))).collect();
         let parameters: Vec<_> = plans.iter().map(|plan| plan.filter.parameters()).collect();
         let queries: Vec<Query> = sql.iter().zip(&parameters).map(|(sql, parameters)| Query { parameters, ..Query::new(sql).as_text() }).collect();
+        // After an error, a transaction can only end, and it's the one that all others need.
         open.connection.send(&queries)?;
-        let results = open.connection.tables(16 << 20).await?;
-        self.idle.lock().unwrap().push(open);
+        open.connection.send(&[Query::new(GO_BACK)])?;
+        let (snapshot, (sender, answer)) = (self.clone(), oneshot::channel());
+        self.server.start(&self.runtime, async move {
+            let results = open.connection.tables(16 << 20).await;
+            let is_back = open.connection.tables(1 << 20).await.is_ok();
+            if is_back {
+                snapshot.idle.lock().unwrap().push(open);
+            }
+            _ = sender.send(results);
+        });
+        let results = answer.await.map_err(|_| Error::Broken("nobody has read its plan for a query".into()))??;
         results.iter().map(|result| {
             let lines: Vec<String> = result.rows.iter().filter_map(|row| Some(String::from_utf8_lossy(row.first()?.as_ref()?).into_owned())).collect();
             Expected::new(&lines).ok_or(Error::Broken("its plan for a query has another form".into()))
@@ -192,6 +205,8 @@ pub struct Plan {
     pub filter: Filter,
     /// If any rows do, how many are enough. Each range returns at most as many.
     enough: Option<usize>,
+    /// Only the rows of so many percent of the pages, from everywhere in the table.
+    sample: Option<f64>,
     /// What comes back, in that order.
     pub shape: Shape,
     /// For each column that somebody wants: its place in there, and what else has to be known.
@@ -268,10 +283,11 @@ impl Plan {
             keys: keys.join(", "),
         });
         // The server chooses between an index and all pages, and in a small table, neither takes long.
-        let pages = relation.pages.filter(|pages| filter.is_empty() || pages.all > PAGES_PER_CONNECTION);
+        let is_short = enough.is_some_and(|enough| enough <= FEW_ROWS);
+        let pages = relation.pages.filter(|pages| !is_short && (filter.is_empty() || pages.all > PAGES_PER_CONNECTION));
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
         let table = format!("{}.{}", quoted(&relation.schema), quoted(&relation.name));
-        Plan { list, table, groups, filter, enough, shape, columns: columns.collect(), pages, rows_per_page }
+        Plan { list, table, groups, filter, enough, sample: None, shape, columns: columns.collect(), pages, rows_per_page }
     }
 
     fn sql(&self, range: Range) -> String {
@@ -289,7 +305,26 @@ impl Plan {
             Some(Groups { keys, .. }) if !keys.is_empty() => (&self.list, format!(" GROUP BY {keys}")),
             _ => (&self.list, String::new()),
         };
-        format!("SELECT {list} FROM {}{filter}{groups}{limit}", self.table)
+        // With the same number, it's the same pages every time.
+        let sample = self.sample.map_or(String::new(), |percent| format!(" TABLESAMPLE SYSTEM ({percent}) REPEATABLE (1)"));
+        format!("SELECT {list} FROM {}{sample}{filter}{groups}{limit}", self.table)
+    }
+
+    /// What the server is asked for, without the pages of each range. Constants aren't in there.
+    pub fn description(&self) -> String {
+        self.sql(Range::ALL)
+    }
+
+    /// Whether it's read in ranges of pages, and not with a single query.
+    pub fn has_ranges(&self) -> bool {
+        self.pages.is_some()
+    }
+
+    /// Reads only about so many pages, from everywhere in the table. There's no filter then, because whoever wants that finds out how many rows pass it.
+    pub fn sample(relation: &Relation, wanted: &[(usize, Reading)], pages: u64) -> Option<Plan> {
+        let all = relation.pages?.all.max(1);
+        let sample = Some((100.0 * pages as f64 / all as f64).min(100.0));
+        Some(Plan { sample, pages: None, ..Plan::new(relation, wanted, Filter::default(), None) })
     }
 
     /// Reads a column with decimals [as large ones](Reading::into_large). For sums, that's the only way in which all of them fit.
@@ -364,6 +399,10 @@ struct Range {
     is_all: bool,
     /// Whether each row should come as a group of its own.
     as_rows: bool,
+}
+
+impl Range {
+    const ALL: Range = Range { first: 0, end: None, is_all: true, as_rows: false };
 }
 
 /// Decides which range comes next.

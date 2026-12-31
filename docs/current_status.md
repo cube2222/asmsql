@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-31, with 1,333 tests, after the engine skips row groups for all formats, and Vortex files can be read. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-31, with 1,337 tests, after all formats have the same kind of table. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -156,6 +156,7 @@ crates/runtime/        everything around generated code: files, threads, memory
   src/lines/             reading JSON and CSV files
   src/s3/                files on S3
   src/groups.rs, joins/, sort/, recursion.rs, rows.rs, totals.rs   running each kind of query
+  src/file_table.rs      tables made of files, for all formats. `skipping.rs` says which pieces are needed, and `file_columns.rs` has the columns from their names
   src/limit.rs           the memory limit of a query
   tests/queries/         whole queries against DuckDB. `by_hand/` is the suite on realistic data, as plain `.sql` files
   tests/broken/          broken Parquet files

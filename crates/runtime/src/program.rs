@@ -406,13 +406,11 @@ impl<'a> Execution<'a> {
 impl Table {
     /// What the planner has to know about a table of a statement.
     pub(crate) fn source(&self, name: String) -> Source {
-        let is_slow = self.is_remote() || matches!(self, Table::Lines(_));
-        let source = Source { name, is_slow, ..Source::default() };
+        let source = Source { name, is_slow: self.is_remote(), ..Source::default() };
         match self {
             Table::Memory(table) => Source { row: table.only_row(), ..source },
-            Table::Parquet(table) => Source { is_repeatable: table.is_repeatable(), has_large_decimals: true, ..source },
-            Table::Lines(table) => Source { is_repeatable: table.is_repeatable(), ..source },
-            Table::Growing(table) => table.first().source(source.name),
+            Table::Files(table) => Source { is_slow: source.is_slow || table.contents.is_text(), is_repeatable: table.is_repeatable(), has_large_decimals: table.contents.has_large_decimals(), ..source },
+            Table::Growing(table) => table.first.source(source.name),
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }
     }
@@ -420,8 +418,7 @@ impl Table {
     /// The [versions](crate::Storage::version) of its files.
     fn versions(&self) -> Vec<Vec<u8>> {
         match self {
-            Table::Parquet(table) => table.files().map(|file| file.version()).collect(),
-            Table::Lines(table) => table.files().map(|file| file.version()).collect(),
+            Table::Files(table) => table.files().iter().map(|file| file.version()).collect(),
             _ => vec![],
         }
     }

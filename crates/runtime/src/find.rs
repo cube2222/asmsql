@@ -11,7 +11,8 @@ use crate::{
     decompress::START,
     file_columns::{self, Folders},
     growing::GrowingTable,
-    formats::{TableFiles, TableOpener},
+    file_table::{FileTable, NewFiles},
+    formats::TableOpener,
     lines::FIRST_FILES,
     s3::search::Search,
     web::files::is_url,
@@ -294,7 +295,7 @@ impl Files {
             return Err(self.unknown());
         }
         let names: Vec<String> = files.iter().map(File::name).collect();
-        if let Some(first) = state.first.iter().find(|first| first.table.names_of_files() == names) {
+        if let Some(first) = state.first.iter().find(|first| first.table.as_files().names_of_files() == names) {
             return Ok(first.table.clone());
         }
         // If a filter is about folders, the search may start again with only some of them.
@@ -321,8 +322,8 @@ impl Files {
 
     async fn open_first(&self, engine: &Engine, files: Vec<File>, folders: Folders) -> Result<First> {
         let (files, in_memory) = self.open(engine, files).await?;
-        let table = self.format.clone().table(TableFiles { files: files.clone(), in_memory, folders: Some(folders), like: None }).await?;
-        Ok(First { table: Arc::new(table), files, in_memory })
+        let table = FileTable::open(&self.format, NewFiles { files: files.clone(), in_memory, folders: Some(folders) }, None).await?;
+        Ok(First { table: Arc::new(table.into()), files, in_memory })
     }
 
     /// All files that a statement wants, as a table. If folders have other types than when the filters were planned, `filters` plans them again.
@@ -357,7 +358,7 @@ impl Files {
             files.sort_by_cached_key(|file| file.file.name());
             let folders = self.folders(&files.iter().map(|file| file.file.name()).collect::<Vec<_>>());
             let in_memory = engine.memory_for_files() - opening.left();
-            return Ok(Arc::new(self.format.clone().table(TableFiles { files, in_memory, folders: Some(folders), like: None }).await?));
+            return Ok(Arc::new(FileTable::open(&self.format, NewFiles { files, in_memory, folders: Some(folders) }, None).await?.into()));
         }
         while state.more().await?.is_some() {}
         if state.files.is_empty() {
@@ -379,7 +380,8 @@ impl Files {
         }
         let (mut known, mut in_memory, mut like) = (HashMap::new(), 0, None);
         if let Some(first) = &state.first {
-            if first.table.folders() == folders && first.table.names_of_files().iter().eq(files.iter().map(File::name).collect::<Vec<_>>().iter()) {
+            let table = first.table.as_files();
+            if table.folders() == folders && table.names_of_files().iter().eq(files.iter().map(File::name).collect::<Vec<_>>().iter()) {
                 return Ok(first.table.clone());
             }
             known = first.files.iter().map(|file| (file.file.name(), file)).collect();
@@ -391,7 +393,8 @@ impl Files {
         let (others, of_others) = self.open(engine, others).await?;
         let mut others = others.into_iter();
         let files = files.iter().map(|file| known.get(&file.name()).map_or_else(|| others.next().expect("the others were opened"), |known| (*known).clone())).collect();
-        Ok(Arc::new(self.format.clone().table(TableFiles { files, in_memory: in_memory + of_others, folders: Some(folders), like }).await?))
+        let like = like.as_deref().map(Table::as_files);
+        Ok(Arc::new(FileTable::open(&self.format, NewFiles { files, in_memory: in_memory + of_others, folders: Some(folders) }, like).await?.into()))
     }
 
     /// Finds out which files a statement needs, given the ones that were found first. On S3, folders without any of them aren't listed. Can only be called once, and then, the files are only for
@@ -494,7 +497,7 @@ impl Engine {
 
     /// What a statement needs of one of its tables. If there's a mistake in the statement, that's everything, and it comes up again later.
     fn wanted(&self, statement: &Statement, tables: &[Arc<Table>], number: usize) -> Wanted {
-        let folders = tables[number].folders();
+        let folders = tables[number].as_files().folders();
         let first = tables[number].schema().from_names().start;
         let is_about_files = statement.mentions(&[folders.file_name()]) || statement.mentions(&folders.names().collect::<Vec<_>>());
         let uses = if is_about_files { self.filters_with(statement, tables, number, &folders) } else { vec![vec![]] };
@@ -505,7 +508,7 @@ impl Engine {
     fn filters_with(&self, statement: &Statement, tables: &[Arc<Table>], number: usize, folders: &Folders) -> Vec<Vec<Expr>> {
         // The other files can have anything in them.
         let schema = |(other, table): (usize, &Arc<Table>)| {
-            let schema = if other == number && *folders != table.folders() { table.with_folders(folders).schema() } else { table.schema() };
+            let schema = if other == number && *folders != table.as_files().folders() { table.as_files().with_folders(folders.clone()).schema() } else { table.schema() };
             Schema { facts: Facts::unknown(schema.facts.columns.iter().map(|column| column.ty)), ..schema }
         };
         let schemas: Vec<Schema> = tables.iter().enumerate().map(schema).collect();
@@ -570,7 +573,7 @@ impl Engine {
                 opened.tables.remove(name);
                 let first = files.first(self, Some(&wanted), !ends_early).await?;
                 // Then a column of the files has that name, but only without those that the filter leaves out.
-                if had_name && first.schema().hidden.is_empty() || files.are_by_name() && !statement.only_uses(&first.certain_names()) {
+                if had_name && first.schema().hidden.is_empty() || files.are_by_name() && !statement.only_uses(&first.as_files().certain_names()) {
                     return Ok(None);
                 }
                 Ok(Some(GrowingTable::new(files.clone(), first, wanted).await))

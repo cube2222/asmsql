@@ -16,14 +16,16 @@
 //! Then all files are opened first, as if this didn't exist.
 
 use crate::{
-    ColumnBuffers, Engine, Error, LineTable, ParquetTable, Result, Table,
+    ColumnBuffers, Engine, Error, Result, Table,
     batch::TextKernels,
+    converted::{ADVICE, Casts},
     file_columns::Folders,
+    file_table::{Contents, FileTable},
     find::{File, Files, Wanted},
     limit::{QueryMemory, ReadMemory},
-    lines::{self, Failure, LineFile, OwnOr, Streams},
+    lines::{self, Failure, LineFile, LineTable, Streams},
     opening::Opening,
-    parquet::{self, ADVICE, Casts, DIFFERENT, ParquetFile, Reading, Skipping, parts::Sharing},
+    parquet::{self, DIFFERENT, ParquetFile, Reading, Skipping, parts::Sharing},
     schedule::{self, Budget, Fetched, Helpers, Stop},
     sink::Sink,
 };
@@ -78,10 +80,11 @@ const UNIT: usize = 1024;
 impl GrowingTable {
     pub async fn new(files: Arc<Files>, first: Arc<Table>, wanted: Wanted) -> GrowingTable {
         // While folders were searched for, there may have been others.
-        let folders = if wanted.is_all() { first.folders() } else { wanted.folders().clone() };
-        let first = if folders == first.folders() { first } else { Arc::new(first.with_folders(&folders)) };
+        let of_first = first.as_files();
+        let folders = if wanted.is_all() { of_first.folders() } else { wanted.folders().clone() };
+        let first = if folders == of_first.folders() { first } else { Arc::new(of_first.with_folders(folders.clone()).into()) };
         let state = files.state.lock().await;
-        let rows = usual_rows(&first, state.files.len().max(1));
+        let rows = usual_rows(first.as_files(), state.files.len().max(1));
         let rows = if state.has_all() { rows } else { rows * UNKNOWN_FILES as u128 };
         drop(state);
         let columns = first.facts().columns.iter().map(|column| Column::any(column.ty, true)).collect();
@@ -93,8 +96,8 @@ impl GrowingTable {
         self.files.are_by_name()
     }
 
-    pub fn first(&self) -> &Table {
-        &self.first
+    pub fn first(&self) -> &FileTable {
+        self.first.as_files()
     }
 
     pub fn facts(&self) -> Facts {
@@ -114,26 +117,23 @@ impl GrowingTable {
             return false;
         }
         let Ok(Pipelines { scan, .. }) = Pipelines::new(&part.plan, hashing) else { return false };
-        let numbers_rows = |numbers_rows: &dyn Fn(usize) -> bool| scan.columns.iter().any(|column| numbers_rows(column.number));
-        match &*self.first {
-            Table::Lines(table) => !numbers_rows(&|column| table.numbers_rows(column)),
-            Table::Parquet(table) => {
-                // Footers often answer it without reading anything else, or say what to read first.
-                let needs_footers = part.plan.over_extremes(&|_| true).is_some() || scan.best_first.is_some();
-                // Small files are read as a whole when they are opened. For others, that doesn't take long compared to reading them, and it's better to know what's in all of their footers.
-                !numbers_rows(&|column| table.numbers_rows(column)) && !needs_footers && !scan.finds_places && (scan.can_end_early || table.in_memory() > 0)
-            }
-            _ => false,
+        let first = self.first();
+        if scan.columns.iter().any(|column| first.numbers_rows(column.number)) {
+            return false;
         }
+        // Nobody knows where rows are before they are read.
+        if first.known().is_none() {
+            return true;
+        }
+        // What's known about the pieces often answers it without reading anything else, or says what to read first.
+        let needs_all = part.plan.over_extremes(&|_| true).is_some() || scan.best_first.is_some() || scan.finds_places;
+        // Small files are read as a whole when they are opened. For others, that doesn't take long compared to reading them, and it's better to know what's in all of their footers.
+        !needs_all && (scan.can_end_early || first.in_memory > 0)
     }
 
     /// Whether a scan of these columns needs one that comes from a folder.
     fn needs_folders(&self, reads: &BTreeSet<usize>) -> bool {
-        reads.iter().any(|column| match &*self.first {
-            Table::Lines(table) => table.is_folder(*column),
-            Table::Parquet(table) => table.is_folder(*column),
-            _ => false,
-        })
+        reads.iter().any(|column| self.first().is_folder(*column))
     }
 
     /// An error if the folders of a file aren't like those of the first ones.
@@ -142,41 +142,46 @@ impl GrowingTable {
         if self.are_by_name() {
             return Err(Error::NeedsAllFiles);
         }
-        let first = self.first.names_of_files().swap_remove(0);
+        let first = self.first().files()[0].name();
         let ty = self.folders.type_of(name);
         Err(compiler::Error::Unsupported(format!("column `{name}`, {DIFFERENT}: it's {ty} in {first}, and {difference}. {ADVICE}")).into())
     }
 
     /// Makes a table of some files, of which a scan only needs these columns.
     fn chunk(&self, Opened { files, memory }: Opened, reads: &BTreeSet<usize>, engine: &Engine) -> Result<Chunk> {
-        match &*self.first {
-            Table::Lines(first) => Ok(Chunk::Lines(self.of_lines(first, files.into_iter().map(LineFile::from).collect()))),
-            Table::Parquet(first) => Ok(Chunk::Parquet(first.with_files(files.into_iter().map(ParquetFile::from).collect(), reads, engine.options.time_zone)?, memory)),
-            _ => unreachable!("these don't have files"),
-        }
+        let storages = files.iter().map(|file| file.file.clone()).collect();
+        let contents = match &self.first().contents {
+            Contents::Lines(first) => self.of_lines(first, files.into_iter().map(LineFile::from).collect()),
+            Contents::Parquet(first) => Contents::Parquet(first.with_files(files.into_iter().map(ParquetFile::from).collect(), reads, engine.options.time_zone)?),
+        };
+        Ok(Chunk { table: self.first().with_contents(contents, storages), memory })
     }
 
-    fn of_lines(&self, first: &LineTable, files: Vec<LineFile>) -> LineTable {
-        let table = first.with_files(files, None);
-        if self.are_by_name() { table.of_first_files() } else { table }
+    fn of_lines(&self, first: &LineTable, files: Vec<LineFile>) -> Contents {
+        let table = first.with_files(files);
+        Contents::Lines(if self.are_by_name() { table.of_first_files() } else { table })
     }
 
     /// The first files, if they are needed.
     fn first_chunk(&self) -> Option<Chunk> {
-        match &*self.first {
-            Table::Parquet(table) => self.wanted.has(&table.files().next()?.name()).then(|| Chunk::Parquet(table.clone(), vec![])),
-            Table::Lines(table) => {
-                let files: Vec<LineFile> = table.line_files().filter(|file| self.wanted.has(&file.name())).cloned().collect();
-                (!files.is_empty()).then(|| Chunk::Lines(self.of_lines(table, files)))
+        let first = self.first();
+        let is_wanted = |name: String| self.wanted.has(&name);
+        let table = match &first.contents {
+            // It's only one, because opening it says what the columns are.
+            Contents::Parquet(_) => is_wanted(first.files()[0].name()).then(|| first.clone())?,
+            Contents::Lines(table) => {
+                let files: Vec<LineFile> = table.line_files().iter().filter(|file| is_wanted(file.name())).cloned().collect();
+                let storages = files.iter().map(LineFile::storage).collect();
+                (!files.is_empty()).then(|| first.with_contents(self.of_lines(table, files), storages))?
             }
-            _ => unreachable!("these don't have files"),
-        }
+        };
+        Some(Chunk { table, memory: vec![] })
     }
 }
 
 /// About how many rows so many files have, if they are like these.
-fn usual_rows(first: &Table, files: usize) -> u128 {
-    first.facts().estimated_rows.0 as u128 * files as u128 / first.count_files() as u128
+fn usual_rows(first: &FileTable, files: usize) -> u128 {
+    first.facts().estimated_rows.0 as u128 * files as u128 / first.files().len() as u128
 }
 
 /// The next files of a table, with permits for those that are in memory.
@@ -186,9 +191,9 @@ struct Opened {
 }
 
 /// Some of the files.
-enum Chunk {
-    Lines(LineTable),
-    Parquet(ParquetTable, Vec<OwnedSemaphorePermit>),
+struct Chunk {
+    table: FileTable,
+    memory: Vec<OwnedSemaphorePermit>,
 }
 
 /// Finds and opens the files after the first ones.
@@ -229,7 +234,7 @@ impl Incoming<'_> {
         }
         loop {
             // Listing the files takes much less time than reading that many rows.
-            if state.has_all() && !self.can_end_early && usual_rows(&self.table.first, state.files.len()) > MANY_ROWS {
+            if state.has_all() && !self.can_end_early && usual_rows(self.table.first(), state.files.len()) > MANY_ROWS {
                 return Err(Error::NeedsAllFiles);
             }
             // Those that were found, also before the query started.
@@ -300,14 +305,17 @@ impl Incoming<'_> {
 
 /// A chunk while threads work on it.
 struct Running<'a> {
+    table: FileTable,
     of: RunningChunk<'a>,
+    /// What its files take while they are in memory.
+    _memory: Vec<OwnedSemaphorePermit>,
     /// How many morsels aren't done yet.
     left: AtomicUsize,
 }
 
 enum RunningChunk<'a> {
     Lines(lines::Scan<'a>),
-    Parquet(ParquetTable, Skipping, #[allow(dead_code)] Vec<OwnedSemaphorePermit>),
+    Parquet(Skipping),
 }
 
 /// A piece of the chunk with this number.
@@ -339,8 +347,8 @@ impl Engine {
 
         // How far to read ahead.
         let most = self.options.memory / 2;
-        let (budget, threads, pieces) = match &*table.first {
-            Table::Lines(first) => {
+        let (budget, threads, pieces) = match &table.first().contents {
+            Contents::Lines(first) => {
                 let (pieces, in_order) = first.pieces(scan.enough, self.options.threads);
                 let one = first.usual_bytes(pieces);
                 let budget = match scan.enough {
@@ -352,7 +360,7 @@ impl Engine {
                 let each = first.usual_memory(&scan.columns, pieces);
                 (budget, if in_order { 1 } else { self.options.threads.min((memory.left() / 2 / each.max(1)).max(1)) }, Some(pieces))
             }
-            _ => (Budget::new(if scan.can_end_early { most.min(self.options.threads << 20) } else { most }, most), self.options.threads, None),
+            Contents::Parquet(_) => (Budget::new(if scan.can_end_early { most.min(self.options.threads << 20) } else { most }, most), self.options.threads, None),
         };
         // Whoever makes the morsels waits if nobody needs them yet.
         let (to_fetch, mut morsels) = mpsc::channel(if scan.can_end_early { 1 } else { 1 << 10 });
@@ -363,21 +371,24 @@ impl Engine {
         let fetching = self.io.spawn(schedule::fetch_all(poll_fn(move |context| morsels.poll_recv(context)), make, sender.clone(), budget.clone(), self.read_buffers.clone(), stop.clone()));
 
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
-        let first = table.first.names_of_files().into_iter().collect();
-        let at_once = if scan.can_end_early { table.first.count_files() } else { usize::MAX };
+        let first = table.first().names_of_files().into_iter().collect();
+        let at_once = if scan.can_end_early { table.first().files().len() } else { usize::MAX };
         let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, open: Opening::new(table.files.format.clone(), usize::MAX) };
         let given = &AtomicUsize::new(0);
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), Morsel(number, morsel), helpers: &Helpers, give: &dyn Fn(Morsel)| {
             let chunk = chunks.lock().unwrap()[&number].clone();
-            match (&chunk.of, morsel) {
-                (RunningChunk::Lines(scan), MorselOf::Lines(morsel, data)) => scan.run(morsel, data, &mut buffers.lines, memory, sink, stop)?,
-                (RunningChunk::Parquet(table, skipping, _), MorselOf::Parquet(morsel, data)) => {
+            match (&chunk.of, &chunk.table.contents, morsel) {
+                (RunningChunk::Lines(scan), _, MorselOf::Lines(morsel, data)) => {
+                    chunk.table.read(morsel.file, kernels, casts, sink, |_, sink| scan.run(morsel, data, &mut buffers.lines, memory, sink, stop))?;
+                }
+                (RunningChunk::Parquet(skipping), Contents::Parquet(table), MorselOf::Parquet(morsel, data)) => {
                     let give = |morsel| {
                         chunk.left.fetch_add(1, Relaxed);
                         give(Morsel(number, MorselOf::Parquet(morsel, data.clone())));
                     };
                     let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given };
-                    table.run(morsel, &data, &Reading { chosen: None, skipping, columns: kernels, casts, stop }, &mut buffers.parquet, memory, sink, &sharing)?;
+                    let reading = Reading { chosen: None, skipping, columns: kernels, stop };
+                    chunk.table.read(morsel.file, kernels, casts, sink, |columns, sink| table.run(morsel, &data, &reading, columns, &mut buffers.parquet, memory, sink, &sharing))?;
                 }
                 _ => unreachable!("morsels belong to their chunk"),
             }
@@ -425,32 +436,32 @@ impl Engine {
                         }
                     };
                     let mut streamed = vec![];
-                    let (of, left, mut to_read) = match chunk {
-                        Chunk::Lines(table) => {
-                            let pieces = pieces.expect("it's known how to split them");
-                            files += table.files().count();
-                            streamed = table.streams(scan, pieces);
-                            let to_read = table.morsels(scan, pieces, morsels).map(move |(morsel, fetch)| ((number, ToFetch::Lines(morsel)), fetch));
-                            let (numbers, count) = table.count_morsels(scan, pieces);
-                            let scan = lines::Scan::new(OwnOr::Own(Box::new(table)), pieces, morsels, scan, kernels, &self.read_buffers, failure).with_limit(rows, MOST_ROWS);
+                    let Chunk { table, memory: held } = chunk;
+                    files += table.files().len();
+                    let (of, left, mut to_read) = match &table.contents {
+                        Contents::Lines(lines) => {
+                            let (needed, pieces) = (&table.needed_files(scan), pieces.expect("it's known how to split them"));
+                            streamed = lines.streams(needed, pieces);
+                            let to_read = lines.morsels(needed, pieces, morsels).map(move |(morsel, fetch)| ((number, ToFetch::Lines(morsel)), fetch));
+                            let (numbers, count) = lines.count_morsels(needed, pieces);
+                            let scan = lines::Scan::new(lines.clone(), needed, pieces, morsels, scan, kernels, &self.read_buffers, failure).with_limit(rows, MOST_ROWS);
                             morsels += numbers;
                             (RunningChunk::Lines(scan), count, stream::iter(to_read).boxed())
                         }
-                        Chunk::Parquet(table, memory) => {
-                            files += table.files().count();
-                            if rows.fetch_add(table.sizes().sum(), Relaxed) > MOST_ROWS {
+                        Contents::Parquet(parquet) => {
+                            if rows.fetch_add(parquet.sizes().sum(), Relaxed) > MOST_ROWS {
                                 return Err(Error::NeedsAllFiles);
                             }
-                            let skipping = Skipping::new(&table, scan, false, self.options.skip);
-                            let (to_read, numbers) = table.morsels_after(morsels, scan);
+                            let skipping = Skipping::new(parquet, scan, false, self.options.skip);
+                            let (to_read, numbers) = parquet.morsels_after(morsels, scan, table.needed(scan));
                             let count = to_read.len();
                             morsels += numbers;
-                            let to_read = table.narrowed(to_read, scan, skipping.clone(), stop).map(move |(morsel, fetch)| ((number, ToFetch::Parquet(morsel)), fetch));
-                            (RunningChunk::Parquet(table, skipping, memory), count, to_read.boxed())
+                            let to_read = parquet.narrowed(to_read, scan, skipping.clone(), stop).map(move |(morsel, fetch)| ((number, ToFetch::Parquet(morsel)), fetch));
+                            (RunningChunk::Parquet(skipping), count, to_read.boxed())
                         }
                     };
                     if left > 0 {
-                        let chunk = Arc::new(Running { of, left: AtomicUsize::new(left) });
+                        let chunk = Arc::new(Running { table, of, _memory: held, left: AtomicUsize::new(left) });
                         chunks.lock().unwrap().insert(number, chunk.clone());
                         if !streamed.is_empty() {
                             // These threads are busy enough with one chunk.

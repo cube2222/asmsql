@@ -14,9 +14,9 @@
 //! After them, there's one more column with a number for each row that no other one of the table has, see [`first_number`].
 
 use crate::{
-    Result,
-    batch::{Results, TextKernels},
-    sink::BATCH,
+    Error, Result,
+    batch::{Columns, ListValues, Results, TextKernels},
+    sink::{BATCH, Sink},
 };
 use compiler::{Bounds, Bytes, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Type, UnsupportedColumn, Zone, parse_value, without_query};
 use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
@@ -372,8 +372,20 @@ pub fn is_needed(folders: &Folders, first: usize, file: &str, filters: &[Expr]) 
 /// No row has a value.
 static NONE_VALID: [u8; (BATCH + ROWS_PER_STEP).div_ceil(8) + 8] = [0; (BATCH + ROWS_PER_STEP).div_ceil(8) + 8];
 
+/// Reads files with a sink that also has these columns, starting with this file. So whoever reads them only passes on what's in there, and says [where its rows are](Columns::places), and
+/// when it goes on with [another one](Sink::start_file).
+pub fn with_file<T>(kernels: &TextKernels, columns: &FileColumns, file: usize, sink: &mut dyn Sink, read: impl FnOnce(&mut dyn Sink) -> T) -> T {
+    let is_needed = kernels.columns.iter().any(|column| columns.has(column.number));
+    if is_needed { read(&mut WithFile { of_file: OfFile { kernels, columns, file, values: vec![], results: vec![], texts: vec![], numbers: vec![] }, sink }) } else { read(sink) }
+}
+
+struct WithFile<'a, 's> {
+    of_file: OfFile<'a>,
+    sink: &'s mut dyn Sink,
+}
+
 /// The columns in the rows of a single file.
-pub struct OfFile<'a> {
+struct OfFile<'a> {
     kernels: &'a TextKernels<'a>,
     columns: &'a FileColumns,
     file: usize,
@@ -382,15 +394,32 @@ pub struct OfFile<'a> {
     results: Vec<Results>,
     /// Texts, with some room after them.
     texts: Vec<Vec<u8>>,
+    /// The [numbers](first_number) of the rows that were asked for last.
+    numbers: Vec<i64>,
 }
 
-impl<'a> OfFile<'a> {
-    pub fn new(kernels: &'a TextKernels<'a>, columns: &'a FileColumns, file: usize) -> Self {
-        OfFile { kernels, columns, file, values: vec![], results: vec![], texts: vec![] }
+impl OfFile<'_> {
+    /// Whether it isn't in the file, given its number in the query.
+    fn has(&self, column: usize) -> bool {
+        self.columns.has(self.kernels.columns[column].number)
     }
 
-    /// The value, or a function of it. It's the same for any rows.
-    pub fn column(&mut self, column: usize) -> Result<ColumnBatch> {
+    /// In all rows of a batch, or in some of them.
+    fn read(&mut self, column: usize, rows: Option<&[u32]>, others: &mut dyn Columns) -> Result<ColumnBatch> {
+        if !self.columns.numbers_rows(self.kernels.columns[column].number) {
+            return self.value(column);
+        }
+        let first = first_number(self.file);
+        self.numbers.clear();
+        self.numbers.reserve(BATCH + ROWS_PER_STEP);
+        others.places(rows, &mut self.numbers);
+        // Looking for an overflow would take several times as long, and there's none with places below 2^40.
+        self.numbers.iter_mut().for_each(|place| *place = place.wrapping_add(first));
+        Ok(ColumnBatch { values: self.numbers.as_ptr().cast(), valid: null() })
+    }
+
+    /// The value that all rows have, or a function of it.
+    fn value(&mut self, column: usize) -> Result<ColumnBatch> {
         let columns = self.kernels.columns;
         self.values.resize_with(columns.len(), Vec::new);
         self.results.resize_with(columns.len(), Results::default);
@@ -410,6 +439,77 @@ impl<'a> OfFile<'a> {
             };
         }
         Ok(ColumnBatch { values: self.values[column].as_ptr(), valid: if value.is_some() { null() } else { NONE_VALID.as_ptr() } })
+    }
+}
+
+impl Sink for WithFile<'_, '_> {
+    fn start_file(&mut self, file: usize) {
+        if file != self.of_file.file {
+            self.of_file.file = file;
+            self.of_file.values.clear();
+            self.of_file.results.clear();
+            self.of_file.texts.clear();
+        }
+    }
+
+    fn start_morsel(&mut self, number: usize) {
+        self.sink.start_morsel(number);
+    }
+
+    unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
+        unsafe { self.sink.batch(&mut FileBatch { of_file: &mut self.of_file, columns }, rows) }
+    }
+
+    fn ends_at_errors(&self) -> bool {
+        self.sink.ends_at_errors()
+    }
+
+    fn fail(&mut self, error: Error) -> Result<()> {
+        self.sink.fail(error)
+    }
+
+    fn end_morsel(&mut self) {
+        self.sink.end_morsel();
+    }
+}
+
+/// A batch of a file, together with these columns.
+struct FileBatch<'b, 'a> {
+    of_file: &'b mut OfFile<'a>,
+    columns: &'b mut dyn Columns,
+}
+
+impl Columns for FileBatch<'_, '_> {
+    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
+        if self.of_file.has(column) { self.of_file.read(column, None, self.columns) } else { self.columns.all(column) }
+    }
+
+    fn can_read_all(&mut self) -> bool {
+        self.columns.can_read_all()
+    }
+
+    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
+        if self.of_file.has(column) { self.of_file.read(column, Some(rows), self.columns).map(Some) } else { self.columns.some(column, rows, are_last) }
+    }
+
+    fn has_list_values(&self, column: usize) -> bool {
+        !self.of_file.has(column) && self.columns.has_list_values(column)
+    }
+
+    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
+        self.columns.list_values(column, rows)
+    }
+
+    fn beside(&mut self, lists: usize, places: usize) -> Result<Option<ColumnBatch>> {
+        self.columns.beside(lists, places)
+    }
+
+    fn has_items(&self, column: usize) -> bool {
+        !self.of_file.has(column) && self.columns.has_items(column)
+    }
+
+    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
+        self.columns.items(column, places, rows)
     }
 }
 

@@ -7,6 +7,7 @@ use super::{Run, find, lookup::KeyKernel};
 use crate::{
     Part, Result, Table,
     batch::{Batch, Columns, Filtering, Filters},
+    file_table::{Contents, FileTable},
     limit::QueryMemory,
     schedule::{Cancel, Stop},
     sink::{BATCH, NO_STATE, Sink},
@@ -94,7 +95,8 @@ impl Estimates for Asked<'_, '_> {
             return rows;
         }
         match &*tables[*table] {
-            own @ (Table::Parquet(_) | Table::Union(_)) => own.needed_rows(&joins.skipping(*table, checked, finished)),
+            own @ Table::Union(_) => own.needed_rows(&joins.skipping(*table, checked, finished)),
+            Table::Files(files) if files.known().is_some() => files.needed_rows(&joins.skipping(*table, checked, finished)),
             _ => joins.tables[*table].facts.estimated_rows.0,
         }
     }
@@ -124,11 +126,11 @@ impl Estimates for Asked<'_, '_> {
 
     fn reading_texts(&self, Left { table, checked }: &Left, rows: f64) -> f64 {
         let Run { tables, joins, finished, .. } = self.run;
-        let (texts, Table::Parquet(parquet)) = (joins.texts_after_filter(*table), &*tables[*table]) else { return 0.0 };
+        let (texts, Table::Files(files @ FileTable { contents: Contents::Parquet(parquet), .. })) = (joins.texts_after_filter(*table), &*tables[*table]) else { return 0.0 };
         if texts.is_empty() || self.run.rows_of(*table).is_some() {
             return 0.0;
         }
-        let (parts, bytes) = parquet.needed_size(&joins.skipping(*table, checked, finished), &texts);
+        let (parts, bytes) = parquet.size_of(files.needed(&joins.skipping(*table, checked, finished)), &texts);
         // A page is always decompressed as a whole, however few of its strings are needed.
         bytes as f64 * (rows / parts.max(1) as f64).min(1.0) / BYTES_PER_ROW
     }

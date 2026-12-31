@@ -16,7 +16,7 @@ use crate::{
 use backend::Kernel;
 use compiler::{
     Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
-    TextWork, WorkSize, run_rows, run_text,
+    TextWork, Type, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
 };
 use std::{
@@ -44,6 +44,12 @@ pub trait Columns {
     /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
     /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
+
+    /// Where rows are in their file, for all of the batch or for some of them, after what's in there already. No other row of the file has the same place, and later ones have larger places.
+    /// That can be the number of the row, or where its line starts, up to 2^40. Only readers of files need it.
+    fn places(&mut self, _rows: Option<&[u32]>, _places: &mut Vec<i64>) {
+        unreachable!("only files have places")
+    }
 
     /// Whether the values of the lists in a column can be read without making the lists.
     fn has_list_values(&self, _column: usize) -> bool {
@@ -90,6 +96,11 @@ pub fn stored_columns(columns: &[PipelineColumn]) -> Vec<(usize, Vec<usize>)> {
         }
     }
     stored
+}
+
+/// Whether a column has 128 bits, given what a scan needs of it. The planner decides that, and then functions can also take the place of the column.
+pub fn is_large<'c>(ty: Type, mut outputs: impl Iterator<Item = &'c PipelineColumn>) -> bool {
+    ty.can_be_large() && outputs.any(|output| output.ty == ColumnType::Text || output.function.is_some())
 }
 
 /// The functions of text that a query needs. Each one is only generated once. New strings count towards the memory of the query.

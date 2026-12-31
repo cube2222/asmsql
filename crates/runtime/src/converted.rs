@@ -1,10 +1,10 @@
 //! Files where a column has another type than in the table, or isn't there. When such a file is read, there's a cast between its columns and everything else, which only knows the types of
 //! the table. It's generated once for all files with the same types, and works like a [side of a union](crate::union).
 
-use super::{InFile, ParquetTable, is_large};
 use crate::{
     Error,
-    batch::TextKernels,
+    batch::{TextKernels, is_large},
+    file_table::FileTable,
     limit::QueryMemory,
     union::Shared,
 };
@@ -12,10 +12,10 @@ use compiler::{Column, Facts, Scan, Side, SideScan, Type};
 use std::sync::{Arc, Mutex};
 
 /// The number of a column, with its types in the file, if it's there, and in the table.
-type Other = (usize, Option<Type>, Type);
+pub type Other = (usize, Option<Type>, Type);
 
 /// The casts that a scan needs.
-pub(crate) struct Casts<'a> {
+pub struct Casts<'a> {
     pub scan: &'a Scan,
     /// What's known about the columns in all files that the scan reads, also if a table only has some of them.
     facts: &'a (dyn Fn() -> Facts + Sync),
@@ -37,19 +37,8 @@ impl<'a> Casts<'a> {
     }
 
     /// What a file needs. `None` if it has the types of the table.
-    pub fn of_file(&self, table: &ParquetTable, file: usize) -> Option<Arc<Cast<'a>>> {
-        let mut others: Vec<Other> = vec![];
-        for column in &self.scan.columns {
-            if let Some(of_table) = table.columns.get(column.number)
-                && !others.iter().any(|(number, ..)| *number == column.number)
-            {
-                match &of_table.files[file] {
-                    InFile::Converted { from, to, .. } => others.push((column.number, Some(*from), *to)),
-                    InFile::Missing => others.push((column.number, None, of_table.ty)),
-                    _ => {}
-                }
-            }
-        }
+    pub fn of_file(&self, table: &FileTable, file: usize) -> Option<Arc<Cast<'a>>> {
+        let others = table.contents.other_types(file, self.scan.columns.iter().map(|column| column.number));
         if others.is_empty() {
             return None;
         }
@@ -75,17 +64,17 @@ impl<'a> Casts<'a> {
 
 impl Cast<'_> {
     /// An error in one of the scanned columns. If it's about a value that can't be cast, this says why that's needed.
-    pub fn explained(&self, scan: &Scan, table: &ParquetTable, file: usize, column: usize, error: Error) -> Error {
+    pub fn explained(&self, scan: &Scan, table: &FileTable, file: usize, column: usize, error: Error) -> Error {
         let number = scan.columns[column].number;
         match (self.others.iter().find(|(other, ..)| *other == number), error) {
             (Some((_, Some(from), to)), Error::Compiler(error)) if error.is_about_row() => {
-                let (name, file) = (&table.columns[number].name, table.files[file].name());
+                let (name, first, file) = (table.contents.name_of(number), table.contents.first(), table.files()[file].name());
                 let what = match error {
                     compiler::Error::NotConverted(what) => format!("converting {what} isn't possible"),
                     compiler::Error::OutOfRange => "not all of its values fit".into(),
                     other => other.to_string(),
                 };
-                Error::File(format!("column `{name}` is {to} in {}, and {from} in {file}, but {what}. {ADVICE}", table.first))
+                Error::File(format!("column `{name}` is {to} in {first}, and {from} in {file}, but {what}. {ADVICE}"))
             }
             (_, error) => error,
         }

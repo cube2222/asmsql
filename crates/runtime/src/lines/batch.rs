@@ -9,7 +9,6 @@ use super::{
 use crate::{
     Bounds, Error, Result,
     batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
-    file_columns::{self, OfFile},
     kernels::{compile, converter},
     limit::{Counted, QueryMemory, ReadMemory},
     sink::BATCH,
@@ -85,7 +84,7 @@ impl<'a> ScanPlan<'a> {
             let paths = has_paths.then(|| outputs.iter().map(|_| OnceLock::new()).collect());
             Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), paths, outputs }
         };
-        let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().filter(|(column, _)| !table.file_columns.has(*column)).map(field).collect();
+        let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().filter(|(column, _)| *column < table.names.len()).map(field).collect();
         let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
         let outputs = (0..kernels.columns.len()).map(place).collect();
         let finders = Finders::new(&fields, &*table.format);
@@ -244,9 +243,6 @@ pub struct Batch<'q, 'a, 'b> {
     others: Others,
     /// How many rows were left when something needed the other fields.
     left: usize,
-    of_file: OfFile<'a>,
-    /// For the column that numbers the rows, see [`file_columns::first_number`].
-    numbers: Vec<i64>,
     buffers: &'b mut Buffers,
     memory: &'b ReadMemory<'b>,
 }
@@ -260,7 +256,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         buffers.found.places.iter_mut().for_each(|places| places.resize(ROOM, 0));
         buffers.found.string_ends.resize_with(fields, Default::default);
         buffers.found.string_ends.iter_mut().for_each(|ends| ends.resize(ROOM, 0));
-        Batch { scan, finders, origin: Origin { scan, file, start, before: lines.before, marks: lines.marks }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, of_file: OfFile::new(scan.plan.kernels, &scan.table.file_columns, file), numbers: vec![], buffers, memory }
+        Batch { scan, finders, origin: Origin { scan, file, start, before: lines.before, marks: lines.marks }, lines, begin: 0, at: lines.start, rows: 0, failed: None, careful_until: 0, others: Others::Nowhere, left: 0, buffers, memory }
     }
 
     /// Goes to the next batch, and returns how many rows it has. `None` if there are no more lines. If a line is broken, that's
@@ -362,22 +358,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
     }
 
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
-        let Some((number, output)) = self.scan.plan.outputs[column] else {
-            if !self.scan.table.file_columns.numbers_rows(self.scan.plan.kernels.columns[column].number) {
-                return self.of_file.column(column);
-            }
-            // The place of its first byte in the file, which no other row has.
-            let Origin { file, start, before, marks, .. } = self.origin;
-            let (first, starts) = (file_columns::first_number(file) + start as i64, &self.buffers.found.starts);
-            let number = |row: usize| first + marks.place(before + starts[row] as usize) as i64;
-            self.numbers.clear();
-            self.numbers.reserve(ROOM);
-            match rows {
-                None => self.numbers.extend((0..starts.len()).map(number)),
-                Some(rows) => self.numbers.extend(rows.iter().map(|row| number(*row as usize))),
-            }
-            return Ok(ColumnBatch { values: self.numbers.as_ptr().cast(), valid: null() });
-        };
+        let (number, output) = self.scan.plan.outputs[column].expect("it's a column of the file");
         let field = &self.scan.plan.fields[number];
         if self.buffers.fields[number].converted.is_none() {
             let only = rows.filter(|_| are_last || field.outputs.len() == 1);
@@ -538,7 +519,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
 impl Origin<'_, '_> {
     /// The error for a value that's different from those in the sample.
     fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
-        let LineTable { facts, names, .. } = &*self.scan.table;
+        let LineTable { facts, names, .. } = &self.scan.table;
         let ty = facts.columns[column].ty;
         // Otherwise, it would be the time that's written there, which can be hours away from the right one.
         let loses_zone = matches!(ty, Type::Timestamp | Type::TimestampNs) && parse_value(value, ty.in_zone(Zone::utc())).is_some() && has_zone(value);
@@ -580,6 +561,16 @@ impl Columns for Batch<'_, '_, '_> {
     fn can_read_all(&mut self) -> bool {
         self.find_others(None).is_ok()
     }
+
+    /// Where the first byte of each one is.
+    fn places(&mut self, rows: Option<&[u32]>, places: &mut Vec<i64>) {
+        let (Origin { start, before, marks, .. }, starts) = (self.origin, &self.buffers.found.starts);
+        let place = |row: usize| (start + marks.place(before + starts[row] as usize)) as i64;
+        match rows {
+            None => places.extend((0..starts.len()).map(place)),
+            Some(rows) => places.extend(rows.iter().map(|row| place(*row as usize))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -588,7 +579,8 @@ mod tests {
     use crate::{
         Engine, LineFormat, Options, Table,
         limit::unlimited,
-        lines::{OwnOr, State},
+        file_table::{Contents, FileTable},
+        lines::State,
         storage::InMemory,
     };
     use compiler::{LINES_SLACK, Pipelines};
@@ -604,13 +596,13 @@ mod tests {
         for (format, file) in [(LineFormat::Csv { delimiter: None }, csv), (LineFormat::Json, json)] {
             let bytes = [file.as_bytes(), &[0; LINES_SLACK]].concat();
             let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
-            let Table::Lines(table) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
+            let Table::Files(FileTable { contents: Contents::Lines(table), .. }) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
             let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
             let kernels = TextKernels::new(&pipelines.scan.columns, &memory);
             let (pool, failure) = Default::default();
-            let scan = Scan::new(OwnOr::Of(&table), table.pieces(None, 1).0, 0, &pipelines.scan, &kernels, &pool, &failure);
+            let scan = Scan::new(table.clone(), &[true], table.pieces(None, 1).0, 0, &pipelines.scan, &kernels, &pool, &failure);
             let start = if format == LineFormat::Json { 0 } else { 4 };
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
             table.format.mark(bytes, &scan.plan.columns, &mut marks);

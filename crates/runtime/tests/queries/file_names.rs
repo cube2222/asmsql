@@ -1,7 +1,10 @@
 //! The column `filename` of tables that are made of files, also for filters that keep some files closed.
 
-use crate::common::{Directory, check, duckdb, expected, query_in_time};
-use runtime::{Cancel, Engine, Options};
+use crate::{
+    common::{Cell, Directory, cells, check, duckdb, expected, query_in_time},
+    lines::{engine_with, open},
+};
+use runtime::{Cancel, Engine, Filtering, LineFormat, Options};
 
 /// Four files in each format, with 3,000 rows each. The last one isn't any of these formats, whatever its name says.
 fn files(name: &str) -> Directory {
@@ -62,6 +65,21 @@ fn as_a_column() {
         assert_eq!(result.names, ["id", "x", "s"]);
         let error = engine.query(&format!("SELECT filename FROM (SELECT * FROM {all})")).unwrap_err().to_string();
         assert!(error.contains("no column `filename`"), "{error}");
+    }
+}
+
+/// Nobody knows whether a piece of a file starts in quotes before the ones in front of it were read. So pieces have to wait, and then any thread takes them, whatever file it was busy with.
+#[test]
+fn pieces_that_wait_for_others() {
+    let row = |file: usize, row: usize| format!("{file},\"text, {}\n{row}\",{row}\n", "x".repeat(row % 50));
+    let files: Vec<String> = (0..12).map(|file| format!("n,s,i\n{}", (0..100 + 50 * file).map(|number| row(file, number)).collect::<String>())).collect();
+    for (piece, is_slow) in [(40, false), (300, false), (300, true), (2000, false)] {
+        let mut engine = engine_with(piece, Filtering::Adaptive);
+        let table = open(&engine, LineFormat::Csv { delimiter: None }, &files, is_slow).unwrap();
+        engine.add("t", table);
+        let rows: i128 = (0..12).map(|file| 100 + 50 * file).sum();
+        let count = |sql: &str| cells(&engine.query(sql).unwrap()).swap_remove(0);
+        assert_eq!(count("SELECT count(*), count(*) FILTER (WHERE filename = 'file ' || lpad(n::VARCHAR, 3, '0')) FROM t"), [Some(Cell::Number(rows)), Some(Cell::Number(rows))], "{piece}");
     }
 }
 

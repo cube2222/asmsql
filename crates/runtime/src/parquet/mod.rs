@@ -3,7 +3,6 @@
 mod answers;
 mod column;
 pub mod content;
-mod converted;
 mod index;
 mod lists;
 mod metadata;
@@ -18,28 +17,26 @@ pub mod thrift;
 mod wide;
 
 use crate::{
-    Bounds, Error, Facts, Result, Schema, Table, Type, Zone,
-    batch::{Columns, ListValues, TextKernels, stored_columns},
+    Bounds, Error, Facts, Result, Schema, Type, Zone,
+    batch::{Columns, ListValues, TextKernels, is_large, stored_columns},
     bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
-    file_columns::{self, FileColumns, Folders, OfFile},
-    formats::{NewTable, TableFiles, TableFormat, TableOpener},
+    converted::{ADVICE, ADVICE_FOR_NAMES, Other},
+    file_table::Contents,
+    formats::{NewTable, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
     sample,
     schedule::{Fetch, Fetched, Stop},
     sink::{BATCH, Sink},
     skipping::{BestPieces, Known, Pieces},
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
-    union::SideSink,
 };
 use extension::{FileFormat, GivenOption, InPieces, Names, OpenFile, Opener, Piece, Statistics, WrongOption};
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Conversion, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
+use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Conversion, PipelineColumn, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
 use content::{PADDING, PageBuffer};
-pub(crate) use converted::Casts;
-pub(crate) use converted::{ADVICE, ADVICE_FOR_NAMES};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
 use parts::{Opening, Part, Sharing, Work};
 use lists::{ListBuffers, ListReader, Values};
@@ -50,13 +47,12 @@ pub use runs::bits_at;
 use runs::Definition;
 use search::Searches;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     future::ready,
     ops::{Index, Range},
-    ptr::null,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
@@ -164,20 +160,13 @@ pub struct ParquetTable {
     names: Vec<String>,
     composite: BTreeMap<usize, Type>,
     unsupported: Vec<UnsupportedColumn>,
-    file_columns: FileColumns,
     /// Its row groups, and the number of the first one in each file.
     pieces: Arc<[Piece]>,
     first_pieces: Arc<[usize]>,
-    /// Row groups that no scan reads, because everything about them is known.
-    left_out: Arc<HashSet<usize>>,
-    /// The size of all files that are kept in memory.
-    in_memory: usize,
     /// See [`PartOptions::rows`].
     rows_of_part: usize,
     /// The name of the file that says what the columns are.
     first: Arc<str>,
-    /// Only once somebody asks for them.
-    facts: OnceLock<Facts>,
 }
 
 struct TableColumn {
@@ -452,11 +441,6 @@ fn in_all_files<'f>(name: &str, files: &[Option<&'f FileColumn>], outside: usize
     }
 }
 
-/// Whether a column has 128 bits, given what a scan needs of it. The planner decides that, and then functions can also take the place of the column.
-fn is_large<'c>(ty: Type, mut outputs: impl Iterator<Item = &'c PipelineColumn>) -> bool {
-    ty.can_be_large() && outputs.any(|output| output.ty == ColumnType::Text || output.function.is_some())
-}
-
 /// Whether nothing has to be done for a number of one type to be one of another, because they are stored in the same way.
 fn always_fits(from: Type, to: Type) -> bool {
     let has_room = |from: Bounds, to: Bounds| from.min >= to.min && from.max <= to.max;
@@ -470,7 +454,7 @@ pub struct Morsel {
     number: usize,
     /// The number that this one has among all parts of the table, also those that are skipped.
     place: usize,
-    file: usize,
+    pub file: usize,
     row_group: usize,
     /// If only some parts are left, and everything about them is known.
     parts: Option<VecDeque<Part>>,
@@ -487,12 +471,6 @@ pub struct Morsel {
 
 /// How many row groups have their Bloom filters read at the same time, ahead of the others.
 const ASKED_AT_ONCE: usize = 64;
-
-impl ParquetFile {
-    pub fn name(&self) -> String {
-        self.storage.name()
-    }
-}
 
 pub struct ParquetFormat {
     /// See [`PartOptions::rows`].
@@ -555,9 +533,9 @@ impl TableOpener for ParquetOpener {
         true
     }
 
-    fn table(self: Arc<Self>, TableFiles { files, in_memory, folders, .. }: TableFiles) -> BoxFuture<Result<Table>> {
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, _: Option<Contents>) -> BoxFuture<Result<Contents>> {
         let files = files.into_iter().map(ParquetFile::from).collect();
-        Box::pin(ready(ParquetTable::of_files(files, self.columns_of, folders, in_memory, self.zone, self.rows_of_part).map(Table::from)))
+        Box::pin(ready(ParquetTable::of_files(files, self.columns_of, self.zone, self.rows_of_part).map(Contents::Parquet)))
     }
 }
 
@@ -606,12 +584,8 @@ fn pieces_of(files: &[ParquetFile]) -> (Arc<[Piece]>, Arc<[usize]>) {
 }
 
 impl ParquetTable {
-    pub(crate) fn files(&self) -> impl Iterator<Item = &dyn Storage> {
-        self.files.iter().map(|file| &*file.storage)
-    }
-
-    /// With files that are open already, of which this much is in memory. There has to be at least one. The table has the rows in their order, and its moments are shown in this zone.
-    pub(crate) fn of_files(files: Vec<ParquetFile>, columns_of: ColumnsOf, folders: Option<Folders>, in_memory: usize, zone: Zone, rows_of_part: usize) -> Result<Self> {
+    /// With files that are open already. There has to be at least one. The table has the rows in their order, and its moments are shown in this zone.
+    fn of_files(files: Vec<ParquetFile>, columns_of: ColumnsOf, zone: Zone, rows_of_part: usize) -> Result<Self> {
         let (mut columns, mut names, mut composite, mut unsupported) = (vec![], vec![], BTreeMap::new(), vec![]);
         let (different, of_file) = schemas(&files);
         for (place, name) in columns_of_all(&different, columns_of) {
@@ -626,31 +600,44 @@ impl ParquetTable {
             }
         }
         columns.iter_mut().for_each(|column: &mut TableColumn| column.files.of_file = of_file.clone());
-        let of_files: Vec<String> = files.iter().map(|file| file.storage.name()).collect();
-        let file_columns = FileColumns::new(columns.len(), names.iter().map(|name| &name[..]), &unsupported, folders, &of_files);
         let row_groups: Vec<usize> = files.iter().flat_map(|file| &file.metadata.row_groups).map(|group| group.rows).collect();
         let rows_of_part = parts::rows_of_part(&row_groups, rows_of_part);
         let (pieces, first_pieces) = pieces_of(&files);
-        Ok(ParquetTable { columns_of, first: of_files[0].as_str().into(), files: Arc::new(files), columns: Arc::new(columns), names, composite, unsupported, file_columns, pieces, first_pieces, left_out: Default::default(), in_memory, rows_of_part, facts: OnceLock::new() })
+        Ok(ParquetTable { columns_of, first: files[0].storage.name().into(), files: Arc::new(files), columns: Arc::new(columns), names, composite, unsupported, pieces, first_pieces, rows_of_part })
     }
 
-    pub(crate) fn folders(&self) -> Folders {
-        self.file_columns.all_folders()
+    /// How many columns there are in the files, what those of the table are called, and which ones it can't have.
+    pub(crate) fn names(&self) -> (usize, &[String], &[UnsupportedColumn]) {
+        (self.columns.len(), &self.names, &self.unsupported)
     }
 
-    pub(crate) fn is_folder(&self, column: usize) -> bool {
-        self.file_columns.is_folder(column)
+    pub(crate) fn name_of(&self, column: usize) -> &str {
+        &self.columns[column].name
     }
 
-    pub(crate) fn with_folders(&self, folders: Folders) -> ParquetTable {
-        let files: Vec<String> = self.files.iter().map(|file| file.storage.name()).collect();
-        let file_columns = FileColumns::new(self.columns.len(), self.names.iter().map(|name| &name[..]), &self.unsupported, Some(folders), &files);
-        ParquetTable { file_columns, facts: OnceLock::new(), ..self.clone() }
+    pub(crate) fn first(&self) -> &str {
+        &self.first
     }
 
-    /// Whether a column has the [numbers of the rows](file_columns::first_number).
-    pub(crate) fn numbers_rows(&self, column: usize) -> bool {
-        self.file_columns.has(column) && self.file_columns.numbers_rows(column)
+    /// The places are the numbers of the rows.
+    pub(crate) fn places_in_last(&self) -> usize {
+        self.files.last().map_or(0, |file| file.metadata.row_groups.iter().map(|group| group.rows).sum())
+    }
+
+    pub(crate) fn other_types(&self, file: usize, columns: impl Iterator<Item = usize>) -> Vec<Other> {
+        let mut others: Vec<Other> = vec![];
+        for number in columns {
+            if let Some(column) = self.columns.get(number)
+                && !others.iter().any(|(other, ..)| *other == number)
+            {
+                match &column.files[file] {
+                    InFile::Converted { from, to, .. } => others.push((number, Some(*from), *to)),
+                    InFile::Missing => others.push((number, None, column.ty)),
+                    _ => {}
+                }
+            }
+        }
+        others
     }
 
     /// A table with other files, of which a scan only reads these columns. It's an error if one of them can't be read there, or if this can only be a part of what it is in all files.
@@ -689,35 +676,18 @@ impl ParquetTable {
                 columns.push(TableColumn { files: InFiles { kinds, of_file: of_file.clone() }, ..own });
             }
         }
-        let names: Vec<String> = files.iter().map(|file| file.storage.name()).collect();
         let (pieces, first_pieces) = pieces_of(&files);
-        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), file_columns: self.file_columns.of_files(&names), pieces, first_pieces, left_out: Default::default(), in_memory: 0, facts: OnceLock::new(), ..self.clone() })
+        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), pieces, first_pieces, ..self.clone() })
     }
 
-    /// How much memory the table takes while nothing is read from it.
-    pub(crate) fn in_memory(&self) -> usize {
-        self.in_memory
-    }
-
-    pub(crate) fn is_remote(&self) -> bool {
-        self.files.iter().any(|file| file.storage.is_remote())
-    }
-
-    pub(crate) fn is_repeatable(&self) -> bool {
-        self.files.iter().all(|file| file.storage.is_repeatable())
-    }
-
-    pub fn schema(&self) -> Schema {
+    /// What it has in the files.
+    pub(crate) fn schema(&self) -> Schema {
         let (names, composite) = (self.names.clone(), self.composite.clone());
-        Schema { facts: self.facts(), names, composite, folders: self.file_columns.folders(), unsupported: self.unsupported.clone(), hidden: self.file_columns.hidden(), numbers_rows: true, read_as: BTreeMap::new() }
-    }
-
-    pub(crate) fn facts(&self) -> Facts {
-        self.facts.get_or_init(|| self.known_facts()).clone()
+        Schema { facts: self.facts(), names, composite, folders: vec![], unsupported: self.unsupported.clone(), hidden: vec![], numbers_rows: false, read_as: BTreeMap::new() }
     }
 
     /// Like [`Facts::of_pieces`], but faster: what's in memory next to each other comes one after the other, because there can be hundreds of thousands of row groups.
-    fn known_facts(&self) -> Facts {
+    fn facts(&self) -> Facts {
         let mut known = vec![InPieces::default(); self.columns.len()];
         for (i, file) in self.files.iter().enumerate() {
             let in_file: Vec<(&InFile, Type)> = self.columns.iter().map(|column| (&column.files[i], column.ty)).collect();
@@ -727,34 +697,14 @@ impl ParquetTable {
                 }
             }
         }
-        let in_last = self.files.last().map_or(0, |file| file.metadata.row_groups.iter().map(|group| group.rows).sum());
-        let of_files = self.file_columns.facts().chain([file_columns::row_numbers(self.files.len(), in_last)]);
-        Facts::exact(self.row_groups().map(|group| group.rows).sum(), known.into_iter().zip(&self.columns[..]).map(|(known, column)| known.column(column.ty)).chain(of_files).collect())
+        Facts::exact(self.row_groups().map(|group| group.rows).sum(), known.into_iter().zip(&self.columns[..]).map(|(known, column)| known.column(column.ty)).collect())
     }
 
-    pub(crate) fn type_of(&self, column: usize) -> Type {
-        self.columns.get(column).map_or_else(|| self.file_columns.type_of(column), |column| column.ty)
-    }
-
-    /// Everything that's known about its row groups.
-    pub(crate) fn known(&self) -> Known<'_> {
-        Known { table: self, of_files: &self.file_columns, left_out: &self.left_out }
-    }
-
-    /// The table without these row groups.
-    pub(crate) fn without(&self, pieces: HashSet<usize>) -> ParquetTable {
-        ParquetTable { left_out: Arc::new(pieces), ..self.clone() }
-    }
-
-    /// Splits the table into morsels, with the range of each column that they need. Leaves out row
-    /// groups where no row can pass the filter, according to the footer, and the last ones if the others
-    /// have enough rows.
-    pub(crate) fn morsels(&self, scan: &Scan, chosen: Option<&ChosenRows>) -> Vec<(Morsel, Fetch)> {
+    /// Makes morsels of the row groups that a scan [needs](Known::needed), with the range of each column that they need.
+    pub(crate) fn morsels(&self, scan: &Scan, needed: impl Iterator<Item = usize>, chosen: Option<&ChosenRows>) -> Vec<(Morsel, Fetch)> {
         let (mut morsels, stored) = (vec![], self.stored_columns(&scan.columns));
-        // Nobody knows where the first of these rows are.
-        let enough = scan.enough.filter(|_| chosen.is_none());
         let mut next = 0;
-        for (place, piece) in self.with_places(self.known().needed(scan, enough)) {
+        for (place, piece) in self.with_places(needed) {
             let (file, row_group) = (self.pieces[piece].file, piece - self.first_pieces[self.pieces[piece].file]);
             let ParquetFile { storage, metadata } = &self.files[file];
             let rows = metadata.row_groups[row_group].rows;
@@ -861,8 +811,8 @@ impl ParquetTable {
     }
 
     /// The same with numbers that start here, if others come before this table. Also returns how many numbers they have.
-    pub(crate) fn morsels_after(&self, first: usize, scan: &Scan) -> (Vec<(Morsel, Fetch)>, usize) {
-        let mut morsels = self.morsels(scan, None);
+    pub(crate) fn morsels_after(&self, first: usize, scan: &Scan, needed: impl Iterator<Item = usize>) -> (Vec<(Morsel, Fetch)>, usize) {
+        let mut morsels = self.morsels(scan, needed, None);
         let count = morsels.last().map_or(0, |(morsel, _)| morsel.number + self.parts_of(&self.files[morsel.file].metadata.row_groups[morsel.row_group]));
         for (morsel, fetch) in &mut morsels {
             (morsel.number, fetch.number) = (morsel.number + first, fetch.number + first);
@@ -945,14 +895,9 @@ impl ParquetTable {
         self.stored_columns(&scan.columns).iter().map(|(number, _)| of_column(*number)).sum()
     }
 
-    /// How many rows there are in the row groups that a scan can't leave out.
-    pub(crate) fn needed_rows(&self, scan: &Scan) -> usize {
-        self.known().needed(scan, scan.enough).map(|piece| self.pieces[piece].rows).sum()
-    }
-
     /// How many of these row groups there are, and how many bytes some columns have in them.
-    pub(crate) fn needed_size(&self, scan: &Scan, columns: &BTreeSet<usize>) -> (usize, u64) {
-        self.known().needed(scan, scan.enough).fold((0, 0), |(count, bytes), piece| {
+    pub(crate) fn size_of(&self, pieces: impl Iterator<Item = usize>, columns: &BTreeSet<usize>) -> (usize, u64) {
+        pieces.fold((0, 0), |(count, bytes), piece| {
             let file = self.pieces[piece].file;
             let group = &self.files[file].metadata.row_groups[piece - self.first_pieces[file]];
             let ranges = columns.iter().filter_map(|column| self.columns.get(*column)?.files[file].leaf()).map(|leaf| group.range(leaf));
@@ -965,7 +910,7 @@ impl ParquetTable {
         // Pages with text are always decompressed as a whole. Of others, that's only the start, but if they are somewhere else, all of
         // them have to get here.
         const START: usize = 64 << 10;
-        let (stored, is_remote) = (self.stored_columns(&scan.columns), self.is_remote());
+        let (stored, is_remote) = (self.stored_columns(&scan.columns), self.files.iter().any(|file| file.storage.is_remote()));
         let most = |number: usize| if is_remote || self.columns[number].ty.is_text() { usize::MAX } else { START };
         let bytes = |range: &Range<u64>, number: usize| ((range.end - range.start) as usize).min(most(number));
         // Several columns can share a range, but then one of them only needs very little of it.
@@ -981,9 +926,9 @@ impl ParquetTable {
     }
 
     /// Puts the morsels first that can have the best rows by any of the keys. See [`BestPieces::bounds`].
-    pub(crate) fn best_first(&self, morsels: &mut Vec<(Morsel, Fetch)>, best: &BestFirst) -> Vec<Bound> {
+    pub(crate) fn best_first(&self, known: Known, morsels: &mut Vec<(Morsel, Fetch)>, best: &BestFirst) -> Vec<Bound> {
         let pieces: Vec<usize> = morsels.iter().map(|(morsel, _)| self.first_pieces[morsel.file] + morsel.row_group).collect();
-        let BestPieces { order, least, bounds } = self.known().best_first(&pieces, best);
+        let BestPieces { order, least, bounds } = known.best_first(&pieces, best);
         for ((morsel, fetch), least) in morsels.iter_mut().zip(least) {
             (morsel.least, fetch.least) = (least.clone(), least);
         }
@@ -992,23 +937,12 @@ impl ParquetTable {
         bounds
     }
 
-    /// Passes the needed rows of a morsel on. `sharing` can give parts of them to other threads.
-    pub(crate) fn run(&self, morsel: Morsel, data: &Fetched, reading: &Reading, buffers: &mut Vec<Buffers>, memory: &ReadMemory, sink: &mut dyn Sink, sharing: &Sharing) -> Result<()> {
-        let file = morsel.file;
-        let Some(cast) = reading.casts.of_file(self, file) else {
-            return self.run_as_stored(morsel, data, reading, reading.columns, buffers, memory, sink, sharing);
-        };
-        let explain = |column: usize, error: Error| cast.explained(reading.casts.scan, self, file, column, error);
-        let sink = &mut SideSink::new(&cast.shared, sink, Some(&explain));
-        self.run_as_stored(morsel, data, reading, &cast.kernels, buffers, memory, sink, sharing)
-    }
-
-    /// The same with the columns as the file has them. What was fetched goes by those of the scan.
-    fn run_as_stored(
+    /// Passes the needed rows of a morsel on, with `columns` as its file has them. `sharing` can give parts of them to other threads.
+    pub(crate) fn run(
         &self,
         mut morsel: Morsel,
         data: &Fetched,
-        Reading { chosen, skipping, columns: of_scan, stop, .. }: &Reading,
+        Reading { chosen, skipping, columns: of_scan, stop }: &Reading,
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
         memory: &ReadMemory,
@@ -1205,12 +1139,8 @@ impl ParquetTable {
             readers.push(Reader { kind, next: 0, place });
         }
         let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
-        let places = (0..columns.columns.len()).map(find).collect();
-        let numbers = columns.columns.iter().position(|column| !column.is_calculated(columns.columns) && self.file_columns.numbers_rows(column.number)).map(|column| {
-            let before = file.metadata.row_groups[..morsel.row_group].iter().map(|group| group.rows).sum::<usize>();
-            RowNumbers { column, first: file_columns::first_number(morsel.file) + before as i64, numbers: vec![] }
-        });
-        Ok(RowGroupBatch { readers, places, of_file: OfFile::new(columns, &self.file_columns, morsel.file), numbers, start: 0, rows: 0 })
+        let outputs = (0..columns.columns.len()).map(find).collect();
+        Ok(RowGroupBatch { readers, outputs, row_groups: &file.metadata.row_groups, row_group: morsel.row_group, before: None, start: 0, rows: 0 })
     }
 }
 
@@ -1228,11 +1158,11 @@ impl Morsel {
 }
 
 /// What a scan does with all of its morsels.
-pub(crate) struct Reading<'a, 'c> {
+pub(crate) struct Reading<'a> {
     pub chosen: Option<&'a ChosenRows>,
     pub skipping: &'a Skipping,
+    /// The columns of the table that it wants. What's fetched goes by these, also if a file has them in another way.
     pub columns: &'a TextKernels<'a>,
-    pub casts: &'a Casts<'c>,
     pub stop: &'a Stop,
 }
 
@@ -1272,23 +1202,16 @@ enum ReaderKind<'a> {
     Lists(Box<ListReader<'a>>),
 }
 
-/// The [numbers of the rows](file_columns::first_number), if a query needs them.
-struct RowNumbers {
-    /// Which column of the query they are.
-    column: usize,
-    /// Of the first row in the row group.
-    first: i64,
-    numbers: Vec<i64>,
-}
-
 /// The current batch of a row group.
 struct RowGroupBatch<'a> {
     readers: Vec<Reader<'a>>,
-    /// Where each column of the query is: its reader, and which of its outputs it is. The others are the same for the whole file, or nothing asks for them, because they
-    /// are calculated from others.
-    places: Vec<Option<(usize, usize)>>,
-    of_file: OfFile<'a>,
-    numbers: Option<RowNumbers>,
+    /// Where each column of the query is: its reader, and which of its outputs it is. Nothing asks for the others, because they aren't in the file, or are calculated from others.
+    outputs: Vec<Option<(usize, usize)>>,
+    /// All row groups of its file, and the number of its own.
+    row_groups: &'a [RowGroup],
+    row_group: usize,
+    /// How many rows are in those before it, once something needs that.
+    before: Option<usize>,
     /// Its first row in the row group, and how many it has.
     start: usize,
     rows: usize,
@@ -1302,19 +1225,7 @@ impl RowGroupBatch<'_> {
 
     /// `are_last` is whether nothing will need other rows of the batch, if there are some.
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
-        let Some((reader, output)) = self.places[column] else {
-            if let Some(RowNumbers { first, numbers, .. }) = self.numbers.as_mut().filter(|numbers| numbers.column == column) {
-                let first = *first + self.start as i64;
-                numbers.clear();
-                numbers.reserve(BATCH + ROWS_PER_STEP);
-                match rows {
-                    None => numbers.extend(first..first + self.rows as i64),
-                    Some(rows) => numbers.extend(rows.iter().map(|row| first + *row as i64)),
-                }
-                return Ok(Some(ColumnBatch { values: numbers.as_ptr().cast(), valid: null() }));
-            }
-            return self.of_file.column(column).map(Some);
-        };
+        let (reader, output) = self.outputs[column].expect("it's a column of the file");
         let place = self.readers[reader].place;
         reading(|| place.to_string(), || self.read_trusted((reader, output), rows, are_last))
     }
@@ -1372,16 +1283,26 @@ impl Columns for RowGroupBatch<'_> {
         self.read(column, Some(rows), are_last)
     }
 
+    /// They are the numbers of the rows.
+    fn places(&mut self, rows: Option<&[u32]>, places: &mut Vec<i64>) {
+        let before = *self.before.get_or_insert_with(|| self.row_groups[..self.row_group].iter().map(|group| group.rows).sum());
+        let first = (before + self.start) as i64;
+        match rows {
+            None => places.extend(first..first + self.rows as i64),
+            Some(rows) => places.extend(rows.iter().map(|row| first + *row as i64)),
+        }
+    }
+
     fn has_list_values(&self, column: usize) -> bool {
-        self.places[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.needs_only_lists()))
+        self.outputs[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.needs_only_lists()))
     }
 
     fn has_items(&self, column: usize) -> bool {
-        self.places[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.has_values_at_places()))
+        self.outputs[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.has_values_at_places()))
     }
 
     fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
-        let (reader, _) = self.places[column].expect("it's a column of the file");
+        let (reader, _) = self.outputs[column].expect("it's a column of the file");
         let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
         let read = || {
             assert!(*next <= self.start, "nothing is read twice");
@@ -1392,7 +1313,7 @@ impl Columns for RowGroupBatch<'_> {
     }
 
     fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
-        let (reader, _) = self.places[column].expect("it's a column of the file");
+        let (reader, _) = self.outputs[column].expect("it's a column of the file");
         let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
         let read = || {
             let end = self.start + self.rows;
@@ -1410,7 +1331,7 @@ impl Columns for RowGroupBatch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cancel, Engine, Options};
+    use crate::{Cancel, Engine, Options, Table, file_table::FileTable};
     use std::path::PathBuf;
 
     /// What's known about whole columns is the same as from the statistics of all row groups, for files with all kinds of columns, and with other ones in each file.
@@ -1432,11 +1353,10 @@ mod tests {
         files.extend(others.into_iter().flatten().map(|file| file.unwrap().path()).filter(|path| path.extension().is_some_and(|ending| ending == "parquet")));
         let single = files.iter().map(|file| vec![file]);
         for files in single.chain([files[..2].iter().collect()]) {
-            let Table::Parquet(table) = engine.open(&files).unwrap() else { unreachable!("they are Parquet files") };
+            let Table::Files(FileTable { contents: Contents::Parquet(table), .. }) = engine.open(&files).unwrap() else { unreachable!("they are Parquet files") };
             let types: Vec<Type> = table.columns.iter().map(|column| column.ty).collect();
             let facts = Facts::of_pieces(table.pieces(), &types, |piece, column| table.statistics(piece, column));
-            let own = table.known_facts();
-            assert_eq!((own.most_rows, &own.columns[..types.len()]), (facts.most_rows, &facts.columns[..]), "{files:?}");
+            assert_eq!(table.facts(), facts, "{files:?}");
         }
         std::fs::remove_dir_all(folder).unwrap();
     }

@@ -153,6 +153,7 @@ struct Table {
     used: Var<X>,
     /// The slot of the group that was found.
     group: Var<P>,
+    strides: Vec<Var<X>>,
 }
 
 struct Partitions {
@@ -259,13 +260,15 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         (number, Column { ty: column.ty, pointers })
     });
     let columns = columns.collect();
-    let table = uses(|s| matches!(s, Step::FindGroup { .. } | Step::OnlyGroup)).then(|| Table {
+    let numbers = steps.iter().find_map(|step| if let Step::GroupAt { numbers } = step { Some(numbers.len()) } else { None }).unwrap_or(0);
+    let table = uses(|s| matches!(s, Step::FindGroup { .. } | Step::OnlyGroup | Step::GroupAt { .. })).then(|| Table {
         slots: pointer(f, offset_of!(GroupState, slots)),
         end: pointer(f, offset_of!(GroupState, slots_end)),
         shift: number(f, offset_of!(GroupState, shift)),
         mask: number(f, offset_of!(GroupState, mask)),
         used: number(f, offset_of!(GroupState, used)),
         group: f.uninitialized(),
+        strides: (1..numbers).map(|key| number(f, offset_of!(GroupState, strides) + (key - 1) * 8)).collect(),
     });
     let partitions = uses(|s| matches!(s, Step::Push { .. })).then(|| Partitions {
         rooms: pointer(f, offset_of!(GroupState, partitions)),
@@ -1023,6 +1026,18 @@ impl Generator<'_> {
             Step::OnlyGroup => {
                 let table = self.table.as_ref().unwrap();
                 let group = f.get(table.slots);
+                return f.set(table.group, group);
+            }
+            Step::GroupAt { numbers } => {
+                let (table, size) = (self.table.as_ref().unwrap(), self.layout.size);
+                let first = get(&numbers[0]).number;
+                let mut group = if size.is_power_of_two() && size <= 16 { f.add_p_scaled(table.slots, first, size.ilog2() as usize) } else {
+                    let size = f.constant::<X>(size as u64);
+                    f.madd_p(table.slots, first, size)
+                };
+                for (number, stride) in numbers[1..].iter().zip(&table.strides) {
+                    group = f.madd_p(group, get(number).number, *stride);
+                }
                 return f.set(table.group, group);
             }
             Step::Push { hash, fields } => {

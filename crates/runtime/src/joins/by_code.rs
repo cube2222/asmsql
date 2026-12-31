@@ -18,7 +18,7 @@ use compiler::{ColumnBatch, ColumnType, KeyFinder, ROWS_PER_STEP};
 use extension::NumberDictionary;
 use std::{ptr::null, slice::from_raw_parts, time::{Duration, Instant}};
 
-/// Whether joins look up the entries of dictionaries. Anything but the default is only for tests and experiments.
+/// Whether joins and groups do something once for each entry of a dictionary, and not for each row. Anything but the default is only for tests and experiments.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ByCode {
     /// If it's faster.

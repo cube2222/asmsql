@@ -24,7 +24,7 @@ pub use rows::{Scalar, changes_of_products};
 pub use concat::{CONCAT_SLACK, TextWriter};
 pub use texts::{branch_if_any, branch_if_different, first_bytes};
 
-use crate::{Bytes, ColumnBatch, Comparison, Input, Pipeline, PipelineColumn, ROWS_PER_STEP, Step, TEXT_SLACK, WindowState, math, pieces::Piece};
+use crate::{Bytes, ColumnBatch, Comparison, Input, MOST_CODES, Pipeline, PipelineColumn, ROWS_PER_STEP, Step, TEXT_SLACK, WindowState, math, pieces::Piece};
 use backend::{Builder, Cond, Function, Label, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
@@ -46,6 +46,8 @@ pub struct GroupState {
     pub mask: u64,
     /// The number of slots that are taken.
     pub used: u64,
+    /// For [`Step::GroupAt`](crate::Step::GroupAt): how many bytes one more in each number after the first one is.
+    pub strides: [u64; MOST_CODES - 1],
     /// Where the groups of each partition go.
     pub partitions: *mut PartitionRoom,
     /// A group goes to partition `hash >> partition_shift & partition_mask`.

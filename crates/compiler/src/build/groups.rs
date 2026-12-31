@@ -37,6 +37,8 @@
 //! parts of all others are merged from those of a larger one, see [`sets`]. In the end, the groups of all of them are rows of the same result, or
 //! go into the same grouping after that.
 
+mod by_code;
+
 use super::{
     Ending, Query, RunningKey, Table,
     first::FirstKeys,
@@ -50,8 +52,8 @@ use crate::{Aggregate, Arithmetic, BestRow, Bounds, Column, ColumnType, Constant
 use std::{iter::repeat_n, ops::Range};
 
 /// Takes the groupings of the plan, starting with the one that reads the table.
-/// If the rows are groups already, `early` says what they have.
-pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: Hashing, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Grouped> {
+/// If the rows are groups already, `early` says what they have. `can_have_codes` is whether they really come from a table.
+pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: Hashing, running: Option<RunningKey>, early: Option<&EarlyStates>, can_have_codes: bool) -> Result<Grouped> {
     let first = if let ([query], None) = (&queries[..], &running) { FirstKeys::new(query, ending, table).map(|first| (query.clone(), first)) } else { None };
     let mut levels: Vec<Level> = vec![];
     let mut facts = table.facts();
@@ -101,6 +103,8 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
     let place = |number: usize| order.iter().position(|other| *other == number).expect("all of them are there");
 
     let scan: Vec<Ways<OverTable>> = from_table.iter().map(|number| levels[*number].over(table, None, early)).collect();
+    let can_have_codes = can_have_codes && sorted.is_empty() && first.is_none() && early.is_none() && running.is_none();
+    let by_code = if let ([number], true) = (&from_table[..], can_have_codes) { by_code::by_code(&levels[*number], table) } else { None };
     // Not if there's something to count or to filter, or if a row could fail that isn't looked at then.
     let row_can_fail = scan.iter().any(|ways| ways.aggregate.all.can_fail()) || table.can_fail() || table.filter_can_fail();
     let any_is_right = levels.len() == 1 && ends.len() == 1 && levels[0].stored.states.is_empty() && levels[0].query.having.is_none() && ending.sort.is_empty();
@@ -137,7 +141,9 @@ pub fn build(queries: Vec<Query>, ending: &Ending, table: &mut Table, hashing: H
         let rows = if let RowsToSort::OfGroups { from, rows } = sorted.rows { RowsToSort::OfGroups { from: place(from), rows } } else { sorted.rows };
         SortedGroups { to: place(to), rows, ..sorted }
     }).collect();
-    Ok(Grouped { scan, sorted, groupings, enough, first: first_groups, table: group_table, output })
+    // Groups are only complete at the end of a dictionary then, which can be much later than once there are enough of them.
+    let by_code = by_code.filter(|_| enough.is_none());
+    Ok(Grouped { scan, sorted, groupings, enough, first: first_groups, by_code, table: group_table, output })
 }
 
 /// What the rows of a table have for the states of a grouping if they are groups themselves, see [`early`].
@@ -947,6 +953,11 @@ impl<S: Source> Builder<'_, S> {
             return steps.push(Step::Push { hash, fields: keys });
         }
         steps.push(Step::FindGroup { hash, keys, often_new: way == Way::AggregateNew });
+        self.add_to_group(steps);
+    }
+
+    /// Adds a row to the group that was found.
+    fn add_to_group(&mut self, steps: &mut Steps) {
         for kept in &self.stored.states {
             if let State::Texts { value, separator } = &kept.state && let Origin::Values = self.source.origin(&kept.state) {
                 // That doesn't have to become a part of its own first.

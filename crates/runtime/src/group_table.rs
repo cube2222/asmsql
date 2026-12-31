@@ -48,10 +48,10 @@ pub struct Buffers {
 
 /// The values of a column, whatever their type is, and a bit for each row that says whether it isn't null.
 #[derive(Default)]
-struct Column {
-    values: Vec<u64>,
-    valid: Vec<u64>,
-    has_nulls: bool,
+pub struct Column {
+    pub values: Vec<u64>,
+    pub valid: Vec<u64>,
+    pub has_nulls: bool,
 }
 
 impl Column {
@@ -87,6 +87,13 @@ pub struct GroupBatch<'a> {
     columns: &'a [Column],
     results: &'a mut [Results],
     pub rows: usize,
+}
+
+impl<'a> GroupBatch<'a> {
+    /// For columns that are there already, by their number.
+    pub fn new(functions: &'a TextKernels<'a>, columns: &'a [Column], results: &'a mut [Results], rows: usize) -> Self {
+        GroupBatch { functions, columns, results, rows }
+    }
 }
 
 impl Buffers {

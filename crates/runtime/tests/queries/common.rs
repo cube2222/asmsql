@@ -1,7 +1,7 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
-use runtime::{Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value, Zone};
+use runtime::{ByCode, Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value, Zone};
 use std::{
     io::Write,
     ops::{Deref, DerefMut},
@@ -92,7 +92,7 @@ pub fn grouping_engines() -> Vec<(&'static str, InTime)> {
 
 pub fn all_grouping_engines() -> Vec<(&'static str, InTime)> {
     // Otherwise, most tables here would be too small for some of the ways.
-    let groups = |strategy, merge_size, hash_mask| GroupOptions { look_at_slots: 0, strategy, table_size: 0, merge_size, hash_mask, many_groups: 1, few_rows: 1 << 20, large_texts: 5000, ..Default::default() };
+    let groups = |strategy, merge_size, hash_mask| GroupOptions { look_at_slots: 0, strategy, table_size: 0, merge_size, hash_mask, many_groups: 1, few_rows: 1 << 20, large_texts: 5000, by_code: if merge_size == 1 { ByCode::Always } else { ByCode::Adaptive }, ..Default::default() };
     let (all, large) = (u32::MAX, usize::MAX);
     let options = [
         ("default", GroupOptions::default()),

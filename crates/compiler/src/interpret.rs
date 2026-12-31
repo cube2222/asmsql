@@ -362,6 +362,12 @@ impl Row<'_> {
                     self.group = Some(vec![]);
                     continue;
                 }
+                Step::GroupAt { numbers } => {
+                    let place: Vec<i64> = numbers.iter().map(number).collect();
+                    results.table.entry(place.clone()).or_insert_with(|| vec![0; self.layout.fields.len()]);
+                    self.group = Some(place);
+                    continue;
+                }
                 Step::FindGroup { keys, .. } => {
                     let key = self.with_known_texts(keys.iter().map(number).collect(), &results.table);
                     results.table.entry(key.clone()).or_insert_with(|| vec![0; self.layout.fields.len() - self.layout.keys]);

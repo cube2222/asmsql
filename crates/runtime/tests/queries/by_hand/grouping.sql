@@ -28,3 +28,14 @@ SELECT count(*), sum(n), min(k), max(k) FROM (SELECT c_name || c_address AS k, s
 SELECT DISTINCT c_mktsegment, p_type FROM lineitem JOIN orders ON o_orderkey = l_orderkey JOIN customer ON c_custkey = o_custkey JOIN part ON p_partkey = l_partkey
 ;
 SELECT a.p_brand, b.p_container, count(*) FROM part AS a JOIN part AS b ON a.p_size = b.p_size AND a.p_partkey = b.p_partkey + 1 GROUP BY a.p_brand, b.p_container
+;
+-- Keys whose columns have dictionaries, also if they're calculated
+SELECT l_shipmode, l_returnflag, count(*), sum(l_quantity), avg(l_discount), max(l_receiptdate) FROM lineitem GROUP BY ALL
+;
+SELECT year(l_shipdate) AS y, upper(l_linestatus) AS status, count(*), max(l_extendedprice) FROM lineitem WHERE l_discount > 0.05 AND l_shipmode <> 'MAIL' GROUP BY ALL
+;
+SELECT l_suppkey, count(*) AS n, sum(l_extendedprice) AS price, min(l_commitdate) FROM lineitem WHERE l_shipinstruct IN ('NONE', 'COLLECT COD') GROUP BY l_suppkey HAVING count(*) > 350
+;
+SELECT o_orderstatus, count(DISTINCT o_clerk), sum(o_totalprice) FROM orders WHERE o_orderpriority LIKE '1%' GROUP BY o_orderstatus
+;
+SELECT l_shipinstruct, l_shipmode, count(*), stddev(l_quantity) FROM lineitem WHERE l_orderkey < 30000 OR l_orderkey > 5990000 GROUP BY ROLLUP (l_shipinstruct, l_shipmode)

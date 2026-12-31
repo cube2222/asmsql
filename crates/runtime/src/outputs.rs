@@ -47,6 +47,41 @@ struct NumberBuffers {
     expanded: Vec<u32>,
 }
 
+impl NumberBuffers {
+    /// The codes of these rows, without gaps for nulls, how many they are, and a bit for each row that says whether it has one.
+    fn codes(&mut self, Texts { values, count: present, rows: all, valid }: Texts, rows: Option<&[u32]>) -> (*const u32, usize, *const u8) {
+        let TextValues::Codes(all_codes, _) = values else { unreachable!("it has a dictionary") };
+        let NumberBuffers { positions, codes, valid: some_valid, .. } = self;
+        // If they are only for some rows, these are the ones.
+        match rows.filter(|rows| rows.len() != all) {
+            None => (all_codes, present, valid),
+            Some(rows) if valid.is_null() => {
+                unsafe { pick(ColumnType::Int32, all_codes, rows, codes) };
+                (codes.as_ptr(), rows.len(), null())
+            }
+            Some(rows) => {
+                find_some(unsafe { from_raw_parts(valid, all.div_ceil(8)) }, rows, positions, some_valid);
+                unsafe { pick(ColumnType::Int32, all_codes, positions, codes) };
+                (codes.as_ptr(), positions.len(), some_valid.as_ptr())
+            }
+        }
+    }
+
+    /// Makes gaps for nulls, where the number is 0.
+    fn expand(&mut self, numbers: *const u32, count: usize, valid: *const u8, rows: usize) -> *const u32 {
+        if valid.is_null() {
+            return numbers;
+        }
+        self.expanded.resize(ROOM, 0);
+        if count > 0 {
+            unsafe { decode(Decoder::Expand { ty: ColumnType::Int32 })(numbers.cast(), rows.div_ceil(8), valid.cast_mut(), self.expanded.as_mut_ptr().cast()) };
+        } else {
+            self.expanded.fill(0);
+        }
+        self.expanded.as_ptr()
+    }
+}
+
 struct Output<'a> {
     function: Option<TextKernel<'a>>,
     /// If it's a function of another output, which one.
@@ -133,36 +168,20 @@ impl<'a> Outputs<'a> {
     }
 
     /// For each of these rows, the number that somebody has for the entry of its text, or 0 if it's null. These stay there until the next call.
-    pub fn as_numbers(&mut self, Texts { values, count: present, rows: all, valid }: Texts, rows: Option<&[u32]>, of_entries: &[u32]) -> *const u32 {
-        let TextValues::Codes(codes, dictionary) = values else { unreachable!("it has a dictionary") };
-        assert!(of_entries.len() >= dictionary.count);
-        let NumberBuffers { positions, codes: some_codes, valid: some_valid, numbers, expanded } = &mut *self.numbers;
-        // If they are only for some rows, these are the ones.
-        let rows = rows.filter(|rows| rows.len() != all);
-        let (codes, count, valid) = match rows {
-            None => (codes, present, valid),
-            Some(rows) if valid.is_null() => {
-                unsafe { pick(ColumnType::Int32, codes, rows, some_codes) };
-                (some_codes.as_ptr(), rows.len(), null())
-            }
-            Some(rows) => {
-                find_some(unsafe { from_raw_parts(valid, all.div_ceil(8)) }, rows, positions, some_valid);
-                unsafe { pick(ColumnType::Int32, codes, positions, some_codes) };
-                (some_codes.as_ptr(), positions.len(), some_valid.as_ptr())
-            }
-        };
+    pub fn as_numbers(&mut self, texts: Texts, rows: Option<&[u32]>, of_entries: &[u32]) -> *const u32 {
+        let (codes, count, valid) = self.numbers.codes(texts, rows);
+        let NumberBuffers { numbers, .. } = &mut *self.numbers;
         numbers.resize(ROOM, 0);
+        // Every code has an entry.
         unsafe { pick_at(ColumnType::Int32, of_entries.as_ptr().cast(), codes, count, numbers.as_mut_ptr().cast()) };
-        if valid.is_null() {
-            return numbers.as_ptr();
-        }
-        expanded.resize(ROOM, 0);
-        if count > 0 {
-            unsafe { decode(Decoder::Expand { ty: ColumnType::Int32 })(numbers.as_ptr().cast(), rows.map_or(all, |rows| rows.len()).div_ceil(8), valid.cast_mut(), expanded.as_mut_ptr().cast()) };
-        } else {
-            expanded.fill(0);
-        }
-        expanded.as_ptr()
+        let numbers = numbers.as_ptr();
+        self.numbers.expand(numbers, count, valid, rows.map_or(texts.rows, |rows| rows.len()))
+    }
+
+    /// The codes of these rows. They also stay there until the next call.
+    pub fn codes(&mut self, texts: Texts, rows: Option<&[u32]>) -> ColumnBatch {
+        let (codes, count, valid) = self.numbers.codes(texts, rows);
+        ColumnBatch { values: self.numbers.expand(codes, count, valid, rows.map_or(texts.rows, |rows| rows.len())).cast(), valid }
     }
 
     /// The same for texts without gaps for nulls, for all of their rows or only for some of them. If it's called again for the same batch, it can only be for fewer rows.

@@ -12,7 +12,7 @@ use crate::{
     random_columns::random_column,
 };
 use compiler::IntervalKind;
-use runtime::{BoxFuture, End, Engine, Filtering, Options, PartOptions, Schema, SkipOptions, Storage, Table, Type};
+use runtime::{BoxFuture, ByCode, End, Engine, Filtering, Options, PartOptions, Schema, SkipOptions, Storage, Table, Type};
 use std::{
     io,
     ops::Range,
@@ -128,6 +128,7 @@ fn check_table(seed: u64) {
     let (threads, parts) = if seed % 4 == 1 { (3, PartOptions { rows: 64 * (1 + seed as usize % 40), least: Duration::ZERO }) } else { (1, PartOptions::default()) };
     let mut chosen = Options { threads, filtering, enough_known: 0, skip, parts, ..options() };
     chosen.optimizer.only_large_decimals = seed % 5 == 0;
+    chosen.groups.by_code = [ByCode::Always, ByCode::Always, ByCode::Adaptive, ByCode::Never][seed as usize / 2 % 4];
     let mut engine = Engine::new(chosen);
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();

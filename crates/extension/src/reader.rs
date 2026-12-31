@@ -189,6 +189,9 @@ pub trait PassOn {
 
     fn end_morsel(&mut self);
 
+    /// The entries of all [dictionaries](crate::ReadBatch::dictionary) so far go away after this. A reader that has some has to call it before that, also if they are for texts.
+    fn end_dictionaries(&mut self) -> Result<()>;
+
     /// Passes the next rows on. The first ones of a part are number 0, and `rows` says which of them these are.
     ///
     /// # Safety

@@ -125,6 +125,10 @@ impl PassOn for FromFile<'_, '_> {
         self.sink.end_morsel();
     }
 
+    fn end_dictionaries(&mut self) -> extension::Result<()> {
+        Ok(self.sink.end_dictionaries()?)
+    }
+
     fn ends_at_errors(&self) -> bool {
         self.sink.ends_at_errors()
     }
@@ -282,9 +286,16 @@ impl Columns for FileBatch<'_, '_> {
         let (number, _) = self.in_files.places[column].expect("it has a dictionary");
         let StoredColumn { outputs, loaded, .. } = &mut self.stored[number];
         let Some((Loaded::Values(Values::Texts(texts)), _)) = *loaded else {
-            return Ok(self.columns.read_as(number, rows, numbers)?.values.cast());
+            return Ok(self.columns.read_as(number, rows, Some(numbers))?.values.cast());
         };
         Ok(outputs.as_mut().expect("the texts are there").as_numbers(texts, rows, numbers))
+    }
+
+    fn codes(&mut self, column: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
+        let (number, _) = self.in_files.places[column].expect("it has a dictionary");
+        let StoredColumn { outputs, loaded, .. } = &mut self.stored[number];
+        let Some((Loaded::Values(Values::Texts(texts)), _)) = *loaded else { return Ok(self.columns.read_as(number, rows, None)?) };
+        Ok(outputs.as_mut().expect("the texts are there").codes(texts, rows))
     }
 
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {

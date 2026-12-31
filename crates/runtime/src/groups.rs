@@ -21,6 +21,7 @@
 
 mod early;
 pub mod before;
+mod by_code;
 mod first;
 mod on_disk;
 mod running;
@@ -30,6 +31,7 @@ use crate::{
     batch::{Batch, Columns, OfTable, TableKernel},
     copy,
     group_table,
+    joins,
     limit::{QueryMemory, Reservation},
     pieces::{Buffers, Finisher, PieceRoom},
     result::Rows,
@@ -41,6 +43,8 @@ use crate::{
     text::{GroupTexts, OldTexts, Texts},
 };
 use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, LARGEST_KNOWN, Layout, LeftOfGroup, NOT_FULL, Next, Output, OverTable, PLACES_IN_MORSEL, PartitionRoom, RowsToSort, RunningGroups, Ways, size_for};
+use by_code::{ByCode, Places};
+pub use by_code::rows_by_code;
 use first::{First, LOOK_AT_SLOTS, SharedFirst};
 use on_disk::{OnDisk, Unfinished};
 use running::complete_all;
@@ -71,6 +75,8 @@ pub struct GroupOptions {
     pub large_texts: usize,
     /// If only the first groups are needed, a thread looks at the ones in its table after this many rows for each slot.
     pub look_at_slots: usize,
+    /// Whether rows find their group by the codes of their keys.
+    pub by_code: joins::ByCode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,7 +91,7 @@ pub enum Strategy {
 
 impl Default for GroupOptions {
     fn default() -> Self {
-        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, few_shared: FEW_SHARED, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded, many_groups: START_SLOTS / 2, few_rows: 8, large_texts: 4 << 20, look_at_slots: LOOK_AT_SLOTS }
+        GroupOptions { strategy: Strategy::Adaptive, table_size: 1 << 20, merge_size: 1 << 19, few_shared: FEW_SHARED, hash_mask: u32::MAX, merge_early: MergeEarly::IfNeeded, many_groups: START_SLOTS / 2, few_rows: 8, large_texts: 4 << 20, look_at_slots: LOOK_AT_SLOTS, by_code: joins::ByCode::Adaptive }
     }
 }
 
@@ -132,11 +138,13 @@ pub struct Kernels<'a> {
     groupings: Vec<Ways<TableKernel<'a>>>,
     /// For rows that are sorted, unless they are groups.
     to_sort: Vec<Option<TableKernel<'a>>>,
+    by_code: Option<ByCode<'a>>,
 }
 
 impl<'a> Kernels<'a> {
-    pub fn new(query: &'a Grouped) -> Self {
+    pub fn new(query: &'a Grouped, options: &Options, memory: &'a QueryMemory) -> Self {
         Kernels {
+            by_code: query.by_code.as_ref().filter(|_| options.groups.by_code != joins::ByCode::Never).map(|by_code| ByCode::new(by_code, options.groups.by_code, memory)),
             groupings: query.scan.iter().map(|ways| ways.each(TableKernel::new)).collect(),
             to_sort: query.sorted.iter().map(|sorted| sorted.rows_of_table().map(TableKernel::new)).collect(),
         }
@@ -938,6 +946,8 @@ pub struct Worker<'a> {
     /// One for each grouping of the first stage.
     collectors: Vec<Collector<'a>>,
     first: Option<First<'a>>,
+    /// The groups at the places of their codes, if that's possible.
+    places: Option<Places<'a>>,
     /// For all rows that are sorted. If they are groups, nothing is written here.
     writers: Vec<Writer<'a>>,
     /// For passing rows from one loop to the next.
@@ -956,7 +966,8 @@ impl<'a> Worker<'a> {
         let (kernels, batch) = (&shared.tables[0].kernels, shared.tables[0].batch());
         let collectors = shared.stage(0).map(|number| Collector::new(shared, number, START_SLOTS)).collect::<Result<_>>()?;
         let first = shared.first.as_ref().map(First::new);
-        Ok(Worker { shared, kernels, batch, collectors, first, writers, hashes: buffer(), numbers: buffer(), place: 0, seen: 0 })
+        let places = kernels.by_code.as_ref().map(Places::new);
+        Ok(Worker { shared, kernels, batch, collectors, first, places, writers, hashes: buffer(), numbers: buffer(), place: 0, seen: 0 })
     }
 }
 
@@ -979,6 +990,22 @@ where
     'a: 'b,
 {
     let left = unsafe { batch.start(columns, rows, state)? };
+    unsafe { add_left(batch, columns, left, groupings, rows_to_sort, place, [hashes, numbers]) }
+}
+
+/// The same for a batch that has already started.
+unsafe fn add_left<'a, 'b>(
+    batch: &mut Batch,
+    columns: &mut dyn Columns,
+    left: usize,
+    groupings: impl Iterator<Item = (&'b mut Collector<'a>, &'b Ways<TableKernel<'b>>)>,
+    rows_to_sort: impl Iterator<Item = (&'b mut Writer<'a>, &'b TableKernel<'b>)>,
+    place: u64,
+    [hashes, numbers]: [&mut [u32]; 2],
+) -> Result<()>
+where
+    'a: 'b,
+{
     let left_rows = batch.left_rows().map_or(NO_STATE.left, |rows| rows.as_ptr());
     let mut needed = 0;
     for (collector, ways) in groupings.filter(|_| left > 0) {
@@ -1004,10 +1031,11 @@ where
 impl Sink for Worker<'_> {
     fn start_table(&mut self, number: usize) {
         (self.kernels, self.batch) = (&self.shared.tables[number].kernels, self.shared.tables[number].batch());
+        self.places = self.kernels.by_code.as_ref().map(Places::new);
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let Worker { shared, kernels, batch, collectors, first, writers, hashes, numbers, place, seen } = self;
+        let Worker { shared, kernels, batch, collectors, first, places, writers, hashes, numbers, place, seen } = self;
         if let Some(expected) = shared.expected_rows {
             let left = expected.saturating_sub(*seen);
             for collector in &mut *collectors {
@@ -1017,7 +1045,20 @@ impl Sink for Worker<'_> {
         *seen += rows;
         let state = first.as_mut().map_or(NO_STATE, First::state);
         let rows_to_sort = writers.iter_mut().zip(&kernels.to_sort).filter_map(|(writer, kernel)| Some((writer, kernel.as_ref()?)));
-        unsafe { add_batch(batch, columns, rows, &state, collectors.iter_mut().zip(&kernels.groupings), rows_to_sort, *place, [hashes, numbers])? };
+        let left = unsafe { batch.start(columns, rows, &state)? };
+        let by_code = match &mut *places {
+            Some(places) if left > 0 => unsafe { places.add(batch, columns, left, &mut collectors[0], [hashes, numbers])? },
+            _ => None,
+        };
+        if let Some(places) = places
+            && left > 0
+        {
+            batch.expect_numbers(by_code.is_some() && places.shared.needs_only_numbers);
+        }
+        match by_code {
+            Some(needed) => batch.end(needed),
+            None => unsafe { add_left(batch, columns, left, collectors.iter_mut().zip(&kernels.groupings), rows_to_sort, *place, [hashes, numbers])? },
+        }
         *place += rows as u64;
         if let Some(first) = first {
             first.added(&collectors[0].table, rows)?;
@@ -1032,6 +1073,18 @@ impl Sink for Worker<'_> {
         let number = self.shared.stop.start_morsel(number);
         self.place = (number as u64) << PLACES_IN_MORSEL;
         self.collectors.iter_mut().for_each(|collector| collector.start_morsel(number));
+    }
+
+    fn end_dictionaries(&mut self) -> Result<()> {
+        let Worker { shared, places, collectors, hashes, numbers, seen, .. } = self;
+        let Some(places) = places else { return Ok(()) };
+        if let Some(expected) = shared.expected_rows {
+            // So far, these rows weren't counted.
+            let (collector, coming) = (&mut collectors[0], places.most_rows());
+            let left = expected.saturating_sub(*seen) as f64 * (collector.added + coming) as f64 / (*seen).max(1) as f64;
+            collector.to_come = Some(left as usize + coming);
+        }
+        places.end_dictionaries(&mut collectors[0], [hashes, numbers])
     }
 }
 
@@ -1500,6 +1553,7 @@ fn finish_with<'a>(
     let mut to_sort: Vec<Vec<Writer>> = shared.sorted.iter().map(|_| vec![]).collect();
     let mut threads: Vec<Thread> = vec![];
     for worker in workers {
+        assert!(!worker.places.is_some_and(|places| places.are_used()), "whoever reads the table says before a dictionary goes away");
         let mut thread = Thread::new(shared, target);
         thread.collectors.iter_mut().zip(worker.collectors).for_each(|(own, collector)| *own = Some(collector));
         threads.push(thread);

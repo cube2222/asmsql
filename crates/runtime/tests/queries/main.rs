@@ -28,6 +28,7 @@ mod file_options;
 mod first_groups;
 mod folders;
 mod functions;
+mod grouped_by_code;
 mod grouped_first;
 mod grouping_sets;
 #[path = "../broken/handmade.rs"]

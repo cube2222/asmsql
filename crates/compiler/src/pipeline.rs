@@ -395,9 +395,40 @@ pub struct Grouped {
     pub enough: Option<usize>,
     /// If only the first ones by their keys are needed.
     pub first: Option<FirstGroups>,
+    /// If rows can go to groups by the codes of their keys before they get to the only grouping of the first stage.
+    pub by_code: Option<ByCode>,
     /// If it's set, the groupings make rows of this table, and not of the result.
     pub table: Option<Box<GroupTable<OverTable>>>,
     pub output: Output,
+}
+
+/// Another way to group the rows of a table, for as long as the columns that the keys are about have codes for the same dictionaries: there's a place for each combination of codes, which
+/// has the numbers of a group. In the end, these places are the rows of another table, which go to the usual grouping.
+#[derive(Debug)]
+pub struct ByCode {
+    pub keys: Vec<KeyWithCodes>,
+    /// Adds rows to the groups at their places. The layout has no keys.
+    pub rows: OverTable,
+    /// The columns of the other table that are fields of the places, with their numbers. All others are the entries of the dictionaries, and have the number of the column with the codes.
+    pub states: Vec<(usize, Field)>,
+    /// Reads the other table, and only takes places that have rows.
+    pub scan: Scan,
+    pub places: Ways<OverTable>,
+}
+
+/// How many columns can have codes at most.
+pub const MOST_CODES: usize = 4;
+
+#[derive(Clone, Copy, Debug)]
+pub struct KeyWithCodes {
+    /// In the table, and the type of its entries.
+    pub number: usize,
+    pub ty: ColumnType,
+    /// The positions of the column and its codes in the scan.
+    pub column: usize,
+    pub codes: usize,
+    /// Then its first place is for nulls, and each entry has the one after its code.
+    pub nullable: bool,
 }
 
 /// How to find out which groups can still be among the first ones. All others may not have all of their rows, so they are left out by [`Step::KeepFirst`] once the last bound
@@ -763,6 +794,8 @@ pub struct PipelineColumn {
     pub comparison: Option<(Comparison, [usize; 2])>,
     /// If it's set, this isn't read, but made from other columns.
     pub made: Option<Arc<Made>>,
+    /// If it's set, these are the codes of the column at this position, which whoever runs the pipeline puts there. See [`ByCode`].
+    pub codes_of: Option<usize>,
     pub ty: ColumnType,
     pub nullable: bool,
 }
@@ -882,7 +915,7 @@ impl PartialEq for Made {
 impl PipelineColumn {
     /// Something that isn't read from the table, so that only its type matters.
     pub fn plain(ty: ColumnType, nullable: bool) -> Self {
-        PipelineColumn { number: 0, function: None, of: None, comparison: None, made: None, ty, nullable }
+        PipelineColumn { number: 0, function: None, of: None, comparison: None, made: None, codes_of: None, ty, nullable }
     }
 
     /// The positions of the columns that this is calculated from. Empty if it's read, which includes functions of what's read.
@@ -907,7 +940,7 @@ impl PipelineColumn {
 
     /// Whether whoever reads the table has nothing to do with it.
     pub fn is_calculated(&self, columns: &[PipelineColumn]) -> bool {
-        self.made.is_some() || self.comparison.is_some() || self.of.is_some_and(|of| columns[of].is_calculated(columns))
+        self.made.is_some() || self.comparison.is_some() || self.codes_of.is_some() || self.of.is_some_and(|of| columns[of].is_calculated(columns))
     }
 }
 
@@ -1398,6 +1431,8 @@ pub enum Step {
     MergePieces { field: usize, part: [Value; 3], separator: ConstantText },
     /// Without keys, there's only one group, in the first slot.
     OnlyGroup,
+    /// Takes the group at a place: the first number, plus each other one times its [stride](crate::GroupState::strides).
+    GroupAt { numbers: Vec<Value> },
     /// Copies a text to where it can stay, if there's room.
     CopyText,
     /// Appends a group with these fields to a partition.
@@ -1516,7 +1551,7 @@ impl Step {
             Step::CountRows { .. } | Step::CountValues { .. } | Step::Extreme { .. } | Step::FindGroup { .. } => false,
             // Their totals are only put together at the end, in `Whole`.
             Step::Sum { .. } | Step::SumLow { .. } | Step::SumHigh { .. } | Step::CombineBits { .. } | Step::Add { .. } | Step::Raise { .. } | Step::MergeBits { .. } | Step::Sketch { .. } => false,
-            Step::RaiseText { .. } | Step::OnlyGroup | Step::CopyText => false,
+            Step::RaiseText { .. } | Step::OnlyGroup | Step::GroupAt { .. } | Step::CopyText => false,
             Step::IfBetter { .. } | Step::Set { .. } | Step::SetText { .. } | Step::EndIf => false,
             Step::AppendText { .. } | Step::OnlyPiece { .. } | Step::OnlyShort { .. } | Step::Item { .. } | Step::MergePieces { .. } => false,
             Step::Buffer { .. } | Step::Push { .. } | Step::Output { .. } => false,
@@ -1597,6 +1632,7 @@ impl Step {
         match self {
             Step::Column { .. } | Step::Constant { .. } | Step::CountRows { .. } | Step::BufferedHash(_) | Step::Place { .. } | Step::Field { .. } => vec![],
             Step::OnlyGroup | Step::CopyText | Step::Text { .. } | Step::Null { .. } => vec![],
+            Step::GroupAt { numbers } => numbers.clone(),
             Step::Select { condition, then, otherwise, .. } => vec![*condition, *then, *otherwise],
             Step::Arithmetic { left, right, check, .. } => [*left, *right].into_iter().chain(check.and_then(|c| c.when)).collect(),
             Step::Limit { value, check, .. } => [*value].into_iter().chain(check.when).collect(),
@@ -1911,6 +1947,7 @@ impl fmt::Display for Step {
             Step::Item { out, value, ty, is_second } => write!(f, "{out} = {} half of {ty:?} item {value}", if *is_second { "second" } else { "first" }),
             Step::MergePieces { field, part, separator } => write!(f, "append pieces {} and {separator:?} to group.{field}", list(part)),
             Step::OnlyGroup => write!(f, "take the only group"),
+            Step::GroupAt { numbers } => write!(f, "take the group at {}", list(numbers)),
             Step::CopyText => write!(f, "copy text"),
             Step::Push { hash, fields } => write!(f, "append {} to partition of {hash}", list(fields)),
             Step::Output { cells } => write!(f, "output {}", list(cells)),

@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory() as folder:
     for kind in ["csv", "json"]:
         subprocess.run([programs[0], f"COPY (SELECT * FROM '{data}/tpch/tables/lineitem.parquet' LIMIT 200000) TO '{folder}/lines.{kind}'"], check=True, stdout=subprocess.DEVNULL)
     sums, slower, wrong = [0, 0], [], []
-    print(f"{'CPU time in ms':24}{'before':>9}{'after':>9}")
+    print(f"{f'CPU time in ms, best of {rounds}':27}{'before':>9}{'after':>9}")
     for name, sql in queries.items():
         if names and not any(part.lower() in name.lower() for part in names):
             continue
@@ -77,8 +77,8 @@ with tempfile.TemporaryDirectory() as folder:
         is_slower, is_wrong = times[1] > noise * times[0], measured[programs[0]][0][1] != measured[programs[1]][0][1]
         slower += [name] * is_slower
         wrong += [name] * is_wrong
-        print(f"{name:24}{times[0]:9.1f}{times[1]:9.1f} {times[1] / times[0] - 1:+7.1%}{'   <- slower' if is_slower else ''}{'   <- another result' if is_wrong else ''}", flush=True)
-print(f"{'all together':24}{sums[0]:9.1f}{sums[1]:9.1f} {sums[1] / sums[0] - 1:+7.1%}")
+        print(f"{name:27}{times[0]:9.1f}{times[1]:9.1f} {times[1] / times[0] - 1:+7.1%}{'   <- slower' if is_slower else ''}{'   <- another result' if is_wrong else ''}", flush=True)
+print(f"{'all together':27}{sums[0]:9.1f}{sums[1]:9.1f} {sums[1] / sums[0] - 1:+7.1%}")
 if slower:
     print(f"Slower: {', '.join(slower)}. If that stays when you run only these again, look for the reason.")
 sys.exit(1 if wrong else 0)

@@ -2188,6 +2188,7 @@ impl Memory {
             shift: (32 - bits - random.below(8)) as u64,
             mask: (1 << bits) - 1,
             used: 0,
+            strides: [0; 3],
             partitions: memory.partition_rooms.as_mut_ptr(),
             full: NOT_FULL,
             start: 0,

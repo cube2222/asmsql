@@ -96,10 +96,21 @@ struct Dictionary<'a> {
     /// something else from the file.
     readable: usize,
     room: usize,
+    /// Whether somebody may still have the address of the entries, so that they have to stay there.
+    is_shared: bool,
     /// Whoever wants something for each entry can tell from this whether it's still the same one.
     number: u64,
     /// What the values are replaced by, see [`ColumnReader::read_as`].
-    in_place: Option<(*const u32, usize)>,
+    in_place: Option<InPlace>,
+}
+
+/// What rows get in place of the entry of their code.
+#[derive(Clone, Copy)]
+enum InPlace {
+    /// One of so many numbers.
+    Numbers(*const u32, usize),
+    /// The code, which is below this one.
+    Code(usize),
 }
 
 /// Where to look up codes.
@@ -107,8 +118,10 @@ struct Dictionary<'a> {
 enum Entries {
     /// Every code with the width of the page has its place.
     All(*const u8),
-    /// Codes have to be compared with their number first.
+    /// Codes have to be compared with their number first. Then only they are needed if there's null.
     Some(*const u8, usize),
+    /// Only the codes are needed.
+    Codes,
 }
 
 /// How many times more codes than values there can be before it's better to compare all of them with the number of values.
@@ -146,13 +159,16 @@ impl Dictionary<'_> {
     /// number of values, which is usually more than half of that.
     fn entries(&mut self, ty: ColumnType, code_width: usize) -> Entries {
         let (codes, width) = (1 << code_width, ty.width());
-        if let Some((numbers, known)) = self.in_place {
-            return if codes <= known { Entries::All(numbers.cast()) } else { Entries::Some(numbers.cast(), self.count) };
+        match self.in_place {
+            Some(InPlace::Numbers(numbers, known)) => return if codes <= known { Entries::All(numbers.cast()) } else { Entries::Some(numbers.cast(), self.count) },
+            Some(InPlace::Code(most)) => return if codes <= most { Entries::Codes } else { Entries::Some(null(), self.count) },
+            None => {}
         }
-        if self.count == 0 || codes > (self.count * MANY_CODES).max(SMALL_DICTIONARY) {
+        let has_to_move = codes > self.readable && codes > self.room;
+        if self.count == 0 || codes > (self.count * MANY_CODES).max(SMALL_DICTIONARY) || has_to_move && self.is_shared {
             return Entries::Some(self.start, self.count);
         }
-        if codes > self.readable && codes > self.room {
+        if has_to_move {
             // They can be in the same buffer already.
             let values = unsafe { from_raw_parts(self.start, self.count * width) }.to_vec();
             self.buffer.clear();
@@ -186,7 +202,7 @@ impl<'a> ColumnReader<'a> {
         let picked = aligned(picked, (BATCH + 8) * 8 + PADDING);
 
         let mut pages = Pages::new(pages, ahead, memory);
-        let dictionary = Dictionary { page: pages.dictionary(), page_buffer: dictionary_page, buffer: dictionary, memory, start: null(), count: 0, readable: 0, room: 0, number: *dictionaries, in_place: None };
+        let dictionary = Dictionary { page: pages.dictionary(), page_buffer: dictionary_page, buffer: dictionary, memory, start: null(), count: 0, readable: 0, room: 0, is_shared: false, number: *dictionaries, in_place: None };
         ColumnReader {
             ty,
             physical,
@@ -244,15 +260,20 @@ impl<'a> ColumnReader<'a> {
         let page = self.open.as_ref().expect("it was just opened");
         let codes = page.values.different_codes()?;
         let Dictionary { start: entries, count, number, .. } = self.dictionary;
-        (count > 0 && self.pages.have_codes(rows.saturating_sub(page.rows))).then_some(NumberDictionary { entries, count, number, codes: codes.max(count) })
+        if count == 0 || !self.pages.have_codes(rows.saturating_sub(page.rows)) {
+            return None;
+        }
+        self.dictionary.is_shared = true;
+        Some(NumberDictionary { entries, count, number, codes: codes.max(count) })
     }
 
-    /// The same as [`Self::read`] or [`Self::read_some`] for rows with codes, but with a number in place of each value.
-    pub fn read_as(&mut self, rows: usize, wanted: Option<&[u32]>, numbers: &[u32]) -> ColumnBatch {
+    /// The same as [`Self::read`] or [`Self::read_some`] for rows with codes, but with one of these numbers in place of each value, or the code itself.
+    pub fn read_as(&mut self, rows: usize, wanted: Option<&[u32]>, numbers: Option<&[u32]>) -> ColumnBatch {
         let ty = std::mem::replace(&mut self.ty, ColumnType::Int32);
         let codes = self.open.as_ref().and_then(|page| page.values.different_codes()).expect("it has a dictionary");
-        assert!(numbers.len() >= codes.max(self.dictionary.count));
-        self.dictionary.in_place = Some((numbers.as_ptr(), numbers.len()));
+        let most = codes.max(self.dictionary.count);
+        assert!(numbers.is_none_or(|numbers| numbers.len() >= most));
+        self.dictionary.in_place = Some(numbers.map_or(InPlace::Code(most), |numbers| InPlace::Numbers(numbers.as_ptr(), numbers.len())));
         self.replace_entries();
         let batch = match wanted {
             None => self.read(rows),
@@ -267,13 +288,18 @@ impl<'a> ColumnReader<'a> {
     fn replace_entries(&mut self) {
         let Some(page) = &mut self.open else { return };
         let entries = match page.values.encoded {
-            Encoded::Checked { .. } => self.dictionary.in_place.map_or(self.dictionary.start, |(numbers, _)| numbers.cast()),
-            Encoded::Dictionary(Codes { width, dictionary: Some(_), .. }) => match self.dictionary.entries(self.ty, width) {
-                Entries::All(entries) => entries,
+            Encoded::Checked { .. } => match self.dictionary.in_place {
+                Some(InPlace::Numbers(numbers, _)) => Some(numbers.cast()),
+                Some(InPlace::Code(_)) => None,
+                None => Some(self.dictionary.start),
+            },
+            Encoded::Dictionary(Codes { width, are_of_entries: true, .. }) => match self.dictionary.entries(self.ty, width) {
+                Entries::All(entries) => Some(entries),
+                Entries::Codes => None,
                 Entries::Some(..) => unreachable!("there's something for all codes"),
             },
             // It only has nulls.
-            _ => null(),
+            _ => return,
         };
         page.values.replace_entries(self.ty, entries);
     }
@@ -290,6 +316,7 @@ impl<'a> ColumnReader<'a> {
                 self.dictionary.load(self.ty, self.physical, self.stored);
                 match self.dictionary.entries(self.ty, width) {
                     Entries::All(values) => Encoded::Dictionary(Codes::new(width, Some(values))),
+                    Entries::Codes => Encoded::Dictionary(Codes { are_of_entries: true, ..Codes::new(width, None) }),
                     Entries::Some(values, count) => {
                         let codes = Values::new(ColumnType::Int32, Encoded::Dictionary(Codes::new(width, None)), std::mem::replace(&mut content, Content::uncompressed(&[])));
                         Encoded::Checked { codes: Box::new(codes), buffer: vec![], values, count }
@@ -555,7 +582,7 @@ pub enum Encoded<'a> {
     /// Plain as well, but not stored in the way that the type needs.
     Converted(Physical),
     Dictionary(Codes),
-    /// The same if there may be codes without a value. They are unpacked first, and then compared with the number of values.
+    /// The same if there may be codes without a value. They are unpacked first, and then compared with the number of values. If there's null in place of these, only the codes are needed.
     Checked { codes: Box<Values<'a>>, buffer: Vec<u8>, values: *const u8, count: usize },
     Delta(Delta),
     /// The first bytes of all values, then all second ones, and so on. `at` is the number of the next value.
@@ -568,6 +595,8 @@ pub struct Codes {
     width: usize,
     /// Something for every code with this width. If there is none, the values are the codes themselves, with 32 bits.
     dictionary: Option<*const u8>,
+    /// Whether they stand for the entries of a dictionary, also if there's something else in place of these now.
+    are_of_entries: bool,
     run: Run,
     /// The last group that was unpacked, if not all of it was needed.
     last: [u32; 8],
@@ -589,12 +618,12 @@ enum Run {
 
 impl Codes {
     pub fn new(width: usize, dictionary: Option<*const u8>) -> Self {
-        Codes { width, dictionary, run: Run::Packed { count: 0 }, last: [0; 8] }
+        Codes { width, dictionary, are_of_entries: dictionary.is_some(), run: Run::Packed { count: 0 }, last: [0; 8] }
     }
 
     /// For values with one bit each, up to the end of the page. That's the same as a single packed run.
     fn bits() -> Self {
-        Codes { width: 1, dictionary: None, run: Run::Packed { count: usize::MAX / 8 * 8 }, last: [0; 8] }
+        Codes { run: Run::Packed { count: usize::MAX / 8 * 8 }, ..Codes::new(1, None) }
     }
 
     /// The value for a code.
@@ -859,24 +888,25 @@ impl<'a> Values<'a> {
     /// How many different codes there can be, if they stand for the values of a dictionary.
     fn different_codes(&self) -> Option<usize> {
         match self.encoded {
-            Encoded::Dictionary(Codes { width, dictionary: Some(_), .. }) => Some(1 << width),
+            Encoded::Dictionary(Codes { width, are_of_entries: true, .. }) => Some(1 << width),
             Encoded::Checked { count, .. } => Some(count),
             _ => None,
         }
     }
 
-    /// Looks up the next codes somewhere else, where there are values of this type.
-    fn replace_entries(&mut self, ty: ColumnType, entries: *const u8) {
+    /// Looks up the next codes somewhere else, where there are values of this type. Without anything, they are the values themselves.
+    fn replace_entries(&mut self, ty: ColumnType, entries: Option<*const u8>) {
         let (before, width) = (self.ty.width(), ty.width());
         self.ty = ty;
         match &mut self.encoded {
-            Encoded::Checked { values, .. } => *values = entries,
-            Encoded::Dictionary(codes) if codes.dictionary.is_some() => {
-                codes.dictionary = Some(entries);
+            Encoded::Checked { values, .. } => *values = entries.unwrap_or(null()),
+            Encoded::Dictionary(codes) => {
+                codes.dictionary = entries;
                 // Those that were decoded already are the last ones of their group.
                 let left = (self.extra_end - self.extra_start) / before;
                 for (code, to) in codes.last[8 - left..].iter().zip(self.extra.chunks_exact_mut(width)) {
-                    to.copy_from_slice(unsafe { from_raw_parts(entries.add(*code as usize * width), width) });
+                    let from = entries.map_or((&raw const *code).cast(), |entries| unsafe { entries.add(*code as usize * width) });
+                    to.copy_from_slice(unsafe { from_raw_parts(from, width) });
                 }
                 (self.extra_start, self.extra_end) = (0, left * width);
             }
@@ -1024,6 +1054,9 @@ fn look_up(ty: ColumnType, codes: &mut [u8], count: usize, values: *const u8, kn
     let codes = &mut codes.as_chunks_mut::<4>().0[..count + ROWS_PER_STEP];
     codes[count..].fill([0; 4]);
     check_codes(codes[..count].iter().map(|code| u32::from_le_bytes(*code)), known);
+    if values.is_null() {
+        return out[..count * 4].copy_from_slice(codes[..count].as_flattened());
+    }
     assert!(out.len() >= count.next_multiple_of(ROWS_PER_STEP) * ty.width());
     unsafe { pick_at(ty, values, codes.as_ptr().cast(), count, out.as_mut_ptr()) };
 }

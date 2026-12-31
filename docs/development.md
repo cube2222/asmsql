@@ -33,6 +33,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 ## Measuring
 
 - Only compare versions in turns, never with numbers from another time. Below about 3%, `compare.py` can't show a difference.
+- Two builds of the same code can differ by up to 12% in CPU time for queries that spend their time on the footers of Parquet files, and they do so in every run. So compare with a second build before looking for a reason in the change.
 - Short queries need a warm-up of about 0.1 s, and the first run of a query can take several times as long.
 - On Linux, how a file got into the page cache [matters a lot](research/20261228-reading-files.md#how-a-file-got-into-the-page-cache). `cargo bench` takes care of that, other scripts don't.
 - The MacBook Air gets up to 40% slower under sustained load. `cargo bench` waits until macOS doesn't slow down the CPU anymore, and says which queries got too hot anyway. Measure all engines in the same run there.

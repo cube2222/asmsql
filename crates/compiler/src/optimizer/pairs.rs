@@ -162,7 +162,7 @@ impl<'a> Sizes<'a> {
 
     /// Takes over what turned out to be the case for tables that were stored.
     pub(super) fn counted(mut self, counted: &[KeyCount]) -> Self {
-        for KeyCount { table, keys, rows, different } in counted {
+        for KeyCount { table, keys, rows, different, .. } in counted {
             let input = self.inputs[*table];
             self.rows.insert(input, (*rows).max(1) as f64);
             let mut left = (*different).max(1) as f64;

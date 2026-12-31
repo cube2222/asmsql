@@ -1,6 +1,6 @@
 //! Collects the rows of a table that are left after its filters and lookups. Each thread has some of them.
 
-use super::{Stored, find, joined::Matches, lookup::KeyKernel, on_disk::{Collecting, PartitionWriter}, position, table::{Carrying, StoredTable}};
+use super::{Stored, copies::{OwnPairs, PairCount}, find, joined::Matches, lookup::KeyKernel, on_disk::{Collecting, PartitionWriter}, position, table::{Carrying, StoredTable}};
 use crate::{
     Result, Type,
     batch::{Batch, Columns, Picked},
@@ -287,6 +287,9 @@ pub struct Worker<'a, 'c, 'm> {
     picked: Vec<Picked>,
     /// For each table with rows that are carried.
     pairs: Vec<Pairs>,
+    /// If it stops once it's clear that there will be far too many of these.
+    counting: Option<&'a PairCount>,
+    counted: OwnPairs,
     morsel: usize,
 }
 
@@ -316,7 +319,7 @@ impl<'a, 'm> Collected<'a, 'm> {
 }
 
 impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
-    pub fn new(shared: &'a Shared<'a>, batch: Batch<'a>, stored: &'a Stored<'a>, done: Collected<'c, 'm>, memory: &'m QueryMemory) -> Self {
+    pub fn new(shared: &'a Shared<'a>, batch: Batch<'a>, stored: &'a Stored<'a>, done: Collected<'c, 'm>, counting: Option<&'a PairCount>, memory: &'m QueryMemory) -> Self {
         let copied = shared.kept().map(|kept| (kept.stored() == ColumnType::Text).then(|| Box::new(Copied::new()))).collect();
         let picked = shared.kept().map(|_| Picked::default()).collect();
         let mut all_made = vec![];
@@ -326,7 +329,7 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
             values
         };
         let carried = shared.carried.iter().map(|(_, carrying)| (find(stored, carrying.table()), values(carrying))).collect();
-        Worker { shared, batch, memory, carried, _made: all_made, done, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP], picked, pairs: shared.carried.iter().map(|_| Pairs::default()).collect(), morsel: 0 }
+        Worker { shared, batch, memory, carried, _made: all_made, done, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP], picked, pairs: shared.carried.iter().map(|_| Pairs::default()).collect(), counting, counted: OwnPairs::default(), morsel: 0 }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
@@ -373,6 +376,9 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
         let ((rows, keys), width) = (rows_with_keys, self.shared.key.rows.width);
         let Some((next, pairs)) = pairs.split_first_mut() else {
             let positions: Vec<u32> = own.iter().map(|own| rows[*own as usize]).collect();
+            if let Some(counting) = self.counting {
+                self.counted.add(positions.len(), positions.last().copied(), counting)?;
+            }
             self.keys.clear();
             self.keys.reserve(own.len() * width + ROWS_PER_STEP);
             if let Some(keys) = keys {
@@ -480,9 +486,11 @@ impl Sink for Worker<'_, '_, '_> {
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let left = unsafe { self.batch.start(columns, rows, &NO_STATE)? };
+        self.counted.start(rows, left);
         if left > 0 {
             self.add(columns, left)?;
         }
+        self.counted.end();
         self.batch.end(left);
         Ok(())
     }

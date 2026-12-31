@@ -172,7 +172,7 @@ fn every_query_on_disk() {
         give_memory_back();
     };
     std::thread::scope(|scope| {
-        for _ in 0..2 {
+        for _ in 0..random::number("AT_ONCE", 2) {
             scope.spawn(|| while let Some(query) = queries.get(next.fetch_add(1, Relaxed)) { check(query) });
         }
     });

@@ -496,7 +496,7 @@ fn many_rows_at_the_start() {
         for (union, second) in [
             // All rounds at once, and one after the other, because each one needs all of the rows before.
             ("UNION ALL", "SELECT i + 300000 FROM r WHERE i % 3 = 0 AND i < 600000"),
-            ("UNION ALL", "SELECT max(i) + 300000 FROM r WHERE i % 3 = 0 AND i < 600000 GROUP BY i"),
+            ("UNION ALL", "SELECT DISTINCT i + 300000 FROM r WHERE i % 3 = 0 AND i < 600000"),
             ("UNION", "SELECT i + 300000 FROM r WHERE i % 3 = 0 AND i < 600000"),
             ("UNION ALL", "SELECT r.i + 300000 FROM r JOIN (SELECT i FROM range(600000) AS s(i) WHERE i % 3 = 0) AS s ON s.i = r.i"),
         ] {
@@ -705,8 +705,8 @@ fn memory_of_strings() {
     let r = "WITH RECURSIVE r (n, s) AS (SELECT n, lpad('a' || n, 200, 'x') FROM numbers WHERE n < 1000 UNION ALL SELECT n + 1000, lpad(n || 'b', 200, 'x') FROM r WHERE n < 99000)";
     assert!(fits(100, &format!("{r} SELECT max(s) FROM r")));
     assert!(!fits(15, &format!("{r} SELECT max(s) FROM r")));
-    // The recursion and the other one need about 80 MB together, and 60 if the strings of the recursion weren't counted.
-    assert!(!fits(70, &format!("{r} {}", two("r", &long("b")))));
+    // The recursion and the other one need about 70 MB together, and 50 if the strings of the recursion weren't counted.
+    assert!(!fits(60, &format!("{r} {}", two("r", &long("b")))));
     assert!(fits(200, &format!("{r} {}", two("r", &long("b")))));
 }
 

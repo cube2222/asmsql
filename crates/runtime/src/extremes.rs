@@ -10,15 +10,15 @@ impl Engine {
     /// `None` if it's another kind of query, or if that's not faster.
     pub(crate) fn run_over_extremes(&self, table: &Table, plan: &Plan, hashing: Hashing, memory: &QueryMemory, cancel: &Cancel) -> Result<Option<Rows>> {
         let Table::Parquet(parquet) = table else { return Ok(None) };
-        let Some(over) = plan.over_extremes(&|column| parquet.has_extremes(column)) else { return Ok(None) };
-        let (mut parts, [known, left], others) = parquet.extremes(&over.columns, &over.conditions);
+        let Some(over) = plan.over_extremes(&|column| parquet.known().has_extremes(column)) else { return Ok(None) };
+        let (mut parts, [known, left], pieces) = parquet.known().extremes(&over.columns, &over.conditions);
         if !over.is_worth_it(known, left, self.options.enough_known, parquet.is_remote()) {
             return Ok(None);
         }
         let OverExtremes { plan, columns, rest, search, .. } = over;
         if left > 0 {
             let rest = Pipelines::new(&rest, hashing)?;
-            parts.push(only_row(&self.run_table(&others.clone().into(), &rest, None, memory, cancel)?, &columns));
+            parts.push(only_row(&self.run_table(&parquet.without(pieces.clone()).into(), &rest, None, memory, cancel)?, &columns));
         }
         let is_count = |column: &ExtremeColumn| !matches!(column, ExtremeColumn::Values(_));
         parts.push(columns.iter().map(|column| [is_count(column).then_some(0); 2]).collect());
@@ -29,7 +29,8 @@ impl Engine {
         };
         let mut columns: Vec<_> = columns.iter().enumerate().map(column).collect();
         if let Some(search) = search {
-            let found = self.run_table(&parquet.without_others(&others).into(), &Pipelines::new(&search, hashing)?, None, memory, cancel)?;
+            let others = (0..parquet.known().table.pieces().len()).filter(|piece| !pieces.contains(piece)).collect();
+            let found = self.run_table(&parquet.without(others).into(), &Pipelines::new(&search, hashing)?, None, memory, cancel)?;
             columns.extend(found.columns().iter().map(|column| (String::new(), only_value(&found, column, 2 * parts.len()))));
         }
         let table = MemoryTable::new(columns);

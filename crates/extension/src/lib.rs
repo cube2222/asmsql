@@ -12,6 +12,7 @@ mod facts;
 mod format;
 mod kernels;
 mod memory;
+mod statistics;
 mod storage;
 mod types;
 mod zones;
@@ -25,6 +26,7 @@ pub use facts::{Column, Estimate, Facts, MomentPattern, ReadAs, Schema, Unsuppor
 pub use format::{FileFormat, GivenOption, Names, OpenFile, Opener, Setting, WrongOption};
 pub use kernels::{Compiled, SharedKernels, compile, working_time};
 pub use memory::{Buffer, Counted, Memory, ReadMemory};
+pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, Storage};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
 pub use zones::{CYCLE, Zone};

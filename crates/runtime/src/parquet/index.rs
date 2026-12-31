@@ -10,8 +10,8 @@
 //! If the file is in memory already, the reader just skips these pages. Otherwise, only the others are [fetched](OfColumn).
 
 use super::{
-    InFile, ParquetFile, ParquetTable, ends_by,
-    metadata::{PageBounds, PageIndex, Piece, RowGroup},
+    InFile, ParquetFile, ParquetTable,
+    metadata::{PageBounds, PageIndex, PartOfColumn, RowGroup},
     search::{LEAST_REMOTE, LEAST_SAVED, Success},
     thrift::{Field, Reader},
 };
@@ -19,8 +19,10 @@ use crate::{
     bound::{Bound, Start},
     broken::{catch, require},
     schedule::Stop,
+    skipping::ends_by,
     storage::{FileBytes, Storage},
 };
+use extension::Statistics;
 use compiler::{Condition, FirstKey, KeyCondition, Scan, TextCondition, TextKeyCondition};
 use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
@@ -112,19 +114,19 @@ impl OfColumn {
     }
 
     /// What was read of it, in the order of its rows.
-    pub fn pieces<'a>(&'a self, ranges: &'a [FileBytes]) -> Vec<Piece<'a>> {
+    pub fn pieces<'a>(&'a self, ranges: &'a [FileBytes]) -> Vec<PartOfColumn<'a>> {
         let (range, has_start, runs, starts) = match self {
-            OfColumn::Whole(range) => return vec![Piece::Pages { data: &ranges[*range], starts: None }],
+            OfColumn::Whole(range) => return vec![PartOfColumn::Pages { data: &ranges[*range], starts: None }],
             OfColumn::Pages { range, has_start, runs, starts } => (*range, *has_start, runs, starts),
         };
         // Pages can be empty, so there can also be some without any rows between two runs.
-        let missing = |pages: Range<usize>| Some(starts[pages.end] - starts[pages.start]).filter(|rows| *rows > 0).map(|rows| Piece::Missing { rows });
+        let missing = |pages: Range<usize>| Some(starts[pages.end] - starts[pages.start]).filter(|rows| *rows > 0).map(|rows| PartOfColumn::Missing { rows });
         let mut pieces = vec![];
-        pieces.extend(has_start.then(|| Piece::Pages { data: &ranges[range], starts: Some(&starts[..1]) }));
+        pieces.extend(has_start.then(|| PartOfColumn::Pages { data: &ranges[range], starts: Some(&starts[..1]) }));
         let mut next = 0;
         for (pages, data) in runs.iter().zip(&ranges[range + has_start as usize..]) {
             pieces.extend(missing(next..pages.start));
-            pieces.push(Piece::Pages { data, starts: Some(&starts[pages.start..=pages.end]) });
+            pieces.push(PartOfColumn::Pages { data, starts: Some(&starts[pages.start..=pages.end]) });
             next = pages.end;
         }
         pieces.extend(missing(next..starts.len() - 1));
@@ -239,7 +241,7 @@ impl PageFilter {
         for column in &self.columns {
             let Some(pages) = Pages::read(table, file, group, *column, &read) else { continue };
             has_index = true;
-            rows = in_both(&rows, &pages.rows_where(|page| self.can_pass(*column, page, &pages.bounds)));
+            rows = in_both(&rows, &pages.rows_where(|page| self.can_pass(*column, pages.bounds.of(page, table.columns[*column].ty))));
             if self.first.as_ref().is_some_and(|first| first.keys[0].column == *column) {
                 of_first = Some(pages);
             }
@@ -269,15 +271,11 @@ impl PageFilter {
     }
 
     /// Whether any row of a page can pass, going by a single column.
-    fn can_pass(&self, column: usize, page: usize, bounds: &PageBounds) -> bool {
-        let is_about_texts = self.texts.iter().any(|condition| condition.column == column) || self.text_keys.iter().any(|condition| condition.column == column);
-        let texts = || bounds.texts(page).is_some_and(|[min, max]| {
-            self.texts.iter().filter(|condition| condition.column == column).all(|condition| condition.can_hold(min, max))
-                && self.text_keys.iter().filter(|condition| condition.column == column).all(|condition| condition.can_hold(min, max))
-        });
-        self.numbers.iter().filter(|condition| condition.column == column).all(|condition| bounds.can_match(page, condition))
-            && self.keys.iter().filter(|condition| condition.column == column).all(|condition| bounds.can_match_key(page, condition))
-            && (!is_about_texts || texts())
+    fn can_pass(&self, column: usize, (rows, known): (usize, Statistics)) -> bool {
+        self.numbers.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold(rows, condition))
+            && self.keys.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_key(rows, condition))
+            && self.texts.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_text(rows, condition))
+            && self.text_keys.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_text_key(rows, condition))
     }
 
     /// For the record of a statement.
@@ -292,13 +290,15 @@ impl First {
     /// once some of these pages were read.
     fn stretches(&self, rows: &[Range<usize>], pages: &Pages, table: &ParquetTable, file: usize, group: &RowGroup, stop: &Stop) -> (Vec<Stretch>, usize) {
         let of_table = &table.columns[self.keys[0].column];
-        let nullable = of_table.files[file].can_have_nulls(group);
+        // Pages don't say it if the whole row group has none.
+        let nullable = of_table.files[file].statistics(group, &table.files[file].metadata, of_table.ty).can_have_nulls();
         let mut all: Vec<(Stretch, Vec<Start>)> = vec![];
         for page in 0..pages.count() {
             let [mut least, mut most] = [vec![], vec![]];
+            let (rows_of_page, known) = pages.bounds.of(page, of_table.ty);
+            let known = if nullable { known } else { Statistics { nulls: Some(0), ..known } };
             for key in &self.keys {
-                let nullable = nullable && pages.bounds.can_have_nulls(page);
-                let [first, last] = ends_by(key, || pages.bounds.values(page, of_table.ty), || pages.bounds.texts(page), nullable);
+                let [first, last] = ends_by(key, &known, rows_of_page, of_table.ty);
                 least.push(first);
                 most.push(last);
             }

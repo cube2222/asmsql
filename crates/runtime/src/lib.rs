@@ -53,6 +53,7 @@ mod sample;
 mod schedule;
 mod seen;
 mod sink;
+mod skipping;
 mod snappy;
 mod sort;
 mod spill;

@@ -17,6 +17,12 @@ pub struct Start {
     pub text: Option<Arc<[u8]>>,
 }
 
+impl From<(u64, Option<&[u8]>)> for Start {
+    fn from((word, text): (u64, Option<&[u8]>)) -> Self {
+        Start { word, text: text.map(Into::into) }
+    }
+}
+
 impl Start {
     /// Its string as something that's sorted in the order of the rows. If it isn't known, it could be the smallest one.
     pub fn text_in_order(&self, descending: bool) -> Option<(Option<Arc<[u8]>>, Option<Reverse<Arc<[u8]>>>)> {

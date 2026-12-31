@@ -31,7 +31,14 @@ struct StoredColumn<'a> {
     outputs: Option<Outputs<'a>>,
     buffers: Option<&'a mut OutputsBuffers>,
     /// What was read of it in the current batch, if something is calculated from it, and for how many rows.
-    loaded: Option<(Values, usize)>,
+    loaded: Option<(Loaded, usize)>,
+}
+
+#[derive(Clone, Copy)]
+enum Loaded {
+    Values(Values),
+    /// See [`ReadBatch::unread`].
+    Unread(ColumnBatch),
 }
 
 impl<'a, 's> FromFile<'a, 's> {
@@ -112,12 +119,16 @@ impl FileBatch<'_, '_> {
             None => {
                 // Nothing needs the rest of the batch later.
                 let only = rows.filter(|_| are_last || wanted.len() == 1);
-                let read = match self.columns.read(number, only)? {
-                    None => return Ok(None),
-                    // Nothing asks for these again.
-                    Some(Values::Rows(values)) if self.kernels.is_plain(self.in_files, number) => return Ok(Some(values)),
-                    Some(values @ Values::Rows(_)) => (values, only.map_or(self.rows, |only| only.len())),
-                    Some(values @ Values::Texts(texts)) => (values, texts.rows),
+                let asked = only.map_or(self.rows, |only| only.len());
+                let unread = if self.kernels.is_within_json(self.in_files, number) { self.columns.unread(number, only)? } else { None };
+                let read = match unread {
+                    Some(unread) => (Loaded::Unread(unread), asked),
+                    None => match self.columns.read(number, only)? {
+                        None => return Ok(None),
+                        // Nothing asks for these again.
+                        Some(Values::Rows(values)) if self.kernels.is_plain(self.in_files, number) => return Ok(Some(values)),
+                        Some(values) => (Loaded::Values(values), if let Values::Texts(texts) = values { texts.rows } else { asked }),
+                    },
                 };
                 outputs.get_or_insert_with(|| Outputs::new(outputs_of(self.kernels, wanted), buffers.take().expect("it's only made once"), self.memory)).start_batch();
                 *loaded.insert(read)
@@ -127,8 +138,12 @@ impl FileBatch<'_, '_> {
         let rows = rows.filter(|_| read == self.rows);
         let outputs = outputs.as_mut().expect("something is calculated from it");
         match values {
-            Values::Rows(values) => outputs.in_place(values, read, output, rows),
-            Values::Texts(texts) => outputs.output(texts, output, rows),
+            Loaded::Values(Values::Rows(values)) => outputs.in_place(values, read, output, rows),
+            Loaded::Values(Values::Texts(texts)) => outputs.output(texts, output, rows),
+            Loaded::Unread(unread) => {
+                let kernels: Vec<_> = wanted.iter().map(|column| &self.in_files.of_unread[*column]).collect();
+                outputs.within_json(unread, (&kernels, &*self.columns), read, output, rows)
+            }
         }
         .map(Some)
     }

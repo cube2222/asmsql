@@ -37,7 +37,7 @@ pub use splice::{STACK as STACK_OF_CHANGES, kernel as change_kernel};
 pub use check::kernel as check_kernel;
 pub use condition::Filter;
 pub use contains::Contains;
-pub use find::{InLine, MOST_TOGETHER, kernel as find_kernel};
+pub use find::{MOST_TOGETHER, kernel as find_kernel};
 pub use parse::is_valid;
 pub use string::escaped;
 

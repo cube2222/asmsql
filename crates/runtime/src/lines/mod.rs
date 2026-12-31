@@ -786,7 +786,7 @@ impl Failure {
 pub struct Scan<'a> {
     table: LineTable,
     pieces: Pieces,
-    plan: batch::ScanPlan<'a>,
+    plan: batch::ScanPlan,
     files: Vec<FileScan<'a>>,
     pool: &'a Arc<BufferPool>,
     /// See [`Self::count_rows`], and [`Self::with_limit`].

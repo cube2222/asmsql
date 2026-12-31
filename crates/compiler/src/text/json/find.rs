@@ -44,17 +44,8 @@ pub const MANY: u64 = 1 << 62;
 /// The most functions that can share a kernel. Instructions can't reach more results.
 pub const MOST_TOGETHER: usize = 32;
 
-/// Some JSON in a line of a file. It starts with a value, and there can be anything after that.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct InLine {
-    pub start: *const u8,
-    /// Where the line ends. If there's no value, that's the same as the start.
-    pub end: *const u8,
-}
-
 /// See [`TextFn`](super::super::TextFn). Stops at a text that it can't do. With several functions, each result is a string with their results.
-/// If the texts are `in_lines`, it gets [`InLine`] instead of texts, and also stops at those that are broken.
+/// If the texts are `in_lines`, it gets [`Unread`](extension::Unread) instead of texts, and also stops at those that are broken.
 pub fn kernel(functions: &[JsonFunction], in_lines: bool) -> Function {
     if let [function] = functions && function.is_alone() {
         return collect::kernel(function, in_lines);

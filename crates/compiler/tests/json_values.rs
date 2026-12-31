@@ -3,10 +3,11 @@
 use backend::{Function, Kernel, Pool};
 use compiler::{
     Bytes, JsonFunction, JsonRecord, RowFunction, TEXT_SLACK, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
-    json_values::{Filter, Form, Found, InLine, JsonChange, Path, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
+    json_values::{Filter, Form, Found, JsonChange, Path, MISSING, MOST_TOGETHER, Shape, Step, find_kernel, is_valid, items::{self, ItemsFn, ItemsState, JsonItems}, path},
     lists::{Item, list_of},
     run_text,
 };
+use extension::Unread;
 use kernels::{Row, applied, check_rows};
 use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::{null, null_mut}};
 
@@ -917,7 +918,7 @@ fn records_with_new_strings() {
 /// Where JSON starts in some lines, and where these end. The last one is followed by [`TEXT_SLACK`] bytes, and all others by the next line.
 struct InLines {
     memory: Vec<u8>,
-    texts: Vec<InLine>,
+    texts: Vec<Unread>,
 }
 
 impl InLines {
@@ -932,7 +933,7 @@ impl InLines {
             memory.push(b'\n');
         }
         memory.extend(random.pick(&[&b"{\"a\": 1, \"key\": "[..], b"}", b"\"", b"\\", b"]\n"]).iter().cycle().take(TEXT_SLACK));
-        let texts = places.into_iter().map(|place| InLine { start: memory[place.start..].as_ptr(), end: memory[place.end..].as_ptr() }).collect();
+        let texts = places.into_iter().map(|place| Unread { start: memory[place.start..].as_ptr(), end: memory[place.end..].as_ptr() }).collect();
         InLines { memory, texts }
     }
 

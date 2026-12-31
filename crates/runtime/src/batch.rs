@@ -19,8 +19,9 @@ use compiler::{
     Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
     TextWork, Type, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
+    json_values::{find_kernel, find_unusual},
 };
-use extension::ListValues;
+use extension::{ListValues, Unread};
 use std::{
     ops::Range,
     ptr::null,
@@ -111,6 +112,8 @@ pub struct InFiles {
     pub columns: Vec<(usize, Vec<usize>)>,
     /// Which of these each column of the query is made of, and which of its outputs it is. The others aren't in the files, or are calculated from others.
     pub places: Vec<Option<(usize, usize)>>,
+    /// The kernels for functions of JSON that's still [unread](Unread).
+    pub of_unread: Vec<OnceLock<Kernel>>,
 }
 
 struct ValueKernel {
@@ -133,8 +136,15 @@ impl<'a> TextKernels<'a> {
             for (number, (_, outputs)) in columns.iter().enumerate() {
                 outputs.iter().enumerate().for_each(|(output, column)| places[*column] = Some((number, output)));
             }
-            InFiles { columns, places }
+            InFiles { columns, places, of_unread: self.columns.iter().map(|_| OnceLock::new()).collect() }
         })
+    }
+
+    /// Whether a query only needs values within some JSON. Then it doesn't have to be read as a whole.
+    pub fn is_within_json(&self, InFiles { columns, .. }: &InFiles, number: usize) -> bool {
+        // The others are functions of these.
+        let mut first = columns[number].1.iter().map(|output| &self.columns[*output]).filter(|column| column.of.is_none());
+        first.all(|column| column.function.as_ref().is_some_and(|function| function.in_json().is_some()))
     }
 
     /// Whether this column is needed as it is in the file, and nothing else is calculated from the same one.
@@ -269,6 +279,33 @@ impl<'a> TextKernel<'a> {
         let other = || unsafe { self.other.get_or_init(|| compile(generate)).function() };
         unsafe { run_text(self.function, self.kernel, other, texts, results, &mut work) };
         Ok(())
+    }
+}
+
+/// Like [`TextFn`], but for [`Unread`].
+type UnreadFn = unsafe extern "C" fn(*const Unread, usize, *mut u8, *mut TextWork) -> usize;
+
+impl TextKernel<'_> {
+    /// The same for a function of JSON that nobody has read yet. `text_of` returns the text of a single value, or what's wrong with it.
+    ///
+    /// # Safety
+    /// See [`Self::run`].
+    pub unsafe fn run_unread<'t>(self, kernel: &OnceLock<Kernel>, texts: &[Unread], results: *mut u8, buffers: &mut WorkBuffers, text_of: impl Fn(Unread) -> extension::Result<&'t [u8]>) -> Result<()> {
+        let functions = self.function.in_json().expect("it looks for values in JSON");
+        let find = unsafe { kernel.get_or_init(|| compile(|| find_kernel(functions, true))).function::<UnreadFn>() };
+        let mut work = buffers.reserve(self.function.work_size(texts.iter().map(|text| unsafe { text.end.offset_from_unsigned(text.start) })), self.memory);
+        let mut left = texts;
+        loop {
+            let to = unsafe { results.add((texts.len() - left.len()) * self.function.stored().width()) };
+            let count = unsafe { find(left.as_ptr(), left.len(), to, &mut work) };
+            left = &left[left.len() - count..];
+            let Some((unusual, others)) = left.split_first() else { return Ok(()) };
+            // This looks at the whole value, if there is one, and also finds out what's wrong with it.
+            let text = if unusual.start == unusual.end { b"" } else { text_of(*unusual)? };
+            let to = unsafe { results.add((texts.len() - left.len()) * self.function.stored().width()) };
+            find_unusual(functions, &[Bytes::new(text)], to, &mut work);
+            left = others;
+        }
     }
 }
 

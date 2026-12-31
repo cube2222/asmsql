@@ -54,18 +54,53 @@ trait Opener {
 
 ### A table says what it knows, and the engine does the skipping
 
+**What a format has to do** is two traits with two functions each. (Draft of 2026-12-31. The code still has `Contents` in `file_table.rs` instead.)
+
 ```rust
 trait Table {
-    fn schema(&self) -> &Schema;                     // names, types, and what's known about the values
-    fn pieces(&self) -> &[Piece];                    // such as row groups, with their rows. Can be empty
-    fn statistics(&self, piece: usize, column: usize) -> Statistics<'_>;   // smallest, largest, nulls
-    fn scan(&self, wanted: Wanted, with: &Services) -> Result<Scan>;
+    /// Names and types of the columns, and what's known about them. The engine asks once.
+    fn schema(&self) -> Schema;
+    fn read<'s>(&'s self, wanted: &'s Wanted, with: &'s Services) -> Result<Box<dyn Reader + 's>>;
 }
 trait Reader {
-    /// One thread goes through a part, and passes on batches.
-    fn read(&self, part: Part, worker: &mut Worker, sink: &mut dyn Sink) -> Result<()>;
+    /// The next part, or none. Only one task asks at a time.
+    fn next(&mut self) -> BoxFuture<Result<Option<Part>>>;
+    /// A thread goes through a part, and passes on its batches.
+    fn run(&self, part: Part, worker: &mut Worker, to: &mut dyn PassOn) -> Result<()>;
+}
+struct Part {
+    number: usize,               // its place in the order of the table
+    file: usize,
+    fetch: Vec<Range<u64>>,      // what the engine reads for it. Can be empty
+    own: Box<dyn Any + Send>,    // whatever the reader wants to remember
+}
+struct Wanted {
+    columns: Vec<WantedColumn>,  // which ones, and with which types
+    hints: Hints,
 }
 ```
+
+**What it may do** saves work, and a format that ignores all of it still returns the right result:
+
+| | |
+|---|---|
+| **`Hints`** | Conditions, a limit, which files are needed, which columns filters need first, and questions about a column, such as `a[1]`. The engine checks every row again |
+| **`Table::pieces` and `statistics`** | Then the engine skips row groups, answers from footers, and reads the best ones first. It gives the reader the pieces that are needed, in the order in which it wants them. That's the only thing that a format can't ignore, but only one that has pieces gets it |
+| **`Table::types_in`** | Which columns have another type in a file, or aren't there. The engine casts them |
+| **`Worker`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
+
+**The test for it is a tiny format** that only has the four functions, and ignores everything else. It comes right after `Reader`, to see early whether this is simple enough.
+
+**How others fit:**
+
+| | A part | What's fetched | Pieces |
+|---|---|---|---|
+| Parquet | A row group, or some of its parts | Its columns | Row groups |
+| CSV and JSON | A piece of a file | Its bytes. Compressed files have threads that make more parts | None |
+| Vortex | A range of rows, for `VortexFile::batches` | `VortexFile::needed`. Several parts can need the same bytes, which the engine has to notice | Zones of 8,192 rows, once they were read |
+| PostgreSQL | What has arrived on a connection | Nothing, because `next` brings the data along | None, only estimates |
+
+**One file or thousands:** for the first of many files, each group of them is a table of its own with a reader of its own. Then `scan_one` in `lib.rs` is the same with a single group, and both become one function.
 
 - **`statistics` is enough for a lot:** which pieces no row can pass in, which ones have the best rows, answers from footers, samples and estimates. All of that is in the engine once, and not in each format. Finer things stay with the format, such as pages, Bloom filters and dictionaries.
 - **`Statistics` says how much it's worth:** whether the smallest and largest value are exact or only limits, whether a text was cut off, whether there can be a `NaN`, and how many nulls there are. Skipping only needs limits, but answers need exact values.

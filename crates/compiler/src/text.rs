@@ -435,7 +435,7 @@ impl TextFunction {
         f.finish()
     }
 
-    /// If it only looks for values in JSON, what it does for each text. Then it can also run [right in a file](json::InLine).
+    /// If it only looks for values in JSON, what it does for each text. Then it can also run [right in a file](extension::Unread).
     pub fn in_json(&self) -> Option<&[JsonFunction]> {
         match self {
             TextFunction::Json(function) => Some(std::slice::from_ref(function)),

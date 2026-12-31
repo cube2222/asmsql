@@ -17,7 +17,7 @@ mod storage;
 mod types;
 mod zones;
 
-pub use batch::{BATCH, Bytes, ColumnBatch, Dictionary, ListValues, ROWS_PER_STEP, ReadBatch, SHORT_TEXT, TEXT_SLACK, TextValues, Texts, Values};
+pub use batch::{BATCH, Bytes, ColumnBatch, Dictionary, ListValues, ROWS_PER_STEP, ReadBatch, SHORT_TEXT, TEXT_SLACK, TextValues, Texts, Unread, Values};
 pub use bounds::{Bounds, Exact};
 pub use broken::{broken, catch, fail, reading, require};
 pub use conditions::{Comparison, Condition, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange};

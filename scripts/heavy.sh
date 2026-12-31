@@ -56,6 +56,10 @@ while [ "$(memory MemAvailable)" -lt $needed ]; do sleep 2 9>&-; done
 # Cargo never removes what it keeps for building a crate again faster. Whenever something that the crate depends on changes, there's a new set of several hundred MB, and mostly, nobody
 # needs the old one anymore.
 [ "$1" = cargo ] && find target/*/incremental -mindepth 1 -maxdepth 1 -mmin +75 -exec rm -rf {} + 2> /dev/null
+# The same goes for programs and libraries with a newer version of the same name, which only has another number in it. But only for our own: others have files from build scripts, which cargo
+# doesn't make again.
+[ "$1" = cargo ] && find $(ls crates | sed 's#^#target/debug/build/#') -path '*/out/*' -type f -size +30M -printf '%T@ %p\n' 2> /dev/null | sort -rn |
+    awk -v old=$(($(date +%s) - 3 * 3600)) '{ name = $2; sub(/.*\//, "", name); sub(/-[0-9a-f]+/, "", name); if (seen[name]++ && $1 < old) print $2 }' | xargs -r rm -f
 
 started=$(date +%s)
 # It can be the second time for the same process, see below.

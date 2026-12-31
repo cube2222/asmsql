@@ -41,6 +41,8 @@ pub struct Connection {
     /// How many columns the rows have that come next. `None` if there can't be any rows.
     columns: Option<usize>,
     transaction: Transaction,
+    /// Whether somebody has used it before, for another statement. Then it can be gone although it looks fine, because nobody was listening.
+    pub(crate) is_used: bool,
     early: Option<Early>,
     /// Nothing that comes after this makes sense anymore.
     is_over: bool,
@@ -217,7 +219,7 @@ fn end(to: &mut Vec<u8>) {
 
 impl Connection {
     pub(crate) fn new(wire: Wire, session: Session, route: Route, expected: VecDeque<Expected>, early: Option<Early>) -> Connection {
-        Connection { wire, session, route, expected, columns: None, transaction: Transaction::None, early, is_over: false }
+        Connection { wire, session, route, expected, columns: None, transaction: Transaction::None, is_used: false, early, is_over: false }
     }
 
     pub fn session(&self) -> &Session {

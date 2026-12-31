@@ -132,7 +132,22 @@ TPC-H at scale factor 1 on the same machine, over a socket, with an index for ea
   | Q3, only `lineitem` there | 252 | 259 | 187 | 210 |
   | With 100,000 keys | 254 | 269 | 191 | 228 |
 
-- **A whole call with a small query,** with starting the program, takes about 10 ms, and 60 with DuckDB, which first has to load its extension and look at all tables. The second statement of a call takes 7 to 8 ms for us, and 1 to 2 for DuckDB, because we connect again.
+- **A whole call with a small query,** with starting the program, takes about 10 ms, and 60 with DuckDB, which first has to load its extension and look at all tables. Each further statement of a call takes about 3 ms for us since the connection is kept, instead of 7 to 8, and 1 to 2 for DuckDB.
+
+**With a server far away,** round trips decide. Whole calls in ms, on 2026-12-31, over a proxy that makes each round trip take 10 or 50 ms, also the one for opening a connection. The table has 1M rows. (`cargo bench -p postgres --bench far`. Before and after three changes, which are described below. Before, other jobs ran as well, but that's a small part of these times)
+
+| | 10 ms: before | now | 50 ms: before | now | 50 ms with SCRAM and TLS: before | now |
+|---|---|---|---|---|---|---|
+| One row, by its key | 59 | 55 | 220 | 215 | 431 | 426 |
+| Some rows, with an index that isn't unique | 72 | 54 | 271 | 215 | 486 | 425 |
+| The first 10 rows with a condition | 125 | 56 | 466 | 217 | 856 | 427 |
+| Five statements, each with one row | 251 | 164 | 881 | 646 | 1,532 | 857 |
+| All of the table, two columns | 215 | 168 | 805 | 688 | 1,081 | 951 |
+
+- **Connections are kept between statements,** so each further one takes two round trips: the catalog together with a new snapshot, and the rows.
+- **There's no `EXPLAIN` if the statistics are clear,** because no value of a column with an index is common.
+- **If the first rows may be enough, the next range is only asked for once they weren't.** Before, there was always something to cancel at the end, which takes a new connection. And if a table is needed as a whole, all connections start right away.
+- **What's left for a single row** is one round trip for TCP, two until the catalog is there, or six with SCRAM, TLS and `sslmode=require`, and one for the rows. Only knowing from an earlier call how a server lets us in would save more: three with TLS.
 
 **What keys cost the server,** for 5,500 of the 110,608 pages of `lineitem` and four columns, on one connection. Without any keys, that's 65 ms:
 

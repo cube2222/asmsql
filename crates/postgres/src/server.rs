@@ -14,7 +14,8 @@ use std::{
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
     time::Duration,
 };
-use tokio::{net::lookup_host, runtime::Handle, task::JoinHandle, time::{Instant, timeout}};
+use futures_util::{FutureExt, future::join_all};
+use tokio::{net::lookup_host, runtime::Handle, task::JoinHandle, time::{Instant, sleep, timeout}};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 
 /// A server that we connect to, usually several times.
@@ -31,7 +32,15 @@ pub struct Server {
     is_careful: Arc<AtomicBool>,
     /// What still has to be done, such as cancelling.
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Connections that nobody uses since then. Their last transaction is over as soon as the server has read that.
+    spare: Mutex<Vec<(Instant, Connection)>>,
+    /// Nothing comes after this, so nobody needs a connection anymore.
+    is_over: AtomicBool,
+    keeps_for: Duration,
 }
+
+/// How long a connection stays open without any use. A statement can take long for other reasons, and a server only has so many of them.
+const KEPT: Duration = Duration::from_secs(10);
 
 /// What we know about a server that has let us in.
 struct Known {
@@ -67,7 +76,7 @@ impl Server {
     pub fn new(settings: Settings) -> Result<Server> {
         let has_network = settings.hosts.iter().any(|host| matches!(host.place, Place::Network { .. }));
         let tls = if has_network && settings.encryption.mode != Mode::Disable { Some(tls::Config::new(&settings.encryption)?) } else { None };
-        Ok(Server { settings, tls, known: Mutex::default(), is_careful: Arc::default(), tasks: Mutex::default() })
+        Ok(Server { settings, tls, known: Mutex::default(), is_careful: Arc::default(), tasks: Mutex::default(), spare: Mutex::default(), is_over: AtomicBool::new(false), keeps_for: KEPT })
     }
 
     /// Starts something that nobody waits for right now.
@@ -80,22 +89,81 @@ impl Server {
     /// Waits for everything that still has to be done on the server after a query, such as cancelling, and closing connections after that. All of it has a limit of its own. If the process ended before that,
     /// the server would only notice it later.
     pub async fn finish(&self) {
+        self.is_over.store(true, Relaxed);
+        let spare = std::mem::take(&mut *self.spare.lock().unwrap());
+        join_all(spare.into_iter().map(|(_, connection)| connection.close())).await;
         // The last one of a snapshot closes its connections, which is one more.
+        self.settle().await;
+    }
+
+    /// The same, but others can still come after that.
+    pub async fn settle(&self) {
         while let Some(task) = { self.tasks.lock().unwrap().pop() } {
             _ = task.await;
         }
     }
 
-    /// Connects to the first of the servers that answers, and logs in. The queries are sent as soon as that's possible, as if they were the first ones for [`Connection::send`]. Their results still
+    pub(crate) fn is_over(&self) -> bool {
+        self.is_over.load(Relaxed)
+    }
+
+    /// Closes connections that nobody has used for so long, instead of after ten seconds.
+    pub fn keeping_for(self, time: Duration) -> Server {
+        Server { keeps_for: time, ..self }
+    }
+
+    /// Takes a connection back whose transaction nobody needs anymore. The next one who connects gets it, which saves all round trips for that.
+    pub(crate) fn take_back(self: &Arc<Self>, mut connection: Connection, runtime: &Handle) {
+        if connection.is_over() {
+            return;
+        }
+        if self.is_over() || !connection.is_idle() || connection.send(&[Query::new("ROLLBACK")]).is_err() {
+            return self.start(runtime, connection.close());
+        }
+        // That's so little that the system takes it right away. If it doesn't, it's sent with whatever comes next.
+        _ = connection.flush().now_or_never();
+        connection.is_used = true;
+        self.spare.lock().unwrap().push((Instant::now(), connection));
+        let (server, time) = (Arc::downgrade(self), self.keeps_for);
+        runtime.spawn(async move {
+            sleep(time).await;
+            let Some(server) = server.upgrade() else { return };
+            let old: Vec<_> = server.spare.lock().unwrap().extract_if(.., |(since, _)| since.elapsed() >= time).collect();
+            join_all(old.into_iter().map(|(_, connection)| connection.close())).await;
+        });
+    }
+
+    /// One that's still open, after sending it these queries.
+    async fn spare(&self, first: &[Query<'_>]) -> Result<Option<Connection>> {
+        while let Some((_, mut connection)) = { self.spare.lock().unwrap().pop() } {
+            connection.send(first)?;
+            let time = self.known.lock().unwrap().as_ref().map_or(Duration::ZERO, |known| known.time);
+            // The end of its last transaction comes first, and takes the server no time. So without an answer, the connection is gone, and nobody has told us. All of these queries only read, so they
+            // can be sent again.
+            if let Ok(Ok(_)) = timeout(self.patience(time), connection.tables(1 << 20)).await {
+                return Ok(Some(connection));
+            }
+        }
+        Ok(None)
+    }
+
+    /// How long to wait for something that usually takes this long. After that, something is wrong.
+    fn patience(&self, time: Duration) -> Duration {
+        (5 * time).max(Duration::from_secs(1)).min(self.settings.patience.unwrap_or(Duration::MAX))
+    }
+
+    /// Connects to the first of the servers that answers, and logs in, or goes on with a connection that's still open. The queries are sent as soon as that's possible, as if they were the first ones for [`Connection::send`]. Their results still
     /// have to be read, also if they are errors.
     pub async fn connect(&self, first: &[Query<'_>]) -> Result<Connection> {
+        if let Some(connection) = self.spare(first).await? {
+            return Ok(connection);
+        }
         let mut messages = First { messages: vec![], expected: VecDeque::new() };
         encode(first, &mut messages.messages, &mut messages.expected)?;
         let known = self.known.lock().unwrap().clone();
         if let Some(known) = known {
             // If this takes far longer than the last time, something in between has probably forgotten a part of what we've sent.
-            let patience = (5 * known.time).max(Duration::from_secs(1)).min(self.settings.patience.unwrap_or(Duration::MAX));
-            match timeout(patience, self.again(&known, &messages)).await.unwrap_or_else(|_| Err(Failed::TooQuick("no answer".into()))) {
+            match timeout(self.patience(known.time), self.again(&known, &messages)).await.unwrap_or_else(|_| Err(Failed::TooQuick("no answer".into()))) {
                 Ok(connection) => return Ok(connection),
                 Err(Failed::Everywhere(error)) => return Err(error),
                 Err(Failed::Here(_)) => {}

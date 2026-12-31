@@ -4,12 +4,13 @@
 //! can share a table without agreeing on anything before.
 
 use crate::{
-    Canceller, Column, Connection, Error, Event, Query, Result, Rows, Server, Table,
+    Canceller, Column, Connection, Error, Event, Query, Result, Rows, Server, Table, Transaction,
     catalog::{Name, Pages, Questions, Relation, relations},
     conditions::Filter,
     kernels::{Field, Shape},
     types::{Reading, quoted},
 };
+use futures_util::FutureExt;
 use std::{
     collections::VecDeque,
     future::poll_fn,
@@ -45,8 +46,11 @@ pub const CONNECTIONS: usize = 4;
 /// A connection should have about so many pages to read, or it isn't worth opening it.
 const PAGES_PER_CONNECTION: u64 = 1000;
 
-/// The first range of a scan. That's less than a millisecond of work.
+/// The first range of a scan if that may be enough. It's less than a millisecond of work.
 const FIRST_PAGES: u64 = 100;
+
+/// If ranges have got as large as this, the first rows weren't enough. If all of a table is needed, they start with that.
+const MANY_PAGES: u64 = 10 * FIRST_PAGES;
 
 /// How long the server should work on a range. The time for understanding the query makes no difference then, and new conditions are still used soon.
 const TIME: Duration = Duration::from_millis(100);
@@ -113,13 +117,20 @@ impl Snapshot {
         let first = [BEGIN, SETTINGS, EXPORT, REMEMBER].map(|sql| Query::new(sql).as_text());
         let count = Arc::default();
         let counted = Counted::new(&count);
-        let mut connection = server.connect(&[&first[..], &questions.queries(&parameters)].concat()).await?;
-        // Thousands of columns with their statistics have a few MB.
-        let results = connection.tables(256 << 20).await;
+        let queries = [&first[..], &questions.queries(&parameters)].concat();
+        let (connection, results) = loop {
+            let mut connection = server.connect(&queries).await?;
+            // Thousands of columns with their statistics have a few MB.
+            let results = connection.tables(256 << 20).await;
+            // Somebody may have ended it since the last statement. There are only a few of those, and then it's a new one.
+            if results.is_ok() || !connection.is_used || !connection.is_over() {
+                break (connection, results);
+            }
+        };
         let (name, relations) = match results.and_then(|results| Snapshot::known(names, &results)) {
             Ok(known) => known,
             Err(error) => {
-                server.start(&Handle::current(), connection.close());
+                server.take_back(connection, &Handle::current());
                 return Err(error);
             }
         };
@@ -190,11 +201,11 @@ impl Snapshot {
     }
 }
 
-/// Nobody needs it anymore, so its transactions end, and the server can clean up old rows again.
+/// Nobody needs it anymore, so its transactions end, and the server can clean up old rows again. The next statement can go on with the connections.
 impl Drop for Snapshot {
     fn drop(&mut self) {
         for Open { connection, .. } in std::mem::take(&mut *self.idle.lock().unwrap()) {
-            self.server.start(&self.runtime, connection.close());
+            self.server.take_back(connection, &self.runtime);
         }
     }
 }
@@ -242,6 +253,8 @@ pub struct Plan {
     enough: Option<usize>,
     /// Only the rows of so many percent of the pages, from everywhere in the table.
     sample: Option<f64>,
+    /// Whether the first rows can be enough. Then the next range is only asked for if somebody wants it, so that there's usually nothing to cancel.
+    pub can_end_early: bool,
     /// What comes back, in that order.
     pub shape: Shape,
     /// For each column that somebody wants: its place in there, and what else has to be known.
@@ -322,7 +335,7 @@ impl Plan {
         let pages = relation.pages.filter(|pages| !is_short && (filter.is_empty() || pages.all > PAGES_PER_CONNECTION));
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
         let table = format!("{}.{}", quoted(&relation.schema), quoted(&relation.name));
-        Plan { list, table, groups, filter, parts: vec![], enough, sample: None, shape, columns: columns.collect(), pages, rows_per_page }
+        Plan { list, table, groups, filter, parts: vec![], enough, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page }
     }
 
     fn sql(&self, range: Range) -> String {
@@ -479,8 +492,8 @@ struct Ranges {
 }
 
 impl Ranges {
-    fn new(pages: Option<Pages>, parts: usize, connections: u64) -> Ranges {
-        Ranges { pages, parts, next: 0, size: FIRST_PAGES, is_done: false, connections, returned: vec![], as_rows: false }
+    fn new(pages: Option<Pages>, parts: usize, connections: u64, size: u64) -> Ranges {
+        Ranges { pages, parts, next: 0, size, is_done: false, connections, returned: vec![], as_rows: false }
     }
 
     /// Takes the next one.
@@ -534,7 +547,7 @@ pub struct Scan {
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     New,
-    /// With a single connection. If only a few rows are needed, that's enough, and others would only cost time.
+    /// With a single connection. If the first rows may be enough, others would only cost time.
     First,
     /// The first rows are gone. If somebody wants more, the others are opened.
     Next,
@@ -568,7 +581,7 @@ impl Scan {
         // There's nothing to ask if no row matches.
         let stage = if plan.filter.is_never { Stage::All } else { Stage::New };
         let most = plan.connections().min(snapshot.most);
-        let mut ranges = Ranges::new(plan.pages, plan.parts.len(), most as u64);
+        let mut ranges = Ranges::new(plan.pages, plan.parts.len(), most as u64, if plan.can_end_early { FIRST_PAGES } else { MANY_PAGES });
         ranges.as_rows = plan.has_too_many_groups();
         Scan { ranges, snapshot, plan, running: vec![], most, stage }
     }
@@ -578,11 +591,12 @@ impl Scan {
     /// Whoever drops this before it's done can call it again.
     pub async fn next(&mut self) -> Result<Option<Part>> {
         if self.stage == Stage::New {
-            self.stage = Stage::First;
-            self.add_connections(1);
+            let is_careful = self.is_careful();
+            self.stage = if is_careful { Stage::First } else { Stage::All };
+            self.add_connections(if is_careful { 1 } else { self.most });
         }
         loop {
-            if self.stage == Stage::Next {
+            if self.stage == Stage::Next && !self.is_careful() {
                 self.stage = Stage::All;
                 self.add_connections(self.most);
             }
@@ -639,6 +653,11 @@ impl Scan {
         }
     }
 
+    /// Whether it only asks for one range at a time so far, because that may be enough. After a few of them, that isn't likely anymore.
+    pub fn is_careful(&self) -> bool {
+        self.plan.can_end_early && self.ranges.size < MANY_PAGES
+    }
+
     /// Once somebody goes on, it's worth it to have more connections.
     fn others_may_help(&mut self) {
         if self.stage == Stage::First {
@@ -681,7 +700,7 @@ impl Scan {
     fn recover(&self, open: Open) {
         let snapshot = self.snapshot.clone();
         self.snapshot.server.start(&self.snapshot.runtime, async move {
-            if let Ok(Some(open)) = timeout(PATIENCE, open.go_back()).await {
+            if let Ok(Some(open)) = timeout(PATIENCE, open.go_back(&snapshot.server)).await {
                 snapshot.idle.lock().unwrap().push(open);
             }
         });
@@ -704,7 +723,9 @@ impl Scan {
                 self.plan.check(&columns)?;
                 (busy.rows, busy.started) = (0, Instant::now());
                 // The server starts with this one right after the current one, without waiting for us.
-                self.ask_for_more(&mut busy)?;
+                if !self.is_careful() {
+                    self.ask_for_more(&mut busy)?;
+                }
             }
             Event::Rows(rows) => {
                 let first = busy.ranges[0].first * self.plan.rows_per_page + busy.rows;
@@ -744,7 +765,7 @@ impl Scan {
     /// Tells the server that nobody needs the rest, and waits until it has stopped. Whoever can't wait just drops the scan, and then it's the same, but next to everything else.
     pub async fn stop(mut self) {
         self.start_to_stop();
-        self.snapshot.server.finish().await;
+        self.snapshot.server.settle().await;
     }
 
     /// The connections can be used again after that. That matters most for the first one, because others need it to see the same data.
@@ -752,7 +773,7 @@ impl Scan {
         for running in std::mem::take(&mut self.running) {
             let snapshot = self.snapshot.clone();
             self.snapshot.server.start(&self.snapshot.runtime, async move {
-                if let Ok(Some(open)) = timeout(PATIENCE, running.stop()).await {
+                if let Ok(Some(open)) = timeout(PATIENCE, running.stop(&snapshot.server)).await {
                     snapshot.idle.lock().unwrap().push(open);
                 }
             });
@@ -767,36 +788,68 @@ impl Drop for Scan {
 }
 
 impl Open {
-    /// After an error, it can be used again once the server has forgotten that.
-    async fn go_back(mut self) -> Option<Open> {
+    /// After an error, it can be used again once the server has forgotten that. If nobody will, it's just closed.
+    async fn go_back(mut self, server: &Server) -> Option<Open> {
+        if server.is_over() {
+            self.connection.close().await;
+            return None;
+        }
         let connection = &mut self.connection;
-        connection.send(&[Query::new(GO_BACK)]).ok()?;
-        while !connection.is_idle() {
-            // The first error says that it was stopped, and the next one that a query after that can't run.
-            _ = connection.next().await;
-            if connection.is_over() {
-                return None;
+        // A server could cancel this as well, if it takes it long to get there.
+        for _ in 0..2 {
+            connection.send(&[Query::new(GO_BACK)]).ok()?;
+            let mut transaction = Transaction::Failed;
+            while !connection.is_idle() {
+                // The first error says that it was stopped, and the next one that a query after that can't run.
+                if let Ok(Event::Ready(after)) = connection.next().await {
+                    transaction = after;
+                }
+                if connection.is_over() {
+                    return None;
+                }
+            }
+            if transaction == Transaction::Open {
+                return Some(self);
             }
         }
-        Some(self)
+        None
     }
 }
 
 impl Running {
     /// Returns the connection if it can be used again.
-    async fn stop(self) -> Option<Open> {
-        if let Some(canceller) = self.canceller {
-            canceller.cancel().await.ok()?;
-        }
-        let open = match self.next.await {
-            Happened::Event(Busy { open, .. }, _) => open,
-            // It was just being opened, and has asked for its first range already.
-            Happened::Opened(_, open) => {
-                let open = open.ok()?;
-                open.connection.canceller().cancel().await.ok()?;
+    async fn stop(mut self, server: &Server) -> Option<Open> {
+        let mut has_failed = false;
+        let mut open = match (&mut self.next).now_or_never() {
+            Some(Happened::Event(Busy { open, .. }, event)) => {
+                has_failed = event.is_err();
                 open
             }
+            Some(Happened::Opened(_, open)) => open.ok()?,
+            None => {
+                if let Some(canceller) = &self.canceller {
+                    canceller.cancel().await.ok()?;
+                }
+                match self.next.await {
+                    Happened::Event(Busy { open, .. }, _) => return open.go_back(server).await,
+                    // It was just being opened, and has asked for its first range already.
+                    Happened::Opened(_, open) => open.ok()?,
+                }
+            }
         };
-        open.go_back().await
+        // Often, everything is here already, and there's nothing to stop.
+        while !open.connection.is_idle() && let Some(event) = open.connection.next().now_or_never() {
+            has_failed |= event.is_err();
+            if open.connection.is_over() {
+                return None;
+            }
+        }
+        if open.connection.is_idle() && !has_failed {
+            return Some(open);
+        }
+        if !open.connection.is_idle() {
+            open.connection.canceller().cancel().await.ok()?;
+        }
+        open.go_back(server).await
     }
 }

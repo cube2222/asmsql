@@ -397,7 +397,10 @@ async fn stopping_early() {
     let (snapshot, mut relations) = Snapshot::open(knows.clone(), &[name("large")], CONNECTIONS).await.unwrap();
     let relation = relations.remove(0);
     let plan = everything(&relation);
-    let mut scan = Scan::new(snapshot.clone(), plan.clone());
+    // Without knowing whether the first rows are enough, there's a single connection at first.
+    let mut careful = (*plan).clone();
+    careful.can_end_early = true;
+    let mut scan = Scan::new(snapshot.clone(), Arc::new(careful));
     let part = scan.next().await.unwrap().unwrap();
     assert!(part.rows.len() > 100 && snapshot.connections() == 1);
     scan.stop().await;
@@ -411,7 +414,7 @@ async fn stopping_early() {
         scan.next().await.unwrap().unwrap();
     }
     std::thread::spawn(move || drop(scan)).join().unwrap();
-    knows.finish().await;
+    knows.settle().await;
     assert_eq!((snapshot.connections(), rows(&snapshot, &plan).await.unwrap().len()), (CONNECTIONS, 1_000_000));
 
     let (snapshot, relation) = self::snapshot(&url, "slow").await;
@@ -486,13 +489,15 @@ async fn round_trips() {
     let proxy = Proxy::start(server.port, Duration::from_millis(10)).await;
     let url = url.replace(&server.port.to_string(), &proxy.port.to_string()) + "?sslmode=disable";
     let server = Arc::new(Server::new(settings(&url)).unwrap());
-    for expected in [2, 1] {
+    // The second time, the connection is still there.
+    for expected in [(1, 2), (0, 1)] {
         proxy.seen.take();
         let (snapshot, relations) = Snapshot::open(server.clone(), &[name("t"), name("public.u")], CONNECTIONS).await.unwrap();
-        assert_eq!(proxy.seen.take(), (1, expected));
+        assert_eq!(proxy.seen.take(), expected);
         assert_eq!(rows(&snapshot, &everything(&relations[0])).await.unwrap().len(), 100);
         assert_eq!(proxy.seen.take(), (0, 1));
-        drop((snapshot, relations));
-        proxy.seen.end().await;
+        drop(snapshot);
+        // The connection stays open, and what ends the transaction would count for the next one.
+        proxy.seen.answer().await;
     }
 }

@@ -90,6 +90,8 @@ pub struct Estimates {
     pub nulls: f64,
     /// How many different values there are. If it's negative, that's a part of the number of rows: -1 if all of them are different.
     pub different: f64,
+    /// Which part of the rows has the most common one. With 0, none is common.
+    pub most_common: f64,
     /// Their size in bytes.
     pub width: f64,
     /// How similar the order of the values is to that of the rows, from -1 to 1. With 1, the smallest ones come first.
@@ -155,7 +157,7 @@ SELECT f.number, a.attnum, a.attname,
     t.oid, base.modifier, t.typtype, format_type(t.oid, base.modifier),
     v.oid, v.typtype, format_type(v.oid, base.modifier),
     CASE WHEN t.oid = 1700 AND base.modifier < 0 THEN s.histogram_bounds::text END,
-    s.null_frac, s.n_distinct, s.avg_width, s.correlation,
+    s.null_frac, s.n_distinct, s.most_common_freqs[1], s.avg_width, s.correlation,
     bounds.of[1], bounds.of[array_upper(bounds.of, 1)],
     CASE WHEN t.typcategory IN ('N', 'D', 'B') AND t.oid <> 790 THEN s.most_common_vals::text END
 FROM found f JOIN pg_catalog.pg_attribute a ON a.attrelid = f.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -301,13 +303,13 @@ fn column(row: &mut Row) -> Result<RemoteColumn> {
     let values = of.map(|number| Box::new(RemoteType { number, modifier, is_enum: of_kind == Some("e"), values: None, name: of_shown.unwrap_or_default().into(), seen_scale: None }));
     let seen = row.optional()?.map(array).unwrap_or_default();
     let nulls = row.optional_number()?;
-    let (different, width, order) = (row.optional_number()?, row.optional_number()?, row.optional_number()?);
+    let (different, most_common, width, order) = (row.optional_number()?, row.optional_number()?, row.optional_number()?, row.optional_number()?);
     let ends = row.optional()?.zip(row.optional()?).map(|(first, last)| [first.to_string(), last.to_string()]);
     let common = row.optional()?.map(array).unwrap_or_default();
     let is_open = number == 1700 && modifier < 0;
     let seen_scale = if is_open { seen.iter().chain(&common).map(|value| digits_after_point(value)).max() } else { None };
     let ty = RemoteType { number, modifier, is_enum: kind == "e", values, name: shown, seen_scale };
-    let estimates = nulls.map(|nulls| Estimates { nulls, different: different.unwrap_or(0.0), width: width.unwrap_or(0.0), order, ends, common });
+    let estimates = nulls.map(|nulls| Estimates { nulls, different: different.unwrap_or(0.0), most_common: most_common.unwrap_or(0.0), width: width.unwrap_or(0.0), order, ends, common });
     Ok(RemoteColumn { name, ty, order: text_order, is_never_null, can_read, estimates })
 }
 

@@ -11,7 +11,8 @@ use crate::{
 };
 use extension::{Comparison, Counted, Estimate, Fetch, Hints, Memory, NeededFiles, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Thread, Zone};
 use futures_util::{StreamExt, stream};
-use std::{collections::BTreeSet, sync::{Arc, Mutex}};
+use std::{collections::BTreeSet, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use tokio::sync::Notify;
 
 /// About how many rows a page has, if nobody has counted them. That's the case until the first `ANALYZE`.
 const USUAL_ROWS: f64 = 80.0;
@@ -22,8 +23,8 @@ const FEW_PAGES: u64 = 64;
 /// How many pages a sample has. That's several thousand rows.
 const SAMPLED_PAGES: u64 = 100;
 
-/// If a unique index has a condition with no more keys than this, the server certainly uses it.
-const FEW_KEYS: usize = 100;
+/// If an index finds no more than this part of the rows, the server certainly uses it, by its usual costs.
+const FEW_ROWS: f64 = 0.002;
 
 /// How many keys an index gets at a time. With 10,000 at once, the server goes through the whole table instead, and that takes far longer than ten times as long as this.
 const KEYS_AT_ONCE: usize = 1000;
@@ -101,14 +102,28 @@ impl RemoteTable {
         self.relation.kind == RelationKind::Partitioned || self.relation.indexes.iter().any(|index| index.columns.iter().flatten().any(|column| columns.contains(column)))
     }
 
-    /// Whether there are only a few rows, which an index finds.
-    fn is_by_unique_key(&self, hints: &Hints) -> bool {
+    /// Whether there are certainly so few rows with these keys that the server uses an index for them.
+    fn has_few_rows(&self, hints: &Hints) -> bool {
         let numbers = hints.conditions.iter().filter(|condition| condition.op == Comparison::Eq).map(|condition| (condition.column, 1));
         let texts = hints.text_conditions.iter().filter(|condition| !condition.negated && only(&condition.range).is_some()).map(|condition| (condition.column, 1));
         let lists = hints.key_conditions.iter().map(|condition| (condition.column, condition.numbers.len()));
         let lists_of_texts = hints.text_key_conditions.iter().map(|condition| (condition.column, condition.texts.len()));
-        let mut keys = numbers.chain(texts).chain(lists).chain(lists_of_texts).filter(|(_, count)| *count <= FEW_KEYS).map(|(column, _)| self.columns[column].0);
-        keys.any(|column| self.relation.indexes.iter().any(|index| index.is_unique && index.method == "btree" && index.columns == [Some(column)]))
+        let mut keys = numbers.chain(texts).chain(lists).chain(lists_of_texts).filter(|(_, count)| *count <= KEYS_AT_ONCE);
+        let Some(rows) = self.relation.estimated_rows.filter(|rows| *rows > 0.0) else { return false };
+        keys.any(|(column, count)| {
+            let column = self.columns[column].0;
+            let of_key = self.relation.indexes.iter().filter(|index| index.method == "btree" && !index.is_partial && index.columns.first() == Some(&Some(column))).map(|index| {
+                if index.is_unique && index.columns.len() == 1 {
+                    return 1.0 / rows;
+                }
+                // Without statistics, any of them could be common.
+                self.relation.columns[column].estimates.as_ref().filter(|known| known.different != 0.0).map_or(1.0, |known| {
+                    let different = if known.different < 0.0 { -known.different * rows } else { known.different };
+                    known.most_common.max(1.0 / different)
+                })
+            });
+            of_key.fold(1.0, f64::min) * count as f64 <= FEW_ROWS
+        })
     }
 
     /// If there are many keys for an index: the filters that together are the one for these hints, each with some of the keys.
@@ -158,7 +173,7 @@ impl Table for RemoteTable {
                 return Ok(());
             }
             let parts = self.parts(hints);
-            let way = if self.is_by_unique_key(hints) {
+            let way = if self.has_few_rows(hints) {
                 Way::Index
             } else {
                 // One of the parts says enough about the others.
@@ -191,6 +206,7 @@ impl Table for RemoteTable {
             plan
         } else {
             let mut plan = Plan::new(&self.relation, &columns, self.filter(hints), hints.enough);
+            plan.can_end_early = hints.can_end_early;
             let how = match self.known_way(&plan.filter) {
                 Some(Way::Index) => {
                     plan.use_index();
@@ -208,15 +224,21 @@ impl Table for RemoteTable {
         };
         let plan = Arc::new(plan);
         let (scan, table) = (Scan::new(self.snapshot.clone(), plan.clone()), self.clone());
+        let in_use = Arc::new(InUse::default());
         // Whoever drops the stream also stops the scan.
         let parts = stream::unfold((Some(scan), with.first), move |(scan, number)| {
-            let table = table.clone();
+            let (table, in_use) = (table.clone(), in_use.clone());
             async move {
                 let mut scan = scan?;
+                // The engine asks for the next part before it knows whether the rows of this one are enough.
+                while scan.is_careful() && in_use.count.load(Relaxed) > 0 {
+                    in_use.less.notified().await;
+                }
                 match scan.next().await {
                     Ok(Some(rows)) => {
                         let fetch = Fetch::brought(number, rows.rows.memory());
-                        Some((Ok((Part::new(0, OwnPart { number, rows }), fetch)), (Some(scan), number + 1)))
+                        in_use.count.fetch_add(1, Relaxed);
+                        Some((Ok((Part::new(0, OwnPart { number, rows, _counted: Counts(in_use) }), fetch)), (Some(scan), number + 1)))
                     }
                     Ok(None) => None,
                     Err(error) => Some((Err(table.error(error)), (None, number))),
@@ -242,6 +264,24 @@ impl Table for RemoteTable {
 struct OwnPart {
     number: usize,
     rows: Rows,
+    _counted: Counts,
+}
+
+/// How many parts there are that no thread is done with.
+#[derive(Default)]
+struct InUse {
+    count: AtomicUsize,
+    less: Notify,
+}
+
+/// One of them.
+struct Counts(Arc<InUse>);
+
+impl Drop for Counts {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Relaxed);
+        self.0.less.notify_one();
+    }
 }
 
 struct TableReader<'s> {
@@ -259,7 +299,8 @@ struct Kept {
 
 impl Reader for TableReader<'_> {
     fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
-        let OwnPart { number, rows } = *part.own.downcast().expect("`read` has put it there");
+        // It counts until the end of this.
+        let OwnPart { number, rows, _counted } = *part.own.downcast().expect("`read` has put it there");
         let is_done = || self.with.progress.is_stopped() || !self.with.progress.needs(number);
         if is_done() {
             return Ok(());

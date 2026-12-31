@@ -70,6 +70,18 @@ How many round trips it takes until the first row is there, without the one for 
 - **Such a program could also just forget the queries.** PgBouncer [doesn't](../research/20261230-postgresql.md#how-we-read-the-values), but nobody has tried the others. So if nothing comes back for 200 ms, we ask for something small. If the answer to that comes first, the queries were lost, and are sent again. If they only take long, it makes no difference.
 - More connections are opened at the same time, as soon as a table turns out to be large.
 
+<a id="between-two-statements"></a>
+### Between two statements
+
+**The connections of a statement are kept for the next one,** without any transaction. Its snapshot ends with a `ROLLBACK`, which nobody waits for. That's also the end of everything that was set, because it's all `SET LOCAL`. The next statement starts a snapshot of its own, so it sees the newest data. (`Server::take_back`)
+
+- **If a connection broke in the meantime,** there's a new one, and nobody notices. Everything that we send only reads, so it can be sent again. If a server doesn't answer at all, it takes a second to find out.
+- **After ten seconds without any use,** they are closed, because a server only has so many.
+- **Each `ATTACH` has its own,** also if two of them are the same database.
+- **At the end of a call,** we leave without waiting for the last answer.
+
+**What could still be saved:** a statement asks for the catalog again, although the one before may have had the same tables. The answer would have to be the same for the new snapshot, and mostly isn't, because tables grow. Knowing from an earlier call how a server lets us in would save up to three round trips for the first connection, but nothing is stored between calls.
+
 ## Planning
 
 ### What's certain, and what's an estimate
@@ -107,7 +119,7 @@ They come from the [hints](extensions.md) of a scan, and the engine looks at eve
 
 In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server. (`RemoteTable::prepare`)
 
-**Each table asks on its own,** right before it's read, because only then are the keys of other tables known. That's a round trip for each, but only if the answer isn't clear: the table has more than 1,000 pages, a condition is about a column of an index, and it's not just a few values of a unique key. Reading such a table takes much longer than a round trip.
+**Each table asks on its own,** right before it's read, because only then are the keys of other tables known. That's a round trip for each, but only if the answer isn't clear: the table has more than 1,000 pages, a condition is about a column of an index, and it isn't certain that there are few rows, going by how common the most common value is. Reading such a table takes much longer than a round trip.
 
 **Views, foreign tables and servers before version 14** have no ranges of pages, so it's always one query. Partitioned tables are read partition by partition.
 
@@ -131,7 +143,7 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 **The kernel** is made for exactly these columns. It goes through all rows of a buffer, checks each length against the end of the buffer, and writes columns, like the kernels for CSV. A server isn't trusted more than a file.
 
-**Ranges start small and grow,** from 100 pages to about 100 ms of work each. So a `LIMIT` stops early, and new conditions are used soon. The next range is always on its way already, so no connection waits for us in between. The last one has no end, so rows can't be left out if a table has somehow got larger. And others only open once the first range is done and somebody wants more.
+**Ranges grow** to about 100 ms of work each, so that new conditions are used soon. They start with 1,000 pages on all connections, and the next one is always on its way already, so none of them waits for us in between. If the first rows may be enough, as for a `LIMIT`, it's 100 pages on a single connection instead, and the next range is only asked for once somebody needs it. Then there's usually nothing to cancel. The last range has no end, so rows can't be left out if a table has somehow got larger.
 
 **Stopping a query** is an error for PostgreSQL, which ends the transaction, and with it the snapshot. So each connection sets a `SAVEPOINT` before it reads anything, and goes back to that.
 
@@ -243,7 +255,7 @@ For groups and joins, a source would have to take over a part of a plan, and ret
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
    - Done, also in `crates/postgres`: everything about the tables of a statement in one round trip (`catalog.rs`), our types for theirs (`types.rs`), the kernel for rows (`kernels/`), and reading in ranges over several connections with the same snapshot (`scan.rs` and `read.rs`).
    - Done: `ATTACH` (`source.rs`), and tables and views for the engine (`table.rs`). 53 queries return the same as over Parquet files, alone, joined with each other and twice in the same one. At Ctrl-C, the server has stopped after a few milliseconds.
-   - Left out: each statement connects again. With several of them and a server far away, keeping the connection would save two or three round trips for each.
+   - Done: connections are kept [between the statements of a call](#between-two-statements).
 3. **Conditions and `LIMIT`,** with `EXPLAIN`.
    - Done: SQL out of the hints, and the server's own estimates. For each type, random conditions return at least what ours do. Random queries return the same as over files, with each table here or there.
    - Also done: samples for the order of joins, with `TABLESAMPLE SYSTEM`, and an estimate for views, with one `EXPLAIN` for all of them when they are opened.

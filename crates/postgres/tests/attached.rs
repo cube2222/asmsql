@@ -396,14 +396,18 @@ fn asks_for_little() {
     // A single row, by its key. Nobody has to ask whether there's an index for that.
     let (rows, sql) = asked("SELECT a FROM pg.t WHERE id = 77777");
     assert_eq!((rows, &sql[..]), (one(777), &["SELECT \"id\", \"a\" FROM \"public\".\"t\" WHERE \"id\" = $1".to_string()][..]));
-    // Another index, where the server says that it uses it.
+    // Another index, where no value is common.
     let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a = 5");
-    assert_eq!(rows, one(400));
-    assert!(sql.len() == 2 && sql[0].starts_with("EXPLAIN SELECT") && !sql[1].contains("ctid") && sql[1].contains("\"a\" = $1"), "{sql:?}");
+    assert_eq!((rows, &sql[..]), (one(400), &["SELECT \"a\" FROM \"public\".\"t\" WHERE \"a\" = $1".to_string()][..]));
+    // Here, that isn't clear, and the server says that it uses it.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a IN (5, 6, 7, 8)");
+    assert_eq!(rows, one(1600));
+    assert!(sql.len() == 2 && sql[0].starts_with("EXPLAIN SELECT") && !sql[1].contains("ctid") && sql[1].contains("\"a\" = ANY ($1)"), "{sql:?}");
     // The order of this index is another one than ours, but it can still find a single text.
     let (rows, sql) = asked("SELECT a FROM pg.t WHERE c = 'text 5005'");
     assert_eq!(rows, one(5));
-    assert!(sql.len() == 2 && sql[1] == "SELECT \"c\", \"a\" FROM \"public\".\"t\" WHERE \"c\" = $1" || sql[1] == "SELECT \"a\", \"c\" FROM \"public\".\"t\" WHERE \"c\" = $1", "{sql:?}");
+    assert_eq!(sql.len(), 1, "{sql:?}");
+    assert!(sql[0].ends_with("FROM \"public\".\"t\" WHERE \"c\" = $1"), "{sql:?}");
     // And where it isn't worth it.
     let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a > 100");
     assert_eq!(rows, one(400 * 899));
@@ -422,7 +426,7 @@ fn asks_for_little() {
     // Somebody who finds enough stops.
     let (rows, sql) = asked("SELECT count(*) FROM (SELECT c FROM pg.t WHERE b = 3 LIMIT 10) AS s");
     assert_eq!(rows, one(10));
-    assert!(sql.len() < 9, "{sql:?}");
+    assert_eq!(sql.len(), 1, "{sql:?}");
     // Nothing can match.
     let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a > 3000000000");
     assert_eq!((rows, sql), (one(0), vec![]));

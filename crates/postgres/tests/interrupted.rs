@@ -89,7 +89,9 @@ fn main() {
                 // As any other program that ends because of it.
                 assert_eq!(status.signal(), Some(signal), "{sql}: {status}");
                 assert!(took < Duration::from_secs(3), "{sql}: {took:?}");
-                assert_eq!(value(&mut connection, ours).await, "0", "{sql}: the server is still busy");
+                // We've left without waiting for the last answer.
+                until("the server should stop", async || value(&mut connection, ours).await == "0").await;
+                assert!(start.elapsed() < Duration::from_secs(3), "{sql}: the server was busy for {:?}", start.elapsed());
                 println!("{sql}: gone after {took:?}");
             }
         }

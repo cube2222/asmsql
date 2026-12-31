@@ -206,6 +206,11 @@ impl Seen {
         (self.connections.swap(0, SeqCst), self.trips.swap(0, SeqCst))
     }
 
+    /// Waits until something was sent since the last [`take`](Self::take), and answered.
+    pub async fn answer(&self) {
+        until("the server should answer", async || self.trips.load(SeqCst) > 0 && self.has_answered.load(SeqCst)).await;
+    }
+
     /// Waits until all connections are closed. What they send before that would count for the next one, and nobody else waits for it.
     pub async fn end(&self) {
         until("connections should be closed", async || self.open.load(SeqCst) == 0).await;
@@ -218,6 +223,7 @@ impl Proxy {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (own, seen) = (listener.local_addr().unwrap().port(), Arc::new(Seen::default()));
         let shared = seen.clone();
+        // Opening a connection takes no time here.
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -238,6 +244,57 @@ impl Proxy {
         });
         Proxy { port: own, seen }
     }
+}
+
+/// As if the server was so far away: how long a round trip takes, also the one for opening a connection. Returns the port.
+pub async fn far_away(port: u16, trip: Duration) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let own = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                sleep(trip).await;
+                let Ok(server) = TcpStream::connect(("127.0.0.1", port)).await else { return };
+                [&client, &server].into_iter().for_each(|stream| stream.set_nodelay(true).unwrap());
+                let ((from_client, to_client), (from_server, to_server)) = (client.into_split(), server.into_split());
+                pass_on(from_client, to_server, trip / 2, |_| {});
+                pass_on(from_server, to_client, trip / 2, |_| {});
+            });
+        }
+    });
+    own
+}
+
+/// Stands in between, and can silently stop to pass anything on, as if a network was gone: the first so many connections. Returns the port, and that number.
+pub async fn fragile(port: u16) -> (u16, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (own, broken) = (listener.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
+    let shared = broken.clone();
+    tokio::spawn(async move {
+        for number in 0.. {
+            let Ok((client, _)) = listener.accept().await else { return };
+            let server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            for (mut from, mut to) in {
+                let ((from_client, to_client), (from_server, to_server)) = (client.into_split(), server.into_split());
+                [(from_client, to_server), (from_server, to_client)]
+            } {
+                let broken = shared.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 64 << 10];
+                    while let Ok(count @ 1..) = from.read(&mut buffer).await {
+                        // Nobody gets to know, not even that the connection is gone.
+                        while number < broken.load(SeqCst) {
+                            sleep(Duration::from_secs(1000)).await;
+                        }
+                        if to.write_all(&buffer[..count]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (own, broken)
 }
 
 /// `seen` is called as soon as something comes.

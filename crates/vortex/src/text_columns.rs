@@ -20,7 +20,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -65,8 +65,10 @@ pub struct TextEntries {
     pub segment: Option<u32>,
     /// Whether nothing in the texts may refer to that segment.
     lasts: bool,
-    /// Compressed ones are only decoded once somebody needs them.
+    /// Compressed ones are only decoded once somebody needs many of them.
     texts: OnceLock<EntryTexts>,
+    /// For how many rows entries were decoded [one by one](Self::one_by_one).
+    asked: AtomicUsize,
 }
 
 struct EntryTexts {
@@ -152,6 +154,9 @@ const MOST_KEPT: usize = 4 << 20;
 
 /// Looking at texts of the right length first is worth it if there's at most one in so many. If one of them matches, they are decoded a second time.
 pub const WORTH_IT: usize = 4;
+
+/// Entries are decoded one by one for up to one row in so many entries, and then all of them.
+const ONE_BY_ONE: usize = 16;
 
 /// How many codes of OnPair are decoded at once. With more, there would have to be more room after the last text, because each of them can have 16 bytes.
 const AT_ONCE: usize = 256;
@@ -297,8 +302,8 @@ impl TextEntries {
             Arc::new(first.iter().map(|first| first.is_valid(0)).chain(of_values).collect())
         });
         let first = first.map(|first| with_slack(first, room));
-        let is_compressed = matches!(values.texts, Texts::Compressed { .. });
-        let mut entries = TextEntries { count, valid, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: true, first, values, segment: segment_number, lasts, texts: OnceLock::new() };
+        let is_compressed = values.are_compressed();
+        let mut entries = TextEntries { count, valid, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: true, first, values, segment: segment_number, lasts, texts: OnceLock::new(), asked: AtomicUsize::new(0) };
         if is_compressed {
             entries.values.count_all(segment, room);
         } else {
@@ -315,10 +320,15 @@ impl TextEntries {
         }
         let (mut space, room) = (TextSpace::default(), Room::new(&Counted));
         let batches = (0..self.values.len).step_by(BATCH).map(|start| start..self.values.len.min(start + BATCH));
-        // They are compared one after the other, which isn't worth it if there are many.
         let mut most = self.count / WORTH_IT;
+        // The first batch that has a match, or where that isn't quick to say. Then all texts are compared one after the other, which isn't worth it if there are many.
         let any = batches.map(|rows| self.values.matching(segment, rows, wanted, &mut most, &mut space, &room).map(|matching| !matching.is_empty())).find(|any| *any != Some(false));
         any.map_or(false, |any| any.unwrap_or_else(|| self.count > rows / 8 + 1 || self.any(segment, wanted.can_match)))
+    }
+
+    /// Whether so many rows should get their entries [one by one](TextColumn::write_few), because so few were needed so far that decoding all of them isn't worth it. Whoever asks has to do that then.
+    pub fn one_by_one(&self, rows: usize) -> bool {
+        self.texts.get().is_none() && self.asked.fetch_add(rows, Ordering::Relaxed) + rows <= self.count / ONE_BY_ONE
     }
 
     fn is_valid(&self, number: usize) -> bool {
@@ -449,6 +459,38 @@ impl TextColumn {
         Some(entries)
     }
 
+    pub fn are_compressed(&self) -> bool {
+        matches!(self.texts, Texts::Compressed { .. })
+    }
+
+    /// What rows have codes for, if they have any.
+    pub fn entries(&self) -> Option<&TextEntries> {
+        if let Texts::OfEntries { entries, .. } = &self.texts { Some(entries) } else { None }
+    }
+
+    /// The same as [`Self::write`] for rows that have codes, but without decoding the entries that they don't need.
+    pub fn write_few(&self, Sources { segment, of_entries }: Sources, rows: &Rows, space: &mut TextSpace, room: &Room) {
+        let Texts::OfEntries { codes, entries } = &self.texts else { unreachable!("only entries can be decoded one by one") };
+        rows.write(codes, segment, &mut space.codes);
+        let codes: Vec<usize> = space.codes.numbers()[..rows.len()].iter().map(|code| *code as usize).collect();
+        let mut wanted = codes.clone();
+        wanted.sort_unstable();
+        wanted.dedup();
+        // Those of the wanted ones, one after the other.
+        let (before, first) = (space.texts.len(), entries.first.is_some() as usize);
+        if let (Some(text), Some(0)) = (&entries.first, wanted.first()) {
+            space.texts.push(Bytes::new(&text[..text.len() - TEXT_SLACK]));
+        }
+        let of_values = &wanted[wanted.partition_point(|code| *code < first)..];
+        for wanted in of_values.chunk_by(|a, b| (a - first) / BATCH == (b - first) / BATCH) {
+            let start = (wanted[0] - first) / BATCH * BATCH;
+            let some: Vec<u32> = wanted.iter().map(|code| (code - first - start) as u32).collect();
+            entries.values.write(Sources { segment: of_entries, of_entries }, &Rows { all: start..entries.values.len.min(start + BATCH), some: Some(&some) }, space, room);
+        }
+        let texts = space.texts.split_off(before);
+        space.texts.extend(codes.iter().map(|code| texts[wanted.binary_search(code).expect("it's one of them")]));
+    }
+
     /// Which of some rows can match, going by how long compressed texts are before they're decoded. `None` if more than this many have the right length. There can be nulls among those that it
     /// returns.
     pub fn matching(&self, segment: &[u8], rows: Range<usize>, wanted: WantedTexts, most: &mut usize, space: &mut TextSpace, room: &Room) -> Option<Vec<u32>> {
@@ -563,30 +605,29 @@ impl TextSpace {
             self.ranges.push(start..end);
             return;
         }
-        // Where each text starts, and the next one, because that's where it ends.
-        let mut wanted: Vec<u32> = vec![];
-        rows.each(|row| wanted.extend([row as u32, row as u32 + 1]));
-        wanted.dedup();
-        Rows { all: rows.all.start..rows.all.end + 1, some: Some(&wanted) }.write(starts, segment, &mut self.starts);
-        let (starts, mut at) = (self.starts.numbers(), 0);
-        rows.each(|row| {
-            at += wanted[at..].iter().position(|of| *of as usize == row).expect("it's one of these");
-            let (start, end) = (starts[at] as usize, starts[at + 1] as usize);
-            match self.ranges.last_mut() {
-                Some(last) if last.end == start && last.start <= end => last.end = end,
-                _ => self.ranges.push(start..end),
-            }
-        });
+        let (starts_of, ranges) = (&mut self.starts, &mut self.ranges);
+        let mut add = |start: i64, end: i64| match ranges.last_mut() {
+            Some(last) if last.end == start as usize && last.start <= end as usize => last.end = end as usize,
+            _ => ranges.push(start as usize..end as usize),
+        };
+        // Each text ends where the next one starts.
+        let mut both: Vec<u32> = vec![];
+        if are_few(2 * rows.len(), rows.all.len()) {
+            rows.each(|row| both.extend([row as u32, row as u32 + 1]));
+            both.dedup();
+        }
+        if !both.is_empty() && starts.write_some(segment, rows.all.start, &both, starts_of) {
+            let (starts, mut at) = (starts_of.numbers(), 0);
+            rows.each(|row| {
+                at += both[at..].iter().position(|of| *of as usize == row).expect("it's one of these");
+                add(starts[at], starts[at + 1]);
+            });
+        } else {
+            starts.write(segment, rows.all.start..rows.all.end + 1, starts_of, 0);
+            let starts = starts_of.numbers();
+            rows.each(|row| add(starts[row], starts[row + 1]));
+        }
     }
-}
-
-/// The places in some ranges, counted from the first one, if there are only few between the first and the last one. Otherwise, or if they aren't in order, it's `None`.
-fn few_places(ranges: &[Range<usize>]) -> Option<(usize, Vec<u32>)> {
-    let (first, end) = (ranges.first()?.start, ranges.last()?.end);
-    let count = ranges.iter().map(|range| range.len()).sum();
-    let is_sorted = ranges.windows(2).all(|pair| pair[0].end <= pair[1].start);
-    let all = u32::try_from(end.checked_sub(first)?).ok()?;
-    (is_sorted && are_few(count, all as usize)).then(|| (first, ranges.iter().flat_map(|range| range.start - first..range.end - first).map(|place| place as u32).collect()))
 }
 
 impl Codes {
@@ -623,20 +664,7 @@ impl Codes {
         let mut at = 0;
         match self {
             Codes::OnPair { codes, tokens } => {
-                let mut write = |codes: &[i32]| {
-                    for codes in codes.chunks(AT_ONCE) {
-                        at += tokens.write(codes, &mut bytes[at..]);
-                        require(at <= all, OTHER_LENGTH);
-                    }
-                };
-                if let Some((first, places)) = few_places(ranges).filter(|_| codes.is_packed()) {
-                    for places in places.chunks(AT_ONCE) {
-                        assert!(codes.write_some(segment, first, places, some_codes), "they are in order");
-                        write(&some_codes.numbers()[..places.len()]);
-                    }
-                    ranges.clear();
-                }
-                // All of them follow each other, or there are parts here and there.
+                // All of them follow each other, or there are parts here and there. Unpacking single codes isn't faster than whole blocks, even for one row in a thousand.
                 let step = if ranges.len() == 1 { BATCH } else { BLOCK };
                 for range in ranges {
                     while range.start < range.end {
@@ -646,7 +674,10 @@ impl Codes {
                             codes.write(segment, loaded.clone(), some_codes, 0);
                         }
                         let end = range.end.min(loaded.end);
-                        write(&some_codes.numbers()[range.start - loaded.start..end - loaded.start]);
+                        for codes in some_codes.numbers()[range.start - loaded.start..end - loaded.start].chunks(AT_ONCE) {
+                            at += tokens.write(codes, &mut bytes[at..]);
+                            require(at <= all, OTHER_LENGTH);
+                        }
                         range.start = end;
                     }
                 }

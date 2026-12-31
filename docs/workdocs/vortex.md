@@ -245,11 +245,16 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **Codes aren't compared one by one:** a kernel for OnPair only looks at as many bits as its dictionary has entries for, so any code is fine.
 - **A thousand random texts** with random encodings are compared with the simple decoder. Mistakes on purpose, such as leaving out the copies, are all noticed.
 
-**What's next, by the [numbers](../research/20261230-vortex.md#queries):** the four queries where others are still faster over the same files are all about texts.
+**Then, only decoding what a query needs.** The [numbers](../research/20261230-vortex.md#fewer-texts) are in the notes.
 
-1. **Comparing with a text,** such as `URL = 'x'`: the lengths are known without decoding anything, so only texts with the right one have to be decoded. That would work for all encodings.
-2. **Few rows of a column with a shared dictionary:** only decode the entries that these need. Today, `Title` and `URL` of a single user take twice as long as over Parquet.
-3. **`LIKE '%x%'` on codes** of OnPair. DataFusion takes 31 ms for `'%express%'` and 16 for `'%google%'`, and we take 52 and 35. Our test kernel for it took 19 for the first one, including finding the rows.
+- **Comparing with a text,** such as `URL = 'x'` or `IN (...)`: compressed texts say how long they are, so only those with the right length are decoded and compared. If none matches, a dictionary or a batch of rows is left out. That also works for keys from a join.
+- **The engine never sees other values because of that.** An empty text in place of one that can't match would be even less work. But then a cast of it could fail, in a query that works as it's written. So only whole batches are left out.
+- **Entries stay compressed until somebody needs them.** At first, all 40 dictionaries of `URL` were ruled out, and then decoded anyway. Its pieces only have about 7,000 rows, so nearly every fourth batch lies across two of them, and such a batch was always passed on. Now it's left out as well if none of its pieces can match.
+- **Few rows of a shared dictionary** get their entries one by one. After as many rows as a sixteenth of the entries, all of them are decoded. So a query that needs all of them loses little by starting with single ones.
+- **Memory** for all entries counts from the start, also as long as they're compressed. So a query can't run out of it later, only because more rows were needed than expected.
+- **The tests needed two more files:** one made by hand, with several pieces in a batch, and `many_texts`, whose dictionary is large enough. Without these, two mistakes on purpose weren't noticed.
+
+**What's next:** `LIKE '%x%'` on codes of OnPair. DataFusion takes 31 ms for `'%express%'` and 16 for `'%google%'`, and we take 52 and 35. Our test kernel for it took 19 for the first one, including finding the rows. The engine asks the format which rows match, and does it itself if the format can't say. Then the same for plain pages in Parquet.
 
 ## Choices
 

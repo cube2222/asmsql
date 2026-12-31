@@ -141,8 +141,9 @@ impl<'b, 'a> Batch<'b, 'a> {
         let (mut valid, mut codes, mut is_better_all) = (None, None, false);
         let is_fast = self.from.pieces(column, self.rows.clone(), |piece, of_piece, at| {
             let (texts, segment, of_entries) = (piece.texts(), self.from.segment(piece.segment), self.from.segment(piece.of_entries));
+            let one_by_one = rows.zip(texts.entries()).is_some_and(|(rows, entries)| entries.one_by_one(rows.len()));
             // Whatever is compressed is worth leaving out, unless it's only a few rows.
-            is_better_all |= rows.is_some_and(|rows| if texts.has_codes() { !are_few(rows.len(), self.rows.len()) } else { rows.len() * 2 > self.rows.len() });
+            is_better_all |= !one_by_one && rows.is_some_and(|rows| if texts.has_codes() { !are_few(rows.len(), self.rows.len()) } else { rows.len() * 2 > self.rows.len() });
             if is_better_all {
                 return;
             }
@@ -153,7 +154,11 @@ impl<'b, 'a> Batch<'b, 'a> {
                 let [first, end] = [at, at + of_piece.len()].map(|row| rows.partition_point(|of| (*of as usize) < row));
                 rows[first..end].iter().map(|row| row - at as u32).collect::<Vec<_>>()
             });
-            let wanted = Rows { all: of_piece, some: some.as_deref() };
+            let (wanted, sources) = (Rows { all: of_piece, some: some.as_deref() }, Sources { segment, of_entries });
+            if one_by_one {
+                texts.write_few(sources, &wanted, &mut space, &self.from.room);
+                return;
+            }
             // Codes of several dictionaries can't be in the same batch.
             if is_whole {
                 let mut space = spaces.int32.borrow_mut().pop().unwrap_or_default();
@@ -163,7 +168,7 @@ impl<'b, 'a> Batch<'b, 'a> {
                 }
                 spaces.int32.borrow_mut().push(space);
             }
-            texts.write(Sources { segment, of_entries }, &wanted, &mut space, &self.from.room);
+            texts.write(sources, &wanted, &mut space, &self.from.room);
         })?;
         if !is_fast || is_better_all {
             spaces.texts.borrow_mut().push(space);

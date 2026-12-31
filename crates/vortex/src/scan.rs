@@ -310,6 +310,9 @@ impl<'s> Batches<'s> {
     /// Whether some rows of a piece have texts, and it's quick to say that none of them can match.
     fn has_no_text(&self, column: usize, piece: &Piece, rows: Range<usize>) -> bool {
         let PieceValues::Texts(texts) = &piece.values else { return false };
+        if !texts.are_compressed() || !self.scan.lengths.iter().any(|(of, _)| *of == column) {
+            return false;
+        }
         let mut most = rows.len() / WORTH_IT;
         let matching = self.spaces.for_texts(|space| self.scan.with_wanted_texts(column, |wanted| texts.matching(self.segment(piece.segment), rows, wanted, &mut most, space, &self.room)));
         matching.is_some_and(|matching| matching.is_empty())

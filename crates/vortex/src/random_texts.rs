@@ -281,7 +281,13 @@ fn check(seed: u64) -> Vec<&'static str> {
                 writer.names.push("codes");
                 assert!(codes.numbers()[..rows.len()].iter().all(|code| (*code as usize) < entries.dictionary(&segment).count.max(1)));
             }
-            column.write(Sources { segment: &segment, of_entries: &segment }, &rows, &mut space, &room);
+            let sources = Sources { segment: &segment, of_entries: &segment };
+            if column.entries().is_some_and(|entries| entries.count > 0) && writer.one_in(2) {
+                writer.names.push("one by one");
+                column.write_few(sources, &rows, &mut space, &room);
+            } else {
+                column.write(sources, &rows, &mut space, &room);
+            }
             expected.extend(some.unwrap_or_else(|| (0..all.len() as u32).collect()).into_iter().map(|row| all.start + row as usize));
         }
         assert_eq!(space.texts.len(), expected.len());
@@ -303,6 +309,6 @@ fn texts_with_random_encodings() {
     println!("{} have no fast way", names.iter().filter(|name| **name == "no fast way").count());
     names.sort_unstable();
     names.dedup();
-    names.retain(|name| ["codes", "dictionary", "fsst", "lengths", "onpair", "plain", "runs", "sparse", "views"].contains(name));
-    assert_eq!(names.len(), 9, "{names:?}");
+    names.retain(|name| ["codes", "dictionary", "fsst", "lengths", "one by one", "onpair", "plain", "runs", "sparse", "views"].contains(name));
+    assert_eq!(names.len(), 10, "{names:?}");
 }

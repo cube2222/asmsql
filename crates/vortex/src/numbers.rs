@@ -815,11 +815,6 @@ impl Column {
         space.numbers()[0].to_i64()
     }
 
-    /// Whether [some rows](Self::write_some) can be written without the others.
-    pub fn is_packed(&self) -> bool {
-        matches!(self.numbers, Numbers::Packed { .. })
-    }
-
     /// Writes the numbers of a few rows that are in order, counted from this one, but only if that's faster than going through all of them. Returns whether it did that.
     pub fn write_some<T: Stored>(&self, segment: &[u8], start: usize, rows: &[u32], space: &mut Space<T>) -> bool {
         let Numbers::Packed { few, place, offset, .. } = &self.numbers else { return false };

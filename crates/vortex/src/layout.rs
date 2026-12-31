@@ -6,11 +6,12 @@ use crate::{
     flat::Table,
     numbers::{Column, Entries, Target},
     proto::Message,
+    scan::Scan,
     types::{DType, Kind, Number, Step},
     values::{Room, Values},
 };
 use extension::{Error, Memory, broken, fail, require};
-use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc, sync::Arc};
 
 pub struct Layout {
     pub rows: usize,
@@ -179,54 +180,61 @@ impl Layout {
     }
 }
 
-/// Some rows of a column with numbers.
-pub struct Piece<'a> {
-    /// Which rows of the file these are.
-    pub rows: Range<usize>,
-    /// The bytes that the column refers to.
-    pub segment: &'a [u8],
-    /// `None` if there's no fast way to decode it.
-    pub column: Option<Column>,
-    _room: Room<'a>,
+/// Some rows of a column with numbers, and the segment whose bytes it refers to.
+pub struct Piece {
+    pub column: Column,
+    pub segment: u32,
 }
 
-/// What the numbers of a layout are.
-enum Meaning {
-    Values,
-    Codes(Rc<Entries>),
+/// What somebody wants from a layout.
+struct Search<'q> {
+    row: usize,
+    /// The number of its column.
+    column: usize,
+    target: Target<'q>,
+    /// The entries of its dictionary, if the layout has codes.
+    entries: Option<Arc<Entries>>,
 }
 
 impl Layout {
-    /// The piece of a column with a certain row. `None` if there's no fast way to decode it, because of where it is.
-    pub fn piece<'a>(&'a self, row: usize, ty: &DType, path: &[Step], target: Target, from: &Segments<'a>) -> Option<Piece<'a>> {
-        self.piece_of(row, 0, ty, path, target, Meaning::Values, from)
+    /// The piece of a column with a certain row, and the first row of that. `None` if there's no fast way to decode it.
+    pub fn piece(&self, row: usize, ty: &DType, path: &[Step], target: Target, column: usize, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
+        self.search(0, ty, path, Search { row, column, target, entries: None }, scan)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn piece_of<'a>(&'a self, row: usize, before: usize, ty: &DType, path: &[Step], target: Target, meaning: Meaning, from: &Segments<'a>) -> Option<Piece<'a>> {
+    /// `before` is how many rows come before this layout.
+    fn search(&self, before: usize, ty: &DType, path: &[Step], mut wanted: Search, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
         match &self.kind {
             LayoutKind::Flat { segment, tree } => {
-                let opened = from.open(*segment, tree.as_deref(), self.rows, ty, path, self);
-                let (segment, room) = (from.fetched.get(*segment), Room::new(from.memory));
-                let column = match meaning {
-                    Meaning::Values => Column::of(&opened.array, target, segment, &room),
-                    Meaning::Codes(entries) => Column::of_codes(&opened.array, entries, segment, &room),
-                };
-                Some(Piece { rows: before..before + self.rows, segment, column, _room: room })
+                let piece = scan.piece(wanted.column, self, |room| {
+                    let bytes = scan.fetched.get(*segment);
+                    let array = Array::open(&Node::parse(bytes, tree.as_deref(), scan.encodings()), ty, self.rows, path, room);
+                    let column = match wanted.entries {
+                        Some(entries) => Column::of_codes(&array, entries, bytes, room),
+                        None => Column::of(&array, wanted.target, bytes, room),
+                    };
+                    Some(Piece { column: column?, segment: *segment })
+                });
+                Some((before, piece?))
             }
             LayoutKind::Chunked { starts, chunks } => {
-                let number = starts.partition_point(|start| before + start <= row) - 1;
-                chunks[number].piece_of(row, before + starts[number], ty, path, target, meaning, from)
+                let number = starts.partition_point(|start| before + start <= wanted.row) - 1;
+                chunks[number].search(before + starts[number], ty, path, wanted, scan)
             }
             LayoutKind::Dictionary { codes_type, codes, values } => {
-                let Meaning::Values = meaning else { return None };
-                let entries = from.entries(values, ty, path, target)?;
-                codes.piece_of(row, before, codes_type, &[], target, Meaning::Codes(entries), from)
+                wanted.entries.is_none().then_some(())?;
+                let entries = scan.entries(wanted.column, values, |room| {
+                    // These are only opened for this, so nobody else needs them.
+                    let (_, piece) = values.search(0, ty, path, Search { row: 0, entries: None, ..wanted }, scan)?;
+                    (piece.column.len == values.rows).then(|| Entries::new(&piece.column, wanted.target, scan.fetched.get(piece.segment), room))
+                });
+                wanted.entries = Some(entries?);
+                codes.search(before, codes_type, &[], wanted, scan)
             }
-            LayoutKind::Zoned { data, .. } => data.piece_of(row, before, ty, path, target, meaning, from),
+            LayoutKind::Zoned { data, .. } => data.search(before, ty, path, wanted, scan),
             LayoutKind::Struct { valid: None, fields } => {
                 let (Kind::Struct(types), [Step::Field(number), path @ ..]) = (&ty.stored().kind, path) else { return None };
-                fields[*number].piece_of(row, before, &types[*number].1, path, target, meaning, from)
+                fields[*number].search(before, &types[*number].1, path, wanted, scan)
             }
             LayoutKind::Struct { .. } | LayoutKind::Unsupported(_) => None,
         }
@@ -294,9 +302,6 @@ pub struct Segments<'a> {
     pub memory: &'a dyn Memory,
     /// For each layout that has a segment. They are kept as long as a batch needs them.
     opened: RefCell<HashMap<*const Layout, (Rc<Opened<'a>>, bool)>>,
-    /// The values of dictionaries that several pieces share.
-    entries: RefCell<HashMap<*const Layout, Rc<Entries>>>,
-    room: Room<'a>,
 }
 
 struct Opened<'a> {
@@ -306,17 +311,7 @@ struct Opened<'a> {
 
 impl<'a> Segments<'a> {
     pub fn new(fetched: &'a Fetched, names: &'a [String], memory: &'a dyn Memory) -> Self {
-        Segments { fetched, names, memory, opened: RefCell::default(), entries: RefCell::default(), room: Room::new(memory) }
-    }
-
-    fn entries(&self, values: &'a Layout, ty: &DType, path: &[Step], target: Target) -> Option<Rc<Entries>> {
-        if let Some(entries) = self.entries.borrow().get(&(values as *const Layout)) {
-            return Some(entries.clone());
-        }
-        let piece = values.piece(0, ty, path, target, self).filter(|piece| piece.rows.len() == values.rows)?;
-        let entries = Rc::new(Entries::new(&piece.column?, target, piece.segment, &self.room));
-        self.entries.borrow_mut().insert(values, entries.clone());
-        Some(entries)
+        Segments { fetched, names, memory, opened: RefCell::default() }
     }
 
     fn open(&self, segment: u32, tree: Option<&'a [u8]>, rows: usize, ty: &DType, path: &[Step], layout: &'a Layout) -> Rc<Opened<'a>> {

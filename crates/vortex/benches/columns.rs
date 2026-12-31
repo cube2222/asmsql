@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll, Waker},
 };
-use vortex::VortexFile;
+use vortex::{PART, VortexFile};
 
 struct InMemory(Arc<Vec<u8>>);
 
@@ -88,7 +88,7 @@ fn main() {
         let table = engine.open(&[path]).unwrap();
         engine.add("t", table);
     }
-    println!("{} MB, {} rows\n\n{:20} {:>10} {:>10} {:>10} {:>12}", size / 1_000_000, file.rows(), "column", "ns/value", "Parquet", "kernels", "compiled, µs");
+    println!("{} MB, {} rows\n\n{:20} {:>10} {:>10} {:>10} {:>10} {:>12}", size / 1_000_000, file.rows(), "column", "ns/value", "in parts", "Parquet", "kernels", "compiled, µs");
     let columns = &file.schema().facts.columns;
     for (number, column) in columns.iter().enumerate() {
         let name = &file.schema().names[number];
@@ -97,18 +97,24 @@ fn main() {
         }
         let fetched = block_on(file.read(&[number], 0..file.rows())).unwrap();
         let before = Compiled::so_far();
-        let decode = || {
-            let mut batches = file.batches(&[(number, column.ty)], 0..file.rows(), &fetched, &Unlimited);
-            while let Some(mut batch) = batches.next() {
-                black_box(batch.all(0).unwrap());
+        // In parts of so many rows, which is what threads do.
+        let decode = |part: usize| {
+            let scan = file.scan(&fetched, &Unlimited);
+            for start in (0..file.rows()).step_by(part) {
+                let mut batches = scan.batches(&[(number, column.ty)], start..start + part);
+                while let Some(mut batch) = batches.next() {
+                    black_box(batch.all(0).unwrap());
+                }
             }
         };
-        let time = best(decode) / file.rows() as f64;
+        let time = best(|| decode(file.rows())) / file.rows() as f64;
         let compiled = Compiled::so_far().since(before);
+        let in_parts = best(|| decode(PART)) / file.rows() as f64;
         let has_parquet = files.iter().any(|path| path.ends_with(".parquet"));
         let parquet = (has_parquet && !column.bounds.nullable && !column.ty.is_time_of_day()).then(|| {
             let mut values = vec![];
-            let mut batches = file.batches(&[(number, column.ty)], 0..file.rows(), &fetched, &Unlimited);
+            let scan = file.scan(&fetched, &Unlimited);
+            let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
                 let (count, batch) = (batch.rows().len(), batch.all(0).unwrap());
                 values.extend((0..count).map(|row| unsafe { if column.ty.stored() == ColumnType::Int32 { batch.values.cast::<i32>().add(row).read_unaligned() as i64 } else { batch.values.cast::<i64>().add(row).read_unaligned() } }));
@@ -116,7 +122,7 @@ fn main() {
             engine.add("m", MemoryTable::new(vec![(name.clone(), MemoryColumn::typed(column.ty, &values))]));
             parquet(&engine, name, column.ty, file.rows())
         }).flatten();
-        println!("{name:20} {time:10.3} {:>10} {:10} {:12}", parquet.map_or("-".into(), |time| format!("{time:.3}")), compiled.kernels, compiled.time.as_micros());
+        println!("{name:20} {time:10.3} {in_parts:10.3} {:>10} {:10} {:12}", parquet.map_or("-".into(), |time| format!("{time:.3}")), compiled.kernels, compiled.time.as_micros());
     }
 }
 

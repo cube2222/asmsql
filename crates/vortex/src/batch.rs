@@ -1,9 +1,9 @@
 //! Turns decoded values into [batches](extension::ColumnBatch), the way that generated code reads them.
 
 use crate::{
-    file::Batches,
     kernels::Stored as AsNumber,
     numbers::Space,
+    scan::Batches,
     types::{DType, Kind, Meaning, Number, Shape, Step, Unit},
     values::{Content, Decoded, Elements, Room, Values},
 };
@@ -105,8 +105,8 @@ impl<'b, 'a> Batch<'b, 'a> {
         let mut space = spaces.borrow_mut().pop().unwrap_or_default();
         let mut valid = None;
         let is_fast = self.from.pieces(column, self.rows.clone(), |piece, rows, at| {
-            let column = piece.column.as_ref().expect("it was checked that it's there");
-            column.write(piece.segment, rows.clone(), &mut space, at);
+            let (column, segment) = (&piece.column, self.from.segment(piece.segment));
+            column.write(segment, rows.clone(), &mut space, at);
             if valid.is_some() || !column.valid.is_all() {
                 let words = valid.get_or_insert_with(|| {
                     let mut words = self.from.spaces.words.borrow_mut().pop().unwrap_or_default();
@@ -114,7 +114,7 @@ impl<'b, 'a> Batch<'b, 'a> {
                     words.resize(BATCH / 64 + 1, u64::MAX);
                     words
                 });
-                column.valid.write(piece.segment, rows, words, at);
+                column.valid.write(segment, rows, words, at);
             }
         })?;
         if let (true, Some(rows)) = (is_fast, rows) {

@@ -16,7 +16,7 @@ use crate::{
     values::Room,
 };
 use extension::{BATCH, ColumnType, Type, broken, require};
-use std::{ops::Range, rc::Rc, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 /// A piece of a column, from a single segment.
 pub struct Column {
@@ -45,7 +45,7 @@ enum Numbers {
     /// As 0 and 1.
     Booleans(Bits),
     /// Codes that don't fit to a kernel for looking them up.
-    Codes { codes: Box<Column>, values: Rc<Entries> },
+    Codes { codes: Box<Column>, values: Arc<Entries> },
     /// Several ones, given where each of them starts, and where the last one ends.
     Pieces { starts: Vec<usize>, pieces: Vec<Column> },
 }
@@ -203,7 +203,7 @@ impl Column {
             }
             Encoding::Dictionary { codes, values } => {
                 let values = Column::of(values, target, segment, room)?;
-                Column::of_codes(codes, Rc::new(Entries::new(&values, target, segment, room)), segment, room)?
+                Column::of_codes(codes, Arc::new(Entries::new(&values, target, segment, room)), segment, room)?
             }
             Encoding::Chunked { starts, chunks } => {
                 let pieces: Vec<Column> = chunks.iter().map(|chunk| Column::of(chunk, target, segment, room)).collect::<Option<_>>()?;
@@ -216,7 +216,7 @@ impl Column {
     }
 
     /// Numbers that belong to the entries of a dictionary.
-    pub fn of_codes(codes: &Array, entries: Rc<Entries>, segment: &[u8], room: &Room) -> Option<Self> {
+    pub fn of_codes(codes: &Array, entries: Arc<Entries>, segment: &[u8], room: &Room) -> Option<Self> {
         let (len, count) = (codes.len, entries.values.len());
         let building = Building::of(codes, segment, room);
         // Codes that aren't the same everywhere, and that nothing but a number was added to.

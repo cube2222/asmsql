@@ -25,6 +25,11 @@ impl<'a> Room<'a> {
         self.bytes.set(self.bytes.get() + bytes);
     }
 
+    /// How much it has counted. Whoever calls this gives that back later.
+    pub fn keep(self) -> usize {
+        self.bytes.take()
+    }
+
     /// Another one that counts in the same place.
     pub fn another(&self) -> Self {
         Room::new(self.memory)

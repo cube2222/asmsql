@@ -4,7 +4,8 @@
 //! ```text
 //! VortexFile::open    footer, schema and layout → what can be read, and where it is
 //! VortexFile::read    the segments for some rows of some columns
-//! Batches             segment → tree of encodings → decoded values → batches, as generated code reads them
+//! Scan                segment → tree of encodings → chains for kernels, once for all threads
+//! Batches             chains → batches, as generated code reads them
 //! ```
 //!
 //! Files can come from somebody that nobody trusts. Only the module that calls [kernels] has unsafe code, and it checks everything that they rely on. So a broken file is an error at worst.
@@ -23,11 +24,13 @@ mod packed;
 mod proto;
 #[cfg(test)]
 mod random_chains;
+mod scan;
 mod statistics;
 mod texts;
 mod types;
 mod values;
 
 pub use batch::Batch;
-pub use file::{Batches, Fetched, VortexFile};
+pub use file::{Fetched, VortexFile};
+pub use scan::{Batches, PART, Scan};
 pub use statistics::{Limit, LimitValue, Statistics};

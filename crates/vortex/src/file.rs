@@ -9,21 +9,18 @@
 
 use crate::{
     array::Node,
-    batch::{Batch, Spaces},
     flat::{Table, u16_at},
-    layout::{Layout, LayoutKind, Piece, Segments, ZoneColumn, Zones},
-    numbers::Target,
+    layout::{Layout, LayoutKind, Segments, ZoneColumn, Zones},
+    scan::Scan,
     statistics::{self, Statistics},
-    types::{DType, Kind, Path, Shape, Step},
+    types::{DType, Kind, Path, Step},
     values::Room,
 };
-use extension::{ColumnType, Error, Facts, FileBytes, Memory, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
+use extension::{Error, Facts, FileBytes, Memory, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
     ops::Range,
-    rc::Rc,
     sync::Arc,
 };
 
@@ -237,15 +234,27 @@ impl VortexFile {
         place.clone()
     }
 
-    /// Goes through some rows of these columns, given their bytes. Each one comes with its type from the schema. Only a decimal that [can be large](Type::can_be_large) can have a
-    /// [`Type::LargeDecimal`] instead. Otherwise, it's an error if one of its values needs more than 64 bits.
-    pub fn batches<'a>(&'a self, columns: &[(usize, Type)], rows: Range<usize>, fetched: &'a Fetched, memory: &'a dyn Memory) -> Batches<'a> {
-        let columns = columns.iter().map(|(number, ty)| Wanted { number: *number, ty: *ty, segments: Segments::new(fetched, &self.encodings, memory), piece: RefCell::default() }).collect();
-        Batches { file: self, columns, left: rows.start..rows.end.min(self.rows()), memory, spaces: Spaces::default() }
+    /// For reading its rows, given the bytes of everything that these need.
+    pub fn scan<'a>(&'a self, fetched: &'a Fetched, memory: &'a dyn Memory) -> Scan<'a> {
+        Scan::new(self, fetched, memory)
+    }
+
+    pub(crate) fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// The type of the whole file, and where in it a column is.
+    pub(crate) fn ty_of(&self, column: usize) -> (&DType, &[Step]) {
+        (&self.ty, &self.columns[column].path)
+    }
+
+    /// Those that the file has, by number.
+    pub(crate) fn encodings(&self) -> &[String] {
+        &self.encodings
     }
 
     /// The names of all encodings among the segments that were read.
-    pub fn encodings<'a>(&'a self, fetched: &'a Fetched) -> Result<BTreeSet<&'a str>> {
+    pub fn encodings_in<'a>(&'a self, fetched: &'a Fetched) -> Result<BTreeSet<&'a str>> {
         let mut names = BTreeSet::new();
         reading(|| self.storage.name(), || {
             // The trees of some files are in their layouts, but these have them in both places.
@@ -256,7 +265,7 @@ impl VortexFile {
     }
 
     /// For errors.
-    fn place(&self, column: usize) -> String {
+    pub(crate) fn place(&self, column: usize) -> String {
         format!("{}, column `{}`", self.storage.name(), self.columns[column].name)
     }
 }
@@ -277,82 +286,6 @@ pub struct Fetched {
 impl Fetched {
     pub fn get(&self, segment: u32) -> &[u8] {
         self.segments.get(&segment).unwrap_or_else(|| broken("a part of it is needed that wasn't read"))
-    }
-}
-
-/// See [`VortexFile::batches`].
-pub struct Batches<'a> {
-    file: &'a VortexFile,
-    columns: Vec<Wanted<'a>>,
-    left: Range<usize>,
-    memory: &'a dyn Memory,
-    /// Room for the next batches.
-    pub(crate) spaces: Spaces<'a>,
-}
-
-/// A column that somebody reads.
-struct Wanted<'a> {
-    number: usize,
-    ty: Type,
-    segments: Segments<'a>,
-    /// The last piece of it. Usually, the next batch belongs to it as well.
-    piece: RefCell<Option<Rc<Piece<'a>>>>,
-}
-
-impl<'a> Batches<'a> {
-    /// The next rows, of which the last ones can be fewer.
-    pub fn next(&mut self) -> Option<Batch<'_, 'a>> {
-        let rows = self.left.start..self.left.end.min(self.left.start + extension::BATCH);
-        self.left.start = rows.end;
-        self.columns.iter().for_each(|column| column.segments.next_batch());
-        (!rows.is_empty()).then(|| Batch::new(self, rows))
-    }
-
-    pub(crate) fn stored(&self, column: usize) -> ColumnType {
-        self.columns[column].ty.stored()
-    }
-
-    pub(crate) fn memory(&self) -> &'a dyn Memory {
-        self.memory
-    }
-
-    /// The same for numbers, with all pieces of the column that have some of the rows. Each one comes with its rows, counted from its first one, and how many rows there were before. Returns whether
-    /// all of them have a fast way.
-    pub(crate) fn pieces(&self, column: usize, rows: Range<usize>, mut then: impl FnMut(&Piece<'a>, Range<usize>, usize)) -> Result<bool> {
-        let Wanted { number, ty, segments, piece: last } = &self.columns[column];
-        let path = &self.file.columns[*number].path;
-        let Shape::Single(of) = self.file.ty.shape(path) else { return Ok(false) };
-        if ty.stored() == ColumnType::Text {
-            return Ok(false);
-        }
-        reading(|| self.file.place(*number), || {
-            let mut row = rows.start;
-            while row < rows.end {
-                let mut last = last.borrow_mut();
-                let piece = match last.take().filter(|piece| piece.rows.contains(&row)) {
-                    Some(piece) => piece,
-                    None => match self.file.layout.piece(row, &self.file.ty, path, Target::Batch(of, *ty), segments) {
-                        Some(piece) => Rc::new(piece),
-                        None => return Ok(false),
-                    },
-                };
-                *last = Some(piece.clone());
-                if piece.column.is_none() {
-                    return Ok(false);
-                }
-                let end = piece.rows.end.min(rows.end);
-                then(&piece, row - piece.rows.start..end - piece.rows.start, row - rows.start);
-                row = end;
-            }
-            Ok(true)
-        })
-    }
-
-    /// The values of a column in these rows, as somebody turns them into a batch.
-    pub(crate) fn decode<T>(&self, column: usize, rows: &[usize], then: impl FnOnce(crate::values::Values<'a>, &DType, &[Step], Type) -> T) -> Result<T> {
-        let Wanted { number, ty, segments, .. } = &self.columns[column];
-        let path = &self.file.columns[*number].path;
-        reading(|| self.file.place(*number), || Ok(then(self.file.layout.decode(rows, &self.file.ty, path, segments), &self.file.ty, path, *ty)))
     }
 }
 

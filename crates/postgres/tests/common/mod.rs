@@ -50,6 +50,18 @@ hostnossl all open 127.0.0.1/32 scram-sha-256
 host all all 127.0.0.1/32 reject
 ";
 
+/// Whoever ends the tests can also end what tidies up after them. So the next ones remove what's left of processes that are gone.
+fn remove_old() {
+    for entry in fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+        let name = entry.file_name();
+        let process = name.to_str().and_then(|name| name.strip_prefix("pg-")?.split_once('-')?.0.parse().ok());
+        // This only asks whether there is such a process.
+        if process.is_some_and(|process| unsafe { libc::kill(process, 0) } != 0) {
+            _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 impl Postgres {
     /// `None` if PostgreSQL isn't there. `options` are more lines for its settings, and `prepare` can put files into its folder.
     pub fn start(options: &str, prepare: impl FnOnce(&Path)) -> Option<Postgres> {
@@ -58,6 +70,9 @@ impl Postgres {
             return None;
         }
         static COUNT: AtomicUsize = AtomicUsize::new(0);
+        if COUNT.load(SeqCst) == 0 {
+            remove_old();
+        }
         // The path of a socket can't have more than 107 bytes.
         let folder = std::env::temp_dir().join(format!("pg-{}-{}", std::process::id(), COUNT.fetch_add(1, SeqCst)));
         _ = fs::remove_dir_all(&folder);

@@ -21,6 +21,12 @@ pub enum Error {
     Lost(io::Error),
     #[error("a row or a message of PostgreSQL has {bytes} bytes, and the limit is {limit}")]
     TooLarge { bytes: usize, limit: usize },
+    /// A table isn't there, or can't be read.
+    #[error("{0}")]
+    Table(String),
+    /// A value can't be read. The connection is still fine.
+    #[error("{0}")]
+    Value(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

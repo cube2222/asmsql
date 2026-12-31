@@ -68,6 +68,43 @@ CPU seconds of our own process for 6M rows, without the kernel:
 - **The finished client** takes 0.13 s for 6M rows with 5 columns (335 MB) until they're in buffers, over a socket and with the kernel. That's another table than above. Over TCP, it's 0.13 to 0.17, and with TLS 0.24 to 0.26. So nearly all of it is the kernel, and encryption takes 0.1 s.
 - **PgBouncer 1.25.1 takes everything that we send early:** the first queries together with the last message of logging in, and for later connections also the password together with the first message. That's with SCRAM, MD5, plain passwords and none, with and without TLS, and in both `session` and `transaction` mode. It also knows how to start TLS without asking. So it needs as few [round trips](../workdocs/postgresql.md#connecting) as PostgreSQL itself. Other programs of this kind weren't tried.
 
+**With our finished kernel,** in ns for each row, over 6M rows with one connection (2026-12-31, next to other jobs). DuckDB is 2.0.1 with its own extension, where [handing over whole queries](#whole-queries-within-postgresql) was turned off. `events` has numbers, moments, texts and nulls:
+
+| Columns | Server: ours | Server: DuckDB | Client: ours | of that, the kernel | Client: DuckDB |
+|---|---|---|---|---|---|
+| 2 `bigint`, a date, 2 `numeric(15,2)` | 204 | 253 | 35 | 6 | 108 |
+| 3 `bigint`, an integer, a date | 165 | 215 | 29 | 3 | 86 |
+| 4 texts | 180 | 222 | 36 | 6.5 | 110 |
+| All 16 of `lineitem` | 530 | 640 | 102 | 24 | 266 |
+| `bigint`, `timestamptz`, an integer and a `numeric` with nulls, a text | 143 | 187 | 28 | 5 | 85 |
+
+- **The server needs 17 to 24% less with a normal query** than with `COPY`, which DuckDB uses.
+- **A single column** takes the kernel 3 ns for each `uuid`, also with writing its 36 characters, and 3.5 ns for each `numeric` without a scale or with 25 digits. In simple Rust, these took 38, 27 and 18 ns. Intervals (12 ns) and arrays (43 ns with two numbers) are still done that way.
+- **DuckDB also calculated a sum or a maximum of each column,** and we didn't. What that takes over a table of its own is subtracted (2 to 54 ns), and so are the 0.21 s that it takes to start.
+
+<a id="whole-queries-within-postgresql"></a>
+## Whole queries within PostgreSQL
+
+**DuckDB 2.0.1 hands over whole queries** if its extension can translate everything in them: joins, groups, conditions and functions. Only the result comes back then, with a single `COPY`. The setting is `pg_enable_remote_pushdown`, and it's on by default. `pg_debug_show_queries` shows what it sends. If anything can't be translated, such as `approx_count_distinct`, it reads all pages in ranges, as before. A small table that's in DuckDB doesn't change that: its keys aren't passed on.
+
+| | Server, CPU time | Elapsed |
+|---|---|---|
+| `GROUP BY kind` with 5 groups, over 6M rows | 0.65 s instead of 0.90 | 0.5 s instead of 0.6 |
+| A table with 200 parts, joined to the 6M rows of `lineitem` with an index, and grouped | 0.03 s instead of 1.17 | 0.15 s instead of 0.75 |
+
+**It changes results.** With another order of texts than that of their bytes, such as `COLLATE "en-US-x-icu"`, `max(w)` over apple, Banana, cherry and Zebra is `Zebra` if it's handed over, and otherwise `cherry`. `w < 'a'` finds nothing or two rows. DuckDB hands over all of this without looking at the collation.
+
+**Grouping costs the server about as much as sending the rows,** if there are few groups. CPU seconds for 6M rows, without parallel plans:
+
+| Query | Groups | Sending the rows | Grouping |
+|---|---|---|---|
+| `count(*)` and one sum of a `numeric`, by a short text | 5 | 0.57 | 0.61 |
+| `count(*)` and three sums, by two texts (TPC-H Q1) | 4 | 1.39 | 1.13 |
+| `count(*)` and one sum, by a number | 90,001 | 0.54 | 1.17 |
+| The same, by the primary key | 6,000,000 | 0.56 | 3.27 |
+| `sum(id)` | 1 | 0.46 | 0.22 |
+| `count(*)` | 1 | | 0.17 |
+
 ## Conditions, and when an index is better
 
 Five columns. "Pages" means 4 connections that go through all pages, each with the condition:
@@ -82,7 +119,7 @@ Five columns. "Pages" means 4 connections that go through all pages, each with t
 | `l_comment LIKE '%regular%'` | 688,156 | 758 | 0.75 | 281 | 0.82 |
 | `l_orderkey BETWEEN 1000000 AND 1100000`, in the order of the table | 99,905 | 24 | 0.02 | 133 | 0.28 |
 
-**DuckDB always goes through the pages.** Its [scanner](https://github.com/duckdb/duckdb-postgres/blob/main/src/postgres_scanner.cpp) adds conditions to the ranges. Somebody measured [10.5 s instead of 0.25](https://github.com/duckdb/duckdb-postgres/issues/369) because of that, for 2 rows out of 10M, and the issue is still open. (Both read by an agent)
+**DuckDB goes through the pages,** unless PostgreSQL can do [the whole query](#whole-queries-within-postgresql). Its [scanner](https://github.com/duckdb/duckdb-postgres/blob/main/src/postgres_scanner.cpp) adds conditions to the ranges. Somebody measured [10.5 s instead of 0.25](https://github.com/duckdb/duckdb-postgres/issues/369) because of that, for 2 rows out of 10M, and the issue is still open. (Both read by an agent)
 
 **`EXPLAIN` knows it before,** and took 0.05 to 3 ms. For the first condition, it expected 2,362 rows.
 
@@ -164,5 +201,4 @@ We compared all pairs of values at the limits of each type with `=`, `<`, `<=` a
 
 ## Not measured
 
-- **DuckDB's extension:** it isn't installed here. What's above about DuckDB comes from its source and documentation. Its way of reading, `COPY` and going by the type of each value, took 308 ms in our own client with 8 connections, against 269 for the best one.
 - A network, TLS, a password, PgBouncer, a replica, and a table that's larger than memory.

@@ -14,7 +14,7 @@ use compiler::FileSource;
 use extension::{FileFormat, NewTable, Opener};
 use std::sync::Arc;
 
-/// All file formats that a query can use. The first one that recognizes a file gets it.
+/// The file formats that are always there. The first one that recognizes a file gets it. Others come [on top](Engine::with_format).
 pub fn all(options: &Options, background: &Background) -> Vec<Arc<dyn FileFormat>> {
     vec![
         Arc::new(ParquetFormat { options: ParquetOptions { parts: options.parts, skip: options.skip } }),

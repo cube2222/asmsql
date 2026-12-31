@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the interface of extensions, at the step where all formats are read through a [`Table` and a `Reader`](workdocs/extensions.md#steps) (step 14), conditions for [Vortex](workdocs/vortex.md) files, and for [PostgreSQL](workdocs/postgresql.md) its catalog, types, and a kernel for rows. Next to it: the other kinds of [joins on disk](workdocs/spilling.md).
+**Running now:** the interface of extensions, now for [sources](workdocs/extensions.md) such as PostgreSQL (step 14), [Vortex](workdocs/vortex.md) as a format from outside, and for [PostgreSQL](workdocs/postgresql.md) conditions, limits and groups. Next to it: comparing all queries with [everything on disk](workdocs/spilling.md), and then results between the parts of a statement.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-31, with 1,374 tests, after left joins can go to disk, rows of Vortex files are left out by conditions, and formats learn which rows can be the best ones. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`. **Known mistake, being fixed:** with `--spill`, a `LEFT JOIN` whose right side is a join of at least three tables can return values instead of nulls for rows without a match, if one of these tables is on disk.
+1. **The whole suite** passed on 2026-12-31, with 1,374 tests, after everything that a format needs is in the crate `extension`. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -103,7 +103,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
     1. **[A design for the interface](workdocs/extensions.md)** is written, and Kuba agreed to it on 2026-12-30. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
     2. **Everything has its new name:** `Text` is `Bytes`, because that becomes a part of the interface, and the program is `asmsql` everywhere in the code, the scripts and the docs.
-    3. **Move Parquet, CSV and JSON behind the interface,** in the steps that are in the [design](workdocs/extensions.md#steps). All of them are read in the same way now, and `runtime/src/formats/tiny.rs` is the example of a whole format. Next, 13 types have to move into the crate `extension`. (Kuba agreed on 2026-12-30 how dictionaries should work. Grouping and joining by their codes waits until the extensions are done.)
+    3. **Move Parquet, CSV and JSON behind the interface,** in the steps that are in the [design](workdocs/extensions.md#steps). All of them are read in the same way now, and `runtime/src/formats/tiny.rs` is the example of a whole format. It only uses the crate `extension`, and others give the engine a format with `Engine::with_format`. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. (Kuba agreed on 2026-12-30 how dictionaries should work. Grouping and joining by their codes waits until the extensions are done.)
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
     5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. The first four [steps](workdocs/vortex.md#steps) are done: `crates/vortex` reads all encodings, numbers with kernels, leaves out rows that can't match, and is safe with broken files. Texts are next. No query can use it before the interface is there.
 

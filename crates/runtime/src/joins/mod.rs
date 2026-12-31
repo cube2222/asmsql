@@ -693,7 +693,10 @@ impl<'a> Run<'a> {
 
     /// What's stored in each column, with the value for the row that stands for no match.
     fn with_no_match(&self, columns: impl Iterator<Item = Kept>) -> Vec<(Kept, u32)> {
-        let without_match = |kept: Kept| if let Kept::Match(table) = kept { find(&self.stored, table).no_match() } else { 0 };
+        let without_match = |kept: Kept| match kept {
+            Kept::Match(table) | Kept::Carried(_, Carried::Match(table)) => find(&self.stored, table).no_match(),
+            _ => 0,
+        };
         columns.map(|kept| (kept, without_match(kept))).collect()
     }
 

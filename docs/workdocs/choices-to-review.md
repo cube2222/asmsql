@@ -136,7 +136,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 <a id="reading-from-postgresql"></a>
 ## Reading from PostgreSQL
 
-These are from the [design](postgresql.md). Only the ones about connecting are built, so changing the others costs nothing now.
+These are from the [design](postgresql.md). Connecting, our types for theirs, and reading whole tables are built, but no query can use them yet.
 
 - **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
 - **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
@@ -146,6 +146,9 @@ These are from the [design](postgresql.md). Only the ones about connecting are b
 - **A password is never sent as it is over a network without encryption,** and that's an error which says so. `psql` does it. It only matters for servers that ask for that, which is rare. With MD5 and SCRAM, nothing changes.
 - **Connecting takes 30 seconds at most,** unless `connect_timeout` says otherwise. `psql` waits as long as the system does, which can be minutes.
 - **Settings that we don't have** are an error if they're in the URL or a service, such as certificates of the client. In a variable, they're ignored, unless the connection would be less safe without them, such as `PGSSLCRL`.
+- **A `numeric` without a scale has 10 digits after the point if there are no statistics,** so before the first `ANALYZE`. With them, it's as you've seen: the most digits that they show. DuckDB makes it a float, where the last digits get lost silently.
+- **Infinite intervals, and timestamps after the year 294246,** are errors, because we can't store them. PostgreSQL only has the first ones since version 17.
+- **Table names with capital letters** are looked for as they're written, and then with small letters, because that's what PostgreSQL makes of names without quotes. So `pg.public.Orders` finds `orders`.
 
 <a id="reading-vortex-files"></a>
 ## Reading Vortex files

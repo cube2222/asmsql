@@ -9,13 +9,15 @@ The first extension, for step 14 of the [action plan](../current_status.md). Exc
 1. **PostgreSQL is the bottleneck.** 83% of the CPU time is there, and 5% is our parser. So a faster parser hardly helps, and everything that saves the server work or bytes does.
 2. **A normal query is cheaper for the server than `COPY`,** by 9 to 18%.
 3. **Four connections are 3.5 times as fast as one.** Eight add little if the server has 8 cores.
-4. **If few rows are wanted, an index takes 3 ms instead of 145.** DuckDB always goes through all pages.
-5. **Keys from a join are worth it up to about 5% of the rows,** if 1,000 are asked for at a time. If they are all in one query, PostgreSQL gives up its index.
+4. **If few rows are wanted, an index takes 3 ms instead of 145.** DuckDB only uses one if PostgreSQL does [the whole query](../research/20261230-postgresql.md#whole-queries-within-postgresql).
+5. **With few groups, grouping costs the server about as much as sending all rows,** and it saves nearly all of the bytes. DuckDB 2.0 already hands over whole queries.
+6. **Keys from a join are worth it up to about 5% of the rows,** if 1,000 are asked for at a time. If they are all in one query, PostgreSQL gives up its index.
 
 ## Where we go further than others
 
 - **Each piece of a table is a query of its own, with everything that's known by then.** We read 1,000 pages at a time. Once a join has its keys, or the 10 best rows so far are known, the next piece already has that as a condition. Nobody else does this, as far as we know.
-- **Keys in small groups.** Trino passes on up to 256 keys, and only their range if there are more. DuckDB's documentation doesn't mention any. With an index, 200,000 keys of orders took us 146 ms, and reading everything about 400.
+- **Groups for each range of pages,** on several connections, which we merge. DuckDB sends the whole query as one, so a single process does it, or a few with PostgreSQL's own parallel plans. And we can change our mind after the first ranges.
+- **Keys in small groups.** Trino passes on up to 256 keys, and only their range if there are more. DuckDB passes on none. With an index, 200,000 keys of orders took us 146 ms, and reading everything about 400.
 - **An index or all pages** is a choice for each query, and PostgreSQL itself says what it would do.
 - **What's passed on is checked by our comparison of engines,** which asks PostgreSQL and us the same 51,000 questions.
 
@@ -121,7 +123,11 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 **The kernel** is made for exactly these columns. It goes through all rows of a buffer, checks each length against the end of the buffer, and writes columns, like the kernels for CSV. A server isn't trusted more than a file.
 
-**Ranges start small and grow,** from 100 pages to about 100 ms of work each. So a `LIMIT` stops early, and new conditions are used soon.
+**Ranges start small and grow,** from 100 pages to about 100 ms of work each. So a `LIMIT` stops early, and new conditions are used soon. The next range is always on its way already, so no connection waits for us in between. The last one has no end, so rows can't be left out if a table has somehow got larger. And others only open once the first range is done and somebody wants more.
+
+**Stopping a query** is an error for PostgreSQL, which ends the transaction, and with it the snapshot. So each connection sets a `SAVEPOINT` before it reads anything, and goes back to that.
+
+**If somebody changes a table** between our first look and reading it, the types that come back are others than expected. That's an error.
 
 **A `LIMIT`** is passed on if all conditions are. Otherwise, the query asks for some rows at a time, which PostgreSQL's protocol can do for normal queries, but not for `COPY`.
 
@@ -158,15 +164,42 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **`application_name` is `asmsql`,** so that whoever looks at the server knows who that is.
 - **The limits of the server stay as they are,** such as `statement_timeout`. If one stops us, the error says which one.
 
+## Groups and totals
+
+**PostgreSQL groups each range of pages, and we merge the results** like those of our own threads. It's always the same snapshot, and it runs on all connections. That comes right after conditions and `LIMIT`, because nothing that we do on our side can make up for 5 rows instead of 339 MB.
+
+**Only if it means exactly the same there:**
+
+| | |
+|---|---|
+| `count(*)`, `count(x)` | Passed on |
+| `sum` of whole numbers and `numeric` | Passed on. PostgreSQL returns a `numeric` for a `bigint`, so its result always fits, and we check the total after merging. That's when we'd have an error, too |
+| `min` and `max` of numbers, dates and timestamps, `bool_and` and `bool_or` | Passed on |
+| `avg` of whole numbers and `numeric` | As sum and count, since ours is a float |
+| `min` and `max` of texts | With `COLLATE "C"`. With another collation, that can't use an index |
+| Groups by texts | Passed on, unless the collation isn't deterministic |
+| `count(DISTINCT x)` | As groups by `x`, if there are few |
+| `sum` and `avg` of floats | Not passed on at first. The last digits depend on the order, but that's the case for ours as well, so they could be |
+| `min` and `max` of floats, groups by floats | Not passed on, because of `NaN` and `-0` |
+| `numeric` without a scale | Not passed on, because of `NaN`, and because sums can have any number of digits |
+| Everything else | Not passed on |
+
+**When it's worth it,** judging by [the measurements](../research/20261230-postgresql.md#whole-queries-within-postgresql):
+
+- **With few groups, there's nothing to decide.** It costs the server between 20% less and 10% more CPU time.
+- **With as many groups as rows, it costs six times as much,** and everything still has to be sent. With 90,000 groups for 6M rows, it was twice as much, and 2% of the bytes.
+- **The number of different values from `pg_stats` says before** which case it is, and the first ranges say it for sure. If a range returns more than a tenth of its rows as groups, the others are sent as rows. That limit is a guess.
+
+**What the planner would have to ask,** as a part of `takes`: can you do these groups and these aggregates, after these conditions? Groups and arguments are columns at first, and later expressions of the small type for conditions. The source answers for each aggregate: yes, or in which other form, such as sum and count. And for all of it: about how many rows come back. The result is a table again, with the groups and the partial aggregates as columns, where the same group can come several times. So the planner puts a normal grouping on top, which merges with `sum`, `min` and `max`. And the source has to be able to return the rows themselves for some ranges, as groups with one row each.
+
 ## What runs there later
 
 In this order, each only if everything about it means the same:
 
 1. **`ORDER BY` with a `LIMIT`:** with an index, that's 10 rows instead of all. `NULLS LAST` is only written if the column can have nulls, because PostgreSQL doesn't use the index otherwise.
-2. **Groups and totals for each range of pages,** which we merge like those of our own threads. That saves nearly all of the bytes, and works on several connections.
-3. **Joins between two of its tables,** if few rows come out.
-4. **Conditions for `jsonb`,** which can have an index.
-5. **Text in place of binary numbers** over slow networks, because `COPY` as text has a third fewer bytes.
+2. **Joins between two of its tables,** if few rows come out. DuckDB does it, and for 200 parts and an index it saves the server 97% of the time. For such a small table, [keys from the join](#keys-from-a-join) should get close to that.
+3. **Conditions for `jsonb`,** which can have an index.
+4. **Text in place of binary numbers** over slow networks, because `COPY` as text has a third fewer bytes.
 
 ## Does it fit into the interface?
 
@@ -191,10 +224,13 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: all settings, logging in, TLS, several queries at once, rows as buffers of 256 KB, cancelling, errors, and few [round trips](#connecting).
    - Left out: certificates of version 1 for `verify-ca` and `verify-full`, unless the same one is in `sslrootcert`. Old instructions for `openssl` made those, and `rustls` can't check them. The error says so.
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
-3. **Conditions, `LIMIT` and `count(*)`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.
-4. **Keys from joins.**
-5. **Cancelling, replicas, PgBouncer and `postgres_query`.**
-6. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
+   - Done, also in `crates/postgres`: everything about the tables of a statement in one round trip (`catalog.rs`), our types for theirs (`types.rs`), the kernel for rows (`kernels/`), and reading in ranges over several connections with the same snapshot (`scan.rs` and `read.rs`).
+   - Left: `ATTACH`, and fitting it onto `Table` and `Reader`, once these are there.
+3. **Conditions and `LIMIT`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.
+4. **[Groups and totals](#groups-and-totals)** for each range of pages, which includes `count(*)`.
+5. **Keys from joins.**
+6. **Cancelling, replicas, PgBouncer and `postgres_query`.**
+7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 
 ## Choices
 

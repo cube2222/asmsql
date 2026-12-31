@@ -1,6 +1,6 @@
 //! Rows as they come from the server. They stay in one piece, because generated code goes through them later, and knows what it's looking for.
 
-use crate::{Result, error::broken, messages::{Fields, HEADER}};
+use crate::{Result, error::broken, messages::{Fields, HEADER, header}};
 use std::{ops::Range, sync::{Arc, Mutex}};
 
 /// How much is read before rows are passed on. A few buffers of this size fit into the cache of a core, and it's far more than what passing one on costs.
@@ -48,9 +48,30 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// Rows that didn't come from a [`Connection`](crate::Connection). It's an error if they aren't whole messages.
+    pub fn new(messages: &[u8]) -> Result<Rows> {
+        let (mut rest, mut count) = (messages, 0);
+        while !rest.is_empty() {
+            match header(rest)? {
+                Some((b'D', len)) if (HEADER + 2..=rest.len()).contains(&len) => rest = &rest[len..],
+                _ => return broken("it isn't a row"),
+            }
+            count += 1;
+        }
+        let start = SLACK;
+        // Whatever is around them has to make no difference.
+        let buffer = [&[b'D'; SLACK], messages, &[0xff; SLACK]].concat();
+        Ok(Rows { range: start..start + messages.len(), buffer, count, buffers: Buffers::default() })
+    }
+
     /// [`SLACK`] bytes after them can be read as well, but mean nothing.
     pub fn bytes(&self) -> &[u8] {
         &self.buffer[self.range.clone()]
+    }
+
+    /// All of the buffer, and where they are in there.
+    pub(crate) fn with_slack(&self) -> (&[u8], Range<usize>) {
+        (&self.buffer, self.range.clone())
     }
 
     /// How many there are. It's never 0.

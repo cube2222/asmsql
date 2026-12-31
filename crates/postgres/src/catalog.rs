@@ -64,8 +64,10 @@ pub struct RemoteColumn {
 pub enum Order {
     /// That of their bytes, as in our engine.
     Bytes,
-    /// Another one, or nobody knows. It usually depends on a language.
+    /// Another one, or nobody knows. It usually depends on a language. But two texts are only equal if their bytes are.
     Other,
+    /// The same, and texts with other bytes can be equal, such as `Anna` and `anna`.
+    Loose,
 }
 
 /// A type as the server knows it. If it's a domain, it's the one below that.
@@ -146,13 +148,18 @@ SELECT f.number, a.attnum, a.attname,
     a.attnotnull AND f.relkind IN ('r', 'p', 'm') AND NOT (f.relkind = 'r' AND f.relhassubclass)
         AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint x WHERE x.conrelid = a.attrelid AND x.contype = 'n' AND NOT x.convalidated AND a.attnum = ANY (x.conkey)),
     has_column_privilege(a.attrelid, a.attnum, 'SELECT'),
-    EXISTS (
+    (
         -- Versions have different columns here, and as JSON, one that's missing is null. The provider is `b` for those that PostgreSQL brings itself, which all go by the numbers of the characters.
-        SELECT FROM pg_catalog.pg_collation o, pg_catalog.pg_database d, LATERAL (SELECT to_jsonb(d) ->> 'datlocprovider') p(of_database)
-        WHERE o.oid = a.attcollation AND d.datname = current_database() AND CASE o.collprovider
-            WHEN 'd' THEN p.of_database = 'b' OR coalesce(p.of_database, 'c') = 'c' AND d.datcollate IN ('C', 'POSIX')
-            ELSE o.collprovider = 'b' OR o.collname IN ('C', 'POSIX')
+        SELECT CASE
+            WHEN of_collation ->> 'collisdeterministic' = 'false' THEN 'loose'
+            WHEN CASE o.collprovider
+                WHEN 'd' THEN of_database ->> 'datlocprovider' = 'b' OR coalesce(of_database ->> 'datlocprovider', 'c') = 'c' AND d.datcollate IN ('C', 'POSIX')
+                ELSE o.collprovider = 'b' OR o.collname IN ('C', 'POSIX')
+            END THEN 'bytes'
+            ELSE 'other'
         END
+        FROM pg_catalog.pg_collation o, pg_catalog.pg_database d, LATERAL (SELECT to_jsonb(d), to_jsonb(o)) j(of_database, of_collation)
+        WHERE o.oid = a.attcollation AND d.datname = current_database()
     ),
     t.oid, base.modifier, t.typtype, format_type(t.oid, base.modifier),
     v.oid, v.typtype, format_type(v.oid, base.modifier),
@@ -297,7 +304,11 @@ fn relation(row: &mut Row, columns: Vec<Row>, indexes: Vec<Row>) -> Result<Relat
 
 fn column(row: &mut Row) -> Result<RemoteColumn> {
     let (name, is_never_null, can_read) = (row.text()?.to_string(), row.is_true()?, row.is_true()?);
-    let text_order = if row.is_true()? { Order::Bytes } else { Order::Other };
+    let text_order = match row.optional()? {
+        Some("bytes") => Order::Bytes,
+        Some("loose") => Order::Loose,
+        _ => Order::Other,
+    };
     let (number, modifier, kind, shown) = (row.number()?, row.number()?, row.text()?, row.text()?.to_string());
     let (of, of_kind, of_shown) = (row.optional_number()?, row.optional()?, row.optional()?);
     let values = of.map(|number| Box::new(RemoteType { number, modifier, is_enum: of_kind == Some("e"), values: None, name: of_shown.unwrap_or_default().into(), seen_scale: None }));

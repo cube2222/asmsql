@@ -229,9 +229,9 @@ then:   groups that the server has made of each range: kind, count(*) AS n, sum(
 **How it knows that all conditions mean exactly the same.** For rows, a condition may let too many through. For groups, nobody can correct that anymore. So two sides have to agree, and if either says no, nothing changes:
 
 1. **The planner: nothing is left over.** Today, `build/filter.rs` takes what it can use from a filter, such as a range that only follows from it. The new function returns either all of the filter as conditions or nothing. Each part has to be a comparison of a column with a constant, a list, a single text, a range of texts such as for `LIKE 'abc%'`, or `IS NULL` and `IS NOT NULL`, which are new.
-2. **The source: the server means the same.** `Filter` gets an `is_exact`. It's true if both sides say the same for each value that the server can have in the column. That includes constants that were moved to the next possible value, because there's nothing in between. It's false for `=` with a collation that isn't deterministic, for a `char(n)` and a text with spaces at the end, for a start of a range that isn't UTF-8, and for everything that isn't passed on at all, such as intervals.
+2. **The source: the server means the same.** (done, `Filter::is_exact`) It's true if both sides say the same for each value that the server can have in the column. That includes constants and ends of ranges that were moved to the next possible value, because there's nothing in between. It's false for `=` with a collation that isn't deterministic, for a `char(n)` and a text with a space at the end, for decimals with more than 18 digits at the edge of 64 bits, for a server with another encoding, for something that isn't a UUID at the end of a range of these, and for everything that isn't passed on at all, such as intervals.
 
-The test is the one with random conditions for each type that we have. So far, it checks that no row is missing. Wherever `is_exact` is true, there also may not be one too many.
+The test is the one with random conditions for each type. No row may be missing, and wherever `is_exact` is true, there may not be one too many. With all types but the ones above, that's every filter.
 
 **What it looks like in the interface:**
 

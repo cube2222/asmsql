@@ -26,6 +26,8 @@ const FIRST_TIMESTAMP: i64 = -210_866_803_200_000_000;
 /// Conditions that all have to be true, as the server gets them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
+    /// Whether some rows can pass that shouldn't. That's fine as long as somebody looks at them again.
+    is_rough: bool,
     /// Where a constant belongs, there's `$1` and so on.
     conditions: Vec<String>,
     constants: Vec<Constant>,
@@ -48,7 +50,9 @@ impl Filter {
         let mut has_keys = vec![];
         for KeyCondition { column: number, numbers } in &hints.key_conditions {
             let (remote, reading) = column(*number);
-            if numbers.len() <= MOST_KEYS && let Some(of) = Numbers::new(remote, reading) {
+            let of = Numbers::new(remote, reading).filter(|_| numbers.len() <= MOST_KEYS);
+            filter.is_rough |= of.is_none();
+            if let Some(of) = of {
                 // Then all other conditions are about these, and don't have to be passed on.
                 let others: Vec<&Condition> = hints.conditions.iter().filter(|condition| condition.column == *number).collect();
                 let numbers: Vec<i64> = numbers.iter().copied().filter(|number| others.iter().all(|condition| condition.op.holds(*number, condition.constant))).collect();
@@ -58,7 +62,9 @@ impl Filter {
         }
         for TextKeyCondition { column: number, texts } in &hints.text_key_conditions {
             let (remote, reading) = column(*number);
-            if texts.len() <= MOST_KEYS && let Some(of) = Texts::new(remote, reading, is_utf8) {
+            let of = Texts::new(remote, reading, is_utf8).filter(|_| texts.len() <= MOST_KEYS);
+            filter.is_rough |= of.is_none();
+            if let Some(of) = of {
                 let others: Vec<&TextCondition> = hints.text_conditions.iter().filter(|condition| condition.column == *number).collect();
                 let texts: Vec<Arc<[u8]>> = texts.iter().filter(|text| others.iter().all(|condition| condition.range.contains(text) != condition.negated)).cloned().collect();
                 if filter.add_text_keys(&of, &texts) {
@@ -75,13 +81,17 @@ impl Filter {
                 filter.is_never = true;
             }
             let (remote, reading) = column(condition.column);
-            if let Some(of) = Numbers::new(remote, reading) {
-                filter.add_comparison(&of, condition);
+            match Numbers::new(remote, reading) {
+                Some(of) => filter.add_comparison(&of, condition),
+                None => filter.is_rough = true,
             }
         }
         for TextCondition { range, negated, column: number } in hints.text_conditions.iter().filter(|condition| !has_keys.contains(&condition.column)) {
             let (remote, reading) = column(*number);
-            let Some(of) = Texts::new(remote, reading, is_utf8) else { continue };
+            let Some(of) = Texts::new(remote, reading, is_utf8) else {
+                filter.is_rough = true;
+                continue;
+            };
             // An index in any order can find a single text, but not a range of them.
             if !*negated && let Some(text) = only(range) && filter.add_text_keys(&of, std::slice::from_ref(text)) {
                 continue;
@@ -93,6 +103,11 @@ impl Filter {
 
     pub fn is_empty(&self) -> bool {
         self.conditions.is_empty() && !self.is_never
+    }
+
+    /// Whether exactly the rows pass that should. Then the server can do more with them than just sending them, because nobody has to look at them again.
+    pub fn is_exact(&self) -> bool {
+        self.is_never || !self.is_rough
     }
 
     /// How many bytes its constants take.
@@ -117,7 +132,11 @@ impl Filter {
 
     fn add_comparison(&mut self, of: &Numbers, condition: &Condition) {
         let (op, constant) = match of.narrowed(condition) {
-            Narrowed::All => return self.add_not_null(of),
+            Narrowed::All => {
+                // The server can have larger decimals than fit in here.
+                self.is_rough |= of.is_open;
+                return self.add_not_null(&of.sql, of.is_nullable);
+            }
             Narrowed::None => return self.is_never = true,
             Narrowed::To(op, constant) => (op, constant),
         };
@@ -126,9 +145,9 @@ impl Filter {
     }
 
     /// No condition is true for a null.
-    fn add_not_null(&mut self, of: &Numbers) {
-        let condition = format!("{} IS NOT NULL", of.sql);
-        if of.is_nullable && !self.conditions.contains(&condition) {
+    fn add_not_null(&mut self, sql: &str, is_nullable: bool) {
+        let condition = format!("{sql} IS NOT NULL");
+        if is_nullable && !self.conditions.contains(&condition) {
             self.conditions.push(condition);
         }
     }
@@ -140,7 +159,11 @@ impl Filter {
 
     /// Whether it could.
     fn add_text_keys(&mut self, of: &Texts, texts: &[Arc<[u8]>]) -> bool {
-        let Some(keys) = texts.iter().map(|text| of.key(text)).collect::<Option<Vec<_>>>() else { return false };
+        let Some(keys) = texts.iter().map(|text| of.key(text)).collect::<Option<Vec<_>>>() else {
+            self.is_rough = true;
+            return false;
+        };
+        self.is_rough |= of.is_loose || of.ty == 1042 && texts.iter().any(|text| text.ends_with(b" "));
         self.add_list(&of.equal, [of.ty, of.array], Format::Binary, keys.into_iter().flatten().collect());
         true
     }
@@ -161,32 +184,39 @@ impl Filter {
     }
 
     fn add_range(&mut self, of: &Texts, TextRange { from, to }: &TextRange, negated: bool) {
-        let ends = [(from, [">=", ">"], ["<", "<="]), (to, ["<=", "<"], [">", ">="])];
         let mut parts = vec![];
-        for (number, (end, inside, outside)) in ends.into_iter().enumerate() {
+        for (end, is_start) in [(from, true), (to, false)] {
             let Some(TextEnd { text, included }) = end else { continue };
-            let Some(text) = of.end(text, number == 1) else {
-                // Without one of its ends, a range is only larger. But then, less is outside of it.
-                if negated {
-                    return;
+            // Which texts are inside, and which ones outside.
+            let (text, ops) = match of.end(text) {
+                End::Same(text) => (text, match (is_start, *included) {
+                    (true, true) => [">=", "<"],
+                    (true, false) => [">", "<="],
+                    (false, true) => ["<=", ">"],
+                    (false, false) => ["<", ">="],
+                }),
+                // Nothing is between both, so it makes no difference whether it was included.
+                End::Next(text) => (text, if is_start { [">=", "<"] } else { ["<", ">="] }),
+                // All texts come before this one.
+                End::Last if is_start && !negated => return self.is_never = true,
+                End::Last if is_start => return self.add_not_null(&of.name, of.is_nullable),
+                End::Last => continue,
+                End::Unknown => {
+                    self.is_rough = true;
+                    // Without one of its ends, a range is only larger. But then, less is outside of it.
+                    if negated {
+                        return;
+                    }
+                    continue;
                 }
-                continue;
             };
-            let is_same = matches!(&text, End::Same(_));
-            let (End::Same(text) | End::Next(text)) = text;
-            if negated && !is_same {
-                return;
-            }
-            // The next text isn't the one of the condition, so it only counts what comes before or after it.
-            let excluded = if is_same { !included } else { number == 1 };
-            let op = if negated { outside } else { inside }[excluded as usize];
-            parts.push((op, text));
+            parts.push((ops[negated as usize], text));
         }
         let parts: Vec<String> = parts.into_iter().map(|(op, text)| format!("{} {op} {}", of.ordered, self.constant(of.ordered_ty, Format::Binary, text))).collect();
         match parts.len() {
             // Every text is in it, so none is outside.
-            0 if negated && from.is_none() && to.is_none() => self.is_never = true,
-            0 => {}
+            0 if negated => self.is_never = true,
+            0 => self.add_not_null(&of.name, of.is_nullable),
             _ if negated => self.conditions.push(format!("({})", parts.join(" OR "))),
             _ => self.conditions.extend(parts),
         }
@@ -346,8 +376,11 @@ impl Numbers {
 
 /// A column with texts, or something else with bytes.
 struct Texts {
-    /// For `=`. It can also be true for texts with other bytes.
+    name: String,
+    is_nullable: bool,
+    /// For `=`. If it `is_loose`, that can also be true for texts with other bytes.
     equal: String,
+    is_loose: bool,
     /// For everything else, where the order is the one of the bytes.
     ordered: String,
     /// The type of a constant for `=`, of a list of them, and of one for everything else.
@@ -367,11 +400,14 @@ enum Holds {
     Uuids,
 }
 
-/// Where a range of texts ends.
+/// Where a range of texts starts or ends.
 enum End {
     Same(Vec<u8>),
-    /// The server can't have this text, and this one is on the other side of it.
+    /// The server can't have this text, and this is the first one after it that it can have.
     Next(Vec<u8>),
+    /// The same, but there's none after it.
+    Last,
+    Unknown,
 }
 
 impl Texts {
@@ -380,12 +416,15 @@ impl Texts {
         let name = quoted(&column.name);
         let holds = if is_utf8 { Holds::Texts } else { Holds::OtherTexts };
         let by_bytes = |sql: &str| format!("{sql} COLLATE \"C\"");
-        let of = |equal: String, ordered, ty, array, holds| Some(Texts { equal, ordered, ty, array, ordered_ty: if ty == 1042 { 25 } else { ty }, holds });
+        let is_loose = column.order == Order::Loose && matches!(column.ty.number, 25 | 1042 | 1043);
+        let of = |equal: String, ordered, ty, array, holds| {
+            Some(Texts { name: name.clone(), is_nullable: !column.is_never_null, equal, is_loose, ordered, ty, array, ordered_ty: if ty == 1042 { 25 } else { ty }, holds })
+        };
         match (kind, column.ty.number) {
-            (Kind::Uuid, _) => of(name.clone(), name, 2950, 2951, Holds::Uuids),
-            (_, 17) => of(name.clone(), name, 17, 1001, Holds::Bytes),
+            (Kind::Uuid, _) => of(name.clone(), name.clone(), 2950, 2951, Holds::Uuids),
+            (_, 17) => of(name.clone(), name.clone(), 17, 1001, Holds::Bytes),
             // An index only helps without a collation. If the column goes by bytes anyway, that's always possible.
-            (_, 25 | 1043) => of(name.clone(), if column.order == Order::Bytes { name } else { by_bytes(&name) }, 25, 1009, holds),
+            (_, 25 | 1043) => of(name.clone(), if column.order == Order::Bytes { name.clone() } else { by_bytes(&name) }, 25, 1009, holds),
             // Spaces at the end don't count there, and ours doesn't have them. So more can be equal, but never less. For the order, constants are a `text`, because a `char(n)` would lose its spaces.
             (_, 1042) => of(name.clone(), by_bytes(&format!("{name}::text")), 1042, 1014, holds),
             // Everything that's shown as text.
@@ -410,19 +449,13 @@ impl Texts {
     }
 
     /// The same for an end of a range.
-    fn end(&self, text: &[u8], is_last: bool) -> Option<End> {
+    fn end(&self, text: &[u8]) -> End {
         match self.holds {
-            Holds::OtherTexts => None,
-            Holds::Bytes => Some(End::Same(text.to_vec())),
-            Holds::Uuids => uuid(text).map(|bytes| End::Same(bytes.to_vec())),
-            Holds::Texts => match str::from_utf8(text) {
-                Ok(_) if !text.contains(&0) => Some(End::Same(text.to_vec())),
-                // For the start, something shorter is always before it.
-                _ => {
-                    let valid = &text[..possible(text)];
-                    if is_last { next_text(valid, &text[valid.len()..]).map(End::Next) } else { Some(End::Next(valid.to_vec())) }
-                }
-            },
+            Holds::OtherTexts => End::Unknown,
+            Holds::Bytes => End::Same(text.to_vec()),
+            Holds::Uuids => uuid(text).map_or(End::Unknown, |bytes| End::Same(bytes.to_vec())),
+            Holds::Texts if possible(text) == text.len() => End::Same(text.to_vec()),
+            Holds::Texts => next_text(text).map_or(End::Last, End::Next),
         }
     }
 }
@@ -433,19 +466,26 @@ fn possible(text: &[u8]) -> usize {
     str::from_utf8(text).map_or_else(|error| error.valid_up_to(), str::len)
 }
 
-/// The first text that starts like this and comes after what follows, which isn't text. `None` if there's none, because these are the largest bytes.
-fn next_text(start: &[u8], rest: &[u8]) -> Option<Vec<u8>> {
-    // Characters have the same order as their bytes.
-    let is_before = |number: u32| char::from_u32(number).is_none_or(|char| char.encode_utf8(&mut [0; 4]).as_bytes() < rest);
-    let (mut least, mut most) = (1, char::MAX as u32 + 1);
-    while least < most {
-        let middle = (least + most) / 2;
-        // Those in the middle that aren't characters are like the first one after them.
-        let number = if (0xd800..0xe000).contains(&middle) { 0xe000 } else { middle };
-        if is_before(number) { least = middle + 1 } else { most = middle }
+/// The first text that comes after something that isn't one. `None` if there's none.
+fn next_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut len = possible(bytes);
+    loop {
+        // It starts like this, and goes on with the first character that comes after the rest. Characters have the same order as their bytes.
+        let (start, rest) = bytes.split_at(len);
+        let is_before = |number: u32| char::from_u32(number).is_none_or(|char| char.encode_utf8(&mut [0; 4]).as_bytes() < rest);
+        let (mut least, mut most) = (1, char::MAX as u32 + 1);
+        while least < most {
+            let middle = (least + most) / 2;
+            // Those in the middle that aren't characters are like the first one after them.
+            let number = if (0xd800..0xe000).contains(&middle) { 0xe000 } else { middle };
+            if is_before(number) { least = middle + 1 } else { most = middle }
+        }
+        if let Some(next) = (least..=char::MAX as u32).find_map(char::from_u32) {
+            return Some([start, next.encode_utf8(&mut [0; 4]).as_bytes()].concat());
+        }
+        // Nothing comes after these bytes, so it's the last character before them that has to be another one.
+        len = str::from_utf8(start).expect("it's the part that is text").char_indices().next_back()?.0;
     }
-    let next = (least..=char::MAX as u32).find_map(char::from_u32)?;
-    Some([start, next.encode_utf8(&mut [0; 4]).as_bytes()].concat())
 }
 
 /// The bytes of a UUID that's written as we write them.
@@ -473,13 +513,16 @@ mod tests {
             (b"\xef\xbf\xc0", "\u{10000}"),
             (b"a\0b", "a\u{1}"),
             (b"a\0", "a\u{1}"),
+            (b"ab\xff", "ac"),
+            (b"a\xed\x9f\xbf\xff", "a\u{e000}"),
+            (b"a\xf4\x8f\xbf\xbf\xff", "b"),
         ] {
-            let start = possible(text);
-            let next = next_text(&text[..start], &text[start..]).unwrap();
+            let next = next_text(text).unwrap();
             assert_eq!(str::from_utf8(&next), Ok(expected), "{text:?}");
             assert!(next[..] > *text);
         }
-        assert_eq!(next_text(b"ab", b"\xff"), None);
+        assert_eq!(next_text(b"\xff"), None);
+        assert_eq!(next_text("\u{10ffff}\u{10ffff}".as_bytes().iter().chain(b"\xff").copied().collect::<Vec<_>>().as_slice()), None);
         assert_eq!(uuid(b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap()[..2], [0xa0, 0xee]);
         assert!([&b"A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11"[..], b"a0eebc99", b"g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"].iter().all(|text| uuid(text).is_none()));
     }

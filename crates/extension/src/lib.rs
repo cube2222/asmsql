@@ -36,7 +36,7 @@ pub use memory::{Buffer, Counted, Memory, ReadMemory, Taken};
 pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, Thread};
 pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, Storage};
-pub use table::{MOST_PLACES, Other, Pieces, Sample, Table};
+pub use table::{MOST_PLACES, Other, Pieces, Preparing, Sample, Table};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
 pub use wanted::{Hints, ListPart, ListQuestion, ListValue, Needs, Wanted, WantedColumn};
 pub use zones::{CYCLE, Zone};

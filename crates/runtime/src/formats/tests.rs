@@ -1,9 +1,19 @@
-//! Queries over the [tiny format](super::tiny).
+//! Queries over the [tiny format](super::tiny), and over one that also has pieces.
 
 use super::tiny::Tiny;
-use crate::{Engine, Options};
-use extension::{FileFormat, GivenOption, Names, NewTable, Opener, WrongOption};
-use std::{fmt::Write, fs, path::PathBuf, sync::Arc};
+use crate::{Cancel, Engine, Options};
+use extension::{
+    BoxFuture, FileFormat, GivenOption, Hints, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Piece, Pieces, Preparing, ReadWith, Reader, Reading, Result, Schema, Statistics, Storage, Table, Taken, Thread, Type, WrongOption,
+};
+use futures_util::{FutureExt, StreamExt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    fs,
+    future::ready,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
+};
 
 fn engine(threads: usize) -> Engine {
     Engine::new(Options { threads, ..Options::default() }).with_format(Tiny)
@@ -132,7 +142,7 @@ impl FileFormat for Greedy {
         true
     }
 
-    fn check(&self, _: &[GivenOption]) -> Result<(), WrongOption> {
+    fn check(&self, _: &[GivenOption]) -> std::result::Result<(), WrongOption> {
         Ok(())
     }
 
@@ -164,5 +174,200 @@ fn which_format_a_file_gets() {
     let names = Box::leak(Box::new(Names { name: "csv", endings: &["csv"], functions: &["read_csv"], ..NAMES }));
     assert_eq!(rows_of(&new().with_format(Greedy(names)), &write("y.csv", &tiny)), five);
     assert_eq!(rows_of(&new(), &csv), [[Some("7".to_string())]]);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// The same files, but each of them is a piece. The smallest and largest numbers of a column are only known once the engine has asked for them.
+#[derive(Default)]
+struct WithPieces {
+    /// Which columns it has asked for.
+    prepared: Arc<Mutex<BTreeSet<usize>>>,
+    /// Which pieces were read, each time.
+    read: Arc<Mutex<Vec<Vec<usize>>>>,
+    /// How many bytes it says that it needs for what's known then.
+    needs: usize,
+    /// How many tables there were of only some files.
+    tables: Arc<AtomicUsize>,
+}
+
+struct TableWithPieces {
+    of: Arc<dyn Table>,
+    files: Vec<OpenFile>,
+    pieces: Vec<Piece>,
+    known: OnceLock<BTreeMap<usize, Vec<[i64; 2]>>>,
+    format: Arc<WithPieces>,
+}
+
+impl WithPieces {
+    fn table_of(&self, files: Vec<OpenFile>) -> Result<Arc<dyn Table>> {
+        // Two columns.
+        let pieces = files.iter().enumerate().map(|(file, open)| Piece { rows: (open.size as usize - "a b\n".len()) / 16, file }).collect();
+        let of = Arc::new(Tiny).table(files.clone(), None).now_or_never().expect("it doesn't wait for anything")?;
+        Ok(Arc::new(TableWithPieces { of, files, pieces, known: OnceLock::new(), format: Arc::new(self.again()) }))
+    }
+
+    fn again(&self) -> WithPieces {
+        WithPieces { prepared: self.prepared.clone(), read: self.read.clone(), needs: self.needs, tables: self.tables.clone() }
+    }
+}
+
+impl FileFormat for WithPieces {
+    fn names(&self) -> &'static Names {
+        Tiny.names()
+    }
+
+    fn recognizes(&self, start: &[u8]) -> bool {
+        Tiny.recognizes(start)
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        Tiny.check(options)
+    }
+
+    fn opener(&self, _: &NewTable) -> Arc<dyn Opener> {
+        Arc::new(self.again())
+    }
+}
+
+impl Opener for WithPieces {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>> {
+        Arc::new(Tiny).open(file)
+    }
+
+    fn knows_columns(&self) -> bool {
+        true
+    }
+
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, _: Option<Arc<dyn Table>>) -> BoxFuture<Result<Arc<dyn Table>>> {
+        Box::pin(ready(self.table_of(files)))
+    }
+
+    fn more(&self, files: Vec<OpenFile>, _: &dyn Table, _: &BTreeSet<usize>) -> Result<Option<Arc<dyn Table>>> {
+        self.tables.fetch_add(1, Relaxed);
+        self.table_of(files).map(Some)
+    }
+}
+
+impl Table for TableWithPieces {
+    fn schema(&self) -> Schema {
+        self.of.schema()
+    }
+
+    fn pieces(&self) -> Option<&dyn Pieces> {
+        Some(self)
+    }
+
+    fn held(&self) -> usize {
+        self.known.get().map_or(0, |_| self.format.needs)
+    }
+
+    fn prepare<'s>(self: Arc<Self>, hints: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
+        let of_conditions = hints.conditions.iter().map(|condition| condition.column).chain(hints.key_conditions.iter().map(|condition| condition.column));
+        let columns: BTreeSet<usize> = of_conditions.chain(hints.best.iter().flat_map(|best| &best.keys).map(|key| key.column)).collect();
+        self.format.prepared.lock().unwrap().extend(&columns);
+        let ends = |file: &OpenFile, column: usize| {
+            let bytes = fs::read(file.file.name()).unwrap();
+            let numbers = bytes["a b\n".len()..].chunks_exact(8).skip(column).step_by(2).map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()));
+            [numbers.clone().min().unwrap(), numbers.max().unwrap()]
+        };
+        if self.known.get().is_none() {
+            match Taken::new(self.format.needs, memory) {
+                Ok(taken) => taken.keep(),
+                Err(error) => return Box::pin(ready(Err(error))),
+            }
+        }
+        self.known.get_or_init(|| columns.iter().map(|column| (*column, self.files.iter().map(|file| ends(file, *column)).collect())).collect());
+        Box::pin(ready(Ok(())))
+    }
+
+    fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        self.format.read.lock().unwrap().push(needed.pieces.clone());
+        let Reading { parts, reader, .. } = self.of.clone().read(NeededFiles { files: vec![true; self.files.len()], pieces: vec![], best: None, is_remote: false }, with);
+        // Each file is a part there.
+        let count = needed.pieces.len();
+        let parts = parts.filter(move |(part, _)| ready(needed.pieces.contains(&part.file))).boxed();
+        Reading { numbers: self.files.len(), ..Reading::new(count, parts, Same(reader), &with) }
+    }
+}
+
+struct Same<'s>(Box<dyn Reader + 's>);
+
+impl Reader for Same<'_> {
+    fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
+        self.0.run(part, thread, to)
+    }
+}
+
+impl Pieces for TableWithPieces {
+    fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    fn statistics(&self, piece: usize, column: usize) -> Statistics<'_> {
+        let ends = self.known.get().and_then(|known| known.get(&column)).map(|ends| ends[piece]);
+        Statistics { min: ends.map(|[min, _]| min), max: ends.map(|[_, max]| max), nulls: Some(0), are_exact: true, ..Statistics::default() }
+    }
+
+    fn type_of(&self, _: usize) -> Type {
+        Type::Int64
+    }
+}
+
+/// Before each scan, a table is asked to read what it can say about the columns that matter: those with conditions, the keys of a join once the other table is known, and what rows are sorted by.
+#[test]
+fn statistics_that_have_to_be_read() {
+    let folder = folder("prepare");
+    for file in 0..10 {
+        let rows = (0..1000).flat_map(|i: i64| [file * 1000 + i, i % 7]).flat_map(i64::to_le_bytes);
+        fs::write(folder.join(format!("{file}.tiny")), b"a b\n".iter().copied().chain(rows).collect::<Vec<_>>()).unwrap();
+    }
+    let table = format!("'{}/*.tiny'", folder.display());
+    let cases: [(&str, &str, &[usize], &[usize]); 6] = [
+        ("SELECT count(*) FROM t WHERE a BETWEEN 2500 AND 3499", "1000", &[0], &[2, 3]),
+        ("SELECT sum(b) FROM t WHERE a = 5003", "3", &[0], &[5]),
+        ("SELECT count(*) FROM t WHERE b = 9 AND a > 0", "0", &[0, 1], &[]),
+        ("SELECT count(b) FROM t WHERE a + b < 0", "0", &[], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        ("SELECT sum(b) FROM t JOIN (SELECT 7001 + i AS k FROM generate_series(1, 3) AS s(i)) AS u ON t.a = u.k", "9", &[0], &[7]),
+        ("SELECT max(a) FROM (SELECT a FROM t ORDER BY a DESC LIMIT 5)", "9999", &[0], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ];
+    for (sql, expected, prepared, read) in cases {
+        let format = WithPieces::default();
+        let engine = Engine::new(Options { threads: 2, ..Options::default() }).with_format(format.again());
+        assert_eq!(rows_of(&engine, &sql.replace("FROM t", &format!("FROM {table} AS t"))), [[Some(expected.to_string())]], "{sql}");
+        assert_eq!(*format.prepared.lock().unwrap(), prepared.iter().copied().collect(), "{sql}");
+        assert_eq!(format.read.lock().unwrap().last().map_or(&[][..], |read| read), read, "{sql}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// What a table reads before a scan counts as memory of the query, but only once if several statements use the same table.
+#[test]
+fn memory_of_what_was_prepared() {
+    let folder = folder("prepared");
+    let path = folder.join("x.tiny").display().to_string();
+    fs::write(&path, [b"a b\n", &[1_i64, 2].map(i64::to_le_bytes).concat()[..]].concat()).unwrap();
+    let query = format!("SELECT b FROM '{path}' WHERE a > 0");
+    let run = |needs: usize| {
+        let engine = Engine::new(Options { query_memory: 64 << 20, ..Options::default() }).with_format(WithPieces { needs, ..WithPieces::default() });
+        let mut count = 0;
+        engine.run_all(&format!("{query}; {query}; {query}"), &Cancel::new(), |result| count += result.rows.len()).map(|()| count).map_err(|error| error.to_string())
+    };
+    assert_eq!(run(40 << 20), Ok(3));
+    assert_eq!(run(100 << 20), Err("the query needs more than the limit of 64 MB of memory".into()));
+    // If the query ends early, the files are several tables, one after the other. Each of them is gone before the next one needs memory.
+    // The first one has far more rows than all others, so each time, it asks for too few files.
+    for file in 0..200 {
+        let rows = [1_i64, 2].map(i64::to_le_bytes).concat().repeat(if file == 0 { 100 } else { 1 });
+        fs::write(folder.join(format!("y{file}.tiny")), [b"a b\n", &rows[..]].concat()).unwrap();
+    }
+    let several = |needs: usize| {
+        let format = WithPieces { needs, ..WithPieces::default() };
+        let engine = Engine::new(Options { query_memory: 64 << 20, ..Options::default() }).with_format(format.again());
+        let rows = rows_of(&engine, &format!("SELECT b FROM '{}/y*.tiny' WHERE a > 0 LIMIT 190", folder.display()));
+        (rows.len(), format.tables.load(Relaxed))
+    };
+    let (rows, tables) = several(20 << 20);
+    assert_eq!(rows, 190);
+    assert!(tables * 20 > 64, "{tables} tables would have fit into the limit");
     fs::remove_dir_all(folder).unwrap();
 }

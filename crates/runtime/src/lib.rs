@@ -99,7 +99,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
 
-use extension::{Budget, BufferPool, Detailed, FileFormat, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading};
+use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading};
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
@@ -545,6 +545,16 @@ impl Engine {
         })
     }
 
+    /// Waits until a table has read what it needs to know more about itself. If nobody needs its rows anymore, the scan notices that itself.
+    fn prepare(&self, files: &FileTable, hints: &Hints, memory: &QueryMemory, stop: &Stop) -> Result<()> {
+        self.io.block_on(async {
+            tokio::select! {
+                done = files.prepare(hints, memory) => Ok(done?),
+                () = stop.stopped() => Ok(()),
+            }
+        })
+    }
+
     /// How much memory files may take that are read as a whole when they are opened.
     fn memory_for_files(&self) -> usize {
         self.options.memory / 8 * 7
@@ -809,6 +819,7 @@ impl Engine {
                     memory,
                     progress: &progress,
                 };
+                self.prepare(files, &of_files().wanted.hints, memory, stop)?;
                 let Reading { parts, reader: own, count, may_share, each, ahead: [first, all], in_order, .. } = files.start(scan, with);
                 most = if in_order { 1 } else { fitting(threads, each, memory, stop) };
                 let feeders = own.feeders();

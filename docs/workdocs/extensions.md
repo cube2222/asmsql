@@ -107,7 +107,7 @@ struct ReadWith<'s> {
 |---|---|
 | **`Hints`**, and `Needs` of each column | Conditions, a limit, which columns filters need first, and questions about a column, such as `a[1]`. The engine checks every row again. (Both are there, in `extension/src/wanted.rs`.) |
 | **`Table::pieces` and `statistics`** | Then the engine skips row groups, answers from footers, and reads the best ones first. It gives the reader the pieces that are needed, in the order in which it wants them. That's the only thing that a format can't ignore, but only one that has pieces gets it |
-| **`Table::prepare`** (not built yet) | Reads what `statistics` needs, such as the zones of Vortex. It's asynchronous, and gets the columns with conditions or an order. The engine calls it before it asks for statistics, for all tables of a statement at the same time. What was read stays with the table, so the next call returns at once |
+| **`Table::prepare`** | Reads what the table still needs to know for a scan, such as the zones of Vortex. It's asynchronous, and gets all hints. What it reads stays with the table, so it's counted as memory of the statement. The engine waits for it right before each scan, because only then does it know the keys from other tables of a join. So estimates for the order of joins, which are made earlier, don't know the zones yet, unless they were read for another scan |
 | **`Opener::more`** | A table of later files, for a scan that has started with the first of many. Without it, a statement waits until all files are open |
 | **`Table::sample`** and `is_for_one_thread` | Only for tables without pieces: rows from many places, for estimates, and whether it's so small that one thread is enough |
 | **`Table::other_types`** | Which columns have another type in a file, or aren't there. The engine casts them |
@@ -126,7 +126,56 @@ struct ReadWith<'s> {
 2. Give it to the engine with `Engine::new(options).with_format(MyFormat)`. So the engine doesn't have to know its crate. Our own formats are still in a list in `runtime/src/formats.rs`, and will be added in the same way.
 3. Compare queries over it with the same rows in CSV, as in `runtime/src/formats/tests.rs`. After that, add what saves work, one function at a time: `Table::pieces` usually helps most.
 
-A source without files, such as PostgreSQL, can't be connected yet. It'll have the same `Table` and `Reader`, and only needs something else in place of `FileFormat` and `Opener`.
+### A source, such as a server
+
+(Design of 2026-12-31, not built yet. Whoever builds [PostgreSQL](postgresql.md) has read it.) It has the same `Table` and `Reader` as a format. Only finding the tables is different:
+
+```rust
+/// Given to the engine with `with_source`, like a format.
+trait SourceKind {
+    /// What its URLs start with, such as `postgres`.
+    fn schemes(&self) -> &'static [&'static str];
+    /// Options of `ATTACH`, checked in the same way as those of a format.
+    fn check(&self, options: &[GivenOption]) -> Result<(), WrongOption>;
+    /// For `ATTACH 'postgres://...' AS shop (CONNECTIONS 2)`. It doesn't connect yet.
+    fn attach(&self, url: &str, options: &[GivenOption]) -> Result<Arc<dyn Source>>;
+}
+trait Source {
+    /// All of its tables that a statement needs, at once, so that they can be from the same snapshot.
+    /// For `shop.public.orders`, the name is `["public", "orders"]`. Moments are shown in this time zone.
+    fn open(self: Arc<Self>, names: Vec<Vec<String>>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>>;
+    /// Waits for what still has to be done after the last statement, such as cancelling on the server.
+    fn finish(self: Arc<Self>) -> BoxFuture<()>;
+}
+```
+
+**What the engine promises to a source:**
+
+- **`open` gets all names at once,** also those of tables within views. If a statement has tables of two sources, both open them at the same time.
+- **`open`, the stream of parts and `finish` run on the same `tokio` runtime,** which lives until `finish` has returned. So a source can start tasks of its own whenever something is dropped, and only has to wait for them in `finish`. The engine doesn't have to know them.
+- **`finish` is always called,** also after an error or Ctrl-C. It gets a few seconds.
+
+**What else changes for it:**
+
+| | |
+|---|---|
+| **A part that brings its data along** | It's in `Part::own`, and `Fetch::brought(number, bytes)` says how many bytes that is. The engine counts them like what it fetches, and gives them back when the part is dropped. So the source can't forget it, and the next part is only asked for if there's room |
+| **Parts can fail** | The stream has a `Result` for each of them |
+| **Nobody knows how many parts there are, or in which order they come** | `Reading::count` and `numbers` become an `Option`. No order is promised for the rows of a source |
+| **Everything that a statement shares** | Is in the tables that `open` returns, such as an `Arc` of the snapshot. It ends when the last of them is dropped |
+| **A table without files** | The engine treats it like a single file with this name that's somewhere else. So casts, filters and row numbers work in the same way |
+
+**`Hints::enough` can be passed on as a `LIMIT`.** It counts rows of the table, before any condition, and is only set if the statement has none.
+
+`postgres_query` and `init.sql` come after that. **What should only stay possible for now:**
+
+- **Estimates for the order of joins.** The source could ask the server about all tables at once, before joins are ordered.
+- **The bound of the best rows as a value,** for `WHERE t >= $1` in the next query.
+- **Tables that do a part of the work,** such as `Table::grouped(groups, aggregates) -> Option<Arc<dyn Table>>`. That's simply another table, with keys and partial results, and the planner puts a normal grouping on top. It could replace `takes`.
+
+### How many rows there are at most
+
+**Generated code relies on it,** for example when a sum only gets 64 bits. But a table can be wrong about itself, or not know it. `Facts::unknown` says 2^32 - 1 then. So the engine counts the rows that a reader passes on, and it's an error if there are more than the table has said.
 
 **How others fit:**
 
@@ -139,7 +188,7 @@ A source without files, such as PostgreSQL, can't be connected yet. It'll have t
 
 **If several parts need the same bytes,** that's up to the format. It can make a part as large as what's fetched together, and let threads give some of it away, as in Parquet. The engine reads each part's ranges, whatever others have.
 
-**Who counts memory:** the engine counts what it fetches. If a part brings its data along, whoever makes it counts that as soon as it's there, with `Taken::new(bytes, with.memory)`, and the part has that in `own`. So it's given back when the part is dropped.
+**Who counts memory:** the engine counts what it fetches. If a part brings its data along, whoever makes it says how many bytes that is, and the engine counts them in the same way. What a reader needs besides that counts with `thread.memory`, or with `Taken::new(bytes, with.memory)`.
 
 **What's dropped first,** after the last row as well as after a `LIMIT`, an error or Ctrl-C:
 

@@ -15,7 +15,7 @@ use crate::{
     wanted::InFiles,
 };
 use compiler::{Facts, Scan, Schema, Type};
-use extension::{Helping, NeededFiles, OpenFile, Opener, Other, Part, ReadWith, Reader, Reading, Table, Thread};
+use extension::{Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
 use std::{
     collections::{BTreeSet, HashSet},
     sync::{Arc, OnceLock},
@@ -137,9 +137,9 @@ impl FileTable {
         schema.stored_names().into_iter().enumerate().filter(|(number, name)| *number >= own || !uncertain.contains(name)).map(|(_, name)| name).collect()
     }
 
-    /// See [`Storage::held`].
+    /// See [`Storage::held`] and [`Table::held`].
     pub fn held(&self) -> usize {
-        self.files.iter().map(|file| file.held()).sum()
+        self.files.iter().map(|file| file.held()).sum::<usize>() + self.contents.held()
     }
 
     pub fn is_remote(&self) -> bool {
@@ -185,6 +185,11 @@ impl FileTable {
     /// For each file, whether a scan can need some of its rows, going by their names.
     pub fn needed_files(&self, scan: &Scan) -> Vec<bool> {
         self.columns.needed_files(scan)
+    }
+
+    /// Has to be done before [`Self::start`].
+    pub(crate) fn prepare<'s>(&self, hints: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
+        self.contents.clone().prepare(hints, memory)
     }
 
     /// Starts to read what a scan needs of the files.

@@ -35,6 +35,11 @@ impl<'a> Taken<'a> {
         Taken { memory, bytes: 0 }
     }
 
+    /// For something that was [kept](Self::keep), but goes away before the end of the statement.
+    pub fn kept(bytes: usize, memory: &'a dyn Memory) -> Self {
+        Taken { memory, bytes }
+    }
+
     /// Takes more, if this is more than before.
     pub fn grow_to(&mut self, bytes: usize) -> Result<()> {
         if bytes > self.bytes {
@@ -42,6 +47,11 @@ impl<'a> Taken<'a> {
             self.bytes = bytes;
         }
         Ok(())
+    }
+
+    /// It counts until the end of the statement, because something stays there that long.
+    pub fn keep(self) {
+        std::mem::forget(self);
     }
 }
 

@@ -29,7 +29,7 @@ use crate::{
     schedule::{self, Helpers, Stop},
     sink::Sink,
 };
-use extension::{Budget, Fetched, OpenFile, Progress, ReadWith, Reader, Reading};
+use extension::{Budget, Fetched, OpenFile, Progress, ReadWith, Reader, Reading, Taken};
 use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then, grouped};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -291,6 +291,8 @@ struct Running<'a> {
     // It has some of the table, so it comes first.
     reader: Box<dyn Reader + 'a>,
     table: FileTable,
+    /// What it has read for this scan.
+    _prepared: Taken<'a>,
     /// What its files take while they are in memory.
     _memory: Vec<OwnedSemaphorePermit>,
     /// How many parts aren't done yet.
@@ -398,6 +400,10 @@ impl Engine {
                         }
                     };
                     let Chunk { table, memory: held } = chunk;
+                    let held_before = table.held();
+                    self.prepare(&table, &wanted.hints, memory, stop)?;
+                    // Unlike other tables, it's gone before the end of the statement.
+                    let prepared = Taken::kept(table.held() - held_before, memory);
                     files += table.files().len();
                     let Reading { parts, reader, count: left, numbers, .. } = table.start(scan, with(morsels));
                     if table.known().is_some_and(|known| rows.fetch_add(known.table.pieces().iter().map(|piece| piece.rows).sum(), Relaxed) > MOST_ROWS) {
@@ -407,7 +413,7 @@ impl Engine {
                     let mut to_read = parts.map(move |(part, fetch)| ((number, part), fetch));
                     if left > 0 {
                         let feeders = reader.feeders();
-                        let chunk = Arc::new(Running { reader, table, _memory: held, left: AtomicUsize::new(left) });
+                        let chunk = Arc::new(Running { reader, table, _prepared: prepared, _memory: held, left: AtomicUsize::new(left) });
                         chunks.lock().unwrap().insert(number, chunk.clone());
                         if feeders > 0 {
                             // These threads are busy enough with one chunk.

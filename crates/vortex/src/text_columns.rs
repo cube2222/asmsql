@@ -78,6 +78,8 @@ pub struct Given<'g, 'a> {
     pub room: &'g Room<'a>,
     /// Whether a text can match the conditions of the query.
     pub can_match: &'g dyn Fn(&[u8]) -> bool,
+    /// Whether entries are needed for longer than the bytes of the segment. Then nothing in them may be in there.
+    pub lasts: bool,
 }
 
 /// Which rows somebody wants.
@@ -92,6 +94,8 @@ pub struct Rows<'r> {
 #[derive(Default)]
 pub struct TextSpace {
     pub texts: Vec<Bytes>,
+    /// Whether texts are copied that could stay in the file.
+    copies: bool,
     buffers: Buffers,
     lengths: Space<i32>,
     codes: Space<i32>,
@@ -108,7 +112,12 @@ struct Buffers {
     all: Vec<Vec<u8>>,
     /// Only the first ones are in use.
     used: usize,
+    /// How many bytes of each one count. That can be fewer than it has, if it's left from a query that needed more.
+    counted: Vec<usize>,
 }
+
+/// Larger buffers aren't kept for the next query.
+const MOST_KEPT: usize = 4 << 20;
 
 /// How many codes of OnPair are decoded at once. With more, there would have to be more room after the last text, because each of them can have 16 bytes.
 const AT_ONCE: usize = 256;
@@ -143,7 +152,7 @@ impl Rows<'_> {
 impl TextColumn {
     /// `None` if there's no fast way.
     pub fn of(array: &Array, given: Given) -> Option<Self> {
-        let Given { segment, room, can_match } = given;
+        let Given { segment, room, can_match, .. } = given;
         let len = array.len;
         let valid = |valid| Bits::of_valid(valid, segment, room);
         let column = |texts: Texts, valid: Bits| TextColumn { len, texts, valid };
@@ -241,7 +250,7 @@ impl TextEntries {
     /// If there's a first one, it comes before the values. `rows` is how many have a code for one of them.
     pub fn new(first: Option<&Values>, values: &TextColumn, rows: usize, given: Given) -> Self {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
-        let Given { segment, room, can_match } = given;
+        let Given { segment, room, can_match, lasts } = given;
         let count = first.is_some() as usize + values.len;
         room.take(count + 1, size_of::<Bytes>());
         let mut entries = TextEntries { texts: Vec::with_capacity(count + 1), count, valid: None, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: false, bytes: vec![], of_values: values.owned() };
@@ -252,7 +261,7 @@ impl TextEntries {
             entries.bytes.push(text);
             valid.push(first.is_valid(0));
         }
-        let mut space = TextSpace::default();
+        let mut space = TextSpace { copies: lasts, ..TextSpace::default() };
         for start in (0..values.len).step_by(BATCH) {
             space.clear();
             values.write(segment, &Rows { all: start..values.len.min(start + BATCH), some: None }, &mut space, room);
@@ -301,6 +310,11 @@ impl TextEntries {
         }
     }
 
+    #[cfg(test)]
+    pub fn get(&self, number: usize) -> Bytes {
+        self.texts[number]
+    }
+
     /// For the engine.
     pub fn dictionary(&self) -> Dictionary {
         Dictionary { entries: self.texts.as_ptr(), count: self.texts.len(), number: self.number }
@@ -316,27 +330,43 @@ impl TextSpace {
         self.buffers.used = 0;
         self.loaded = 0..0;
     }
+
+    /// For whoever needs it next, who has to count the memory again.
+    pub fn pass_on(&mut self) {
+        self.clear();
+        self.buffers.all.retain(|buffer| buffer.len() <= MOST_KEPT);
+        self.buffers.counted = vec![0; self.buffers.all.len()];
+    }
 }
 
 impl Buffers {
-    /// Another one, with anything in it.
-    fn next(&mut self, len: usize, room: &Room) -> &mut [u8] {
+    /// The number of another one, with anything in it.
+    fn next(&mut self, len: usize, room: &Room) -> usize {
         if self.used == self.all.len() {
             self.all.push(vec![]);
+            self.counted.push(0);
         }
-        let buffer = &mut self.all[self.used];
+        let (buffer, counted) = (&mut self.all[self.used], &mut self.counted[self.used]);
         self.used += 1;
-        if buffer.len() < len {
-            // The next batches need about as much.
-            let len = len + len / 4;
-            room.take(len - buffer.len(), 1);
-            *buffer = vec![0; len];
+        // The next batches need about as much.
+        let more = len + len / 4;
+        if len > *counted {
+            room.take(more - *counted, 1);
+            *counted = more;
         }
-        buffer
+        if buffer.len() < len {
+            *buffer = vec![0; more];
+        }
+        self.used - 1
     }
 }
 
 impl TextColumn {
+    /// Whether rows have codes for entries.
+    pub fn has_codes(&self) -> bool {
+        matches!(self.texts, Texts::OfEntries { .. })
+    }
+
     /// The codes of some rows, and what they stand for, if that's how they are stored. Nulls have any code.
     pub fn codes(&self, segment: &[u8], rows: &Rows, out: &mut Space<i32>) -> Option<&TextEntries> {
         let Texts::OfEntries { codes, entries } = &self.texts else { return None };
@@ -359,12 +389,18 @@ impl TextColumn {
                 self.codes(segment, rows, &mut space.codes);
                 space.loaded = 0..0;
                 space.texts.extend(space.codes.numbers()[..count].iter().map(|code| entries.texts[*code as usize]));
+                if space.copies {
+                    let mut all_bytes = vec![segment];
+                    entries.add_bytes(&mut all_bytes);
+                    space.copy(first, &all_bytes, room);
+                }
             }
             Texts::Plain { place, starts } => {
                 let bytes = &segment[place.clone()];
                 starts.write(segment, rows.all.start..rows.all.end + 1, &mut space.starts, 0);
                 let starts = space.starts.numbers();
                 rows.each(|row| space.texts.push(Bytes::new(short_enough(bytes.get(starts[row] as usize..starts[row + 1] as usize).unwrap_or_else(|| broken("the texts in it end after their buffer"))))));
+                space.copy(first, &[bytes], room);
             }
             Texts::Views { views, buffers } => {
                 let views = &segment[views.clone()];
@@ -384,6 +420,8 @@ impl TextColumn {
                         }
                     });
                 });
+                let buffers: Vec<&[u8]> = buffers.iter().map(|buffer| &segment[buffer.clone()]).collect();
+                space.copy(first, &buffers, room);
             }
             Texts::Compressed { codes, starts, lengths } => {
                 lengths.write(segment, rows.all.clone(), &mut space.lengths, 0);
@@ -398,6 +436,29 @@ impl TextColumn {
 }
 
 impl TextSpace {
+    /// If somebody needs them for longer: gives all texts from this one on a copy of what they have in one of these buffers.
+    fn copy(&mut self, first: usize, buffers: &[&[u8]], room: &Room) {
+        let texts = &mut self.texts[first..];
+        let is_long = |text: &&mut Bytes| text.has_address();
+        let all: usize = texts.iter_mut().filter(is_long).map(|text| text.len()).sum();
+        if !self.copies || all == 0 {
+            return;
+        }
+        let number = self.buffers.next(all + TEXT_SLACK, room);
+        let bytes = &mut self.buffers.all[number];
+        let mut at = 0;
+        for text in texts.iter_mut().filter(is_long) {
+            let len = text.len();
+            let found = buffers.iter().find_map(|buffer| {
+                let start = (text.rest as usize).wrapping_sub(buffer.as_ptr() as usize);
+                buffer.get(start..start.checked_add(len)?)
+            });
+            bytes[at..at + len].copy_from_slice(found.expect("a text is in one of these"));
+            text.rest = bytes[at..].as_ptr() as u64;
+            at += len;
+        }
+    }
+
     /// Where the codes of some rows are, given where they start for each one.
     fn find_codes(&mut self, segment: &[u8], starts: &Column, rows: &Rows) {
         self.ranges.clear();
@@ -439,7 +500,8 @@ impl Codes {
             Codes::Fsst { .. } => all <= LONGEST_SYMBOL * of_codes,
         };
         require(is_possible, OTHER_LENGTH);
-        let bytes = buffers.next(all + AFTER, room);
+        let number = buffers.next(all + AFTER, room);
+        let bytes = &mut buffers.all[number];
         let mut at = 0;
         match self {
             Codes::OnPair { codes, tokens } => {
@@ -470,7 +532,7 @@ impl Codes {
             }
         }
         require(at == all, OTHER_LENGTH);
-        buffers.used - 1
+        number
     }
 }
 

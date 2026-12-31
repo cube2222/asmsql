@@ -115,7 +115,7 @@ fn main() {
             for start in (0..file.rows()).step_by(part) {
                 let mut batches = scan.batches(&[(number, column.ty)], start..start + part);
                 while let Some(mut batch) = batches.next() {
-                    black_box(batch.read(0, None).unwrap());
+                    black_box(batch.read(0, None).unwrap().unwrap());
                 }
             }
         };
@@ -126,7 +126,7 @@ fn main() {
             let scan = file.scan(&fetched, &Unlimited);
             let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
-                black_box(batch.read(0, None).unwrap());
+                black_box(batch.read(0, None).unwrap().unwrap());
                 // So the next one can't reuse what it has. All of it is freed together with the batches.
                 std::mem::forget(batch);
             }
@@ -137,7 +137,9 @@ fn main() {
             let scan = file.scan(&fetched, &Unlimited);
             let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows() / BATCH * BATCH);
             while let Some(mut batch) = batches.next() {
-                black_box(batch.read(0, Some(&some)).unwrap());
+                if black_box(batch.read(0, Some(&some)).unwrap()).is_none() {
+                    black_box(batch.read(0, None).unwrap());
+                }
             }
         }) / (file.rows() / BATCH * some.len()).max(1) as f64;
         all_compiled = Compiled { kernels: all_compiled.kernels + compiled.kernels, time: all_compiled.time + compiled.time };
@@ -147,7 +149,7 @@ fn main() {
             let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
-                match batch.read(0, None).unwrap() {
+                match batch.read(0, None).unwrap().unwrap() {
                     Values::Rows(batch) => then(unsafe { std::slice::from_raw_parts(batch.values.cast(), count) }),
                     Values::Texts(Texts { values: TextValues::Codes(codes, Dictionary { entries, .. }), count, .. }) => {
                         has_codes.set(true);
@@ -180,7 +182,7 @@ fn main() {
             let scan = file.scan(&fetched, &Unlimited);
             let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
-                let (count, Values::Rows(batch)) = (batch.rows().len(), batch.read(0, None).unwrap()) else { unreachable!("it has numbers") };
+                let (count, Values::Rows(batch)) = (batch.rows().len(), batch.read(0, None).unwrap().unwrap()) else { unreachable!("it has numbers") };
                 values.extend((0..count).map(|row| unsafe { if column.ty.stored() == ColumnType::Int32 { batch.values.cast::<i32>().add(row).read_unaligned() as i64 } else { batch.values.cast::<i64>().add(row).read_unaligned() } }));
             }
             engine.add("m", MemoryTable::new(vec![(name.clone(), MemoryColumn::typed(column.ty, &values))]));

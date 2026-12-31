@@ -104,6 +104,17 @@ pub fn in_rows(values: Values, count: usize) -> InRows {
     }
 }
 
+/// Some rows of a batch, also if it only has all of them.
+pub fn some_rows(batch: &mut vortex::Batch, column: usize, rows: &[u32], ty: Type) -> Result<Vec<String>> {
+    if let Some(values) = batch.read(column, Some(rows))? {
+        let some = in_rows(values, rows.len());
+        return Ok((0..rows.len()).map(|row| printed(some.batch, row, ty)).collect());
+    }
+    let count = batch.rows().len();
+    let all = in_rows(batch.read(column, None)?.expect("all rows can be read"), count);
+    Ok(rows.iter().map(|row| printed(all.batch, *row as usize, ty)).collect())
+}
+
 /// The value of a row, as our engine would print it.
 pub fn printed(batch: ColumnBatch, row: usize, ty: Type) -> String {
     use extension::ColumnType;

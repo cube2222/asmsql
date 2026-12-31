@@ -221,7 +221,7 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
     };
     let mut outcomes = vec![];
     for (number, Column { ty, .. }) in file.schema().facts.columns.iter().enumerate() {
-        let memory = Limited::new(MEMORY);
+        let (memory, held) = (Limited::new(MEMORY), file.held());
         let ty = if let Type::Decimal { digits: digits @ 19.., scale } = *ty { Type::LargeDecimal { digits, scale } } else { *ty };
         let read = |rows: std::ops::Range<usize>| -> Result<u64, Error> {
             let fetched = block_on(file.read(&[number], rows.clone()))?;
@@ -230,11 +230,12 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
             let mut batches = scan.batches(&[(number, ty)], rows);
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
-                look_at(common::in_rows(batch.read(0, None)?, count).batch, count, ty, &mut hash);
+                look_at(common::in_rows(batch.read(0, None)?.unwrap(), count).batch, count, ty, &mut hash);
                 // Very few rows can go another way.
                 for step in [5, 50] {
                     let some: Vec<u32> = (0..count as u32).filter(|row| row % step == 1).collect();
-                    look_at(common::in_rows(batch.read(0, Some(&some))?, some.len()).batch, some.len(), ty, &mut hash);
+                    let Some(values) = batch.read(0, Some(&some))? else { continue };
+                    look_at(common::in_rows(values, some.len()).batch, some.len(), ty, &mut hash);
                 }
             }
             Ok(hash.finish())
@@ -243,17 +244,15 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
         if file.rows() > ROWS {
             outcomes.push(read(file.rows() - ROWS..file.rows()).map_err(|error| error.to_string()));
         }
-        if file.rows_of_zone(number).is_some() {
-            let zones = block_on(file.zones(number, &memory));
-            let hash = |zones: Vec<vortex::Statistics>| {
-                let mut hash = DefaultHasher::new();
-                format!("{:?}", zones.iter().take(100).collect::<Vec<_>>()).hash(&mut hash);
-                hash.finish()
-            };
-            outcomes.push(zones.map(hash).map_err(|error| error.to_string()));
+        if file.has_zones(number) {
+            block_on(file.read_zones(&[number], &memory)).unwrap();
+            let mut hash = DefaultHasher::new();
+            format!("{:?}", file.zones(number).map(|zones| zones.all.iter().take(100).collect::<Vec<_>>())).hash(&mut hash);
+            format!("{:?}", file.known_in(number, file.rows() / 3..file.rows() / 2)).hash(&mut hash);
+            outcomes.push(Ok(hash.finish()));
         }
         outcomes.push(with_conditions(&file, number, ty, &memory).map_err(|error| error.to_string()));
-        assert_eq!(memory.used.load(Relaxed), 0, "all of it is given back");
+        assert_eq!(memory.used.load(Relaxed), file.held() - held, "all of it is given back, apart from what's known about zones");
     }
     outcomes
 }
@@ -263,7 +262,7 @@ fn run_queries(bytes: &[u8]) -> Vec<Outcome> {
     let path = std::env::temp_dir().join(format!("broken-{}.vortex", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     // With a single thread, the results don't depend on time.
-    let engine = Engine::new(Options { threads: 1, query_memory: MEMORY, ..Options::default() }).with_format(VortexFormat);
+    let engine = Engine::new(Options { threads: 1, query_memory: MEMORY, ..Options::default() }).with_format(VortexFormat { rows_of_piece: 640 });
     // A small file can have any number of rows.
     let outcomes = ["SELECT * FROM t LIMIT 5000", "SELECT count(*) FROM (SELECT DISTINCT * FROM (SELECT * FROM t LIMIT 5000))"].map(|sql| {
         let result = engine.query(&sql.replace("FROM t", &format!("FROM '{}'", path.display()))).map_err(|error| error.to_string().replace(&path.display().to_string(), "x.vortex"))?;
@@ -291,7 +290,8 @@ fn with_conditions(file: &VortexFile, column: usize, ty: Type, memory: &Limited)
             (_, true) => Conditions { texts: &texts, ..Conditions::default() },
             _ => Conditions { numbers: &numbers, ..Conditions::default() },
         };
-        let needed = block_on(file.needed_rows(&conditions, memory))?;
+        block_on(file.read_zones(&[column], memory))?;
+        let needed = file.needed_rows(0..file.rows(), &conditions);
         assert!(needed.windows(2).all(|pair| pair[0].end < pair[1].start) && needed.iter().all(|rows| !rows.is_empty() && rows.end <= file.rows()), "ranges of rows are in order");
         needed.iter().take(100).for_each(|rows| rows.hash(&mut hash));
         let Some(first) = needed.first() else { continue };

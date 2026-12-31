@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed};
+use common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed, some_rows};
 use extension::{Column, Type, Zone, float_order};
 use runtime::{Engine, Options, Value};
 use std::{
@@ -62,7 +62,7 @@ fn read(file: &VortexFile, column: usize, ty: Type) -> Vec<String> {
     let mut values = vec![];
     while let Some(mut batch) = batches.next() {
         let count = batch.rows().len();
-        let all = in_rows(batch.read(0, None).unwrap(), count);
+        let all = in_rows(batch.read(0, None).unwrap().unwrap(), count);
         values.extend((0..count).map(|row| printed(all.batch, row, ty)));
     }
     drop(batches);
@@ -132,7 +132,7 @@ fn all_encodings() {
 
 /// Some rows are the same as in all of them, also from the middle of a file.
 #[test]
-fn some_rows() {
+fn only_some_rows() {
     let mut state = 1;
     for name in ["encodings", "numbers", "texts", "nested", "many_rows", "small_texts.0_36"] {
         let file = InMemory::open(file(name)).unwrap();
@@ -149,9 +149,9 @@ fn some_rows() {
                 // Very few of them can go another way.
                 let one_in = [7, 50][random::next(&mut state) as usize % 2];
                 let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % one_in == 0).collect();
-                let values = in_rows(batch.read(0, Some(&some)).unwrap(), some.len());
+                let values = some_rows(&mut batch, 0, &some, ty).unwrap();
                 for (i, row) in some.iter().enumerate() {
-                    assert_eq!(printed(values.batch, i, ty), all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
+                    assert_eq!(values[i], all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
                 }
             }
         }
@@ -183,7 +183,7 @@ fn several_threads() {
                         while let Some(mut batch) = batches.next() {
                             let rows = batch.rows();
                             for (number, (_, ty)) in columns.iter().enumerate() {
-                                let all = in_rows(batch.read(number, None).unwrap(), rows.len());
+                                let all = in_rows(batch.read(number, None).unwrap().unwrap(), rows.len());
                                 rows.clone().enumerate().for_each(|(i, row)| assert_eq!(printed(all.batch, i, *ty), expected[number][row], "{name}, column {number}, row {row}"));
                             }
                         }
@@ -199,7 +199,7 @@ fn several_threads() {
 /// What the files say about their columns has to be true for these. Otherwise, rows would be missing.
 #[test]
 fn statistics_are_right() {
-    let (mut limits, mut zones_with_limits) = (0, 0);
+    let (mut limits, mut zones_with_limits, mut exact, mut state) = (0, 0, 0, 1);
     for name in files() {
         let file = InMemory::open(file(&name)).unwrap();
         for (number, (_, sql, ty)) in columns(&file).into_iter().enumerate() {
@@ -211,7 +211,7 @@ fn statistics_are_right() {
             let mut batches = scan.batches(&[(number, ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
-                let all = in_rows(batch.read(0, None).unwrap(), count);
+                let all = in_rows(batch.read(0, None).unwrap().unwrap(), count);
                 let all = all.batch;
                 for row in 0..count {
                     let is_null = printed(all, row, ty) == "NULL" && !all.valid.is_null() && unsafe { *all.valid.add(row / 8) } >> (row % 8) & 1 == 0;
@@ -259,14 +259,46 @@ fn statistics_are_right() {
                 known.smallest.is_some() as usize
             };
             limits += check(file.statistics(number), 0..file.rows(), "all");
-            for (zone, known) in block_on(file.zones(number, &memory)).unwrap_or_else(|error| panic!("{name}: {error}")).iter().enumerate() {
-                let rows = file.rows_of_zone(number).unwrap();
+            block_on(file.read_zones(&[number], &memory)).unwrap();
+            assert_eq!(file.zones(number).is_some(), file.has_zones(number), "{name}, {sql}: they can be read");
+            for (zone, known) in file.zones(number).iter().flat_map(|zones| zones.all.iter().enumerate()) {
+                let rows = file.zones(number).unwrap().rows;
                 zones_with_limits += check(known, zone * rows..file.rows().min((zone + 1) * rows), &format!("zone {zone}"));
+            }
+            // The same for any rows, and for some whole zones.
+            for _ in 0..10 {
+                let mut row = |step: usize| (random::next(&mut state) as usize % (file.rows() / step + 2) * step).min(file.rows());
+                let step = if row(1) % 2 == 0 { 1 } else { file.zones(number).map_or(1, |zones| zones.rows) };
+                let (a, b) = (row(step), row(step));
+                let rows = a.min(b)..a.max(b);
+                let (known, place) = (file.known_in(number, rows.clone()), format!("{name}, {sql}, rows {rows:?}"));
+                let there: Vec<usize> = rows.clone().filter(|row| !nulls[*row]).collect();
+                assert!(known.nulls.is_none_or(|nulls| nulls == rows.len() - there.len()), "{place}: {known:?}");
+                if ty.is_text() {
+                    let texts: Vec<&[u8]> = there.iter().map(|row| &texts[*row][..]).collect();
+                    let ends = [texts.iter().min().copied(), texts.iter().max().copied()];
+                    assert!(known.texts[0].is_none_or(|least| ends[0].is_none_or(|first| least <= first)) && known.texts[1].is_none_or(|most| ends[1].is_none_or(|last| most >= last)), "{place}: {known:?}");
+                    // Decimals with many digits have their limits as numbers.
+                    assert!(!known.are_exact || texts.is_empty() || known.texts == ends || known.texts == [None; 2] && matches!(ty, Type::LargeDecimal { .. }), "{place}: {known:?}");
+                    continue;
+                }
+                let is_nan = |row: &usize| match ty {
+                    Type::Float32 => f32::from_bits(numbers[*row] as u32).is_nan(),
+                    Type::Float64 => f64::from_bits(numbers[*row] as u64).is_nan(),
+                    _ => false,
+                };
+                assert!(known.can_have_nan || !there.iter().any(is_nan), "{place}: {known:?}");
+                let numbers: Vec<i64> = there.iter().filter(|row| !is_nan(row)).map(|row| ordered(*row)).collect();
+                let ends = [numbers.iter().min().copied(), numbers.iter().max().copied()];
+                assert!(known.min.is_none_or(|least| ends[0].is_none_or(|first| least <= first)) && known.max.is_none_or(|most| ends[1].is_none_or(|last| most >= last)), "{place}: {known:?}");
+                let is_large = matches!(ty, Type::LargeDecimal { .. });
+                assert!(!known.are_exact || is_large || numbers.is_empty() || [known.min, known.max] == ends, "{place}: {known:?} instead of {ends:?}");
+                exact += (known.are_exact && !numbers.is_empty()) as usize;
             }
         }
     }
     // Otherwise, this would test nothing.
-    assert!(limits > 200 && zones_with_limits > 200, "{limits} and {zones_with_limits}");
+    assert!(limits > 200 && zones_with_limits > 200 && exact > 100, "{limits}, {zones_with_limits} and {exact}");
 }
 
 /// What only a query over one of these columns would notice.
@@ -274,11 +306,16 @@ fn statistics_are_right() {
 fn many_zones() {
     let file = InMemory::open(file("many_rows")).unwrap();
     let zone = file.schema().names.iter().position(|name| name == "zone").unwrap();
-    assert_eq!((file.rows(), file.rows_of_zone(zone)), (17_000, Some(8192)));
-    let zones = block_on(file.zones(zone, &Limited::new(1 << 20))).unwrap();
-    let limits: Vec<_> = zones.iter().map(|zone| (zone.smallest.clone().unwrap().value, zone.largest.clone().unwrap().value)).collect();
+    assert_eq!(file.rows(), 17_000);
+    assert!(file.has_zones(zone) && file.zones(zone).is_none(), "nobody has read them yet");
+    let memory = Limited::new(1 << 20);
+    block_on(file.read_zones(&[zone], &memory)).unwrap();
+    assert!(file.held() > 0 && memory.used.load(Relaxed) == file.held());
+    let zones = file.zones(zone).unwrap();
+    assert_eq!(zones.rows, 8192);
+    let limits: Vec<_> = zones.all.iter().map(|zone| (zone.smallest.clone().unwrap().value, zone.largest.clone().unwrap().value)).collect();
     assert_eq!(limits, [0, 1, 2].map(|zone| (LimitValue::Number(zone), LimitValue::Number(zone))));
     // A few rows need less than the whole file.
-    let bytes = |rows: std::ops::Range<usize>| file.needed(&[0, 1, 2, 3], rows).unwrap().ranges.iter().map(|place| place.end - place.start).sum::<u64>();
+    let bytes = |rows: std::ops::Range<usize>| file.needed(&[0, 1, 2, 3], &[rows]).unwrap().ranges.iter().map(|place| place.end - place.start).sum::<u64>();
     assert!(bytes(0..1) <= bytes(0..17_000) && bytes(0..17_000) < file.size());
 }

@@ -218,11 +218,38 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 
 **Built, before texts were done, so that people can use it:** `FROM 'x.vortex'` and `read_vortex(...)`. All of it is in `src/format.rs`, which only needs `extension`. `main.rs` of the program is the only other place that names Vortex.
 
-- **The simplest way came first:** a part has up to 65,536 rows, and says which bytes these need. Zones, conditions, and a better way to choose parts come next, with a measurement.
-- **Every column of all test files returns the same as over Parquet,** in more than 1,000 queries: as it is, sorted, grouped, filtered, cast to text, and with a `LIMIT`. If a query is an error, it has to be the same one.
+- **The simplest way came first:** a part has up to 65,536 rows, and says which bytes these need. Everything that saves work came after that.
+- **Every column of all test files returns the same as over Parquet,** in more than 2,000 queries: as it is, sorted, grouped, joined, filtered in several ways, cast to text, and with a `LIMIT`. If a query is an error, it has to be the same one.
 - **Folders, `filename`, row numbers and joins over several files** worked at the first attempt, because all of that is in the engine.
 - **Broken files go through the engine as well.** That found that a list of parts, made in advance, is dangerous: a file with a few hundred bytes can say that it has 2^47 rows. Now each part is made when it's needed. And a file with 2^40 rows or more is an error, because the engine can't number them.
-- **Missing in the interface:** a common way to match the columns of several files, how to choose rows for a sample, memory for `prepare`, and parts that fail.
+- **What was missing in the interface is there now:** a common way to match the columns of several files, how to choose rows for a sample, memory for `prepare`, and parts that fail.
+
+**What saves work:**
+
+- **A piece of a table has 65,536 rows,** or more if a file has over 4 billion. What's known about one comes from its zones, usually eight of them. They are read by `prepare`, for the columns with conditions and those that decide which rows are the best ones. Until then, a piece only knows what the file says about whole columns.
+- **The engine leaves out pieces, and the format zones within them.** For that, it only has to skip ranges of rows.
+- **If zones can't be read, or if there's no memory for them,** all rows are read. A query never fails because of them. A file with more zones than it could reasonably have loses them as well.
+- **Nothing is opened twice.** Dictionaries, and pieces of a column that go beyond a part, belong to all threads. Of each column, the last four are kept, also if nobody uses them at the moment. Without that, sparse values and runs were decoded again for every part, and `sum(AdvEngineID)` took twice as long.
+- **If a filter keeps more than a 20th of the rows,** the format says that reading all of them is as fast. Together with a faster check of codes, that took 15% off TPC-H Q1, where nearly all rows pass.
+- **Conditions can be about columns that aren't in the file,** such as `filename`. These have numbers after all others, so a format has to look whether it knows a column.
+- **Tests:** what's known about any rows of all test files is compared with their values. Queries run with pieces of 960 rows, which is neither a multiple of a batch nor of a zone. And a test plays the engine, and looks at which rows come and what stays in memory.
+
+## What step 5 showed
+
+**Built so far:** kernels for OnPair and FSST, and for finding each text among those that were decoded. The code is in `text_columns.rs` and `kernels/texts.rs`. All other encodings of texts that writers use have a fast way as well: plain ones, views, dictionaries, runs, and a few values that take the place of others. The numbers are in the [notes](../research/20261230-vortex.md#texts).
+
+- **Whatever has few different texts becomes codes with entries,** also runs and sparse columns. So the engine calculates a function such as `LIKE` only once for each of them.
+- **Lengths, starts and codes are columns of numbers,** and use the kernels that were there already.
+- **Only some rows** are the same as all of them, with more ranges of codes. Blocks of 1,024 codes without any wanted row aren't unpacked.
+- **Entries have to own what they refer to,** because they're needed for longer than the bytes of a part. At first, a constant text belonged to a column that was gone. No test noticed what would happen if uncompressed texts stayed in the bytes of the part: the next part got the same buffer, with the same bytes at the same address. So one test looks at every address now, and another one overwrites the buffers of each part that's done. That one needed a file made by hand, because the official writer compresses such texts.
+- **Codes aren't compared one by one:** a kernel for OnPair only looks at as many bits as its dictionary has entries for, so any code is fine.
+- **A thousand random texts** with random encodings are compared with the simple decoder. Mistakes on purpose, such as leaving out the copies, are all noticed.
+
+**What's next, by the [numbers](../research/20261230-vortex.md#queries):** the four queries where others are still faster over the same files are all about texts.
+
+1. **Comparing with a text,** such as `URL = 'x'`: the lengths are known without decoding anything, so only texts with the right one have to be decoded. That would work for all encodings.
+2. **Few rows of a column with a shared dictionary:** only decode the entries that these need. Today, `Title` and `URL` of a single user take twice as long as over Parquet.
+3. **`LIKE '%x%'` on codes** of OnPair. DataFusion takes 31 ms for `'%express%'` and 16 for `'%google%'`, and we take 52 and 35. Our test kernel for it took 19 for the first one, including finding the rows.
 
 ## Choices
 

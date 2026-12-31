@@ -857,13 +857,10 @@ impl Column {
 
     /// Whether all numbers that aren't null are inside of what their type allows.
     fn check<T: Stored>(&self, out: &mut [T], is_valid: impl Fn(usize) -> bool) {
-        let Some([least, most]) = self.limits else { return };
-        let is_outside = |number: &T| !(least..=most).contains(&number.to_i64());
-        if out.iter().fold(false, |any, number| any | is_outside(number)) {
-            for (i, number) in out.iter_mut().enumerate().filter(|(_, number)| is_outside(number)) {
-                require(!is_valid(i), OUTSIDE);
-                *number = T::default();
-            }
+        let Some([least, most]) = self.limits.filter(|limits| !T::are_within(out, *limits)) else { return };
+        for (i, number) in out.iter_mut().enumerate().filter(|(_, number)| !(least..=most).contains(&number.to_i64())) {
+            require(!is_valid(i), OUTSIDE);
+            *number = T::default();
         }
     }
 

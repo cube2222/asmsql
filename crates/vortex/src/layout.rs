@@ -208,6 +208,16 @@ pub enum For<'t> {
     Texts,
 }
 
+impl SharedEntries {
+    /// Whether nobody else has them.
+    pub fn is_idle(&self) -> bool {
+        match self {
+            SharedEntries::Numbers(entries) => Arc::strong_count(entries) == 1,
+            SharedEntries::Texts(entries) => Arc::strong_count(entries) == 1,
+        }
+    }
+}
+
 impl Piece {
     /// How many rows it has.
     pub fn len(&self) -> usize {
@@ -234,19 +244,23 @@ struct Search<'q> {
     target: For<'q>,
     /// The entries of its dictionary, if the layout has codes.
     entries: Option<SharedEntries>,
+    /// Whether it's about the entries themselves, whose rows aren't those of the file.
+    is_for_entries: bool,
 }
 
 impl Layout {
     /// The piece of a column with a certain row, and the first row of that. `None` if there's no fast way to decode it.
     pub fn piece(&self, row: usize, ty: &DType, path: &[Step], target: For, column: usize, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
-        self.search(0, ty, path, Search { row, column, target, entries: None }, scan)
+        self.search(0, ty, path, Search { row, column, target, entries: None, is_for_entries: false }, scan)
     }
 
     /// `before` is how many rows come before this layout.
     fn search(&self, before: usize, ty: &DType, path: &[Step], mut wanted: Search, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
         match &self.kind {
             LayoutKind::Flat { segment, tree } => {
-                let piece = scan.piece(wanted.column, self, |room| {
+                // The entries of a dictionary are only opened once anyway.
+                let is_shared = !wanted.is_for_entries && scan.is_shared(&(before..before + self.rows));
+                let piece = scan.piece(wanted.column, self, is_shared, |room| {
                     let bytes = scan.fetched.get(*segment);
                     let array = Array::open(&Node::parse(bytes, tree.as_deref(), scan.encodings()), ty, self.rows, path, room);
                     let (values, can_match) = match wanted.target {
@@ -261,7 +275,7 @@ impl Layout {
                         For::Texts => {
                             let column = match wanted.entries {
                                 Some(SharedEntries::Texts(entries)) => TextColumn::of_codes(&array, entries, bytes, room)?,
-                                _ => TextColumn::of(&array, Given { segment: bytes, room, can_match: &|text| scan.can_match_text(wanted.column, text) })?,
+                                _ => TextColumn::of(&array, Given { segment: bytes, room, can_match: &|text| scan.can_match_text(wanted.column, text), lasts: is_shared })?,
                             };
                             let can_match = column.can_match();
                             (PieceValues::Texts(column), can_match)
@@ -277,14 +291,14 @@ impl Layout {
             }
             LayoutKind::Dictionary { codes_type, codes, values } => {
                 (wanted.entries.is_none() && Entries::are_worth_it(values.rows, self.rows)).then_some(())?;
-                let entries = scan.entries(wanted.column, values, |room| {
+                let entries = scan.entries(wanted.column, self, |room| {
                     // These are only opened for this, so nobody else needs them.
-                    let (_, piece) = values.search(0, ty, path, Search { row: 0, entries: None, ..wanted }, scan)?;
+                    let (_, piece) = values.search(0, ty, path, Search { row: 0, entries: None, is_for_entries: true, ..wanted }, scan)?;
                     let segment = scan.fetched.get(piece.segment);
                     (piece.len() == values.rows).then(|| match wanted.target {
                         For::Numbers(target) => SharedEntries::Numbers(Arc::new(Entries::new(piece.numbers(), target, segment, room))),
                         For::Texts => {
-                            let given = Given { segment, room, can_match: &|text| scan.can_match_text(wanted.column, text) };
+                            let given = Given { segment, room, can_match: &|text| scan.can_match_text(wanted.column, text), lasts: true };
                             SharedEntries::Texts(Arc::new(TextEntries::new(None, piece.texts(), self.rows, given)))
                         }
                     })

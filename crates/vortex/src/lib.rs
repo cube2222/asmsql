@@ -37,9 +37,9 @@ mod texts;
 mod types;
 mod values;
 
-pub use batch::Batch;
+pub use batch::{Batch, Spaces};
 pub use conditions::Conditions;
 pub use file::{Fetched, Needed, VortexFile};
 pub use format::VortexFormat;
-pub use scan::{Batches, PART, Scan};
+pub use scan::{Batches, PART, Scan, SharedPieces};
 pub use statistics::{Limit, LimitValue, Statistics};

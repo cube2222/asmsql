@@ -1,22 +1,33 @@
 //! Vortex files as a [format](FileFormat) of the engine.
 //!
-//! One or more files are a table. Each file has its own numbers for its columns, and the table knows which ones these are. A thread takes some rows of a file at a time, and for these, the engine has
-//! fetched the segments that they need.
+//! One or more files are a table, and each file has its own numbers for its columns. A table has pieces of 65,536 rows, about which it knows something: at first what a file says about whole columns,
+//! and more once the engine has asked it to [prepare](Table::prepare) a scan, because then it reads the zones of the columns with conditions.
+//!
+//! Each piece that a scan needs is a part for a thread. Zones that can't match are left out within it. The engine fetches the segments that the others need, and all threads share dictionaries and whatever else goes beyond a single part.
 
 use crate::{
-    batch::Batch,
+    batch::{Batch, Spaces},
+    conditions::Conditions,
     file::{Fetched, Needed, PADDING, VortexFile},
-    scan::PART,
+    scan::{PART, SharedPieces},
 };
 use extension::{
-    BoxFuture, Facts, Fetch, FileColumn, FileFormat, GivenOption, InFile, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, ReadBatch, ReadWith, Reader, Reading, Result, Schema, SeveralFiles, Statistics, Storage,
-    StoredColumn, Table, TableColumns, Thread, Type, Values, WrongOption, Zone,
+    BestPieces, BoxFuture, ColumnType, Condition, Facts, Fetch, FileColumn, FileFormat, GivenOption, Hints, InFile, KeyCondition, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, Pieces, Preparing, ReadBatch,
+    ReadWith, Reader, Reading, Result, Schema, SeveralFiles, Start, Statistics, Storage, StoredColumn, Table, TableColumns, TextCondition, TextKeyCondition, Thread, Type, Values, WrongOption, Zone, sample,
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use std::{any::Any, collections::BTreeSet, future::ready, ops::Range, sync::Arc};
 
-/// The format has nothing to remember.
-pub struct VortexFormat;
+pub struct VortexFormat {
+    /// How many rows a thread takes at once, a multiple of 64. That's an option so that tests with small files have several of these pieces.
+    pub rows_of_piece: usize,
+}
+
+impl Default for VortexFormat {
+    fn default() -> Self {
+        VortexFormat { rows_of_piece: PART }
+    }
+}
 
 impl FileFormat for VortexFormat {
     fn names(&self) -> &'static Names {
@@ -32,7 +43,7 @@ impl FileFormat for VortexFormat {
     }
 
     fn opener(&self, table: &NewTable) -> Arc<dyn Opener> {
-        Arc::new(VortexOpener { zone: table.zone, by_name: table.by_name })
+        Arc::new(VortexOpener { zone: table.zone, by_name: table.by_name, rows_of_piece: self.rows_of_piece })
     }
 }
 
@@ -41,6 +52,17 @@ struct VortexOpener {
     zone: Zone,
     /// Whether files can have other columns than the first one.
     by_name: bool,
+    rows_of_piece: usize,
+}
+
+impl VortexOpener {
+    fn files(&self, files: Vec<OpenFile>) -> Vec<OneFile> {
+        files.into_iter().map(|OpenFile { file, content, .. }| {
+            let opened: Arc<VortexFile> = content.downcast().expect("this has opened it");
+            let of_piece = self.rows_of_piece * opened.rows().div_ceil(self.rows_of_piece).div_ceil(MOST_PIECES).next_power_of_two();
+            OneFile { file: opened, storage: file, columns: Arc::new([]), of_piece }
+        }).collect()
+    }
 }
 
 impl Opener for VortexOpener {
@@ -56,14 +78,12 @@ impl Opener for VortexOpener {
     }
 
     fn table(self: Arc<Self>, files: Vec<OpenFile>, _like: Option<Arc<dyn Table>>) -> BoxFuture<Result<Arc<dyn Table>>> {
-        let files = files.into_iter().map(OneFile::from).collect();
-        Box::pin(ready(Ok(Arc::new(VortexTable::new(files, self.by_name)) as _)))
+        Box::pin(ready(Ok(Arc::new(VortexTable::new(self.files(files), self.by_name)) as _)))
     }
 
     fn more(&self, files: Vec<OpenFile>, first: &dyn Table, reads: &BTreeSet<usize>) -> Result<Option<Arc<dyn Table>>> {
         let first: &VortexTable = (first as &dyn Any).downcast_ref().expect("this has made it");
-        let files = files.into_iter().map(OneFile::from).collect();
-        Ok(first.with_files(files, reads)?.map(|table| Arc::new(table) as _))
+        Ok(first.with_files(self.files(files), reads)?.map(|table| Arc::new(table) as _))
     }
 }
 
@@ -73,6 +93,9 @@ struct VortexTable {
     schema: Schema,
     /// See [`SeveralFiles`].
     by_name: bool,
+    pieces: Vec<Piece>,
+    /// The number of the first piece of each file.
+    first_pieces: Vec<usize>,
 }
 
 struct OneFile {
@@ -80,13 +103,12 @@ struct OneFile {
     storage: Arc<dyn Storage>,
     /// What each column of the table is in it.
     columns: Arc<[InFile]>,
+    /// How many rows each of its pieces has, apart from the last one.
+    of_piece: usize,
 }
 
-impl From<OpenFile> for OneFile {
-    fn from(OpenFile { file, content, .. }: OpenFile) -> Self {
-        OneFile { file: content.downcast().expect("`VortexOpener` has opened it"), storage: file, columns: Arc::new([]) }
-    }
-}
+/// The most pieces of a file. With more rows than that, they are larger, because a small file can say that it has any number of rows.
+const MOST_PIECES: usize = 1 << 16;
 
 /// One file for each different list of columns, and which one of these each file has.
 fn different(files: &[OneFile]) -> (Vec<(String, &[FileColumn])>, Vec<usize>) {
@@ -108,42 +130,84 @@ fn with_columns(files: Vec<OneFile>, stored: &[StoredColumn], of_file: &[usize])
     files.into_iter().zip(of_file).map(|(file, kind)| OneFile { columns: kinds[*kind].clone(), ..file }).collect()
 }
 
+/// The pieces of some files, and the number of the first one in each of them.
+fn pieces_of(files: &[OneFile]) -> (Vec<Piece>, Vec<usize>) {
+    let (mut pieces, mut first) = (vec![], vec![]);
+    for (number, OneFile { file, of_piece, .. }) in files.iter().enumerate() {
+        first.push(pieces.len());
+        pieces.extend((0..file.rows()).step_by(*of_piece).map(|start| Piece { rows: (*of_piece).min(file.rows() - start), file: number }));
+    }
+    (pieces, first)
+}
+
 impl VortexTable {
     /// There's at least one file.
     fn new(files: Vec<OneFile>, by_name: bool) -> Self {
         let (all, of_file) = different(&files);
         let TableColumns { names, types, unsupported, stored } = SeveralFiles { files: all, by_name }.table();
         let files = with_columns(files, &stored, &of_file);
-        let pieces: Vec<Piece> = files.iter().enumerate().map(|(file, of)| Piece { rows: of.file.rows(), file }).collect();
+        // What a file says about all of its rows is enough for this.
+        let whole: Vec<Piece> = files.iter().enumerate().map(|(file, of)| Piece { rows: of.file.rows(), file }).collect();
         let of_stored: Vec<Type> = stored.iter().map(|column| column.ty).collect();
-        let facts = Facts::of_pieces(&pieces, &of_stored, |file, column| files[file].known(column));
-        VortexTable { schema: Schema { unsupported, ..Schema::with_types(names, &types, facts) }, files, by_name }
+        let facts = Facts::of_pieces(&whole, &of_stored, |file, column| files[file].known(column, 0..files[file].file.rows()));
+        let (pieces, first_pieces) = pieces_of(&files);
+        VortexTable { schema: Schema { unsupported, ..Schema::with_types(names, &types, facts) }, files, by_name, pieces, first_pieces }
     }
 
     /// A table with the same columns, of which a scan only reads some. `None` if other files can change what the columns are.
     fn with_files(&self, files: Vec<OneFile>, reads: &BTreeSet<usize>) -> Result<Option<Self>> {
         let ((first, _), (more, of_file)) = (different(&self.files), different(&files));
         let stored = SeveralFiles { files: first, by_name: self.by_name }.in_more(SeveralFiles { files: more, by_name: self.by_name }, reads)?;
-        Ok(stored.map(|stored| VortexTable { files: with_columns(files, &stored, &of_file), schema: self.schema.clone(), by_name: self.by_name }))
+        Ok(stored.map(|stored| {
+            let files = with_columns(files, &stored, &of_file);
+            let (pieces, first_pieces) = pieces_of(&files);
+            VortexTable { files, schema: self.schema.clone(), by_name: self.by_name, pieces, first_pieces }
+        }))
     }
 }
 
 impl OneFile {
-    /// The number that a column of the table has in it.
+    /// The number that a column of the table has in it. A query can also have conditions about others, such as the names of files, which come after these.
     fn number(&self, column: usize) -> Option<usize> {
-        match self.columns[column] {
+        match *self.columns.get(column)? {
             InFile::Same(number) | InFile::Converted { number, .. } => Some(number),
             InFile::Missing => None,
         }
     }
 
-    /// What it says about a column of the table.
-    fn known(&self, column: usize) -> Statistics<'_> {
+    /// What it says about some rows of a column of the table.
+    fn known(&self, column: usize, rows: Range<usize>) -> Statistics<'_> {
         match self.columns[column] {
-            InFile::Same(number) => self.file.known(number),
-            InFile::Converted { number, from, to } => self.file.known(number).converted(from, to),
-            InFile::Missing => Statistics::only_nulls(self.file.rows()),
+            InFile::Same(number) => self.file.known_in(number, rows),
+            InFile::Converted { number, from, to } => self.file.known_in(number, rows).converted(from, to),
+            InFile::Missing => Statistics::only_nulls(rows.len()),
         }
+    }
+
+    /// The conditions of a query with its own numbers for the columns. Those about values that are only converted later are left out.
+    fn conditions(&self, hints: &Hints) -> Hints {
+        let same = |column: usize| if let InFile::Same(number) = *self.columns.get(column)? { Some(number) } else { None };
+        Hints {
+            conditions: hints.conditions.iter().filter_map(|condition| Some(Condition { column: same(condition.column)?, ..condition.clone() })).collect(),
+            text_conditions: hints.text_conditions.iter().filter_map(|condition| Some(TextCondition { column: same(condition.column)?, ..condition.clone() })).collect(),
+            key_conditions: hints.key_conditions.iter().filter_map(|condition| Some(KeyCondition { column: same(condition.column)?, ..condition.clone() })).collect(),
+            text_key_conditions: hints.text_key_conditions.iter().filter_map(|condition| Some(TextKeyCondition { column: same(condition.column)?, ..condition.clone() })).collect(),
+            ..Hints::default()
+        }
+    }
+}
+
+impl Pieces for VortexTable {
+    fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    fn statistics(&self, piece: usize, column: usize) -> Statistics<'_> {
+        self.files[self.pieces[piece].file].known(column, self.rows_of(piece))
+    }
+
+    fn type_of(&self, column: usize) -> Type {
+        self.schema.facts.columns[column].ty
     }
 }
 
@@ -152,25 +216,56 @@ impl Table for VortexTable {
         self.schema.clone()
     }
 
-    fn read<'s>(self: Arc<Self>, NeededFiles { files, .. }: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
-        let rows: Vec<(usize, usize)> = files.iter().enumerate().filter(|(_, is_needed)| **is_needed).map(|(number, _)| (number, self.files[number].file.rows())).collect();
-        let (count, table) = (rows.iter().map(|(_, rows)| rows.div_ceil(PART)).sum(), self.clone());
-        // A small file can say that it has any number of rows, so nothing may be stored for each part.
-        let all = rows.into_iter().flat_map(|(number, rows)| (0..rows).step_by(PART).map(move |start| (number, start)));
-        let columns: Vec<usize> = with.wanted.columns.iter().map(|column| column.number).collect();
-        let part = move |(i, (number, start)): (usize, (usize, usize))| {
-            let of = &table.files[number];
-            let OneFile { file, storage, .. } = of;
-            let rows = start..file.rows().min(start + PART);
-            let columns: Vec<usize> = columns.iter().filter_map(|column| of.number(*column)).collect();
-            let needed = file.needed(&columns, rows.clone());
-            let ranges = needed.as_ref().map_or(vec![], |needed| needed.ranges.clone());
-            let number_of_part = with.first + i;
-            let fetch = Fetch::new(number_of_part, storage.clone(), ranges, PADDING);
-            (Part::new(number, OwnPart { number: number_of_part, rows, needed }), fetch)
-        };
-        let parts = stream::iter(all.enumerate().map(part).map(Ok)).boxed();
-        Reading::new(Some(count), parts, VortexReader { table: self, with }, &with)
+    fn pieces(&self) -> Option<&dyn Pieces> {
+        Some(self)
+    }
+
+    /// Reads the zones of the columns with conditions, and of those that decide which rows are the best ones, in many files at once.
+    fn prepare<'s>(self: Arc<Self>, hints: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
+        let of_order = hints.best.iter().flat_map(|best| &best.keys).map(|key| key.column);
+        let columns: BTreeSet<usize> = Conditions::from(hints).columns().into_iter().chain(of_order).collect();
+        Box::pin(async move {
+            let read = |of: &OneFile| {
+                let (file, columns) = (of.file.clone(), columns.iter().filter_map(|column| of.number(*column)).collect::<Vec<_>>());
+                async move { file.read_zones(&columns, memory).await }
+            };
+            let all: Vec<_> = self.files.iter().map(read).collect();
+            stream::iter(all).buffer_unordered(FILES_AT_ONCE).try_collect::<()>().await
+        })
+    }
+
+    fn held(&self) -> usize {
+        self.files.iter().map(|file| file.file.held()).sum()
+    }
+
+    fn read<'s>(self: Arc<Self>, NeededFiles { pieces, best, is_remote, .. }: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        let ReadWith { wanted, chosen, finds_places, is_sample, threads, most, first, .. } = with;
+        let numbers = if finds_places { self.pieces.len() } else { pieces.len() };
+        let mut planned: Vec<Planned> = pieces.iter().enumerate().map(|(i, piece)| Planned { piece: *piece, number: first + if finds_places { *piece } else { i }, rows: None, least: vec![] }).collect();
+        if let Some(BestPieces { order, least, .. }) = best {
+            planned.iter_mut().zip(least).for_each(|(planned, least)| planned.least = least);
+            planned = order.into_iter().map(|place| planned[place].clone()).collect();
+        }
+        if let Some(chosen) = chosen {
+            planned.retain(|planned| chosen.has_any(planned.piece..planned.piece + 1));
+            planned.iter_mut().for_each(|planned| planned.rows = Some(chosen.stretches(planned.piece..planned.piece + 1, self.pieces[planned.piece].rows)));
+        }
+        let columns: Vec<usize> = wanted.columns.iter().map(|column| column.number).collect();
+        if is_sample {
+            self.only_some(&columns, &mut planned);
+        }
+        // With chosen rows, everything is known, and a sample shouldn't only have the parts where something matches.
+        let conditions: Vec<Hints> = if chosen.is_some() || is_sample { vec![] } else { self.files.iter().map(|file| file.conditions(&wanted.hints)).collect() };
+        let conditions = Arc::new(conditions);
+        let (count, table, of_files) = (planned.len(), self.clone(), conditions.clone());
+        let part = move |planned: Planned| table.part(planned, &columns, &of_files);
+        let parts = stream::iter(planned.into_iter().map(part)).boxed();
+        let start = if wanted.hints.can_end_early { most.min(threads << 20) } else { most };
+        let shared = self.files.iter().map(|_| SharedPieces::default()).collect();
+        let each = wanted.columns.iter().map(|column| if column.ty.stored() == ColumnType::Text { TEXTS } else { NUMBERS }).sum();
+        // Every read takes a while there, so the network should be busy right away.
+        let start = if is_remote { start.max(most / 4) } else { start };
+        Reading { parts, reader: Box::new(VortexReader { table: self, with, conditions, shared }), count: Some(count), may_share: false, numbers: Some(numbers), each, ahead: [start, most], in_order: false }
     }
 
     fn other_types(&self, file: usize, columns: &mut dyn Iterator<Item = usize>) -> Vec<Other> {
@@ -192,50 +287,125 @@ impl Table for VortexTable {
     fn places_in_last(&self) -> usize {
         self.files.last().map_or(0, |file| file.file.rows())
     }
+}
 
-    fn is_for_one_thread(&self, needed: &[bool]) -> bool {
-        self.files.iter().zip(needed).filter(|(_, is_needed)| **is_needed).map(|(file, _)| file.file.rows()).sum::<usize>() <= PART
+/// For how many files zones are read at the same time.
+const FILES_AT_ONCE: usize = 64;
+
+/// About how much memory a thread needs for a column.
+const NUMBERS: usize = 100 << 10;
+const TEXTS: usize = 1 << 20;
+
+/// A piece that a scan needs.
+#[derive(Clone)]
+struct Planned {
+    piece: usize,
+    /// The number of its morsel.
+    number: usize,
+    /// Only these rows of it, counted from its first one.
+    rows: Option<Vec<Range<usize>>>,
+    /// See [`BestPieces`].
+    least: Vec<Start>,
+}
+
+impl VortexTable {
+    /// Which rows of its file a piece has.
+    fn rows_of(&self, piece: usize) -> Range<usize> {
+        let Piece { rows, file } = self.pieces[piece];
+        let start = (piece - self.first_pieces[file]) * self.files[file].of_piece;
+        start..start + rows
+    }
+
+    /// Only keeps some of the rows, from many places.
+    fn only_some(&self, columns: &[usize], planned: &mut Vec<Planned>) {
+        let all = |file: &OneFile| {
+            let columns: Vec<usize> = columns.iter().filter_map(|column| file.number(*column)).collect();
+            file.file.needed(&columns, std::slice::from_ref(&(0..file.file.rows()))).map_or(0, |needed| needed.ranges.iter().map(|range| range.end - range.start).sum())
+        };
+        let bytes: u64 = self.files.iter().map(all).sum();
+        let mut wanted = sample::parts(planned.len(), bytes as usize).peekable();
+        let mut place = 0;
+        planned.retain(|_| {
+            place += 1;
+            wanted.next_if_eq(&(place - 1)).is_some()
+        });
+        let parts = planned.len();
+        planned.iter_mut().for_each(|planned| planned.rows = Some(sample::places(self.pieces[planned.piece].rows, parts)));
+    }
+
+    /// What a thread needs for a piece, and the bytes that have to be fetched for that.
+    fn part(&self, Planned { piece, number, rows, least }: Planned, columns: &[usize], conditions: &[Hints]) -> Result<(Part, Fetch)> {
+        let (of_piece, number_of_file) = (self.rows_of(piece), self.pieces[piece].file);
+        let file = &self.files[number_of_file];
+        let rows = match (rows, conditions.get(number_of_file)) {
+            (Some(rows), _) => rows.into_iter().map(|rows| of_piece.start + rows.start..of_piece.start + rows.end).collect(),
+            (None, Some(conditions)) => file.file.needed_rows(of_piece.clone(), &conditions.into()),
+            (None, None) => vec![of_piece.clone()],
+        };
+        let columns: Vec<usize> = columns.iter().filter_map(|column| file.number(*column)).collect();
+        let needed = file.file.needed(&columns, &rows)?;
+        let fetch = Fetch { least: least.clone(), ..Fetch::new(number, file.storage.clone(), needed.ranges.clone(), PADDING) };
+        let part = Part { file: number_of_file, of_table: piece..piece + 1, own: Box::new(OwnPart { number, first: of_piece.start, rows, needed, least }), data: None };
+        Ok((part, fetch))
     }
 }
 
 /// Some rows of a file on their way to a thread.
 struct OwnPart {
     number: usize,
-    rows: Range<usize>,
-    /// If that's an error, it's only one once somebody gets there.
-    needed: Result<Needed>,
+    /// The first row of its piece.
+    first: usize,
+    /// Those that are needed.
+    rows: Vec<Range<usize>>,
+    needed: Needed,
+    least: Vec<Start>,
 }
 
 struct VortexReader<'s> {
     table: Arc<VortexTable>,
     with: ReadWith<'s>,
+    /// Those of each file, unless they don't matter.
+    conditions: Arc<Vec<Hints>>,
+    /// What several parts of each file need.
+    shared: Vec<SharedPieces>,
+}
+
+impl Drop for VortexReader<'_> {
+    fn drop(&mut self) {
+        self.with.memory.give_back(self.shared.iter().map(|shared| shared.held()).sum());
+    }
 }
 
 impl Reader for VortexReader<'_> {
     fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
-        let OwnPart { number, rows, needed } = *part.own.downcast().expect("`read` has put it there");
+        let OwnPart { number, first, rows, needed, least } = *part.own.downcast().expect("`read` has put it there");
         let of = &self.table.files[part.file];
-        let is_done = || self.with.progress.is_stopped() || !self.with.progress.needs(number);
+        let progress = self.with.progress;
+        let is_done = || progress.is_stopped() || !progress.needs(number) || !progress.is_needed(&least);
         if is_done() {
             return Ok(());
         }
         let data = part.data.expect("the engine has fetched it");
-        let fetched = Fetched::new(needed?, &data.ranges);
-        let scan = of.file.scan(&fetched, self.with.memory);
+        let fetched = Fetched::new(needed, &data.ranges);
+        let conditions = self.conditions.get(part.file).map_or(Conditions::default(), |conditions| conditions.into());
+        let scan = of.file.scan(&fetched, self.with.memory).only(conditions).sharing(&self.shared[part.file], self.table.rows_of(part.of_table.start));
         let columns: Vec<(usize, Type)> = thread.columns.iter().map(|column| (of.number(column.number).expect("the engine only asks for those that are there"), column.ty)).collect();
-        let mut batches = scan.batches(&columns, rows.clone());
+        let spaces: &mut Spaces = thread.own.get();
+        let mut batches = scan.batches_in(&columns, rows).with(std::mem::take(spaces));
+        // Others may wait for its number, also if nothing comes.
         to.start_morsel(number);
-        while let Some(batch) = batches.next()
-            && !is_done()
+        while !is_done()
+            && let Some(batch) = batches.next()
         {
-            let of_part = batch.rows().start - rows.start..batch.rows().end - rows.start;
+            let of_piece = batch.rows().start - first..batch.rows().end - first;
             // SAFETY: a batch has everything that its types say, also for broken files. All tests with these look at it.
             #[allow(unsafe_code)]
             unsafe {
-                to.batch(&mut OneBatch(batch), of_part)?
+                to.batch(&mut OneBatch(batch), of_piece)?
             };
         }
         to.end_morsel();
+        *spaces = batches.into_spaces();
         Ok(())
     }
 }
@@ -244,7 +414,7 @@ struct OneBatch<'b, 'a>(Batch<'b, 'a>);
 
 impl ReadBatch for OneBatch<'_, '_> {
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
-        self.0.read(column, rows).map(Some)
+        self.0.read(column, rows)
     }
 
     /// The numbers of the rows.

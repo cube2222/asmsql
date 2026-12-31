@@ -117,7 +117,7 @@ fn main() -> ExitCode {
         };
     }
     let can_spill = options.spill.to.is_some();
-    let engine = Engine::new(options).with_format(vortex::VortexFormat).with_source(postgres::Postgres);
+    let engine = Engine::new(options).with_format(vortex::VortexFormat::default()).with_source(postgres::Postgres);
     let (mut start, mut is_first) = (Instant::now(), true);
     let done = engine.run_all(sql, &Cancel::new(), |result| {
         let total = start.elapsed();

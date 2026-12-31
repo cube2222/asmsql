@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** [PostgreSQL](workdocs/postgresql.md) (step 14), leaving out rows in [Vortex](workdocs/vortex.md) files, a trial of joins that look up each entry of a dictionary only once (step 13), and results between the parts of a statement [on disk](workdocs/spilling.md). SQLStorm runs next to it, with tables on disk.
+**Running now:** for [PostgreSQL](workdocs/postgresql.md) (step 14) keeping connections between statements, more keys of joins, and groups. For [Vortex](workdocs/vortex.md), conditions about texts. A trial of joins that [look up each entry of a dictionary only once](workdocs/dictionary-codes.md) (step 13), and results between the parts of a statement [on disk](workdocs/spilling.md). SQLStorm runs next to it, with tables on disk.
 
 **The whole suite** passed on 2026-12-31, with 1,424 tests, after `init.sql` and two fixes for joins on disk.
 
@@ -45,7 +45,7 @@ They're [described here](workdocs/stored-results.md): passing them on without st
 Where our lead comes from, and what's left, is [measured](research/20261230-where-the-time-goes.md). Done are queries that find few rows, opening many files, gzip, reading arrays in JSON only once, and grouping before joins. Left are:
 
 - **[Spill to disk](workdocs/spilling.md)** with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS` and `IN` are done. Next are [results between the parts of a statement](workdocs/spilling.md#results-between-parts), and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
-- **Working with dictionary codes instead of values:** conditions on codes, groups, and sums that count how often each code comes. (Kuba, 2026-12-31: "great regardless, and we should likely do them") A design comes first.
+- **[Working with dictionary codes instead of values](workdocs/dictionary-codes.md):** joins that look up each entry only once, then groups by code. (Kuba, 2026-12-31: "great regardless, and we should likely do them") The design is done, and measuring has changed the order: joins gain the most, and counting codes for a sum isn't faster. It goes to `main` after step 14.
 - **Grouping many different values on many cores:** from 16 to 32, it hardly gets faster, because [each access to memory takes three times as long](workdocs/many-cores-profile.md#counters-on-32-cores-2026-12-29). So less data has to be moved: smaller rows in partitions, whole cache lines that are written without reading them, and fewer passes.
 - **Run independent parts of a statement at the same time.** That would save about 12% in TPC-DS, 6% with ten times as much data, and nothing in TPC-H and the Join Order Benchmark. The planner can already hand out several, but `run_program` in `runtime/src/program.rs` runs one after the other. The same scheduler could store larger tables of a join at the same time, which would save up to 6%.
 - **Read a table only once** for several subqueries.
@@ -63,7 +63,7 @@ They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What ot
 
 1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
 2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and queries only ask for the rows and columns that they need. Next are keeping connections between statements, more keys of joins, and groups that the server calculates. [Measurements](research/20261230-postgresql.md)
-3. **[Vortex](workdocs/vortex.md):** queries can read these files, with kernels for numbers and texts. Next is leaving out rows and opening each dictionary only once, and then it's measured. Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. [Measurements](research/20261230-vortex.md)
+3. **[Vortex](workdocs/vortex.md):** queries only read what can match, with kernels for numbers and texts. We're faster than DuckDB and DataFusion in 19 of 23 queries, and TPC-H and ClickBench take less time than over our Parquet files. The other four queries are about texts, which is next. [Measurements](research/20261230-vortex.md)
 
 ### Step 15: An interactive mode
 

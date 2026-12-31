@@ -10,7 +10,8 @@
 use crate::{
     array::Node,
     flat::{Table, u16_at},
-    layout::{Layout, LayoutKind, Segments, ZoneColumn, Zones},
+    conditions::{Conditions, in_both, rows_of},
+    layout::{Layout, LayoutKind, Segments, Zones},
     scan::Scan,
     statistics::{self, Statistics},
     types::{DType, Kind, Path, Step},
@@ -149,22 +150,50 @@ impl VortexFile {
 
     /// What the file says about each zone of a column, which has to be read first.
     pub async fn zones(&self, column: usize, memory: &(dyn Memory + Send)) -> Result<Vec<Statistics>> {
+        let fetched = self.fetch(&self.segments_of_zones(&[column])).await?;
+        self.decode_zones(column, &fetched, memory)
+    }
+
+    /// Which rows can match these conditions, in order and without gaps between those that follow each other. That goes by the statistics of the file, and then by those of its zones, which are
+    /// read at once for all columns with a condition.
+    pub async fn needed_rows(&self, conditions: &Conditions<'_>, memory: &(dyn Memory + Send)) -> Result<Vec<Range<usize>>> {
+        let (rows, columns) = (self.rows(), conditions.columns());
+        let can_match = |column: usize, rows: usize, known: &Statistics| conditions.can_match(column, rows, &known.known(self.columns[column].ty));
+        if rows == 0 || !columns.iter().all(|column| can_match(*column, rows, self.statistics(*column))) {
+            return Ok(vec![]);
+        }
+        let fetched = self.fetch(&self.segments_of_zones(&columns)).await?;
+        let mut needed = vec![0..rows];
+        for column in columns {
+            let Some(of_zone) = self.rows_of_zone(column) else { continue };
+            let zones = self.decode_zones(column, &fetched, memory)?;
+            let can_match = |(zone, known): (usize, &Statistics)| can_match(column, of_zone.min(rows - zone * of_zone), known);
+            needed = in_both(&needed, &rows_of(zones.iter().enumerate().map(can_match), of_zone, rows));
+        }
+        Ok(needed)
+    }
+
+    fn segments_of_zones(&self, columns: &[usize]) -> BTreeSet<u32> {
+        let mut segments = BTreeSet::new();
+        for (zones, _) in columns.iter().filter_map(|column| self.zones_of(*column)) {
+            zones.known().for_each(|(_, path)| zones.table.segments(0..zones.table.rows, &path, &mut segments));
+        }
+        segments
+    }
+
+    /// Given the bytes of at least these zones.
+    fn decode_zones(&self, column: usize, fetched: &Fetched, memory: &dyn Memory) -> Result<Vec<Statistics>> {
         let Some((zones, ty)) = self.zones_of(column) else { return Ok(vec![]) };
         let table = Zones::ty(&zones.columns, ty);
-        let mut segments = BTreeSet::new();
-        let known = zones.columns.iter().enumerate().filter(|(_, column)| **column != ZoneColumn::Other);
-        let known: Vec<(ZoneColumn, Path)> = known.map(|(number, column)| (*column, if *column == ZoneColumn::CutLargest { vec![Step::Field(number), Step::Field(0)] } else { vec![Step::Field(number)] })).collect();
-        known.iter().for_each(|(_, path)| zones.table.segments(0..zones.table.rows, path, &mut segments));
-        let fetched = self.fetch(&segments).await?;
         reading(|| self.place(column), || {
             let room = Room::new(memory);
             room.take(zones.table.rows, size_of::<Statistics>() * (zones.columns.len() + 1));
             let rows: Vec<usize> = (0..zones.table.rows).collect();
-            let decode = |path: &Path| {
-                let segments = Segments::new(&fetched, &self.encodings, memory);
+            let decode = |path: &[Step]| {
+                let segments = Segments::new(fetched, &self.encodings, memory);
                 zones.table.decode(&rows, &table, path, &segments)
             };
-            let columns = known.iter().map(|(column, path)| (*column, decode(path))).collect();
+            let columns = zones.known().map(|(column, path)| (column, decode(&path))).collect();
             Ok(statistics::of_zones(zones.table.rows, columns, ty, self.columns[column].ty))
         })
     }
@@ -246,6 +275,11 @@ impl VortexFile {
     /// The type of the whole file, and where in it a column is.
     pub(crate) fn ty_of(&self, column: usize) -> (&DType, &[Step]) {
         (&self.ty, &self.columns[column].path)
+    }
+
+    /// As a query sees it.
+    pub(crate) fn type_of(&self, column: usize) -> Type {
+        self.columns[column].ty
     }
 
     /// Those that the file has, by number.

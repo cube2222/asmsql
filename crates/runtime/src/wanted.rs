@@ -1,6 +1,9 @@
 //! What a scan wants of files, for [their readers](Wanted), and what it makes of that. It's the same for all files where the columns have the same types.
 
-use crate::batch::{is_large, stored_columns};
+use crate::{
+    batch::{is_large, stored_columns},
+    skipping::best_rows,
+};
 use backend::Kernel;
 use compiler::{Comparison, PipelineColumn, Scan, TextFunction, Type, lists::{ConstantItem, ListKind}};
 use extension::{Hints, ListPart, ListQuestion, ListValue, Needs, Wanted, WantedColumn};
@@ -42,6 +45,7 @@ impl InFiles {
             key_conditions: scan.key_conditions.clone(),
             text_key_conditions: scan.text_key_conditions.clone(),
             enough: scan.enough,
+            best: scan.best_first.as_ref().map(|best| best_rows(best, scan.is_filtered)),
             can_end_early: scan.can_end_early,
         };
         InFiles { wanted: Wanted { columns, hints }, outputs: all, places, of_unread: scan.columns.iter().map(|_| OnceLock::new()).collect() }

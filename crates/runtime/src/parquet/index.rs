@@ -16,14 +16,12 @@ use super::{
     thrift::{Field, Reader},
 };
 use crate::{
-    bound::{Bound, Start},
     broken::{catch, require},
     schedule::Stop,
-    skipping::ends_by,
     storage::{FileBytes, Storage},
 };
-use extension::{Hints, Statistics};
-use compiler::{Condition, FirstKey, KeyCondition, Scan, TextCondition, TextKeyCondition};
+use extension::{BestKey, BestRows, Bound, Hints, Start, Statistics};
+use compiler::{Condition, KeyCondition, TextCondition, TextKeyCondition};
 use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 /// The index has to rule out at least one in so many rows of a row group. Otherwise, all of it is read at once.
@@ -35,22 +33,14 @@ pub struct PageFilter {
     keys: Vec<KeyCondition>,
     texts: Vec<TextCondition>,
     text_keys: Vec<TextKeyCondition>,
-    first: Option<First>,
+    /// If only the best rows are needed, and all keys are about the same column.
+    best: Option<BestRows>,
     /// The columns of all of these.
     columns: Vec<usize>,
     success: Success,
     /// For the record: how many rows of all row groups that have an index were left out.
     rows: AtomicUsize,
     left_out: AtomicUsize,
-}
-
-/// If only the first rows in some order are needed.
-struct First {
-    /// They are all about the same column.
-    keys: Vec<FirstKey>,
-    needed: usize,
-    /// Whether all rows pass the filter, so that the first ones are certainly part of the result.
-    is_certain: bool,
 }
 
 /// Some rows of a row group.
@@ -193,8 +183,7 @@ struct Pages {
 
 impl PageFilter {
     /// `None` if there's nothing to find out.
-    /// The order that decides which rows are the best ones isn't a part of the hints, because it depends on how the engine stores rows for sorting. So this still needs the whole scan.
-    pub fn new(table: &ParquetTable, hints: &Hints, scan: &Scan) -> Option<Self> {
+    pub fn new(table: &ParquetTable, hints: &Hints, finds_places: bool) -> Option<Self> {
         // The others are the same for a whole file, and lists don't have any bounds.
         let is_known = |column: usize| table.columns.get(column).is_some_and(|column| {
             let has_index = |(number, file): (usize, &ParquetFile)| {
@@ -208,19 +197,18 @@ impl PageFilter {
         let keys: Vec<KeyCondition> = hints.key_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
         let texts: Vec<TextCondition> = hints.text_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
         let text_keys: Vec<TextKeyCondition> = hints.text_key_conditions.iter().filter(|condition| is_known(condition.column)).cloned().collect();
-        let first = scan.best_first.as_ref().filter(|best| best.keys.iter().all(|key| key.column == best.keys[0].column && is_known(key.column)));
-        let first = first.map(|best| First { keys: best.keys.clone(), needed: best.needed, is_certain: !scan.is_filtered && !best.are_groups });
+        let best = hints.best.clone().filter(|best| best.keys.iter().all(|key| key.column == best.keys[0].column && is_known(key.column)));
 
         let mut columns: Vec<usize> = numbers.iter().map(|condition| condition.column).collect();
         columns.extend(keys.iter().map(|condition| condition.column));
         columns.extend(texts.iter().map(|condition| condition.column));
         columns.extend(text_keys.iter().map(|condition| condition.column));
-        columns.extend(first.iter().map(|first| first.keys[0].column));
+        columns.extend(best.iter().map(|best| best.keys[0].column));
         columns.sort_unstable();
         columns.dedup();
         // Then the parts that are skipped have to be counted as well.
-        let is_possible = !columns.is_empty() && !scan.finds_places;
-        is_possible.then(|| PageFilter { numbers, keys, texts, text_keys, first, columns, success: Success::default(), rows: AtomicUsize::new(0), left_out: AtomicUsize::new(0) })
+        let is_possible = !columns.is_empty() && !finds_places;
+        is_possible.then(|| PageFilter { numbers, keys, texts, text_keys, best, columns, success: Success::default(), rows: AtomicUsize::new(0), left_out: AtomicUsize::new(0) })
     }
 
     /// Which parts of the file say something about the rows of a row group.
@@ -238,21 +226,21 @@ impl PageFilter {
         if !self.success.is_worth_it() {
             return None;
         }
-        let (mut rows, mut of_first, mut has_index) = (vec![0..group.rows], None, false);
+        let (mut rows, mut of_best, mut has_index) = (vec![0..group.rows], None, false);
         for column in &self.columns {
             let Some(pages) = Pages::read(table, file, group, *column, &read) else { continue };
             has_index = true;
             rows = in_both(&rows, &pages.rows_where(|page| self.can_pass(*column, pages.bounds.of(page, table.columns[*column].ty))));
-            if self.first.as_ref().is_some_and(|first| first.keys[0].column == *column) {
-                of_first = Some(pages);
+            if self.best.as_ref().is_some_and(|best| best.keys[0].column == *column) {
+                of_best = Some(pages);
             }
         }
         if !has_index {
             return None;
         }
         let count = |rows: &[Stretch]| rows.iter().map(|stretch| stretch.rows.len()).sum::<usize>();
-        let (selected, probably) = match self.first.as_ref().zip(of_first) {
-            Some((first, pages)) => first.stretches(&rows, &pages, table, file, group, stop),
+        let (selected, probably) = match self.best.as_ref().zip(of_best) {
+            Some((best, pages)) => stretches(best, &rows, &pages, table, file, group, stop),
             None => {
                 let selected: Vec<Stretch> = rows.into_iter().map(Stretch::from).collect();
                 let count = count(&selected);
@@ -267,8 +255,8 @@ impl PageFilter {
     }
 
     /// What decides about the order, if that's a single key.
-    pub fn only_key(&self) -> Option<&FirstKey> {
-        self.first.as_ref().and_then(|first| if let [key] = &first.keys[..] { Some(key) } else { None })
+    pub fn only_key(&self) -> Option<&BestKey> {
+        self.best.as_ref().and_then(|best| if let [key] = &best.keys[..] { Some(key) } else { None })
     }
 
     /// Whether any row of a page can pass, going by a single column.
@@ -286,38 +274,36 @@ impl PageFilter {
     }
 }
 
-impl First {
-    /// Splits rows by the pages of the column that decides about their order, and leaves out what can't be among the first ones. Also returns how many rows are probably needed
-    /// once some of these pages were read.
-    fn stretches(&self, rows: &[Range<usize>], pages: &Pages, table: &ParquetTable, file: usize, group: &RowGroup, stop: &Stop) -> (Vec<Stretch>, usize) {
-        let of_table = &table.columns[self.keys[0].column];
-        // Pages don't say it if the whole row group has none.
-        let nullable = of_table.files[file].statistics(group, &table.files[file].metadata, of_table.ty).can_have_nulls();
-        let mut all: Vec<(Stretch, Vec<Start>)> = vec![];
-        for page in 0..pages.count() {
-            let [mut least, mut most] = [vec![], vec![]];
-            let (rows_of_page, known) = pages.bounds.of(page, of_table.ty);
-            let known = if nullable { known } else { Statistics { nulls: Some(0), ..known } };
-            for key in &self.keys {
-                let [first, last] = ends_by(key, &known, rows_of_page, of_table.ty);
-                least.push(first);
-                most.push(last);
-            }
-            all.extend(in_both(rows, &[pages.rows(page)]).into_iter().map(|rows| (Stretch { rows, least: least.clone() }, most.clone())));
+/// Splits rows by the pages of the column that decides about their order, and leaves out what can't be among the first ones. Also returns how many rows are probably needed
+/// once some of these pages were read.
+fn stretches(best: &BestRows, rows: &[Range<usize>], pages: &Pages, table: &ParquetTable, file: usize, group: &RowGroup, stop: &Stop) -> (Vec<Stretch>, usize) {
+    let of_table = &table.columns[best.keys[0].column];
+    // Pages don't say it if the whole row group has none.
+    let nullable = of_table.files[file].statistics(group, &table.files[file].metadata, of_table.ty).can_have_nulls();
+    let mut all: Vec<(Stretch, Vec<Start>)> = vec![];
+    for page in 0..pages.count() {
+        let [mut least, mut most] = [vec![], vec![]];
+        let (rows_of_page, known) = pages.bounds.of(page, of_table.ty);
+        let known = if nullable { known } else { Statistics { nulls: Some(0), ..known } };
+        for key in &best.keys {
+            let [first, last] = key.order.ends(&known, rows_of_page, of_table.ty);
+            least.push(first);
+            most.push(last);
         }
-        // By each key, the ones with the smallest ends have enough rows.
-        let bounds: Vec<Bound> = self.keys.iter().enumerate().map(|(number, key)| {
-            let ends = all.iter().map(|(stretch, most)| (most[number].clone(), stretch.rows.len())).collect();
-            Bound::of_enough(ends, self.needed, key.text.is_some_and(|text| text.descending))
-        }).collect();
-        if self.is_certain {
-            bounds.iter().enumerate().for_each(|(number, bound)| stop.tighten(number, Some(bound.clone())));
-        }
-        let is_among_first = |stretch: &Stretch| stretch.least.iter().zip(&bounds).any(|(least, bound)| bound.admits(least));
-        let probably = all.iter().filter(|(stretch, _)| is_among_first(stretch) && stop.is_needed(&stretch.least)).map(|(stretch, _)| stretch.rows.len()).sum();
-        all.retain(|(stretch, _)| (!self.is_certain || is_among_first(stretch)) && stop.is_needed(&stretch.least));
-        (all.into_iter().map(|(stretch, _)| stretch).collect(), probably)
+        all.extend(in_both(rows, &[pages.rows(page)]).into_iter().map(|rows| (Stretch { rows, least: least.clone() }, most.clone())));
     }
+    // By each key, the ones with the smallest ends have enough rows.
+    let bounds: Vec<Bound> = best.keys.iter().enumerate().map(|(number, key)| {
+        let ends = all.iter().map(|(stretch, most)| (most[number].clone(), stretch.rows.len())).collect();
+        Bound::of_enough(ends, best.needed, key.descending)
+    }).collect();
+    if best.is_certain {
+        bounds.iter().enumerate().for_each(|(number, bound)| stop.tighten(number, Some(bound.clone())));
+    }
+    let is_among_first = |stretch: &Stretch| stretch.least.iter().zip(&bounds).any(|(least, bound)| bound.admits(least));
+    let probably = all.iter().filter(|(stretch, _)| is_among_first(stretch) && stop.is_needed(&stretch.least)).map(|(stretch, _)| stretch.rows.len()).sum();
+    all.retain(|(stretch, _)| (!best.is_certain || is_among_first(stretch)) && stop.is_needed(&stretch.least));
+    (all.into_iter().map(|(stretch, _)| stretch).collect(), probably)
 }
 
 /// Reads the first row of each page, and adds how many rows there are. Panics if that can't be true.

@@ -47,7 +47,7 @@ impl Limit {
                 let value = clamped as i64;
                 (LimitValue::Number(if as_type.is_float() { float_order(value, as_type.stored()) } else { value }), is_exact && clamped == value as i128)
             }
-            Scalar::Text(bytes) if as_type == Type::Text => (LimitValue::Text(bytes.to_vec()), is_exact),
+            Scalar::Text(bytes) if matches!(as_type, Type::Text | Type::Blob) => (LimitValue::Text(bytes.to_vec()), is_exact),
             _ => return None,
         };
         Some(Limit { value, is_exact })
@@ -70,6 +70,20 @@ impl Statistics {
         // A `NaN` comes after everything else.
         let largest = if ty.is_float() && self.nans != Some(0) { max } else { known(&self.largest, max) };
         Column::new(ty, Bounds { min: known(&self.smallest, min), max: largest, nullable })
+    }
+
+    /// The same for the rules of the engine, given the type of the column.
+    pub fn known(&self, ty: Type) -> extension::Statistics<'_> {
+        let number = |limit: &Option<Limit>| if let Some(Limit { value: LimitValue::Number(value), .. }) = limit { Some(*value) } else { None };
+        let is_exact = |limit: &Option<Limit>| limit.as_ref().is_some_and(|limit| limit.is_exact);
+        extension::Statistics {
+            min: number(&self.smallest),
+            max: number(&self.largest),
+            texts: [text_of(&self.smallest), text_of(&self.largest)],
+            nulls: self.nulls,
+            are_exact: is_exact(&self.smallest) && is_exact(&self.largest),
+            can_have_nan: ty.is_float() && self.nans != Some(0),
+        }
     }
 
     /// From the older way to store them, which is only for the columns of the file.
@@ -103,6 +117,10 @@ impl Statistics {
             _ => {}
         }
     }
+}
+
+fn text_of(limit: &Option<Limit>) -> Option<&[u8]> {
+    if let Some(Limit { value: LimitValue::Text(text), .. }) = limit { Some(text) } else { None }
 }
 
 /// The sum of whole numbers. It has a larger type than these, and isn't there if it doesn't fit.

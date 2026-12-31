@@ -44,6 +44,7 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
         let value = [&[0x42, 9][..], &(10i128.pow(20)).to_le_bytes()[..9]].concat();
         single_of(ty.write(), &[(CONSTANT, vec![], vec![], value)], 1, &[])
     }),
+    ("very many rows with a dictionary of very many equal texts", true, || single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &[("vortex.dict", vec![(1, 1 << 40), (2, 3)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], vec![0x3a, 1, b'a'])], 1 << 47, &[])),
     ("an empty dictionary, and only nulls", true, || single(&[("vortex.dict", vec![(1, 0), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x08, 0]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
     ("a code that isn't in its dictionary", false, || single(&[("vortex.dict", vec![(1, 5), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
 ];

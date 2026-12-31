@@ -501,11 +501,10 @@ impl<'a> Run<'a> {
     fn can_be_split(&self, stage: &Stage, plan: &StoredStage, carries: bool) -> bool {
         let Joins { tables, links, keys, .. } = self.joins;
         let has_key = !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
-        // Outer joins need rows without a match as well.
-        let is_possible = |link: &Link| !link.kind.adds_right();
+        // If only some of the pairs with the same key match, a row can't carry all of them, because it has to stay once if none of them does.
+        let is_possible = |link: &Link| !link.kind.keeps_right() && !link.kind.is_best() && !(link.right == stage.table && link.kind.adds_all() && link.has_rest());
         // What rows carry has the same numbers as they do, which isn't the case anymore if they are read again from the disk.
-        let is_possible_again = !plan.is_read_again || !carries && !links.iter().any(|link| link.kind.is_best() && link.connects_left(stage.table));
-        has_key && links.iter().all(is_possible) && is_possible_again && !tables.iter().any(|table| table.keeps_order) && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0
+        has_key && links.iter().all(is_possible) && (!plan.is_read_again || !carries) && !tables.iter().any(|table| table.keeps_order) && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0
     }
 
     /// The tables on disk that a stage looks up, and in how many rounds each is loaded.
@@ -561,7 +560,8 @@ impl<'a> Run<'a> {
             let of_first = first.map_or(0, |first| round_of(first, group[0]));
             for combination in group {
                 if stop.is_stopped() {
-                    return Ok(());
+                    // Otherwise, whoever has asked for it would go on as if all rounds were done.
+                    return if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) };
                 }
                 if !waiting.is_empty(*combination) {
                     let rounds = |number: usize| Some(round_of(number, *combination));
@@ -577,7 +577,8 @@ impl<'a> Run<'a> {
                 run(Round { stored: &stored, of_first, step: Step::End(std::mem::take(&mut loaded.rows)) }, waiting)?;
             }
         }
-        Ok(())
+        // The same goes for the last one.
+        if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
     }
 
     /// All tables with some rounds of them, unless it doesn't matter what's there of one. What isn't loaded yet is, and what isn't needed anymore is gone before that. `later` are all

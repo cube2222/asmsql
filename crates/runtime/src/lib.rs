@@ -114,7 +114,7 @@ use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
 use lines::LineOpener;
 use opening::Opening;
-use parquet::ParquetFormat;
+use parquet::{ParquetFormat, ParquetOptions};
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use reader::{Failure, Helping, Own, ReadWith, Reading, fitting, note_given};
@@ -492,7 +492,7 @@ impl Engine {
     }
 
     fn open_parquet(&self, files: Vec<File>) -> Result<Table> {
-        let format = ParquetFormat { rows_of_part: self.options.parts.rows };
+        let format = ParquetFormat { options: ParquetOptions { parts: self.options.parts, skip: self.options.skip } };
         self.open_with(format.opener(&self.new_table()), files)
     }
 
@@ -786,13 +786,12 @@ impl Engine {
             }
             Table::Files(files) => {
                 let with = ReadWith {
-                    scan,
                     wanted: &of_files().wanted,
                     chosen,
+                    finds_places: scan.finds_places,
                     is_sample: part == Part::Sample,
                     is_alone: true,
                     threads,
-                    options: &self.options,
                     most: self.options.memory - files.in_memory.min(self.options.memory / 2),
                     first: 0,
                     limit: None,
@@ -802,7 +801,7 @@ impl Engine {
                     io: &self.io,
                     stop,
                 };
-                let Reading { parts, reader: own, count, may_share, each, ahead: [first, all], in_order, .. } = files.start(with);
+                let Reading { parts, reader: own, count, may_share, each, ahead: [first, all], in_order, .. } = files.start(scan, with);
                 most = if in_order { 1 } else { fitting(threads, each, memory, stop) };
                 let feeders = own.feeders();
                 threads = if may_share { most.min(count.max(1)) } else { most };

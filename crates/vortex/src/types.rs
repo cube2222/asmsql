@@ -243,7 +243,8 @@ impl DType {
             },
             Kind::Decimal { digits: digits @ 1..=38, scale } if (0..=*digits as i8).contains(scale) => Type::Decimal { digits: *digits, scale: *scale as u8 },
             Kind::Decimal { digits, scale } => return unknown(&format!("DECIMAL({digits}, {scale})")),
-            Kind::Text | Kind::Binary => Type::Text,
+            Kind::Text => Type::Text,
+            Kind::Binary => Type::Blob,
             Kind::List(of) | Kind::FixedList(of, _) => list(of)?,
             Kind::Map(entry) => {
                 let Kind::Struct(fields) = &entry.kind else { unreachable!("an entry has two fields") };

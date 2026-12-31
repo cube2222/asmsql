@@ -44,6 +44,8 @@ fn columns(file: &VortexFile) -> Vec<(String, String, Type)> {
         let sql = if let Some(ty) = ty { parts(format!("\"{name}\""), ty) } else { vec![format!("\"{name}\"")] };
         for (sql, Column { ty, .. }) in sql.into_iter().zip(&mut stored) {
             let ty = if let Type::Decimal { digits: digits @ 19.., scale } = *ty { Type::LargeDecimal { digits, scale } } else { *ty };
+            // Parquet files don't say what their bytes are, so there they're texts.
+            let sql = if ty == Type::Blob { format!("encode({sql})") } else { sql };
             columns.push((name.clone(), sql, ty));
         }
     }
@@ -71,7 +73,7 @@ fn read(file: &VortexFile, column: usize, ty: Type) -> Vec<String> {
 
 #[test]
 fn values_are_the_same_as_in_parquet() {
-    let mut problems = vec![];
+    let (mut problems, mut blobs) = (vec![], 0);
     for name in files() {
         let file = InMemory::open(file(&name)).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(file.schema().unsupported, [], "{name}");
@@ -90,9 +92,11 @@ fn values_are_the_same_as_in_parquet() {
             if let Some(row) = (0..values.len()).find(|row| values[*row] != expected[*row]) {
                 problems.push(format!("{name}, {sql} ({ty}), row {row}: {:.200} instead of {:.200}", values[row], expected[row]));
             }
+            blobs += (ty == Type::Blob) as usize;
         }
     }
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    assert!(blobs >= 5, "there are only {blobs} columns with bytes");
 }
 
 #[test]

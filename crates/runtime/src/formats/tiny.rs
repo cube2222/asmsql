@@ -21,9 +21,8 @@
 use super::{Contents, NewTable, TableFormat, TableOpener};
 use crate::{
     Result,
-    file_table::FileTable,
     from_file::FromFile,
-    reader::{Helping, Own, Part, ReadWith, Reader, Reading},
+    reader::{Helping, NeededFiles, Own, Part, ReadWith, Reader, Reading},
     schedule::Fetch,
 };
 use extension::{
@@ -138,7 +137,7 @@ impl Contents for TinyTable {
     // 4. Which parts can threads read on their own, and which bytes do they need?
 
     /// Each file is a part, and needs all of its rows.
-    fn read<'s>(self: Arc<Self>, _files: &FileTable, with: ReadWith<'s>) -> Reading<'s> {
+    fn read<'s>(self: Arc<Self>, _needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
         let part = |(number, OpenFile { file, size, .. }): (usize, &OpenFile)| {
             let rows = self.header(number).len as u64..*size;
             let fetch = Fetch { number: with.first + number, file: file.clone(), ranges: vec![rows], padding: 0, least: vec![] };

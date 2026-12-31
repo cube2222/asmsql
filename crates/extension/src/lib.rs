@@ -3,6 +3,7 @@
 //! File formats and other sources are written against this crate, our own ones as well. They don't have to know how a query is planned or run.
 
 mod batch;
+mod best;
 mod bounds;
 mod broken;
 pub mod calendar;
@@ -19,6 +20,7 @@ mod wanted;
 mod zones;
 
 pub use batch::{BATCH, Bytes, ColumnBatch, Dictionary, ListValues, ROWS_PER_STEP, ReadBatch, SHORT_TEXT, TEXT_SLACK, TextValues, Texts, Unread, Values};
+pub use best::{BestKey, BestRows, Bound, KeyOrder, Start, TextBound};
 pub use bounds::{Bounds, Exact};
 pub use broken::{broken, catch, fail, reading, require};
 pub use conditions::{Comparison, Condition, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange};

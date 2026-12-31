@@ -23,7 +23,7 @@ mod handmade;
 mod model;
 
 use common::{Limited, block_on, file, files};
-use extension::{Bytes, Column, ColumnBatch, ColumnType, Error, TEXT_SLACK, Type, Zone};
+use extension::{Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Error, KeyCondition, TEXT_SLACK, TextCondition, TextKeyCondition, TextRange, Type, Zone};
 use guard::{Side, TOO_MUCH_MEMORY};
 use handmade::HANDMADE;
 use model::Model;
@@ -39,7 +39,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
-use vortex::VortexFile;
+use vortex::{Conditions, VortexFile};
 
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
@@ -247,9 +247,41 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
             };
             outcomes.push(zones.map(hash).map_err(|error| error.to_string()));
         }
+        outcomes.push(with_conditions(&file, number, ty, &memory).map_err(|error| error.to_string()));
         assert_eq!(memory.used.load(Relaxed), 0, "all of it is given back");
     }
     outcomes
+}
+
+/// Which rows are left with some conditions. What decides about that comes from the file, so it can be anything, but it has to be the same each time.
+fn with_conditions(file: &VortexFile, column: usize, ty: Type, memory: &Limited) -> Result<u64, Error> {
+    let mut hash = DefaultHasher::new();
+    let number = |op: Comparison, constant: i64| Condition { column, op, constant };
+    let text = |range: TextRange, negated: bool| TextCondition { column, range, negated };
+    let (keys, text_keys): (Arc<[i64]>, Arc<[Arc<[u8]>]>) = ([1, 5, 1 << 40].into(), [b"a"[..].into(), b"https://"[..].into()].into());
+    let (keys, text_keys) = ([KeyCondition { column, numbers: keys }], [TextKeyCondition { column, texts: text_keys }]);
+    for i in 0..3 {
+        let numbers = [[number(Comparison::Gt, 0), number(Comparison::Ne, 7)], [number(Comparison::Eq, 5), number(Comparison::Le, 5)], [number(Comparison::Lt, -3), number(Comparison::Ge, i64::MIN)]][i];
+        let texts = [text(TextRange::starting_with(b"h"), false), text(TextRange::only(b"a"), true), text(TextRange::only(b""), false)][i..=i].to_vec();
+        let conditions = match (i, ty.is_text()) {
+            (2, false) => Conditions { keys: &keys, ..Conditions::default() },
+            (2, true) => Conditions { text_keys: &text_keys, ..Conditions::default() },
+            (_, true) => Conditions { texts: &texts, ..Conditions::default() },
+            _ => Conditions { numbers: &numbers, ..Conditions::default() },
+        };
+        let needed = block_on(file.needed_rows(&conditions, memory))?;
+        assert!(needed.windows(2).all(|pair| pair[0].end < pair[1].start) && needed.iter().all(|rows| !rows.is_empty() && rows.end <= file.rows()), "ranges of rows are in order");
+        needed.iter().take(100).for_each(|rows| rows.hash(&mut hash));
+        let Some(first) = needed.first() else { continue };
+        let rows = first.start..first.end.min(first.start + ROWS);
+        let fetched = block_on(file.read(&[column], rows.clone()))?;
+        let scan = file.scan(&fetched, memory).only(conditions);
+        let mut batches = scan.batches(&[(column, ty)], rows);
+        while let Some(batch) = batches.next() {
+            batch.rows().hash(&mut hash);
+        }
+    }
+    Ok(hash.finish())
 }
 
 /// Reads everything that generated code would, but only what's a value counts.

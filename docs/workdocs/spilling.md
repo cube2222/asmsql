@@ -7,7 +7,7 @@ Designed on 2026-12-29.
 | 1. Groups | Built, see [below](#step-1-groups-built). [How it works](../architecture/grouping-and-sorting.md#groups-on-disk) is in the architecture |
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
-| 4. Joins | Inner joins, `EXISTS`, `NOT EXISTS` and `IN` are built, and outer joins are next, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
+| 4. Joins | Inner and left joins, `EXISTS`, `NOT EXISTS` and `IN` are built, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
 | 5. Results between parts | Not started, see [below](#results-between-parts) |
 | 6. Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
 
@@ -213,9 +213,10 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 ## Step 4: joins
 
-**Inner joins, `EXISTS`, `NOT EXISTS` and `IN` are built,** if there's an equality, with any number of tables on disk. Still missing are:
+**Inner and left joins, `EXISTS`, `NOT EXISTS` and `IN` are built,** if there's an equality, with any number of tables on disk. Still missing are:
 
-- outer joins, `ASOF`, periods and tables that are sorted for an inequality, if there's an equality as well,
+- full joins, `ASOF`, periods and tables that are sorted for an inequality, if there's an equality as well,
+- left joins with a condition about both sides, apart from the equality, if the right side is on disk,
 - keys with too many rows, and inner joins without an equality.
 
 **Large joins with less and less memory** (TPC-H at scale factor 5, 8 threads, 2026-12-31). Each number is the time in ms, and after it how many MB were written. The better one of two runs, while other jobs ran, with the folder in memory.
@@ -240,9 +241,19 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 | | 125 MB | 2,685, 752 | fails | fails |
 | Items with orders and suppliers of parts, with long texts | 1,000 MB | 3,662, 919 | 5,683 | fails |
 | | 500 MB | 3,583, 898 | fails | fails |
+| Orders `LEFT JOIN` their items by air | 1,000 MB | 173, 0 | 416 | 461 |
+| | 250 MB | 332, 16 | 1,318 | fails |
+| | 125 MB | 537, 21 | fails | fails |
+| | 60 MB | 838, 27 | fails | fails |
+| Orders where a large item `EXISTS` | 250 MB | 118, 0 | fails | 394 |
+| | 125 MB | 130, 0 | fails | 627 |
+| | 60 MB | 385, 10 | fails | fails |
+| Orders where `NOT EXISTS` an item by air | 250 MB | 170, 0 | fails | 492 |
+| | 125 MB | 148, 0 | fails | fails |
+| | 60 MB | 492, 14 | fails | fails |
 
 - **CPU time is lower as well,** except for the one with both comments and 1,000 MB, where it's the same as in DuckDB.
-- **With 125 MB, the one with comments works as well,** and the last one with 500 MB, in 20 of 20 runs each. With 250 MB, the last one always fails, in all three. With so many combinations of parts, the blocks for waiting rows alone take half of the memory. One table after the other would help there.
+- **The one with both comments works with 125 MB,** and the one with orders and suppliers with 500 MB, in 20 of 20 runs each. With 250 MB, the latter always fails, in all three. With so many combinations of parts, the blocks for waiting rows alone take half of the memory. One table after the other would help there.
 - **Between 500 and 250 MB, the chain writes 17 times as much.** Orders carry the comments of their customers once these are on disk, so everything after that is larger.
 
 **What fails** (TPC-H and TPC-DS at scale factor 5, with `--spill`). Before is without any joins on disk, on 2026-12-30.

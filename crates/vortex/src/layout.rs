@@ -7,7 +7,7 @@ use crate::{
     numbers::{Column, Entries, Target},
     proto::Message,
     scan::Scan,
-    types::{DType, Kind, Number, Step},
+    types::{DType, Kind, Number, Path, Step},
     values::{Room, Values},
 };
 use extension::{Error, Memory, broken, fail, require};
@@ -184,6 +184,17 @@ impl Layout {
 pub struct Piece {
     pub column: Column,
     pub segment: u32,
+    /// Whether any of its rows can match the conditions of the query.
+    pub can_match: bool,
+}
+
+/// The official writer starts another dictionary after 65,535 entries.
+const MOST_TEXTS: usize = 1 << 16;
+
+/// Some rows of a column with texts, of which there are only a few different ones.
+pub struct FewTexts {
+    pub rows: usize,
+    pub can_match: bool,
 }
 
 /// What somebody wants from a layout.
@@ -213,7 +224,9 @@ impl Layout {
                         Some(entries) => Column::of_codes(&array, entries, bytes, room),
                         None => Column::of(&array, wanted.target, bytes, room),
                     };
-                    Some(Piece { column: column?, segment: *segment })
+                    let column = column?;
+                    let can_match = scan.can_match_number(wanted.column, &column);
+                    Some(Piece { column, segment: *segment, can_match })
                 });
                 Some((before, piece?))
             }
@@ -237,6 +250,45 @@ impl Layout {
                 fields[*number].search(before, &types[*number].1, path, wanted, scan)
             }
             LayoutKind::Struct { .. } | LayoutKind::Unsupported(_) => None,
+        }
+    }
+}
+
+impl Layout {
+    /// The rows around a certain one that only have a few different texts, and the first of these rows. `None` if that's not how they're stored.
+    pub fn few_texts(&self, row: usize, before: usize, ty: &DType, path: &[Step], column: usize, scan: &Scan) -> Option<(usize, Arc<FewTexts>)> {
+        let rows = self.rows;
+        // The texts are compared one after the other. A file can also say that it has any number of them.
+        let is_worth_it = |texts: usize| texts <= (rows / 8 + 1).min(MOST_TEXTS);
+        match &self.kind {
+            LayoutKind::Flat { segment, tree } => {
+                let few = scan.few_texts(column, self, |room| {
+                    let node = Node::parse(scan.fetched.get(*segment), tree.as_deref(), scan.encodings());
+                    let different = Array::different(&node, ty, path, room).filter(|different| is_worth_it(different.len))?;
+                    let texts = different.decode(&(0..different.len).collect::<Vec<_>>(), room);
+                    Some(FewTexts { rows, can_match: scan.can_match_text(column, &texts) })
+                });
+                Some((before, few?))
+            }
+            LayoutKind::Chunked { starts, chunks } => {
+                let number = starts.partition_point(|start| before + start <= row) - 1;
+                chunks[number].few_texts(row, before + starts[number], ty, path, column, scan)
+            }
+            LayoutKind::Dictionary { values, .. } => {
+                let few = scan.few_texts(column, self, |_| {
+                    is_worth_it(values.rows).then_some(())?;
+                    let segments = Segments::new(scan.fetched, scan.encodings(), scan.memory);
+                    let texts = values.decode(&(0..values.rows).collect::<Vec<_>>(), ty, path, &segments);
+                    Some(FewTexts { rows, can_match: scan.can_match_text(column, &texts) })
+                });
+                Some((before, few?))
+            }
+            LayoutKind::Zoned { data, .. } => data.few_texts(row, before, ty, path, column, scan),
+            LayoutKind::Struct { fields, .. } => {
+                let (Kind::Struct(types), [Step::Field(number), path @ ..]) = (&ty.stored().kind, path) else { return None };
+                fields[*number].few_texts(row, before, &types[*number].1, path, column, scan)
+            }
+            LayoutKind::Unsupported(_) => None,
         }
     }
 }
@@ -277,6 +329,12 @@ impl Zones {
             _ => None,
         };
         Some((message.size(1), message.list(2).map(column).collect::<Option<_>>()?, message.number(3) != 0))
+    }
+
+    /// The columns of the table that we know, and where each of them is.
+    pub fn known(&self) -> impl Iterator<Item = (ZoneColumn, Path)> + '_ {
+        let known = self.columns.iter().enumerate().filter(|(_, column)| **column != ZoneColumn::Other);
+        known.map(|(number, column)| (*column, if *column == ZoneColumn::CutLargest { vec![Step::Field(number), Step::Field(0)] } else { vec![Step::Field(number)] }))
     }
 
     /// The type of the table.

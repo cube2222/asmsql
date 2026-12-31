@@ -490,17 +490,16 @@ mod tests {
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
             let of_files = InFiles::new(&pipelines.scan, &files.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
-            let (options, pool, failure) = Default::default();
+            let (pool, failure) = Default::default();
             let (io, stop) = (Runtime::new().unwrap(), Stop::new(&Cancel::new()));
             let with = ReadWith {
-                scan: &pipelines.scan,
                 wanted: &of_files.wanted,
                 chosen: None,
+                finds_places: false,
                 is_sample: false,
                 is_alone: true,
                 threads: 1,
-                options: &options,
-                most: options.memory,
+                most: usize::MAX,
                 first: 0,
                 limit: None,
                 failure: &failure,

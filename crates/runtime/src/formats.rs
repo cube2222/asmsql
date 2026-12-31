@@ -9,10 +9,9 @@ use crate::{
     Engine, Error, Options, Result, decompress,
     converted::Other,
     file_columns::MOST_PLACES,
-    file_table::FileTable,
     lines::{CsvFormat, JsonFormat},
-    parquet::ParquetFormat,
-    reader::{ReadWith, Reading},
+    parquet::{ParquetFormat, ParquetOptions},
+    reader::{NeededFiles, ReadWith, Reading},
     skipping::Pieces,
     storage::{BoxFuture, Storage},
 };
@@ -28,7 +27,7 @@ use std::{
 /// All file formats that a query can use. The first one that recognizes a file gets it.
 pub fn all(options: &Options) -> Vec<Arc<dyn TableFormat>> {
     vec![
-        Arc::new(ParquetFormat { rows_of_part: options.parts.rows }),
+        Arc::new(ParquetFormat { options: ParquetOptions { parts: options.parts, skip: options.skip } }),
         Arc::new(JsonFormat { options: options.lines.clone() }),
         Arc::new(CsvFormat { options: options.lines.clone() }),
     ]
@@ -79,8 +78,8 @@ pub trait Contents: Any + Send + Sync {
     /// The names and types of its columns, and what's known about them.
     fn schema(&self) -> Schema;
 
-    /// Starts to read the files. The engine knows more about them, such as which ones a scan needs, going by their names.
-    fn read<'s>(self: Arc<Self>, files: &FileTable, with: ReadWith<'s>) -> Reading<'s>;
+    /// Starts to read what's needed of the files.
+    fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s>;
 
     /// Its pieces, such as row groups. Then the engine finds out which ones a scan needs, answers questions without reading anything, and can read single rows again.
     fn pieces(&self) -> Option<&dyn Pieces> {

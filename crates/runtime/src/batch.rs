@@ -580,8 +580,12 @@ impl<'a> Filters<'a> {
         }
         with_bound.splice(own_any_order..own_any_order, of_lookups.iter().map(|_| false));
         filters.splice(own_any_order..own_any_order, of_lookups);
-        filters.extend(last.into_iter().map(of_lookup));
-        with_bound.resize(filters.len(), false);
+        // Conditions about what the last ones find have to wait for that.
+        let found: Vec<usize> = last.iter().map(|(number, _)| first_match + number).collect();
+        let is_before = |filter: &Filter| !filter.reads().iter().any(|column| is_from(*column, &found, first_match + count, joined));
+        let (mut before, after): (Vec<_>, Vec<_>) = filters.into_iter().zip(with_bound).partition(|(filter, _)| is_before(filter));
+        before.extend(last.into_iter().map(|lookup| (of_lookup(lookup), false)));
+        let (filters, with_bound): (Vec<Filter>, Vec<bool>) = before.into_iter().chain(after).unzip();
         let time = |filter: &Filter| {
             let reads = filter.reads().iter().map(|column| guess(&scan.columns[*column])).sum::<f64>();
             reads + if let Filter::Lookup(_, lookup) = filter { lookup.guess() } else { 0.0 }
@@ -655,6 +659,15 @@ fn levels(lookups: &[Lookup], first: usize, joined: &[Joined], is_on_disk: &dyn 
         levels = behind.iter().map(|matches| matches.iter().map(|other| levels[*other] + is_on_disk(*other) as usize).max().unwrap_or(0)).collect();
     }
     levels
+}
+
+/// Whether a column is one of these, or read from a row that one of them says. `first` is the number of the first joined one.
+fn is_from(column: usize, others: &[usize], first: usize, joined: &[Joined]) -> bool {
+    others.contains(&column) || match column.checked_sub(first).map(|number| &joined[number]) {
+        Some(Joined::Row { rows, .. }) => is_from(*rows, others, first, joined),
+        Some(Joined::Comparison(_, sides)) => sides.iter().any(|side| is_from(*side, others, first, joined)),
+        None => false,
+    }
 }
 
 /// Roughly how many nanoseconds it takes to read a value, only for the first few batches.

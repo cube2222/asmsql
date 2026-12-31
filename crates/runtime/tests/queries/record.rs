@@ -119,6 +119,19 @@ fn matches_are_looked_up_before_outer_joins() {
     assert_eq!(parts.len(), 1, "{parts:?}");
 }
 
+/// A condition about a table and about what an outer join adds to it leaves out rows before others are looked up. Here, half of `few` has a match in `more`, and all of these sums are even.
+#[test]
+fn conditions_over_an_outer_join_come_early() {
+    let sql = |least: usize| format!("SELECT count(*), sum(many.x) FROM few LEFT JOIN more ON more.k = few.k + 950 JOIN many ON many.k = few.k
+        WHERE (few.x + more.x) % 2 = 1 OR more.k IS NULL AND few.k >= {least}");
+    let (_, others) = parts(&engine(|_| {}), &sql(100));
+    assert!(others.contains("few, looked up in more, is stored, 0 rows") && !others.contains("many, looked up in"), "{others}");
+    let (_, others) = parts(&engine(|_| {}), &sql(90));
+    assert!(others.contains("few, looked up in more, is stored, 10 rows"), "{others}");
+    let rows = |sql: &str| engine(|_| {}).query(sql).unwrap().rows.iter().map(|row| format!("{:?}", row.collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(rows(&sql(90)), rows("SELECT count(*), sum(x) FROM many WHERE k BETWEEN 90 AND 99"));
+}
+
 /// A filtered table is tried first, also if the subquery isn't large either.
 #[test]
 fn few_rows_of_a_table_filter_a_small_subquery() {

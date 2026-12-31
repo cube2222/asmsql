@@ -56,10 +56,12 @@ fn calculate<'a>(
     let columns: Vec<PipelineColumn> = functions.iter().map(|function| PipelineColumn { function: Some(function.clone()), ..PipelineColumn::plain(ColumnType::Text, true) }).collect();
     let kernels = TextKernels::new(&columns, memory);
     for (i, function) in functions.iter().enumerate() {
-        let size = size_of_values(table.rows, function.stored());
+        // The last row stands for no match, and its text is empty.
+        let rows = table.rows + 1;
+        let size = size_of_values(rows, function.stored());
         reservations.push(memory.reserve(size)?);
         let (mut result, mut work) = (vec![0; size], WorkBuffers::default());
-        unsafe { kernels.get(i).expect("it's a function").run(values.values.cast(), table.rows, result.as_mut_ptr(), &mut work)? };
+        unsafe { kernels.get(i).expect("it's a function").run(values.values.cast(), rows, result.as_mut_ptr(), &mut work)? };
         values.values = result.as_ptr();
         results.push((result, work));
     }

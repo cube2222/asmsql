@@ -96,7 +96,7 @@ fn random_queries(random: &mut Random) -> Queries {
     let first = random.below(conditions.len());
     conditions.rotate_left(first);
     let on = conditions.join(" AND ");
-    let above = random.pick(&["", "", "", " WHERE b.u > 20", " WHERE a.u > b.u", " WHERE b.id IS NULL", " WHERE a.k = 1", " WHERE b.id IS NOT NULL AND a.u < 30", " WHERE a.id < 100 AND b.k = 1"]);
+    let above = random.pick(&["", "", "", " WHERE b.u > 20", " WHERE a.u > b.u", " WHERE b.id IS NULL", " WHERE b.u IS NULL OR a.u > b.u", " WHERE coalesce(b.u, 1) < 30", " WHERE a.k = 1", " WHERE b.id IS NOT NULL AND a.u < 30", " WHERE a.id < 100 AND b.k = 1"]);
     let only_left = matches!(&kind[..], "SEMI " | "ANTI ");
     // Now and then, the rows are joined with a third table, which can have several matches for each of them.
     let others = ["", "", "", " JOIN c ON c.k = a.k", " ASOF LEFT JOIN c ON c.k = a.k AND c.id < a.id", " LEFT JOIN c ON c.k = b.k", " LEFT JOIN c ON c.u = b.u AND c.id % 2 = 0", " ASOF LEFT JOIN c ON c.id < b.id"];
@@ -396,7 +396,15 @@ fn few_rows_and_many() {
                 None => format!("SELECT few.id, many.id, many.s FROM few ASOF LEFT JOIN many ON many.k = few.k AND {on}"),
                 Some(order) => format!("SELECT few.id, m.id, m.s FROM few LEFT JOIN LATERAL (SELECT * FROM many WHERE many.k = few.k AND {on} ORDER BY {order} LIMIT 1) AS m ON true"),
             };
-            check(&format!("{name}: {sql}"), engine.query(&sql), &expected(is_largest, is_last));
+            let mut rows = expected(is_largest, is_last);
+            check(&format!("{name}: {sql}"), engine.query(&sql), &rows);
+            if order.is_none() {
+                // This also keeps rows without a match. If the small table is stored, it's only known later what the match is.
+                let sql = format!("{sql} WHERE many.id IS NULL OR many.id % 1000 > few.id");
+                rows.retain(|row| !matches!((&row[0], &row[1]), (Some(Cell::Number(few)), Some(Cell::Number(many))) if *many % 1000 <= *few));
+                assert!((100..900).contains(&rows.len()), "{} rows are left", rows.len());
+                check(&format!("{name}: {sql}"), engine.query(&sql), &rows);
+            }
         }
     }
 }

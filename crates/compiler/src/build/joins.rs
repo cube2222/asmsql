@@ -459,13 +459,12 @@ impl Joins {
         own.saturating_mul(self.most_copies(last, finished)).saturating_add(without_match).min(MOST_ROWS)
     }
 
-    /// The columns of all inputs, with what's known about them in rows that have a match in all lookups. After the last stage, some
-    /// tables can have no row.
+    /// The columns of all inputs, with what's known about them in rows that have a match in all lookups. Some tables can have no row: after the last stage, or if an outer join adds them.
     pub(super) fn joined_facts(&self, last: &Stage, finished: &[Finished], table: &Table, most_rows: usize, is_end: bool) -> Facts {
         let mut facts = self.facts(is_end);
         let mut set = |table: usize, number: usize, known: Bounds| {
             let column = &mut facts.columns[self.tables[table].first + number];
-            *column = Column::new(column.ty, Bounds { nullable: known.nullable || is_end && self.can_be_missing(table), ..known });
+            *column = Column::new(column.ty, Bounds { nullable: known.nullable || is_end && self.can_be_missing(table) || self.is_optional(last.table, table), ..known });
         };
         for other in finished {
             other.columns.iter().for_each(|(number, bounds)| set(other.stage.table, *number, *bounds));

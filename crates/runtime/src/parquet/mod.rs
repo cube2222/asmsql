@@ -675,12 +675,12 @@ impl Table for ParquetTable {
         let skipping = Skipping::new(&self, &with);
         let (count, each) = (morsels.len(), self.usual_memory(wanted, &morsels));
         let table = self.clone();
-        let part = move |(morsel, fetch): (Morsel, Fetch)| (extension::Part { file: morsel.file, of_table: table.parts_in(&morsel), own: Box::new(OwnPart { morsel, data: None }), data: None }, fetch);
+        let part = move |(morsel, fetch): (Morsel, Fetch)| Ok((extension::Part { file: morsel.file, of_table: table.parts_in(&morsel), own: Box::new(OwnPart { morsel, data: None }), data: None }, fetch));
         let parts = self.narrowed(morsels, wanted, skipping.clone(), progress).map(part).boxed();
         let asked = wanted.columns.iter().flat_map(|column| &column.needs.questions).filter_map(ListQuestion::text).cloned();
         let same_texts = SameTexts::new(asked, with.memory);
         let reader = Box::new(ParquetReader { table: self.clone(), skipping, same_texts, count, with });
-        Reading { parts, reader, count, may_share: true, numbers, each, ahead: [start, room], in_order: false }
+        Reading { parts, reader, count: Some(count), may_share: true, numbers: Some(numbers), each, ahead: [start, room], in_order: false }
     }
 
     fn pieces(&self) -> Option<&dyn Pieces> {
@@ -806,7 +806,7 @@ impl ParquetTable {
             let ranges = self.leaves(&stored, file).0.into_iter().map(|leaf| metadata.row_groups[row_group].range(leaf)).collect();
             let number = if finds_places { place } else { next };
             next += count;
-            let fetch = Fetch { number, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
+            let fetch = Fetch::new(number, storage.clone(), ranges, PADDING);
             let places = chosen.map(|chosen| chosen.stretches(place..place + count, rows).into_iter().map(Stretch::from).collect());
             morsels.push((Morsel { number, place, file, row_group, parts: None, places, is_sample: false, fetched: None, least: vec![], is_ruled_out: false }, fetch));
         }
@@ -832,7 +832,7 @@ impl ParquetTable {
     }
 
     async fn narrow(self: Arc<Self>, mut morsel: Morsel, mut fetch: Fetch, stored: Arc<Vec<usize>>, skipping: Skipping, progress: Arc<dyn Progress>) -> (Morsel, Fetch) {
-        let file = &*fetch.file;
+        let file = &*self.files[morsel.file].storage;
         let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
         let mut questions = skipping.searches.as_ref().map_or(vec![], |searches| searches.questions(&self, morsel.file, group, fetch.bytes()));
         let has_questions = !questions.is_empty();
@@ -860,7 +860,7 @@ impl ParquetTable {
 
     /// Finds out which pages are needed, and only fetches these. Returns whether there are any.
     async fn fetch_less(&self, morsel: &mut Morsel, fetch: &mut Fetch, group: &RowGroup, stored: &[usize], skipping: &Skipping, progress: &dyn Progress) -> bool {
-        let file = fetch.file.clone();
+        let file = self.files[morsel.file].storage.clone();
         let (leaves, places) = self.leaves(stored, morsel.file);
         // Pages of columns with lists don't say how many values their rows have.
         let mut are_flat = vec![true; leaves.len()];
@@ -893,7 +893,7 @@ impl ParquetTable {
         });
         let columns = columns.collect();
         let before = fetch.bytes();
-        let less = Fetch { ranges, least: fetch.least.clone(), file, ..*fetch };
+        let less = Fetch { least: fetch.least.clone(), ..Fetch::new(fetch.number, file, ranges, fetch.padding) };
         if less.bytes() < before {
             skipping.unread.fetch_add(before - less.bytes(), Relaxed);
             (*fetch, morsel.fetched) = (less, Some(Arc::new(columns)));

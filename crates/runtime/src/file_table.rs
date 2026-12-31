@@ -15,9 +15,11 @@ use crate::{
     wanted::InFiles,
 };
 use compiler::{Facts, Scan, Schema, Type};
-use extension::{Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
+use extension::{BoxFuture, End, Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
 use std::{
     collections::{BTreeSet, HashSet},
+    io,
+    ops::Range,
     sync::{Arc, OnceLock, atomic::AtomicUsize},
 };
 
@@ -46,6 +48,27 @@ pub struct NewFiles {
     pub folders: Option<Folders>,
 }
 
+/// In place of the file of a table that has none.
+struct NoFile(String);
+
+impl Storage for NoFile {
+    fn name(&self) -> String {
+        self.0.clone()
+    }
+
+    fn is_remote(&self) -> bool {
+        true
+    }
+
+    fn read_end(&self, _: usize) -> BoxFuture<io::Result<End>> {
+        unreachable!("only the table knows how to read it")
+    }
+
+    fn read(&self, _: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+        unreachable!("only the table knows how to read it")
+    }
+}
+
 /// The columns that come from the names of files, given these.
 fn columns_of(own: &Schema, folders: Option<Folders>, files: &[Arc<dyn Storage>]) -> FileColumns {
     let names = files.iter().map(|file| file.name()).collect::<Vec<_>>();
@@ -64,6 +87,12 @@ impl FileTable {
         // Nobody has to find that out again.
         table.schema.get_or_init(|| table.with_columns_of_files(own));
         Ok(table)
+    }
+
+    /// A table that isn't made of files, such as one from a server. Everything here treats it like a single file with this name, which is somewhere else. `filename` isn't one of its columns.
+    pub fn without_files(name: &str, contents: Arc<dyn Table>) -> FileTable {
+        let columns = FileColumns::nothing(contents.schema().facts.columns.len());
+        FileTable { contents, first: name.into(), files: Arc::new([Arc::new(NoFile(name.into()))]), columns, in_memory: 0, left_out: Default::default(), schema: OnceLock::new() }
     }
 
     /// More files with the same columns, of which a scan only needs some.

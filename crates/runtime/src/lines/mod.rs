@@ -631,12 +631,12 @@ impl Table for LineTable {
             () if *is_remote || !is_alone => [most; 2],
             () => [START_MEMORY.max(first(2 * threads)), most],
         };
-        let parts = self.morsels(needed, pieces, number).map(|(morsel, fetch)| (morsel.into(), fetch));
+        let parts = self.morsels(needed, pieces, number).map(|(morsel, fetch)| Ok((morsel.into(), fetch)));
         // If there are more files after these, they need room as well.
         let pieces_ahead = if in_order { 0 } else if *is_remote && is_alone { 8 } else { 2 };
         let reader = Scan { streamed, ahead: pieces_ahead, ..Scan::new(self.clone(), needed, pieces, with) };
         let (numbers, count) = self.count_morsels(needed, pieces);
-        Reading { parts: stream::iter(parts).boxed(), reader: Box::new(reader), count, may_share: false, numbers, each: self.usual_memory(wanted, pieces), ahead, in_order }
+        Reading { parts: stream::iter(parts).boxed(), reader: Box::new(reader), count: Some(count), may_share: false, numbers: Some(numbers), each: self.usual_memory(wanted, pieces), ahead, in_order }
     }
 
     /// The places are where lines start.
@@ -783,7 +783,7 @@ impl LineTable {
             (0..if is_compressed && count > 1 { 0 } else { count }).map(move |i| {
                 let start = i as u64 * pieces.size as u64;
                 let range = if is_compressed { 0..file.size } else { start..file.size.min(start + pieces.size as u64) };
-                let fetch = Fetch { number: first + 2 * i, file: file.storage.clone(), ranges: vec![range], padding: LINES_SLACK, least: vec![] };
+                let fetch = Fetch::new(first + 2 * i, file.storage.clone(), vec![range], LINES_SLACK);
                 (Morsel { file: number, piece: i, start, more: if is_compressed { More::Compressed(pieces.chunk) } else { More::Nothing } }, fetch)
             })
         })

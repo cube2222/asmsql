@@ -10,26 +10,40 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-/// What a part of a table needs, all from one file.
+/// What a part of a table needs, all from one file. Or how much data it [brings along](Fetch::brought).
 pub struct Fetch {
-    /// The number of the part, in the order of the table.
+    /// The number of the part. If the table has an order, the parts are numbered in it.
     pub number: usize,
-    pub file: Arc<dyn Storage>,
+    /// If there are any ranges.
+    pub file: Option<Arc<dyn Storage>>,
     pub ranges: Vec<Range<u64>>,
     /// Readable bytes after each range.
     pub padding: usize,
     /// The first start that its rows can have by each [key](crate::BestRows). Without any, nothing is known about them.
     pub least: Vec<Start>,
+    /// How many bytes it has without fetching any.
+    pub brought: usize,
 }
 
 impl Fetch {
+    pub fn new(number: usize, file: Arc<dyn Storage>, ranges: Vec<Range<u64>>, padding: usize) -> Fetch {
+        Fetch { number, ranges, padding, least: vec![], file: Some(file), brought: 0 }
+    }
+
+    /// For a part that has its data already, such as from a server. So many bytes count like those that are fetched, until the part is dropped, and the engine only asks for the next part once
+    /// there's room.
+    pub fn brought(number: usize, bytes: usize) -> Fetch {
+        Fetch { number, ranges: vec![], padding: 0, least: vec![], file: None, brought: bytes }
+    }
+
     /// How much memory it takes.
     pub fn bytes(&self) -> usize {
-        self.ranges.iter().map(|r| (r.end - r.start) as usize + self.padding).sum()
+        self.brought + self.ranges.iter().map(|r| (r.end - r.start) as usize + self.padding).sum::<usize>()
     }
 
     pub async fn run(self, pool: Arc<BufferPool>, reservation: Option<Reservation>) -> Result<Fetched> {
         let Fetch { file, ranges, padding, .. } = self;
+        let Some(file) = file else { return Ok(Fetched::nothing(pool, reservation)) };
         let mut fetched: Vec<Option<FileBytes>> = ranges.iter().map(|range| file.cached(range.clone(), padding)).collect();
         let len = |range: &Range<u64>| (range.end - range.start) as usize;
         let missing = ranges.iter().zip(&fetched).filter(|(_, bytes)| bytes.is_none());
@@ -224,7 +238,7 @@ mod tests {
         }
         runtime().block_on(async {
             let pool = Arc::new(BufferPool(Mutex::new(vec![vec![7; 200]])));
-            let fetch = Fetch { number: 0, file: Arc::new(Ones), ranges: vec![10..20], padding: 64, least: vec![] };
+            let fetch = Fetch::new(0, Arc::new(Ones), vec![10..20], 64);
             let fetched = fetch.run(pool, Some(Budget::new(UNIT, UNIT).reserve(1).await)).await.unwrap();
             let FileBytes::Buffer(buffer, 10) = &fetched.ranges[0] else { panic!("it was read") };
             assert_eq!(buffer[..], [[1; 10].as_slice(), &[0; 64]].concat());

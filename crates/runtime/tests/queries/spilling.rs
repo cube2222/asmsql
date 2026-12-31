@@ -2,7 +2,7 @@
 //! subqueries, and of the end-to-end suite. This is about limits, and about disks with problems.
 
 use crate::common::*;
-use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, JoinOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Place, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value};
+use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, JoinOptions, MemoryColumn, MemoryTable, MergeEarly, Optimization, OptimizerOptions, Options, Place, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
@@ -759,7 +759,7 @@ fn joins_that_are_cancelled() {
 fn uneven_joins() {
     // How many queries there were with each limit, how many had enough memory, put a table on disk, and split a partition again.
     let mut all: BTreeMap<usize, [usize; 4]> = BTreeMap::new();
-    let (mut asked, mut slow, mut large) = (0, vec![], 0);
+    let (mut asked, mut slow, mut large, mut stopped, mut same_as_plain) = (0, vec![], 0, 0, 0);
     for seed in random::seeds("JOINS_SEED", "JOINS_TABLES", 15) {
         let mut random = Random(seed);
         // The last one has all keys, and is usually the largest. `k` is about the same in all of them, `l` only fits the second one, and `m` the third.
@@ -793,8 +793,12 @@ fn uneven_joins() {
         }).collect();
         let add = |engine: &mut Engine| tables.iter().enumerate().for_each(|(number, columns)| engine.add(&format!("t{number}"), MemoryTable::new(columns.clone())));
         // Most queries need far less. With more, all tests at once could need too much.
-        let mut enough = Engine::new(Options { query_memory: 2 << 30, ..options() });
+        let mut enough = Engine::new(Options { query_memory: 2 << 30, record: true, ..options() });
         add(&mut enough);
+        // Two plans can be wrong in the same way, or the one in memory can be. This one does everything as it's written.
+        let everything = Optimization::ALL.into_iter().collect();
+        let mut plain = Engine::new(Options { query_memory: 2 << 30, optimizer: OptimizerOptions { without: everything, ..Default::default() }, ..options() });
+        add(&mut plain);
         // Some of them are read from a file, where texts are soon gone after they were read.
         let folder = Directory::new(&format!("uneven-joins-{seed}"));
         let sources: Vec<String> = sizes.iter().enumerate().map(|(table, rows)| {
@@ -805,7 +809,7 @@ fn uneven_joins() {
             enough.query(&format!("COPY t{table} TO '{}'", path.display())).unwrap();
             format!("'{}'", path.display())
         }).collect();
-        for _ in 0..8 {
+        for query in 0..8 {
             // Each table is joined to one of those before it, by one or two of the keys.
             let last = count - 1;
             // Some are subqueries that return one row for each key.
@@ -888,14 +892,26 @@ fn uneven_joins() {
                 large += 1;
                 continue;
             };
-            let expected = match result {
+            let result = match result {
                 Err(Error::QueryMemory(_)) => continue,
-                result => sorted(&result.unwrap_or_else(|error| panic!("seed {seed}: {sql}: {error}"))),
+                result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}: {error}")),
             };
+            // In memory, it starts again in a better way then. With a table on disk, it goes through all of the pairs, which can take minutes.
+            if result.record.iter().any(|note| note.text.contains("far too many pairs")) {
+                stopped += 1;
+                continue;
+            }
+            let expected = sorted(&result);
             // Two tables with the same uneven keys can have far too many pairs. With others on disk, that would take a minute.
             if start.elapsed() > Duration::from_secs(2) {
                 large += 1;
                 continue;
+            }
+            // Without its optimizations, a query can take far longer, or too much memory.
+            let of_plain = || crate::joins::query_in_time("without optimizations", &plain, &sql).and_then(Result::ok).map(|result| sorted(&result));
+            if (seed as usize * 8 + query).is_multiple_of(5) && let Some(rows) = of_plain() {
+                assert!(rows == expected, "seed {seed}: {sql}: in memory, there are {} rows, and {} without any optimizations: {:?} and {:?}", expected.len(), rows.len(), expected.first(), rows.first());
+                same_as_plain += 1;
             }
 
             let block = *random.pick(&[1, 4 << 10, 64 << 10]);
@@ -945,12 +961,18 @@ fn uneven_joins() {
             of_size[3] += result.record.iter().any(|note| note.text.contains("was too large")) as usize;
             let ours = sorted(&result);
             let differs = ours.iter().zip(&expected).position(|(ours, expected)| ours != expected).unwrap_or(ours.len().min(expected.len()));
-            assert!(ours == expected, "seed {seed}: {sql}, {what}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}{}", ours.len(), expected.len(), ours.get(differs), expected.get(differs), note_of(&result));
+            let which = || match of_plain() {
+                None => "it takes too long without optimizations",
+                Some(rows) if rows == expected => "without optimizations, it's the same as in memory",
+                Some(rows) if rows == ours => "without optimizations, it's also this, so the one in memory is wrong",
+                Some(_) => "without optimizations, it's something else",
+            };
+            assert!(ours == expected, "seed {seed}: {sql}, {what}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}. {}{}", ours.len(), expected.len(), ours.get(differs), expected.get(differs), which(), note_of(&result));
         }
     }
-    println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}. {} of {asked} took too long, and {large} more already did in memory", slow.len());
+    println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}. {} of {asked} took too long, and {large} more already did in memory. {stopped} had far too many pairs. {same_as_plain} were compared without optimizations", slow.len());
     // If there are more, something may hang, or got far slower.
-    assert!(large <= 1 + asked / 10, "{large} more than {asked} took too long in memory");
+    assert!(large <= 1 + asked / 10 && stopped <= 1 + asked / 10, "{large} more than {asked} took too long in memory, and {stopped} had far too many pairs");
     assert!(slow.len() <= 1 + asked / 20, "{} of {asked} took too long:\n{}", slow.len(), slow.join("\n"));
 }
 

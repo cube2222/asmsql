@@ -207,6 +207,7 @@ fn shared<T: PartialEq>(known: &Known<T>, of: T) -> &'static T {
 }
 
 impl Type {
+    #[inline]
     pub fn stored(self) -> ColumnType {
         match self {
             Type::Boolean | Type::Int32 | Type::Date | Type::Float32 => ColumnType::Int32,
@@ -270,6 +271,7 @@ impl Type {
     }
 
     /// Whether that's something else than the type itself, because it has a struct, a map or a small number in it.
+    #[inline]
     pub fn is_composite(self) -> bool {
         match self {
             Type::Struct(_) | Type::Map(_) | Type::Small(_) => true,
@@ -340,11 +342,13 @@ impl Type {
         matches!(self, Type::Text | Type::Json)
     }
 
+    #[inline]
     pub fn is_float(self) -> bool {
         matches!(self, Type::Float32 | Type::Float64)
     }
 
     /// Whether it's stored as text.
+    #[inline]
     pub fn is_text(self) -> bool {
         !self.is_composite() && self.stored() == ColumnType::Text
     }
@@ -356,6 +360,7 @@ impl Type {
 
     /// Whether it's a decimal that isn't one of these, but can still turn out to be. The planner only decides that right before a query runs, so nothing may conclude from this
     /// type that a value fits in 64 bits.
+    #[inline]
     pub fn can_be_large(self) -> bool {
         matches!(self, Type::Decimal { digits: 19.., .. })
     }

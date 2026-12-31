@@ -13,6 +13,7 @@ pub enum Comparison {
 }
 
 impl Comparison {
+    #[inline]
     pub fn holds(self, left: i64, right: i64) -> bool {
         match self {
             Comparison::Eq => left == right,
@@ -59,6 +60,7 @@ pub struct Condition {
 
 impl Condition {
     /// Whether it's true for all values from `min` to `max`.
+    #[inline]
     pub fn always_holds(&self, min: i64, max: i64) -> bool {
         match self.op {
             Comparison::Eq => min == self.constant && max == self.constant,
@@ -69,6 +71,7 @@ impl Condition {
     }
 
     /// Whether it can be true for any value from `min` to `max`.
+    #[inline]
     pub fn can_hold(&self, min: i64, max: i64) -> bool {
         match self.op {
             Comparison::Eq => (min..=max).contains(&self.constant),
@@ -88,6 +91,7 @@ pub struct KeyCondition {
 
 impl KeyCondition {
     /// Whether it can be true for any value from `min` to `max`.
+    #[inline]
     pub fn can_hold(&self, min: i64, max: i64) -> bool {
         self.numbers.get(self.numbers.partition_point(|number| *number < min)).is_some_and(|next| *next <= max)
     }
@@ -102,6 +106,7 @@ pub struct TextKeyCondition {
 
 impl TextKeyCondition {
     /// Whether it can be true for any value from `min` to `max`, if these are known.
+    #[inline]
     pub fn can_hold(&self, min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
         let first = min.map_or(0, |min| self.texts.partition_point(|text| **text < *min));
         self.texts.get(first).is_some_and(|next| max.is_none_or(|max| **next <= *max))
@@ -118,6 +123,7 @@ pub struct TextCondition {
 
 impl TextCondition {
     /// Whether it can be true for any value from `min` to `max`, if these are known.
+    #[inline]
     pub fn can_hold(&self, min: Option<&[u8]>, max: Option<&[u8]>) -> bool {
         if self.negated {
             return ![min, max].iter().all(|end| end.is_some_and(|end| self.range.contains(end)));

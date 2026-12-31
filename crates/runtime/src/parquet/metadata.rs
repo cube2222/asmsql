@@ -1,5 +1,6 @@
 //! Footers and page headers.
 
+use extension::Statistics;
 use super::thrift::{Field, Reader};
 use crate::{
     ColumnType, Error, Result, Type, Zone,
@@ -7,7 +8,7 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Column, Condition, Conversion, IntervalKind, KeyCondition, SmallInt, TextCondition, TextKeyCondition, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}, uuid};
+use compiler::{Conversion, IntervalKind, SmallInt, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}, uuid};
 use std::{
     ops::Range,
     sync::{Arc, Mutex},
@@ -179,7 +180,7 @@ struct Chunk {
     range: Range<u64>,
     /// How many bytes its pages have in total after decompressing them, or 0 if the file doesn't say so. Nothing relies on that.
     uncompressed_len: u64,
-    statistics: Statistics,
+    statistics: Stored,
     /// Where its Bloom filter is, together with its header. Older files don't say how long it is, and then we don't use it.
     filter: Option<Range<u64>>,
     index: Option<PageIndex>,
@@ -204,14 +205,14 @@ impl PageIndex {
 /// The smallest and largest value of each page of a column.
 pub struct PageBounds {
     /// How many rows each of them has.
-    pages: Vec<(usize, Statistics)>,
+    pages: Vec<(usize, Stored)>,
     /// Where their texts are.
     texts: Vec<u8>,
 }
 
 /// About some rows of a column: those of a row group, or of a page.
 #[derive(Clone, Copy, Default)]
-struct Statistics {
+struct Stored {
     /// The smallest and largest value, or a bound for it, or for the order of floats. They don't mean anything for text and
     /// for types that we can't read.
     min: Option<i64>,
@@ -243,7 +244,7 @@ fn bound(bytes: Option<&[u8]>, ty: i64) -> Option<i64> {
     }
 }
 
-impl Statistics {
+impl Stored {
     /// `ty` is the number of the physical type.
     fn parse(r: &mut Reader, ty: i64) -> Self {
         // The largest and the smallest value.
@@ -278,7 +279,7 @@ impl Statistics {
         let older = if matches!(ty, BOOLEAN | INT32 | INT64) { older } else { [None; 2] };
         let (max, min) = (bound(newer[0].or(older[0]), ty), bound(newer[1].or(older[1]), ty));
         let [max_text, min_text] = places;
-        Statistics { min, max, nulls, are_exact: exact == 2, min_text, max_text }
+        Stored { min, max, nulls, are_exact: exact == 2, min_text, max_text }
     }
 
     /// Changes them in the same way as the values of a column that isn't in a list.
@@ -291,7 +292,7 @@ impl Statistics {
             self.of_long_decimals(texts);
         } else if let Type::Interval(_) = ty {
             // The format doesn't say how they are ordered.
-            *self = Statistics { nulls: self.nulls, ..Statistics::default() };
+            *self = Stored { nulls: self.nulls, ..Stored::default() };
         }
     }
 
@@ -341,62 +342,28 @@ impl Statistics {
         }
     }
 
-    /// Whether the condition can be true for any of so many rows. It never is for nulls.
-    ///
-    /// Some writers don't mention NaN, which is larger than everything else. DuckDB and DataFusion then skip it as well.
-    fn can_match(&self, rows: usize, condition: &Condition) -> bool {
-        self.nulls != Some(rows) && condition.can_hold(self.min.unwrap_or(i64::MIN), self.max.unwrap_or(i64::MAX))
-    }
-
-    /// The same for the keys of another table.
-    fn can_match_key(&self, rows: usize, condition: &KeyCondition) -> bool {
-        self.nulls != Some(rows) && condition.can_hold(self.min.unwrap_or(i64::MIN), self.max.unwrap_or(i64::MAX))
-    }
-
-    /// Bounds for the values, or `None` if there are only nulls.
-    fn values(&self, rows: usize, ty: Type) -> Option<(i64, i64)> {
-        let widest = Column::widest(ty);
-        match ty {
-            _ if self.nulls == Some(rows) => None,
-            _ if ty.is_text() => Some(widest),
-            // Others rely on these bounds, so they have to include a NaN that the writer didn't mention.
-            _ if ty.is_float() => Some((self.min.unwrap_or(widest.0), widest.1)),
-            _ => Some((self.min.unwrap_or(widest.0), self.max.unwrap_or(widest.1))),
+    /// For a column with this type. `all` is where the texts are.
+    #[inline(always)]
+    fn of<'t>(&self, ty: Type, all: &'t [u8]) -> Statistics<'t> {
+        let mut known = Statistics { nulls: self.nulls, are_exact: self.are_exact, ..Statistics::default() };
+        let is_text = ty.is_text();
+        if is_text || ty.can_be_large() {
+            let text = |place: Option<(u32, u32)>| place.map(|(start, len)| &all[start as usize..][..len as usize]);
+            known.texts = [text(self.min_text), text(self.max_text)];
         }
-    }
-
-    /// The same for a column with text, as far as they are known. `all` is where the texts are.
-    fn texts<'t>(&self, rows: usize, all: &'t [u8]) -> Option<[Option<&'t [u8]>; 2]> {
-        let text = |place: Option<(u32, u32)>| place.map(|(start, len)| &all[start as usize..][..len as usize]);
-        (self.nulls != Some(rows)).then(|| [text(self.min_text), text(self.max_text)])
+        if !is_text {
+            // Some writers don't mention NaN.
+            (known.min, known.max, known.can_have_nan) = (self.min, self.max, ty.is_float());
+        }
+        known
     }
 }
 
 impl PageBounds {
-    pub fn can_match(&self, page: usize, condition: &Condition) -> bool {
-        let (rows, statistics) = &self.pages[page];
-        statistics.can_match(*rows, condition)
-    }
-
-    pub fn can_match_key(&self, page: usize, condition: &KeyCondition) -> bool {
-        let (rows, statistics) = &self.pages[page];
-        statistics.can_match_key(*rows, condition)
-    }
-
-    /// See [`RowGroup::values`].
-    pub fn values(&self, page: usize, ty: Type) -> Option<(i64, i64)> {
-        let (rows, statistics) = &self.pages[page];
-        statistics.values(*rows, ty)
-    }
-
-    /// See [`Metadata::texts`].
-    pub fn texts(&self, page: usize) -> Option<[Option<&[u8]>; 2]> {
-        let (rows, statistics) = &self.pages[page];
-        statistics.texts(*rows, &self.texts)
-    }
-
-    pub fn can_have_nulls(&self, page: usize) -> bool {
-        self.pages[page].1.nulls != Some(0)
+    /// How many rows a page has, and what's known about them.
+    pub fn of(&self, page: usize, ty: Type) -> (usize, Statistics<'_>) {
+        let (rows, stored) = &self.pages[page];
+        (*rows, stored.of(ty, &self.texts))
     }
 }
 
@@ -448,7 +415,7 @@ impl Metadata {
         for leaf in schema.columns.iter().flat_map(FileColumn::leaves) {
             if leaf.nesting.is_some() {
                 // They are about the values, and not about the lists.
-                row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf.number).statistics = Statistics::default());
+                row_groups.iter_mut().for_each(|group| group.chunk_mut(leaf.number).statistics = Stored::default());
             } else {
                 row_groups.iter_mut().for_each(|group: &mut RowGroup| group.chunk_mut(leaf.number).statistics.adapt(leaf.ty, leaf.conversion, &mut footer));
             }
@@ -465,19 +432,10 @@ impl Metadata {
         all().map(|range| range.start).min().unwrap_or(0)..all().map(|range| range.end).max().unwrap_or(0)
     }
 
-    /// Like [`RowGroup::can_match`], for a column with text.
-    pub fn can_match_text(&self, group: &RowGroup, condition: &TextCondition, leaf: usize) -> bool {
-        self.texts(group, leaf).is_some_and(|[min, max]| condition.can_hold(min, max))
-    }
-
-    /// The same for the only texts that can pass.
-    pub fn can_match_text_key(&self, group: &RowGroup, condition: &TextKeyCondition, leaf: usize) -> bool {
-        self.texts(group, leaf).is_some_and(|[min, max]| condition.can_hold(min, max))
-    }
-
-    /// Bounds for the values of a column with text, as far as they are known. `None` if there are only nulls.
-    pub fn texts(&self, group: &RowGroup, leaf: usize) -> Option<[Option<&[u8]>; 2]> {
-        group.chunks[leaf].statistics.texts(group.rows, &self.footer)
+    /// What's known about a column with values in a row group, if the table has this type for it.
+    #[inline(always)]
+    pub fn statistics(&self, group: &RowGroup, leaf: usize, ty: Type) -> Statistics<'_> {
+        group.chunks[leaf].statistics.of(ty, &self.footer)
     }
 }
 
@@ -936,7 +894,7 @@ fn element_at(elements: &[SchemaElement], at: usize) -> &SchemaElement {
 
 impl Chunk {
     fn parse(r: &mut Reader) -> Self {
-        let mut chunk = Chunk { ty: 0, codec: 0, range: 0..0, uncompressed_len: 0, statistics: Statistics::default(), filter: None, index: None };
+        let mut chunk = Chunk { ty: 0, codec: 0, range: 0..0, uncompressed_len: 0, statistics: Stored::default(), filter: None, index: None };
         let (mut places, mut bounds) = ([0; 2], [0; 2]);
         let mut field = Field::default();
         while r.next(&mut field) {
@@ -953,7 +911,7 @@ impl Chunk {
 
     fn parse_metadata(r: &mut Reader) -> Self {
         let (mut ty, mut codec, mut uncompressed_len, mut len, mut data, mut dictionary) = (0, 0, 0, 0, 0, 0);
-        let (mut statistics, mut filter, mut filter_len) = (Statistics::default(), 0, 0);
+        let (mut statistics, mut filter, mut filter_len) = (Stored::default(), 0, 0);
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -963,7 +921,7 @@ impl Chunk {
                 7 => len = r.large_size(),
                 9 => data = r.large_size(),
                 11 => dictionary = r.zigzag(),
-                12 => statistics = Statistics::parse(r, ty),
+                12 => statistics = Stored::parse(r, ty),
                 14 => filter = r.zigzag(),
                 15 => filter_len = r.zigzag(),
                 _ => r.skip(field.kind),
@@ -999,42 +957,6 @@ impl RowGroup {
 impl RowGroup {
     fn chunk_mut(&mut self, leaf: usize) -> &mut Chunk {
         self.chunks.get_mut(leaf).unwrap_or_else(|| broken("a row group doesn't have all columns"))
-    }
-
-    /// Whether the condition can be true for any row, where `leaf` is its column. It never is for nulls.
-    pub fn can_match(&self, condition: &Condition, leaf: usize) -> bool {
-        self.chunks[leaf].statistics.can_match(self.rows, condition)
-    }
-
-    /// The same for the keys of another table.
-    pub fn can_match_key(&self, condition: &KeyCondition, leaf: usize) -> bool {
-        self.chunks[leaf].statistics.can_match_key(self.rows, condition)
-    }
-
-    /// Bounds for the values of a column, or `None` if there are only nulls.
-    pub fn values(&self, leaf: usize, ty: Type) -> Option<(i64, i64)> {
-        self.chunks[leaf].statistics.values(self.rows, ty)
-    }
-
-    /// No value of a column is smaller or larger than these, if they are known. Only for numbers that aren't floats.
-    pub fn bounds(&self, leaf: usize) -> Option<(i64, i64)> {
-        let Statistics { min, max, .. } = self.chunks[leaf].statistics;
-        min.zip(max)
-    }
-
-    /// The same if there really are such values. The format allows others as well, if it's shorter to write them.
-    pub fn extremes(&self, leaf: usize) -> Option<(i64, i64)> {
-        self.bounds(leaf).filter(|_| self.chunks[leaf].statistics.are_exact)
-    }
-
-    /// How many nulls a column has, if that's known.
-    pub fn nulls(&self, leaf: usize) -> Option<usize> {
-        self.chunks[leaf].statistics.nulls
-    }
-
-    /// Whether a column can have nulls, if it's declared as optional.
-    pub fn can_have_nulls(&self, leaf: usize) -> bool {
-        self.chunks[leaf].statistics.nulls != Some(0)
     }
 
     /// Where the pages of a column are in the file.
@@ -1079,7 +1001,7 @@ impl RowGroup {
             let number = |start: u32, len: u32| bound(Some(&bytes[start as usize..][..len as usize]), self.chunks[leaf].ty);
             // Pages without values say so, and only their bounds are empty for no reason.
             let nulls = if are_empty[page] { Some(*rows) } else { nulls.get(page).map(|nulls| *nulls as usize).filter(|nulls| nulls < rows) };
-            let mut of_page = Statistics { min: number(min, min_len), max: number(max, max_len), nulls, are_exact: false, min_text: Some((min, min_len)), max_text: Some((max, max_len)) };
+            let mut of_page = Stored { min: number(min, min_len), max: number(max, max_len), nulls, are_exact: false, min_text: Some((min, min_len)), max_text: Some((max, max_len)) };
             of_page.adapt(ty, conversion, &mut texts);
             (*rows, of_page)
         });
@@ -1093,7 +1015,7 @@ impl RowGroup {
     }
 
     /// The pages of a column, given what was read of it.
-    pub fn pages<'a>(&self, leaf: usize, levels: HasLevels, pieces: impl IntoIterator<Item = Piece<'a>>, counted: &mut Counted, memory: &ReadMemory) -> Result<Vec<Page<'a>>> {
+    pub fn pages<'a>(&self, leaf: usize, levels: HasLevels, pieces: impl IntoIterator<Item = PartOfColumn<'a>>, counted: &mut Counted, memory: &ReadMemory) -> Result<Vec<Page<'a>>> {
         let codec = match self.chunks[leaf].codec {
             0 => None,
             1 => Some(Codec::Snappy),
@@ -1114,8 +1036,8 @@ impl RowGroup {
         let mut rows = 0;
         for piece in pieces {
             let (data, starts) = match piece {
-                Piece::Pages { data, starts } => (data, starts),
-                Piece::Missing { rows: missing } => {
+                PartOfColumn::Pages { data, starts } => (data, starts),
+                PartOfColumn::Missing { rows: missing } => {
                     rows += missing;
                     add(Page::missing(missing), &mut pages);
                     continue;
@@ -1143,7 +1065,7 @@ impl RowGroup {
 const OTHER_ROWS: &str = "the index says that its pages have other rows";
 
 /// A part of a column.
-pub enum Piece<'a> {
+pub enum PartOfColumn<'a> {
     /// Whole pages. If they were found with an index, it says which row comes first in each of them, and after the last one.
     Pages { data: &'a [u8], starts: Option<&'a [usize]> },
     /// So many rows weren't read, because nobody needs them.
@@ -1386,7 +1308,7 @@ mod tests {
         // The largest value, which is 1, and the smallest one, -2, in the older or newer fields.
         let bounds = |first_field: u8, ty, [max, min]: [[u8; 4]; 2]| {
             let bytes = [&[first_field << 4 | 8, 4][..], &max, &[0x18, 4], &min, &[0]].concat();
-            let Statistics { min, max, .. } = Statistics::parse(&mut Reader::new(&bytes), ty);
+            let Stored { min, max, .. } = Stored::parse(&mut Reader::new(&bytes), ty);
             (min, max)
         };
         let (integers, decimals) = ([1i32, -2].map(i32::to_le_bytes), [1i32, -2].map(i32::to_be_bytes));
@@ -1412,7 +1334,7 @@ mod tests {
     #[test]
     fn bounds_of_unsigned_integers() {
         let converted = |conversion, min, max| {
-            let mut statistics = Statistics { min, max, ..Default::default() };
+            let mut statistics = Stored { min, max, ..Default::default() };
             statistics.convert(conversion);
             (statistics.min, statistics.max)
         };

@@ -58,7 +58,7 @@ trait Opener {
 trait Table {
     fn schema(&self) -> &Schema;                     // names, types, and what's known about the values
     fn pieces(&self) -> &[Piece];                    // such as row groups, with their rows. Can be empty
-    fn statistics(&self, column: usize, ...) -> ...; // of a column in each piece, see below
+    fn statistics(&self, piece: usize, column: usize) -> Statistics<'_>;   // smallest, largest, nulls
     fn scan(&self, wanted: Wanted, with: &Services) -> Result<Scan>;
 }
 trait Reader {
@@ -69,7 +69,8 @@ trait Reader {
 
 - **`statistics` is enough for a lot:** which pieces no row can pass in, which ones have the best rows, answers from footers, samples and estimates. All of that is in the engine once, and not in each format. Finer things stay with the format, such as pages, Bloom filters and dictionaries.
 - **`Statistics` says how much it's worth:** whether the smallest and largest value are exact or only limits, whether a text was cut off, whether there can be a `NaN`, and how many nulls there are. Skipping only needs limits, but answers need exact values.
-- **Its shape is measured first.** One call for each piece and column may be too slow with 100,000 row groups, so it's probably all pieces of a column at once.
+- **There's one call for each piece and column.** Asking for many pieces of a column at once was at most a sixth faster, and planning a scan over 10,000 row groups with three conditions only takes 0.2 ms longer than without the interface (measured on 2026-12-30, with 1,000 to 100,000 row groups).
+- **What's known about whole columns** is a part of `schema`. `Facts::of_pieces` puts it together from the statistics, so that a format can't forget nulls that nobody has counted, or a `NaN`. Parquet has a faster way for its own footers, and a test compares the two.
 - **`Reader`** is what the designs for PostgreSQL and Vortex call `TableScan`.
 - **Estimates have a type of their own:** about how many rows, different values and nulls there are, and about what the smallest and largest value is. PostgreSQL only has these. If they came through `statistics`, somebody could leave out rows because of them by mistake. With another type, that can't even be compiled. For files, they're calculated from `statistics` by default.
 - **`Wanted`** has the columns, the pieces, and conditions, limits and orders. For files, these are only hints, because the engine checks every row again.
@@ -193,8 +194,8 @@ Each commit can be merged on its own. After those that touch what runs for each 
    2. `FileFormat` in `find.rs` and `growing.rs`. Making a table stays in `runtime` until `Table` is a trait as well.
    3. Names and options come from the formats, so the parser doesn't know any.
 3. **Parquet behind the interface,** then CSV and JSON, for reading:
-   1. `filename`, folders and the numbers of rows come from the engine, and not from each format.
-   2. `statistics`, and skipping in the engine.
+   1. `statistics`, and skipping in the engine (`runtime/src/skipping.rs`).
+   2. `filename`, folders and the numbers of rows come from the engine, and not from each format. Skipping by them is in the same place by then.
    3. [Dictionaries](#dictionaries), before anything moves, because **that's the largest risk for speed.** Each step is measured and merged on its own:
       - Split `parquet/text.rs` into reading and calculating, still within Parquet.
       - Add the three kinds of columns to the engine. Parquet passes on codes, and everything else values.

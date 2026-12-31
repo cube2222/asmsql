@@ -16,8 +16,8 @@ use crate::{
 use extension::{ColumnType, Comparison, Condition, Hints, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, calendar, from_float_order};
 use std::sync::Arc;
 
-/// With more keys than this, the server would need more time for them than it takes to send the rows. Their smallest and largest one still count.
-const MOST_KEYS: usize = 10_000;
+/// With more keys than this, the server needs more time for them than it takes to send the rows of a range. Their smallest and largest one still count.
+pub(crate) const MOST_KEYS: usize = 50_000;
 
 /// The first and the last date and timestamp of PostgreSQL, in days and microseconds since 1970. Our own last timestamp comes before the one there.
 const DATES: [i64; 2] = [-2_440_588, 2_145_042_905];
@@ -66,7 +66,10 @@ impl Filter {
                 }
             }
         }
-        for condition in hints.conditions.iter().filter(|condition| !has_keys.contains(&condition.column)) {
+        let same = |a: &Condition, b: &Condition| (a.column, a.op, a.constant) == (b.column, b.op, b.constant);
+        // What's known about a whole table and about its rows that are left is often the same.
+        let different = hints.conditions.iter().enumerate().filter(|(number, condition)| !hints.conditions[..*number].iter().any(|other| same(other, condition)));
+        for condition in different.map(|(_, condition)| condition).filter(|condition| !has_keys.contains(&condition.column)) {
             // That's how the engine says that nothing matches, whatever the column is.
             if (condition.op, condition.constant) == (Comparison::Lt, i64::MIN) {
                 filter.is_never = true;
@@ -90,6 +93,11 @@ impl Filter {
 
     pub fn is_empty(&self) -> bool {
         self.conditions.is_empty() && !self.is_never
+    }
+
+    /// How many bytes its constants take.
+    pub fn memory(&self) -> usize {
+        self.constants.iter().map(|constant| constant.value.len()).sum()
     }
 
     /// For a `WHERE`.

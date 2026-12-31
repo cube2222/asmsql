@@ -3,13 +3,13 @@
 use crate::{
     Error,
     catalog::{Relation, RelationKind},
-    conditions::{Filter, only},
+    conditions::{Filter, MOST_KEYS, only},
     read::PartReader,
     rows::SIZE,
-    scan::{Part as Rows, Plan, Scan, Snapshot},
+    scan::{MOST_BY_INDEX, Part as Rows, Plan, Scan, Snapshot},
     types::{Reading as ReadingColumn, readable, schema},
 };
-use extension::{Comparison, Counted, Estimate, Fetch, Hints, Memory, NeededFiles, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Thread, Zone};
+use extension::{Comparison, Counted, Estimate, FEW_KEYS, Fetch, Hints, Memory, NeededFiles, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Taken, Thread, Zone};
 use futures_util::{StreamExt, stream};
 use std::{collections::BTreeSet, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use tokio::sync::Notify;
@@ -29,6 +29,24 @@ const FEW_ROWS: f64 = 0.002;
 /// How many keys an index gets at a time. With 10,000 at once, the server goes through the whole table instead, and that takes far longer than ten times as long as this.
 const KEYS_AT_ONCE: usize = 1000;
 
+/// Without an index, all keys are a part of each query for a range of pages. In a smaller table, these ranges are smaller, so it can have one key for so many pages.
+const PAGES_FOR_KEY: usize = 2;
+
+/// With an index, a key takes about half as long as reading a page. So with more than this for each of them, the server had better read everything. Whether an index is really worth it is only decided once
+/// the keys are there.
+const KEYS_FOR_PAGE: usize = 2;
+const MOST_BY_KEYS: usize = 1_000_000;
+
+/// From this correlation on, similar values are next to each other in the table. Then the server reads far fewer pages for them, and an index is worth it for a larger part of the rows.
+const IN_ORDER: f64 = 0.9;
+const MOST_IN_ORDER: f64 = 0.15;
+
+/// If the server expects a larger part of the rows than this, it's not worth counting them.
+const FAR_TOO_MANY: f64 = 1.0;
+
+/// If more than this part of the keys in the table is needed, a list of them hardly leaves anything out.
+const MOST_OF_KEYS: f64 = 0.5;
+
 /// How many bytes can wait for our threads. The server and the network are slower than these, so there's rarely more than a few buffers.
 const AHEAD: usize = 64 << 20;
 
@@ -40,7 +58,7 @@ pub struct RemoteTable {
     columns: Vec<(usize, ReadingColumn)>,
     schema: Schema,
     /// The best way for some conditions, if the server was asked about that or if it's clear.
-    known: Mutex<Vec<(Filter, Way)>>,
+    known: Mutex<Vec<(Filter, usize, Way)>>,
 }
 
 /// How a table is read.
@@ -85,9 +103,24 @@ impl RemoteTable {
         }
     }
 
-    /// What the server can use of the hints.
+    /// How many different values a column has, by the statistics.
+    fn different(&self, column: usize) -> Option<f64> {
+        let known = self.relation.columns[self.columns[column].0].estimates.as_ref()?.different;
+        if known < 0.0 { Some(-known * self.relation.estimated_rows?) } else { Some(known).filter(|known| *known > 0.0) }
+    }
+
+    /// Whether a list of so many keys is worth it as a condition for each range.
+    fn is_worth_it(&self, column: usize, keys: usize) -> bool {
+        let of_pages = self.relation.pages.map_or(0, |pages| pages.all as usize / PAGES_FOR_KEY);
+        keys <= KEYS_AT_ONCE || keys <= of_pages.clamp(FEW_KEYS, MOST_KEYS) && self.different(column).is_none_or(|different| keys as f64 <= different * MOST_OF_KEYS)
+    }
+
+    /// What the server can use of the hints, in a single query or in one for each range. For long lists of keys, that's only the smallest and largest one.
     fn filter(&self, hints: &Hints) -> Filter {
-        Filter::new(hints, self.snapshot.is_utf8(), |number| {
+        let mut hints = hints.clone();
+        hints.key_conditions.retain(|condition| self.is_worth_it(condition.column, condition.numbers.len()));
+        hints.text_key_conditions.retain(|condition| self.is_worth_it(condition.column, condition.texts.len()));
+        Filter::new(&hints, self.snapshot.is_utf8(), |number| {
             let (number, reading) = &self.columns[number];
             (&self.relation.columns[*number], reading)
         })
@@ -110,45 +143,77 @@ impl RemoteTable {
         let lists_of_texts = hints.text_key_conditions.iter().map(|condition| (condition.column, condition.texts.len()));
         let mut keys = numbers.chain(texts).chain(lists).chain(lists_of_texts).filter(|(_, count)| *count <= KEYS_AT_ONCE);
         let Some(rows) = self.relation.estimated_rows.filter(|rows| *rows > 0.0) else { return false };
-        keys.any(|(column, count)| {
-            let column = self.columns[column].0;
+        keys.any(|(place, count)| {
+            let column = self.columns[place].0;
             let of_key = self.relation.indexes.iter().filter(|index| index.method == "btree" && !index.is_partial && index.columns.first() == Some(&Some(column))).map(|index| {
                 if index.is_unique && index.columns.len() == 1 {
                     return 1.0 / rows;
                 }
                 // Without statistics, any of them could be common.
                 self.relation.columns[column].estimates.as_ref().filter(|known| known.different != 0.0).map_or(1.0, |known| {
-                    let different = if known.different < 0.0 { -known.different * rows } else { known.different };
-                    known.most_common.max(1.0 / different)
+                    known.most_common.max(1.0 / self.different(place).unwrap_or(1.0))
                 })
             });
             of_key.fold(1.0, f64::min) * count as f64 <= FEW_ROWS
         })
     }
 
-    /// If there are many keys for an index: the filters that together are the one for these hints, each with some of the keys.
-    fn parts(&self, hints: &Hints) -> Vec<Filter> {
-        let has_index = |column: usize| self.relation.indexes.iter().any(|index| index.method == "btree" && index.columns.first() == Some(&Some(self.columns[column].0)));
-        let mut parts = vec![];
-        if let Some(number) = hints.key_conditions.iter().position(|condition| condition.numbers.len() > KEYS_AT_ONCE && has_index(condition.column)) {
-            for some in hints.key_conditions[number].numbers.chunks(KEYS_AT_ONCE) {
-                let mut hints = hints.clone();
-                hints.key_conditions[number].numbers = some.into();
-                parts.push(self.filter(&hints));
-            }
-        } else if let Some(number) = hints.text_key_conditions.iter().position(|condition| condition.texts.len() > KEYS_AT_ONCE && has_index(condition.column)) {
-            for some in hints.text_key_conditions[number].texts.chunks(KEYS_AT_ONCE) {
-                let mut hints = hints.clone();
-                hints.text_key_conditions[number].texts = some.into();
-                parts.push(self.filter(&hints));
-            }
-        }
-        parts.retain(|part| !part.is_never);
-        parts
+    /// The longest list of keys for which there's an index, if it's too long for a single query.
+    fn many_keys(&self, hints: &Hints) -> Option<ManyKeys> {
+        let numbers = hints.key_conditions.iter().enumerate().map(|(place, condition)| ManyKeys { column: condition.column, place, are_texts: false, count: condition.numbers.len() });
+        let texts = hints.text_key_conditions.iter().enumerate().map(|(place, condition)| ManyKeys { column: condition.column, place, are_texts: true, count: condition.texts.len() });
+        let has_index = |column: usize| self.relation.indexes.iter().any(|index| index.method == "btree" && !index.is_partial && index.columns.first() == Some(&Some(self.columns[column].0)));
+        numbers.chain(texts).filter(|keys| keys.count > KEYS_AT_ONCE && has_index(keys.column)).max_by_key(|keys| keys.count)
     }
 
-    fn known_way(&self, filter: &Filter) -> Option<Way> {
-        self.known.lock().unwrap().iter().find(|(known, _)| known == filter).map(|(_, way)| *way)
+    /// The same hints with only some of these keys, by their places.
+    fn with_keys(&self, hints: &Hints, keys: &ManyKeys, places: impl Iterator<Item = usize>) -> Filter {
+        let mut hints = hints.clone();
+        if keys.are_texts {
+            let all = &mut hints.text_key_conditions[keys.place].texts;
+            *all = places.map(|place| all[place].clone()).collect();
+        } else {
+            let all = &mut hints.key_conditions[keys.place].numbers;
+            *all = places.map(|place| all[place]).collect();
+        }
+        self.filter(&hints)
+    }
+
+    /// Filters that together are the one for these hints, each with as many of the keys as an index can take.
+    fn parts(&self, hints: &Hints, keys: &ManyKeys) -> Vec<Filter> {
+        let starts = (0..keys.count).step_by(KEYS_AT_ONCE);
+        starts.map(|start| self.with_keys(hints, keys, start..keys.count.min(start + KEYS_AT_ONCE))).filter(|part| !part.is_never).collect()
+    }
+
+    /// Whether an index is best for that many keys, some at a time. `None` if the server can't be asked right now.
+    async fn is_for_parts(&self, hints: &Hints, keys: &ManyKeys) -> crate::Result<Option<bool>> {
+        // Other conditions make no difference for what the index has to find.
+        let only_keys = match keys.are_texts {
+            true => Hints { text_key_conditions: vec![hints.text_key_conditions[keys.place].clone()], ..Hints::default() },
+            false => Hints { key_conditions: vec![hints.key_conditions[keys.place].clone()], ..Hints::default() },
+        };
+        // From everywhere, so that they're like all the others.
+        let step = keys.count.div_ceil(KEYS_AT_ONCE);
+        let sample = self.with_keys(&only_keys, &ManyKeys { place: 0, ..*keys }, (0..keys.count).step_by(step));
+        let plan = Plan::new(&self.relation, &self.columns, sample, None);
+        let Some(expected) = self.snapshot.explain(&[&plan]).await?.first().copied() else { return Ok(None) };
+        let known = self.relation.columns[self.columns[keys.column].0].estimates.as_ref();
+        let most = if known.and_then(|known| known.order).is_some_and(|order| order.abs() > IN_ORDER) { MOST_IN_ORDER } else { MOST_BY_INDEX };
+        let part = |found: f64| self.relation.estimated_rows.map_or(0.0, |rows| found * step as f64 / rows);
+        if !expected.uses_index || part(expected.found) <= most {
+            return Ok(Some(expected.uses_index));
+        }
+        // The server is often wrong about how many different values there are, above all if similar ones are next to each other. Then it expects several times as many rows. With an index, counting them
+        // takes a few milliseconds, and reading everything would take far longer.
+        if part(expected.found) > FAR_TOO_MANY {
+            return Ok(Some(false));
+        }
+        Ok(self.snapshot.count(&plan).await?.map(|count| part(count as f64) <= most))
+    }
+
+    fn known_way(&self, filter: &Filter, hints: &Hints) -> Option<Way> {
+        let keys = count_keys(hints);
+        self.known.lock().unwrap().iter().find(|(known, count, _)| *count == keys && known == filter).map(|(.., way)| *way)
     }
 
     /// With the name of the table, because the engine only knows the one of the query.
@@ -164,28 +229,32 @@ impl Table for RemoteTable {
     }
 
     /// Asks the server whether it would use an index, if that isn't clear.
-    fn prepare<'s>(self: Arc<Self>, hints: &'s Hints, _: &'s dyn Memory) -> Preparing<'s> {
+    fn prepare<'s>(self: Arc<Self>, hints: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
         Box::pin(async move {
             let filter = self.filter(hints);
             let plan = Plan::new(&self.relation, &self.columns, filter.clone(), None);
             // Small tables and views are a single query anyway.
-            if filter.is_empty() || filter.is_never || !plan.has_ranges() || !self.has_index_for(hints) || self.known_way(&filter).is_some() {
+            if filter.is_empty() || filter.is_never || !plan.has_ranges() || !self.has_index_for(hints) || self.known_way(&filter, hints).is_some() {
                 return Ok(());
             }
-            let parts = self.parts(hints);
+            let failed = |error| self.error(error);
             let way = if self.has_few_rows(hints) {
                 Way::Index
+            } else if let Some(keys) = self.many_keys(hints) {
+                match self.is_for_parts(hints, &keys).await.map_err(failed)? {
+                    Some(true) => {
+                        // All of them are made before the first one is sent.
+                        Taken::new(self.parts(hints, &keys).iter().map(Filter::memory).sum(), memory)?.keep();
+                        Way::Parts
+                    }
+                    Some(false) => Way::Pages,
+                    None => return Ok(()),
+                }
             } else {
-                // One of the parts says enough about the others.
-                let (plan, of_parts) = match parts.first() {
-                    Some(part) if parts.len() > 1 => (Plan::new(&self.relation, &self.columns, part.clone(), None), Way::Parts),
-                    _ => (plan, Way::Index),
-                };
-                let expected = self.snapshot.explain(&[&plan]).await.map_err(|error| self.error(error))?;
-                let Some(expected) = expected.first() else { return Ok(()) };
-                if expected.is_for_index(&self.relation, if of_parts == Way::Parts { parts.len() } else { 1 }) { of_parts } else { Way::Pages }
+                let Some(expected) = self.snapshot.explain(&[&plan]).await.map_err(failed)?.first().copied() else { return Ok(()) };
+                if expected.is_for_index(&self.relation) { Way::Index } else { Way::Pages }
             };
-            self.known.lock().unwrap().push((filter, way));
+            self.known.lock().unwrap().push((filter, count_keys(hints), way));
             Ok(())
         })
     }
@@ -207,13 +276,13 @@ impl Table for RemoteTable {
         } else {
             let mut plan = Plan::new(&self.relation, &columns, self.filter(hints), hints.enough);
             plan.can_end_early = hints.can_end_early;
-            let how = match self.known_way(&plan.filter) {
+            let how = match self.known_way(&plan.filter, hints) {
                 Some(Way::Index) => {
                     plan.use_index();
                     ""
                 }
                 Some(Way::Parts) => {
-                    plan.use_index_for_parts(self.parts(hints));
+                    plan.use_index_for_parts(self.many_keys(hints).map_or(vec![], |keys| self.parts(hints, &keys)));
                     ", some keys at a time"
                 }
                 _ if plan.has_ranges() => ", some pages at a time",
@@ -255,9 +324,31 @@ impl Table for RemoteTable {
         true
     }
 
+    /// The more pages it has, the more keys are faster than reading all of them.
+    fn most_keys(&self) -> usize {
+        let Some(pages) = self.relation.pages else { return FEW_KEYS };
+        let has_index = self.relation.indexes.iter().any(|index| index.method == "btree" && !index.is_partial);
+        let (keys, most) = if has_index { (pages.all as usize * KEYS_FOR_PAGE, MOST_BY_KEYS) } else { (pages.all as usize / PAGES_FOR_KEY, MOST_KEYS) };
+        keys.clamp(FEW_KEYS, most)
+    }
+
     fn is_for_one_thread(&self, _: &[bool]) -> bool {
         self.relation.pages.is_some_and(|pages| pages.all <= FEW_PAGES)
     }
+}
+
+/// A list of keys in some hints.
+struct ManyKeys {
+    column: usize,
+    /// Where it is among those with numbers or with texts.
+    place: usize,
+    are_texts: bool,
+    count: usize,
+}
+
+/// Filters without their lists can look the same although they aren't.
+fn count_keys(hints: &Hints) -> usize {
+    hints.key_conditions.iter().map(|condition| condition.numbers.len()).chain(hints.text_key_conditions.iter().map(|condition| condition.texts.len())).sum()
 }
 
 /// Some rows on their way to a thread.

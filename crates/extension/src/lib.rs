@@ -43,7 +43,7 @@ pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Pr
 pub use source::{Source, SourceKind, SourceNames};
 pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, Storage};
-pub use table::{MOST_PLACES, Other, Pieces, Preparing, Sample, Table};
+pub use table::{FEW_KEYS, MOST_PLACES, Other, Pieces, Preparing, Sample, Table};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
 pub use wanted::{Hints, ListPart, ListQuestion, ListValue, Needs, Wanted, WantedColumn};
 pub use zones::{CYCLE, Zone};

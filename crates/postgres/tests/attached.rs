@@ -438,6 +438,17 @@ fn asks_for_little() {
     let (rows, sql) = asked("SELECT count(*), count(DISTINCT t.id) FROM generate_series(1, 5000) AS k(id) JOIN pg.t AS t ON t.id = 2 * k.id");
     assert_eq!(rows, [[Some("5000".to_string()), Some("5000".to_string())]]);
     assert!(sql.len() == 6 && sql[0].starts_with("EXPLAIN") && sql.iter().all(|sql| sql.contains("\"id\" = ANY ($1)") && !sql.contains("ctid")), "{sql:?}");
+    // The more pages a table has, the more keys it wants to know. An index is only worth it for 15% of the rows if those with similar keys are next to each other. Otherwise, the keys are a condition for each
+    // range of pages, or only the smallest and largest one if there are too many for a table of this size.
+    data.ask("CREATE TABLE wide WITH (fillfactor = 10) AS SELECT n AS id, n * 7919 % 100003 AS mixed, repeat('x', 100) AS filler FROM generate_series(1, 100000) AS s(n); CREATE INDEX ON wide (id); CREATE INDEX ON wide (mixed); ANALYZE wide");
+    for (column, keys, has_ranges, condition) in [("id", 15_000, false, "\"id\" = ANY ($1)"), ("mixed", 10_000, true, "\"mixed\" = ANY ($1)"), ("mixed", 15_000, true, "\"mixed\" >= $1")] {
+        let (rows, sql) = asked(&format!("SELECT count(*), min(length(w.filler)) FROM generate_series(1, {keys}) AS k(id) JOIN pg.wide AS w ON w.{column} = 3 * k.id"));
+        assert_eq!(rows, [[Some(keys.to_string()), Some("100".to_string())]]);
+        // If the server's estimate is too large, it first counts the rows for some of the keys.
+        let sql: Vec<String> = sql.into_iter().filter(|sql| !sql.starts_with("SELECT count(*) FROM (SELECT")).collect();
+        assert!(sql[0].starts_with("EXPLAIN") && sql[1..].iter().all(|sql| sql.contains(condition) && sql.contains("ctid") == has_ranges), "{sql:?}");
+        assert!(has_ranges || sql.len() == 1 + keys / 1000, "{sql:?}");
+    }
     // An index would find 10% of the rows here, of which other conditions leave few. Going through all pages with several connections is faster.
     let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a < 100 AND b = 3");
     assert_eq!(rows.len(), 1);

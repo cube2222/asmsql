@@ -213,6 +213,10 @@ impl FileTable {
         self.contents.has_large_decimals()
     }
 
+    pub fn most_keys(&self) -> usize {
+        self.contents.most_keys()
+    }
+
     /// What one of its columns is called, and the file that says so.
     pub fn name_of(&self, column: usize) -> (String, &str) {
         (self.known_schema().stored_names().swap_remove(column), &self.first)

@@ -129,11 +129,13 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 | | What we do |
 |---|---|
-| There's an index, and at most 5% of the rows are expected | 1,000 keys for each query, on all connections (done) |
-| At most 10,000 keys, and at most a quarter of the rows | Ranges of pages, with the keys as a condition (done, without looking at the part of the rows) |
+| There's an index, and at most 5% of the rows are expected, or 15% if similar keys are next to each other | 1,000 keys for each query, on all connections (done) |
+| At most half as many keys as pages, between 10,000 and 50,000, and at most half of the different values | Ranges of pages, with the keys as a condition (done) |
 | Everything else | Ranges of pages, and our own lookup |
 
-- **If the rows of a key are next to each other,** an index is worth it for up to a quarter of the rows. `pg_stats.correlation` says how much that's the case, as an estimate.
+- **`pg_stats.correlation`** says whether similar keys are next to each other.
+- **If the server expects too many rows, we count them** for 1,000 of the keys, from everywhere in the list. Its estimates are often several times too large.
+- **How many keys the engine lists** is up to the table (`Table::most_keys`): two for each page if there's an index, up to a million, and otherwise as many as a condition can have. Making the list takes about as long as sorting it.
 - **It corrects itself.** After the first groups of keys, we know how long a row takes and how many there are for each key. If it's slower than expected, the rest is read in ranges, without the keys that are done already.
 - **These limits come from a table in memory.** On a slow disk, random rows are more expensive. PostgreSQL's own costs (`random_page_cost`) say something about that, so a server that sets it high gets a lower limit.
 
@@ -264,7 +266,8 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Left: the planner.
 5. **Keys from joins.**
    - Done: 1,000 at a time over an index, or as a condition for each range.
-   - Left: more than 10,000. The engine doesn't list them, because of `FEW_KEYS` in `runtime/src/joins/table.rs`. For PostgreSQL, 100,000 would be [worth it](../research/20261230-postgresql.md#whole-queries-of-ours). Correcting itself is also left.
+   - Done: [more than 10,000 of them](../research/20261230-postgresql.md#many-keys), depending on how large the table is.
+   - Left: correcting itself while it runs.
 6. **Replicas, PgBouncer and `postgres_query`.** Cancelling is done.
 7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 

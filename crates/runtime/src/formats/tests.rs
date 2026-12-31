@@ -594,6 +594,43 @@ fn parts_that_bring_their_data_along() {
     }
 }
 
+/// One that wants to know so many keys of a join, and writes down how many it got.
+struct Curious {
+    of: Arc<FromServer>,
+    most: usize,
+    got: Arc<Mutex<Vec<Option<usize>>>>,
+}
+
+impl Table for Curious {
+    fn schema(&self) -> Schema {
+        self.of.schema()
+    }
+
+    fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        self.got.lock().unwrap().push(with.wanted.hints.key_conditions.first().map(|condition| condition.numbers.len()));
+        self.of.clone().read(needed, with)
+    }
+
+    fn most_keys(&self) -> usize {
+        self.most
+    }
+}
+
+#[test]
+fn as_many_keys_as_a_table_wants() {
+    const USUAL: usize = extension::FEW_KEYS;
+    for (most, keys, expected) in [(USUAL, USUAL, Some(USUAL)), (USUAL, USUAL + 1, None), (50_000, USUAL + 1, Some(USUAL + 1)), (50_000, 50_000, Some(50_000)), (50_000, 50_001, None), (5, 10, None)] {
+        let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+        let got = Arc::<Mutex<Vec<Option<usize>>>>::default();
+        engine.add_from("t", Arc::new(Curious { of: Arc::new(FromServer { parts: 50, ..FromServer::default() }), most, got: got.clone() }));
+        let sql = format!("SELECT count(*), count(DISTINCT t.a) FROM t JOIN (SELECT 2 * i AS k FROM generate_series(1, {keys}) AS s(i)) AS u ON t.a = u.k");
+        let result = engine.query(&sql).unwrap();
+        let row: Vec<String> = result.rows.iter().next().unwrap().map(|value| value.unwrap().to_string()).collect();
+        assert_eq!(row, [keys.to_string(), keys.to_string()]);
+        assert_eq!(*got.lock().unwrap(), [expected], "{keys} keys, and it wants {most}");
+    }
+}
+
 /// A `LIMIT` doesn't wait for parts that nobody needs, and neither does somebody who cancels the query, or an error.
 #[test]
 fn slow_parts() {

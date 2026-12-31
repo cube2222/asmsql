@@ -119,7 +119,7 @@ TPC-H at scale factor 1 on the same machine, over a socket, with an index for ea
 | `LIMIT 10` | 9 | 1 | 1 |
 | `count(*)` | 107 | 73 | 140 |
 
-- **Keys from a join are where we gain most,** because DuckDB doesn't pass them on. Beyond 10,000 rows, our joins don't list the keys anymore, so only the smallest and largest one count.
+- **Keys from a join are where we gain most,** because DuckDB doesn't pass them on. With more than 10,000, only the smallest and largest one counted in this table. [Now it's more](#many-keys).
 - **If most of a table is read, the number of connections decides.** DuckDB had 8, and we have at most 4. With the same number, in ms:
 
   | | Ours: 4 | DuckDB: 4 threads | Ours: 8 | DuckDB: 8 threads |
@@ -155,7 +155,7 @@ TPC-H at scale factor 1 on the same machine, over a socket, with an index for ea
 |---|---|---|---|---|---|
 | ms | 13 | 16 | 27 | 50 | 113 |
 
-So up to about 100,000 keys are worth it as a condition, if few rows match. And with an index, in groups and one after the other:
+That's only the server. In whole queries, sending them again for each range costs as much on top, so [about 50,000](#many-keys) are worth it. And with an index, in groups and one after the other:
 
 | Keys in each query | 100 | 300 | 1,000 | 3,000 | 10,000 |
 |---|---|---|---|---|---|
@@ -163,6 +163,21 @@ So up to about 100,000 keys are worth it as a condition, if few rows match. And 
 | 50,000 keys | 282 | 264 | 265 | 255 | 1,637 |
 
 With 10,000 at once, PostgreSQL goes through the whole table.
+
+<a id="many-keys"></a>
+**A table of a server wants to know more keys** than the 10,000 that are enough for skipping row groups in files. `lineitem` joined with some of the 1.5M orders from a Parquet file, in ms, alone on 2026-12-31:
+
+| Keys | With an index: before | now | Without one: before | now | DuckDB |
+|---|---|---|---|---|---|
+| 19,952 | 369 | 62 | 358 | 161 | 320 to 327 |
+| 40,033 | 351 | 95 | 355 | 209 | 315 to 319 |
+| 100,022 | 350 | 149 | 353 | 347 | 315 to 321 |
+| 149,704 | 353 | 184 | 353 | 354 | 314 to 329 |
+| 199,905 | 352 | 212 | 356 | 350 | 323 to 330 |
+| 1,000,136 | 352 | 350 | 352 | 350 | 334 to 336 |
+
+- **As a condition for each range of pages,** 100,000 keys took 367 ms, and 150,000 even 497, so there's a limit at 50,000, and at half as many as there are pages.
+- **PostgreSQL's estimates are misleading here.** It thinks that `l_orderkey` has a quarter of its different values, so it expects 16 rows for each key instead of 4. That's typical for columns where the same values are next to each other, because the sample has them several times. So if its estimate is too large for an index, we count the rows for 1,000 of the keys, which takes a few milliseconds.
 
 **An index isn't better just because few rows come back.** For Q6, `l_shipdate` finds 15% of the rows, of which other conditions leave 2%. That took 290 ms on one connection, and 241 with ranges of pages on four (both next to other jobs). So it counts what the index has to find, which is in the plan as well.
 

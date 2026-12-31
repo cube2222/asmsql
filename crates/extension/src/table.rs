@@ -3,6 +3,9 @@
 use crate::{BoxFuture, Hints, Memory, NeededFiles, Piece, ReadWith, Reading, Result, Schema, Statistics, Storage, Type};
 use std::{any::Any, collections::BTreeSet, future::ready, pin::Pin, sync::Arc};
 
+/// How many keys of a join a table wants to know, unless it says [something else](Table::most_keys).
+pub const FEW_KEYS: usize = 10_000;
+
 /// How many [places](crate::ReadBatch::places) for rows a file can have.
 pub const MOST_PLACES: usize = 1 << 40;
 
@@ -43,6 +46,12 @@ pub trait Table: Any + Send + Sync {
     /// Whether it can read decimals of 38 digits as numbers of 128 bits.
     fn has_large_decimals(&self) -> bool {
         false
+    }
+
+    /// If it's joined with a table that has no more rows than this, its [hints](Hints::key_conditions) have a list of all keys there. With more, they only have the smallest and the largest one. Making
+    /// a list takes about as long as sorting it, so a table should only ask for a long one if that saves it much more.
+    fn most_keys(&self) -> usize {
+        FEW_KEYS
     }
 
     /// How many [places](crate::ReadBatch::places) for rows the last file has at most.

@@ -60,7 +60,7 @@ const MOST_GROUPS: f64 = 0.1;
 const ROWS_FOR_JUDGING: f64 = 100_000.0;
 
 /// The largest part of the rows for which an index is used.
-const MOST_BY_INDEX: f64 = 0.05;
+pub(crate) const MOST_BY_INDEX: f64 = 0.05;
 
 /// If no more than this is enough, a single query is faster than several connections.
 const FEW_ROWS: usize = 100_000;
@@ -151,12 +151,12 @@ impl Snapshot {
         self.is_utf8
     }
 
-    /// What the server expects of some plans. For all of them, that's one round trip. If other scans have all connections right now, nobody waits for that, and there's nothing.
+    /// Asks some small questions about plans, whose answers come as text. For all of them, that's one round trip. If other scans have all connections right now, nobody waits for that, and there's nothing.
     ///
     /// Whoever drops this doesn't stop it, because others need the connection.
-    pub async fn explain(self: &Arc<Self>, plans: &[&Plan]) -> Result<Vec<Expected>> {
+    async fn ask(self: &Arc<Self>, plans: &[&Plan], question: impl Fn(String) -> String) -> Result<Vec<Table>> {
         let Some(mut open) = self.idle() else { return Ok(vec![]) };
-        let sql: Vec<String> = plans.iter().map(|plan| format!("EXPLAIN {}", plan.sql(Range::ALL))).collect();
+        let sql: Vec<String> = plans.iter().map(|plan| question(plan.sql(Range::ALL))).collect();
         let parameters: Vec<_> = plans.iter().map(|plan| plan.filter.parameters()).collect();
         let queries: Vec<Query> = sql.iter().zip(&parameters).map(|(sql, parameters)| Query { parameters, ..Query::new(sql).as_text() }).collect();
         // After an error, a transaction can only end, and it's the one that all others need.
@@ -171,11 +171,23 @@ impl Snapshot {
             }
             _ = sender.send(results);
         });
-        let results = answer.await.map_err(|_| Error::Broken("nobody has read its plan for a query".into()))??;
-        results.iter().map(|result| {
+        answer.await.map_err(|_| Error::Broken("nobody has read its answer".into()))?
+    }
+
+    /// What the server expects of some plans, or nothing if it [couldn't be asked](Self::ask).
+    pub async fn explain(self: &Arc<Self>, plans: &[&Plan]) -> Result<Vec<Expected>> {
+        self.ask(plans, |sql| format!("EXPLAIN {sql}")).await?.iter().map(|result| {
             let lines: Vec<String> = result.rows.iter().filter_map(|row| Some(String::from_utf8_lossy(row.first()?.as_ref()?).into_owned())).collect();
             Expected::new(&lines).ok_or(Error::Broken("its plan for a query has another form".into()))
         }).collect()
+    }
+
+    /// How many rows a plan really has, if it could be asked.
+    pub async fn count(self: &Arc<Self>, plan: &Plan) -> Result<Option<u64>> {
+        let results = self.ask(&[plan], |sql| format!("SELECT count(*) FROM ({sql}) AS s")).await?;
+        let Some(result) = results.first() else { return Ok(None) };
+        let count = result.rows.first().and_then(|row| str::from_utf8(row.first()?.as_ref()?).ok()?.parse().ok());
+        count.map(Some).ok_or(Error::Broken("it hasn't counted what it was asked for".into()))
     }
 
     /// How many connections there are.
@@ -231,10 +243,8 @@ impl Expected {
     }
 
     /// Whether a [single query](Plan::use_index) with an index is better than going through all pages. With more rows, both take about as long, and several connections can only share the second way.
-    ///
-    /// It can also be one of `parts` that find about as many rows each.
-    pub fn is_for_index(&self, relation: &Relation, parts: usize) -> bool {
-        self.uses_index && relation.estimated_rows.is_none_or(|all| self.found * parts as f64 <= all * MOST_BY_INDEX)
+    pub fn is_for_index(&self, relation: &Relation) -> bool {
+        self.uses_index && relation.estimated_rows.is_none_or(|all| self.found <= all * MOST_BY_INDEX)
     }
 }
 

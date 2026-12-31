@@ -322,6 +322,16 @@ impl Table {
         }
     }
 
+    /// See [`extension::Table::most_keys`].
+    fn most_keys(&self) -> usize {
+        match self {
+            Table::Files(table) => table.most_keys(),
+            Table::Union(table) => table.most_keys(),
+            Table::Unnest(table) => table.below().most_keys(),
+            _ => extension::FEW_KEYS,
+        }
+    }
+
     /// For tables that [`Part::Sample`] isn't for: one with some of their rows.
     async fn small_enough(&self) -> Result<Option<Table>> {
         Ok(match self {

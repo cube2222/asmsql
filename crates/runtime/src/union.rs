@@ -50,6 +50,11 @@ impl UnionTable {
         self.scans(scan).all(|(table, side)| table.is_for_one_thread(&side.scan))
     }
 
+    /// As many as the one that wants to know the most.
+    pub fn most_keys(&self) -> usize {
+        self.sides.iter().map(|(table, _)| table.most_keys()).max().unwrap_or(0)
+    }
+
     pub fn needed_rows(&self, scan: &Scan) -> usize {
         self.scans(scan).map(|(table, side)| table.needed_rows(&side.scan)).sum()
     }

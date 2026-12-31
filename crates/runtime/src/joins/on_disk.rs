@@ -401,7 +401,7 @@ impl<'a> Blueprint<'a> {
         let chunks = chunks.into_iter().map(|chunks| StoredRows { chunks, without_key: vec![], texts: Texts::new(memory) });
         let texts = texts.into_iter().map(|texts| StoredRows { chunks: vec![], without_key: vec![], texts });
         let OwnLayout { width, texts: of_key, columns, can_be_missing, only_keys } = &self.own;
-        let layout = Layout { width: *width, texts: of_key, columns: columns.clone(), can_be_missing: *can_be_missing, only_keys: *only_keys, orders: &[], best: None, is_sorted: false, keeps_places: keeps_rows };
+        let layout = Layout { width: *width, texts: of_key, columns: columns.clone(), can_be_missing: *can_be_missing, only_keys: *only_keys, orders: &[], best: None, is_sorted: false, keeps_places: keeps_rows, most_keys: 0 };
         let mut table = StoredTable::new(chunks.chain(texts).chain(without_key).collect(), &layout, options, memory, cancel)?;
         if keeps_rows {
             return Ok((table, kept));

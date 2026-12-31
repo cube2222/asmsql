@@ -110,6 +110,7 @@ struct ReadWith<'s> {
 | **`Table::prepare`** | Reads what the table still needs to know for a scan, such as the zones of Vortex. It's asynchronous, and gets all hints. What it reads stays with the table, so it's counted as memory of the statement. The engine waits for it right before each scan, because only then does it know the keys from other tables of a join. So estimates for the order of joins, which are made earlier, don't know the zones yet, unless they were read for another scan |
 | **`Opener::more`** | A table of later files, for a scan that has started with the first of many. Without it, a statement waits until all files are open |
 | **`Table::sample`** and `is_for_one_thread` | Only for tables without pieces: rows from many places, for estimates, and whether it's so small that one thread is enough |
+| **`Table::most_keys`** | With how many keys of a join it gets a list of them. For files, 10,000 are enough to skip row groups. A server can want far more, because it can look them up |
 | **`Table::other_types`** | Which columns have another type in a file, or aren't there. The engine casts them |
 | **`Thread`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
 

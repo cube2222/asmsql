@@ -113,15 +113,13 @@ pub fn size_of_values(rows: usize, ty: ColumnType) -> usize {
     rows.next_multiple_of(ROWS_PER_STEP) * ty.width() + TEXT_SLACK
 }
 
-/// With up to this many rows, others get to know all keys, to find out which row groups they need.
-const FEW_KEYS: usize = 10_000;
+/// How many bytes each key can have on average if they are texts.
+const LONGEST_KEYS: usize = 100;
 
-/// How many bytes they can have together if they are texts.
-const LONGEST_KEYS: usize = 1 << 20;
-
+/// If there are only a few rows, others get to know all keys, to find out what they need.
 fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues> {
     let keys = || building.chunks.iter().flat_map(|(_, chunk)| chunk.keys.chunks_exact(key.width));
-    let are_few = building.rows <= FEW_KEYS;
+    let are_few = building.rows <= key.most_keys;
     if key.texts.contains(&at) {
         // The strings stay for as long as the table.
         let bytes = |key: &[i64]| -> Arc<[u8]> {
@@ -134,7 +132,7 @@ fn key_values(building: &Building, key: &Layout, at: usize) -> Option<KeyValues>
         let (min, max) = (keys().map(bytes).min()?, keys().map(bytes).max()?);
         // Unlike numbers, they can be long.
         let len: usize = keys().map(|key| Bytes { first: key[at] as u64, rest: 0 }.len()).sum();
-        let all = (len <= LONGEST_KEYS).then(|| keys().map(bytes).collect::<BTreeSet<_>>().into_iter().collect());
+        let all = (len <= LONGEST_KEYS * key.most_keys).then(|| keys().map(bytes).collect::<BTreeSet<_>>().into_iter().collect());
         return Some(KeyValues::Texts { range: TextRange { from: Some(TextEnd::new(&min, true)), to: Some(TextEnd::new(&max, true)) }, all });
     }
     let (min, max) = building.key_range(at)?;
@@ -164,6 +162,8 @@ pub struct Layout<'k> {
     pub is_sorted: bool,
     /// Whether somebody wants to know [where each row went](StoredTable::places).
     pub keeps_places: bool,
+    /// With up to so many rows, another table wants to know [all keys](extension::Table::most_keys).
+    pub most_keys: usize,
 }
 
 impl<'a> StoredTable<'a> {
@@ -185,6 +185,8 @@ impl<'a> StoredTable<'a> {
         if all.rows >= u32::MAX as usize {
             return Err(too_many_rows());
         }
+        // Each number, and for a text its address as well.
+        let listed = if building.rows <= layout.most_keys { memory.reserve(building.rows * width * size_of::<i64>())? } else { memory.reserve(0)? };
         let key_values = (0..width).map(|at| key_values(&building, layout, at)).collect();
         let (index, Places { of_rows, starts, most_matches, order, has_ties }) = Index::new(&building, width, layout.texts, &options.joins)?;
         let of_ends = starts.as_ref().zip(order.as_ref()).zip(end_number.filter(|_| building.rows > 0));
@@ -192,6 +194,7 @@ impl<'a> StoredTable<'a> {
         let (columns, mut reservations) = gather(&all, of_rows.as_ref(), layout)?;
         let places = of_rows.as_ref().filter(|_| layout.keeps_places).map(|places| unsafe { places.read(0..places.len()) }.to_vec());
         reservations.extend(of_numbers);
+        reservations.push(listed);
         let starts = starts.map(|starts| {
             let (starts, reservation) = unsafe { starts.finish() };
             reservations.push(reservation);
@@ -557,7 +560,7 @@ mod tests {
                 let chunk = |number: i64| Chunk::with_keys((0..2000).flat_map(|row| key(number * 1000 + row / 2)).collect(), width, &memory).unwrap();
                 let rows = vec![Rows { chunks: (0..10).map(chunk).collect(), without_key: vec![], texts: Texts::new(&memory) }];
                 let options = Options { joins: JoinOptions { tables, filters: KeyFilters::Always, ..Default::default() }, threads: 4, ..Default::default() };
-                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false, orders: &[], best: None, is_sorted: false, keeps_places: false };
+                let layout = Layout { width, texts: &[], columns: vec![], can_be_missing: false, only_keys: false, orders: &[], best: None, is_sorted: false, keeps_places: false, most_keys: extension::FEW_KEYS };
                 let table = StoredTable::new(rows, &layout, &options, &memory, &Cancel::new()).unwrap();
                 assert_eq!((table.rows, table.index.keys, table.most_matches), (20_000, 10_000, 2));
                 assert!(matches!(table.key_values(width - 1), Some(KeyValues::Numbers { min: 0, max, all: None }) if max == 9999 * spread));

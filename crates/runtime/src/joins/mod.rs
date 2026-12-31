@@ -642,7 +642,7 @@ impl<'a> Run<'a> {
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
         let texts = &plan.key.texts[..plan.key.texts.partition_point(|at| *at < width)];
-        let layout = Layout { width, texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted, keeps_places: false };
+        let layout = Layout { width, texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted, keeps_places: false, most_keys: self.most_keys(stage) };
         let collecting = self.spill.filter(|_| self.can_be_split(stage, at_once, &plan, !shared.carried.is_empty())).map(|spill| {
             let can_be_null = |kept: Kept| match kept {
                 Kept::Column(number, _) => joins.tables[stage.table].facts.columns[number].bounds.nullable,
@@ -709,6 +709,12 @@ impl<'a> Run<'a> {
             memory.set_must_fit(before.0);
         }
         Ok(NewTable { finished: self.finished_with(stage, &plan, &table), table, on_disk, carried, waited_for: waits_for.into_iter().map(|(table, _)| table).collect() })
+    }
+
+    /// How many keys of a stage the other tables with them want to know.
+    fn most_keys(&self, stage: &Stage) -> usize {
+        let others = stage.keys.iter().flat_map(|key| self.joins.keys[*key].of.keys()).filter(|table| **table != stage.table);
+        others.map(|table| self.tables[*table].most_keys()).max().unwrap_or(0)
     }
 
     /// What's stored in each column, with the value for the row that stands for no match, see [`Kept`].
@@ -789,7 +795,7 @@ impl<'a> Run<'a> {
             slots::best_rows(&slots, workers, engine.options.threads, cancel)?
         };
         let with_own: Vec<i64> = rows.iter().flat_map(|rows| &rows.chunks).flat_map(|chunk| chunk.keys.iter().copied()).collect();
-        let layout = Layout { width: 1, texts: &[], columns: self.with_no_match(slots.columns()), can_be_missing: joins.can_be_missing(stage.table), only_keys: false, orders: &[], best: None, is_sorted: false, keeps_places: false };
+        let layout = Layout { width: 1, texts: &[], columns: self.with_no_match(slots.columns()), can_be_missing: joins.can_be_missing(stage.table), only_keys: false, orders: &[], best: None, is_sorted: false, keeps_places: false, most_keys: self.most_keys(stage) };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
 

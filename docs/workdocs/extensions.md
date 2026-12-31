@@ -270,13 +270,13 @@ Kuba agreed to this on 2026-12-30. A format only passes on codes and entries, an
 
 What stays with the format:
 
-- **Numbers.** Parquet unpacks codes and looks them up in a single loop, so they come as values.
+- **Numbers.** Parquet unpacks codes and looks them up in a single loop, so they come as values. If the engine only needs something about each entry, it can have the reader look that up instead: `dictionary` returns the entries, and `read_as` the rows, with a number of the engine for each entry. Joins use that, and it takes as long as reading the values. A format without these two functions works as before.
 - **Mixed batches,** where a page with codes is followed by one without. The reader makes values out of them.
 - **Skipping,** such as looking for `x = 5` in a dictionary before anything else is decompressed.
 - **How intervals and large decimals are read.** That depends on what the query needs of them, such as only the months. So a scan has to say that when it starts.
 - **Questions about lists,** such as whether one has a value. Lists use the same code as texts for everything else.
 
-**Grouping and joining by codes** can come after the extensions. It would need the codes, the number of the dictionary, and how many entries it has.
+**Grouping by codes** is [planned](dictionary-codes.md#groups). It can use the same two functions.
 
 ### What the engine promises
 

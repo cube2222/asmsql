@@ -78,7 +78,7 @@ pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, E
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
-pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
+pub use joins::{ByCode, RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
 pub use file_table::FileTable;
 pub use lines::{LineFormat, LineOptions};
@@ -677,10 +677,10 @@ impl Engine {
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
         let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
         self.keep_memory(memory.most());
-        let (rows, names) = result.map_err(|error| match (error, memory.must_fit()) {
-            (Error::Detailed(error), _) => self.io.block_on(error.with_details()).into(),
-            (Error::QueryMemory(limit), Some(table)) => Error::JoinMemory { limit, table },
-            (error, _) => error,
+        let (rows, names) = result.map_err(|error| match error {
+            Error::Detailed(error) => self.io.block_on(error.with_details()).into(),
+            Error::QueryMemory(limit) => memory.take_disk_error().unwrap_or_else(|| memory.must_fit().map_or(Error::QueryMemory(limit), |table| Error::JoinMemory { limit, table })),
+            error => error,
         })?;
         if let Some(copy) = copy {
             copy.finish()?;

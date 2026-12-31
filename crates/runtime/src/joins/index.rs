@@ -85,6 +85,25 @@ pub struct Found {
     pub possible: Vec<(u32, u16)>,
 }
 
+impl Found {
+    /// For a batch whose matches are known. There's one more than the number of each, or 0 if there's none. Returns how many there are.
+    ///
+    /// # Safety
+    /// There has to be something for up to 8 more rows.
+    pub unsafe fn keep_known(&mut self, matches: *const u32, count: usize) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        self.matches.resize(BATCH + ROWS_PER_STEP, 0);
+        self.keys.resize(BATCH + ROWS_PER_STEP, 0);
+        let mut state = KeyState { stored: matches.cast(), matches: self.matches.as_mut_ptr(), found: self.keys.as_mut_ptr(), ..NO_KEYS };
+        let kept = unsafe { key_finder(KeyFinder::Known)(&mut state, count) as usize };
+        // Rows that don't exist can have a match as well.
+        let others = self.keys[..kept].iter().rev().take_while(|row| **row as usize >= count).count();
+        kept - others
+    }
+}
+
 impl Default for Found {
     fn default() -> Self {
         Found { hashes: vec![], matches: vec![], keys: vec![], choice: KeyFilter::choice(), parts: vec![], other_hashes: vec![], possible: vec![] }

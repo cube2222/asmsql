@@ -1,12 +1,13 @@
 //! Looks up the rows of a batch in a stored table.
 
-use super::{JoinOptions, LOOKED_UP, best::{BestFinder, BestMatches}, check::{Check, Checker}, deferred::match_in_round, index::Found, table::StoredTable};
+use super::{JoinOptions, LOOKED_UP, LOOKED_UP_BY_CODE, best::{BestFinder, BestMatches}, by_code::{ByCode, Entries}, check::{Check, Checker}, deferred::match_in_round, index::Found, table::StoredTable};
 use crate::{
     Result,
     limit::QueryMemory,
     sink::{BATCH, BatchKernel, NO_STATE},
 };
-use compiler::{ColumnBatch, GroupState, Keeps, KeyRows, ROWS_PER_STEP};
+use compiler::{ColumnBatch, ColumnType, GroupState, Keeps, KeyRows, ROWS_PER_STEP};
+use extension::NumberDictionary;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Generated code that makes the numbers for the keys of a batch.
@@ -52,12 +53,17 @@ pub struct Lookup<'a> {
     /// What a match has to pass, apart from having the same key.
     check: Option<Check<'a>>,
     best: Option<BestMatches<'a>>,
-    /// The columns that it needs.
+    /// The columns that it needs, and those that are for something else than the key.
     reads: Vec<usize>,
+    others: Vec<usize>,
+    by_code: ByCode,
+    memory: &'a QueryMemory,
 }
 
 /// What a thread needs for a lookup.
 pub struct LookupBuffers<'a> {
+    /// If the key has a dictionary.
+    pub entries: Entries<'a>,
     keys: Vec<i64>,
     found: Found,
     /// For each row of the batch, the number of its key in the stored table, or something else, see [`Keeps`]. If only rows with a match
@@ -77,7 +83,7 @@ impl<'a> LookupBuffers<'a> {
     pub fn new(lookup: &'a Lookup<'a>) -> Self {
         let finder = lookup.best.as_ref().map(BestFinder::new);
         let checker = lookup.check.as_ref().map(Checker::new);
-        LookupBuffers { keys: vec![], found: Found::default(), matches: vec![], checker, finder, rows: vec![], of_keys: vec![], has_match: vec![], waiting: vec![] }
+        LookupBuffers { entries: Entries::new(lookup.by_code, lookup.memory), keys: vec![], found: Found::default(), matches: vec![], checker, finder, rows: vec![], of_keys: vec![], has_match: vec![], waiting: vec![] }
     }
 }
 
@@ -85,10 +91,50 @@ impl<'a> Lookup<'a> {
     pub fn new(plan: &'a compiler::Lookup, table: &'a StoredTable<'a>, check: Option<Check<'a>>, options: &JoinOptions, memory: &'a QueryMemory) -> Self {
         let key = KeyKernel::new(&plan.key);
         let best = plan.best.map(|best| BestMatches::new(table, best, options, memory));
-        let mut reads: Vec<usize> = key.reads().iter().copied().chain(check.iter().flat_map(|check| check.reads())).collect();
-        reads.sort_unstable();
-        reads.dedup();
-        Lookup { key, table, keeps: plan.keeps, check, best, reads }
+        let mut others: Vec<usize> = check.iter().flat_map(|check| check.reads()).collect();
+        let mut reads: Vec<usize> = key.reads().iter().copied().chain(others.iter().copied()).collect();
+        for reads in [&mut reads, &mut others] {
+            reads.sort_unstable();
+            reads.dedup();
+        }
+        // On disk, nobody knows whether there's a match. And rows without a value have no entry.
+        let by_code = if table.elsewhere.is_some() || best.is_some() || !key.rows.needs_values { ByCode::Never } else { options.by_code };
+        Lookup { key, table, keeps: plan.keeps, check, best, reads, others, by_code, memory }
+    }
+
+    /// The column that the key needs, if it's only one.
+    pub fn only_column(&self) -> Option<usize> {
+        if let [column] = self.key.reads() { Some(*column) } else { None }
+    }
+
+    pub fn only_needs_key(&self) -> bool {
+        self.check.is_none()
+    }
+
+    /// The columns that are for something else than the key.
+    pub fn other_reads(&self) -> &[usize] {
+        &self.others
+    }
+
+    /// See [`Entries::look_up`].
+    ///
+    /// # Safety
+    /// The same as there.
+    pub unsafe fn look_up_entries(&self, dictionary: &NumberDictionary, only: (usize, ColumnType), columns: &mut [ColumnBatch], numbers: &mut [u32], buffers: &mut LookupBuffers) -> bool {
+        let LookupBuffers { entries, keys, found, .. } = buffers;
+        unsafe { entries.look_up(dictionary, only, &self.key, self.table, columns, numbers, keys, found) }
+    }
+
+    /// The same as [`Self::run`] for rows whose entries were looked up. `matches` has what's known about each of them.
+    ///
+    /// # Safety
+    /// The other columns have to be there, as for [`KeyKernel::run`], and as many matches as rows, with something for up to 8 more.
+    pub unsafe fn run_by_code(&self, matches: *const u32, columns: &mut [ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], needs_matches: bool, buffers: &mut LookupBuffers) -> Result<usize> {
+        LOOKED_UP.fetch_add(count, Relaxed);
+        LOOKED_UP_BY_CODE.fetch_add(count, Relaxed);
+        let kept = unsafe { buffers.found.keep_known(matches, count) };
+        buffers.found.possible.clear();
+        self.finish(columns, count, left, numbers, needs_matches, kept, false, buffers)
     }
 
     pub fn reads(&self) -> &[usize] {
@@ -113,14 +159,20 @@ impl<'a> Lookup<'a> {
     /// See [`KeyKernel::run`].
     pub unsafe fn run(&self, columns: &mut [ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], needs_matches: bool, buffers: &mut LookupBuffers) -> Result<usize> {
         LOOKED_UP.fetch_add(count, Relaxed);
-        let LookupBuffers { keys, found, matches, .. } = buffers;
+        let LookupBuffers { keys, found, .. } = buffers;
         unsafe { self.key.run(columns, count, numbers, keys)? };
         let kept = unsafe { self.table.find(keys, keys.len() / self.key.rows.width, found) };
+        self.finish(columns, count, left, numbers, needs_matches, kept, self.key.rows.can_be_null, buffers)
+    }
+
+    /// Goes on with the keys that were found. `are_numbered` says whether their rows are in `numbers`. Otherwise, there's a key for each row.
+    fn finish(&self, columns: &[ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], needs_matches: bool, kept: usize, are_numbered: bool, buffers: &mut LookupBuffers) -> Result<usize> {
+        let LookupBuffers { found, matches, .. } = buffers;
         matches.resize(BATCH + ROWS_PER_STEP, 0);
         if self.keeps != Keeps::Matched || self.check.is_some() || self.best.is_some() || !found.possible.is_empty() {
-            return self.keep(columns, count, left, numbers, kept, buffers);
+            return self.keep(columns, count, left, numbers, kept, are_numbered, buffers);
         }
-        if !self.key.rows.can_be_null && left.is_none() {
+        if !are_numbered && left.is_none() {
             // Keys have the numbers of their rows.
             numbers[..kept].copy_from_slice(&found.keys[..kept]);
             if needs_matches {
@@ -130,7 +182,7 @@ impl<'a> Lookup<'a> {
         }
         for (i, key) in found.keys[..kept].iter().enumerate() {
             // That's never before the place that is overwritten.
-            let position = if self.key.rows.can_be_null { numbers[*key as usize] } else { *key };
+            let position = if are_numbered { numbers[*key as usize] } else { *key };
             numbers[i] = position;
             if needs_matches {
                 matches[left.map_or(position, |left| left[position as usize]) as usize] = found.matches[*key as usize];
@@ -140,16 +192,16 @@ impl<'a> Lookup<'a> {
     }
 
     /// The same for anything but rows that only need the same key.
-    fn keep(&self, columns: &[ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], kept: usize, buffers: &mut LookupBuffers) -> Result<usize> {
+    fn keep(&self, columns: &[ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], kept: usize, are_numbered: bool, buffers: &mut LookupBuffers) -> Result<usize> {
         let LookupBuffers { found, matches, checker, finder, rows, of_keys, has_match, waiting, .. } = buffers;
         let found_keys = &found.keys[..kept];
         rows.clear();
-        rows.extend(found_keys.iter().map(|key| if self.key.rows.can_be_null { numbers[*key as usize] } else { *key }));
+        rows.extend(found_keys.iter().map(|key| if are_numbered { numbers[*key as usize] } else { *key }));
         of_keys.clear();
         of_keys.extend(found_keys.iter().map(|key| found.matches[*key as usize]));
         // What they match is only known once it's loaded, and so is whether they stay. Until then, they do.
         waiting.clear();
-        waiting.extend(found.possible.iter().map(|(key, round)| (if self.key.rows.can_be_null { numbers[*key as usize] } else { *key }, match_in_round(*round))));
+        waiting.extend(found.possible.iter().map(|(key, round)| (if are_numbered { numbers[*key as usize] } else { *key }, match_in_round(*round))));
         if let Some(finder) = finder {
             finder.run(checker.as_mut(), &mut |position| Ok(columns[position]), rows, of_keys)?;
         } else if let Some(checker) = checker

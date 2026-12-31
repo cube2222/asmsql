@@ -119,7 +119,7 @@ struct State {
     writing: usize,
     since: Option<Instant>,
     disk: Speed,
-    /// The first error. Nothing else is written after that.
+    /// The first error. Nothing else is written or read after that.
     error: Option<(io::ErrorKind, String)>,
     /// Nobody needs any of it anymore.
     is_over: bool,
@@ -436,12 +436,16 @@ impl<'a> Spill<'a> {
         let all = memory.as_mut_ptr().cast::<u8>();
         let disk = self.disk()?;
         let read = |bytes: &mut [u8]| {
-            disk.read(start, bytes).map_err(|error| self.error(error))?;
-            let (content, sum) = bytes.split_at(form.stored - CHECKSUM);
-            if checksum(start, &[content]) != sum {
-                return Err(self.error(io::Error::new(io::ErrorKind::InvalidData, "the disk returned something else than what was written")));
-            }
-            Ok(())
+            let is_same = |bytes: &[u8]| {
+                let (content, sum) = bytes.split_at(form.stored - CHECKSUM);
+                checksum(start, &[content]) == sum
+            };
+            let result = disk.read(start, bytes).and_then(|()| is_same(bytes).then_some(()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the disk returned something else than what was written")));
+            result.map_err(|error| {
+                // Others can stop as well.
+                self.waiting.state.lock().unwrap().error.get_or_insert((error.kind(), error.to_string()));
+                self.error(error)
+            })
         };
         if form.is_split || form.before_zstd.is_some() {
             let _for_both = self.memory.reserve(form.stored + form.before_zstd.unwrap_or(0) + 2 * packed::SLACK)?;
@@ -505,7 +509,12 @@ impl<'a> Spill<'a> {
 
 impl Drop for Spill<'_> {
     fn drop(&mut self) {
-        self.waiting.state.lock().unwrap().is_over = true;
+        let mut state = self.waiting.state.lock().unwrap();
+        state.is_over = true;
+        if let Some((kind, message)) = &state.error {
+            self.memory.set_disk_error(self.error(io::Error::new(*kind, message.clone())));
+        }
+        drop(state);
         self.memory.cancel_waiting(None);
         self.memory.keep_for_writing(0);
     }

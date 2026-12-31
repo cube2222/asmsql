@@ -103,6 +103,19 @@ fn numbers_close_together() {
     }
 }
 
+#[test]
+fn matches_that_are_known() {
+    let mut random = Random(2);
+    for _ in 0..300 {
+        let count = 1 + random.below(40);
+        let share = random.pick(&[1, 2, 10, 1000]);
+        let expected: Vec<Option<u32>> = (0..count).map(|_| (random.below(share) == 0).then(|| random.pick(&[0, 1, 77, u32::MAX - 1]))).collect();
+        let known: Vec<u32> = expected.iter().map(|number| number.map_or(0, |number| number + 1)).chain([0; 3]).collect();
+        let mut state = KeyState { stored: known.as_ptr().cast(), ..STATE };
+        assert_eq!(found(&mut state, &[KeyFinder::Known], count, &[range(&known)], &mut random), expected);
+    }
+}
+
 /// Calculates the hashes of keys with a kernel.
 fn hashes(shape: &KeyShape, keys: &[i64], memory: &[Range<usize>], random: &mut Random) -> Vec<u64> {
     let count = keys.len() / shape.width;

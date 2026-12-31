@@ -21,6 +21,8 @@ pub struct QueryMemory {
     left: Mutex<Vec<Vec<u8>>>,
     /// The name of a large joined table that can't go to disk, although there is one. For the error if there's too little memory.
     must_fit: Mutex<Option<String>>,
+    /// The first problem of the disk that rows went to.
+    disk_error: Mutex<Option<Error>>,
 }
 
 /// How often a thread that waits looks if the query was cancelled.
@@ -45,7 +47,7 @@ struct AllLater {
 
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), kept: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default(), must_fit: Mutex::default() }
+        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), kept: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default(), must_fit: Mutex::default(), disk_error: Mutex::default() }
     }
 
     pub fn limit(&self) -> usize {
@@ -59,6 +61,15 @@ impl QueryMemory {
 
     pub fn set_must_fit(&self, table: Option<String>) {
         *self.must_fit.lock().unwrap() = table;
+    }
+
+    /// If the disk has a problem, memory isn't given back anymore, or not in time. So if there's too little of it then, this is the reason.
+    pub fn take_disk_error(&self) -> Option<Error> {
+        self.disk_error.lock().unwrap().take()
+    }
+
+    pub fn set_disk_error(&self, error: Error) {
+        self.disk_error.lock().unwrap().get_or_insert(error);
     }
 
     /// How much is in use.

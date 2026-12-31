@@ -11,8 +11,8 @@ use crate::{
     sink::Sink,
     wanted::InFiles,
 };
-use compiler::{ColumnBatch, ROWS_PER_STEP, grouped};
-use extension::{ListValues, PassOn, ReadBatch, Values};
+use compiler::{ColumnBatch, ColumnType, PipelineColumn, ROWS_PER_STEP, grouped};
+use extension::{Dictionary, ListValues, NumberDictionary, PassOn, ReadBatch, TextValues, Texts, Values};
 use std::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -248,6 +248,45 @@ impl FileBatch<'_, '_> {
 }
 
 impl Columns for FileBatch<'_, '_> {
+    /// Codes of texts are kept, so that something else can still need the texts.
+    fn dictionary(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<NumberDictionary>> {
+        let Some((number, _)) = self.in_files.places[column].filter(|_| !self.of_file.has(column)) else { return Ok(None) };
+        let PipelineColumn { ty, function, .. } = &self.kernels.columns[column];
+        if function.is_some() || self.columns.answers(number) {
+            return Ok(None);
+        }
+        let StoredColumn { outputs, buffers, loaded, only: read_rows, .. } = &mut self.stored[number];
+        // Something else could need functions of the same texts in other rows.
+        let is_plain = self.in_files.is_plain(self.kernels.columns, number);
+        let rows = rows.filter(|_| is_plain);
+        if *ty != ColumnType::Text {
+            return Ok(if is_plain && loaded.is_none() { self.columns.dictionary(number)? } else { None });
+        }
+        if loaded.is_some_and(|(_, read)| read < self.rows) {
+            // Only some of these rows may be needed now, and that's rare.
+            return Ok(None);
+        }
+        if loaded.is_none() {
+            read_rows.clear();
+            read_rows.extend_from_slice(rows.unwrap_or_default());
+            let Some(values) = self.columns.read(number, rows)? else { return Ok(None) };
+            let read = if let Values::Texts(texts) = values { texts.rows } else { rows.map_or(self.rows, |rows| rows.len()) };
+            made(outputs, buffers, self.kernels, &self.in_files.outputs[number], self.memory).start_batch();
+            *loaded = Some((Loaded::Values(values), read));
+        }
+        let Some((Loaded::Values(Values::Texts(Texts { values: TextValues::Codes(_, Dictionary { entries, count, number }), .. })), _)) = *loaded else { return Ok(None) };
+        Ok(Some(NumberDictionary { entries: entries.cast(), count, number, codes: count }))
+    }
+
+    fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: &[u32]) -> Result<*const u32> {
+        let (number, _) = self.in_files.places[column].expect("it has a dictionary");
+        let StoredColumn { outputs, loaded, .. } = &mut self.stored[number];
+        let Some((Loaded::Values(Values::Texts(texts)), _)) = *loaded else {
+            return Ok(self.columns.read_as(number, rows, numbers)?.values.cast());
+        };
+        Ok(outputs.as_mut().expect("the texts are there").as_numbers(texts, rows, numbers))
+    }
+
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
         Ok(self.read(column, None, false)?.expect("all rows can always be read"))
     }

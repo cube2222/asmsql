@@ -26,7 +26,7 @@ use crate::{
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
 };
 use extension::{
-    BestPieces, Chosen, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart, ListQuestion, ListValue, ListValues, Names, NeededFiles, NewTable, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch,
+    BestPieces, Chosen, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart, ListQuestion, ListValue, ListValues, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch,
     ReadWith, Reader, Reading, SeveralFiles, Start, Statistics, StoredColumn, Table, TableColumns, Thread, Values as ColumnValues, Wanted, WantedColumn, WrongOption, sample,
 };
 use answers::Questions;
@@ -1198,6 +1198,28 @@ impl ReadBatch for RowGroupBatch<'_> {
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<ColumnValues>> {
         let place = self.readers[column].place;
         Ok(reading(|| place.to_string(), || self.read_trusted(column, rows))?)
+    }
+
+    fn dictionary(&mut self, column: usize) -> extension::Result<Option<NumberDictionary>> {
+        let (start, all) = (self.start, self.rows);
+        let OpenColumn { kind, next, place } = &mut self.readers[column];
+        let ReaderKind::Numbers(reader) = kind else { return Ok(None) };
+        let place = *place;
+        let find = || {
+            reader.skip(start - std::mem::replace(next, start));
+            Ok(reader.dictionary(all))
+        };
+        Ok(reading(|| place.to_string(), find)?)
+    }
+
+    fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: &[u32]) -> extension::Result<ColumnBatch> {
+        let (start, all) = (self.start, self.rows);
+        let OpenColumn { kind, next, place } = &mut self.readers[column];
+        let ReaderKind::Numbers(reader) = kind else { unreachable!("only numbers have a dictionary") };
+        assert_eq!(*next, start, "it was asked for its dictionary, and nothing is read twice");
+        *next = start + all;
+        let place = *place;
+        Ok(reading(|| place.to_string(), || Ok(reader.read_as(all, rows, numbers)))?)
     }
 
     /// They are the numbers of the rows.

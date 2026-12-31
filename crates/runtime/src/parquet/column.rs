@@ -16,6 +16,7 @@ use crate::{
     pick::{find_present, pick_at},
     sink::BATCH,
 };
+use extension::NumberDictionary;
 use compiler::{Bytes, ColumnBatch, Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, TimeUnit, levels::PACKED_SLACK};
 use std::{
     array::from_fn,
@@ -47,6 +48,8 @@ pub struct Buffers {
     positions: Vec<u32>,
     picked: Vec<u8>,
     picked_valid: Vec<u8>,
+    /// The number of the last dictionary.
+    dictionaries: u64,
 }
 
 pub struct ColumnReader<'a> {
@@ -93,6 +96,10 @@ struct Dictionary<'a> {
     /// something else from the file.
     readable: usize,
     room: usize,
+    /// Whoever wants something for each entry can tell from this whether it's still the same one.
+    number: u64,
+    /// What the values are replaced by, see [`ColumnReader::read_as`].
+    in_place: Option<(*const u32, usize)>,
 }
 
 /// Where to look up codes.
@@ -139,6 +146,9 @@ impl Dictionary<'_> {
     /// number of values, which is usually more than half of that.
     fn entries(&mut self, ty: ColumnType, code_width: usize) -> Entries {
         let (codes, width) = (1 << code_width, ty.width());
+        if let Some((numbers, known)) = self.in_place {
+            return if codes <= known { Entries::All(numbers.cast()) } else { Entries::Some(numbers.cast(), self.count) };
+        }
         if self.count == 0 || codes > (self.count * MANY_CODES).max(SMALL_DICTIONARY) {
             return Entries::Some(self.start, self.count);
         }
@@ -168,14 +178,15 @@ struct OpenPage<'a> {
 
 impl<'a> ColumnReader<'a> {
     pub fn new(ty: ColumnType, physical: Physical, conversion: Option<Conversion>, levels_mean: Option<Definition>, pages: Vec<Page<'a>>, buffers: &'a mut Buffers, memory: &'a ReadMemory<'a>) -> Self {
-        let Buffers { dictionary_page, dictionary, levels, page, ahead, split, strings, stored, values, expanded, valid, positions, picked, picked_valid } = buffers;
+        let Buffers { dictionary_page, dictionary, levels, page, ahead, split, strings, stored, values, expanded, valid, positions, picked, picked_valid, dictionaries } = buffers;
+        *dictionaries += 1;
         let values = aligned(values, (BATCH + 8) * 8 + PADDING);
         let expanded = aligned(expanded, BATCH * 8 + PADDING);
         let valid = aligned(valid, BATCH / 8 + 8);
         let picked = aligned(picked, (BATCH + 8) * 8 + PADDING);
 
         let mut pages = Pages::new(pages, ahead, memory);
-        let dictionary = Dictionary { page: pages.dictionary(), page_buffer: dictionary_page, buffer: dictionary, memory, start: null(), count: 0, readable: 0, room: 0 };
+        let dictionary = Dictionary { page: pages.dictionary(), page_buffer: dictionary_page, buffer: dictionary, memory, start: null(), count: 0, readable: 0, room: 0, number: *dictionaries, in_place: None };
         ColumnReader {
             ty,
             physical,
@@ -219,6 +230,52 @@ impl<'a> ColumnReader<'a> {
 
     fn how(&self, page: &Page) -> Opening {
         opening(self.physical, page)
+    }
+
+    /// The dictionary, if the next `rows` rows only have codes.
+    pub fn dictionary(&mut self, rows: usize) -> Option<NumberDictionary> {
+        // Its values would have to be converted first, which is rare.
+        if self.conversion.is_some() {
+            return None;
+        }
+        if self.open.as_ref().is_none_or(|page| page.rows == 0) {
+            self.open = Some(self.next_page());
+        }
+        let page = self.open.as_ref().expect("it was just opened");
+        let codes = page.values.different_codes()?;
+        let Dictionary { start: entries, count, number, .. } = self.dictionary;
+        (count > 0 && self.pages.have_codes(rows.saturating_sub(page.rows))).then_some(NumberDictionary { entries, count, number, codes: codes.max(count) })
+    }
+
+    /// The same as [`Self::read`] or [`Self::read_some`] for rows with codes, but with a number in place of each value.
+    pub fn read_as(&mut self, rows: usize, wanted: Option<&[u32]>, numbers: &[u32]) -> ColumnBatch {
+        let ty = std::mem::replace(&mut self.ty, ColumnType::Int32);
+        let codes = self.open.as_ref().and_then(|page| page.values.different_codes()).expect("it has a dictionary");
+        assert!(numbers.len() >= codes.max(self.dictionary.count));
+        self.dictionary.in_place = Some((numbers.as_ptr(), numbers.len()));
+        self.replace_entries();
+        let batch = match wanted {
+            None => self.read(rows),
+            Some(wanted) => self.read_some(rows, wanted).expect("codes can be picked"),
+        };
+        (self.ty, self.dictionary.in_place) = (ty, None);
+        self.replace_entries();
+        batch
+    }
+
+    /// The open page gets its values from somewhere else.
+    fn replace_entries(&mut self) {
+        let Some(page) = &mut self.open else { return };
+        let entries = match page.values.encoded {
+            Encoded::Checked { .. } => self.dictionary.in_place.map_or(self.dictionary.start, |(numbers, _)| numbers.cast()),
+            Encoded::Dictionary(Codes { width, dictionary: Some(_), .. }) => match self.dictionary.entries(self.ty, width) {
+                Entries::All(entries) => entries,
+                Entries::Some(..) => unreachable!("there's something for all codes"),
+            },
+            // It only has nulls.
+            _ => null(),
+        };
+        page.values.replace_entries(self.ty, entries);
     }
 
     fn values_of(&mut self, page: &Page<'a>, mut content: Content<'a>) -> Values<'a> {
@@ -332,8 +389,17 @@ impl<'a> ColumnReader<'a> {
             let groups = rows.div_ceil(8);
             let expand = Decoder::Expand { ty: self.ty };
             unsafe { decode(expand)(start, groups, self.valid.as_mut_ptr(), self.expanded.as_mut_ptr()) };
+        } else {
+            self.expand_nothing();
         }
         ColumnBatch { values: self.expanded.as_ptr(), valid: self.valid.as_ptr() }
+    }
+
+    /// All rows are null. That only matters if somebody [relies on their numbers](Self::read_as).
+    fn expand_nothing(&mut self) {
+        if self.dictionary.in_place.is_some() {
+            self.expanded.fill(0);
+        }
     }
 
     /// Moves on by `rows` rows like `read`, but the result only has some of them, by number and in order. Doesn't do
@@ -408,6 +474,8 @@ impl<'a> ColumnReader<'a> {
         if present > 0 {
             let expand = decode(Decoder::Expand { ty: self.ty });
             unsafe { expand(self.picked.as_ptr(), wanted.len().div_ceil(8), self.picked_valid.as_mut_ptr(), self.expanded.as_mut_ptr()) };
+        } else {
+            self.expand_nothing();
         }
         Some(ColumnBatch { values: self.expanded.as_ptr(), valid: self.picked_valid.as_ptr() })
     }
@@ -501,6 +569,8 @@ pub struct Codes {
     /// Something for every code with this width. If there is none, the values are the codes themselves, with 32 bits.
     dictionary: Option<*const u8>,
     run: Run,
+    /// The last group that was unpacked, if not all of it was needed.
+    last: [u32; 8],
 }
 
 /// If at most one in this many values is needed, the others aren't decoded.
@@ -519,12 +589,12 @@ enum Run {
 
 impl Codes {
     pub fn new(width: usize, dictionary: Option<*const u8>) -> Self {
-        Codes { width, dictionary, run: Run::Packed { count: 0 } }
+        Codes { width, dictionary, run: Run::Packed { count: 0 }, last: [0; 8] }
     }
 
     /// For values with one bit each, up to the end of the page. That's the same as a single packed run.
     fn bits() -> Self {
-        Codes { width: 1, dictionary: None, run: Run::Packed { count: usize::MAX / 8 * 8 } }
+        Codes { width: 1, dictionary: None, run: Run::Packed { count: usize::MAX / 8 * 8 }, last: [0; 8] }
     }
 
     /// The value for a code.
@@ -599,7 +669,7 @@ impl Codes {
         // Many columns have very short runs, so everything that changes stays in local variables.
         let mut codes = Reader { data: reader.data, pos: reader.pos };
         let last = codes.data.len().saturating_sub(MOST);
-        let (mut run, mut done) = (self.run, 0);
+        let (mut run, mut done, mut last_group) = (self.run, 0, 0);
         while done < count {
             let to = unsafe { out.add(done) };
             match &mut run {
@@ -629,6 +699,7 @@ impl Codes {
                         groups = 1;
                         unsafe { to.cast::<[T; 8]>().write_unaligned(self.last_group(data)) };
                     }
+                    last_group = codes.pos + (groups - 1) * self.width;
                     codes.pos += data.len().min(groups * self.width);
                     *left -= groups * 8;
                     done += groups * 8;
@@ -637,6 +708,10 @@ impl Codes {
             if codes.pos > last {
                 break;
             }
+        }
+        if done > count {
+            let data = &codes.data[last_group..];
+            self.last = from_fn(|i| (bits_at(data, i * self.width) & ((1 << self.width) - 1)) as u32);
         }
         self.run = run;
         reader.pos = codes.pos;
@@ -779,6 +854,34 @@ impl Encoded<'_> {
 impl<'a> Values<'a> {
     pub fn new(ty: ColumnType, encoded: Encoded<'a>, content: Content<'a>) -> Self {
         Values { ty, content, encoded, extra: [0; 64], extra_start: 0, extra_end: 0 }
+    }
+
+    /// How many different codes there can be, if they stand for the values of a dictionary.
+    fn different_codes(&self) -> Option<usize> {
+        match self.encoded {
+            Encoded::Dictionary(Codes { width, dictionary: Some(_), .. }) => Some(1 << width),
+            Encoded::Checked { count, .. } => Some(count),
+            _ => None,
+        }
+    }
+
+    /// Looks up the next codes somewhere else, where there are values of this type.
+    fn replace_entries(&mut self, ty: ColumnType, entries: *const u8) {
+        let (before, width) = (self.ty.width(), ty.width());
+        self.ty = ty;
+        match &mut self.encoded {
+            Encoded::Checked { values, .. } => *values = entries,
+            Encoded::Dictionary(codes) if codes.dictionary.is_some() => {
+                codes.dictionary = Some(entries);
+                // Those that were decoded already are the last ones of their group.
+                let left = (self.extra_end - self.extra_start) / before;
+                for (code, to) in codes.last[8 - left..].iter().zip(self.extra.chunks_exact_mut(width)) {
+                    to.copy_from_slice(unsafe { from_raw_parts(entries.add(*code as usize * width), width) });
+                }
+                (self.extra_start, self.extra_end) = (0, left * width);
+            }
+            _ => {}
+        }
     }
 
     /// Where the next `count` values are, if they don't have to be decoded or put together.

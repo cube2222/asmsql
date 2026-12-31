@@ -1,7 +1,7 @@
 //! Makes the numbers by which rows of a stored table are found, both for these rows and for those that look them up.
 
 use super::{Table, filter::narrow, numbers, steps::Steps};
-use crate::{Bounds, Expr, Input, KeyRows, Pipeline, Step, Value};
+use crate::{Bounds, Expr, ExprKind, Input, KeyRows, Pipeline, Step, Value};
 
 impl Table<'_> {
     /// Makes the numbers of a key. `known` is about the columns in the rows that it gets.
@@ -15,6 +15,8 @@ impl Table<'_> {
 /// The same with any columns, which the pipeline doesn't have yet. `input` adds the steps that read one of them, or a function of one.
 pub fn key_rows<'e>(parts: impl IntoIterator<Item = &'e Expr>, known: &[Bounds], input: &mut dyn FnMut(&mut Steps, &Expr, Bounds) -> Value) -> KeyRows {
     let parts: Vec<Expr> = parts.into_iter().map(|part| part.simplified(&|number| known[number])).collect();
+    let is_nullable = |column: &Expr| matches!(column.kind, ExprKind::Column(number) if known[number].nullable);
+    let needs_values = parts.iter().any(|part| part.is_null_without(&|_| true)) || !parts.iter().flat_map(Expr::columns).any(is_nullable);
     let nullable = parts.iter().filter(|part| part.bounds(&|number| known[number]).nullable);
     let present: Vec<Expr> = nullable.map(|part| part.clone().is_present()).collect();
     let (mut loops, filtered) = (vec![], !present.is_empty());
@@ -39,5 +41,5 @@ pub fn key_rows<'e>(parts: impl IntoIterator<Item = &'e Expr>, known: &[Bounds],
     let width = cells.len();
     steps.push(Step::Output { cells });
     loops.push(steps.build(Input::Buffer { filtered }));
-    KeyRows { pipeline: Pipeline { loops, ..Pipeline::default() }, can_be_null: filtered, width, texts }
+    KeyRows { pipeline: Pipeline { loops, ..Pipeline::default() }, can_be_null: filtered, needs_values, width, texts }
 }

@@ -1,6 +1,12 @@
 # Working with dictionary codes instead of values
 
-Designed on 2026-12-31. Nothing is built yet.
+Designed on 2026-12-31.
+
+| Step | State |
+|---|---|
+| 1. [Joins](#joins) | Built. TPC-DS takes 3.5% less CPU time, and 31 of 99 queries at least 5% less |
+| 2. [Groups](#groups) | Not started |
+| 3. Conditions | Not planned for now |
 
 **Goal:** if a column only has codes for the entries of a dictionary, do expensive things once for each entry, and not for each row. ([Step 13](../current_status.md) of the action plan, which Kuba wants)
 
@@ -73,28 +79,38 @@ Small C programs with one operation each, on Graviton5, in ns for each row. They
 SELECT d_year, sum(ss_net_paid) FROM store_sales JOIN date_dim ON ss_sold_date_sk = d_date_sk WHERE d_moy = 11 GROUP BY 1
 ```
 
-`ss_sold_date_sk` has at most 1,792 entries in a row group, and about 120,000 rows. Today, each row turns its code into a number and looks for that in `date_dim`.
+`ss_sold_date_sk` has at most 1,792 entries in a row group, and about 120,000 rows. Before, each row turned its code into a number and looked for that in `date_dim`.
 
-1. **When a dictionary is new,** its entries go through the same lookup as rows do today, 2,048 at once. So nothing new is needed for keys that are calculated, such as `x::BIGINT`, or for texts. What comes out is a number for each entry: its match, or none.
-2. **For each row,** the code picks that number, which has a kernel already. Another small one leaves out the rows without a match.
-3. **The key itself isn't calculated,** unless something else needs it. Then it's only for the rows that are left.
+1. **When a dictionary is new,** its entries go through the same lookup as rows do, 2,048 at once. So nothing new is needed for keys that are calculated, such as `x + 1`, or for texts. What comes out is a number for each entry: that of its match, or none.
+2. **The reader puts that number in place of the value,** in the same loop that unpacks the codes. So it takes as long as reading the values.
+3. **A small kernel leaves out the rows without a match.** The key itself is never there.
 
-**When it's used:** once as many rows were looked up as there are entries, as for functions of text today. So few rows, or a dictionary with nearly as many entries as rows, stay as they are.
+**When it's used** (`runtime/src/joins/by_code.rs`):
 
-**Memory:** 4 bytes for each entry, thread and join, which count towards the limit of the query. In Vortex, many pieces can share a dictionary, so its entries are looked up even less often.
+- **Once as many rows were looked up as there are entries.** If later dictionaries have about as many rows as the ones before, they don't have to wait, if it's already known how fast both ways are.
+- **If it's faster.** Each thread measures 4 batches of both ways, and does that again after 512. So nobody needs a limit for the size of a dictionary. If its entries don't fit into the cache, or the stored table is only a range of numbers, the usual way wins.
+- **It pauses** if there are no codes, or too few rows for each dictionary twice in a row: for 64 batches at first, and then for twice as many each time.
 
-**What stays as it is:** joins by several columns, by time (`ASOF`), and tables on disk. Outer joins, `EXISTS`, several matches and further conditions work with the number of the match, so nothing changes for them.
+**What stays as it is:** joins by several columns, by time (`ASOF`), and tables on disk. So does a number that something else needs later, because it can't be read twice, and keys that null can be a part of, as with `IS NOT DISTINCT FROM`. Outer joins, `EXISTS`, several matches and further conditions work with the number of the match, so nothing changes for them.
 
-**It needs one more function in the interface,** because numbers only come as values so far:
+**The interface has two more functions,** `dictionary` and `read_as`. A format that doesn't have them works as before. Only Parquet has them so far. For texts, codes already come through `read`.
 
-```rust
-/// A column with numbers as codes, if all rows of the batch have some. `None` if not, or if the format can't do that.
-fn codes(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Codes>> { Ok(None) }
-```
+**What it brings,** in CPU time on one core, compared with the same version without it:
 
-A format that doesn't have it works as before. For texts, codes already come through `read`, from Parquet and from Vortex.
+| | All queries | At least 5% less | Most |
+|---|---|---|---|
+| TPC-DS | **-3.5%** | 31 of 99 | Q96 -17%, Q88, Q70 and Q3 -11% |
+| Join Order Benchmark | -1.4% | 6 of 113 | 17c -30%, 17d -29%, 17b -14% |
+| TPC-H | -0.6% | 1 of 22 | Q5 -6% |
+| ClickBench | -0.2% | 0 of 43 | It has no joins |
 
-**First, it's only a trial.** The table above promises more than a whole engine can keep. If TPC-DS doesn't take at least 3% less CPU time, or something else gets more than 1% slower, it stays out.
+**What we've tried:**
+
+- **Passing on the codes themselves** needed more code and was a bit slower, because looking up the number was a step of its own.
+- **Leaving out rows without a match with a loop in Rust** took 2 ns for each row, and made Q88 of TPC-DS 28% slower. Our release builds check for overflows, so such loops belong in a kernel.
+- **Keeping codes for numbers that are needed later** made no difference, although that's 1 in 10 rows of these joins in TPC-DS.
+
+**What's left there:** in TPC-DS, joins by several columns or by a number that's needed later still take 14% of the CPU time, together with reading these columns. Reading the codes of only a few rows takes another 5%.
 
 <a id="groups"></a>
 ## Step 2: groups
@@ -159,5 +175,4 @@ So we'd only look at it again after the first two steps, with the time that's le
 
 ## Open questions
 
-1. **Joins first, or groups?** I'd take joins, because they could help 30 to 61 of 99 queries in TPC-DS by at least 5%, and groups only one of them. But groups by text need nothing from the interface.
-2. **Is one more function in the interface fine?** Without it, joins by code only work for texts, and that isn't worth it.
+None. Joins came first, because they help far more queries than groups, and the interface got two functions for it.

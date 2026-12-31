@@ -274,6 +274,8 @@ pub struct KeyRows {
     /// if there can be such rows.
     pub pipeline: Pipeline,
     pub can_be_null: bool,
+    /// Whether there's certainly no key if all of its columns are null. With `IS NOT DISTINCT FROM`, there is one.
+    pub needs_values: bool,
     /// How many numbers a key has.
     pub width: usize,
     /// The numbers that are the first one of a string. The second one comes right after it.

@@ -213,7 +213,7 @@ impl Stop {
 /// Reads one range after the other into the ready queue, several at once, as far as the budget
 /// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed.
 pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
-    morsels: impl Stream<Item = (M, Fetch)> + Send + 'static,
+    morsels: impl Stream<Item = extension::Result<(M, Fetch)>> + Send + 'static,
     make: fn(M, Fetched) -> R,
     ready: Sender<Result<R>>,
     budget: Arc<Budget>,
@@ -224,7 +224,14 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
     let mut reads = JoinSet::new();
     let all = async {
         let mut morsels = pin!(morsels);
-        while let Some((morsel, fetch)) = morsels.next().await {
+        while let Some(next) = morsels.next().await {
+            let (morsel, fetch) = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    let _ = ready.send(Err(error.into()));
+                    break;
+                }
+            };
             // The next one can still be good by another key.
             if fetch.least.len() > 1 && !stop.is_needed(&fetch.least) {
                 continue;

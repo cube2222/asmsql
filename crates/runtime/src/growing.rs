@@ -411,13 +411,13 @@ impl Engine {
                     // Unlike other tables, it's gone before the end of the statement.
                     let prepared = Taken::kept(table.held() - held_before, memory);
                     files += table.files().len();
-                    let Reading { parts, reader, count: left, numbers, .. } = table.start(scan, with(morsels));
+                    let Reading { parts, reader, count: Some(left), numbers: Some(numbers), .. } = table.start(scan, with(morsels)) else { unreachable!("tables of files know it") };
                     let known_rows = table.known().map(|known| known.table.pieces().iter().map(|piece| piece.rows).sum());
                     if known_rows.is_some_and(|known| rows.fetch_add(known, Relaxed) > MOST_ROWS) {
                         return Err(Error::NeedsAllFiles);
                     }
                     morsels += numbers;
-                    let mut to_read = parts.map(move |(part, fetch)| ((number, part), fetch));
+                    let mut to_read = parts.map(move |part| part.map(|(part, fetch)| ((number, part), fetch)));
                     if left > 0 {
                         let feeders = reader.feeders();
                         let chunk = Arc::new(Running { reader, table, _prepared: prepared, _memory: held, left: AtomicUsize::new(left), known_rows, rows: AtomicUsize::new(0) });

@@ -105,15 +105,15 @@ pub trait Progress: Send + Sync {
 
 /// What a table makes of a scan.
 pub struct Reading<'s> {
-    /// With what has to be fetched for each of them.
-    pub parts: BoxStream<'static, (Part, Fetch)>,
+    /// With what has to be fetched for each of them. After an error, nobody asks for more.
+    pub parts: BoxStream<'static, Result<(Part, Fetch)>>,
     pub reader: Box<dyn Reader + 's>,
-    /// How many parts there are in all, also those that [feeders](Reader::feeders) make.
-    pub count: usize,
+    /// How many parts there are in all, also those that [feeders](Reader::feeders) make. A table of files always has to know it.
+    pub count: Option<usize>,
     /// Whether threads that have nothing to do can get some of a part.
     pub may_share: bool,
-    /// How many numbers the morsels in them have.
-    pub numbers: usize,
+    /// How many numbers the morsels in them have. The same goes for it.
+    pub numbers: Option<usize>,
     /// About how much memory a thread takes.
     pub each: usize,
     /// How many bytes to fetch before anything is processed, and at most.
@@ -123,8 +123,8 @@ pub struct Reading<'s> {
 }
 
 impl<'s> Reading<'s> {
-    /// So many parts with a morsel each, for a reader that hardly needs any memory of its own. The engine fetches them as far ahead as there's room.
-    pub fn new(count: usize, parts: BoxStream<'static, (Part, Fetch)>, reader: impl Reader + 's, with: &ReadWith) -> Reading<'s> {
+    /// So many parts with a morsel each, if that's known, for a reader that hardly needs any memory of its own. The engine fetches them as far ahead as there's room.
+    pub fn new(count: Option<usize>, parts: BoxStream<'static, Result<(Part, Fetch)>>, reader: impl Reader + 's, with: &ReadWith) -> Reading<'s> {
         Reading { parts, reader: Box::new(reader), count, may_share: false, numbers: count, each: 0, ahead: [with.most; 2], in_order: false }
     }
 }

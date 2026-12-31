@@ -484,6 +484,11 @@ impl Engine {
         self.tables.insert(name.into().to_lowercase(), Arc::new(table.into()));
     }
 
+    /// A table that something else than our formats knows how to read.
+    pub fn add_from(&mut self, name: &str, table: Arc<dyn extension::Table>) {
+        self.add(name, FileTable::without_files(name, table));
+    }
+
     fn added(&self, name: &str) -> Option<&Arc<Table>> {
         self.tables.get(&name.to_lowercase())
     }
@@ -823,7 +828,7 @@ impl Engine {
                 let Reading { parts, reader: own, count, may_share, each, ahead: [first, all], in_order, .. } = files.start(scan, with);
                 most = if in_order { 1 } else { fitting(threads, each, memory, stop) };
                 let feeders = own.feeders();
-                threads = if may_share { most.min(count.max(1)) } else { most };
+                threads = if may_share { most.min(count.map_or(most, |count| count.max(1))) } else { most };
                 let budget = Budget::new(first, all);
                 for_feeders = (feeders > 0).then(|| (feeders.min(threads), sender.clone(), budget.clone()));
                 reader = Some((own, budget.clone()));

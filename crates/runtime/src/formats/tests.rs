@@ -3,17 +3,21 @@
 use super::tiny::Tiny;
 use crate::{Cancel, Engine, Options};
 use extension::{
-    BoxFuture, Facts, FileFormat, GivenOption, Hints, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Piece, Pieces, Preparing, ReadWith, Reader, Reading, Result, Schema, Statistics, Storage, Table, Taken, Thread, Type, WrongOption,
+    BATCH, BoxFuture, ColumnBatch, Facts, Fetch, FileFormat, GivenOption, Hints, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Piece, Pieces, Preparing, ReadBatch, ReadWith, Reader, Reading, Result, Schema,
+    Statistics, Storage, Table, Taken, Thread, Type, Values, WrongOption,
 };
-use futures_util::{FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     fs,
     future::ready,
     path::PathBuf,
+    ptr::null,
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
+    time::{Duration, Instant},
 };
+use tokio::time::sleep;
 
 fn engine(threads: usize) -> Engine {
     Engine::new(Options { threads, ..Options::default() }).with_format(Tiny)
@@ -284,9 +288,9 @@ impl Table for TableWithPieces {
         self.format.read.lock().unwrap().push(needed.pieces.clone());
         let Reading { parts, reader, .. } = self.of.clone().read(NeededFiles { files: vec![true; self.files.len()], pieces: vec![], best: None, is_remote: false }, with);
         // Each file is a part there.
-        let count = needed.pieces.len();
-        let parts = parts.filter(move |(part, _)| ready(needed.pieces.contains(&part.file))).boxed();
-        Reading { numbers: self.files.len(), ..Reading::new(count, parts, Same(reader), &with) }
+        let count = Some(needed.pieces.len());
+        let parts = parts.filter(move |part| ready(part.as_ref().is_ok_and(|(part, _)| needed.pieces.contains(&part.file)))).boxed();
+        Reading { numbers: Some(self.files.len()), ..Reading::new(count, parts, Same(reader), &with) }
     }
 }
 
@@ -466,4 +470,150 @@ fn more_rows_than_a_table_says() {
         }
     }
     fs::remove_dir_all(folder).unwrap();
+}
+
+/// A table that has no files to read: its parts bring their numbers along, as if they had come from a server. They come in any order, nobody knows how many there will be, and one of them can fail.
+#[derive(Default)]
+struct FromServer {
+    parts: usize,
+    /// How long each part takes until it's there.
+    takes: Duration,
+    /// If one of the parts fails, the number of that.
+    fails: Option<usize>,
+    /// How many bytes the parts have that aren't dropped yet, and at most at the same time.
+    held: Arc<[AtomicUsize; 2]>,
+}
+
+/// The number of the part comes first.
+struct Numbers(usize, Vec<i64>, Arc<[AtomicUsize; 2]>);
+
+impl Drop for Numbers {
+    fn drop(&mut self) {
+        self.2[0].fetch_sub(8 * self.1.len(), Relaxed);
+    }
+}
+
+/// How many numbers each part has.
+const NUMBERS: usize = 4096;
+
+/// How many bytes can be there ahead of what's processed.
+const AHEAD: usize = 1 << 20;
+
+impl Table for FromServer {
+    fn schema(&self) -> Schema {
+        Schema::unknown([("a".to_string(), Type::Int64)])
+    }
+
+    fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        let table = self.clone();
+        let part = move |number: usize| {
+            let table = table.clone();
+            async move {
+                if !table.takes.is_zero() {
+                    sleep(table.takes).await;
+                }
+                if table.fails == Some(number) {
+                    return Err(extension::Error::Unreadable("the server is gone".into()));
+                }
+                let bytes = 8 * NUMBERS;
+                let held = table.held[0].fetch_add(bytes, Relaxed) + bytes;
+                table.held[1].fetch_max(held, Relaxed);
+                // They're numbered as they come, whatever is in there. With a prime number, each of them comes once.
+                let first = (number * 7919 % table.parts * NUMBERS) as i64;
+                Ok((Part::new(0, Numbers(number, (first..first + NUMBERS as i64).collect(), table.held.clone())), Fetch::brought(number, bytes)))
+            }
+        };
+        let parts = stream::iter(0..self.parts).then(part).boxed();
+        Reading { ahead: [AHEAD; 2], numbers: None, ..Reading::new(None, parts, FromServerReader, &with) }
+    }
+}
+
+struct FromServerReader;
+
+impl Reader for FromServerReader {
+    fn run(&self, part: Part, _: Thread, to: &mut dyn PassOn) -> Result<()> {
+        let Numbers(number, numbers, _) = part.own.downcast_ref().expect("it's from here");
+        to.start_morsel(*number);
+        for (i, some) in numbers.chunks(BATCH).enumerate() {
+            let rows = i * BATCH..i * BATCH + some.len();
+            unsafe { to.batch(&mut OneColumn(some, rows.start), rows)? };
+        }
+        to.end_morsel();
+        Ok(())
+    }
+}
+
+struct OneColumn<'a>(&'a [i64], usize);
+
+impl ReadBatch for OneColumn<'_> {
+    fn read(&mut self, _: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
+        Ok(rows.is_none().then_some(Values::Rows(ColumnBatch { values: self.0.as_ptr().cast(), valid: null() })))
+    }
+
+    fn places(&mut self, rows: Option<&[u32]>, places: &mut Vec<i64>) {
+        match rows {
+            None => places.extend((0..self.0.len()).map(|row| (self.1 + row) as i64)),
+            Some(rows) => places.extend(rows.iter().map(|row| (self.1 + *row as usize) as i64)),
+        }
+    }
+}
+
+/// The rows of a query over such a table, or its error. Also checks that there are never too many parts at the same time, and that none is left afterwards.
+fn from_server(sql: &str, threads: usize, table: FromServer, cancel: &Cancel) -> std::result::Result<Vec<Vec<Option<String>>>, String> {
+    let held = table.held.clone();
+    let mut engine = Engine::new(Options { threads, ..Options::default() });
+    engine.add_from("t", Arc::new(table));
+    let result = engine.query_with(sql, cancel).map(|result| result.rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect()).collect());
+    let [left, most] = [0, 1].map(|number| held[number].load(Relaxed));
+    // One more can be there that waits for room.
+    assert!(most <= AHEAD + 8 * NUMBERS, "{sql}: {most} bytes were there at the same time");
+    assert_eq!(left, 0, "{sql}: all parts are gone after the query");
+    result.map_err(|error| error.to_string())
+}
+
+#[test]
+fn parts_that_bring_their_data_along() {
+    const PARTS: usize = 500;
+    let count = (PARTS * NUMBERS) as i64;
+    let one = |number: i64| Ok(vec![vec![Some(number.to_string())]]);
+    for threads in [1, 4] {
+        let run = |sql: &str, fails: Option<usize>| from_server(sql, threads, FromServer { parts: PARTS, fails, ..FromServer::default() }, &Cancel::new());
+        assert_eq!(run("SELECT sum(a) FROM t", None), one(count * (count - 1) / 2));
+        assert_eq!(run("SELECT count(*) FROM t WHERE a % 10 = 3", None), one((count + 6) / 10));
+        assert_eq!(run("SELECT count(DISTINCT a) FROM (SELECT a FROM t LIMIT 10000)", None), one(10000));
+        assert_eq!(run("SELECT max(x.a) FROM t AS x JOIN t AS y ON x.a = 2 * y.a", None), one(count - 2));
+        assert_eq!(run("SELECT a FROM t ORDER BY a DESC LIMIT 1", None), one(count - 1));
+        assert_eq!(run("SELECT count(DISTINCT n) FROM (SELECT row_number() OVER (ORDER BY a) AS n FROM t WHERE a < 9000)", None), one(9000));
+        for fails in [0, 300, PARTS - 1] {
+            assert_eq!(run("SELECT sum(a) FROM t", Some(fails)), Err("the server is gone".into()));
+        }
+        // The first rows are there before anything fails.
+        assert_eq!(run("SELECT count(*) FROM (SELECT a FROM t LIMIT 5)", Some(400)), one(5));
+        // That's a column of files.
+        assert!(run("SELECT filename FROM t", None).is_err());
+    }
+}
+
+/// A `LIMIT` doesn't wait for parts that nobody needs, and neither does somebody who cancels the query, or an error.
+#[test]
+fn slow_parts() {
+    let slow = |parts: usize, millis: u64, fails: Option<usize>| FromServer { parts, takes: Duration::from_millis(millis), fails, ..FromServer::default() };
+    for threads in [1, 4] {
+        let sum = (20 * NUMBERS * (20 * NUMBERS - 1) / 2).to_string();
+        assert_eq!(from_server("SELECT sum(a) FROM t", threads, slow(20, 5, None), &Cancel::new()), Ok(vec![vec![Some(sum)]]));
+        let started = Instant::now();
+        // All of them would take over a minute.
+        assert_eq!(from_server("SELECT count(*) FROM (SELECT a FROM t LIMIT 5)", threads, slow(1000, 100, None), &Cancel::new()), Ok(vec![vec![Some("5".into())]]));
+        assert_eq!(from_server("SELECT sum(a) FROM t", threads, slow(1000, 100, Some(2)), &Cancel::new()), Err("the server is gone".into()));
+        let cancel = Cancel::new();
+        let cancelled = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(250));
+                cancel.cancel();
+            });
+            from_server("SELECT sum(a) FROM t", threads, slow(1000, 100, None), &cancel)
+        });
+        assert_eq!(cancelled, Err("the query was cancelled".into()));
+        assert!(started.elapsed() < Duration::from_secs(30), "it has waited for all of them");
+    }
 }

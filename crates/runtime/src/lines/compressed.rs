@@ -406,7 +406,7 @@ impl Input<'_, '_> {
                 None if !has_others => Some(self.wait_for(budget.reserve(bytes))?),
                 reservation => reservation,
             };
-            let fetch = Fetch { number: 0, file: self.file.storage.clone(), ranges: vec![range], padding: 0, least: vec![] };
+            let fetch = Fetch::new(0, self.file.storage.clone(), vec![range], 0);
             self.reads.push_back((io.spawn(fetch.run(buffers.clone(), None)), reservation));
             self.next += 1;
         }

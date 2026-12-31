@@ -221,6 +221,11 @@ impl FileColumns {
         FileColumns { first, has_name, files: files.iter().map(|file| of_file(&folders, has_name, file)).collect(), folders }
     }
 
+    /// For a table that isn't made of files, but has so many columns.
+    pub fn nothing(first: usize) -> FileColumns {
+        FileColumns { first, folders: Folders::default(), has_name: false, files: Arc::new([vec![]]) }
+    }
+
     /// The same columns of other files.
     pub fn of_files(&self, files: &[String]) -> FileColumns {
         FileColumns { files: files.iter().map(|file| of_file(&self.folders, self.has_name, file)).collect(), ..self.clone() }

@@ -166,11 +166,11 @@ impl Table for VortexTable {
             let needed = file.needed(&columns, rows.clone());
             let ranges = needed.as_ref().map_or(vec![], |needed| needed.ranges.clone());
             let number_of_part = with.first + i;
-            let fetch = Fetch { number: number_of_part, file: storage.clone(), ranges, padding: PADDING, least: vec![] };
+            let fetch = Fetch::new(number_of_part, storage.clone(), ranges, PADDING);
             (Part::new(number, OwnPart { number: number_of_part, rows, needed }), fetch)
         };
-        let parts = stream::iter(all.enumerate().map(part)).boxed();
-        Reading::new(count, parts, VortexReader { table: self, with }, &with)
+        let parts = stream::iter(all.enumerate().map(part).map(Ok)).boxed();
+        Reading::new(Some(count), parts, VortexReader { table: self, with }, &with)
     }
 
     fn other_types(&self, file: usize, columns: &mut dyn Iterator<Item = usize>) -> Vec<Other> {

@@ -130,11 +130,11 @@ impl Table for TinyTable {
     fn read<'s>(self: Arc<Self>, _needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
         let part = |(number, OpenFile { file, size, .. }): (usize, &OpenFile)| {
             let rows = self.header(number).len as u64..*size;
-            let fetch = Fetch { number: with.first + number, file: file.clone(), ranges: vec![rows], padding: 0, least: vec![] };
-            (Part::new(number, fetch.number), fetch)
+            let fetch = Fetch::new(with.first + number, file.clone(), vec![rows], 0);
+            Ok((Part::new(number, fetch.number), fetch))
         };
         let parts: Vec<_> = self.files.iter().enumerate().map(part).collect();
-        Reading::new(parts.len(), stream::iter(parts).boxed(), TinyReader { table: self }, &with)
+        Reading::new(Some(parts.len()), stream::iter(parts).boxed(), TinyReader { table: self }, &with)
     }
 }
 

@@ -15,10 +15,11 @@
 
 use crate::{
     Error, Result,
-    batch::{Columns, ListValues, Results, TextKernels},
+    batch::{Columns, Results, TextKernels},
     sink::{BATCH, Sink},
 };
 use compiler::{Bounds, Bytes, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Type, UnsupportedColumn, Zone, parse_value, without_query};
+use extension::ListValues;
 use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
 
 const FILE_NAME: &str = "filename";
@@ -376,7 +377,7 @@ static NONE_VALID: [u8; (BATCH + ROWS_PER_STEP).div_ceil(8) + 8] = [0; (BATCH + 
 /// when it goes on with [another one](Sink::start_file).
 pub fn with_file<T>(kernels: &TextKernels, columns: &FileColumns, file: usize, sink: &mut dyn Sink, read: impl FnOnce(&mut dyn Sink) -> T) -> T {
     let is_needed = kernels.columns.iter().any(|column| columns.has(column.number));
-    if is_needed { read(&mut WithFile { of_file: OfFile { kernels, columns, file, values: vec![], results: vec![], texts: vec![], numbers: vec![] }, sink }) } else { read(sink) }
+    if is_needed { read(&mut WithFile { of_file: OfFile::new(kernels, columns, file), sink }) } else { read(sink) }
 }
 
 struct WithFile<'a, 's> {
@@ -385,7 +386,7 @@ struct WithFile<'a, 's> {
 }
 
 /// The columns in the rows of a single file.
-struct OfFile<'a> {
+pub struct OfFile<'a> {
     kernels: &'a TextKernels<'a>,
     columns: &'a FileColumns,
     file: usize,
@@ -398,21 +399,25 @@ struct OfFile<'a> {
     numbers: Vec<i64>,
 }
 
-impl OfFile<'_> {
+impl<'a> OfFile<'a> {
+    pub fn new(kernels: &'a TextKernels<'a>, columns: &'a FileColumns, file: usize) -> Self {
+        OfFile { kernels, columns, file, values: vec![], results: vec![], texts: vec![], numbers: vec![] }
+    }
+
     /// Whether it isn't in the file, given its number in the query.
-    fn has(&self, column: usize) -> bool {
+    pub fn has(&self, column: usize) -> bool {
         self.columns.has(self.kernels.columns[column].number)
     }
 
-    /// In all rows of a batch, or in some of them.
-    fn read(&mut self, column: usize, rows: Option<&[u32]>, others: &mut dyn Columns) -> Result<ColumnBatch> {
+    /// One of them, given what adds the [places](Columns::places) of the rows.
+    pub fn read(&mut self, column: usize, places: impl FnOnce(&mut Vec<i64>)) -> Result<ColumnBatch> {
         if !self.columns.numbers_rows(self.kernels.columns[column].number) {
             return self.value(column);
         }
         let first = first_number(self.file);
         self.numbers.clear();
         self.numbers.reserve(BATCH + ROWS_PER_STEP);
-        others.places(rows, &mut self.numbers);
+        places(&mut self.numbers);
         // Looking for an overflow would take several times as long, and there's none with places below 2^40.
         self.numbers.iter_mut().for_each(|place| *place = place.wrapping_add(first));
         Ok(ColumnBatch { values: self.numbers.as_ptr().cast(), valid: null() })
@@ -481,7 +486,7 @@ struct FileBatch<'b, 'a> {
 
 impl Columns for FileBatch<'_, '_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        if self.of_file.has(column) { self.of_file.read(column, None, self.columns) } else { self.columns.all(column) }
+        if self.of_file.has(column) { self.of_file.read(column, |places| self.columns.places(None, places)) } else { self.columns.all(column) }
     }
 
     fn can_read_all(&mut self) -> bool {
@@ -489,7 +494,7 @@ impl Columns for FileBatch<'_, '_> {
     }
 
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
-        if self.of_file.has(column) { self.of_file.read(column, Some(rows), self.columns).map(Some) } else { self.columns.some(column, rows, are_last) }
+        if self.of_file.has(column) { self.of_file.read(column, |places| self.columns.places(Some(rows), places)).map(Some) } else { self.columns.some(column, rows, are_last) }
     }
 
     fn has_list_values(&self, column: usize) -> bool {

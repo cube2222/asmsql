@@ -3,13 +3,14 @@
 
 use crate::{
     Engine, Error, Part, Result, Table,
-    batch::{Batch, Columns, Filtering, Filters, ListValues, Results, TextKernels},
+    batch::{Batch, Columns, Filtering, Filters, Results, TextKernels},
     joins::KeyKernel,
     limit::QueryMemory,
     schedule::Stop,
     sink::{BATCH, NO_STATE, Sink},
 };
 use compiler::{ColumnBatch, ColumnType, Facts, ROWS_PER_STEP, Scan, Side, SideColumn, SideScan, facts_of_sides};
+use extension::ListValues;
 use std::{ptr::null, sync::{Arc, Mutex}};
 
 pub struct UnionTable {

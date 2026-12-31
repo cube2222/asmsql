@@ -1,7 +1,7 @@
 //! The strings of a page, however they are stored.
 
 use super::{
-    column::{Delta, Encoded, Values, gather},
+    column::{Delta, Encoded, Values},
     content::{Content, PageBuffer},
     metadata::Encoding,
 };
@@ -9,6 +9,7 @@ use crate::{
     broken::{broken, require},
     kernels::decode_text,
     limit::{Buffer, Counted, ReadMemory},
+    pick::pick_at,
 };
 use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecoder, TextInput};
 use std::{
@@ -299,7 +300,7 @@ impl<'a> Strings<'a> {
         all.resize(all.len().max(count), Bytes::default());
         self.read(&mut all[..count], buffers, memory);
         assert!(to.len() >= positions.len().next_multiple_of(ROWS_PER_STEP));
-        unsafe { gather(ColumnType::Text, all.as_ptr().cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
+        unsafe { pick_at(ColumnType::Text, all.as_ptr().cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
         buffers.texts = all;
     }
 }

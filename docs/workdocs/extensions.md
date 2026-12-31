@@ -98,18 +98,34 @@ trait Reader {
 
 **Calls through the interface are for a batch or more,** never for a single row. A batch has 2,048 rows, so a call of a few nanoseconds doesn't count.
 
-**The engine keeps its own `Columns` and `Sink`** for joins, stored results and everything else inside it, with functions that only it needs. The interface has smaller ones, and a single file translates between the two.
+**The engine keeps its own `Columns` and `Sink`** for joins, stored results and everything else inside it, with functions that only it needs. The interface has smaller ones, and a single file translates between the two, `runtime/src/from_file.rs`:
+
+```rust
+trait ReadBatch {
+    /// A column of the file, in all rows of the batch or only in some of them. `None` if that isn't faster than all.
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>>;
+    /// Where the rows are in their file.
+    fn places(&mut self, rows: Option<&[u32]>, places: &mut Vec<i64>);
+    // And five more that only lists need, such as whether the reader answers `a[1]` itself
+}
+enum Values {
+    Rows(ColumnBatch),    // one for each row
+    Texts(Texts),         // without gaps for nulls: codes with a dictionary, or the texts
+}
+```
 
 <a id="dictionaries"></a>
 ### Columns with a dictionary
 
 Kuba agreed to this on 2026-12-30. A format only passes on codes and entries, and the engine runs functions such as `LIKE` once for each entry, for every format. Today, `parquet/text.rs` does both: it reads codes, and it runs functions on the entries. All other tables run the same functions themselves, each in its own place.
 
-- **A column of a batch is one of three things:** values, codes with a dictionary, or a single value for all rows.
-- **A dictionary has its entries and a number.** Results for its entries are kept for as long as the number stays the same.
+- **A column of a batch is one of three things:** values, codes with a dictionary, or a single value for all rows. The first two are there, and the third one comes with folders.
+- **Texts and codes have no gaps for nulls,** next to a bit for each row that says whether it has one. That's how Parquet stores them, and functions don't have to know about nulls then.
+- **A dictionary has its entries and a number.** Results for its entries are kept for as long as the number stays the same. So each row group in Parquet has another one, also if the dictionaries are in the same place and have the same size.
 - **The engine asks for a column of the file,** and calculates what the query needs of it. So functions disappear from all readers, and are in the file that translates.
 - **The engine decides what's faster,** by today's rule: once for each entry, or only for the rows that are left if the dictionary is large.
 - **It can ask twice for the same batch:** first for all rows, and later for some of them. Then it already has the codes, and the format isn't asked again.
+- **A reader can return all rows if only some were asked for,** because a batch went over the end of a page. So `Texts` says for how many rows it is.
 
 What stays with the format:
 
@@ -201,7 +217,7 @@ Each commit can be merged on its own. After those that touch what runs for each 
    2. `filename`, folders and the numbers of rows come from the engine, and not from each format. Skipping by them is in the same place by then.
    3. [Dictionaries](#dictionaries), before anything moves, because **that's the largest risk for speed.** Each step is measured and merged on its own:
       - Split `parquet/text.rs` into reading and calculating (`outputs.rs`), still within Parquet. That made no difference: between -1.3% and +0.4% of the CPU time for queries with functions of texts, and -0.1% to +0.5% for the four benchmarks.
-      - Add the three kinds of columns to the engine. Parquet passes on codes, and everything else values.
+      - Add codes and texts to the interface, next to plain values, and let Parquet pass them on. The engine calculates the functions (`from_file.rs`, `outputs.rs`). That made no difference either: between -2.3% and -0.5% for queries with functions of texts, and -1.2% to +0.4% for the four benchmarks. Only Parquet uses it so far.
       - Move the functions of all other tables to the same place.
       - Folders such as `year=2024` become a single value.
       - After the first two: the four benchmarks, and all queries with `LIKE` on their own. **If anything loses more than 1%, it stops there,** and the calculating half stays a helper that a format calls itself.

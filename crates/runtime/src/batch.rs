@@ -19,6 +19,7 @@ use compiler::{
     TextWork, Type, WorkSize, run_rows, run_text,
     compare_columns, lists::Needs,
 };
+use extension::ListValues;
 use std::{
     ops::Range,
     ptr::null,
@@ -77,12 +78,6 @@ pub trait Columns {
     fn items(&mut self, _column: usize, _places: &[Vec<i64>], _rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
         unreachable!("the lists have to be read")
     }
-}
-
-/// See [`Columns::list_values`].
-pub struct ListValues {
-    pub values: ColumnBatch,
-    pub count: usize,
 }
 
 /// The columns of the table that a query reads, by number, with the columns of the query that need each of them. There can

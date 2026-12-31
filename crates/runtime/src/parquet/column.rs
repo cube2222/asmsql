@@ -4,7 +4,7 @@ use super::{
     content::{Content, FIRST_STEP, MOST, PADDING, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
     pages::{Ahead, Pages},
-    runs::{Definition, Levels, bits_at, find_present},
+    runs::{Definition, Levels, bits_at},
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
@@ -13,6 +13,7 @@ use crate::{
     broken::require,
     kernels::decode,
     limit::{Buffer, ReadMemory},
+    pick::{find_present, pick_at},
     sink::BATCH,
 };
 use compiler::{Bytes, ColumnBatch, Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, TimeUnit, levels::PACKED_SLACK};
@@ -412,16 +413,6 @@ impl<'a> ColumnReader<'a> {
     }
 }
 
-/// Picks the values at some positions.
-///
-/// # Safety
-/// After the positions come some more, up to a multiple of 8, which have to be valid as well. Their values are also written.
-pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: *const u32, count: usize, to: *mut u8) {
-    if count > 0 {
-        unsafe { decode(Decoder::Gather { ty })(from, count.div_ceil(ROWS_PER_STEP), positions.cast_mut().cast(), to) };
-    }
-}
-
 /// The width of the codes of a page, which comes first.
 pub fn code_width(content: &mut Content) -> usize {
     let width = content.read(|r| r.byte()) as usize;
@@ -797,7 +788,7 @@ impl<'a> Values<'a> {
             values.as_ptr()
         });
         assert!(out.len() >= positions.len().next_multiple_of(8) * self.ty.width());
-        unsafe { gather(self.ty, from, positions.as_ptr(), positions.len(), out.as_mut_ptr()) };
+        unsafe { pick_at(self.ty, from, positions.as_ptr(), positions.len(), out.as_mut_ptr()) };
     }
 
     /// The same for codes, without unpacking the others.
@@ -815,7 +806,7 @@ impl<'a> Values<'a> {
                 codes[picked * 4..][..32].fill(0);
                 let out = &mut out[found * width..];
                 match encoded.dictionary {
-                    Some(dictionary) => unsafe { gather(self.ty, dictionary, codes.as_ptr().cast(), picked, out.as_mut_ptr()) },
+                    Some(dictionary) => unsafe { pick_at(self.ty, dictionary, codes.as_ptr().cast(), picked, out.as_mut_ptr()) },
                     None => out[..picked * 4].copy_from_slice(&codes[..picked * 4]),
                 }
                 (done, found) = (done + moved, found + picked);
@@ -907,7 +898,7 @@ fn look_up(ty: ColumnType, codes: &mut [u8], count: usize, values: *const u8, kn
     codes[count..].fill([0; 4]);
     check_codes(codes[..count].iter().map(|code| u32::from_le_bytes(*code)), known);
     assert!(out.len() >= count.next_multiple_of(ROWS_PER_STEP) * ty.width());
-    unsafe { gather(ty, values, codes.as_ptr().cast(), count, out.as_mut_ptr()) };
+    unsafe { pick_at(ty, values, codes.as_ptr().cast(), count, out.as_mut_ptr()) };
 }
 
 /// All codes have to be smaller than the number of values that there are. It takes far less time to only compare the largest one.

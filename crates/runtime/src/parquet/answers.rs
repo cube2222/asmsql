@@ -12,7 +12,7 @@
 use super::{
     lists::{MOST_VALUES, Nest, NestBuffers, Pieces},
     metadata::ListLevels,
-    runs::{bits_at, find_present},
+    runs::bits_at,
     strings::BatchMemory,
 };
 use crate::{
@@ -21,6 +21,7 @@ use crate::{
     broken::require,
     kernels::{decode, same_numbers},
     limit::ReadMemory,
+    pick::find_present,
     sink::BATCH,
 };
 use compiler::{Bytes, ColumnBatch, ColumnType, Comparison, Decoder, ROWS_PER_STEP, TEXT_SLACK, TextFunction, Type, lists::{ConstantItem, ListKind}};
@@ -231,7 +232,12 @@ impl<'a> Questions<'a> {
         look.through(nest, rows)
     }
 
-    /// See [`TextReader::output`](super::text::TextReader::output).
+    /// How many results the query needs.
+    pub fn count(&self) -> usize {
+        self.outputs.len()
+    }
+
+    /// One of them, for all rows or for some of these.
     pub fn output(&mut self, number: usize, all: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
         let column = self.all_rows(number, all)?;
         Ok(match rows {

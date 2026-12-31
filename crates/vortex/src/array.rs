@@ -18,7 +18,7 @@ use crate::{
     values::{Content, ELEMENT, Elements, Room, Values},
 };
 use extension::{Error, broken, fail, require};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{cell::OnceCell, collections::BTreeSet, sync::Arc};
 
 /// How a segment describes an array.
 pub struct Node<'a> {
@@ -90,10 +90,10 @@ impl<'a> Node<'a> {
 /// An array that can be decoded.
 pub struct Array<'a> {
     pub len: usize,
-    ty: DType,
+    pub ty: DType,
     /// Which part of it is needed, if it has structs.
     path: Vec<Step>,
-    encoding: Encoding<'a>,
+    pub encoding: Encoding<'a>,
 }
 
 type Child<'a> = Box<Array<'a>>;
@@ -101,7 +101,31 @@ type Child<'a> = Box<Array<'a>>;
 /// Which values aren't null, if any are.
 type Valid<'a> = Option<Child<'a>>;
 
-enum Encoding<'a> {
+/// Numbers that never get smaller, such as places. They're only decoded once somebody needs them.
+pub struct Ascending<'a> {
+    pub array: Child<'a>,
+    /// The last one can't be smaller, if there is one.
+    pub least_end: usize,
+    all: OnceCell<Vec<usize>>,
+    room: Room<'a>,
+}
+
+impl<'a> Ascending<'a> {
+    pub fn new(array: Child<'a>, least_end: usize, room: Room<'a>) -> Self {
+        Ascending { array, least_end, all: OnceCell::new(), room }
+    }
+
+    pub fn all(&self) -> &[usize] {
+        self.all.get_or_init(|| {
+            let all = self.array.all_sizes(&self.room);
+            require(all.is_sorted(), "places in it aren't in order");
+            require(self.least_end == 0 || all.last().is_some_and(|end| *end >= self.least_end), "the runs in it end before the last row");
+            all
+        })
+    }
+}
+
+pub enum Encoding<'a> {
     /// All of them are null.
     Nulls,
     Plain { number: Number, bytes: &'a [u8], valid: Valid<'a> },
@@ -126,7 +150,7 @@ enum Encoding<'a> {
     Moments { in_a_second: i128, parts: Box<[Array<'a>; 3]> },
     Dictionary { codes: Child<'a>, values: Child<'a> },
     /// Where each run ends, counted from `offset` rows before the first one.
-    Runs { ends: Vec<usize>, offset: usize, values: Child<'a> },
+    Runs { ends: Ascending<'a>, offset: usize, values: Child<'a> },
     /// Each block of 1,024 values has a dictionary of its own. These are where they start.
     BlockRuns { starts: Vec<usize>, offset: usize, indices: Child<'a>, values: Child<'a> },
     /// One value for all rows without another one.
@@ -176,6 +200,11 @@ impl<'a> Opening<'_, 'a, '_> {
         all
     }
 
+    /// The same for later.
+    fn ascending_later(&self, number: usize, ty: Number, len: usize, least_end: usize) -> Ascending<'a> {
+        Ascending::new(self.numbers(number, ty, len), least_end, self.room.another())
+    }
+
     /// Whether there are nulls says a child after all others, if there is one.
     fn valid(&self, number: usize) -> Valid<'a> {
         require(self.node.children.len() <= number + 1, "an encoding in it has too many parts");
@@ -186,13 +215,18 @@ impl<'a> Opening<'_, 'a, '_> {
     fn patches(&self, message: Option<Message>, from: usize, ty: &DType) -> (Option<Patches<'a>>, usize) {
         let Some(message) = message else { return (None, from) };
         let count = message.size(1);
-        let positions = self.ascending(from, message.number_type(3), count);
-        let patches = Patches::new(positions, message.size(2), self.child(from + 1, ty, count));
+        let positions = self.ascending_later(from, message.number_type(3), count, 0);
+        let patches = Patches { positions, offset: message.size(2), values: self.child(from + 1, ty, count) };
         (Some(patches), from + 2 + message.optional(5).is_some() as usize)
     }
 }
 
 impl<'a> Array<'a> {
+    #[cfg(test)]
+    pub fn new(len: usize, ty: DType, encoding: Encoding<'a>) -> Self {
+        Array { len, ty, path: vec![], encoding }
+    }
+
     /// `path` is the part of its type that somebody wants.
     pub fn open(node: &Node<'a>, ty: &DType, len: usize, path: &[Step], room: &Room<'a>) -> Self {
         let message = |of: &Node<'a>| Message::parse(of.metadata);
@@ -306,8 +340,8 @@ impl<'a> Array<'a> {
             "vortex.runend" => {
                 let message = message(node);
                 let (count, offset) = (message.size(2), message.size(3));
-                let ends = on.ascending(0, message.number_type(1), count);
-                require(len == 0 || ends.last().is_some_and(|end| *end >= len + offset), "the runs in it end before the last row");
+                let least_end = if len == 0 { 0 } else { len.checked_add(offset).unwrap_or_else(|| broken("a size in it is far too large")) };
+                let ends = on.ascending_later(0, message.number_type(1), count, least_end);
                 Encoding::Runs { ends, offset, values: on.child(1, ty, count) }
             }
             "fastlanes.rle" => {
@@ -441,7 +475,7 @@ impl<'a> Array<'a> {
                 Values { content: Content::Numbers(moments), valid: days.valid }
             }
             Encoding::Dictionary { codes, values } => values.decode_some(&codes.decode(rows, room).as_places(), room),
-            Encoding::Runs { ends, offset, values } => values.decode_some(&rows.iter().map(|row| Some(ends.partition_point(|end| *end <= row + offset))).collect::<Vec<_>>(), room),
+            Encoding::Runs { ends, offset, values } => values.decode_some(&rows.iter().map(|row| Some(ends.all().partition_point(|end| *end <= row + offset))).collect::<Vec<_>>(), room),
             Encoding::BlockRuns { starts, offset, indices, values } => {
                 let rows: Vec<usize> = rows.iter().map(|row| row + offset).collect();
                 let indices = indices.decode(&rows, room);

@@ -3,3 +3,4 @@ target/
 .history
 __pycache__/
 .tmp/
+scripts/vortex_encodings/Cargo.lock

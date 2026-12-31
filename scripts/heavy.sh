@@ -76,7 +76,12 @@ wait $job
 code=$?
 # Nobody else says so if something was killed for its memory: by the system, because of the limit, or by earlyoom, because the machine had too little.
 if [ $code -ne 0 ]; then
-  if journalctl --user -u $unit --no-pager 2> /dev/null | grep -q "oom-kill"; then
+  was_killed() { journalctl --user -u $unit --no-pager 2> /dev/null | grep -q "oom-kill\|OOM killer"; }
+  # What's left of it gets a SIGTERM then, and may be gone before the reason is in the log.
+  if [ $code -ge 128 ]; then
+    for _ in 1 2 3 4 5; do was_killed && break; sleep 1; done
+  fi
+  if was_killed; then
     echo "heavy.sh: this was killed, because it needed more than its $limit MB of memory" >&2
     # Our largest crate takes nearly 4 GB to compile, and cargo does that for the crate itself and for its unit tests at the same time. What was done before that stays.
     if [ "$1" = cargo ] && [ "$CARGO_BUILD_JOBS" -gt 1 ]; then

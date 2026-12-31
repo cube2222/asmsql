@@ -190,6 +190,11 @@ impl Values {
             all.sort_unstable();
             return Some(Values::new(Wanted::Bytes(all)));
         }
+        if let (Some(Conversion::Bytes(_)), Physical::FixedBytes(size)) = (conversion, physical) {
+            let mut all: Vec<Vec<u8>> = texts.iter().filter(|text| text.len() == size).map(|text| text.to_vec()).collect();
+            all.sort_unstable();
+            return Some(Values::new(Wanted::Bytes(all)));
+        }
         // Others look different in memory.
         let is_same = matches!(ty, Type::Text | Type::Json) && physical == Physical::Bytes;
         is_same.then(|| Values::new(Wanted::Bytes(texts.iter().map(|text| text.to_vec()).collect())))
@@ -206,7 +211,7 @@ impl Values {
             Some(Conversion::Time(TimeUnit::Milliseconds)) => (number % 1000 == 0).then_some(number / 1000),
             Some(Conversion::Unsigned32) => u32::try_from(number).ok().map(|number| number as i32 as i64),
             Some(Conversion::Unsigned64) => Some(number ^ i64::MIN),
-            Some(Conversion::Time(TimeUnit::Julian) | Conversion::Uuid) => unreachable!("they have another physical type"),
+            Some(Conversion::Time(TimeUnit::Julian) | Conversion::Uuid | Conversion::Bytes(_)) => unreachable!("they have another physical type"),
         };
         match physical {
             Physical::Int32 => {

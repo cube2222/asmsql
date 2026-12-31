@@ -439,7 +439,7 @@ pub fn join<'a>(bytes: &[u8], physical: Physical, buffer: &mut Buffer<u8>, memor
     Content::uncompressed(unsafe { from_raw_parts(buffer.as_ptr(), count * width) })
 }
 
-/// Turns a page of decimals with an encoding for strings into a plain one.
+/// Turns a page of decimals or bytes with an encoding for strings into a plain one.
 pub fn make_plain<'a>(content: Content, encoding: Encoding, most: usize, physical: Physical, plain: &mut Buffer<u8>, buffers: &mut StringBuffers, memory: &ReadMemory) -> Content<'a> {
     /// Real decimals have up to 38 digits, which need 16 bytes.
     const LONGEST: usize = 1 << 10;
@@ -453,7 +453,8 @@ pub fn make_plain<'a>(content: Content, encoding: Encoding, most: usize, physica
         left -= values.len();
         buffers.start_batch();
         strings.read(values, buffers, memory);
-        require(values.iter().all(|value| value.len() <= LONGEST), "a decimal is too long");
+        let is_right = |value: &Bytes| if let Physical::FixedBytes(size) = physical { value.len() == size } else { value.len() <= LONGEST };
+        require(values.iter().all(is_right), "a value has another length than it should");
         let more: usize = values.iter().map(|value| size_of::<u32>() + value.len()).sum();
         plain.make_room(plain.len() + more + PADDING, memory);
         for value in values {

@@ -3,7 +3,7 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use crate::{Arithmetic, Bytes, ColumnType, calendar::DAY, generate::division::rounded_down, intervals, large, uuid};
+use crate::{Arithmetic, Bytes, ColumnType, calendar::DAY, generate::division::rounded_down, intervals, large, text::text_at, uuid};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use std::array::from_fn;
 
@@ -26,6 +26,8 @@ pub enum Decoder {
     Intervals,
     /// [UUIDs](uuid) with 16 bytes as texts. `extra` is memory for [`LEN`](uuid::LEN) bytes of each value.
     Uuids,
+    /// Texts with the same length, one right after the other. `extra` is their length, as 64 bits. They stay where they are.
+    SameLength,
     /// The low halves of 64-bit integers. `extra` isn't used.
     Narrow,
     /// Integers with 32 bits as ones with 64. `extra` isn't used.
@@ -53,6 +55,8 @@ pub enum Conversion {
     Unsigned64,
     /// 16 bytes that become a text, see [`uuid`].
     Uuid,
+    /// This many bytes, for a [`Type::Blob`](crate::Type::Blob).
+    Bytes(u32),
 }
 
 /// How timestamps and times of a day are stored, if it's not as a number of microseconds.
@@ -108,12 +112,13 @@ impl Decoder {
                     Conversion::Time(unit) => unit as usize,
                     Conversion::Unsigned32 => 3,
                     Conversion::Unsigned64 => 4,
-                    Conversion::Uuid => unreachable!("these are texts"),
+                    Conversion::Uuid | Conversion::Bytes(_) => unreachable!("these are texts"),
                 };
                 return (Self::OTHERS + 4) * 3 + number;
             }
             Decoder::Intervals => return (Self::OTHERS + 4) * 3 + 5,
             Decoder::Uuids => return (Self::OTHERS + 4) * 3 + 6,
+            Decoder::SameLength => return (Self::OTHERS + 4) * 3 + 7,
         };
         kind * 3 + ty as usize
     }
@@ -191,6 +196,17 @@ impl Decoder {
                     advance(f, out, size_of::<Bytes>());
                 });
             }
+            Decoder::SameLength => {
+                let (left, len) = (f.lsl_x(groups, 3), f.ldr_x(extra, 0));
+                let (left, len) = (f.variable(left), f.variable(len));
+                repeat(&mut f, left, |f| {
+                    let result = text_at(f, len.fixed(), input.fixed());
+                    f.stp_x(result[0], result[1], out, 0);
+                    let next = f.add_p(input, len);
+                    f.set(input, next);
+                    advance(f, out, size_of::<Bytes>());
+                });
+            }
             Decoder::Narrow => {
                 repeat(&mut f, groups, |f| {
                     let [a, b, c, d] = [0, 16, 32, 48].map(|at| f.ldur_q(input, at));
@@ -215,7 +231,7 @@ impl Decoder {
                     match conversion {
                         Conversion::Time(unit) => timestamps(f, unit, input, out),
                         Conversion::Unsigned32 | Conversion::Unsigned64 => unsigned(f, conversion, input, out),
-                        Conversion::Uuid => unreachable!("these are texts"),
+                        Conversion::Uuid | Conversion::Bytes(_) => unreachable!("these are texts"),
                     }
                     advance(f, input, if conversion == Conversion::Time(TimeUnit::Julian) { 8 * 12 } else { 64 });
                     advance(f, out, 64);

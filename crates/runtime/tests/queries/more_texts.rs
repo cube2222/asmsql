@@ -84,7 +84,9 @@ fn encodings() {
     for encoding in ["base64", "hex"] {
         assert_eq!(column(&format!("decode(encode(s, '{encoding}'), '{encoding}') = s")), "true|NULL|true|true|true|true|true");
     }
-    assert_eq!(run("SELECT decode('YWI=', 'base64'), decode('6A6b', 'hex'), from_base64(to_base64('ż')), unhex('41'), decode(NULL, 'hex'), length(encode(repeat('a', 1000), 'base64'))").unwrap().concat(), ["ab", "jk", "ż", "A", "NULL", "1336"]);
+    assert_eq!(run("SELECT decode('YWI=', 'base64'), decode('6A6b', 'hex'), from_base64(to_base64('ż')), unhex('41'), decode(NULL, 'hex'), length(encode(repeat('a', 1000), 'base64'))").unwrap().concat(), ["\\x6162", "\\x6a6b", "\\xc5bc", "\\x41", "NULL", "1336"]);
+    // These are bytes, so another function makes a text of them.
+    assert_eq!(run("SELECT decode(decode('YWI=', 'base64')), convert_from(decode('6A6b', 'hex'), 'UTF8'), decode(from_base64(to_base64('ż'))), decode(unhex('41'))").unwrap().concat(), ["ab", "jk", "ż", "A"]);
     for wrong in ["decode('YWI', 'base64')", "decode('YW$=', 'base64')", "decode(s, 'base64') FROM t"] {
         assert!(error(&format!("SELECT {wrong}")).contains("a text isn't valid base64"), "{wrong}");
     }

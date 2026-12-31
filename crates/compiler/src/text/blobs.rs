@@ -8,10 +8,10 @@
 //!
 //! The first line also has the way in which they are printed. Kernels read that one, and texts without any backslash, which stand for themselves. All others are left to plain Rust.
 
-use super::{Bytes, Encoding, TextVars, TextWork, length, parse::InTexts, quote::branch_if_any, text_at};
+use super::{Bytes, Encoding, TextVars, TextWork, constants, length, parse::InTexts, quote::branch_if_any, text_at};
 use crate::{generate::first_bytes, lines::{OfValues, Source}};
 use backend::{B16, BitRange, Builder, Cond, Function, Mask, Val, X};
-use std::mem::offset_of;
+use std::{mem::offset_of, ops::Range};
 
 /// What comes before the digits.
 pub const START: &[u8; 2] = b"\\x";
@@ -48,6 +48,11 @@ pub fn read(text: &[u8]) -> Option<Vec<u8>> {
         rest = after;
     }
     Some(bytes)
+}
+
+/// What generated code reads to make texts of bytes that are somewhere already.
+pub fn memory() -> Range<usize> {
+    constants()
 }
 
 /// How bytes are printed.

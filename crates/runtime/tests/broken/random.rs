@@ -29,6 +29,12 @@ pub fn file(seed: u64) -> File {
         let values = (0..rows).map(|_| (random.below(9) > 0).then(|| random.below(most) as i64)).collect();
         columns.push(TestColumn::new("interval_1", Type::Interval(IntervalKind::Parts), values, true));
     }
+    if random.below(4) == 0 {
+        let len = *random.pick(&[1, 3, 12, 13, 16, 200, 3000]);
+        let texts: Vec<String> = (0..*random.pick(&[1, 5, 100])).map(|_| (0..len).map(|_| *random.pick(&['\0', '\x01', 'a', 'b', '\x7f'])).collect()).collect();
+        let values = (0..rows).map(|_| (random.below(9) > 0).then(|| random.below(texts.len()) as i64)).collect();
+        columns.push(TestColumn { texts, ..TestColumn::new("bytes_1", Type::Blob, values, true) });
+    }
     let lists: Vec<ListColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| random_lists(i, rows, &mut random)).collect();
     let nested: Vec<NestedColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| {
         let depth = 1 + random.below(4);
@@ -152,6 +158,11 @@ pub fn queries_for(names: &[String], types: &[Type], random: &mut Random) -> Vec
                 format!("SELECT count(*) FROM t WHERE {name} LIKE '%a_b%' OR {name} ILIKE 'ß%'"),
                 format!("SELECT regexp_replace({name}, '(\\w+) ', '\\1-') FROM t"),
                 format!("SELECT {name} FROM t WHERE {name} > 'b' AND {name} <> ''"),
+            ]),
+            Type::Blob => queries.extend([
+                format!("SELECT length({name}), hex({name}), md5({name}), substring({name}, 2, 5), {name} || {name} FROM t"),
+                format!("SELECT count(*) FROM t WHERE {name} = 'a' OR {name} > 'ab'"),
+                format!("SELECT decode({name}) FROM t WHERE {name} IN ('a', X'000000')"),
             ]),
             Type::Json => queries.extend([format!("SELECT {name}->>'$', {name}->'a', {name}->0 FROM t"), format!("SELECT TRY_CAST({name} AS INTEGER) FROM t")]),
             Type::Float32 | Type::Float64 => queries.push(format!("SELECT count(*) FROM t WHERE {name} / 2 > 1")),

@@ -78,7 +78,7 @@ impl BatchMemory {
     }
 
     /// Where the next string is. It's only copied if it isn't in one piece.
-    fn next_string(&mut self, content: &mut Content, len: usize, memory: &ReadMemory) -> *const u8 {
+    pub fn next_string(&mut self, content: &mut Content, len: usize, memory: &ReadMemory) -> *const u8 {
         require(len <= content.len(), TOO_LONG);
         if len <= content.in_one_piece() {
             return content.take(len).as_ptr();

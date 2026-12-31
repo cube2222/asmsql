@@ -330,7 +330,7 @@ impl Stored {
         for bound in [&mut self.min, &mut self.max] {
             *bound = bound.and_then(|value| match conversion {
                 Conversion::Time(TimeUnit::Milliseconds) => value.checked_mul(1000),
-                Conversion::Time(TimeUnit::Julian) | Conversion::Uuid => None,
+                Conversion::Time(TimeUnit::Julian) | Conversion::Uuid | Conversion::Bytes(_) => None,
                 Conversion::Unsigned32 => Some(value as u32 as i64),
                 Conversion::Unsigned64 => Some(value ^ i64::MIN),
             });
@@ -666,6 +666,7 @@ impl SchemaElement {
             (_, Ok(Meaning::Unsigned32)) => Some(Conversion::Unsigned32),
             (_, Ok(Meaning::Unsigned64)) => Some(Conversion::Unsigned64),
             (_, Ok(Meaning::Uuid)) => Some(Conversion::Uuid),
+            (Some(FIXED_LEN_BYTE_ARRAY), Ok(Meaning::Itself)) => u32::try_from(self.len).ok().map(Conversion::Bytes),
             _ => None,
         }
     }
@@ -693,6 +694,7 @@ impl SchemaElement {
             (INT64, Meaning::Timestamp { .. }) => Ok(Type::TimestampTz(Zone::utc())),
             (INT64, Meaning::Nanoseconds { .. }) => Ok(Type::TimestampTzNs(Zone::utc())),
             (FIXED_LEN_BYTE_ARRAY, Meaning::Interval) if self.len == IN_FILE as i64 => Ok(Type::Interval(IntervalKind::Parts)),
+            (FIXED_LEN_BYTE_ARRAY, Meaning::Itself) if (1..=i32::MAX as i64).contains(&self.len) => Ok(Type::Blob),
             (FIXED_LEN_BYTE_ARRAY, Meaning::Uuid) if self.len == uuid::IN_FILE as i64 => Ok(Type::Text),
             (_, Meaning::Decimal(Decimal { digits: 39.., .. })) => Err("a decimal with more than 38 digits"),
             (_, Meaning::Decimal(Decimal { digits, scale })) if digits < 1 || !(0..=digits).contains(&scale) => Err("a decimal with an impossible number of digits"),
@@ -1284,6 +1286,10 @@ mod tests {
         assert_eq!(ty(INT64, Some(10), none, None), Ok(Type::Timestamp));
         assert_eq!(ty(INT96, None, none, None), Ok(Type::Timestamp));
 
+        // The length says nothing about what's in there. Everything with a meaning that we don't know, such as `FLOAT16`, stays an error.
+        let fixed = |len, logical| SchemaElement { physical: Some(FIXED_LEN_BYTE_ARRAY), len, logical, ..Default::default() }.column_type();
+        assert_eq!((fixed(2, None), fixed(2, Some(Meaning::Other)), fixed(0, None)), (Ok(Type::Blob), Err("whose type can't be read yet"), Err("whose type can't be read yet")));
+
         let time = |unit| Some(Meaning::Time { unit });
         assert_eq!((ty(INT32, Some(7), none, time(Some(TimeUnit::Milliseconds))), ty(INT64, None, none, Some(Meaning::TimeNs))), (Ok(Type::Time), Ok(Type::TimeNs)));
         assert_eq!((ty(INT64, Some(8), none, None), ty(INT64, Some(8), none, time(None))), (Ok(Type::Time), Ok(Type::Time)));
@@ -1316,6 +1322,16 @@ mod tests {
         assert_eq!(bounds(5, INT32, integers), (Some(-2), Some(1)));
         assert_eq!(bounds(1, FIXED_LEN_BYTE_ARRAY, decimals), (None, None));
         assert_eq!(bounds(5, FIXED_LEN_BYTE_ARRAY, decimals), (Some(-2), Some(1)));
+
+        // The same for bytes, where the largest ones are those above 127. With a sign, they'd be the smallest ones.
+        let bounds_of_bytes = |first_field: u8| {
+            let bytes = [first_field << 4 | 8, 2, 0xff, 0, 0x18, 2, b'a', b'b', 0];
+            let mut stored = Stored::parse(&mut Reader::new(&bytes), FIXED_LEN_BYTE_ARRAY);
+            stored.adapt(Type::Blob, Some(Conversion::Bytes(2)), &mut vec![]);
+            stored.of(Type::Blob, &bytes).texts.map(|bound| bound.map(<[u8]>::to_vec))
+        };
+        assert_eq!(bounds_of_bytes(1), [None, None]);
+        assert_eq!(bounds_of_bytes(5), [Some(b"ab".to_vec()), Some(vec![0xff, 0])]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Bytes, as the type `BLOB`. They're stored like texts, so most of this is about queries that have to give the same for both, whatever the bytes are.
 
-use super::common::{Cell, InTime, Random, Row, all_on_disk, cells, check_any_order, grouping_engines, options, results, sorting_engines};
+use super::common::{Cell, Directory, InTime, Random, Row, all_on_disk, cells, check_any_order, grouping_engines, options, results, sorting_engines};
 use compiler::Type;
 use runtime::{Engine, MemoryColumn, MemoryTable, Options};
 
@@ -245,4 +245,32 @@ fn characters_of_bytes() {
     assert!(engine.query("SELECT max(decode(cut)) FROM t").unwrap_err().to_string().contains("aren't valid UTF-8"));
     // Only the rows that are left matter.
     assert_eq!(text(&engine, "SELECT count(decode(cut)) > 0 FROM t WHERE try(decode(cut)) IS NOT NULL"), "true");
+}
+
+/// In CSV and JSON, they look as in a result. In Parquet, they're bytes for everybody else, but we read those without a label as text.
+#[test]
+fn files_with_bytes() {
+    let directory = Directory::new("blobs-files");
+    let root = directory.0.display().to_string();
+    let mut random = Random(5);
+    let all = random_bytes(&mut random);
+    let mut engine = Engine::new(options());
+    engine.add("t", table(5000, &all, &mut random));
+    for name in ["t.parquet", "v2.parquet", "t.csv", "t.json"] {
+        let options = if name == "v2.parquet" { " (PARQUET_VERSION v2)" } else { "" };
+        engine.query(&format!("COPY (SELECT n, b, [b, NULL, b] AS l, {{'b': b}} AS s FROM t) TO '{root}/{name}'{options}")).unwrap();
+    }
+    let ours = engine.query("SELECT n, hex(b), hex(l[3]), hex(s.b) FROM (SELECT n, b, [b, NULL, b] AS l, {'b': b} AS s FROM t)").unwrap();
+    for name in ["t.parquet", "v2.parquet"] {
+        let queries = [format!("SELECT n, hex(b), hex(l[3]), hex(s.b) FROM '{root}/{name}'"), format!("SELECT DISTINCT typeof(b), typeof(l), typeof(s) FROM '{root}/{name}'")];
+        let [rows, types] = &results("", &queries)[..] else { panic!("there are two") };
+        check_any_order(name, &ours, rows.as_ref().unwrap());
+        assert_eq!(types.as_ref().unwrap(), &[["BLOB", "BLOB[]", "STRUCT(b BLOB)"].map(|name| Some(Cell::Text(name.into()))).to_vec()]);
+        let again = engine.query(&format!("SELECT count(*), count(*) FILTER (WHERE convert_to(f.b, 'UTF8') IS DISTINCT FROM t.b) FROM '{root}/{name}' AS f JOIN t USING (n)")).unwrap();
+        assert_eq!(cells(&again), [[5000, 0].map(|number| Some(Cell::Number(number)))]);
+    }
+    for (name, list) in [("t.csv", "f.l = [t.b, NULL, t.b]::VARCHAR"), ("t.json", "(f.l->>2)::BLOB IS NOT DISTINCT FROM t.b")] {
+        let again = engine.query(&format!("SELECT count(*), count(*) FILTER (WHERE f.b::BLOB IS DISTINCT FROM t.b), count(*) FILTER (WHERE {list}) FROM '{root}/{name}' AS f JOIN t USING (n)")).unwrap();
+        assert_eq!(cells(&again), [[5000, 0, 5000].map(|number| Some(Cell::Number(number)))], "{name}");
+    }
 }

@@ -391,6 +391,9 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
             last.is_none_or(|chunk| chunk.room - chunk.rows < count)
         };
         let to = if has_key { &mut *chunks } else { without_key };
+        if let Some(writer) = writer.as_mut().filter(|writer| has_key && writer.has_many(texts)) {
+            writer.take(to, texts, false)?;
+        }
         if is_full(to) {
             let last = to.last_mut().filter(|chunk| shared.orders.is_empty() || chunk.morsel == *morsel);
             let room = last.map_or(FIRST_CHUNK, |chunk| (2 * chunk.room).min(*most_rows)).max(count);

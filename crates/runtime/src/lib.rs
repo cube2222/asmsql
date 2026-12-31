@@ -67,6 +67,7 @@ mod text;
 mod totals;
 mod union;
 mod unnest;
+mod wanted;
 mod web;
 mod zstd;
 
@@ -761,6 +762,8 @@ impl Engine {
         let kernels = &TextKernels::new(columns, memory);
         let facts = || table.facts();
         let casts = &Casts::new(scan, &facts, memory);
+        let in_files = if let Table::Files(files) = table { Some(files.wanted(scan)) } else { None };
+        let of_files = || in_files.as_ref().expect("it's made of files");
         let failure = Failure::default();
         let (lines, mut threads, mut skipping) = (OnceLock::new(), self.options.threads, Skipping::default());
         // If there are only few row groups, others can help with them later.
@@ -787,9 +790,9 @@ impl Engine {
             Table::Files(files @ FileTable { contents: Contents::Parquet(table), .. }) => {
                 // Nobody knows where the first of the chosen rows are.
                 let (known, enough) = (files.known().expect("row groups are its pieces"), scan.enough.filter(|_| chosen.is_none()));
-                let (mut morsels, pool) = (table.morsels(scan, known.needed(scan, enough), chosen), self.read_buffers.clone());
+                let (mut morsels, pool) = (table.morsels(&of_files().wanted, known.needed(scan, enough), scan.finds_places, chosen), self.read_buffers.clone());
                 if part == Part::Sample {
-                    table.sample(scan, &mut morsels);
+                    table.sample(&of_files().wanted, &mut morsels);
                 }
                 let best = scan.best_first.as_ref().map(|best| table.best_first(known, &mut morsels, best));
                 let is_certain = !scan.is_filtered && chosen.is_none() && scan.best_first.as_ref().is_some_and(|best| !best.are_groups);
@@ -797,9 +800,9 @@ impl Engine {
                     bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
                 }
                 if part == Part::All {
-                    stop.note(|| table.reading(scan, &morsels));
+                    stop.note(|| table.reading(&of_files().wanted, &morsels));
                 }
-                most = fitting(threads, table.usual_memory(scan, &morsels));
+                most = fitting(threads, table.usual_memory(&of_files().wanted, &morsels));
                 threads = most.min(morsels.len().max(1));
                 let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
                 // The network should be busy right away.
@@ -817,8 +820,8 @@ impl Engine {
                 let budget = Budget::new(start, self.options.memory - files.in_memory);
                 counted = best.map(|_| (budget.clone(), morsels.len()));
                 // A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
-                skipping = Skipping::new(table, scan, part == Part::Sample || chosen.is_some(), self.options.skip);
-                let morsels = table.narrowed(morsels, scan, skipping.clone(), stop);
+                skipping = Skipping::new(table, &of_files().wanted, scan, part == Part::Sample || chosen.is_some(), self.options.skip);
+                let morsels = table.narrowed(morsels, &of_files().wanted, skipping.clone(), stop);
                 let fetch = schedule::fetch_all(morsels, |morsel, data| Morsel::Parquet(morsel, Arc::new(data)), sender, budget, pool, stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
@@ -827,8 +830,8 @@ impl Engine {
                 if part == Part::All {
                     stop.note(|| table.reading(needed));
                 }
-                threads = fitting(threads, table.usual_memory(columns, pieces));
-                lines.get_or_init(|| lines::Scan::new(table.clone(), needed, pieces, 0, scan, kernels, &self.read_buffers, &failure));
+                threads = fitting(threads, table.usual_memory(&of_files().wanted, pieces));
+                lines.get_or_init(|| lines::Scan::new(table.clone(), needed, pieces, 0, &of_files().wanted, memory, &self.read_buffers, &failure));
                 let morsels = table.morsels(needed, pieces, 0);
                 let streamed = table.streams(needed, pieces);
                 // Those that are decompressed need room for what comes out of them.
@@ -870,15 +873,15 @@ impl Engine {
             (Table::Files(files @ FileTable { contents: Contents::Parquet(table), .. }), Morsel::Parquet(morsel, data)) => {
                 let give = |morsel| give(Morsel::Parquet(morsel, data.clone()));
                 let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given: &given };
-                let reading = Reading { skipping: &skipping, columns: kernels, stop };
+                let reading = Reading { skipping: &skipping, wanted: &of_files().wanted, stop };
                 let chosen = chosen.map(|chosen| (chosen, table.parts_in(&morsel)));
                 let ColumnBuffers { parquet, outputs, .. } = buffers;
-                files.read(morsel.file, (kernels, casts), chosen, (outputs, memory), sink, |columns, to| table.run(morsel, &data, &reading, columns, parquet, memory, to, &sharing))
+                files.read(morsel.file, (kernels, of_files(), casts), chosen, (outputs, memory), sink, |to| table.run(morsel, &data, &reading, parquet, memory, to, &sharing))
             }
             (Table::Files(files), Morsel::Lines(morsel, data)) => {
                 let lines = lines.get().expect("the scan has started");
                 let ColumnBuffers { lines: buffers, outputs, .. } = buffers;
-                files.read(morsel.file, (kernels, casts), None, (outputs, memory), sink, |_, to| lines.run(morsel, data, buffers, memory, to, stop))
+                files.read(morsel.file, (kernels, of_files(), casts), None, (outputs, memory), sink, |to| lines.run(morsel, data, buffers, memory, to, stop))
             }
             _ => unreachable!("morsels belong to their table"),
         };

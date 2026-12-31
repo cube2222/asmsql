@@ -16,6 +16,7 @@ use crate::{
     sink::Sink,
     skipping::{Known, Pieces},
     union::SideSink,
+    wanted::InFiles,
 };
 use compiler::{Facts, Scan, Schema, Type};
 use extension::OpenFile;
@@ -175,6 +176,17 @@ impl FileTable {
         self.known_schema().facts.clone()
     }
 
+    /// How many columns the files have themselves. The others come after them.
+    pub fn count_in_files(&self) -> usize {
+        self.columns.count_in_files()
+    }
+
+    /// What a scan wants of the files.
+    pub fn wanted(&self, scan: &Scan) -> InFiles {
+        let types: Vec<Type> = self.known_schema().facts.columns.iter().take(self.count_in_files()).map(|column| column.ty).collect();
+        InFiles::new(scan, &types)
+    }
+
     pub fn files(&self) -> &[Arc<dyn Storage>] {
         &self.files
     }
@@ -264,18 +276,18 @@ impl FileTable {
     pub fn read(
         &self,
         file: usize,
-        (kernels, casts): (&TextKernels, &Casts),
+        (kernels, in_files, casts): (&TextKernels, &InFiles, &Casts),
         chosen: Option<(&ChosenRows, Range<usize>)>,
         (buffers, memory): (&mut Vec<OutputsBuffers>, &ReadMemory),
         sink: &mut dyn Sink,
-        read: impl FnOnce(&TextKernels, &mut FromFile) -> Result<()>,
+        read: impl FnOnce(&mut FromFile) -> Result<()>,
     ) -> Result<()> {
-        let read = |kernels: &TextKernels, sink: &mut dyn Sink| {
+        let read = |kernels: &TextKernels, in_files: &InFiles, sink: &mut dyn Sink| {
             let chosen = chosen.map(|(chosen, parts)| chosen.of_morsels(parts, kernels.columns));
-            read(kernels, &mut FromFile::new(kernels, (&self.columns, file), chosen, buffers, memory, sink))
+            read(&mut FromFile::new((kernels, in_files), (&self.columns, file), chosen, buffers, memory, sink))
         };
-        let Some(cast) = casts.of_file(self, file) else { return read(kernels, sink) };
+        let Some(cast) = casts.of_file(self, file) else { return read(kernels, in_files, sink) };
         let explain = |column: usize, error: Error| cast.explained(casts.scan, self, file, column, error);
-        read(&cast.kernels, &mut SideSink::new(&cast.shared, sink, Some(&explain)))
+        read(&cast.kernels, &cast.in_files, &mut SideSink::new(&cast.shared, sink, Some(&explain)))
     }
 }

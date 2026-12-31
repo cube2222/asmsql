@@ -1,5 +1,6 @@
 //! Strings, and functions of them. While a column is read, a kernel calculates a function for many strings at once.
 
+pub mod blobs;
 mod calculated_like;
 mod capitalize;
 mod case;
@@ -156,6 +157,10 @@ pub enum TextFunction {
     Encode(Encoding),
     Decode(Encoding),
     IsEncoded(Encoding),
+    /// The [bytes](blobs) that a text stands for. If it doesn't stand for any, that's nothing, and [`Parse`](Self::Parse) says so.
+    ReadBytes,
+    /// Whether it's valid UTF-8.
+    IsUtf8,
     /// With other characters in place of some of them.
     Translate(Translate),
     Pad(Pad),
@@ -213,6 +218,7 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
             TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
             TextFunction::LargeDecimal { digits, scale } => unsafe { large::parse::parse_unusual(some, *digits, *scale, to.cast(), work) },
+            TextFunction::ReadBytes => blobs::read_unusual(some, to.cast(), work),
             TextFunction::ReadInterval { explains, can_be_cut } => read_intervals::read_unusual(some, *explains, *can_be_cut, to.cast(), work),
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
             TextFunction::JsonContains(contains) => some.iter().enumerate().for_each(|(i, text)| unsafe { to.cast::<i32>().add(i).write_unaligned(contains.apply(text.bytes()) as i32) }),
@@ -263,13 +269,14 @@ impl TextFunction {
     pub fn ty(&self) -> Type {
         match self {
             TextFunction::List(function) => function.ty(),
-            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) | TextFunction::IsEncoded(_) => Type::Boolean,
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) | TextFunction::IsEncoded(_) | TextFunction::IsUtf8 => Type::Boolean,
             TextFunction::Hash | TextFunction::CodePoint => Type::Int32,
             TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart { .. } => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } | TextFunction::IntervalLength => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             TextFunction::LargeDecimal { digits, scale } => Type::LargeDecimal { digits: *digits, scale: *scale },
             TextFunction::ReadInterval { .. } => Type::Interval(IntervalKind::Parts),
+            TextFunction::ReadBytes => Type::Blob,
             _ if self.makes_text() => Type::Text,
             TextFunction::Regex(regex) => regex.ty(),
             TextFunction::Parse { ty, .. } => *ty,
@@ -284,7 +291,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText { .. } | TextFunction::JsonString | TextFunction::Reverse | TextFunction::FormatNumber(_) | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. })
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText { .. } | TextFunction::JsonString | TextFunction::Reverse | TextFunction::FormatNumber(_) | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } | TextFunction::ReadBytes)
     }
 
     /// How the results are stored.
@@ -300,7 +307,7 @@ impl TextFunction {
     pub fn bounds(&self) -> Bounds {
         match self {
             TextFunction::Like(pattern) if pattern.matches_all() => Bounds::constant(1),
-            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::IsEncoded(_) => Type::Boolean.limits(),
+            TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::IsEncoded(_) | TextFunction::IsUtf8 => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters | TextFunction::Position(_) => Bounds::new(0, i32::MAX as i64),
             TextFunction::CodePoint => Bounds::new(0, 0x1f_ffff),
             TextFunction::Prefix(64) => Bounds::ANY,
@@ -324,6 +331,7 @@ impl TextFunction {
             TextFunction::In(list) => list.contains(text) as i64,
             TextFunction::Like(pattern) => pattern.matches(text) as i64,
             TextFunction::IsEncoded(encoding) => encoding.simple_is_encoded(text) as i64,
+            TextFunction::IsUtf8 => str::from_utf8(text).is_ok() as i64,
             TextFunction::JsonContains(contains) => contains.apply(text) as i64,
             TextFunction::Length => text.len() as i64,
             TextFunction::Characters => text.iter().filter(|byte| !is_continuation(**byte)).count() as i64,
@@ -369,6 +377,7 @@ impl TextFunction {
             TextFunction::Regex(regex) => regex.apply_text(text),
             TextFunction::List(function) => function.apply_text(text),
             TextFunction::LargeDecimal { digits, scale } => large::parse::parsed(text, *digits, *scale).map_or(vec![], large::to_bytes),
+            TextFunction::ReadBytes => blobs::read(text).unwrap_or_default(),
             TextFunction::ReadInterval { explains, can_be_cut } => read_intervals::simple(text, *explains, *can_be_cut),
             // It stays as it is, and the second number says whether it's valid.
             TextFunction::Parse { ty: Type::Json, .. } => text.to_vec(),
@@ -418,6 +427,7 @@ impl TextFunction {
             TextFunction::ParseMoment { format, .. } => return format.kernel(),
             TextFunction::LargeDecimal { digits, scale } => return large::parse::kernel(*digits, *scale),
             TextFunction::ReadInterval { explains, .. } => return read_intervals::kernel(*explains),
+            TextFunction::ReadBytes => return blobs::kernel(true),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
             TextFunction::JsonContains(contains) => return contains.kernel(),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
@@ -493,7 +503,8 @@ impl TextFunction {
             TextFunction::Translate(translate) => translate.work_size(lens),
             TextFunction::Pad(pad) => pad.work_size(lens),
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
-            TextFunction::Parse { explains, .. } => parse::work_size(lens, *explains, parse::AROUND),
+            TextFunction::Parse { explains, ty } => parse::work_size(lens, *explains, parse::around(*ty)),
+            TextFunction::ReadBytes => WorkSize { strings: lens.sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::ParseMoment { format, explains } => parse::work_size(lens, *explains, format.around()),
             TextFunction::LargeDecimal { .. } => WorkSize { strings: lens.count() * large::LONGEST + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::ReadInterval { .. } => read_intervals::work_size(lens),
@@ -514,6 +525,7 @@ impl TextFunction {
             TextFunction::In(list) => list.emit(f, text),
             TextFunction::Like(pattern) => search::matches(f, text, pattern),
             TextFunction::IsEncoded(encoding) => encoding.is_encoded(f, text),
+            TextFunction::IsUtf8 => blobs::is_utf8(f, text),
             TextFunction::Length => length(f, first),
             TextFunction::Characters => characters(f, first, rest),
             TextFunction::CodePoint => code_point(f, text),
@@ -609,6 +621,7 @@ impl TextFunction {
             TextFunction::ParseMoment { format, .. } => format.memory(),
             TextFunction::LargeDecimal { .. } => large::parse::memory(),
             TextFunction::ReadInterval { .. } => read_intervals::memory(),
+            TextFunction::ReadBytes => Encoding::Hex.memory(),
             TextFunction::FormatNumber(format) => vec![format.memory()],
             TextFunction::Json(function) => function.memory(),
             TextFunction::JsonString => vec![json::string::memory()],
@@ -951,6 +964,8 @@ impl fmt::Debug for TextFunction {
             TextFunction::Encode(encoding) => write!(f, "Encode({encoding:?})"),
             TextFunction::Decode(encoding) => write!(f, "Decode({encoding:?})"),
             TextFunction::IsEncoded(encoding) => write!(f, "IsEncoded({encoding:?})"),
+            TextFunction::ReadBytes => write!(f, "ReadBytes"),
+            TextFunction::IsUtf8 => write!(f, "IsUtf8"),
             TextFunction::Translate(translate) => write!(f, "{translate:?}"),
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),

@@ -4,6 +4,7 @@ pub(crate) mod dates;
 mod array_of;
 mod as_of;
 mod best_rows;
+mod blobs;
 mod changing_json;
 mod copy;
 mod counts;

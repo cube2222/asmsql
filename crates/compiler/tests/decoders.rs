@@ -53,7 +53,7 @@ fn run(decoder: Decoder, input: &[u8], extra: &mut [u8], tables: Option<Range<us
         Decoder::Expand { ty } | Decoder::Gather { ty } | Decoder::Split { ty } => ty,
         Decoder::Narrow | Decoder::Codes { .. } => ColumnType::Int32,
         Decoder::Widen => ColumnType::Int64,
-        Decoder::Intervals | Decoder::Uuids => ColumnType::Text,
+        Decoder::Intervals | Decoder::Uuids | Decoder::SameLength => ColumnType::Text,
     };
     // What comes after the input must not matter.
     let mut padded = vec![0xee; 1];
@@ -220,6 +220,22 @@ fn stored_uuids() {
 }
 
 #[test]
+fn texts_with_the_same_length() {
+    let mut random = Random(13);
+    for len in [1usize, 2, 3, 7, 11, 12, 13, 16, 20, 32, 100] {
+        let mut input: Vec<u8> = (0..VALUES * len).map(|_| random.next() as u8).collect();
+        // Short ones are a part of the result, and there has to be something to read after the last one.
+        input.resize(input.len() + 12, 0xaa);
+        let decoded = run(Decoder::SameLength, &input, &mut (len as u64).to_le_bytes(), Some(compiler::blobs::memory()));
+        for (bytes, text) in input.chunks_exact(len).zip(decoded.as_chunks::<16>().0) {
+            let text = unsafe { text.as_ptr().cast::<Bytes>().read_unaligned() };
+            assert_eq!(text.len(), len);
+            assert!(text.has_address() || text == Bytes::new(bytes));
+        }
+    }
+}
+
+#[test]
 fn narrow() {
     let mut random = Random(5);
     let values: Vec<i64> = (0..VALUES).map(|_| random.next() as i32 as i64).collect();
@@ -301,7 +317,7 @@ fn numbers_are_unique() {
         all.extend((0..=64).map(|width| Decoder::Delta { ty, width }.number()));
     }
     all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Codes { width }.number()));
-    all.extend([Decoder::Narrow, Decoder::Widen, Decoder::Intervals, Decoder::Uuids].map(Decoder::number));
+    all.extend([Decoder::Narrow, Decoder::Widen, Decoder::Intervals, Decoder::Uuids, Decoder::SameLength].map(Decoder::number));
     let units = [TimeUnit::Milliseconds, TimeUnit::Julian].map(Conversion::Time);
     all.extend(units.into_iter().chain([Conversion::Unsigned32, Conversion::Unsigned64]).map(|conversion| Decoder::Convert(conversion).number()));
     all.sort();

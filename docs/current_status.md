@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the interface of extensions, at the step where [CSV and JSON](workdocs/extensions.md#steps) use the same readers as Parquet (step 14), kernels for numbers in [Vortex](workdocs/vortex.md) files, and the type `BLOB`. Next to it: [joins on disk](workdocs/spilling.md), now less space on disk, TPC-H Q10 with little memory, and then the other kinds of joins. [PostgreSQL](workdocs/postgresql.md) goes on once the interface has tables.
+**Running now:** the interface of extensions, at the step where all formats are read through a [`Table` and a `Reader`](workdocs/extensions.md#steps) (step 14), conditions for [Vortex](workdocs/vortex.md) files, and for [PostgreSQL](workdocs/postgresql.md) its catalog, types, and a kernel for rows. Next to it: the other kinds of [joins on disk](workdocs/spilling.md).
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-31, with 1,345 tests, after CSV and JSON use the same readers as Parquet, and joins on disk keep texts from JSON. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-31, with 1,365 tests, after `BLOB`, less memory for joins on disk, kernels for Vortex, and types for what a query wants from a format. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -73,7 +73,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     - A second round is done: `SUMMARIZE`, `USING SAMPLE`, `max(x, 3)`, `LIKE ANY`, `GLOB`, `WITH TIES`, `POSITIONAL JOIN`, `format`, `histogram` and other rare aggregates, `median` and `count(DISTINCT x)` over sliding frames, and temporary tables within one call. (Kuba, 2026-12-30)
 11. **The missing types** are done: unsigned and small integers, large decimals, `STRUCT`, `MAP`, and [functions over lists](workdocs/list-functions.md), also with functions in them, such as `list_transform`. (Kuba) Left are lists of large decimals, sums of lists beyond 64 bits, and rare ones.
 
-    **`BLOB` comes with the extensions,** because PostgreSQL's `bytea`, `binary` in Vortex, and bytes with a fixed length in Parquet need it. It's stored like a text. How it's shown and compared, and which functions take it, as in the other three where they agree: literals such as `'\x00ff'::BLOB`, `encode`, `decode`, `hex`, `length`, `||`, and hashes. It's also written to Parquet, CSV and JSON.
+    **`BLOB` is done,** also for bytes with a fixed length in Parquet. What it does is in the [note on semantics](sql-semantics.md#bytes). PostgreSQL and Vortex get it with their next steps.
 
     **Then look for more differences where all other engines agree, and we do something else,** and fix them. (Kuba) `scripts/semantics/differences.py` asks all four engines 51,000 questions: functions, operators, casts and aggregates with values at their limits, all kinds of clauses, and random queries. It found over 1,200 differences, and all of them are fixed. It also says why where we differ on purpose. Then 199 queries as people really write them, of which 15 failed. They all work now, and are a test: `tests/queries/typical/`. So do 233 more from other areas, also with names from other databases, such as `nvl` and `dateadd`.
 12. **Files in and out:**

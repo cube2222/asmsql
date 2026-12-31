@@ -1,0 +1,106 @@
+//! What a query wants of a table. A format has to return the columns, and can ignore everything else.
+
+use crate::{ColumnType, Condition, KeyCondition, TextCondition, TextKeyCondition, Type};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default)]
+pub struct Wanted {
+    /// Each of them once. A [`ReadBatch`](crate::ReadBatch) numbers them by their places in here.
+    pub columns: Vec<WantedColumn>,
+    pub hints: Hints,
+}
+
+/// A column of the files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WantedColumn {
+    /// Its number in the table.
+    pub number: usize,
+    /// As what its values have to come. That's its type in the file, apart from decimals with more than 18 digits, which can also be a [`Type::LargeDecimal`].
+    pub ty: Type,
+    /// A hint: what the query does with it.
+    pub needs: Needs,
+}
+
+/// All of this can save work, but the engine looks at every row again.
+#[derive(Clone, Debug, Default)]
+pub struct Hints {
+    /// Rows only matter if all of these are true.
+    pub conditions: Vec<Condition>,
+    pub text_conditions: Vec<TextCondition>,
+    pub key_conditions: Vec<KeyCondition>,
+    pub text_key_conditions: Vec<TextKeyCondition>,
+    /// Only so many of the first rows matter.
+    pub enough: Option<usize>,
+    /// Whether the query probably doesn't need all of the table.
+    pub can_end_early: bool,
+}
+
+/// What a query does with a column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Needs {
+    /// Whether a filter needs it. The others are often only needed in few rows.
+    pub is_for_filters: bool,
+    /// Of intervals: whether nobody needs them as a whole, but only their months, days or microseconds.
+    pub only_parts: bool,
+    /// How much of each list.
+    pub lists: ListPart,
+    /// If these are all that's needed of the lists. A reader that [answers](crate::ReadBatch::answers) them doesn't have to make any.
+    pub questions: Vec<ListQuestion>,
+}
+
+impl Needs {
+    pub const ALL: Needs = Needs { is_for_filters: false, only_parts: false, lists: ListPart::All, questions: vec![] };
+}
+
+/// How much of a list some functions need. Another list where that's the same is just as good for them, and can have far fewer values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListPart {
+    All,
+    /// Only how many values there are.
+    Count,
+    /// So many values from the start, or from the end.
+    First(usize),
+    Last(usize),
+}
+
+impl ListPart {
+    /// For functions that need either of both.
+    pub fn and(self, other: ListPart) -> ListPart {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (ListPart::First(a), ListPart::First(b)) => ListPart::First(a.max(b)),
+            (ListPart::Last(a), ListPart::Last(b)) => ListPart::Last(a.max(b)),
+            _ => ListPart::All,
+        }
+    }
+}
+
+/// Something about a list. All of these are null without one. Places are counted from 1, or from the end if they're negative. There's never anything at 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListQuestion {
+    /// How many values it has, also counting nulls.
+    Length,
+    HasNulls,
+    /// Whether one of its values is this one.
+    Has(ListValue),
+    /// The first place where it is, or 0.
+    PlaceOf(ListValue),
+    /// The value at a place.
+    At(i64),
+    /// Whether there's one that isn't null.
+    IsAt(i64),
+}
+
+impl ListQuestion {
+    /// In which type the answers come, given that of the values.
+    pub fn ty(&self, of: Type) -> ColumnType {
+        if let ListQuestion::At(_) = self { of.stored() } else { ColumnType::Int32 }
+    }
+}
+
+/// A value of a list. Numbers have the bits that they have there, and it's never a `NaN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListValue {
+    Number(i64),
+    Text(Arc<[u8]>),
+}

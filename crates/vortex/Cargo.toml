@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+backend = { path = "../backend" }
 extension = { path = "../extension" }
 
 [dev-dependencies]
 libc = "0.2.192"
 random = { path = "../random" }
 runtime = { path = "../runtime" }
+
+[[bench]]
+name = "columns"
+harness = false

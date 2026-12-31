@@ -10,13 +10,12 @@
 
 - **`json_strip_nulls` and `json_merge_patch` take very long for values that are nested extremely deeply,** over 40 s for 300,000 levels, because each level is copied again for the one around it. Nobody has such values by chance.
 
-**What Parquet files can have, and we can't read** (Kuba agreed to all five on 2026-12-30). They come once Parquet has a crate of its own (step 14), most useful first:
+**What Parquet files can have, and we can't read** (Kuba agreed to these on 2026-12-30, and to bytes with a fixed length, which are done). They come once Parquet has a crate of its own (step 14), most useful first:
 
 1. **Columns that are only null.** They have the logical type `UNKNOWN`. PyArrow writes them for columns without any value, as far as we know.
-2. **Plain bytes with a fixed length,** such as a hash, as a [`BLOB`](../current_status.md). Today, they're only read as a decimal, a UUID or an interval.
-3. **LZ4,** in both ways that it's stored: `LZ4_RAW`, and the older one from Hadoop.
-4. **`FLOAT16`,** as for embeddings. It becomes a `FLOAT`.
-5. **Brotli.**
+2. **LZ4,** in both ways that it's stored: `LZ4_RAW`, and the older one from Hadoop.
+3. **`FLOAT16`,** as for embeddings. It becomes a `FLOAT`.
+4. **Brotli.**
 
 `VARIANT` can follow later, as our `JSON`. BSON, LZO and geographic types are left out. Whether something new was added to the format recently, such as ALP for floats, has to be checked.
 

@@ -118,7 +118,7 @@ pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], options: &P
 
 /// How the values of a result with this type are collected, given how they were last time.
 pub fn start_of(ty: Type, are_different: bool) -> Values {
-    if matches!(ty, Type::Text | Type::Json) && !are_different { Values::Repeated(Numbered::default(), vec![]) } else { values_for(ty) }
+    if matches!(ty, Type::Text | Type::Blob | Type::Json) && !are_different { Values::Repeated(Numbered::default(), vec![]) } else { values_for(ty) }
 }
 
 /// The same for values in lists.

@@ -7,6 +7,7 @@ use crate::{
     file_table::FileTable,
     limit::QueryMemory,
     union::Shared,
+    wanted::InFiles,
 };
 use compiler::{Column, Facts, Scan, Side, SideScan, Type};
 use std::sync::{Arc, Mutex};
@@ -28,6 +29,7 @@ pub struct Cast<'a> {
     // These use the side, so they come before it.
     pub shared: Shared<'a>,
     pub kernels: TextKernels<'a>,
+    pub in_files: InFiles,
     _side: Box<SideScan>,
 }
 
@@ -53,10 +55,12 @@ impl<'a> Casts<'a> {
                 *column = Column::any(Type::LargeDecimal { digits, scale }, true);
             }
         }
+        let mut types: Vec<Type> = facts.columns.iter().take(table.count_in_files()).map(|column| column.ty).collect();
+        others.iter().filter_map(|(number, from, _)| Some((number, from.as_ref()?))).for_each(|(number, from)| types[*number] = from.without_small());
         let side = Box::new(SideScan::new(self.scan, &Side::of_file(&facts, &others)));
         // It never moves, and is only dropped after the others.
         let lasting: &'a SideScan = unsafe { &*(&raw const *side) };
-        let cast = Cast { others, shared: Shared::new(lasting, self.scan, self.memory), kernels: TextKernels::new(&lasting.scan.columns, self.memory), _side: side };
+        let cast = Cast { others, shared: Shared::new(lasting, self.scan, self.memory), kernels: TextKernels::new(&lasting.scan.columns, self.memory), in_files: InFiles::new(&lasting.scan, &types), _side: side };
         all.push(Arc::new(cast));
         all.last().cloned()
     }

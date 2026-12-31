@@ -214,6 +214,11 @@ impl DType {
         if let Kind::Number(number) = self.stored().kind { number } else { broken("it has numbers where there should be something else") }
     }
 
+    /// The same if it is one.
+    pub fn number_or_none(&self) -> Option<Number> {
+        if let Kind::Number(number) = self.stored().kind { Some(number) } else { None }
+    }
+
     /// Which of our types this is, or why it can't be read, as the rest of a sentence after the name of the column.
     pub fn ty(&self, zone: Zone) -> Result<Type, String> {
         let unknown = |name: &str| Err(format!("whose type `{name}` can't be read yet"));

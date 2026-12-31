@@ -10,23 +10,31 @@
 //!
 //! The order of the rows is made for differences between neighbors, which the frozen encodings don't have.
 
-use crate::{array::Array, types::Number};
+use crate::{
+    array::{Array, Ascending},
+    types::Number,
+};
 use extension::{broken, require};
 
 /// How many numbers a block has.
 pub const BLOCK: usize = 1024;
 
 pub struct Packed<'a> {
-    bytes: &'a [u8],
+    pub bytes: &'a [u8],
     /// How many bits each number has, and how many an unpacked one has.
-    width: usize,
-    word: usize,
+    pub width: usize,
+    pub word: usize,
     /// How many numbers of the first block come before the first one.
-    offset: usize,
+    pub offset: usize,
 }
 
 /// Which 16 numbers of 128 a row starts with, given the number of the row divided by 8. It's the same the other way around.
 const ORDER: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+
+/// The number of its block that a row starts with.
+pub const fn first_of_row(row: usize) -> usize {
+    ORDER[row / 8] * 16 + row % 8 * 128
+}
 
 impl<'a> Packed<'a> {
     pub fn new(bytes: &'a [u8], number: Number, width: usize, offset: usize, len: usize) -> Self {
@@ -65,24 +73,50 @@ impl<'a> Packed<'a> {
     }
 }
 
+/// Appends the bytes of single numbers, given all bytes of the packed ones, and how many bits each of them has with and without packing. All of them count from the first one of the first block.
+pub fn pick(bytes: &[u8], word: usize, width: usize, numbers: impl Iterator<Item = usize>, out: &mut Vec<u8>) {
+    match word {
+        8 => pick_sized::<1>(bytes, width, numbers, out),
+        16 => pick_sized::<2>(bytes, width, numbers, out),
+        32 => pick_sized::<4>(bytes, width, numbers, out),
+        _ => pick_sized::<8>(bytes, width, numbers, out),
+    }
+}
+
+/// See [`Packed::value`]. The next word of a lane always comes 128 bytes later.
+fn pick_sized<const SIZE: usize>(bytes: &[u8], width: usize, numbers: impl Iterator<Item = usize>, out: &mut Vec<u8>) {
+    let (word, lanes) = (8 * SIZE, BLOCK / 8 / SIZE);
+    let mask = u64::MAX >> (64 - width);
+    let load = |at: usize| {
+        let mut all = [0; 8];
+        all[..SIZE].copy_from_slice(&bytes[at..at + SIZE]);
+        u64::from_le_bytes(all)
+    };
+    for number in numbers {
+        let (block, number) = (number / BLOCK, number % BLOCK);
+        let lane = number % lanes;
+        let first = (ORDER[number % 128 / 16 - lane % 128 / 16] * 8 + number / 128) * width;
+        let (at, shift) = (block * BLOCK / 8 * width + (first / word * lanes + lane) * SIZE, first % word);
+        let low = load(at) >> shift;
+        let bits = if shift + width > word { low | load(at + 128) << (word - shift) } else { low };
+        out.extend(&(bits & mask).to_le_bytes()[..SIZE]);
+    }
+}
+
 /// Values that take the place of others, because these don't fit into an encoding.
 pub struct Patches<'a> {
     /// Where they belong, in order, and how much these are too large by.
-    positions: Vec<usize>,
-    offset: usize,
+    pub positions: Ascending<'a>,
+    pub offset: usize,
     pub values: Box<Array<'a>>,
 }
 
 impl<'a> Patches<'a> {
-    pub fn new(positions: Vec<usize>, offset: usize, values: Box<Array<'a>>) -> Self {
-        require(positions.windows(2).all(|pair| pair[0] < pair[1]), "places in it aren't in order");
-        require(positions.first().is_none_or(|first| *first >= offset), "places in it aren't in order");
-        Patches { positions, offset, values }
-    }
-
     /// The number of the value that a row has, if there's one.
     pub fn find(&self, row: usize) -> Option<usize> {
         let row = row.checked_add(self.offset).unwrap_or_else(|| broken("a size in it is far too large"));
-        self.positions.binary_search(&row).ok()
+        // If one is there twice, the last one counts.
+        let positions = self.positions.all();
+        positions.partition_point(|position| *position <= row).checked_sub(1).filter(|number| positions[*number] == row)
     }
 }

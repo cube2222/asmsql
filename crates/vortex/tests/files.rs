@@ -7,7 +7,10 @@ mod common;
 use common::{InMemory, Limited, block_on, file, files, folder, printed};
 use extension::{Column, Type, Zone, float_order};
 use runtime::{Engine, Options, Value};
-use std::{collections::BTreeSet, sync::atomic::Ordering::Relaxed};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use vortex::{LimitValue, VortexFile};
 
 /// The columns that nothing else can read, because Parquet doesn't have their types.
@@ -52,7 +55,8 @@ fn columns(file: &VortexFile) -> Vec<(String, String, Type)> {
 fn read(file: &VortexFile, column: usize, ty: Type) -> Vec<String> {
     let memory = Limited::new(100 << 20);
     let fetched = block_on(file.read(&[column], 0..file.rows())).unwrap();
-    let mut batches = file.batches(&[(column, ty)], 0..file.rows(), &fetched, &memory);
+    let scan = file.scan(&fetched, &memory);
+    let mut batches = scan.batches(&[(column, ty)], 0..file.rows());
     let mut values = vec![];
     while let Some(mut batch) = batches.next() {
         let count = batch.rows().len();
@@ -60,6 +64,7 @@ fn read(file: &VortexFile, column: usize, ty: Type) -> Vec<String> {
         values.extend((0..count).map(|row| printed(all, row, ty)));
     }
     drop(batches);
+    drop(scan);
     assert_eq!(memory.used.load(Relaxed), 0, "all of it is given back");
     values
 }
@@ -111,7 +116,7 @@ fn all_encodings() {
         let file = InMemory::open(file(&name)).unwrap();
         let columns: Vec<usize> = (0..file.schema().facts.columns.len()).collect();
         let fetched = block_on(file.read(&columns, 0..file.rows())).unwrap();
-        found.extend(file.encodings(&fetched).unwrap().into_iter().map(str::to_string));
+        found.extend(file.encodings_in(&fetched).unwrap().into_iter().map(str::to_string));
     }
     let expected = [
         "fastlanes.bitpacked", "fastlanes.for", "fastlanes.rle", "vortex.alp", "vortex.alprd", "vortex.bool", "vortex.bytebool", "vortex.chunked", "vortex.constant", "vortex.datetimeparts",
@@ -133,16 +138,57 @@ fn some_rows() {
             let start = random::next(&mut state) as usize % file.rows();
             let rows = start..file.rows().min(start + 3000);
             let fetched = block_on(file.read(&[number], rows.clone())).unwrap();
-            let mut batches = file.batches(&[(number, ty)], rows, &fetched, &memory);
+            let scan = file.scan(&fetched, &memory);
+            let mut batches = scan.batches(&[(number, ty)], rows);
             while let Some(mut batch) = batches.next() {
                 let first = batch.rows().start;
-                let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % 7 == 0).collect();
+                // Very few of them can go another way.
+                let one_in = [7, 50][random::next(&mut state) as usize % 2];
+                let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % one_in == 0).collect();
                 let values = batch.some(0, &some).unwrap();
                 for (i, row) in some.iter().enumerate() {
                     assert_eq!(printed(values, i, ty), all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
                 }
             }
         }
+    }
+}
+
+/// Threads that take turns with the rows of a file open each piece of it together.
+#[test]
+fn several_threads() {
+    for name in files() {
+        let file = InMemory::open(file(&name)).unwrap();
+        let columns: Vec<(usize, Type)> = columns(&file).into_iter().enumerate().map(|(number, (_, _, ty))| (number, ty)).collect();
+        let expected: Vec<Vec<String>> = columns.iter().map(|(number, ty)| read(&file, *number, *ty)).collect();
+        let memory = Limited::new(100 << 20);
+        let numbers: Vec<usize> = columns.iter().map(|(number, _)| *number).collect();
+        let fetched = block_on(file.read(&numbers, 0..file.rows())).unwrap();
+        let (scan, next) = (file.scan(&fetched, &memory), AtomicUsize::new(0));
+        // Not a multiple of anything.
+        const ROWS: usize = 777;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let start = ROWS * next.fetch_add(1, Relaxed);
+                        if start >= file.rows() {
+                            return;
+                        }
+                        let mut batches = scan.batches(&columns, start..start + ROWS);
+                        while let Some(mut batch) = batches.next() {
+                            let rows = batch.rows();
+                            for (number, (_, ty)) in columns.iter().enumerate() {
+                                let all = batch.all(number).unwrap();
+                                rows.clone().enumerate().for_each(|(i, row)| assert_eq!(printed(all, i, *ty), expected[number][row], "{name}, column {number}, row {row}"));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        drop(scan);
+        assert_eq!(memory.used.load(Relaxed), 0, "all of it is given back");
     }
 }
 
@@ -157,7 +203,8 @@ fn statistics_are_right() {
             let fetched = block_on(file.read(&[number], 0..file.rows())).unwrap();
             // The numbers and texts of all rows.
             let (mut numbers, mut texts, mut nulls) = (vec![], vec![], vec![]);
-            let mut batches = file.batches(&[(number, ty)], 0..file.rows(), &fetched, &memory);
+            let scan = file.scan(&fetched, &memory);
+            let mut batches = scan.batches(&[(number, ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
                 let all = batch.all(0).unwrap();

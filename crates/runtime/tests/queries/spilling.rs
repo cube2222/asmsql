@@ -34,8 +34,6 @@ struct Fake {
     most_open: AtomicUsize,
     written: Arc<AtomicUsize>,
     read: Arc<AtomicUsize>,
-    /// How many bytes were still there when the last one was closed.
-    left: Arc<AtomicUsize>,
 }
 
 struct FakeDisk {
@@ -43,7 +41,17 @@ struct FakeDisk {
     blocks: Mutex<HashMap<u64, Vec<u8>>>,
     written: Arc<AtomicUsize>,
     read: Arc<AtomicUsize>,
-    left: Arc<AtomicUsize>,
+}
+
+impl Fake {
+    /// No query waits for the last writes, or until the last space is given back, but that doesn't take long.
+    fn is_closed_soon(&self, query: &str) {
+        let start = Instant::now();
+        while self.all.lock().unwrap().iter().any(|disk| disk.strong_count() > 0) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{query}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 struct Shared(Arc<Fake>);
@@ -54,7 +62,7 @@ impl Place for Shared {
     }
 
     fn open(&self) -> io::Result<Arc<dyn Disk>> {
-        let disk = Arc::new(FakeDisk { problem: self.0.problem, blocks: Mutex::default(), written: self.0.written.clone(), read: self.0.read.clone(), left: self.0.left.clone() });
+        let disk = Arc::new(FakeDisk { problem: self.0.problem, blocks: Mutex::default(), written: self.0.written.clone(), read: self.0.read.clone() });
         let mut all = self.0.all.lock().unwrap();
         all.push(Arc::downgrade(&disk));
         self.0.most_open.fetch_max(all.iter().filter(|disk| disk.strong_count() > 0).count(), Relaxed);
@@ -89,13 +97,7 @@ impl Disk for FakeDisk {
     }
 
     fn free(&self, range: Range<u64>) {
-        self.blocks.lock().unwrap().remove(&range.start).expect("nothing is given back twice");
-    }
-}
-
-impl Drop for FakeDisk {
-    fn drop(&mut self) {
-        self.left.store(self.blocks.lock().unwrap().values().map(Vec::len).sum(), Relaxed);
+        self.blocks.lock().unwrap().retain(|start, _| !range.contains(start));
     }
 }
 
@@ -157,8 +159,7 @@ fn groups_that_do_not_fit() {
                 assert_eq!(numbers(&result), expected, "{sql} with {megabytes} MB");
                 on_disk += (megabytes == 40 && result.record.iter().any(|note| note.text.contains("partitions went to disk"))) as usize;
             }
-            assert_eq!(fake.left.load(Relaxed), 0, "{sql}: everything that was read has to be gone");
-            assert!(fake.all.lock().unwrap().iter().all(|disk| disk.strong_count() == 0));
+            fake.is_closed_soon(sql);
             assert!(fake.most_open.load(Relaxed) <= 1);
         }
         assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
@@ -186,7 +187,7 @@ fn sorted_rows_that_do_not_fit() {
         let fake = Arc::new(Fake::default());
         let result = query_in_time(&engine_with(60, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap();
         assert!(result.record.iter().any(|note| note.text.contains("ranges of sorted rows went to disk")), "{sql}");
-        assert!(fake.all.lock().unwrap().iter().all(|disk| disk.strong_count() == 0));
+        fake.is_closed_soon(sql);
         let result = if is_file { crate::common::engine().query(&format!("SELECT * FROM '{}'", path.display())).unwrap() } else { result };
         assert_eq!(result.rows.len(), wanted.len());
         for (row, expected) in result.rows.iter().zip(&expected[wanted]) {
@@ -196,8 +197,7 @@ fn sorted_rows_that_do_not_fit() {
         fake
     };
     for order in ["t DESC, v", "k, v DESC"] {
-        let fake = run(&format!("COPY (SELECT v, k, t FROM t ORDER BY {order}) TO '{}'", path.display()), order, 0..ROWS, true);
-        assert_eq!(fake.left.load(Relaxed), 0, "everything that was read has to be gone");
+        run(&format!("COPY (SELECT v, k, t FROM t ORDER BY {order}) TO '{}'", path.display()), order, 0..ROWS, true);
         // Half of all rows, which is fewer than each thread would keep otherwise.
         run(&format!("COPY (SELECT v, k, t FROM t ORDER BY {order} LIMIT 700000) TO '{}'", path.display()), order, 0..700_000, true);
         // Only a few of the ranges have these.
@@ -258,12 +258,7 @@ fn disks_with_problems() {
             let engine = engine_with(32, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table);
             let error = engine.query(sql).err().unwrap();
             assert_eq!(error.to_string(), message, "{sql}");
-            // Nobody waits for the last writes, but they don't take long.
-            let start = Instant::now();
-            while fake.all.lock().unwrap().iter().any(|disk| disk.strong_count() > 0) {
-                assert!(start.elapsed() < Duration::from_secs(5), "{problem:?}: {sql}");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            fake.is_closed_soon(&format!("{problem:?}: {sql}"));
         }
     }
     // A slow one takes longer, but it works, and it can be cancelled.
@@ -691,6 +686,35 @@ fn uneven_joins() {
         }
     }
     println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}");
+}
+
+/// Each order carries the long text of its customer once customers are on disk, so all orders together have three to six times the limit. That has to work every time, and not only if threads happen to
+/// have the right parts at the right moment.
+#[test]
+fn rows_that_carry_long_texts() {
+    const CUSTOMERS: usize = 40_000;
+    const ORDERS: usize = 200_000;
+    let ints = |values: &mut dyn Iterator<Item = usize>| MemoryColumn::int64(&values.map(|value| value as i64).collect::<Vec<_>>());
+    let text = |customer: usize| format!("customer {customer:05} {}", "with a long comment ".repeat(20));
+    let texts: Vec<Option<String>> = (0..CUSTOMERS).map(|customer| Some(text(customer))).collect();
+    let customers = vec![("k".to_string(), ints(&mut (0..CUSTOMERS))), ("t".into(), MemoryColumn::text(&texts))];
+    let orders = vec![("k".to_string(), ints(&mut (0..ORDERS))), ("c".into(), ints(&mut (0..ORDERS).map(|order| order * 7919 % CUSTOMERS)))];
+    let items = vec![("o".to_string(), ints(&mut (0..3 * ORDERS).map(|item| item * 7919 % ORDERS)))];
+    let engine = |megabytes: usize| {
+        let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
+        let mut engine = Engine::new(Options { query_memory: megabytes << 20, spill, record: true, ..options() });
+        for (name, columns) in [("customers", &customers), ("orders", &orders), ("items", &items)] {
+            engine.add(name, MemoryTable::new(columns.clone()));
+        }
+        engine
+    };
+    let sql = "SELECT count(*), min(t), max(t), sum(o) FROM items JOIN orders ON orders.k = o JOIN customers ON customers.k = c";
+    let expected = [format!("{}|{}|{}|{}", 3 * ORDERS, text(0), text(CUSTOMERS - 1), 3 * (0..ORDERS).sum::<usize>())];
+    for megabytes in [16, 24, 32].repeat(4) {
+        let result = query_in_time(&engine(megabytes), sql, 60).unwrap_or_else(|error| panic!("with {megabytes} MB: {error}"));
+        assert_eq!(sorted(&result), expected, "with {megabytes} MB");
+        assert_eq!(result.record.iter().filter(|note| note.text.contains("rows wait for the rest of")).count(), 2, "both tables are on disk");
+    }
 }
 
 /// All rows as text, in any order.

@@ -57,8 +57,7 @@ impl Disk for Fake {
     }
 
     fn free(&self, range: Range<u64>) {
-        let block = self.blocks.lock().unwrap().remove(&range.start).expect("it's only given back once");
-        assert_eq!((block.len() as u64).next_multiple_of(ALIGNMENT), range.end - range.start);
+        self.blocks.lock().unwrap().retain(|start, _| !range.contains(start));
     }
 }
 
@@ -142,10 +141,10 @@ fn rows_come_back() {
         assert!(before > 4 * 15 * 3700 * 40);
         // Half of each address and most of each number are the same everywhere, and all texts are nearly the same.
         assert!(written < before / if zstd == UseZstd::Always { 4 } else { 1 }, "{written} of {before} bytes, {zstd:?}");
+        assert_eq!(spill.space.lock().unwrap().used(), 0);
         drop(spill);
         assert_eq!(memory.used(), 0);
     }
-    assert!(slow.0.blocks.lock().unwrap().is_empty());
 }
 
 #[test]

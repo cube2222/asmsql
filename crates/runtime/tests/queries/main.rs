@@ -2,6 +2,7 @@
 
 mod as_of;
 mod best_rows;
+mod blobs;
 mod by_hand;
 mod calculated_like;
 mod calculated_regex;

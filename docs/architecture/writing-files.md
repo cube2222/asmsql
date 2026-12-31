@@ -46,7 +46,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 - **Compressed or not:** the largest page. If Snappy or zstd saves less than a sixteenth, the column stays as it is.
 - **An index of the pages or not:** it has the smallest and the largest value of each page, so others can skip some. It's left out for a column that has a `NaN`, and for intervals, which have no order. Where the pages are is always there.
 - **A Bloom filter or not,** for whole numbers and texts that aren't in lists: the size of the column. It has to be at least 16 times as large as the filter, which has 1 to 2 bytes for each different value. That's the case for texts such as UUIDs, and for most dictionaries. For numbers that all differ, the filter would take an eighth of the column.
-- **Text or bytes:** if a text isn't valid UTF-8, the whole column is declared as bytes, so that others can still read the file.
+- **Text or bytes:** if a text isn't valid UTF-8, the whole column is declared as bytes, so that others can still read the file. A `BLOB` always is. If we read such a file ourselves, both are text, because bytes without a label [are read as that](../clarifications.md#parquet). `convert_to(b, 'UTF8')` makes a `BLOB` of it again.
 
 ## What's compiled at runtime
 

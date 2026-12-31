@@ -220,13 +220,17 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
         let read = |rows: std::ops::Range<usize>| -> Result<u64, Error> {
             let fetched = block_on(file.read(&[number], rows.clone()))?;
             let mut hash = DefaultHasher::new();
-            let mut batches = file.batches(&[(number, ty)], rows, &fetched, &memory);
+            let scan = file.scan(&fetched, &memory);
+            let mut batches = scan.batches(&[(number, ty)], rows);
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
                 let all = batch.all(0)?;
                 look_at(all, count, ty, &mut hash);
-                let some: Vec<u32> = (0..count as u32).filter(|row| row % 5 == 1).collect();
-                look_at(batch.some(0, &some)?, some.len(), ty, &mut hash);
+                // Very few rows can go another way.
+                for step in [5, 50] {
+                    let some: Vec<u32> = (0..count as u32).filter(|row| row % step == 1).collect();
+                    look_at(batch.some(0, &some)?, some.len(), ty, &mut hash);
+                }
             }
             Ok(hash.finish())
         };

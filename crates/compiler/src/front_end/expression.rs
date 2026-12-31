@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, changing_json, counts, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, printed, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, template::filled, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, best_rows::{self, Which}, blobs, changing_json, counts, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, printed, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, template::filled, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Precision, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -385,7 +385,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
             texts::matched(expr, value, pattern, scope)
         }
         ast::Expr::Substring { expr: value, substring_from, substring_for, .. } => {
-            let value = text(expr, value, scope)?;
+            let value = blobs::or_text(expr, value, scope)?;
             let start = substring_from.as_ref().map_or(Ok(Expr::constant(1, Type::Int64)), |start| whole_number(expr, start, scope))?;
             let len = substring_for.as_ref().map(|len| whole_number(expr, len, scope)).transpose()?;
             types::substring(value, start, len)
@@ -507,8 +507,9 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
             if let Some(joined) = changing_json::join(&sides[0], &sides[1]) {
                 return Ok(joined);
             }
-            let [first, second] = sides;
+            let [first, second] = if is_list { sides } else { blobs::next_to_each_other([left, right], sides)? };
             return match is_list {
+                false if first.ty == Type::Blob && second.ty == Type::Blob => Ok(blobs::joined(vec![first, second])),
                 false => types::concat(vec![first, second]),
                 // Nothing says what a null without a type is, so it's a list, as in PostgreSQL.
                 true if is_null(left) || is_null(right) => lists::both(first, second),
@@ -758,9 +759,9 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("abs", [value]) => types::absolute(exact(value, scope)?),
         ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, exact(left, scope)?, exact(right, scope)?),
         ("to_hex", [value]) => integers::as_digits(expression(value, scope)?, 4),
-        // As in DuckDB, MySQL and Spark, it also takes texts, and has large letters. PostgreSQL and DataFusion only have the other one.
+        // As in DuckDB, MySQL and Spark, it also takes texts and bytes, and has large letters. PostgreSQL and DataFusion only have the other one.
         ("hex", [value]) => {
-            let is_text = expression(value, scope)?.ty == Type::Text;
+            let is_text = matches!(expression(value, scope)?.ty, Type::Text | Type::Blob);
             expression(&filled(if is_text { "upper(encode(v, 'hex'))" } else { "upper(to_hex(v))" }, &[("v", value)]), scope)
         }
         ("to_binary" | "to_bin" | "bin", [value]) => integers::as_digits(expression(value, scope)?, 1),
@@ -846,7 +847,13 @@ pub fn of_text(expr: &ast::Expr, function: TextFunction, text: &ast::Expr, scope
     if types::is_null(&value) {
         return Ok(Expr::null(function.ty()));
     }
-    if value.ty.is_string() { Ok(Expr::of_text(function, value)) } else { unsupported(expr) }
+    match function {
+        // The number of characters of a text, and of bytes otherwise.
+        TextFunction::Characters if value.ty == Type::Blob => Ok(Expr::of_text(TextFunction::Length, value)),
+        TextFunction::Length | TextFunction::Digest(_) if value.ty == Type::Blob => Ok(Expr::of_text(function, value)),
+        _ if value.ty.is_string() => Ok(Expr::of_text(function, value)),
+        _ => no_text(expr, value.ty),
+    }
 }
 
 /// A text, or null.
@@ -855,7 +862,12 @@ pub fn text(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Resul
     if types::is_null(&value) {
         return Ok(Expr::null(Type::Text));
     }
-    if value.ty.is_string() { Ok(value.as_text(Type::Text)) } else { unsupported(expr) }
+    if value.ty.is_string() { Ok(value.as_text(Type::Text)) } else { no_text(expr, value.ty) }
+}
+
+/// Something needs a text, but gets another type.
+pub fn no_text(expr: &ast::Expr, ty: Type) -> Result<Expr> {
+    if ty == Type::Blob { unsupported(format!("`{expr}`, because it's for texts, and that's a {ty}. `decode(b)` makes a text of it, if it's valid UTF-8, and `hex(b)` its digits")) } else { unsupported(expr) }
 }
 
 /// A whole number, or null.
@@ -959,11 +971,14 @@ fn side<'a>(expr: &'a ast::Expr, scope: &mut dyn Scope) -> Result<Side<'a>> {
     Ok(Side::Value(intervals::timed(expr, scope)?.for_comparison()))
 }
 
-/// A constant text next to something with this type. If that's a number or a boolean, it's one as well, as if there were no quotes. So `x = '1'` works like `x = 1`.
+/// A constant text next to something with this type. If that's a number, a boolean or bytes, it's one as well, as if there were no quotes. So `x = '1'` works like `x = 1`.
 fn without_quotes(text: &ast::Value, ty: Type) -> Result<Option<Side<'static>>> {
     let ast::Value::SingleQuotedString(written) = text else { return Ok(None) };
     if ty.is_float() || ty == Type::Boolean {
         return literal_of(text, ty).map(|value| Some(Side::Value(value)));
+    }
+    if ty == Type::Blob {
+        return types::cast(Expr::text(written.as_bytes()), ty).map(|value| Some(Side::Value(value)));
     }
     if !types::is_exact_number(ty.without_small()) {
         return Ok(None);
@@ -1122,7 +1137,7 @@ fn one_of(value: &ast::Expr, list: &[ast::Expr], scope: &mut dyn Scope) -> Resul
         // Next to a moment, the value would have to become one as well.
         let is_known = |value: Expr| types::constant(&value).is_some() && (value.ty.zone().is_none() || known.ty.zone().is_some());
         let is_infinite = string(expr).is_some_and(|text| known.ty.infinity().is_some() && literal_of(text, known.ty).is_ok_and(|value| types::infinite(&value, known.ty).is_some()));
-        let is_constant = !is_infinite && (string(expr).is_some() || integer(expr).is_some() || is_known(expression(expr, scope)?));
+        let is_constant = !is_infinite && (string(expr).is_some() || integer(expr).is_some() || is_known(expression(expr, scope)?) || known.ty == Type::Blob && blobs::constant(expr, scope)?.is_some());
         if is_constant { constants.push(expr) } else { others.push(expr) }
     }
     let mut any = if constants.is_empty() { None } else { Some(one_of_constants(known, &constants, scope)?) };
@@ -1145,6 +1160,11 @@ pub fn one_of_constants(value: Expr, list: &[&ast::Expr], scope: &mut dyn Scope)
         };
         let texts = list.iter().copied().map(text).collect::<Result<Vec<_>>>()?;
         return Ok(types::one_of_texts(value, texts));
+    }
+    if value.ty == Type::Blob {
+        let bytes = |expr: &ast::Expr| blobs::constant(expr, scope)?.map_or_else(|| unsupported(format!("`{expr}` in a list for {}", value.ty)), Ok);
+        let all = list.iter().copied().map(bytes).collect::<Result<Vec<_>>>()?;
+        return Ok(types::one_of_texts(value, all));
     }
     if let Some(constants) = floats(&value, list, scope)? {
         return types::one_of_floats(value, constants);
@@ -1214,6 +1234,7 @@ fn literal(expr: &ast::Expr, value: &ast::Value) -> Result<Expr> {
     match value {
         ast::Value::Boolean(value) => Ok(Expr::constant(*value as i64, Type::Boolean)),
         ast::Value::SingleQuotedString(text) => Ok(Expr::text(text.as_bytes())),
+        ast::Value::HexStringLiteral(digits) => blobs::of_digits(digits),
         // It fits everywhere, so its type only matters if there's nothing else.
         ast::Value::Null => Ok(Expr::null(Type::Int32)),
         ast::Value::Number(text, false) => number(text).map_or_else(|| unsupported(format!("`{expr}` as a number with 64 bits")), Ok),
@@ -1329,6 +1350,7 @@ pub fn type_in(ty: &DataType, zone: Zone) -> Result<Type> {
         // As in DuckDB, strings can have any length, even if the type has one.
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
         DataType::Text | DataType::String(_) => Ok(Type::Text),
+        DataType::Blob(None) | DataType::Bytea | DataType::Binary(None) | DataType::Varbinary(None) | DataType::Bytes(None) => Ok(Type::Blob),
         // PostgreSQL has a type of its own that's faster to read. Here, both are the same.
         DataType::JSON | DataType::JSONB => Ok(Type::Json),
         DataType::Interval { fields: None, precision: None } => Ok(intervals::PARTS),
@@ -1401,6 +1423,8 @@ pub struct Aggregates {
 /// How to get from the columns of the parts to the value.
 enum ResultOf {
     Itself,
+    /// It's a text with these bytes.
+    Bytes,
     /// It's a float, but stands for a value of this type.
     AverageOf(Type),
     /// The parts are the sums of the months, days and microseconds of an interval, and maybe how many there were.
@@ -1475,6 +1499,7 @@ impl Aggregates {
         let value = match self.result {
             ResultOf::Itself | ResultOf::Quantiles(_) | ResultOf::Interval { .. } | ResultOf::Struct(_) | ResultOf::Items(_) => value,
             ResultOf::Counts { of, first } => counts::value(lists::of_items(value, of), lists::of_items(columns.next().expect("there are two"), Type::Int64), first),
+            ResultOf::Bytes => value.as_text(Type::Blob),
             ResultOf::Entropy => counts::entropy(value, columns.next().expect("there are two")),
             ResultOf::Stored { is_average } => unsigned::of_sum(value, columns.next().expect("there are two"), is_average),
             ResultOf::AverageOf(ty) => types::converted_float(value, ty),
@@ -1752,12 +1777,15 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     let mut more = vec![];
     let (text, separator, result) = match (joins, other) {
         (Joins::Texts, Some(separator)) => {
-            let separator = match text(expr, separator, scope)?.kind {
+            let separator = match text(expr, separator, scope).or_else(|error| if value.ty == Type::Blob { blobs::expected(expr, separator, scope) } else { Err(error) })?.kind {
                 ExprKind::Text(separator) => separator,
                 ExprKind::Null => ConstantText::new(b""),
                 _ => return unsupported(format!("`{expr}`, because the separator isn't a constant")),
             };
-            (types::cast(value.clone(), Type::Text)?, separator, ResultOf::Itself)
+            match value.ty {
+                Type::Blob => (value.clone().as_text(Type::Text), separator, ResultOf::Bytes),
+                _ => (types::cast(value.clone(), Type::Text)?, separator, ResultOf::Itself),
+            }
         }
         (Joins::JsonWithKeys, Some(other)) => (making_json::member(value.clone(), making_json::value(other, scope)?)?, ConstantText::new(b","), ResultOf::Json { is_object: true }),
         (Joins::Json, _) => (making_json::part(value.clone())?, ConstantText::new(b","), ResultOf::Json { is_object: false }),

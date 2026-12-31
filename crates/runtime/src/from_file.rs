@@ -3,15 +3,16 @@
 
 use crate::{
     Error, Result,
-    batch::{Columns, InFiles, TextKernels},
+    batch::{Columns, TextKernel, TextKernels},
     chosen::OfMorsel,
     file_columns::{FileColumns, OfFile},
     limit::ReadMemory,
     outputs::{Outputs, OutputsBuffers, outputs_of},
     sink::Sink,
+    wanted::InFiles,
 };
 use compiler::ColumnBatch;
-use extension::{ListValues, ReadBatch, Values};
+use extension::{ListValues, ReadBatch, Values, WantedColumn};
 use std::ops::Range;
 
 /// What a reader passes its batches on to.
@@ -39,16 +40,32 @@ enum Loaded {
     Values(Values),
     /// See [`ReadBatch::unread`].
     Unread(ColumnBatch),
+    /// The reader calculates them. This only says that some were asked for.
+    Answers,
+}
+
+/// The outputs of a column, which are only made once something needs them.
+fn made<'o, 'a>(outputs: &'o mut Option<Outputs<'a>>, buffers: &mut Option<&'a mut OutputsBuffers>, kernels: &'a TextKernels<'a>, wanted: &[usize], memory: &'a ReadMemory<'a>) -> &'o mut Outputs<'a> {
+    outputs.get_or_insert_with(|| Outputs::new(outputs_of(kernels, wanted), buffers.take().expect("it's only made once"), memory))
 }
 
 impl<'a, 's> FromFile<'a, 's> {
     /// For a single file, given which of its rows are chosen, unless that's all of them.
-    pub fn new(kernels: &'a TextKernels<'a>, (columns, file): (&'a FileColumns, usize), chosen: Option<OfMorsel<'a>>, buffers: &'a mut Vec<OutputsBuffers>, memory: &'a ReadMemory<'a>, sink: &'s mut dyn Sink) -> Self {
-        let in_files = kernels.in_files(columns.count_in_files());
-        let count = in_files.columns.len();
+    pub fn new((kernels, in_files): (&'a TextKernels<'a>, &'a InFiles), (columns, file): (&'a FileColumns, usize), chosen: Option<OfMorsel<'a>>, buffers: &'a mut Vec<OutputsBuffers>, memory: &'a ReadMemory<'a>, sink: &'s mut dyn Sink) -> Self {
+        let count = in_files.outputs.len();
         buffers.resize_with(count.max(buffers.len()), Default::default);
         let stored = buffers.iter_mut().take(count).map(|buffers| StoredColumn { outputs: None, buffers: Some(buffers), loaded: None }).collect();
         FromFile { of_file: OfFile::new(kernels, columns, file), chosen, kernels, in_files, columns: stored, memory, sink }
+    }
+
+    /// What it wants of this file.
+    pub fn columns(&self) -> &'a [WantedColumn] {
+        &self.in_files.wanted.columns
+    }
+
+    /// Whether a value of a list is this text, for one of the [questions](extension::ListQuestion) about a column.
+    pub fn is_same(&self, column: usize, question: usize, text: &[u8]) -> TextKernel<'a> {
+        self.kernels.is_same(self.in_files.asks(self.kernels.columns, column).nth(question).expect("it asks that"), text)
     }
 
     /// If the next morsels are from this one. A thread can also go on with a morsel of another file that had to wait.
@@ -103,7 +120,7 @@ impl FileBatch<'_, '_> {
     /// Where a column is, if it's only a column of the file, and nothing is calculated from it.
     fn alone(&self, column: usize) -> Option<usize> {
         let (number, _) = self.in_files.places[column]?;
-        self.kernels.is_plain(self.in_files, number).then_some(number)
+        self.in_files.is_plain(self.kernels.columns, number).then_some(number)
     }
 
     fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
@@ -111,26 +128,28 @@ impl FileBatch<'_, '_> {
             return self.of_file.read(column, |places| self.columns.places(rows, places)).map(Some);
         }
         let (number, output) = self.in_files.places[column].expect("it's a column of the file");
-        let wanted = &self.in_files.columns[number].1;
+        let wanted = &self.in_files.outputs[number];
+        if self.columns.answers(number) {
+            return self.answer(number, output, rows, are_last).map(Some);
+        }
         let StoredColumn { outputs, buffers, loaded } = &mut self.stored[number];
         let (values, read) = match *loaded {
             Some(loaded) => loaded,
-            None if self.columns.answers(number) => return Ok(Some(self.columns.answer(number, output, rows, are_last)?)),
             None => {
                 // Nothing needs the rest of the batch later.
                 let only = rows.filter(|_| are_last || wanted.len() == 1);
                 let asked = only.map_or(self.rows, |only| only.len());
-                let unread = if self.kernels.is_within_json(self.in_files, number) { self.columns.unread(number, only)? } else { None };
+                let unread = if self.in_files.is_within_json(self.kernels.columns, number) { self.columns.unread(number, only)? } else { None };
                 let read = match unread {
                     Some(unread) => (Loaded::Unread(unread), asked),
                     None => match self.columns.read(number, only)? {
                         None => return Ok(None),
                         // Nothing asks for these again.
-                        Some(Values::Rows(values)) if self.kernels.is_plain(self.in_files, number) => return Ok(Some(values)),
+                        Some(Values::Rows(values)) if self.in_files.is_plain(self.kernels.columns, number) => return Ok(Some(values)),
                         Some(values) => (Loaded::Values(values), if let Values::Texts(texts) = values { texts.rows } else { asked }),
                     },
                 };
-                outputs.get_or_insert_with(|| Outputs::new(outputs_of(self.kernels, wanted), buffers.take().expect("it's only made once"), self.memory)).start_batch();
+                made(outputs, buffers, self.kernels, wanted, self.memory).start_batch();
                 *loaded.insert(read)
             }
         };
@@ -140,12 +159,36 @@ impl FileBatch<'_, '_> {
         match values {
             Loaded::Values(Values::Rows(values)) => outputs.in_place(values, read, output, rows),
             Loaded::Values(Values::Texts(texts)) => outputs.output(texts, output, rows),
+            Loaded::Answers => unreachable!("that was before"),
             Loaded::Unread(unread) => {
                 let kernels: Vec<_> = wanted.iter().map(|column| &self.in_files.of_unread[*column]).collect();
                 outputs.within_json(unread, (&kernels, &*self.columns), read, output, rows)
             }
         }
         .map(Some)
+    }
+}
+
+impl FileBatch<'_, '_> {
+    /// Something that the reader calculates, or a function of that.
+    fn answer(&mut self, number: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
+        let (columns, wanted) = (self.kernels.columns, &self.in_files.outputs[number]);
+        let StoredColumn { outputs, buffers, loaded } = &mut self.stored[number];
+        let mut asked = wanted[output];
+        while let Some(of) = columns[asked].of {
+            asked = of;
+        }
+        let question = self.in_files.asks(columns, number).position(|column| column == asked).expect("it's one of them");
+        let answer = self.columns.answer(number, question, rows, are_last)?;
+        if asked == wanted[output] {
+            return Ok(answer);
+        }
+        let outputs = made(outputs, buffers, self.kernels, wanted, self.memory);
+        if loaded.is_none() {
+            outputs.start_batch();
+            *loaded = Some((Loaded::Answers, self.rows));
+        }
+        outputs.of_answer(answer, rows.map_or(self.rows, |rows| rows.len()), output)
     }
 }
 

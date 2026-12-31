@@ -18,7 +18,8 @@ use crate::{
     parquet::thrift::{Field, Reader},
     storage::Storage,
 };
-use compiler::{Comparison, Conversion, Scan, TimeUnit, uuid};
+use compiler::{Comparison, Conversion, TimeUnit, uuid};
+use extension::Hints;
 use std::{
     ops::Range,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -91,12 +92,12 @@ impl Success {
 
 impl Searches {
     /// `None` if there's nothing to ask about.
-    pub fn new(table: &ParquetTable, scan: &Scan, options: SkipOptions) -> Option<Self> {
-        let of_equal = scan.conditions.iter().filter(|condition| condition.op == Comparison::Eq).map(|condition| (condition.column, std::slice::from_ref(&condition.constant)));
-        let of_numbers = scan.key_conditions.iter().map(|condition| (condition.column, &condition.numbers[..]));
+    pub fn new(table: &ParquetTable, hints: &Hints, options: SkipOptions) -> Option<Self> {
+        let of_equal = hints.conditions.iter().filter(|condition| condition.op == Comparison::Eq).map(|condition| (condition.column, std::slice::from_ref(&condition.constant)));
+        let of_numbers = hints.key_conditions.iter().map(|condition| (condition.column, &condition.numbers[..]));
         let numbers = of_equal.chain(of_numbers).filter(|(_, numbers)| numbers.len() <= MOST_VALUES);
         let numbers = numbers.filter_map(|(column, numbers)| Search::new(table, column, |ty, physical, conversion| Values::of_numbers(numbers, ty, physical, conversion)));
-        let texts = scan.text_key_conditions.iter().filter(|condition| condition.texts.len() <= MOST_VALUES);
+        let texts = hints.text_key_conditions.iter().filter(|condition| condition.texts.len() <= MOST_VALUES);
         let texts = texts.filter_map(|condition| Search::new(table, condition.column, |ty, physical, conversion| Values::of_texts(&condition.texts, ty, physical, conversion)));
         let all: Vec<Search> = numbers.chain(texts).collect();
         (!all.is_empty() && (options.filters || options.dictionaries)).then(|| Searches { all, options, filters: Success::default(), dictionaries: Success::default() })
@@ -190,6 +191,11 @@ impl Values {
             all.sort_unstable();
             return Some(Values::new(Wanted::Bytes(all)));
         }
+        if let (Some(Conversion::Bytes(_)), Physical::FixedBytes(size)) = (conversion, physical) {
+            let mut all: Vec<Vec<u8>> = texts.iter().filter(|text| text.len() == size).map(|text| text.to_vec()).collect();
+            all.sort_unstable();
+            return Some(Values::new(Wanted::Bytes(all)));
+        }
         // Others look different in memory.
         let is_same = matches!(ty, Type::Text | Type::Json) && physical == Physical::Bytes;
         is_same.then(|| Values::new(Wanted::Bytes(texts.iter().map(|text| text.to_vec()).collect())))
@@ -206,7 +212,7 @@ impl Values {
             Some(Conversion::Time(TimeUnit::Milliseconds)) => (number % 1000 == 0).then_some(number / 1000),
             Some(Conversion::Unsigned32) => u32::try_from(number).ok().map(|number| number as i32 as i64),
             Some(Conversion::Unsigned64) => Some(number ^ i64::MIN),
-            Some(Conversion::Time(TimeUnit::Julian) | Conversion::Uuid) => unreachable!("they have another physical type"),
+            Some(Conversion::Time(TimeUnit::Julian) | Conversion::Uuid | Conversion::Bytes(_)) => unreachable!("they have another physical type"),
         };
         match physical {
             Physical::Int32 => {

@@ -187,10 +187,14 @@ impl Encoding {
 
     /// Of a text that is right.
     pub fn decode(self, f: &mut Builder, text: TextVars, strings: Var<P>) -> [Val<X>; 2] {
+        let (len, start) = (length(f, text.first), text.start(f));
+        self.decode_at(f, start, len, strings)
+    }
+
+    /// The same for this many bytes at an address.
+    pub(super) fn decode_at(self, f: &mut Builder, start: Val<P>, len: Val<X>, strings: Var<P>) -> [Val<X>; 2] {
         let (each_from, each_to) = if self == Encoding::Base64 { (16, 12) } else { (32, 16) };
-        let len = length(f, text.first);
         let len = f.variable(len);
-        let start = text.start(f);
         let (from, to) = (f.variable(start), f.get(strings));
         let (to, end) = (f.variable(to), f.add_p(from, len));
         let end = f.variable(end);
@@ -267,10 +271,13 @@ impl Encoding {
 
     /// 1 if [`decode`](Self::decode) can read it, or else 0.
     pub fn is_encoded(self, f: &mut Builder, text: TextVars) -> Val<X> {
-        let len = length(f, text.first);
-        let len = f.variable(len);
-        let start = text.start(f);
-        let from = f.variable(start);
+        let (len, start) = (length(f, text.first), text.start(f));
+        self.is_encoded_at(f, start, len)
+    }
+
+    /// The same for this many bytes at an address.
+    pub(super) fn is_encoded_at(self, f: &mut Builder, start: Val<P>, len: Val<X>) -> Val<X> {
+        let (from, len) = (f.variable(start), f.variable(len));
         let zero = f.mov_x_imm(0);
         let result = f.variable(zero);
         let (last, done) = (f.label(), f.label());

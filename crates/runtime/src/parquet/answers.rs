@@ -17,14 +17,15 @@ use super::{
 };
 use crate::{
     Result,
-    batch::{Picked, Results, TextKernel, TextKernels},
+    batch::Picked,
     broken::require,
     kernels::{decode, same_numbers},
     limit::ReadMemory,
     pick::find_present,
     sink::BATCH,
 };
-use compiler::{Bytes, ColumnBatch, ColumnType, Comparison, Decoder, ROWS_PER_STEP, TEXT_SLACK, TextFunction, Type, lists::{ConstantItem, ListKind}};
+use compiler::{Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK, Type};
+use extension::{ListQuestion, ListValue};
 use std::{ops::Range, ptr::null, slice::from_raw_parts_mut};
 
 /// Something about a list. All of these are null without one.
@@ -43,18 +44,13 @@ enum Question {
 /// What a query needs of the lists in a column.
 pub struct Questions<'a> {
     of: Type,
-    /// What values are compared with, each with a column that asks for it.
-    pub wanted: Vec<(usize, ConstantItem)>,
+    /// What values are compared with, each with a question that asks for it.
+    pub wanted: Vec<(usize, ListValue)>,
     /// Where the values are that something needs, counted from 1, or from the end if that's negative.
     places: Vec<i64>,
-    outputs: Vec<Output<'a>>,
+    /// With the type of the answers.
+    outputs: Vec<(Question, ColumnType)>,
     answers: &'a mut AnswerBuffers,
-}
-
-struct Output<'a> {
-    /// Or a function of another one, with its number.
-    question: std::result::Result<Question, (TextKernel<'a>, usize)>,
-    ty: ColumnType,
 }
 
 /// By the rows of a batch.
@@ -80,8 +76,7 @@ struct Lists {
 
 #[derive(Default)]
 struct OutputBuffers {
-    values: Vec<u64>,
-    results: Results,
+    values: Vec<i32>,
     picked: Picked,
 }
 
@@ -180,40 +175,34 @@ impl Places<'_> {
 }
 
 impl<'a> Questions<'a> {
-    /// `None` if some of these columns need the lists themselves.
-    pub fn new(of: Type, kernels: &'a TextKernels<'a>, columns: &[usize], answers: &'a mut AnswerBuffers) -> Option<Questions<'a>> {
+    /// `None` if there are none, or if they have a faster way.
+    pub fn new(of: Type, questions: &[ListQuestion], answers: &'a mut AnswerBuffers) -> Option<Questions<'a>> {
         fn number_of<T: PartialEq>(all: &mut Vec<T>, one: T, is_same: impl Fn(&T, &T) -> bool) -> usize {
             all.iter().position(|other| is_same(other, &one)).unwrap_or_else(|| {
                 all.push(one);
                 all.len() - 1
             })
         }
-        let (mut wanted, mut places) = (vec![], vec![]);
-        let mut question = |column: usize| {
-            let own = &kernels.columns[column];
-            if let Some(source) = own.of {
-                let source = columns.iter().position(|output| *output == source).expect("it's about the same column");
-                return Some(Output { question: Err((kernels.get(column)?, source)), ty: own.ty });
-            }
-            let Some(TextFunction::List(function)) = &own.function else { return None };
-            let mut wanted = |item: &ConstantItem| number_of(&mut wanted, (column, item.clone()), |a, b| a.1 == b.1);
-            let mut place = |place: i64| number_of(&mut places, place, |a, b| a == b);
-            let question = match &function.kind {
-                ListKind::Length => Question::Length,
-                ListKind::HasNulls => Question::HasNulls,
-                ListKind::Any(Comparison::Eq, item) if function.can_find(item) => Question::Any(wanted(item)),
-                ListKind::Position(item) if function.can_find(item) => Question::Place(wanted(item)),
-                ListKind::Get(at) => Question::Value(place(*at)),
-                ListKind::Has(at) => Question::HasValue(place(*at)),
-                _ => return None,
-            };
-            Some(Output { question: Ok(question), ty: own.ty })
-        };
-        let outputs = columns.iter().map(|column| question(*column)).collect::<Option<Vec<_>>>()?;
         // A kernel counts them faster.
-        if outputs.iter().all(|output| matches!(output.question, Ok(Question::Length))) {
+        if questions.iter().all(|question| *question == ListQuestion::Length) {
             return None;
         }
+        let (mut wanted, mut places) = (vec![], vec![]);
+        let question = |(number, question): (usize, &ListQuestion)| {
+            let mut wanted = |value: &ListValue| number_of(&mut wanted, (number, value.clone()), |a, b| a.1 == b.1);
+            let mut place = |place: i64| number_of(&mut places, place, |a, b| a == b);
+            let ty = question.ty(of);
+            let question = match question {
+                ListQuestion::Length => Question::Length,
+                ListQuestion::HasNulls => Question::HasNulls,
+                ListQuestion::Has(value) => Question::Any(wanted(value)),
+                ListQuestion::PlaceOf(value) => Question::Place(wanted(value)),
+                ListQuestion::At(at) => Question::Value(place(*at)),
+                ListQuestion::IsAt(at) => Question::HasValue(place(*at)),
+            };
+            (question, ty)
+        };
+        let outputs: Vec<(Question, ColumnType)> = questions.iter().enumerate().map(question).collect();
         answers.found.resize_with(wanted.len(), Found::default);
         answers.items.resize_with(places.len(), Item::default);
         answers.outputs.resize_with(outputs.len(), OutputBuffers::default);
@@ -222,9 +211,8 @@ impl<'a> Questions<'a> {
 
     /// Answers all of them for the next rows, or only for some of these.
     pub fn answer(&mut self, nest: &mut Nest, rows: usize, only: Option<&[u32]>, memory: &ReadMemory) -> Result<()> {
-        let AnswerBuffers { found, items, lists, outputs, picks } = &mut *self.answers;
-        outputs.iter_mut().for_each(|output| output.results.start_batch());
-        let asks = |about: Question| self.outputs.iter().any(|output| output.question.as_ref().is_ok_and(|question| *question == about));
+        let AnswerBuffers { found, items, lists, picks, .. } = &mut *self.answers;
+        let asks = |about: Question| self.outputs.iter().any(|(question, _)| *question == about);
         let has_nulls = asks(Question::HasNulls);
         lists.start(rows, asks(Question::Length), has_nulls);
         found.iter_mut().for_each(|found| found.start(rows));
@@ -239,47 +227,23 @@ impl<'a> Questions<'a> {
 
     /// One of them, for all rows or for some of these.
     pub fn output(&mut self, number: usize, all: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
-        let column = self.all_rows(number, all)?;
+        let column = self.all_rows(number, all);
         Ok(match rows {
             None => column,
-            Some(rows) => self.answers.outputs[number].picked.pick(column, self.outputs[number].ty, rows),
+            Some(rows) => self.answers.outputs[number].picked.pick(column, self.outputs[number].1, rows),
         })
     }
 
-    fn all_rows(&mut self, number: usize, rows: usize) -> Result<ColumnBatch> {
-        let question = match &self.outputs[number].question {
-            Err((function, of)) => {
-                let (function, of, ty) = (*function, *of, self.outputs[number].ty);
-                let source = self.all_rows(of, rows)?;
-                let results = &mut self.answers.outputs[number].results;
-                let values = match results.get(rows) {
-                    Some(values) => values,
-                    None => {
-                        let (values, work) = results.add(rows, ty);
-                        unsafe { function.run(source.values.cast(), rows, values, work)? };
-                        values
-                    }
-                };
-                return Ok(ColumnBatch { values, ..source });
-            }
-            Ok(question) => *question,
-        };
+    fn all_rows(&mut self, number: usize, rows: usize) -> ColumnBatch {
+        let (question, _) = self.outputs[number];
         let AnswerBuffers { found, items, lists, outputs, .. } = &mut *self.answers;
         if let Question::Value(item) = question {
-            return Ok(items[item].column());
+            return items[item].column();
         }
         let values = &mut outputs[number].values;
         values.clear();
         values.resize(BATCH + ROWS_PER_STEP, 0);
-        // All of these also fit in 32 bits.
-        let ty = self.outputs[number].ty;
-        let mut fill = |number: &dyn Fn(usize) -> i64| match ty {
-            ColumnType::Int32 => {
-                let values = unsafe { from_raw_parts_mut(values.as_mut_ptr().cast::<i32>(), rows) };
-                values.iter_mut().enumerate().for_each(|(row, value)| *value = number(row) as i32);
-            }
-            _ => values[..rows].iter_mut().enumerate().for_each(|(row, value)| *value = number(row) as u64),
-        };
+        let mut fill = |number: &dyn Fn(usize) -> i64| values[..rows].iter_mut().enumerate().for_each(|(row, value)| *value = number(row) as i32);
         match question {
             Question::Length => fill(&|row| lists.lens[row]),
             Question::Place(wanted) => fill(&|row| found[wanted].places[row]),
@@ -288,7 +252,7 @@ impl<'a> Questions<'a> {
             Question::HasValue(item) => fill(&|row| items[item].has(row) as i64),
             Question::Value(_) => unreachable!("that was before"),
         }
-        Ok(ColumnBatch { values: values.as_ptr().cast(), valid: if lists.are_all { null() } else { lists.present.as_ptr() } })
+        ColumnBatch { values: values.as_ptr().cast(), valid: if lists.are_all { null() } else { lists.present.as_ptr() } }
     }
 }
 
@@ -330,14 +294,14 @@ impl Found {
     }
 
     /// Finds out which entries of the chunk are this value. For texts, `output` is what says that.
-    fn look(&mut self, nest: &mut Nest, of: Type, wanted: &ConstantItem, output: usize) -> Result<()> {
+    fn look(&mut self, nest: &mut Nest, of: Type, wanted: &ListValue, output: usize) -> Result<()> {
         if std::mem::replace(&mut self.is_known, true) {
             return Ok(());
         }
         let chunk = &mut nest.buffers.chunk;
         let (of, number, values) = match wanted {
-            ConstantItem::Number(number) => (of, *number, nest.source.values(of, chunk)?),
-            ConstantItem::Bytes(_) => {
+            ListValue::Number(number) => (of, *number, nest.source.values(of, chunk)?),
+            ListValue::Text(_) => {
                 let mut values = nest.source.output(chunk, output)?;
                 if chunk.present < chunk.count {
                     self.expanded.resize((BATCH + ROWS_PER_STEP) * size_of::<i32>(), 0);
@@ -429,7 +393,7 @@ impl Copying<'_> {
 /// What to find out about the lists of some rows.
 pub struct Look<'b> {
     of: Type,
-    wanted: &'b [(usize, ConstantItem)],
+    wanted: &'b [(usize, ListValue)],
     found: &'b mut [Found],
     lists: Option<&'b mut Lists>,
     has_nulls: bool,

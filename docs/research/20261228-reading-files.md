@@ -160,6 +160,20 @@ We process 2,048 rows at once. In files from DuckDB and in our own, pages always
 
 That costs next to nothing. The same `lineitem` with 6M rows from PyArrow 27, once with its defaults, and once with pages of 20,480 rows (2026-12-31, Graviton5, the best of 20 runs): eight queries take between 0.5% less and 3.1% more CPU time, apart from one of 10 ms that was 8% faster. The two with only numbers take 3% more, and those with texts at most 0.6%. PyArrow's page size comes from [`max_rows_per_page`](https://arrow.apache.org/docs/python/generated/pyarrow.parquet.write_table.html).
 
+### Bytes with a fixed length
+
+Such as a hash or a UUID that the file doesn't call one. The values stay in the page, and each of them only gets an address and a length. For 5M rows with 16 random bytes each, on Graviton5 with 8 cores, with the start of the process (2026-12-31):
+
+| | DuckDB | Ours |
+|---|---|---|
+| `max(b), min(b)` | 49 ms | 3 ms |
+| `count(*) ... GROUP BY few`, with 1,000 different ones | 32 | 6.5 |
+| `count(DISTINCT b)` | 104 | 21 |
+| `WHERE b > 'f'` | 47 | 5.6 |
+| `max(md5(b))` | 176 | 77 |
+
+UUIDs take the same time as before, because they become texts.
+
 ## Fields that a query doesn't use, in JSON and CSV
 
 Hand-written code on one core of the Graviton5, in ms (2026-12-24). The JSON file has 852,000 [book reviews](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Books_5.json.gz) with 1.2 KB each, and the CSV file is TPC-H's `lineitem` with 6M rows:

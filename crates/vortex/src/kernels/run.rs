@@ -1,0 +1,279 @@
+//! Calls kernels. This is the only place of the crate with unsafe code, so everything that kernels rely on is checked here: where they read and write, and that each code is in its dictionary.
+
+#![allow(unsafe_code)]
+
+use super::{Chain, Source, Step, generate::generate, moments, runs};
+use crate::packed::BLOCK;
+use extension::{SharedKernels, require};
+use std::{ops::Range, sync::Arc};
+
+type Function = unsafe extern "C" fn(input: *const u8, times: usize, arguments: *const u64, out: *mut u8) -> u64;
+
+static KERNELS: SharedKernels<Chain> = SharedKernels::new();
+
+/// A chain with everything that it needs, as one kernel, or as two if that's [faster](Chain::split).
+#[derive(Clone)]
+pub struct Kernel {
+    first: Stage,
+    /// What happens to the numbers that the first one has written.
+    second: Option<Stage>,
+}
+
+#[derive(Clone)]
+struct Stage {
+    chain: Chain,
+    function: Function,
+    /// Those of all steps.
+    arguments: Vec<u64>,
+    /// How many bytes it reads and writes each time.
+    read: usize,
+    written: usize,
+    /// So that it's there for as long as the kernel, which only has its address.
+    dictionary: Option<Dictionary>,
+}
+
+/// Which entries of a table codes stand for.
+#[derive(Clone)]
+pub struct Dictionary {
+    pub table: Arc<Table>,
+    /// The entry of code 0.
+    pub first: usize,
+}
+
+/// The values of a dictionary, for a step that looks them up.
+pub enum Table {
+    Int32(Vec<i32>),
+    Int64(Vec<i64>),
+    /// For [`Step::LookUpBytes`], with `bytes` times `entries` bytes.
+    Bytes { entries: usize, planes: Vec<u8> },
+}
+
+/// What a result can be written as.
+#[allow(private_bounds)]
+pub trait Stored: Whole + Copy + Default + 'static {
+    /// It has to fit.
+    fn from_i64(number: i64) -> Self;
+
+    /// The same numbers if they have 64 bits.
+    fn as_i64(numbers: &mut [Self]) -> Option<&mut [i64]>;
+
+    fn to_i64(self) -> i64;
+}
+
+impl Stored for i32 {
+    fn from_i64(number: i64) -> Self {
+        number as i32
+    }
+
+    fn as_i64(_: &mut [Self]) -> Option<&mut [i64]> {
+        None
+    }
+
+    fn to_i64(self) -> i64 {
+        self as i64
+    }
+}
+
+impl Stored for i64 {
+    fn from_i64(number: i64) -> Self {
+        number
+    }
+
+    fn as_i64(numbers: &mut [Self]) -> Option<&mut [i64]> {
+        Some(numbers)
+    }
+
+    fn to_i64(self) -> i64 {
+        self
+    }
+}
+
+impl Table {
+    fn len(&self) -> usize {
+        match self {
+            Table::Int32(values) => values.len(),
+            Table::Int64(values) => values.len(),
+            Table::Bytes { entries, .. } => *entries,
+        }
+    }
+}
+
+impl Kernel {
+    /// For the arguments, there's a 0 where the dictionary belongs, if the chain has one.
+    pub fn new(chain: Chain, mut arguments: Vec<u64>, dictionary: Option<Dictionary>) -> Self {
+        if let (Source::Packed { width, .. }, Some(Step::LookUp { .. }), Some(Dictionary { table, first })) = (chain.source, chain.steps.first(), &dictionary) {
+            assert!(first + (1 << width) <= table.len(), "all codes that the bits allow need an entry");
+        }
+        let (first, second) = chain.split();
+        let later = arguments.split_off(first.steps.iter().map(|step| step.arguments()).sum());
+        match second {
+            Some(second) => Kernel { first: Stage::new(first, arguments, None), second: Some(Stage::new(second, later, dictionary)) },
+            None => Kernel { first: Stage::new(first, arguments, dictionary), second: None },
+        }
+    }
+
+    /// How many bits each number has in the file.
+    pub fn word(&self) -> usize {
+        self.first.chain.source.word()
+    }
+
+    /// Writes all numbers of some blocks, given the bytes of all of them. The buffer is for numbers on their way. Up to [`MORE`] more can follow, with anything in them.
+    pub fn unpack<T: Stored>(&self, bytes: &[u8], blocks: Range<usize>, out: &mut [T], buffer: &mut Vec<u64>) {
+        let Source::Packed { width, .. } = self.first.chain.source else { panic!("it's for other numbers") };
+        if blocks.is_empty() {
+            return;
+        }
+        let bytes = &bytes[blocks.start * BLOCK / 8 * width..blocks.end * BLOCK / 8 * width];
+        let (count, out) = (blocks.len() * BLOCK, as_bytes(out));
+        let Some(second) = &self.second else { return self.first.run(bytes, blocks.len(), &mut out[..count * size_of::<T>()]) };
+        let len = count * self.first.chain.result() / 8;
+        buffer.resize(buffer.len().max(len.div_ceil(8)), 0);
+        let between = &mut as_bytes(buffer)[..len];
+        self.first.run(bytes, blocks.len(), between);
+        second.convert(between, out);
+    }
+
+    /// The same for numbers that something else has written.
+    pub fn convert_numbers<T: Stored>(&self, numbers: &[i64], out: &mut [T]) {
+        // All of these have 8 bytes without gaps.
+        let bytes = unsafe { std::slice::from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) };
+        assert_eq!(self.word(), 64, "it's for other numbers");
+        self.convert(bytes, out);
+    }
+
+    /// Writes as many numbers as there are bytes for. Up to [`MORE`] more can follow, with anything in them.
+    pub fn convert<T: Stored>(&self, bytes: &[u8], out: &mut [T]) {
+        self.first.check_codes(bytes);
+        self.first.convert(bytes, as_bytes(out));
+    }
+}
+
+impl Stage {
+    fn new(chain: Chain, mut arguments: Vec<u64>, dictionary: Option<Dictionary>) -> Self {
+        assert_eq!(chain.steps.iter().map(|step| step.arguments()).sum::<usize>(), arguments.len(), "each step has its arguments");
+        for (number, step) in chain.steps.iter().enumerate() {
+            if let Step::LookUp { .. } | Step::LookUpBytes { .. } = step {
+                assert!(number == 0, "nothing can change codes before they are looked up");
+                let Some(Dictionary { table, first }) = &dictionary else { panic!("a chain with codes needs a dictionary") };
+                arguments[0] = match (&**table, *step) {
+                    (Table::Int32(values), Step::LookUp { to: 32 }) => values[*first..].as_ptr() as u64,
+                    (Table::Int64(values), Step::LookUp { to: 64 }) => values[*first..].as_ptr() as u64,
+                    // The kernel gives 0 for all codes that are too large.
+                    (Table::Bytes { entries, planes }, Step::LookUpBytes { entries: expected, bytes }) if *entries == expected && planes.len() == entries * bytes && *first == 0 => planes.as_ptr() as u64,
+                    _ => panic!("the dictionary doesn't fit to its chain"),
+                };
+            }
+        }
+        // The type is the one that all of them are generated for.
+        let function = unsafe { KERNELS.get(chain.clone(), generate) };
+        let (read, numbers) = match chain.source {
+            Source::Packed { width, .. } => (BLOCK / 8 * width, BLOCK),
+            Source::Plain { word } => (16 * chain.vectors(), 128 / word * chain.vectors()),
+        };
+        Stage { read, written: numbers * chain.result() / 8, chain, function, arguments, dictionary }
+    }
+
+    fn convert(&self, bytes: &[u8], out: &mut [u8]) {
+        let Source::Plain { .. } = self.chain.source else { panic!("it's for other numbers") };
+        let times = bytes.len() / self.read;
+        let (whole, rest) = bytes.split_at(times * self.read);
+        let (first, last) = out.split_at_mut(times * self.written);
+        if times > 0 {
+            self.run(whole, times, first);
+        }
+        if !rest.is_empty() {
+            let mut padded = [0; 128];
+            padded[..rest.len()].copy_from_slice(rest);
+            self.run(&padded[..self.read], 1, &mut last[..self.written]);
+        }
+    }
+
+    /// Codes that aren't packed can be anything.
+    fn check_codes(&self, bytes: &[u8]) {
+        let (Some(Dictionary { table, first }), Some(Step::LookUp { .. })) = (&self.dictionary, self.chain.steps.first()) else { return };
+        let known = (table.len() - first) as u64;
+        let is_fine = match self.chain.source.word() {
+            8 => known > u8::MAX as u64 || bytes.iter().max().is_none_or(|code| (*code as u64) < known),
+            16 => bytes.as_chunks().0.iter().map(|code| u16::from_le_bytes(*code)).max().is_none_or(|code| (code as u64) < known),
+            32 => bytes.as_chunks().0.iter().map(|code| u32::from_le_bytes(*code)).max().is_none_or(|code| (code as u64) < known),
+            _ => bytes.as_chunks().0.iter().map(|code| u64::from_le_bytes(*code)).max().is_none_or(|code| code < known),
+        };
+        require(is_fine, "a code in it isn't in its dictionary");
+    }
+
+    /// Runs the kernel, given exactly what it reads and writes.
+    fn run(&self, input: &[u8], times: usize, out: &mut [u8]) {
+        assert!(times > 0 && input.len() == times * self.read && out.len() == times * self.written, "a kernel needs room for everything");
+        // It only reads and writes what's in these, and whatever is in a dictionary: codes that aren't packed were checked, and others can't be larger than what their bits allow.
+        unsafe { (self.function)(input.as_ptr(), times, self.arguments.as_ptr(), out.as_mut_ptr()) };
+    }
+}
+
+/// The same memory as bytes.
+fn as_bytes<T: Whole>(numbers: &mut [T]) -> &mut [u8] {
+    // There are no gaps in these, and any bytes are a number.
+    unsafe { std::slice::from_raw_parts_mut(numbers.as_mut_ptr().cast(), size_of_val(numbers)) }
+}
+
+/// Whole numbers. It's private, so that no other type can say that it's one.
+trait Whole {}
+impl Whole for i32 {}
+impl Whole for i64 {}
+impl Whole for u64 {}
+
+/// Writes the value of each run for all of its rows. The runs come with where they end, and with the rows that somebody wants, the first of which is in the first one. Up to [`runs::AT_ONCE`] more
+/// numbers can follow, with anything in them.
+pub fn repeat_runs<T: Stored>(ends: &[i64], values: &[i64], rows: Range<usize>, out: &mut [T]) {
+    type Function = unsafe extern "C" fn(ends: *const i64, values: *const i64, row: usize, stop: usize, out: *mut u8) -> u64;
+    static KERNELS: SharedKernels<usize> = SharedKernels::new();
+    if rows.is_empty() {
+        return;
+    }
+    // The kernel stops at the first run that reaches the last row, so at this one at the latest, whatever the ends are.
+    let last = ends.partition_point(|end| *end < rows.end as i64);
+    assert!(last < values.len() && ends[last] >= rows.end as i64 && out.len() >= rows.len() + runs::AT_ONCE, "a kernel needs enough runs, and room for everything");
+    unsafe {
+        let kernel: Function = KERNELS.get(8 * size_of::<T>(), runs::generate);
+        kernel(ends.as_ptr(), values.as_ptr(), rows.start, rows.end, out.as_mut_ptr().cast());
+    }
+}
+
+/// Makes a moment of each day in the unit of the result, second and rest of a second, given how many of these units the last two have. Up to [`moments::AT_ONCE`] of all of them are read and written after the last one.
+pub fn put_moments_together(parts: [&[i64]; 3], units: [i64; 2], count: usize, out: &mut [i64]) {
+    type Function = unsafe extern "C" fn(days: *const i64, seconds: *const i64, rest: *const i64, units: *const i64, times: usize, out: *mut i64) -> u64;
+    static KERNELS: SharedKernels<bool> = SharedKernels::new();
+    let times = count.div_ceil(moments::AT_ONCE);
+    let all = times * moments::AT_ONCE;
+    assert!(times > 0 && parts.iter().all(|part| part.len() >= all) && out.len() >= all, "a kernel needs room for everything");
+    unsafe {
+        let kernel: Function = KERNELS.get(units[1] == 1, moments::generate);
+        kernel(parts[0].as_ptr(), parts[1].as_ptr(), parts[2].as_ptr(), units.as_ptr(), times, out.as_mut_ptr());
+    }
+}
+
+/// How many numbers can come after the last one of [`Kernel::convert`].
+pub const MORE: usize = 128;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody knows in which order these are in a broken file.
+    #[test]
+    fn runs_in_any_order() {
+        let mut state = 1;
+        let mut below = |n: u64| (random::next(&mut state) % n) as i64;
+        for _ in 0..2000 {
+            let (first, count) = (below(3000) as usize, 1 + below(300) as usize);
+            let stop = (first + count) as i64;
+            let mut ends: Vec<i64> = (0..1 + below(50)).map(|_| [below(5000), stop - below(20), i64::MIN, i64::MAX, -below(100)][below(5) as usize]).collect();
+            ends.push(stop + below(3));
+            let values: Vec<i64> = (0..ends.len() as i64).collect();
+            let mut out = vec![-1i32; count + runs::AT_ONCE + 100];
+            // A search in numbers without an order can end anywhere, so this can be an error as well.
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repeat_runs(&ends, &values, first..first + count, &mut out[..count + runs::AT_ONCE])));
+            assert!(out[count + runs::AT_ONCE..].iter().all(|number| *number == -1), "nothing is written after its room");
+            assert!(ok.is_err() || out[..count].iter().all(|number| *number >= 0), "every row has a value");
+        }
+    }
+}

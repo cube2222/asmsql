@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
-use compiler::{Bytes, ColumnType, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
+use compiler::{Bytes, ColumnType, blobs, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -285,8 +285,8 @@ impl<'a> Struct<'a> {
 fn write_part(f: &mut fmt::Formatter, value: Option<Value>, ty: Type) -> fmt::Result {
     match value {
         None => f.write_str("NULL"),
-        // These have brackets of their own.
-        Some(value) if matches!(ty, Type::Struct(_) | Type::List(_) | Type::Map(_)) => fmt::Display::fmt(&value, f),
+        // These have brackets of their own, or start with something that nothing else does.
+        Some(value) if matches!(ty, Type::Struct(_) | Type::List(_) | Type::Map(_) | Type::Blob) => fmt::Display::fmt(&value, f),
         Some(value) => write_quoted(f, &value.to_string()),
     }
 }
@@ -395,6 +395,7 @@ pub enum Value<'a> {
     Float64(f64),
     /// Doesn't have to be valid UTF-8.
     Text(&'a [u8]),
+    Blob(&'a [u8]),
     List(List<'a>),
     Struct(Struct<'a>),
     Structs(Structs<'a>),
@@ -408,6 +409,7 @@ impl<'a> Value<'a> {
             Type::List(of) => Value::List(List::new(*of, bytes)),
             Type::Interval(_) => Value::Interval(intervals::unpacked(bytes)),
             Type::LargeDecimal { scale, .. } => Value::LargeDecimal(large::from_bytes(bytes), scale),
+            Type::Blob => Value::Blob(bytes),
             _ => Value::Text(bytes),
         }
     }
@@ -430,7 +432,7 @@ impl<'a> Value<'a> {
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
-            Type::Text | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
+            Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
             Type::Struct(_) | Type::Map(_) => panic!("a struct has several columns, and so does a map"),
         }
     }
@@ -457,6 +459,7 @@ impl fmt::Display for Value<'_> {
             Value::Float32(value) => (value.to_bits() as i64, Type::Float32),
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
             Value::Text(text) => return f.write_str(&String::from_utf8_lossy(text)),
+            Value::Blob(bytes) => return f.write_str(&String::from_utf8_lossy(&blobs::written(bytes))),
             Value::List(list) => return write_list(f, list),
             Value::LargeDecimal(number, scale) => return large::write(f, number, scale),
         };

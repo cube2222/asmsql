@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{integers, intervals::{self, Interval, is_interval}, json, lists, maps, structs, unsigned, unsupported, zones};
+use super::{blobs, integers, intervals::{self, Interval, is_interval}, json, lists, maps, structs, unsigned, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
@@ -18,7 +18,7 @@ pub fn digits(ty: Type) -> Option<(u8, u8)> {
         Type::Int64 => Some((19, 0)),
         Type::Small(small) => digits(small.stored()),
         Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Json | Type::List(_) | Type::Struct(_) | Type::Map(_) | Type::LargeDecimal { .. } => None,
+        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::Struct(_) | Type::Map(_) | Type::LargeDecimal { .. } => None,
         // Calculating with it takes some more, see `unsigned.rs`.
         Type::UInt64 => None,
     }
@@ -494,6 +494,10 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (List(_), Text) => lists::as_text(value),
         (Json, List(to)) => lists::of_json(value, *to, false),
         (List(_), _) | (_, List(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
+        (Text, Blob) => blobs::of_text(value),
+        // Numbers would need an order of their bytes, and engines don't agree on one.
+        (_, Blob) => unsupported(format!("casting {} to {ty}", value.ty)),
+        (Blob, to) if to != Text => unsupported(format!("casting {} to {to}. `decode(b)` makes a text of it, if it's valid UTF-8", value.ty)),
         (Json, Text) => Ok(value.as_text(ty)),
         (Json, to) if to.can_be_large() => cast(text_of_json(value), to),
         (Json, to) if can_parse(to) => Ok(Expr::json(json_cast(to), value)),
@@ -622,6 +626,7 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
         intervals::PARTS | intervals::LARGE => Expr::of_text(TextFunction::IntervalText { is_large: part.ty == intervals::LARGE }, part),
         // The largest power of 10 that fits in 64 bits.
         ty if scale(ty) > 18 => part.large_to_text(),
+        Type::Blob => blobs::printed(part),
         _ => part,
     };
     Ok(Expr::concat(parts.into_iter().map(text).collect()))
@@ -874,6 +879,8 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (Type::Json, Type::Json) => {}
         (Type::Json, _) => return json::compare(op, left, right),
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
+        (Type::Blob, Type::Text) => return compare(op, left, cast(right, Type::Blob)?),
+        (Type::Text, Type::Blob) => return compare(op, cast(left, Type::Blob)?, right),
         (Type::List(_), Type::List(_)) => return lists::compare(op, left, right),
         (Type::Time, Type::TimeNs) | (Type::TimeNs, Type::Time) => return compare(op, as_time(left, Type::TimeNs), as_time(right, Type::TimeNs)),
         (Type::Interval(a), Type::Interval(b)) if [a, b] != [IntervalKind::Days; 2] => return intervals::compare(op, left, right),
@@ -1216,17 +1223,22 @@ pub(super) fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Ex
 
 const LONGEST: i64 = 1 << 40;
 
-/// `substring`. As in DuckDB, a negative start counts from the end.
+/// `substring`, also of bytes. As in DuckDB, a negative start counts from the end.
 pub fn substring(text: Expr, start: Expr, len: Option<Expr>) -> Result<Expr> {
     if is_null(&text) || is_null(&start) {
         // Whatever the length is.
-        return Ok(Expr::null(Type::Text));
+        return Ok(Expr::null(text.ty));
     }
     if constant(&start) == Some(1) && len.is_none() {
         return Ok(text);
     }
+    if text.ty == Type::Blob && constant(&start) == Some(0) {
+        // As for texts, that's also before the first one.
+        return substring(text, long(1), len.map(|len| Expr::extreme(true, calculation(Arithmetic::Subtract, len, long(1), Type::Int64), long(0))));
+    }
+    let ty = text.ty;
     let numbers = [Some(&start), len.as_ref()].map(|number| number.map(constant));
-    if let [Some(Some(start)), len @ (None | Some(Some(0..)))] = numbers {
+    if ty != Type::Blob && let [Some(Some(start)), len @ (None | Some(Some(0..)))] = numbers {
         let len = len.flatten().map(|len| len as u64);
         return Ok(Expr::of_text(TextFunction::Substring(Substring::new(start, len)), text));
     }
@@ -1237,11 +1249,13 @@ pub fn substring(text: Expr, start: Expr, len: Option<Expr>) -> Result<Expr> {
         None => either(compare(Comparison::Gt, number.clone(), long(LONGEST)).expect("both are numbers"), long(LONGEST), number),
     };
     let (start, len) = (within(start), len.map(within));
+    let (size, part) = if ty == Type::Blob { (Expr::of_text(TextFunction::Length, text.clone()), RowFunction::Part) } else { (characters(text.clone()), RowFunction::Substring) };
+    let of_text = |from: Expr, to: Expr| Expr::of_row(part, vec![text.as_text(Type::Text), from, to]).as_text(ty);
     // What comes before the start isn't there, but counts.
-    let from = either(is_negative(&start), calculation(Arithmetic::Add, characters(text.clone()), start.clone(), Type::Int64), calculation(Arithmetic::Subtract, start, long(1), Type::Int64));
-    let Some(len) = len else { return Ok(Expr::of_row(RowFunction::Substring, vec![text, from, long(RowFunction::NO_END)])) };
+    let from = either(is_negative(&start), calculation(Arithmetic::Add, size, start.clone(), Type::Int64), calculation(Arithmetic::Subtract, start, long(1), Type::Int64));
+    let Some(len) = len else { return Ok(of_text(from, long(RowFunction::NO_END))) };
     let to = calculation(Arithmetic::Add, from.clone(), len.clone(), Type::Int64);
-    let result = Expr::of_row(RowFunction::Substring, vec![text, from, to]);
+    let result = of_text(from, to);
     unless(is_negative(&len), "the length of a substring is negative", result)
 }
 
@@ -1434,6 +1448,7 @@ pub fn common(left: Type, right: Type) -> Result<Type> {
         (Type::UInt64, other) | (other, Type::UInt64) => common(Type::Decimal { digits: 20, scale: 0 }, other),
         // Any text can stay what it is, but not all of it is JSON.
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
+        (Type::Text, Type::Blob) | (Type::Blob, Type::Text) => Ok(Type::Blob),
         (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),
         (Type::Struct(left), Type::Struct(right)) => structs::common(left, right),
         (Type::Map(left), Type::Map(right)) => Ok(Type::map(common(left.0, right.0)?, common(left.1, right.1)?)),
@@ -1475,7 +1490,7 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
         let kind = intervals::common_kind(values.iter());
         return values.into_iter().map(|value| intervals::as_kind(value, kind)).collect();
     }
-    let ty = common_of(values.iter(), |a, b| if a == Type::Text || b == Type::Text { Ok(Type::Text) } else { common(a, b) })?;
+    let ty = common_of(values.iter(), |a, b| if [a, b].contains(&Type::Text) && ![a, b].contains(&Type::Blob) { Ok(Type::Text) } else { common(a, b) })?;
     values.into_iter().map(|value| cast(value, ty)).collect()
 }
 

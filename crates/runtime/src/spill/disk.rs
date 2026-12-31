@@ -2,7 +2,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io,
+    io::{self, IoSlice},
     ops::Range,
     os::{fd::AsRawFd, unix::fs::{FileExt, OpenOptionsExt}},
     path::{Path, PathBuf},
@@ -25,7 +25,7 @@ pub trait Disk: Send + Sync {
 
     fn read(&self, at: u64, bytes: &mut [u8]) -> io::Result<()>;
 
-    /// Nobody needs this part anymore.
+    /// Nobody needs what's there anymore. Something else may be written there again later.
     fn free(&self, range: Range<u64>);
 }
 
@@ -41,6 +41,9 @@ impl Place for Folder {
         Ok(Arc::new(Unnamed(unnamed(&self.0)?)))
     }
 }
+
+/// The most parts that one call can write.
+const MOST_PARTS: usize = 1024;
 
 /// Only the owner may read and write it, although nobody can find it.
 const MODE: u32 = 0o600;
@@ -70,10 +73,28 @@ fn deleted(folder: &Path) -> io::Result<File> {
 struct Unnamed(File);
 
 impl Disk for Unnamed {
+    /// All with one call, because each one locks the file.
     fn write(&self, mut at: u64, parts: &[&[u8]]) -> io::Result<()> {
-        for part in parts {
-            self.0.write_all_at(part, at)?;
-            at += part.len() as u64;
+        let mut all: Vec<IoSlice> = parts.iter().map(|part| IoSlice::new(part)).collect();
+        let mut left = &mut all[..];
+        // Empty ones at the start are left out.
+        IoSlice::advance_slices(&mut left, 0);
+        while !left.is_empty() {
+            // It's the same as an `iovec`.
+            let written = unsafe { libc::pwritev(self.0.as_raw_fd(), left.as_ptr().cast(), left.len().min(MOST_PARTS) as i32, at as i64) };
+            match usize::try_from(written) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => {
+                    IoSlice::advance_slices(&mut left, written);
+                    at += written as u64;
+                }
+                Err(_) => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -117,7 +138,7 @@ mod tests {
             assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
             let disk = Unnamed(file);
             let bytes = vec![7; 1 << 20];
-            disk.write(0, &[&bytes, &bytes, &bytes[..5]]).unwrap();
+            disk.write(0, &[&[], &bytes, &[], &bytes, &bytes[..5]]).unwrap();
             let on_disk = || disk.0.metadata().unwrap().blocks() * 512;
             assert!(on_disk() >= 2 << 20);
             disk.free(4096..2 << 20);

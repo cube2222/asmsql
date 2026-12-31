@@ -1,18 +1,44 @@
 //! Turns decoded values into [batches](extension::ColumnBatch), the way that generated code reads them.
 
 use crate::{
-    file::Batches,
+    kernels::Stored as AsNumber,
+    numbers::Space,
+    scan::Batches,
     types::{DType, Kind, Meaning, Number, Shape, Step, Unit},
     values::{Content, Decoded, Elements, Room, Values},
 };
-use extension::{Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Result, TEXT_SLACK, Type, broken, require};
-use std::{collections::HashMap, ops::Range, ptr::null, sync::Arc};
+use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Result, TEXT_SLACK, Type, broken, require};
+use std::{cell::RefCell, collections::HashMap, ops::Range, ptr::null, sync::Arc};
 
 /// Some rows that follow each other, of which any column can be read. What was read is valid as long as this exists.
 pub struct Batch<'b, 'a> {
     from: &'b Batches<'a>,
     rows: Range<usize>,
-    stored: Vec<Stored<'a>>,
+}
+
+/// What batches need, so that nothing is allocated for each of them.
+#[derive(Default)]
+pub struct Spaces<'a> {
+    /// The columns of the current batch.
+    stored: RefCell<Vec<Stored<'a>>>,
+    /// Room that no column needs at the moment.
+    int32: RefCell<Vec<Space<i32>>>,
+    int64: RefCell<Vec<Space<i64>>>,
+    words: RefCell<Vec<Vec<u64>>>,
+}
+
+impl Drop for Batch<'_, '_> {
+    fn drop(&mut self) {
+        let spaces = &self.from.spaces;
+        for Stored { values, valid, .. } in spaces.stored.borrow_mut().drain(..) {
+            match values {
+                Numbers::Int32(space) => spaces.int32.borrow_mut().push(space),
+                Numbers::Int64(space) => spaces.int64.borrow_mut().push(space),
+                Numbers::Text(_) => {}
+            }
+            spaces.words.borrow_mut().extend(valid);
+        }
+    }
 }
 
 /// Values the way generated code wants them, with everything that they refer to.
@@ -25,14 +51,14 @@ struct Stored<'a> {
 }
 
 enum Numbers {
-    Int32(Vec<i32>),
-    Int64(Vec<i64>),
+    Int32(Space<i32>),
+    Int64(Space<i64>),
     Text(Vec<Bytes>),
 }
 
 impl<'b, 'a> Batch<'b, 'a> {
     pub(crate) fn new(from: &'b Batches<'a>, rows: Range<usize>) -> Self {
-        Batch { from, rows, stored: vec![] }
+        Batch { from, rows }
     }
 
     /// Which rows of the file these are.
@@ -42,22 +68,76 @@ impl<'b, 'a> Batch<'b, 'a> {
 
     /// A column in all of these rows, by its place among those that were asked for.
     pub fn all(&mut self, column: usize) -> Result<ColumnBatch> {
+        if let Some(batch) = self.numbers(column, None)? {
+            return Ok(batch);
+        }
         let rows: Vec<usize> = self.rows.clone().collect();
         self.read(column, &rows)
     }
 
     /// Only in some of them, counted from the first one.
     pub fn some(&mut self, column: usize, rows: &[u32]) -> Result<ColumnBatch> {
+        assert!(rows.iter().all(|row| (*row as usize) < self.rows.len()), "a batch only has its own rows");
+        if let Some(batch) = self.numbers(column, Some(rows))? {
+            return Ok(batch);
+        }
         let rows: Vec<usize> = rows.iter().map(|row| self.rows.start + *row as usize).collect();
-        assert!(rows.iter().all(|row| self.rows.contains(row)), "a batch only has its own rows");
         self.read(column, &rows)
+    }
+
+    /// Numbers that have a fast way.
+    fn numbers(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
+        let stored = match self.from.stored(column) {
+            ColumnType::Int32 => self.numbers_in(column, rows, &self.from.spaces.int32)?.map(|(space, valid)| (Numbers::Int32(space), valid)),
+            ColumnType::Int64 => self.numbers_in(column, rows, &self.from.spaces.int64)?.map(|(space, valid)| (Numbers::Int64(space), valid)),
+            ColumnType::Text => None,
+        };
+        Ok(stored.map(|(values, valid)| self.keep(Stored { values, valid, _bytes: vec![] })))
+    }
+
+    fn keep(&self, stored: Stored<'a>) -> ColumnBatch {
+        let batch = stored.batch();
+        self.from.spaces.stored.borrow_mut().push(stored);
+        batch
+    }
+
+    fn numbers_in<T: AsNumber>(&self, column: usize, rows: Option<&[u32]>, spaces: &RefCell<Vec<Space<T>>>) -> Result<Option<(Space<T>, Option<Vec<u64>>)>> {
+        let mut space = spaces.borrow_mut().pop().unwrap_or_default();
+        let mut valid = None;
+        // Up to about a 20th of the rows, unpacking each of them on its own is faster than all of them together.
+        let few = rows.filter(|rows| rows.len() * 20 <= self.rows.len());
+        let mut only_these = false;
+        let is_fast = self.from.pieces(column, self.rows.clone(), |piece, rows, at| {
+            let (column, segment) = (&piece.column, self.from.segment(piece.segment));
+            only_these = few.is_some_and(|few| rows.len() == self.rows.len() && column.write_some(segment, rows.start, few, &mut space));
+            if !only_these {
+                column.write(segment, rows.clone(), &mut space, at);
+            }
+            if valid.is_some() || !column.valid.is_all() {
+                let words = valid.get_or_insert_with(|| {
+                    let mut words = self.from.spaces.words.borrow_mut().pop().unwrap_or_default();
+                    words.clear();
+                    words.resize(BATCH / 64 + 1, u64::MAX);
+                    words
+                });
+                column.valid.write(segment, rows, words, at);
+            }
+        })?;
+        if let (true, Some(rows)) = (is_fast, rows) {
+            if !only_these {
+                let mut only = spaces.borrow_mut().pop().unwrap_or_default();
+                only.numbers_mut().iter_mut().zip(rows).for_each(|(number, row)| *number = space.numbers()[*row as usize]);
+                spaces.borrow_mut().push(std::mem::replace(&mut space, only));
+            }
+            valid = valid.map(|valid| rows.chunks(64).map(|rows| rows.iter().rev().fold(0, |bits, row| bits << 1 | valid[*row as usize / 64] >> (row % 64) & 1)).collect());
+        }
+        Ok(is_fast.then_some((space, valid)))
     }
 
     fn read(&mut self, column: usize, rows: &[usize]) -> Result<ColumnBatch> {
         let memory = self.from.memory();
         let stored = self.from.decode(column, rows, |values, ty, path, as_type| Stored::new(values, ty, path, as_type, &Room::new(memory)))?;
-        self.stored.push(stored);
-        Ok(self.stored.last().expect("it was just added").batch())
+        Ok(self.keep(stored))
     }
 }
 
@@ -80,15 +160,7 @@ impl<'a> Stored<'a> {
                 let ty = if let Shape::Single(ty) = ty.shape(path) { ty } else { ty };
                 let numbers = values.as_numbers();
                 let numbers = places.iter().map(|place| place.map_or(0, |place| if is_there { 1 } else { in_batch(numbers[place], ty, as_type) }));
-                if stored == ColumnType::Int32 {
-                    let mut numbers: Vec<i32> = numbers.map(|number| number as i32).collect();
-                    numbers.resize(padded, 0);
-                    Numbers::Int32(numbers)
-                } else {
-                    let mut numbers: Vec<i64> = numbers.collect();
-                    numbers.resize(padded, 0);
-                    Numbers::Int64(numbers)
-                }
+                if stored == ColumnType::Int32 { Numbers::Int32(in_space(numbers)) } else { Numbers::Int64(in_space(numbers)) }
             }
         };
         Stored { values, valid, _bytes: bytes }
@@ -96,12 +168,18 @@ impl<'a> Stored<'a> {
 
     fn batch(&self) -> ColumnBatch {
         let values = match &self.values {
-            Numbers::Int32(numbers) => numbers.as_ptr().cast(),
-            Numbers::Int64(numbers) => numbers.as_ptr().cast(),
+            Numbers::Int32(space) => space.numbers().as_ptr().cast(),
+            Numbers::Int64(space) => space.numbers().as_ptr().cast(),
             Numbers::Text(texts) => texts.as_ptr().cast(),
         };
         ColumnBatch { values, valid: self.valid.as_ref().map_or(null(), |valid| valid.as_ptr().cast()) }
     }
+}
+
+fn in_space<T: AsNumber>(numbers: impl Iterator<Item = i64>) -> Space<T> {
+    let mut space = Space::default();
+    space.numbers_mut().iter_mut().zip(numbers).for_each(|(to, number)| *to = T::from_i64(number));
+    space
 }
 
 /// What a number of the file means, in our unit. `None` if it's too far away.
@@ -131,14 +209,18 @@ pub fn number(value: i128, ty: &DType, as_type: Type) -> Option<i128> {
 }
 
 /// The same for a batch, where everything else relies on the limits of its type.
-fn in_batch(value: i128, ty: &DType, as_type: Type) -> i64 {
-    const OUTSIDE: &str = "a value in it is outside of what its type allows";
-    let value = number(value, ty, as_type).and_then(|value| i64::try_from(value).ok()).unwrap_or_else(|| broken(OUTSIDE));
+pub fn in_batch(value: i128, ty: &DType, as_type: Type) -> i64 {
+    fitting(value, ty, as_type).unwrap_or_else(|| broken(OUTSIDE))
+}
+
+pub const OUTSIDE: &str = "a value in it is outside of what its type allows";
+
+/// `None` if a value of the file is outside of what our type allows.
+pub fn fitting(value: i128, ty: &DType, as_type: Type) -> Option<i64> {
+    let value = number(value, ty, as_type).and_then(|value| i64::try_from(value).ok())?;
     let limits = as_type.limits();
-    if matches!(as_type, Type::Boolean | Type::Small(_) | Type::Time | Type::TimeNs | Type::Decimal { .. }) {
-        require((limits.min..=limits.max).contains(&value), OUTSIDE);
-    }
-    value
+    let is_limited = matches!(as_type, Type::Boolean | Type::Time | Type::TimeNs | Type::Decimal { .. });
+    (!is_limited || (limits.min..=limits.max).contains(&value)).then_some(value)
 }
 
 /// A float with 16 bits.

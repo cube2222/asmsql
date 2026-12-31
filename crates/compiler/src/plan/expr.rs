@@ -423,8 +423,13 @@ impl Expr {
 
     /// Any value if it doesn't.
     fn parsed_value(text: Expr, ty: Type, explains: bool) -> Expr {
-        // JSON stays as it is, so it's only checked.
-        if ty == Type::Json { text.as_text(ty) } else { Expr::of_text(TextFunction::Parse { ty, explains }, text) }
+        match ty {
+            // JSON stays as it is, so it's only checked.
+            Type::Json => text.as_text(ty),
+            // Its value is no number.
+            Type::Blob => Expr::of_text(TextFunction::ReadBytes, text),
+            _ => Expr::of_text(TextFunction::Parse { ty, explains }, text),
+        }
     }
 
     /// The date or timestamp that a text stands for in a format. Fails if it doesn't have that.

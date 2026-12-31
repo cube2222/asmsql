@@ -15,6 +15,7 @@ mod chosen;
 mod disk;
 mod packed;
 pub mod parts;
+mod space;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,7 @@ use crate::{
     schedule::Cancel,
 };
 use compiler::{Bytes, TEXT_SLACK};
+use space::Space;
 use std::{
     collections::HashSet,
     io,
@@ -69,7 +71,7 @@ impl Default for SpillOptions {
     }
 }
 
-/// Blocks start at a multiple of this, so that the space of each one can be given back on its own.
+/// Blocks start at a multiple of this, so that none of them shares a page with another one.
 const ALIGNMENT: u64 = 4096;
 
 /// One in this many bytes of the memory limit may wait for being written.
@@ -90,8 +92,8 @@ pub struct Spill<'a> {
     memory: &'a QueryMemory,
     cancel: &'a Cancel,
     zstd: UseZstd,
-    /// Where the next block goes. How many bytes all of them had in memory, and how many were written.
-    end: AtomicU64,
+    space: Arc<Mutex<Space>>,
+    /// How many bytes all blocks had in memory, and how many were written.
     before: AtomicU64,
     written: AtomicU64,
     waiting: Arc<Waiting>,
@@ -160,6 +162,13 @@ struct Form {
     before_zstd: Option<usize>,
     /// Whether the rows are split, and come after the texts.
     is_split: bool,
+}
+
+impl Form {
+    /// How much space it takes.
+    fn size(self) -> u64 {
+        (self.stored as u64).next_multiple_of(ALIGNMENT)
+    }
 }
 
 /// Some rows on disk.
@@ -242,7 +251,7 @@ impl<'a> Spill<'a> {
             memory,
             cancel,
             zstd,
-            end: AtomicU64::new(0),
+            space: Arc::default(),
             before: AtomicU64::new(0),
             written: AtomicU64::new(0),
             waiting: Arc::default(),
@@ -355,7 +364,7 @@ impl<'a> Spill<'a> {
         reservation.shrink_to(packed.capacity() + rows.iter().map(|(memory, _)| memory.capacity() * 8).sum::<usize>());
 
         form.stored = packed.len() + rows.iter().map(|(_, bytes)| bytes).sum::<usize>() + CHECKSUM;
-        let block = Block { rows: of_rows, texts: of_texts, address, start: self.end.fetch_add((form.stored as u64).next_multiple_of(ALIGNMENT), Relaxed), form };
+        let block = Block { rows: of_rows, texts: of_texts, address, start: self.space.lock().unwrap().take(form.size()), form };
         self.before.fetch_add(block.len() as u64, Relaxed);
         self.written.fetch_add(form.stored as u64, Relaxed);
         let (start, bytes, waiting) = (block.start, form.stored, self.waiting.clone());
@@ -402,7 +411,16 @@ impl<'a> Spill<'a> {
     /// Reads a block, and gives back its space on the disk. `texts` has to be the same as before.
     pub fn read(&self, block: Block, texts: TextsAt) -> Result<Rows<'a>> {
         let rows = self.read_again(&block, texts)?;
-        self.disk()?.free(block.start..block.start + (block.form.stored as u64).next_multiple_of(ALIGNMENT));
+        let gaps = self.space.lock().unwrap().give_back(block.start, block.form.size());
+        if !gaps.is_empty() {
+            let (disk, space, waiting) = (self.disk()?, self.space.clone(), self.waiting.clone());
+            self.io.spawn_blocking(move || {
+                // Once the query is done, the whole file is about to be gone.
+                gaps.iter().take_while(|_| !waiting.state.lock().unwrap().is_over).for_each(|(start, size)| disk.free(*start..start + size));
+                let mut space = space.lock().unwrap();
+                gaps.into_iter().for_each(|(start, size)| space.add(start, size));
+            });
+        }
         Ok(rows)
     }
 

@@ -217,6 +217,47 @@ fn uuids() {
     assert!(count == 0 && record.contains("ruled out"), "{record}");
 }
 
+/// Bytes with a fixed length are a `BLOB`, and all functions of the file, such as statistics and Bloom filters, work for them as well.
+#[test]
+fn bytes_with_a_fixed_length() {
+    let directory = Directory::new("parquet-test-fixed");
+    let root = directory.0.display().to_string();
+    let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queries/pyarrow_fixed.py");
+    assert!(Command::new("uv").args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python"]).arg(python).arg(&directory.0).status().unwrap().success());
+    let constants = expected("", &[format!("SELECT hex(hash), hex(s.hash) FROM '{root}/default.parquet' WHERE id = 12345")]);
+    let [one, other] = [0, 1].map(|column| if let Some(Cell::Text(text)) = &constants[0][0][column] { format!("X'{text}'") } else { panic!("there's one") });
+    let queries: Vec<String> = [
+        "SELECT id, hex(hash), hex(sorted), hex(code), hex(few), hex(one), hex(long), hex(s.hash), hex(l[1]), hex(l[3]), len(l) FROM t",
+        "SELECT typeof(hash), typeof(code), typeof(l), typeof(s) FROM t LIMIT 1",
+        "SELECT id FROM t WHERE hash = ONE", "SELECT id, hex(s.hash) FROM t WHERE s.hash = OTHER OR hash = ONE", "SELECT id FROM t WHERE hash IN (ONE, OTHER, X'00')", "SELECT count(*) FROM t WHERE hash = X'00'",
+        "SELECT count(*) FROM t WHERE sorted < ONE", "SELECT id FROM t WHERE sorted = OTHER", "SELECT count(*), hex(min(sorted)), hex(max(sorted)) FROM t WHERE sorted > X'c0'",
+        "SELECT hex(code), count(*), hex(min(hash)), hex(max(long)) FROM t GROUP BY code", "SELECT hex(few), hex(code), count(*) FROM t GROUP BY few, code", "SELECT count(DISTINCT hash), count(DISTINCT long), count(DISTINCT one) FROM t",
+        "SELECT id FROM t WHERE code = 'EUR' AND id % 10 = 3", "SELECT id, octet_length(long) FROM t WHERE code > 'PLN' AND one = 'a'", "SELECT count(*) FROM t WHERE hash IS NULL",
+        "SELECT id, hex(hash) FROM t ORDER BY hash DESC NULLS LAST LIMIT 20", "SELECT id, hex(code) FROM t ORDER BY code, id LIMIT 500 OFFSET 4000",
+        "SELECT a.id, b.id FROM t a JOIN t b ON a.hash = b.s.hash WHERE a.id < 100", "SELECT count(*) FROM t a JOIN t b ON a.one = b.one AND a.id = b.id + 256", "SELECT count(*) FROM t WHERE few = (SELECT few FROM t WHERE id = 7)",
+        "SELECT count(*) FROM t WHERE l[1] = substring_of_one", "SELECT count(*) FROM t WHERE list_contains(l, substring_of_one)", "SELECT id, hex(one || code) FROM t WHERE id BETWEEN 5000 AND 5100",
+    ].iter().map(|sql| sql.replace("substring_of_one", &format!("{}'", &one[..34])).replace("ONE", &one).replace("OTHER", &other)).collect();
+    let with_table = |sql: &str, file: &str| format!("WITH t AS (SELECT * FROM '{root}/{file}.parquet') {sql}");
+    let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default")).collect::<Vec<_>>());
+    for file in ["default", "index", "split", "delta", "plain", "zstd"] {
+        for always in [false, true] {
+            let engine = Engine::new(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
+            for (sql, expected) in queries.iter().zip(&of_duckdb) {
+                let ours = engine.query(&with_table(sql, file)).unwrap_or_else(|error| panic!("{file}: {sql}: {error}"));
+                check_any_order(&format!("{file}: {sql}"), &ours, expected);
+            }
+        }
+    }
+    let notes = |condition: &str| {
+        let result = Engine::new(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/index.parquet' WHERE {condition}")).unwrap();
+        (result.rows.len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
+    };
+    let (count, record) = notes(&format!("hash = {one}"));
+    assert!(count == 1 && record.contains("Bloom filters ruled out 2 of 3 row groups"), "{record}");
+    let (count, record) = notes(&format!("sorted = {one}"));
+    assert!(count == 1 && record.contains("1 of 3 row groups") && record.contains("page index"), "{record}");
+}
+
 /// What the footer proves about the values has to hold for all row groups, not only the first ones.
 #[test]
 fn statistics_of_all_row_groups() {

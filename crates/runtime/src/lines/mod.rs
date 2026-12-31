@@ -29,23 +29,22 @@ mod split;
 
 use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
-    batch::{TextKernels, stored_columns},
     broken::{broken, catch, fail},
     decompress::{self, Decompressor},
     file_table::Contents,
     formats::{NewTable, TableFormat, TableOpener},
     from_file::FromFile,
-    limit::{Counted, ReadMemory},
+    limit::{QueryMemory, Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
     storage::Storage,
 };
-use extension::{BoxFuture, Detailed, FileFormat, GivenOption, Names, Opener, OpenFile, WrongOption};
+use extension::{BoxFuture, Detailed, FileFormat, GivenOption, Names, Opener, OpenFile, Wanted, WrongOption};
 pub use batch::Buffers;
 use batch::{Batch, Finders};
 use options::Given;
 pub use compressed::{Pieces, Progress, Streams};
 use compressed::{More, PieceStart};
-use compiler::{Bytes, Converter, LINES_SLACK, NullsFn, PipelineColumn, ReadAs, grouped};
+use compiler::{Bytes, Converter, LINES_SLACK, NullsFn, ReadAs, grouped};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
 use reading::Check;
@@ -716,11 +715,11 @@ impl LineTable {
     }
 
     /// About how much memory a thread needs for these columns, apart from the piece itself.
-    pub(crate) fn usual_memory(&self, columns: &[PipelineColumn], pieces: Pieces) -> usize {
+    pub(crate) fn usual_memory(&self, wanted: &Wanted, pieces: Pieces) -> usize {
         let for_decompressing = if self.ratio.is_some() { 3 * pieces.chunk } else { 0 };
         // They're copied, with some marks for each block.
         let for_objects = if self.are_apart { 2 * pieces.size } else { 0 };
-        stored_columns(columns).len() * batch::FIXED + pieces.size + for_decompressing + for_objects
+        wanted.columns.len() * batch::FIXED + pieces.size + for_decompressing + for_objects
     }
 
     /// Whether a scan only needs a single piece.
@@ -814,11 +813,11 @@ struct FileScan<'a> {
 
 impl<'a> Scan<'a> {
     /// `first` is the number of the first morsel.
-    pub fn new(table: LineTable, needed: &[bool], pieces: Pieces, first: usize, scan: &compiler::Scan, kernels: &'a TextKernels<'a>, pool: &'a Arc<BufferPool>, failure: &'a Failure) -> Self {
+    pub fn new(table: LineTable, needed: &[bool], pieces: Pieces, first: usize, wanted: &Wanted, memory: &'a QueryMemory, pool: &'a Arc<BufferPool>, failure: &'a Failure) -> Self {
         let first = first_morsels(&table.files, needed, pieces, first).into_iter();
-        let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), kernels.memory), first, starts: Mutex::default(), finders: OnceLock::new() };
+        let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), memory), first, starts: Mutex::default(), finders: OnceLock::new() };
         let files = table.files.iter().zip(first).map(file).collect();
-        Scan { pieces, plan: batch::ScanPlan::new(&table, scan, kernels), table, files, pool, rows: AtomicUsize::new(0), limit: None, failure, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
+        Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, pool, rows: AtomicUsize::new(0), limit: None, failure, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also

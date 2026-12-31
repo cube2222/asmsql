@@ -45,7 +45,7 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 
 **Addresses of texts** are the only thing that isn't valid anymore after reading. Texts are copied into the block as it's written, by the kernel that copies them today (`Sorter::CopyTexts`), so rows have addresses within the block. The block also says at which address it was. After reading, a small kernel adds the difference to each address, and generated code works on the rows as if nothing had happened. That's cheaper than DuckDB's way, which keeps a list of all pages with texts, and only texts that are still needed are written.
 
-**One file for each run of a query.** On Linux, it never has a name (`O_TMPFILE`), and elsewhere it's deleted right after it's created. Only its owner could open it. It exists until we close it, so no files are ever left behind, also if the process is killed. A partition gives its space back as soon as it's read, by punching holes. If something runs a second time, such as sums that need 128 bits or joins that are planned again, the first run closes its file before that.
+**One file for each run of a query.** On Linux, it never has a name (`O_TMPFILE`), and elsewhere it's deleted right after it's created. Only its owner could open it. It exists until we close it, so no files are ever left behind, also if the process is killed. As soon as a block is read, others can use its space. And for every 64 MB that nobody needs anymore, the system is told, by punching holes in the background. If something runs a second time, such as sums that need 128 bits or joins that are planned again, the first run closes its file before that.
 
 **Writing:** a thread that has a full block hands it to an IO task, and goes on. Blocks on their way count towards the limit. If there are too many, the thread waits for one of them, so a slow disk slows down the query and doesn't fill the memory.
 
@@ -147,6 +147,32 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 
 **Left out:** packing numbers into bits, which would save a third more than splitting for the first query, but then zstd finds hardly anything. And Snappy, because both others are better.
 
+### On the real disk of the Linux machine
+
+This is ext4 on EBS, which does 130 MB/s. Measured on 2026-12-30 and 31, with 30M rows (TPC-H at scale factor 5). All three programs wrote to this disk, in all runs. Each number is the time in ms for a single run, while other jobs used the same disk, so they differ a lot.
+
+| | Limit | Ours | DuckDB | DataFusion |
+|---|---|---|---|---|
+| Groups by two numbers | 500 MB | 757 | 1,571 | 3,315 |
+| | 250 MB | 677 | 2,800 | 2,326 |
+| Groups by comments | 500 MB | 4,506 | 4,395 | 8,307 |
+| | 250 MB | 3,063 | fails | 10,272 |
+| 5 numbers sorted by date, into a file | 500 MB | 5,867 | 7,558 | 9,838 |
+| | 250 MB | 2,574 | 9,679 | 10,771 |
+| Sorted comments, into a file | 500 MB | 6,358 | 11,513 | fails |
+| | 250 MB | 3,883 | fails | fails |
+
+- **Threads hardly wait for what they write,** because it fits into the page cache, and most of it is read again before the system has written it. They wait more for the files that the query reads.
+- **Punching a hole waits** if something is just being written to the file. Up to 3 of 8 threads did that at once if the disk was busy, and as many waited for the same lock with a new block. Each block had a hole of its own.
+- **Using the same space again** needs no such call. But then pages stay in the cache that nobody needs, and the system writes them to the disk at some time. So with holes alone, groups are slow on a busy disk, and with used space alone, sorts are. Both together are as good as the better one for each. That's how it works now:
+
+  | With 250 MB, while something else writes all the time | A hole for each block | Only use space again | Both, with holes in the background |
+  |---|---|---|---|
+  | Groups by comments, median of 8 runs | 3,440 | 1,972 | 1,762 |
+  | Sorted comments, median of 4 runs | 8,712 | 11,072 | 8,166 |
+
+- **There are no tiny blocks.** Before compressing, all but the last ones of a thread have at least 64 KB, also with 256 partitions and little memory, because there are fewer partitions then. After that, most have 20 to 140 KB. But the checksum of each block was written by a call of its own, so half of all writes had 8 bytes. Now it's a single call for each block.
+
 ## Step 3: sorts (built)
 
 1. Once three quarters of the limit are in use, one thread takes a sample of its rows, which gives splitters for 16 to 256 ranges. All threads use the same ones. Rows are moved to their range whenever a chunk is full, and the last ranges are written.
@@ -203,6 +229,7 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 | The same with both comments | 1,000 MB | 1,221, 418 | 1,592 | fails |
 | | 500 MB | 1,653, 419 | 4,918 | fails |
 | | 250 MB | 1,911, 412 | fails | fails |
+| | 125 MB | 2,257, 419 | fails | fails |
 | 30M rows with themselves | 1,000 MB | 1,493, 116 | 2,445 | fails |
 | | 500 MB | 2,223, 140 | 2,917 | fails |
 | | 250 MB | 2,256, 152 | 3,561 | fails |
@@ -212,23 +239,22 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 | | 250 MB | 2,468, 776 | 2,450 | fails |
 | | 125 MB | 2,685, 752 | fails | fails |
 | Items with orders and suppliers of parts, with long texts | 1,000 MB | 3,662, 919 | 5,683 | fails |
-| | 500 MB | 4,446, 922 | fails | fails |
+| | 500 MB | 3,583, 898 | fails | fails |
 
 - **CPU time is lower as well,** except for the one with both comments and 1,000 MB, where it's the same as in DuckDB.
-- **With 125 MB, the one with comments failed in 1 of 12 runs,** and with 250 MB, the last one always does, in all three.
+- **With 125 MB, the one with comments works as well,** and the last one with 500 MB, in 20 of 20 runs each. With 250 MB, the last one always fails, in all three. With so many combinations of parts, the blocks for waiting rows alone take half of the memory. One table after the other would help there.
 - **Between 500 and 250 MB, the chain writes 17 times as much.** Orders carry the comments of their customers once these are on disk, so everything after that is larger.
 
 **What fails** (TPC-H and TPC-DS at scale factor 5, with `--spill`). Before is without any joins on disk, on 2026-12-30.
 
 | | Limit | Ours, before | Ours | DuckDB |
 |---|---|---|---|---|
-| TPC-H | 200 MB | Q10 | None, but Q10 did once in 12 runs | Q10 and Q13 |
-| | 100 MB | Q9 and Q10 | Q10 | 11 of 22, among them both of these |
-| | 50 MB | Q9, Q10 and Q21 | Q10 and Q21 | All but Q1 and Q6 |
+| TPC-H | 200 MB | Q10 | None | Q10 and Q13 |
+| | 100 MB | Q9 and Q10 | None | 11 of 22, among them both of these |
+| | 50 MB | Q9, Q10 and Q21 | Q21 | All but Q1 and Q6 |
 | TPC-DS | 400 MB | Q78 | Q78 | Q78 |
-| | 100 MB | Q4, Q11, Q14, Q51, Q64, Q67, Q74, Q75, Q78, Q87, Q95 and Q97 | The same without Q64 and Q74 | 28 of 99, among them all of these but Q97 |
+| | 100 MB | Q4, Q11, Q14, Q51, Q64, Q67, Q74, Q75, Q78, Q87, Q95 and Q97 | The same without Q64 and Q74. But Q74 and Q23 did once in 10 runs each | 28 of 99, among them all of these but Q97 |
 
-- **Q10** loads parts of the table with orders that take 90 MB once they're in memory, because each order carries the long texts of its customer. Why that's more than planned isn't known yet.
 - **Q4 and Q11** group large results, and their groups, results and joined tables all need memory at the same time.
 - **Q21 and Q95** mark rows of a stored table, which are then read again. That's for the other kinds of joins.
 - **Q14, Q51, Q75, Q87 and Q97** fail because of [results that are stored between parts](#results-between-parts). Q78 needs both. Q67 fails in a grouping.
@@ -240,6 +266,10 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 - **Which tables go to disk, and when:** while a table is stored, once all stored tables together take half of the limit. (`JoinOptions::most_stored`) The other half is for groups, sorts and writing. 40, 50 and 65% are still to be compared.
 - **Several tables on disk: combinations of their parts.** Rows are written once, sorted by the parts of all tables. The parts of the second table are read again for each one of the first. At most 256 combinations are possible. (`MOST_COMBINATIONS`) The alternative is one table after the other: rows are written again for each table, and each part is only read once. All sizes are known by then, so it could be calculated which one moves fewer bytes. That isn't built, because no query that we tried needed it.
 - **If the key for one table comes from a match in another one,** both of them happen: rows wait for the first table, and then again for the second one.
+- **Partitions stay in memory only if they really fit there.** Three mistakes about that made TPC-H Q10 fail with 100 MB, and sometimes with 200:
+  - A thread with too many long texts writes all of its rows, also of partitions that could stay. These blocks weren't counted, although they're read again right after that. In Q10, that was far more than fits, because each order carries the texts of its customer.
+  - The texts of rows that went to disk were only gone together with those of the rows that stay. Now the latter get copies of theirs.
+  - Threads only looked at the memory once a chunk was full, which was about the size of its rows without their texts. With short rows and long texts, each thread could have several MB by then.
 - **The most matches of a key** come from counters by hash, so they're an upper limit. If that's too coarse, sums have 128 bits.
 - **What's turned off once a table is on disk:** grouping by row numbers, grouping before the lookups, and stopping at too many pairs.
 

@@ -16,9 +16,9 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{
-    Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, ConstantText, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
+    Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
     TextWork, Type, WorkSize, run_rows, run_text,
-    compare_columns, lists::Needs,
+    compare_columns,
     json_values::{find_kernel, find_unusual},
 };
 use extension::{ListValues, Unread};
@@ -104,17 +104,6 @@ pub struct TextKernels<'a> {
     others: Vec<OnceLock<Kernel>>,
     /// For columns with lists of which only one text matters: whether a text is that one.
     of_values: Vec<OnceLock<ValueKernel>>,
-    in_files: OnceLock<InFiles>,
-}
-
-/// See [`TextKernels::in_files`].
-pub struct InFiles {
-    /// See [`stored_columns`].
-    pub columns: Vec<(usize, Vec<usize>)>,
-    /// Which of these each column of the query is made of, and which of its outputs it is. The others aren't in the files, or are calculated from others.
-    pub places: Vec<Option<(usize, usize)>>,
-    /// The kernels for functions of JSON that's still [unread](Unread).
-    pub of_unread: Vec<OnceLock<Kernel>>,
 }
 
 struct ValueKernel {
@@ -126,49 +115,16 @@ struct ValueKernel {
 impl<'a> TextKernels<'a> {
     pub fn new(columns: &'a [PipelineColumn], memory: &'a QueryMemory) -> Self {
         let kernels = || columns.iter().map(|_| OnceLock::new()).collect();
-        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect(), in_files: OnceLock::new() }
-    }
-
-    /// What a scan needs of its files, given how many columns these have. That's the same for all of them, and only found out once, because there can be thousands of small ones.
-    pub fn in_files(&self, count: usize) -> &InFiles {
-        self.in_files.get_or_init(|| {
-            let columns: Vec<_> = stored_columns(self.columns).into_iter().filter(|(number, _)| *number < count).collect();
-            let mut places = vec![None; self.columns.len()];
-            for (number, (_, outputs)) in columns.iter().enumerate() {
-                outputs.iter().enumerate().for_each(|(output, column)| places[*column] = Some((number, output)));
-            }
-            InFiles { columns, places, of_unread: self.columns.iter().map(|_| OnceLock::new()).collect() }
-        })
-    }
-
-    /// Whether a query only needs values within some JSON. Then it doesn't have to be read as a whole.
-    pub fn is_within_json(&self, InFiles { columns, .. }: &InFiles, number: usize) -> bool {
-        // The others are functions of these.
-        let mut first = columns[number].1.iter().map(|output| &self.columns[*output]).filter(|column| column.of.is_none());
-        first.all(|column| column.function.as_ref().is_some_and(|function| function.in_json().is_some()))
-    }
-
-    /// Whether this column is needed as it is in the file, and nothing else is calculated from the same one.
-    pub fn is_plain(&self, InFiles { columns, .. }: &InFiles, number: usize) -> bool {
-        matches!(columns[number].1[..], [column] if self.columns[column].function.is_none())
+        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect() }
     }
 
     /// Whether a value of a list in this column is the same as a text. It has to be the same one every time.
-    pub fn is_same(&'a self, column: usize, text: &ConstantText) -> TextKernel<'a> {
+    pub fn is_same(&'a self, column: usize, text: &[u8]) -> TextKernel<'a> {
         let ValueKernel { function, kernel, other } = self.of_values[column].get_or_init(|| {
-            let function = TextFunction::Equals(text.bytes().into());
+            let function = TextFunction::Equals(text.into());
             ValueKernel { kernel: compile(|| function.generate()), function, other: OnceLock::new() }
         });
         TextKernel::new(function, kernel, other, self.memory)
-    }
-
-    /// What some functions need to know about the lists in a column, given the columns with their results.
-    pub fn needs(&self, columns: &[usize]) -> Needs {
-        let needs = columns.iter().map(|column| match &self.columns[*column] {
-            PipelineColumn { function: Some(TextFunction::List(function)), of: None, .. } => function.needs(),
-            _ => Needs::All,
-        });
-        needs.reduce(Needs::and).expect("something reads the column")
     }
 
     /// The function that takes the place of a column, if there is one.

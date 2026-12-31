@@ -4,7 +4,7 @@
 //! simple version in Rust. They can't fail, because nothing knows yet whether a row matters. Instead, each string gets two numbers: its
 //! value, and 0 or the address of an [`error`]. The code that uses the value looks at both.
 
-use super::{Bytes, TextWork, WorkSize, address, json, length};
+use super::{Bytes, TextWork, WorkSize, address, blobs, json, length};
 use crate::{
     Error, Type,
     calendar::DAY,
@@ -28,8 +28,19 @@ pub fn shown(text: &[u8]) -> String {
     format!("'{}{}'", String::from_utf8_lossy(&text[..text.len().min(MOST_SHOWN)]), if text.len() > MOST_SHOWN { "..." } else { "" })
 }
 
+/// Texts often become bytes without a cast, such as in a comparison. So whoever gets this error may not even know that there's another way to write bytes.
+const ABOUT_BYTES: &str = ". `convert_to(s, 'UTF8')` takes a text as it is";
+
+/// The most that an [`error`] for this type has apart from the string.
+pub fn around(ty: Type) -> usize {
+    if ty == Type::Blob { AROUND + ABOUT_BYTES.len() } else { AROUND }
+}
+
 /// Says which string can't be converted, and to what.
 pub fn description(text: &[u8], ty: Type) -> String {
+    if ty == Type::Blob {
+        return format!("{} to {ty}{ABOUT_BYTES}", shown(text));
+    }
     if text.is_empty() { String::from_utf8_lossy(&EMPTY[4..]).into() } else { format!("{} to {ty}", shown(text)) }
 }
 
@@ -84,7 +95,8 @@ pub unsafe fn error_at(address: u64) -> Error {
 /// As in DuckDB, spaces around it don't matter, and numbers are rounded if they have more digits than the type, where half of the last one
 /// goes away from 0. A time zone changes a timestamp to UTC, and without one, it's in the zone of the type. If it becomes a date, that's the one that is written there.
 pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
-    let text = text.trim_ascii();
+    // There, they matter.
+    let text = if ty == Type::Blob { text } else { text.trim_ascii() };
     let has_day = matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_));
     if has_day && let Some((day, rest)) = text.split_at_checked(8) && day.iter().all(u8::is_ascii_digit) && rest.first().is_none_or(|byte| b" T".contains(byte)) {
         // `20240131`, as in PostgreSQL. No other date starts like that.
@@ -120,6 +132,7 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         }
         // The text itself is the value.
         Type::Json => return json::is_valid(text).then_some(0),
+        Type::Blob => return blobs::read(text).map(|_| 0),
         // Only for constants.
         Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!("it's text already, or a list"),
     };
@@ -178,6 +191,7 @@ pub fn kernel(ty: Type) -> Function {
         }
         Type::Boolean => booleans(),
         Type::Json => json::check_kernel(),
+        Type::Blob => blobs::kernel(false),
         Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) => unreachable!("it's text already, or never read"),
     }
 }

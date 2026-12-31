@@ -38,6 +38,8 @@ NUMBERS = {
 WHOLE = ["SMALLINT", "INTEGER", "BIGINT"]
 OTHERS = {
     "VARCHAR": ["", "a", "Hello World", "  pad  ", "żółć", "👩🏽‍🚀x", "12", "-7.5", "a,b,,c", "50%_\\", "NULL", "2024-02-29", "true", "AbC", "ß", "x" * 300],
+    # A backslash means something else in each of them.
+    "BYTEA": ["", "a", "abc", "abd", "ABC", "a text with more than 12 bytes"],
     "BOOLEAN": ["true", "false"],
     "DATE": ["1970-01-01", "2024-02-29", "0001-01-01", "9999-12-31", "1582-10-10", "2000-12-31", "2021-01-03", "infinity", "-infinity"],
     "TIMESTAMP": ["1970-01-01 00:00:00", "2024-02-29 23:59:59.999999", "1969-12-31 23:59:59.5", "0001-01-01 00:00:00", "9999-12-31 23:59:59", "2024-12-30 12:00:00", "infinity", "-infinity"],
@@ -308,6 +310,7 @@ ON_PURPOSE = [
     ("with columns", r"array_append.*VARCHAR.*NULL\)", "A null of no type fits anywhere"),
     ("an error in all others", r"infinity' AS TIMESTAMP.* - CAST", "Without infinite intervals, any difference with an infinite timestamp is null. docs/sql-semantics.md#infinite-dates"),
     ("with columns", r"NULL AS TIMESTAMP WITH TIME ZONE\) [+-] INTERVAL '-?2147483647 days", "That's too long for any timestamp, so it's an error before anybody looks for nulls"),
+    ("not supported here", r"NULL AS SMALLINT\) AS BYTEA", "A number can't become bytes, because engines don't agree on their order. The others return null for null. docs/sql-semantics.md#bytes"),
     ("not supported here", r"week.*NULL AS INTERVAL", "There's no `week` of an interval. The others return null for null"),
     ("another type", r"<< NULL", "`<<` always returns a BIGINT"),
     ("another order", r"", "Rows with the same key can come in any order, and others often agree about these anyway"),
@@ -444,6 +447,7 @@ class Answer:
             value, is_null, ty = rows[0]
             self.ty = type_class(ty)
             self.text = "NULL" if is_null in ["t", "true"] else value
+            value = digits_of(value, engine) if self.ty == "bytes" else value
             self.rows = None if self.text == "NULL" and is_null in ["t", "true"] else canonical(value, self.ty)
         else:
             self.names = names
@@ -469,13 +473,21 @@ def type_class(name):
     return name
 
 
+def digits_of(text, engine):
+    """Bytes as hexadecimal digits. Everybody prints them in another way."""
+    if engine == "DuckDB":
+        return "".join(match[1] or f"{ord(match[0]):02x}" for match in re.finditer(r"\\x([0-9A-F]{2})|.", text, re.S)).lower()
+    # It's asked for a text there, which has the same characters.
+    return text.encode().hex() if engine == "DataFusion" else text.removeprefix("\\x")
+
+
 def canonical(text, ty):
     """The same for the same value, however it's printed."""
     if ty and ty.endswith("[]"):
         inner = text[1:-1]
         items = next(csv.reader([inner.replace(", ", ",").replace("'", "")], escapechar="\\"), [])
         return tuple(None if item == "NULL" else canonical(item, ty[:-2]) for item in items)
-    if ty == "text":
+    if ty in ["text", "bytes"]:
         return text
     lower = text.lower()
     if lower in ["t", "true", "f", "false"] and ty in ["boolean", None]:

@@ -54,17 +54,19 @@ trait Opener {
 
 ### A table says what it knows, and the engine does the skipping
 
-**What a format has to do** is two traits with two functions each. (Draft of 2026-12-31. The code still has `Contents` in `file_table.rs` instead.)
+**What a format has to do** is two traits with three functions. (Draft of 2026-12-31. The code still has `Contents` in `file_table.rs` instead.)
 
 ```rust
 trait Table {
     /// Names and types of the columns, and what's known about them. The engine asks once.
     fn schema(&self) -> Schema;
-    fn read<'s>(&'s self, wanted: &'s Wanted, with: &'s Services) -> Result<Box<dyn Reader + 's>>;
+    fn read<'s>(&'s self, wanted: &'s Wanted, with: &'s Services) -> Result<Reading<'s>>;
+}
+struct Reading<'s> {
+    parts: BoxStream<'static, Result<Part>>,   // one task asks for the next one, as far ahead as there's room
+    reader: Box<dyn Reader + 's>,              // shared by all threads
 }
 trait Reader {
-    /// The next part, or none. Only one task asks at a time.
-    fn next(&mut self) -> BoxFuture<Result<Option<Part>>>;
     /// A thread goes through a part, and passes on its batches.
     fn run(&self, part: Part, worker: &mut Worker, to: &mut dyn PassOn) -> Result<()>;
 }
@@ -84,12 +86,13 @@ struct Wanted {
 
 | | |
 |---|---|
-| **`Hints`** | Conditions, a limit, which files are needed, which columns filters need first, and questions about a column, such as `a[1]`. The engine checks every row again |
+| **`Hints`**, and `Needs` of each column | Conditions, a limit, which columns filters need first, and questions about a column, such as `a[1]`. The engine checks every row again. (Both are there, in `extension/src/wanted.rs`.) |
 | **`Table::pieces` and `statistics`** | Then the engine skips row groups, answers from footers, and reads the best ones first. It gives the reader the pieces that are needed, in the order in which it wants them. That's the only thing that a format can't ignore, but only one that has pieces gets it |
+| **`Table::prepare`** | Reads what `statistics` needs, such as the zones of Vortex. It's asynchronous, and gets the columns with conditions or an order. The engine calls it before it asks for statistics, for all tables of a statement at the same time. What was read stays with the table, so the next call returns at once |
 | **`Table::types_in`** | Which columns have another type in a file, or aren't there. The engine casts them |
 | **`Worker`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
 
-**The test for it is a tiny format** that only has the four functions, and ignores everything else. It comes right after `Reader`, to see early whether this is simple enough.
+**The test for it is a tiny format** that only has these three functions, and ignores everything else. Its stream of parts is a plain list. It comes right after `Reader`, to see early whether this is simple enough.
 
 **How others fit:**
 
@@ -97,8 +100,21 @@ struct Wanted {
 |---|---|---|---|
 | Parquet | A row group, or some of its parts | Its columns | Row groups |
 | CSV and JSON | A piece of a file | Its bytes. Compressed files have threads that make more parts | None |
-| Vortex | A range of rows, for `VortexFile::batches` | `VortexFile::needed`. Several parts can need the same bytes, which the engine has to notice | Zones of 8,192 rows, once they were read |
-| PostgreSQL | What has arrived on a connection | Nothing, because `next` brings the data along | None, only estimates |
+| Vortex | A range of rows, for `VortexFile::batches` | `VortexFile::needed` | Zones of 8,192 rows, once `prepare` has read them |
+| PostgreSQL | What has arrived on a connection | Nothing, because the part brings its data along | None, only estimates |
+
+**If several parts need the same bytes,** that's up to the format. It can make a part as large as what's fetched together, and let threads give some of it away, as in Parquet. The engine reads each part's ranges, whatever others have.
+
+**Who counts memory:** the engine counts what it fetches. If a part brings its data along, whoever makes it counts that as soon as it's there, with the memory from `Services`, and the part has the reservation in `own`. So it's given back when the part is dropped.
+
+**What's dropped first,** after the last row as well as after a `LIMIT`, an error or Ctrl-C:
+
+1. **The stream of parts,** as soon as the task that asks it notices. Threads can still be busy with their last parts then.
+2. **All parts that nobody has taken,** with their data, and then the ones that threads have. A reader has to look at `with.is_stopped()` between two batches.
+3. **The `Reader`,** once all threads have returned and the stream is gone.
+4. **The `Table`,** once no later part of the statement needs it.
+
+**Nothing may wait while it's dropped.** A source that has to, such as for the end of a transaction, starts a task with `Services`. The engine waits for these at the end of the statement, for a few seconds at most, also if the statement failed or was cancelled.
 
 **One file or thousands:** for the first of many files, each group of them is a table of its own with a reader of its own. Then `scan_one` in `lib.rs` is the same with a single group, and both become one function.
 
@@ -111,8 +127,8 @@ struct Wanted {
 - **For the numbers of rows, a reader says where they are in their file:** the number of the row, or where its line starts. Any number below 2^40 works, as long as no other row of the file has it. The engine adds the number of the file.
 - **A reader says which file it goes on with.** Usually that's the one of its part. But a thread that reads CSV or JSON can also take over a part of another file that had to wait for the ones before it.
 - **Estimates have a type of their own:** about how many rows, different values and nulls there are, and about what the smallest and largest value is. PostgreSQL only has these. If they came through `statistics`, somebody could leave out rows because of them by mistake. With another type, that can't even be compiled. For files, they're calculated from `statistics` by default.
-- **`Wanted`** has the columns, the pieces, and conditions, limits and orders. For files, these are only hints, because the engine checks every row again.
-- **`Scan`** has a stream of parts and a `Reader`. The engine only asks for the next part if not too many are waiting. Each one says what has to be fetched for it, or has its data already. The scan also says how far to read ahead, and how much memory a thread needs.
+- **The order of the best rows isn't a hint,** as in `ORDER BY t DESC LIMIT 10`. It depends on how the engine packs rows for sorting. With pieces, the engine takes care of it. Parquet also leaves out single pages because of it, and still asks the engine's own types for that. Before it moves into a crate, either pages become pieces within pieces, or that needs a small trait.
+- **The engine only asks for the next part if not too many are waiting.** How far that is depends on the query: with a `LIMIT`, it starts small.
 
 ### A source has tables
 

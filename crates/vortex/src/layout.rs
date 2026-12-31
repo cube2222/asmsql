@@ -4,12 +4,14 @@ use crate::{
     array::{Array, MOST_NESTED, Node, SMALLEST_TABLE, pieces, some_of},
     file::Fetched,
     flat::Table,
+    numbers::{Column, Entries, Target},
     proto::Message,
+    scan::Scan,
     types::{DType, Kind, Number, Step},
     values::{Room, Values},
 };
 use extension::{Error, Memory, broken, fail, require};
-use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc, sync::Arc};
 
 pub struct Layout {
     pub rows: usize,
@@ -174,6 +176,67 @@ impl Layout {
                 values.and_valid(valid)
             }
             LayoutKind::Unsupported(name) => fail(Error::Unreadable(format!("it's stored in a layout called `{name:.60}`, which can't be read yet"))),
+        }
+    }
+}
+
+/// Some rows of a column with numbers, and the segment whose bytes it refers to.
+pub struct Piece {
+    pub column: Column,
+    pub segment: u32,
+}
+
+/// What somebody wants from a layout.
+struct Search<'q> {
+    row: usize,
+    /// The number of its column.
+    column: usize,
+    target: Target<'q>,
+    /// The entries of its dictionary, if the layout has codes.
+    entries: Option<Arc<Entries>>,
+}
+
+impl Layout {
+    /// The piece of a column with a certain row, and the first row of that. `None` if there's no fast way to decode it.
+    pub fn piece(&self, row: usize, ty: &DType, path: &[Step], target: Target, column: usize, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
+        self.search(0, ty, path, Search { row, column, target, entries: None }, scan)
+    }
+
+    /// `before` is how many rows come before this layout.
+    fn search(&self, before: usize, ty: &DType, path: &[Step], mut wanted: Search, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
+        match &self.kind {
+            LayoutKind::Flat { segment, tree } => {
+                let piece = scan.piece(wanted.column, self, |room| {
+                    let bytes = scan.fetched.get(*segment);
+                    let array = Array::open(&Node::parse(bytes, tree.as_deref(), scan.encodings()), ty, self.rows, path, room);
+                    let column = match wanted.entries {
+                        Some(entries) => Column::of_codes(&array, entries, bytes, room),
+                        None => Column::of(&array, wanted.target, bytes, room),
+                    };
+                    Some(Piece { column: column?, segment: *segment })
+                });
+                Some((before, piece?))
+            }
+            LayoutKind::Chunked { starts, chunks } => {
+                let number = starts.partition_point(|start| before + start <= wanted.row) - 1;
+                chunks[number].search(before + starts[number], ty, path, wanted, scan)
+            }
+            LayoutKind::Dictionary { codes_type, codes, values } => {
+                (wanted.entries.is_none() && Entries::are_worth_it(values.rows, self.rows)).then_some(())?;
+                let entries = scan.entries(wanted.column, values, |room| {
+                    // These are only opened for this, so nobody else needs them.
+                    let (_, piece) = values.search(0, ty, path, Search { row: 0, entries: None, ..wanted }, scan)?;
+                    (piece.column.len == values.rows).then(|| Entries::new(&piece.column, wanted.target, scan.fetched.get(piece.segment), room))
+                });
+                wanted.entries = Some(entries?);
+                codes.search(before, codes_type, &[], wanted, scan)
+            }
+            LayoutKind::Zoned { data, .. } => data.search(before, ty, path, wanted, scan),
+            LayoutKind::Struct { valid: None, fields } => {
+                let (Kind::Struct(types), [Step::Field(number), path @ ..]) = (&ty.stored().kind, path) else { return None };
+                fields[*number].search(before, &types[*number].1, path, wanted, scan)
+            }
+            LayoutKind::Struct { .. } | LayoutKind::Unsupported(_) => None,
         }
     }
 }

@@ -14,7 +14,7 @@
 //! A list can go on in the next page. That one is put together from several pieces.
 //!
 //! Often, no lists have to be made at all. Many functions only have a [question](super::answers) about them, such as `a[1]` or `5 = ANY(a)`, and `unnest` takes the values as
-//! they are. Some others at least need less than the whole list. Then they get shorter ones, for which they return the same, see [`Needs`].
+//! they are. Some others at least need less than the whole list. Then they get shorter ones, for which they return the same, see [`ListPart`].
 
 use super::{
     answers::{AnswerBuffers, Item, Look, Picks, Questions},
@@ -39,9 +39,9 @@ use crate::{
 use compiler::{
     Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, Type,
     levels::{LEVELS_AT_ONCE, PACKED_SLACK, POSITIONS_SLACK},
-    lists::{Needs, RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of},
+    lists::{RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of},
 };
-use extension::{ListValues, TextValues, Texts};
+use extension::{ListPart, ListValues, TextValues, Texts};
 use std::{array::from_fn, ops::Range, ptr::{null, null_mut}, slice::from_raw_parts};
 
 /// Buffers that are used again for the next morsel.
@@ -91,19 +91,19 @@ pub struct ListReader<'a> {
 impl<'a> ListReader<'a> {
     /// `ty` is the type of the lists, and `values` reads what's in the innermost ones. `largest` are the largest levels of both
     /// kinds that the column can have.
-    pub fn new(ty: Type, nesting: &Nesting, largest: [u8; 2], values: Values<'a>, buffers: ReaderBuffers<'a>, questions: Option<Questions<'a>>, needs: Needs, memory: &'a ReadMemory<'a>) -> Self {
+    pub fn new(ty: Type, nesting: &Nesting, largest: [u8; 2], values: Values<'a>, buffers: ReaderBuffers<'a>, questions: Option<Questions<'a>>, needs: ListPart, memory: &'a ReadMemory<'a>) -> Self {
         let ReaderBuffers { levels, nests, rows, lists, valid, items, picks } = buffers;
         nests.resize_with(nesting.lists.len(), NestBuffers::default);
         let widths = largest.map(|largest| (u8::BITS - largest.leading_zeros()) as usize);
         let depth = nesting.lists.len() as u8;
-        let only_levels = needs == Needs::Count;
+        let only_levels = needs == ListPart::Count;
         let mut source = Source::File(FileValues { values, level: nesting.value, buffers: levels, widths, levels: [&[]; 2].map(|levels| Levels::new(levels, 1)), left: 0, only_levels, depth: Some(depth).filter(|_| largest[0] > depth) });
         let types = std::iter::successors(values_of(ty), |ty| values_of(*ty));
         let nests: Vec<_> = types.zip(&nesting.lists).zip(nests).enumerate().collect();
         // From the innermost one.
         for (depth, ((of, levels), buffers)) in nests.into_iter().rev() {
             // If it only matters how many lists there are in another one, nobody looks at them either.
-            let needs = if only_levels { Needs::Count } else { Needs::All };
+            let needs = if only_levels { ListPart::Count } else { ListPart::All };
             source = Source::Lists(Box::new(Nest::new(of, depth as u8 + 1, *levels, needs, source, buffers, memory)));
         }
         let Source::Lists(nest) = source else { unreachable!("there's at least one list") };
@@ -502,7 +502,7 @@ pub struct Nest<'a> {
     depth: u8,
     pub levels: ListLevels,
     /// What functions need of these lists.
-    needs: Needs,
+    needs: ListPart,
     pub source: Source<'a>,
     pub buffers: &'a mut NestBuffers,
     memory: &'a ReadMemory<'a>,
@@ -545,7 +545,7 @@ const MOST_BYTES: usize = u32::MAX as usize;
 const NO_VALUES: ColumnBatch = ColumnBatch { values: null(), valid: null() };
 
 impl<'a> Nest<'a> {
-    fn new(of: Type, depth: u8, levels: ListLevels, needs: Needs, source: Source<'a>, buffers: &'a mut NestBuffers, memory: &'a ReadMemory<'a>) -> Self {
+    fn new(of: Type, depth: u8, levels: ListLevels, needs: ListPart, source: Source<'a>, buffers: &'a mut NestBuffers, memory: &'a ReadMemory<'a>) -> Self {
         // Nothing of an earlier morsel can be used anymore.
         (buffers.chunk.count, buffers.chunk.present, buffers.next) = (0, 0, 0);
         buffers.starts.clear();
@@ -680,15 +680,15 @@ impl<'a> Nest<'a> {
         }
         let lists = from.iter_mut().zip(&mut *to);
         match &self.needs {
-            Needs::Count => {
+            ListPart::Count => {
                 let source = Ranges { values: null(), valid: null(), levels: &chunk.entries.levels, from, to };
                 unsafe { source.write(kernels, RangesKind::Counts, self.depth, self.levels, null_mut(), out) };
                 return Ok(());
             }
             // The first value of a list says whether it's null, and so do all others.
-            Needs::First(most) => lists.for_each(|(from, to)| *to = (*to).min(from.saturating_add(*most as u32))),
-            Needs::Last(most) => lists.for_each(|(from, to)| *from = (*from).max(to.saturating_sub(*most as u32))),
-            Needs::All => {}
+            ListPart::First(most) => lists.for_each(|(from, to)| *to = (*to).min(from.saturating_add(*most as u32))),
+            ListPart::Last(most) => lists.for_each(|(from, to)| *from = (*from).max(to.saturating_sub(*most as u32))),
+            ListPart::All => {}
         }
         let values = self.source.values(self.of, chunk)?;
         let (mut count, mut bytes) = (0, 0);
@@ -720,13 +720,13 @@ impl<'a> Nest<'a> {
             if is_wanted && has_values && !entries.is_empty() {
                 let NestBuffers { chunk, pieces, .. } = &mut *self.buffers;
                 match &self.needs {
-                    Needs::Count => {
+                    ListPart::Count => {
                         pieces.count += entries.len();
                         require(pieces.count <= MOST_VALUES, "a list has too many values");
                         entries = 0..0;
                     }
-                    Needs::First(most) => entries.end = entries.end.min(entries.start + (most - pieces.count)),
-                    Needs::All | Needs::Last(_) => {}
+                    ListPart::First(most) => entries.end = entries.end.min(entries.start + (most - pieces.count)),
+                    ListPart::All | ListPart::Last(_) => {}
                 }
                 if !entries.is_empty() {
                     let values = self.source.values(self.of, chunk)?;
@@ -746,7 +746,7 @@ impl<'a> Nest<'a> {
         pieces.finish();
         // Without any values, it's one that's null or empty.
         let source = Ranges { values: pieces.values(self.of), valid: pieces.valid(), levels: &levels, from: &[0], to: &[pieces.count as u32] };
-        let (kind, memory) = if self.needs == Needs::Count {
+        let (kind, memory) = if self.needs == ListPart::Count {
             (RangesKind::Counts, null_mut())
         } else {
             (kind_of(self.of, source.valid), take(strings, len, ranges_size(self.of, 1, pieces.count, pieces.bytes), self.memory)?)

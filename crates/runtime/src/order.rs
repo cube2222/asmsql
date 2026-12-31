@@ -12,7 +12,7 @@ use std::{
 /// How many batches a thread filters before it looks at what others have measured.
 const INTERVAL: usize = 8;
 
-/// The first batch of a trial isn't measured, because it often has to open pages that many others use as well.
+/// How many batches a trial has.
 const TRIAL: usize = 2;
 
 /// Trials may take one part in this many of the time. More at first, until each filter was measured once.
@@ -77,6 +77,8 @@ pub struct Order<'a> {
     /// What it measured since the last exchange.
     measured: Vec<Measured>,
     is_trial: bool,
+    /// Whether the next batch isn't measured, because it often has to open pages that many others use as well. That's the first one of a trial, and the first one of all.
+    is_opening: bool,
     /// How many batches are left until the next exchange, and when the last one was.
     left: usize,
     since: Instant,
@@ -85,7 +87,7 @@ pub struct Order<'a> {
 impl<'a> Order<'a> {
     pub fn new(shared: &'a Shared) -> Self {
         let count = shared.state.lock().unwrap().filters.len();
-        let mut order = Order { shared, filters: vec![], measured: vec![Measured::default(); count], is_trial: false, left: INTERVAL, since: Instant::now() };
+        let mut order = Order { shared, filters: vec![], measured: vec![Measured::default(); count], is_trial: false, is_opening: true, left: INTERVAL, since: Instant::now() };
         order.sort(&shared.state.lock().unwrap());
         order
     }
@@ -97,7 +99,7 @@ impl<'a> Order<'a> {
 
     /// Tells how long the first filter took for a batch. Returns whether the order is another one from now on.
     pub fn measure(&mut self, rows: usize, passed: usize, time: Duration) -> bool {
-        if !self.is_trial || self.left < TRIAL {
+        if !std::mem::take(&mut self.is_opening) {
             let new = Measured { rows: rows as f64, removed: (rows - passed) as f64, seconds: time.as_secs_f64() };
             self.measured[self.filters[0]].add(new);
         }
@@ -129,6 +131,7 @@ impl<'a> Order<'a> {
         self.left = INTERVAL;
         if self.is_trial {
             state.is_trying = true;
+            self.is_opening = true;
             self.filters[..=least].rotate_right(1);
             self.left = TRIAL;
         }
@@ -166,6 +169,21 @@ mod tests {
         let first = run(&shared, 2000, &[(10_000, 0.9), (20_000, 0.5), (30_000, 0.0)]);
         assert!(first[0] > 1500, "{first:?}");
         assert_eq!(Order::new(&shared).filters, [0, 1, 2]);
+    }
+
+    /// Each thread and each part of a table starts with pages that have to be opened, which takes far longer than filtering them. That's no reason to start with another filter.
+    #[test]
+    fn opening_pages_does_not_count() {
+        let shared = Shared::new([1.0, 10.0]);
+        for _ in 0..50 {
+            let mut order = Order::new(&shared);
+            for batch in 0..32 {
+                assert!(batch > 0 || order.filters[0] == 0, "the first filter is still the better one");
+                let time = [2, 8][order.filters[0]] + if batch == 0 { 500 } else { 0 };
+                order.since -= Duration::from_micros(time);
+                order.measure(2000, 20, Duration::from_micros(time));
+            }
+        }
     }
 
     #[test]

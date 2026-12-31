@@ -843,13 +843,8 @@ fn query_in_time(name: &str, engine: &Engine, sql: &str) -> Option<runtime::Resu
         });
         let result = engine.query_with(sql, cancel);
         drop(done);
-        Some(result).filter(|result| !matches!(result, Err(Error::Cancelled)) && !is_impossible_on_disk(name, result))
+        Some(result).filter(|result| !matches!(result, Err(Error::Cancelled)))
     })
-}
-
-/// If two tables are on disk, nobody can look up a row in the second one by something from the first one.
-fn is_impossible_on_disk(name: &str, result: &runtime::Result<runtime::QueryResult>) -> bool {
-    name.starts_with("on disk") && matches!(result, Err(Error::QueryMemory(_)))
 }
 
 /// Those with at most 100,000 rows. The others take too long, and all of their rows would be in memory several times.
@@ -966,10 +961,7 @@ fn random_cycles() {
         for (name, mut engine) in joining_engines(seed).into_iter().chain([("random order, counted".to_string(), counted)]) {
             tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
             for (query, expected) in queries.iter().zip(&expected) {
-                let result = engine.query(query);
-                if !is_impossible_on_disk(&name, &result) {
-                    check(&format!("{name}, seed {seed}: {query}"), result, expected);
-                }
+                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
             }
         }
     }

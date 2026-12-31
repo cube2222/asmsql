@@ -73,7 +73,7 @@ With `--spill <folder>`, stored tables can take more memory than a query may hav
 3. **Then the partitions are loaded,** as many at once as fit, and the rows that waited for them go through the rest of the stage. It's the same generated code, because each part is a normal stored table for as long as it's there.
 4. **If the rows that look something up are stored as well,** they carry the columns that are needed of their matches. The table on disk is gone after that, and row numbers never point to it. What rows carry becomes a table again, in which each row has the same number.
 
-**With several tables on disk,** a row waits for a combination of their parts. The parts of all but one table are loaded several times then. At most 256 combinations are possible, and with more, larger parts are loaded.
+**With several tables on disk,** a row waits for a combination of their parts. The parts of all but one table are loaded several times then. At most 256 combinations are possible, and with more, larger parts are loaded. If the key for the second table comes from a match in the first one, that match has to be there before anybody knows the partition. So once the first part is loaded, the row may wait again, for a combination that comes later.
 
 **The plan doesn't change,** because everything it goes by is known about all rows: how many there are, the bounds of their columns, and how many matches a key can have. For the latter, there are only counters by hash, so it can be a bit more than the truth. Grouping by row numbers and before the lookups, and stopping at too many pairs, are off then.
 

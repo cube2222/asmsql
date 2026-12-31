@@ -57,7 +57,7 @@ pub use search::RangeSearch;
 pub use filter::KeyFilters;
 pub use copies::ManyPairs;
 pub use index::Tables;
-pub use deferred::{Deferred, Deferring, Room};
+pub use deferred::{Deferred, Deferring, DefersAgain, Room};
 pub use lookup::{KeyKernel, Lookup, LookupBuffers};
 pub use ways::GroupsFirst;
 
@@ -483,13 +483,8 @@ impl<'a> Run<'a> {
     }
 
     /// The tables on disk that a stage looks up, and in how many rounds each is loaded.
-    fn tables_on_disk(&self, stage: &Stage, scan: &Scan, cancel: &Cancel) -> Result<Vec<(usize, usize)>> {
+    fn tables_on_disk(&self, stage: &Stage, cancel: &Cancel) -> Result<Vec<(usize, usize)>> {
         let all: Vec<_> = self.on_disk.iter().filter(|(table, _)| stage.lookups.contains(table)).collect();
-        // If the key of one is from a match in another one, nobody can say in which round it is.
-        let has_all_keys = |lookup: &compiler::Lookup| lookup.key.pipeline.reads().iter().all(|read| *read < scan.columns.len());
-        if all.len() > 1 && !scan.lookups.iter().filter(|lookup| all.iter().any(|(table, _)| lookup.table == *table)).all(has_all_keys) {
-            return Err(Error::QueryMemory(self.memory.limit()));
-        }
         let mut tables: Vec<_> = all.iter().map(|(table, on_disk)| (*table, on_disk.lock().unwrap())).collect();
         let count = tables.len();
         let mut rounds = tables.iter_mut().map(|(_, on_disk)| on_disk.split_large(count, cancel)).collect::<Result<Vec<usize>>>()?;
@@ -520,18 +515,22 @@ impl<'a> Run<'a> {
             let of_tables = waits_for.iter().map(|(table, rounds)| format!("{} in {rounds} parts", self.names[*table])).collect::<Vec<_>>().join(" and ");
             format!("  {} rows wait for the rest of other tables, which are loaded: {of_tables}", grouped(waiting.count()))
         });
-        let (steps, count) = combinations(waits_for.iter().map(|(_, rounds)| *rounds));
-        let round_of = |number: usize, combination: usize| combination / steps[number] % (waits_for[number].1 + 1);
-        // The first ones change the least. All parts of the others are loaded again for each part of these, so they should be the smaller ones.
+        let matches = &waiting.deferring().matches;
+        let round_of = |number: usize, combination: usize| matches[number].round_in(combination);
+        // The first ones change the least. All parts of the others are loaded again for each part of these, so they should be the smaller ones. But if the key of one comes from a match in another
+        // one, that has to be there first.
         let sizes: Vec<usize> = waits_for.iter().map(|(table, _)| on_disk(*table).lock().unwrap().size()).collect();
         let mut order: Vec<usize> = (0..waits_for.len()).collect();
-        order.sort_by_key(|number| std::cmp::Reverse(sizes[*number]));
-        let mut all: Vec<usize> = (1..count).filter(|combination| !waiting.is_empty(*combination)).collect();
+        order.sort_by_key(|number| (matches[*number].level, std::cmp::Reverse(sizes[*number])));
+        let mut all: Vec<usize> = (1..waiting.combinations()).collect();
         all.sort_by_key(|combination| order.iter().map(|number| round_of(*number, *combination)).collect::<Vec<_>>());
         let mut loaded: Vec<Option<(usize, Stored)>> = waits_for.iter().map(|_| None).collect();
         for (position, combination) in all.iter().enumerate() {
             if stop.is_stopped() {
                 break;
+            }
+            if waiting.is_empty(*combination) {
+                continue;
             }
             // What isn't needed anymore has to be gone before anything else is loaded.
             for (number, loaded) in loaded.iter_mut().enumerate() {
@@ -541,7 +540,7 @@ impl<'a> Run<'a> {
                 let round = round_of(number, *combination);
                 if round > 0 && loaded[number].is_none() {
                     // As long as it's needed, it stays loaded.
-                    let after = all[position..].iter().skip_while(|other| round_of(number, **other) == round);
+                    let after = all[position..].iter().filter(|other| waiting.may_have_some(**other)).skip_while(|other| round_of(number, **other) == round);
                     let is_last = !after.into_iter().any(|other| round_of(number, *other) == round);
                     let (own, carried) = on_disk(*table).lock().unwrap().load(round - 1, is_last, cancel)?;
                     loaded[number] = Some((round, [(*table, own)].into_iter().chain(carried).map(|(number, table)| (number, Arc::new(table))).collect()));
@@ -559,7 +558,7 @@ impl<'a> Run<'a> {
     fn store(&self, stage: &Stage, cancel: &Cancel) -> Result<NewTable<'a>> {
         let Run { engine, joins, memory, .. } = *self;
         let plan = joins.stored_stage(stage, &self.finished);
-        let waits_for = self.tables_on_disk(stage, &plan.scan, cancel)?;
+        let waits_for = self.tables_on_disk(stage, cancel)?;
         let to_carry = waits_for.iter().map(|(table, _)| Carrying::new(*table, &self.stored, |table, number| joins.tables[table].facts.columns[number].ty)).collect();
         let shared = store::Shared::new(&plan, &joins.tables[stage.table], &self.stored, to_carry);
         let columns = self.with_no_match(shared.kept());
@@ -589,11 +588,13 @@ impl<'a> Run<'a> {
                 collected.resize_with(engine.options.threads, || Collected::new(collecting.as_ref(), memory));
                 self.each_round(&waits_for, &mut waiting, &stop, cancel, &mut |stored, round, waiting| {
                     let across = JoinedColumns::new(&plan.scan.joined, stored, memory)?;
-                    let filters = self.filters(&plan.scan, stored, &across, shared.reads(), Pass::Again)?;
-                    let go_on = |done| store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns), stored, done, memory);
-                    let mut workers: Vec<_> = std::mem::take(&mut collected).into_iter().map(go_on).collect();
+                    let filters = self.filters(&plan.scan, stored, &across, shared.reads(), Pass::Again(waiting.deferring(), round))?;
+                    let again = waiting.start_again(collected.len());
+                    let go_on = |(done, again)| store::Worker::new(&shared, Batch::new(&filters, &plan.scan.columns).deferring_to(again), stored, done, memory);
+                    let mut workers: Vec<_> = std::mem::take(&mut collected).into_iter().zip(&again).map(go_on).collect();
                     waiting.pass_on(round, 0, &stop, cancel, workers.iter_mut().map(|worker| worker as &mut (dyn Sink + Send)).collect())?;
                     collected = workers.into_iter().map(|worker| worker.done).collect();
+                    waiting.add_again(again);
                     Ok(())
                 })?;
             }
@@ -834,7 +835,7 @@ impl Input for LastTable<'_, '_> {
         let functions = TextKernels::new(&pipelines.scan.columns, run.memory);
         let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?.counting(run.pairs(self.stage, self.last));
         let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
-        let waits_for = run.tables_on_disk(self.stage, scan, run.cancel)?;
+        let waits_for = run.tables_on_disk(self.stage, run.cancel)?;
         let filters = run.filters(scan, &run.stored, &across, copies.reads(), run.first_pass(scan, &waits_for))?;
         let start_rest = start;
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start_rest()?));
@@ -848,10 +849,13 @@ impl Input for LastTable<'_, '_> {
             run.each_round(&waits_for, &mut waiting, stop, run.cancel, &mut |stored, round, waiting| {
                 let copies = Copies::new(self.last, &functions, stored, &run.engine.options.joins, run.memory)?;
                 let across = JoinedColumns::new(&scan.joined, stored, run.memory)?;
-                let filters = run.filters(scan, stored, &across, copies.reads(), Pass::Again)?;
-                let mut workers: Vec<_> = std::mem::take(&mut all).into_iter().map(|rest| copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, rest)).collect();
+                let filters = run.filters(scan, stored, &across, copies.reads(), Pass::Again(waiting.deferring(), round))?;
+                let again = waiting.start_again(all.len());
+                let go_on = |(rest, again)| copies::Worker::new(&copies, Batch::new(&filters, &scan.columns).deferring_to(again), stop, rest);
+                let mut workers: Vec<_> = std::mem::take(&mut all).into_iter().zip(&again).map(go_on).collect();
                 morsel = waiting.pass_on(round, morsel, stop, run.cancel, workers.iter_mut().map(|worker| worker as &mut (dyn Sink + Send)).collect())?;
                 all = workers.into_iter().map(|worker| worker.inner).collect();
+                waiting.add_again(again);
                 Ok(())
             })?;
             return Ok(all);

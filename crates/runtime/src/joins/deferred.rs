@@ -40,11 +40,29 @@ pub struct Deferring<'a> {
     /// The columns of the scan that are needed again, and for all columns, which one of these it is.
     pub columns: Vec<usize>,
     numbers: Vec<Option<usize>>,
-    /// Where the matches are that can be on disk, and how many combinations of rounds come before the next round of that table.
-    pub matches: Vec<(usize, usize)>,
+    /// The matches that can be on disk.
+    pub matches: Vec<MatchOnDisk>,
     /// What each column is, and the [errors](compiler::error_at) of texts that couldn't be converted.
     kinds: Vec<Kind>,
     errors: Mutex<Vec<Box<[u8]>>>,
+}
+
+/// A match in a table that's partly on disk.
+pub struct MatchOnDisk {
+    /// Where the numbers of these matches are.
+    pub position: usize,
+    /// How many other ones have to be known before this one, because the key comes from them.
+    pub level: usize,
+    /// In how many rounds the table is loaded, and how many [combinations] come before its next one.
+    rounds: usize,
+    step: usize,
+}
+
+impl MatchOnDisk {
+    /// The round of its table in a combination, or 0 for the part in memory.
+    pub fn round_in(&self, combination: usize) -> usize {
+        combination / self.step % (self.rounds + 1)
+    }
 }
 
 /// What the values of a column are.
@@ -59,6 +77,8 @@ enum Kind {
 }
 
 /// Where rows wait if several tables are on disk, by the number of rounds of each. Round 0 stands for the part in memory, so a row in round 0 of all tables doesn't wait.
+///
+/// If the key of a match comes from another one that isn't there yet, it's also in round 0 for now. Once the other one is loaded, the row [waits again](Waiting::start_again) if it has to.
 pub fn combinations(rounds: impl IntoIterator<Item = usize>) -> (Vec<usize>, usize) {
     let mut count = 1;
     let steps = rounds.into_iter().map(|rounds| {
@@ -69,8 +89,8 @@ pub fn combinations(rounds: impl IntoIterator<Item = usize>) -> (Vec<usize>, usi
 }
 
 impl<'a> Deferring<'a> {
-    /// `matches` says where the matches in each table are that is on disk, and in how many rounds it's loaded.
-    pub fn new(Room { spill, options, memory }: Room<'a>, scan: &[PipelineColumn], columns: Vec<usize>, matches: &[(usize, usize)]) -> Self {
+    /// `matches` says for each table on disk where the matches are, in how many rounds it's loaded, and their [level](MatchOnDisk::level).
+    pub fn new(Room { spill, options, memory }: Room<'a>, scan: &[PipelineColumn], columns: Vec<usize>, matches: &[(usize, usize, usize)]) -> Self {
         let types: Vec<(ColumnType, bool)> = columns.iter().map(|column| (scan[*column].ty, scan[*column].nullable)).collect();
         let mut layout = RowLayout::new((0, &[]), &types);
         let kind = |column: &usize| match &scan[*column].function {
@@ -82,16 +102,18 @@ impl<'a> Deferring<'a> {
         let kinds: Vec<Kind> = columns.iter().map(kind).collect();
         kinds.iter().enumerate().filter(|(_, kind)| [Kind::TwoNumbers, Kind::WithError].contains(kind)).for_each(|(number, _)| layout.is_no_text(number));
         let rows = RowsOnDisk { spill, options, memory, size: layout.size(), texts: layout.texts.clone() };
-        let (steps, count) = combinations(matches.iter().map(|(_, rounds)| *rounds));
+        let (steps, count) = combinations(matches.iter().map(|(_, rounds, _)| *rounds));
         let split = rows.split(count, options.spill.from, usize::MAX);
         let numbers = (0..scan.len()).map(|column| columns.iter().position(|other| *other == column)).collect();
-        Deferring { rows, layout, split, columns, numbers, matches: matches.iter().map(|(position, _)| *position).zip(steps).collect(), kinds, errors: Mutex::default() }
+        let matches = matches.iter().zip(steps).map(|((position, rounds, level), step)| MatchOnDisk { position: *position, level: *level, rounds: *rounds, step }).collect();
+        Deferring { rows, layout, split, columns, numbers, matches, kinds, errors: Mutex::default() }
     }
 
     /// Everything that threads have kept.
     pub fn waiting<'r>(&'r self, threads: Vec<Deferred<'r, 'a>>) -> Waiting<'r, 'a> {
-        let (parts, texts): (Vec<_>, Vec<_>) = threads.into_iter().map(|thread| (thread.parts, thread.texts)).unzip();
-        Waiting { of: self, rounds: by_part(parts, self.split.chosen.parts()), _texts: texts }
+        let mut waiting = Waiting { of: self, rounds: by_part([], self.split.chosen.parts()), texts: vec![] };
+        waiting.add(threads);
+        waiting
     }
 }
 
@@ -116,15 +138,17 @@ impl<'r, 'a> Deferred<'r, 'a> {
         let texts = Texts::with_chunks(Some(to.rows.collected()), to.rows.memory);
         Deferred { to, parts: PartWriter::new(&to.rows, &to.split), texts, rows: vec![], rounds: vec![], all: vec![], places: vec![], own: vec![] }
     }
+}
 
-    /// Finds the rows that have to wait, given all columns. Writes the numbers of the others to `kept`, and returns how many these are.
+impl Deferred<'_, '_> {
+    /// Finds the rows that have to wait for one of these matches, given all columns, while a combination is loaded. Writes the numbers of the others to `kept`, and returns how many these are.
     ///
     /// # Safety
     /// The matches of that many rows have to be there.
-    pub unsafe fn find(&mut self, columns: &[ColumnBatch], count: usize, kept: &mut [u32]) -> usize {
+    pub unsafe fn find(&mut self, which: &[usize], combination: usize, columns: &[ColumnBatch], count: usize, kept: &mut [u32]) -> usize {
         self.all.clear();
         self.all.resize(count, 0);
-        for (position, step) in &self.to.matches {
+        for MatchOnDisk { position, step, .. } in which.iter().map(|number| &self.to.matches[*number]) {
             let matches = unsafe { std::slice::from_raw_parts(columns[*position].values.cast::<u32>(), count) };
             for (all, found) in self.all.iter_mut().zip(matches) {
                 *all += round_of(*found).map_or(0, |round| (round * step) as u32);
@@ -139,7 +163,7 @@ impl<'r, 'a> Deferred<'r, 'a> {
                 0 => others += 1,
                 round => {
                     self.rows.push(row as u32);
-                    self.rounds.push(*round as usize);
+                    self.rounds.push(combination + *round as usize);
                 }
             }
         }
@@ -197,15 +221,75 @@ impl<'r, 'a> Deferred<'r, 'a> {
     }
 }
 
+/// The same for rows that wait again. Only a single thread uses it, but it exists for longer than what that thread works with.
+pub trait DefersAgain: Sync {
+    /// See [`Deferred::find`].
+    ///
+    /// # Safety
+    /// The same as there.
+    unsafe fn find(&self, which: &[usize], combination: usize, columns: &[ColumnBatch], count: usize, kept: &mut [u32]) -> usize;
+
+    /// See [`Deferred::keep`].
+    ///
+    /// # Safety
+    /// The same as there.
+    unsafe fn keep(&self, columns: &[ColumnBatch]) -> Result<()>;
+}
+
+impl DefersAgain for Mutex<Deferred<'_, '_>> {
+    unsafe fn find(&self, which: &[usize], combination: usize, columns: &[ColumnBatch], count: usize, kept: &mut [u32]) -> usize {
+        unsafe { self.lock().unwrap().find(which, combination, columns, count, kept) }
+    }
+
+    unsafe fn keep(&self, columns: &[ColumnBatch]) -> Result<()> {
+        unsafe { self.lock().unwrap().keep(columns) }
+    }
+}
+
 /// Rows that wait for each [combination](combinations) of rounds.
 pub struct Waiting<'r, 'a> {
     of: &'r Deferring<'a>,
     rounds: Vec<OfPart<'a>>,
     /// Rows in memory have the addresses of these.
-    _texts: Vec<Texts<'a>>,
+    texts: Vec<Texts<'a>>,
 }
 
-impl Waiting<'_, '_> {
+impl<'r, 'a> Waiting<'r, 'a> {
+    /// Where they are from.
+    pub fn deferring(&self) -> &'r Deferring<'a> {
+        self.of
+    }
+
+    /// Where so many threads put rows whose next match has to be loaded as well. They come back with [`add_again`](Self::add_again).
+    pub fn start_again(&self, threads: usize) -> Vec<Mutex<Deferred<'r, 'a>>> {
+        (0..threads).map(|_| Mutex::new(Deferred::new(self.of))).collect()
+    }
+
+    pub fn add_again(&mut self, threads: Vec<Mutex<Deferred<'r, 'a>>>) {
+        self.add(threads.into_iter().map(|thread| thread.into_inner().unwrap()).collect());
+    }
+
+    fn add(&mut self, threads: Vec<Deferred<'r, 'a>>) {
+        let (parts, texts): (Vec<_>, Vec<_>) = threads.into_iter().map(|thread| (thread.parts, thread.texts)).unzip();
+        self.texts.extend(texts);
+        for (round, more) in self.rounds.iter_mut().zip(by_part(parts, self.of.split.chosen.parts())) {
+            round.rows.extend(more.rows);
+            round.blocks.extend(more.blocks);
+        }
+    }
+
+    /// How many combinations there are.
+    pub fn combinations(&self) -> usize {
+        self.rounds.len()
+    }
+
+    /// Whether any rows wait for a combination, or may do so later, because the key of a match isn't known yet.
+    pub fn may_have_some(&self, combination: usize) -> bool {
+        let later = self.of.matches.iter().filter(|found| found.level > 0).map(|found| found.round_in(combination) * found.step).filter(|later| *later > 0);
+        let before = later.fold(vec![combination], |all, later| all.iter().flat_map(|combination| [*combination, combination - later]).collect());
+        before.into_iter().any(|combination| !self.is_empty(combination))
+    }
+
     pub fn count(&self) -> usize {
         self.rounds.iter().map(|round| round.bytes().0).sum::<usize>() / self.of.layout.size()
     }

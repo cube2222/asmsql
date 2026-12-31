@@ -6,7 +6,7 @@ use crate::{
     choice::Choice,
     each_value::{EachValueBuffers, EachValueKernels},
     reduce::{ReduceBuffers, ReduceKernels},
-    joins::{Deferred, Deferring, Lookup, LookupBuffers, Room},
+    joins::{Deferred, Deferring, DefersAgain, Lookup, LookupBuffers, Room},
     kernels::{compile, decode},
     limit::QueryMemory,
     order::{Order, Shared},
@@ -25,7 +25,7 @@ use std::{
     ptr::null,
     slice::from_raw_parts,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::Instant,
@@ -278,8 +278,31 @@ enum Filter<'a> {
     Condition(BatchKernel<'a>),
     /// With its number among all lookups.
     Lookup(usize, Lookup<'a>),
-    /// Rows whose match could be on disk wait until it's loaded. All others go on.
-    Wait(Deferring<'a>),
+    /// Rows whose match could be on disk wait until it's loaded. All others go on. That's about some of the [matches](Deferring::matches), and with the columns that are needed again.
+    Wait(Vec<usize>, Vec<usize>),
+}
+
+/// Where rows wait.
+enum Waits<'a> {
+    First(Deferring<'a>),
+    /// These rows have waited before, for this combination.
+    Again(&'a Deferring<'a>, usize),
+}
+
+impl<'a> Waits<'a> {
+    /// That, and which combination is loaded.
+    fn get(&self) -> (&Deferring<'a>, usize) {
+        match self {
+            Waits::First(deferring) => (deferring, 0),
+            Waits::Again(deferring, combination) => (deferring, *combination),
+        }
+    }
+}
+
+/// A thread's end of it.
+enum Keeping<'a> {
+    First(Deferred<'a, 'a>),
+    Again(&'a (dyn DefersAgain + 'a)),
 }
 
 /// When rows go through the filters.
@@ -287,8 +310,9 @@ pub enum Pass<'a> {
     Only,
     /// Those with a match on disk have to wait. That's about the lookups with these numbers, and there are so many rounds in which each table is loaded.
     First { lookups: Vec<(usize, usize)>, room: Room<'a> },
-    /// They have waited, and now the match is there. Everything runs again that wasn't clear before.
-    Again,
+    /// They have waited for this combination, and now their matches are there. Everything runs again that wasn't clear before. If the key of another match comes from one of them, they may have
+    /// to wait again.
+    Again(&'a Deferring<'a>, usize),
 }
 
 impl Filter<'_> {
@@ -297,7 +321,7 @@ impl Filter<'_> {
         match self {
             Filter::Condition(kernel) => &kernel.reads,
             Filter::Lookup(_, lookup) => lookup.reads(),
-            Filter::Wait(deferring) => &deferring.columns,
+            Filter::Wait(_, columns) => columns,
         }
     }
 }
@@ -312,6 +336,7 @@ pub enum Joined {
 /// The filters of a scan, which all threads share.
 pub struct Filters<'a> {
     filters: Vec<Filter<'a>>,
+    waits: Option<Waits<'a>>,
     /// Which columns are needed after all filters.
     needed_after: Vec<bool>,
     /// For each lookup, whether something needs to know which keys match. For others, it's enough that there is one.
@@ -487,43 +512,60 @@ impl<'a> Filters<'a> {
         }
         let count = lookups.len();
         let is_match_read = |position: usize| joined.iter().any(|joined| matches!(joined, Joined::Row { rows, .. } if *rows == position));
+        let first_match = scan.columns.len();
+        let on_disk = |number: usize| match &pass {
+            Pass::Only => false,
+            Pass::First { lookups, .. } => lookups.iter().any(|(lookup, _)| *lookup == number),
+            Pass::Again(deferring, _) => deferring.matches.iter().any(|found| found.position == first_match + number),
+        };
+        let levels = if matches!(pass, Pass::Only) { vec![0; count] } else { levels(&lookups, first_match, joined, &on_disk) };
         // The match also says whether a row has to wait.
-        let waits = |number: usize| matches!(&pass, Pass::First { lookups, .. } if lookups.iter().any(|(lookup, _)| *lookup == number));
+        let waits = |number: usize| match &pass {
+            Pass::Again(deferring, combination) => levels[number] > 0 && deferring.matches.iter().any(|found| found.position == first_match + number && found.round_in(*combination) == 0),
+            _ => on_disk(number),
+        };
         let needs_matches: Vec<bool> = (0..count).map(|number| needed[scan.columns.len() + number] || is_match_read(scan.columns.len() + number) || waits(number)).collect();
         // The first ones only look at columns of the table, so all rows have passed them before they wait.
-        let passed = if matches!(pass, Pass::Again) { scan.any_order } else { 0 };
+        let passed = if matches!(pass, Pass::Again(..)) { scan.any_order } else { 0 };
         let own_any_order = scan.any_order - passed;
         let mut filters: Vec<Filter> = scan.filters[passed..].iter().map(|filter| Filter::Condition(BatchKernel::new(filter))).collect();
         // Those that keep all rows come last, when the fewest are left. If nothing needs what they find, they aren't necessary at all.
         let is_needed = |number: &usize, lookup: &Lookup| lookup.is_filter() || needs_matches[*number];
         let lookups = lookups.into_iter().enumerate().filter(|(number, lookup)| is_needed(number, lookup));
-        let (lookups, last): (Vec<_>, Vec<_>) = lookups.partition(|(_, lookup)| lookup.is_filter());
+        // But the key of a match on disk may come from one of them.
+        let (lookups, last): (Vec<_>, Vec<_>) = lookups.partition(|(_, lookup)| lookup.is_filter() || !matches!(pass, Pass::Only));
         // Those with a key from a match in another table have to wait for that.
-        let (first, late): (Vec<_>, Vec<_>) = lookups.into_iter().partition(|(number, lookup)| !waits(*number) && lookup.reads().iter().all(|position| *position < scan.columns.len()));
+        let (first, late): (Vec<_>, Vec<_>) = lookups.into_iter().partition(|(number, lookup)| lookup.is_filter() && !waits(*number) && lookup.reads().iter().all(|position| *position < scan.columns.len()));
         let any_order = own_any_order + first.len();
         let mut with_bound: Vec<bool> = (passed..scan.filters.len()).map(|number| scan.with_bound.contains(&number)).collect();
         let of_lookup = |(number, lookup)| Filter::Lookup(number, lookup);
         let mut of_lookups: Vec<Filter> = first.into_iter().map(of_lookup).collect();
-        match &pass {
-            Pass::First { lookups, room } => {
-                let positions: Vec<(usize, usize)> = lookups.iter().map(|(lookup, rounds)| (scan.columns.len() + lookup, *rounds)).collect();
-                let depends = |lookup: &Lookup| lookup.reads().iter().any(|read| positions.iter().any(|(position, _)| depends_on(joined, scan.columns.len() + count, *read, *position)));
-                // Whoever has to wait is ruled out by everything else first.
-                let (mut before, after): (Vec<_>, Vec<_>) = late.into_iter().partition(|(_, lookup)| !depends(lookup));
-                before.sort_by_key(|(number, _)| waits(*number));
-                let again = before.iter().chain(&after).map(|(_, lookup)| lookup).chain(of_lookups.iter().filter_map(|filter| if let Filter::Lookup(_, lookup) = filter { Some(lookup) } else { None }));
-                let again = again.flat_map(|lookup| lookup.reads().to_vec()).chain(last.iter().flat_map(|(_, lookup)| lookup.reads().to_vec()));
+        let waits_at = match pass {
+            Pass::Only => None,
+            Pass::Again(deferring, combination) => Some(Waits::Again(deferring, combination)),
+            Pass::First { ref lookups, room } => {
+                let matches: Vec<(usize, usize, usize)> = lookups.iter().map(|(lookup, rounds)| (first_match + lookup, *rounds, levels[*lookup])).collect();
+                let of_lookups = of_lookups.iter().flat_map(Filter::reads).copied().chain(late.iter().flat_map(|(_, lookup)| lookup.reads().to_vec()));
                 let rest = scan.filters[scan.any_order..].iter().flat_map(Pipeline::reads);
                 let of_joined = joined.iter().flat_map(|joined| if let Joined::Comparison(_, sides) = joined { sides.to_vec() } else { vec![] });
-                let needed = again.chain(rest).chain(of_joined).chain((0..needed.len()).filter(|column| needed[*column]));
+                let needed = of_lookups.chain(rest).chain(of_joined).chain((0..needed.len()).filter(|column| needed[*column]));
                 let needed: BTreeSet<usize> = needed.flat_map(|column| sources[column].iter().copied().chain([column])).collect();
                 let is_read = |column: &usize| *column < scan.columns.len() && scan.columns[*column].sources(&scan.columns).is_empty();
-                let columns = needed.into_iter().filter(is_read).collect();
-                of_lookups.extend(before.into_iter().map(of_lookup));
-                of_lookups.push(Filter::Wait(Deferring::new(*room, &scan.columns, columns, &positions)));
-                of_lookups.extend(after.into_iter().map(of_lookup));
+                Some(Waits::First(Deferring::new(room, &scan.columns, needed.into_iter().filter(is_read).collect(), &matches)))
             }
-            _ => of_lookups.extend(late.into_iter().map(of_lookup)),
+        };
+        // Whoever has to wait is ruled out by everything else first that can be known by then.
+        let mut late = late;
+        late.sort_by_key(|(number, _)| (levels[*number], waits(*number)));
+        let mut late = late.into_iter().peekable();
+        while let Some((number, lookup)) = late.next() {
+            of_lookups.push(Filter::Lookup(number, lookup));
+            let is_last = late.peek().is_none_or(|(other, _)| levels[*other] > levels[number]);
+            if is_last && waits(number) {
+                let (deferring, _) = waits_at.as_ref().expect("that's where they wait").get();
+                let of_level = |found: &usize| deferring.matches[*found].level == levels[number] && waits(deferring.matches[*found].position - first_match);
+                of_lookups.push(Filter::Wait((0..deferring.matches.len()).filter(of_level).collect(), deferring.columns.clone()));
+            }
         }
         with_bound.splice(own_any_order..own_any_order, of_lookups.iter().map(|_| false));
         filters.splice(own_any_order..own_any_order, of_lookups);
@@ -538,6 +580,7 @@ impl<'a> Filters<'a> {
         let comparisons = scan.columns.iter().map(|column| column.comparison).chain((0..count).map(|_| None)).chain(joined.iter().map(of_joined));
         Filters {
             filters,
+            waits: waits_at,
             needed_after: needed,
             needs_matches,
             any_order,
@@ -555,9 +598,9 @@ impl<'a> Filters<'a> {
         }
     }
 
-    /// If rows have to wait for a match, where they do.
+    /// If rows have to wait for a match for the first time, where they do.
     pub fn deferring(&self) -> Option<&Deferring<'a>> {
-        self.filters.iter().find_map(|filter| if let Filter::Wait(deferring) = filter { Some(deferring) } else { None })
+        if let Some(Waits::First(deferring)) = &self.waits { Some(deferring) } else { None }
     }
 
     /// What a thread needs for a lookup, given its number.
@@ -579,13 +622,28 @@ impl<'a> Filters<'a> {
     }
 }
 
-/// Whether something from stored tables depends on a match. All of these have numbers from `first` on.
-fn depends_on(joined: &[Joined], first: usize, column: usize, on: usize) -> bool {
-    match column.checked_sub(first).map(|number| &joined[number]) {
-        None => column == on,
-        Some(Joined::Row { rows, .. }) => depends_on(joined, first, *rows, on),
-        Some(Joined::Comparison(_, sides)) => sides.iter().any(|side| depends_on(joined, first, *side, on)),
+/// For each lookup, how many matches in tables on disk have to be known before its key is, one after the other. Matches have numbers from `first` on, and columns of stored tables come after them.
+fn levels(lookups: &[Lookup], first: usize, joined: &[Joined], is_on_disk: &dyn Fn(usize) -> bool) -> Vec<usize> {
+    let of_joined = first + lookups.len();
+    let matches_behind = |lookup: &Lookup| {
+        let (mut next, mut matches) = (lookup.reads().to_vec(), BTreeSet::new());
+        while let Some(column) = next.pop() {
+            match column.checked_sub(of_joined).map(|number| &joined[number]) {
+                Some(Joined::Row { rows, .. }) => next.push(*rows),
+                Some(Joined::Comparison(_, sides)) => next.extend(sides),
+                None if column >= first => _ = matches.insert(column - first),
+                None => {}
+            }
+        }
+        matches
+    };
+    let behind: Vec<BTreeSet<usize>> = lookups.iter().map(matches_behind).collect();
+    let mut levels = vec![0; lookups.len()];
+    // A chain of them can't be any longer than that.
+    for _ in 0..lookups.len() {
+        levels = behind.iter().map(|matches| matches.iter().map(|other| levels[*other] + is_on_disk(*other) as usize).max().unwrap_or(0)).collect();
     }
+    levels
 }
 
 /// Roughly how many nanoseconds it takes to read a value, only for the first few batches.
@@ -814,7 +872,7 @@ pub struct Batch<'a> {
     reduce: Vec<Option<Box<ReduceBuffers<'a>>>>,
     lookups: Vec<Option<LookupBuffers<'a>>>,
     /// Rows that have to wait for their match.
-    deferred: Option<Deferred<'a, 'a>>,
+    deferred: Option<Keeping<'a>>,
     /// Output of a filter.
     numbers: Vec<u32>,
     unused: Vec<u32>,
@@ -881,7 +939,7 @@ impl<'a> Batch<'a> {
             each_value: filters.made.iter().map(|made| made.as_ref()?.each_value.as_ref().map(|each_value| Box::new(each_value.buffers()))).collect(),
             reduce: filters.made.iter().map(|made| made.as_ref()?.reduce.as_ref().map(|reduce| Box::new(reduce.buffers()))).collect(),
             lookups: (0..lookups).map(|number| filters.buffers(number)).collect(),
-            deferred: filters.deferring().map(Deferred::new),
+            deferred: filters.deferring().map(|deferring| Keeping::First(Deferred::new(deferring))),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
         };
@@ -896,7 +954,12 @@ impl<'a> Batch<'a> {
 
     /// The rows that have to wait for their match.
     pub fn take_deferred(&mut self) -> Option<Deferred<'a, 'a>> {
-        self.deferred.take()
+        if let Some(Keeping::First(deferred)) = self.deferred.take() { Some(deferred) } else { None }
+    }
+
+    /// Rows that have to wait again go there.
+    pub fn deferring_to(self, deferred: &'a Mutex<Deferred>) -> Self {
+        Batch { deferred: Some(Keeping::Again(deferred)), ..self }
     }
 
     /// Why the last batch ended before its last row, if it did.
@@ -1022,7 +1085,7 @@ impl<'a> Batch<'a> {
 
     unsafe fn filter(&mut self, source: &mut dyn Columns, position: usize, state: &GroupState) -> Result<()> {
         let (filters, number) = (self.filters, self.order[position]);
-        if !matches!(filters.filters[number], Filter::Wait(_)) {
+        if !matches!(filters.filters[number], Filter::Wait(..)) {
             self.load(source, filters.filters[number].reads(), position)?;
         }
         let kept = match &filters.filters[number] {
@@ -1041,13 +1104,21 @@ impl<'a> Batch<'a> {
                 self.whole[self.types.len() - filters.joined.len() - self.lookups.len() + lookup_number] = Some(matches);
                 kept
             }
-            Filter::Wait(deferring) => {
-                deferring.matches.iter().try_for_each(|(matches, _)| self.load(source, &[*matches], position))?;
+            Filter::Wait(matches, columns) => {
+                let (deferring, combination) = filters.waits.as_ref().expect("that's where they wait").get();
+                matches.iter().try_for_each(|number| self.load(source, &[deferring.matches[*number].position], position))?;
                 let mut deferred = self.deferred.take().expect("rows still go through the filters");
-                let kept = unsafe { deferred.find(&self.columns, self.count(), &mut self.numbers) };
-                if kept < self.count() {
-                    self.load(source, &deferring.columns, position)?;
-                    unsafe { deferred.keep(&self.columns)? };
+                let (columns_now, count) = (&self.columns, self.count());
+                let kept = match &mut deferred {
+                    Keeping::First(own) => unsafe { own.find(matches, combination, columns_now, count, &mut self.numbers) },
+                    Keeping::Again(all) => unsafe { all.find(matches, combination, columns_now, count, &mut self.numbers) },
+                };
+                if kept < count {
+                    self.load(source, columns, position)?;
+                    match &mut deferred {
+                        Keeping::First(own) => unsafe { own.keep(&self.columns)? },
+                        Keeping::Again(all) => unsafe { all.keep(&self.columns)? },
+                    }
                 }
                 self.deferred = Some(deferred);
                 kept

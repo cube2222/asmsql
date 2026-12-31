@@ -61,6 +61,17 @@ pub struct Dictionary {
     pub number: u64,
 }
 
+/// The same for a column with numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct NumberDictionary {
+    pub entries: *const u8,
+    pub count: usize,
+    /// See [`Dictionary::number`].
+    pub number: u64,
+    /// How many different codes [`ReadBatch::read_as`] can look up, at least as many as there are entries. Those after them get a 0. It can grow, although it's still the same dictionary.
+    pub codes: usize,
+}
+
 /// The text of some JSON where nobody has looked for its end yet.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +89,18 @@ pub trait ReadBatch {
     ///
     /// It's called once for each column that isn't [answered](Self::answers), or a second time for all rows if it was `None`.
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>>;
+
+    /// The dictionary of a column with numbers, if all rows of the batch have codes for it. Its entries are values of the column's type. The engine asks for it before it reads the column, and
+    /// only if it can do something once for each entry.
+    fn dictionary(&mut self, _column: usize) -> Result<Option<NumberDictionary>> {
+        Ok(None)
+    }
+
+    /// The same as [`read`](Self::read) for a column with a [dictionary](Self::dictionary), but each row gets the number of its entry in place of the value, and 0 if it's null. The engine has made
+    /// these numbers up, and there are as many as the dictionary [asks for](NumberDictionary::codes). That's as fast as looking up the value.
+    fn read_as(&mut self, _column: usize, _rows: Option<&[u32]>, _numbers: &[u32]) -> Result<ColumnBatch> {
+        unreachable!("it has no dictionary")
+    }
 
     /// The same for JSON, if the query only needs some values within it: an [`Unread`] for each of these rows, so that nobody has to go through the rest. `None` if the column isn't JSON, or if
     /// the format doesn't have it as text. Then it's read like any other.

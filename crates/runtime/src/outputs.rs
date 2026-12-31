@@ -34,9 +34,18 @@ struct OutputBuffers {
     valid: Vec<u8>,
 }
 
-/// The same for all outputs of a column.
+/// The same for all outputs of a column, and for numbers in place of its texts.
 #[derive(Default)]
-pub struct OutputsBuffers(Vec<OutputBuffers>);
+pub struct OutputsBuffers(Vec<OutputBuffers>, NumberBuffers);
+
+#[derive(Default)]
+struct NumberBuffers {
+    positions: Vec<u32>,
+    codes: Vec<u32>,
+    valid: Vec<u8>,
+    numbers: Vec<u32>,
+    expanded: Vec<u32>,
+}
 
 struct Output<'a> {
     function: Option<TextKernel<'a>>,
@@ -62,6 +71,7 @@ pub fn outputs_of<'a>(kernels: &'a TextKernels<'a>, outputs: &[usize]) -> Vec<Wa
 /// Everything that the query needs of a column.
 pub struct Outputs<'a> {
     all: Vec<Output<'a>>,
+    numbers: &'a mut NumberBuffers,
     memory: &'a ReadMemory<'a>,
 }
 
@@ -77,9 +87,10 @@ impl Output<'_> {
 
 impl<'a> Outputs<'a> {
     pub fn new(wanted: Vec<Wanted<'a>>, buffers: &'a mut OutputsBuffers, memory: &'a ReadMemory<'a>) -> Self {
-        buffers.0.resize_with(wanted.len(), Default::default);
+        let OutputsBuffers(buffers, numbers) = buffers;
+        buffers.resize_with(wanted.len(), Default::default);
         let output = |((function, of, ty), buffers)| Output { function, of, ty, dictionary: 0, has_entries: false, calculated: 0, buffers };
-        Outputs { all: wanted.into_iter().zip(&mut buffers.0).map(output).collect(), memory }
+        Outputs { all: wanted.into_iter().zip(buffers).map(output).collect(), numbers, memory }
     }
 
     /// Has to be called before other rows are loaded.
@@ -119,6 +130,39 @@ impl<'a> Outputs<'a> {
             _ => valid,
         };
         Ok(ColumnBatch { values, valid })
+    }
+
+    /// For each of these rows, the number that somebody has for the entry of its text, or 0 if it's null. These stay there until the next call.
+    pub fn as_numbers(&mut self, Texts { values, count: present, rows: all, valid }: Texts, rows: Option<&[u32]>, of_entries: &[u32]) -> *const u32 {
+        let TextValues::Codes(codes, dictionary) = values else { unreachable!("it has a dictionary") };
+        assert!(of_entries.len() >= dictionary.count);
+        let NumberBuffers { positions, codes: some_codes, valid: some_valid, numbers, expanded } = &mut *self.numbers;
+        // If they are only for some rows, these are the ones.
+        let rows = rows.filter(|rows| rows.len() != all);
+        let (codes, count, valid) = match rows {
+            None => (codes, present, valid),
+            Some(rows) if valid.is_null() => {
+                unsafe { pick(ColumnType::Int32, codes, rows, some_codes) };
+                (some_codes.as_ptr(), rows.len(), null())
+            }
+            Some(rows) => {
+                find_some(unsafe { from_raw_parts(valid, all.div_ceil(8)) }, rows, positions, some_valid);
+                unsafe { pick(ColumnType::Int32, codes, positions, some_codes) };
+                (some_codes.as_ptr(), positions.len(), some_valid.as_ptr())
+            }
+        };
+        numbers.resize(ROOM, 0);
+        unsafe { pick_at(ColumnType::Int32, of_entries.as_ptr().cast(), codes, count, numbers.as_mut_ptr().cast()) };
+        if valid.is_null() {
+            return numbers.as_ptr();
+        }
+        expanded.resize(ROOM, 0);
+        if count > 0 {
+            unsafe { decode(Decoder::Expand { ty: ColumnType::Int32 })(numbers.as_ptr().cast(), rows.map_or(all, |rows| rows.len()).div_ceil(8), valid.cast_mut(), expanded.as_mut_ptr().cast()) };
+        } else {
+            expanded.fill(0);
+        }
+        expanded.as_ptr()
     }
 
     /// The same for texts without gaps for nulls, for all of their rows or only for some of them. If it's called again for the same batch, it can only be for fewer rows.

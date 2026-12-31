@@ -44,6 +44,9 @@ pub enum KeyFinder {
     /// Looks up keys with a single number in a hash table that has these numbers, given their hashes.
     Keys,
     PassedKeys,
+    /// For keys whose matches are known already. In place of the stored keys, there's a 32-bit number for each of them, which is one more than the number of its match, or 0 if there's none. The
+    /// same goes for up to 3 after the last one.
+    Known,
     /// Checks hashes with a Bloom filter, and makes a list of the keys that could be in the table. The words of the filter are in place
     /// of the slots.
     Filter,
@@ -132,6 +135,7 @@ impl KeyFinder {
         match self {
             KeyFinder::Range => range(),
             KeyFinder::Bitmap => bitmap(),
+            KeyFinder::Known => known(),
             KeyFinder::Hash(shape) => hash(shape),
             KeyFinder::Slots(shape) => slots(shape, false),
             KeyFinder::PassedSlots(shape) => slots(shape, true),
@@ -341,6 +345,30 @@ fn range() -> Function {
     found.append(&mut f, exist);
     advance(&mut f, key, 4 * 8);
     advance(&mut f, out, 4 * 4);
+    let fewer = f.sub_x_imm(left, 4);
+    f.set(left, fewer);
+    f.branch_x_imm(left, Cond::Gt, 0, start);
+
+    let count = found.len(&mut f);
+    f.ret(count);
+    f.finish()
+}
+
+fn known() -> Function {
+    let mut f = Builder::new();
+    let (state, left) = (f.parameter::<P>(), f.parameter::<X>());
+    let [known, matches, found] = [offset_of!(KeyState, stored), offset_of!(KeyState, matches), offset_of!(KeyState, found)].map(|field| pointer(&mut f, state, field));
+    let found = Appender::new(&mut f, found);
+
+    let start = f.place_here();
+    let numbers = f.ldr_q(known, 0).cast();
+    let one = f.constant::<S4>([1; 4]);
+    let less = f.sub_4s(numbers, one);
+    f.str_q(less, matches, 0);
+    let exist = f.cmtst_4s(numbers, numbers);
+    found.append(&mut f, exist);
+    advance(&mut f, known, 4 * 4);
+    advance(&mut f, matches, 4 * 4);
     let fewer = f.sub_x_imm(left, 4);
     f.set(left, fewer);
     f.branch_x_imm(left, Cond::Gt, 0, start);

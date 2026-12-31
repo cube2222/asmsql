@@ -10,11 +10,13 @@ pub struct Choice {
     trial: usize,
     /// The number of rows and the time for both.
     measured: [(usize, Duration); 2],
+    /// How long both took for each row the last time, in seconds.
+    times: Option<[f64; 2]>,
 }
 
 impl Choice {
     pub const fn new(trial: usize, interval: usize) -> Self {
-        Choice { uses_second: false, batches: 0, interval, trial, measured: [(0, Duration::ZERO); 2] }
+        Choice { uses_second: false, batches: 0, interval, trial, measured: [(0, Duration::ZERO); 2], times: None }
     }
 
     /// Which way to use for the next batch. Each interval starts with the one that was slower the last time.
@@ -22,9 +24,18 @@ impl Choice {
         self.uses_second != (self.batches < self.trial)
     }
 
+    /// Whether it measures the next batch, and not only counts it.
+    pub fn is_measuring(&self) -> bool {
+        self.batches < 2 * self.trial
+    }
+
+    pub fn times(&self) -> Option<[f64; 2]> {
+        self.times
+    }
+
     /// Tells how long that batch took.
     pub fn measure(&mut self, count: usize, time: Duration) {
-        if self.batches < 2 * self.trial {
+        if self.is_measuring() {
             let (all, sum) = &mut self.measured[self.uses_second() as usize];
             *all += count;
             *sum += time;
@@ -33,6 +44,7 @@ impl Choice {
         if self.batches == 2 * self.trial {
             let [first, second] = std::mem::take(&mut self.measured).map(|(count, time)| time.as_secs_f64() / count.max(1) as f64);
             self.uses_second = second < first;
+            self.times = Some([first, second]);
         }
         self.batches %= self.interval;
     }

@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, orders::{random_rule, with_last}};
 use compiler::DAY;
-use runtime::{AtOnce, ByRows, Cancel, ComparingPairs, Engine, Error, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Joins, KeyFilters, ManyPairs, MemoryColumn, MemoryTable, MergeEarly, Optimization, OptimizerOptions, Options, Stage, Strategy, Tables, Type};
+use runtime::{AtOnce, ByCode, ByRows, Cancel, ComparingPairs, Engine, Error, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, JoinedRows, Joins, KeyFilters, ManyPairs, MemoryColumn, MemoryTable, MergeEarly, Optimization, OptimizerOptions, Options, Stage, Strategy, Tables, Type};
 use std::{
     collections::HashMap,
     path::Path,
@@ -194,7 +194,17 @@ fn table_or_subquery(table: &str, columns: &[&str], random: &mut Random) -> Stri
         "i" if random.below(2) == 0 => "CASE WHEN v % 4 = 0 THEN 3 ELSE i END AS i".into(),
         other => other.to_string(),
     };
-    match random.below(8) {
+    match random.below(10) {
+        5 | 6 => {
+            // The latest row of each key, which is read again after it was found.
+            let key = random.pick(&["i", "l", "s", "day"]);
+            let of = format!("(SELECT * FROM {table} QUALIFY row_number() OVER (PARTITION BY {key} ORDER BY v DESC) = 1)");
+            if random.below(2) == 0 {
+                return of;
+            }
+            let list: Vec<String> = columns.iter().map(|column| calculated(column, random)).collect();
+            format!("(SELECT {} FROM {of} AS latest{})", list.join(", "), random.pick(&["", " WHERE upper(s) <> 'KEY 3'", " WHERE v % 2 = 0"]))
+        }
         0 => format!("(SELECT * FROM {table})"),
         1 => format!("(SELECT * FROM {table} WHERE v % 5 <> {})", random.below(5)),
         2 | 3 => {
@@ -1417,6 +1427,101 @@ fn joins_over_all_sources() {
             }
         }
         check_all(&engines, &asked, &expected);
+    }
+}
+
+/// Tables in Parquet files, where most keys have dictionaries. So all entries can be looked up before the rows are. Some files have small pages or only a few rows for each dictionary, and some
+/// columns change to plain values in the middle of a row group.
+#[test]
+fn random_joins_by_code() {
+    let mut by_code = 0;
+    for seed in random::seeds("JOIN_SEED", "JOIN_SETS", 6) {
+        let mut random = Random(seed);
+        let different = *random.pick(&[3, 40, 400]);
+        let sizes: Vec<Size> = NAMES.iter().map(|_| Size { rows: *random.pick(&[300, 5000, 20_000]), different: different * (1 + random.below(3)), is_skewed: random.below(4) == 0 }).collect();
+        let tables: Vec<Vec<TestColumn>> = sizes.iter().map(|size| random_table(*size, &mut random)).collect();
+        let directory = Directory::new(&format!("by-code-test-{seed}"));
+        let mut setup: String = NAMES.iter().zip(&tables).map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
+        let path = |name: &str| directory.0.join(format!("{name}.parquet")).display().to_string();
+        for (name, columns) in NAMES.iter().zip(&tables) {
+            let row_groups = *random.pick(&[2048, 5000, 100_000]);
+            if random.below(2) == 0 {
+                // With such a small limit, it often gives up on a dictionary, but not in all row groups.
+                setup += &format!("COPY {name} TO '{}' (ROW_GROUP_SIZE {row_groups}, DICTIONARY_SIZE_LIMIT {});\n", path(name), random.pick(&[50, 100_000]));
+            } else {
+                let mut writer = Engine::new(Options::default());
+                writer.add("t", table(columns));
+                writer.run_all(&format!("COPY t TO '{}' (ROW_GROUP_SIZE {row_groups})", path(name)), &runtime::Cancel::new(), |_| {}).unwrap();
+            }
+        }
+        let asked: Vec<Asked> = (0..40).map(|i| {
+            let query = if i % 2 == 0 { join_query(&sizes, &COLUMNS, &mut random) } else { query_of_all_kinds(&sizes, &mut random) };
+            ask(&query, &mut random)
+        }).collect();
+        let asked = std::env::var("JOIN_SQL").map_or(asked, |sql| vec![Asked::AnyOrder(sql)]);
+        let asked = with_few_rows(asked, &setup);
+        let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
+        let (asked, expected) = that_duckdb_can_run(asked, results, |asked| asked.all());
+        let engine = |by_code: ByCode, rule: JoinRule, filtering: Filtering, threads: usize| {
+            let mut engine = Engine::new(Options { threads, joins: JoinOptions { by_code, rule, ..Default::default() }, filtering, ..Default::default() });
+            NAMES.iter().for_each(|name| engine.add(*name, engine.open(&[path(name)]).unwrap()));
+            engine
+        };
+        let mut engines: Vec<(String, Engine)> = (0..5).map(|last| (format!("always, table {last} comes last"), engine(ByCode::Always, with_last(last), Filtering::First, 1 + last % 2))).collect();
+        engines.push(("always, filters in any order".into(), engine(ByCode::Always, random_rule(seed), Filtering::AnyOrder, 3)));
+        engines.push(("if it's faster".into(), engine(ByCode::Adaptive, random_rule(seed + 1), Filtering::Adaptive, 3)));
+        engines.push(("never".into(), engine(ByCode::Never, random_rule(seed + 2), Filtering::Adaptive, 3)));
+        let (possible, others): (Vec<_>, Vec<_>) = asked.into_iter().zip(expected).partition(|(asked, _)| !is_too_complicated(&engines[6].1, asked));
+        let (asked, expected): (Vec<Asked>, Vec<Vec<Row>>) = possible.into_iter().unzip();
+        println!("seed {seed}: {} queries without {} that aren't possible, over {:?}", asked.len(), others.len(), sizes.iter().map(|size| (size.rows, size.different)).collect::<Vec<_>>());
+        let before = JoinedRows::so_far();
+        check_all(&engines, &asked, &expected);
+        by_code += JoinedRows::so_far().since(before).by_code;
+    }
+    assert!(by_code > 100_000, "only {by_code} rows found their match by code");
+}
+
+/// What only happens if entries are looked up, and not rows.
+#[test]
+fn keys_with_codes() {
+    let directory = Directory::new("keys-with-codes-test");
+    let path = |name: &str| directory.0.join(format!("{name}.parquet")).display().to_string();
+    let numbers = "i, i % 5 AS k, CASE WHEN i % 7 > 0 THEN i % 5 END AS n, CASE WHEN i < 3000 THEN i % 5 END AS later";
+    duckdb(&format!(
+        "COPY (SELECT {numbers}, CASE i % 5 WHEN 3 THEN 'three' ELSE (i % 5)::VARCHAR END AS s FROM range(20000) AS r(i)) TO '{}' (ROW_GROUP_SIZE 6000); COPY (SELECT * FROM (VALUES (0, 'zero', '0'), (1, 'one', '1'), (1, 'uno', '1'), (4, 'four', '4'), (9, 'nine', '9')) v(k, name, s)) TO '{}';",
+        path("a"), path("b")
+    ));
+    for (by_code, threads) in [(ByCode::Always, 1), (ByCode::Always, 3), (ByCode::Adaptive, 1), (ByCode::Never, 1)] {
+        let engine = Engine::new(Options { threads, joins: JoinOptions { by_code, rule: with_last(0), ..Default::default() }, ..Default::default() });
+        let (a, b) = (format!("'{}' AS a", path("a")), format!("'{}' AS b", path("b")));
+        for (sql, expected) in [
+            // A key can have several matches, and so can rows without a value or a match.
+            (format!("SELECT count(*), sum(i) FROM {a} JOIN {b} ON a.k = b.k"), "16000 159984000"),
+            (format!("SELECT count(*), count(b.k) FROM {a} JOIN {b} ON a.n = b.k"), "13714 13714"),
+            (format!("SELECT count(*), count(name) FROM {a} LEFT JOIN {b} ON a.n = b.k"), "23429 13714"),
+            (format!("SELECT count(*), sum(i) FROM {a} WHERE NOT EXISTS (SELECT * FROM {b} WHERE b.k = a.n)"), "9715 97147144"),
+            (format!("SELECT count(*), sum(i) FROM {a} WHERE k IN (SELECT k FROM {b})"), "12000 119990000"),
+            (format!("SELECT count(*), sum(i) FROM {a} JOIN {b} ON a.later = b.k"), "2400 3597600"),
+            // The key is needed later as well, or by something else in the condition.
+            (format!("SELECT sum(a.k), sum(i) FROM {a} JOIN {b} ON a.k = b.k"), "24000 159984000"),
+            (format!("SELECT count(*), sum(a.k) FROM {a} JOIN {b} ON a.k = b.k AND a.k + a.i > length(name) + 19990"), "5 10"),
+            (format!("SELECT a.n, count(*) FROM {a} JOIN {b} ON a.n = b.k WHERE i % 100 = 4 GROUP BY 1"), "4 172"),
+            // It's calculated, also in a way that fails for an entry that no row has anymore. If one has it, the query fails.
+            (format!("SELECT count(*), sum(i) FROM {a} JOIN {b} ON a.k + 1 = b.k"), "12000 119982000"),
+            (format!("SELECT count(*), sum(i) FROM (SELECT * FROM {a} WHERE s <> 'three') AS a JOIN {b} ON a.s::INTEGER = b.k"), "16000 159984000"),
+            // Null can be a key, or become one.
+            (format!("SELECT count(*), count(b.k) FROM {a} JOIN (SELECT k FROM {b} UNION ALL SELECT NULL) AS b ON a.n IS NOT DISTINCT FROM b.k"), "16572 13714"),
+            (format!("SELECT count(*), sum(i) FROM {a} JOIN {b} ON coalesce(a.n, 9) = b.k"), "16572 165707711"),
+            // Texts are keys as well, also if something else needs a function of them, and then only in fewer rows.
+            (format!("SELECT count(*), max(name) FROM {a} JOIN {b} ON a.s = b.s"), "16000 zero"),
+            (format!("SELECT count(*), sum(ascii(a.s)) FROM {a} JOIN {b} ON a.s = b.s WHERE i % 3 = 0 AND i % 7 <> 3"), "4571 226262"),
+        ] {
+            let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let row: Vec<String> = result.rows.iter().next().unwrap().map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect();
+            assert_eq!(row.join(" "), expected, "{by_code:?}, {threads} threads: {sql}");
+        }
+        let error = engine.query(&format!("SELECT count(*) FROM {a} JOIN {b} ON a.s::INTEGER = b.k")).unwrap_err().to_string();
+        assert!(error.contains("three"), "{error}");
     }
 }
 

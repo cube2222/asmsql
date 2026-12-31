@@ -411,7 +411,7 @@ fn main() {
             let ((times, _), (works, work)) = (time(|run| run.time), time(|run| run.work));
             let name = if same.len() > 1 { format!("{name}#{number}") } else { name.clone() };
             let describe = |run: &Run| if run.stages == runs[0].stages { "the same".into() } else { run.describe() };
-            let JoinedRows { stored, looked_up } = ours.joined;
+            let JoinedRows { stored, looked_up, .. } = ours.joined;
             let rows = (ours.cost() + 1e4) / (fewest[number].cost() + 1e4);
             println!("{name}\t{times}\t{works}\t{stored}\t{looked_up}\t{rows:.2}\t{}\t{}\t{}\t{}", tried[number], runs[0].describe(), describe(best), describe(&fewest[number]));
             results.push((work[0] / work[2], work[0], work[2], name));

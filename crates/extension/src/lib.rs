@@ -26,7 +26,7 @@ mod types;
 mod wanted;
 mod zones;
 
-pub use batch::{BATCH, Bytes, ColumnBatch, Dictionary, ListValues, ROWS_PER_STEP, ReadBatch, SHORT_TEXT, TEXT_SLACK, TextValues, Texts, Unread, Values};
+pub use batch::{BATCH, Bytes, ColumnBatch, Dictionary, ListValues, NumberDictionary, ROWS_PER_STEP, ReadBatch, SHORT_TEXT, TEXT_SLACK, TextValues, Texts, Unread, Values};
 pub use best::{BestKey, BestRows, Bound, KeyOrder, Start, TextBound};
 pub use bounds::{Bounds, Exact};
 pub use broken::{broken, catch, fail, reading, require};

@@ -78,7 +78,7 @@ pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, E
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy};
 pub use recursion::RoundOptions;
-pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
+pub use joins::{ByCode, RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
 pub use file_table::FileTable;
 pub use lines::{LineFormat, LineOptions};

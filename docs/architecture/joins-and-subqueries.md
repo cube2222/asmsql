@@ -31,6 +31,10 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
    **If the joins form a cycle,** as in `a.store = s.store AND b.store = t.store AND s.id = t.id AND a.week = b.week`, no table has all of its keys in common with a single other one. So one is left out: `s` and `t` are stored by `store`, and their `id` is only compared once a row has both. But if each row of `b` has at most one match in `t`, it also has that one's `id` from then on. If too many rows share a week, `b` is stored by both, and `a` finds its row in `s` before it looks up `b`. ([`joins/progress.rs`](../../crates/compiler/src/optimizer/joins/progress.rs))
 3. **Storing it,** with only the columns that something needs later. For `customer`, that's none. If the query returned the customer's name, each order would keep the number of its customer. Rows with the same key are next to each other. They are found by subtracting the smallest key if there are no gaps, with a bitmap if there are few, and otherwise in a hash table.
 4. **Looking up.** Generated functions, called **kernels**, find the keys of up to 2,048 rows at once. That says which rows are left, and the number of each match. Stored tables can also filter others with the same key, and row groups without a possible match are skipped.
+   **If the key is a column with a dictionary,** each entry is looked up once, and not each row. ([`joins/by_code.rs`](../../crates/runtime/src/joins/by_code.rs)) The thread keeps the number of the match for each entry of the current dictionary, in 4 bytes, and the reader puts that in place of the value, in the same loop that unpacks the codes. A row group usually has another dictionary, and then it starts again.
+   - **It starts once as many rows were looked up as there are entries.** If the thread knows how fast both ways are, and dictionaries before had enough rows, it starts right away.
+   - **It's measured.** For 4 of 512 batches, the thread goes back to looking up the rows, and then uses what was faster.
+   - **It isn't used** for keys with several columns, for numbers that something else needs later, or if null can have a match.
 5. **Copying.** The rows of the last table are combined with their matches, as lists of row numbers. Columns are fetched once something asks for them. The rest of the query sees a single table with all columns, and doesn't have to know about joins.
 
 **How many rows are left** comes from file footers, and from samples of about [16,000 rows](../../crates/runtime/src/sample.rs). The filter really runs on these, and the keys that are left are looked up in stored tables. A sample is only taken if a wrong choice could cost more. Storing the 150,000 customers takes [about as long as a sample](../../crates/runtime/src/joins/mod.rs), so that happens right away.
@@ -142,6 +146,7 @@ Those in `FROM` also become tables in the join, or one of their own.
 - **Next table:** stored tables, footers and samples
 - **Kind of table:** range and gaps of its keys
 - **Order of filters and lookups:** measured time per removed row
+- **Looking up entries of a dictionary, or rows:** how many rows and entries there are, then measured time
 - **Bloom filter before a hash table:** share of keys found, then measured time
 - **Grouping before the lookups:** measured time
 - **Grouping some tables before the joins:** exact sizes, and how many pairs there are after the first 32 million
@@ -157,7 +162,7 @@ Planning only makes pipelines, which are lists of loops. The first thread with a
 **Shared by all queries:**
 
 - **Finding keys.** Each kind of table has its own kernels, so they're picked once a stage is finished. For text or several numbers, they are made for the shape of the key: how many numbers, and where texts are. All others get everything as arguments, such as the smallest key.
-- **Checking Bloom filters, listing the rows of keys, and fetching values** by row number.
+- **Checking Bloom filters, leaving out rows whose entry has no match, listing the rows of keys, and fetching values** by row number.
 
 **For a single stage:**
 

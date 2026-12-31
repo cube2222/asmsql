@@ -26,6 +26,7 @@
 mod across;
 mod best;
 mod building;
+mod by_code;
 mod by_row;
 mod check;
 mod copies;
@@ -53,6 +54,7 @@ mod ways;
 #[cfg(test)]
 mod tests;
 
+pub use by_code::ByCode;
 pub use search::RangeSearch;
 pub use filter::KeyFilters;
 pub use copies::ManyPairs;
@@ -104,6 +106,7 @@ pub struct JoinOptions {
     /// could store more than that.
     pub sample_price: usize,
     pub tables: Tables,
+    pub by_code: ByCode,
     pub filters: KeyFilters,
     /// Whether to sort rows with the same key if a condition is about a range, even if there are few of them.
     pub always_sorts: bool,
@@ -137,6 +140,7 @@ impl Default for JoinOptions {
             rule: Arc::new(|joins, finished, estimates| joins.smallest_first(finished, None, estimates)),
             sample_price: 150_000,
             tables: Tables::Adaptive,
+            by_code: ByCode::Adaptive,
             filters: KeyFilters::Adaptive,
             always_sorts: false,
             most_for_thread: 1 << 16,
@@ -162,19 +166,22 @@ impl Default for JoinOptions {
 pub struct JoinedRows {
     pub stored: usize,
     pub looked_up: usize,
+    /// How many of these found their match [by code](ByCode).
+    pub by_code: usize,
 }
 
 static STORED: AtomicUsize = AtomicUsize::new(0);
 static LOOKED_UP: AtomicUsize = AtomicUsize::new(0);
+static LOOKED_UP_BY_CODE: AtomicUsize = AtomicUsize::new(0);
 
 impl JoinedRows {
     /// Since the process started.
     pub fn so_far() -> Self {
-        JoinedRows { stored: STORED.load(Relaxed), looked_up: LOOKED_UP.load(Relaxed) }
+        JoinedRows { stored: STORED.load(Relaxed), looked_up: LOOKED_UP.load(Relaxed), by_code: LOOKED_UP_BY_CODE.load(Relaxed) }
     }
 
     pub fn since(self, before: Self) -> Self {
-        JoinedRows { stored: self.stored - before.stored, looked_up: self.looked_up - before.looked_up }
+        JoinedRows { stored: self.stored - before.stored, looked_up: self.looked_up - before.looked_up, by_code: self.by_code - before.by_code }
     }
 }
 

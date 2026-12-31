@@ -2,7 +2,7 @@
 
 use super::{
     content::{PageBuffer, check_size, count_decoder, finished},
-    metadata::{Codec, Page, PageKind},
+    metadata::{Codec, Encoding, Page, PageKind},
 };
 use crate::{broken::require, limit::ReadMemory, zstd::{self, Task}};
 use std::{mem::swap, vec::IntoIter};
@@ -55,6 +55,21 @@ impl<'a> Pages<'a> {
         let page = self.pages.next();
         require(!page.as_ref().is_some_and(|page| matches!(page.kind, PageKind::Missing)), "a page is needed that wasn't read");
         page
+    }
+
+    /// Whether the pages with the next `rows` rows all have codes for a dictionary.
+    pub fn have_codes(&self, rows: usize) -> bool {
+        let mut left = rows;
+        for page in self.pages.as_slice() {
+            if left == 0 {
+                break;
+            }
+            if !matches!(page.kind, PageKind::V1(Encoding::Dictionary) | PageKind::V2(Encoding::Dictionary, _)) {
+                return false;
+            }
+            left = left.saturating_sub(page.values);
+        }
+        true
     }
 
     /// Skips the next pages, as long as they don't have more than this many rows. Returns how many rows are left to skip.
@@ -111,7 +126,7 @@ impl<'a> Pages<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{limit::unlimited, parquet::{content::PADDING, metadata::Encoding}};
+    use crate::{limit::unlimited, parquet::content::PADDING};
 
     /// Pages with 100 rows each, the content of every one, and the bytes that they are in.
     fn pages(count: usize, len: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

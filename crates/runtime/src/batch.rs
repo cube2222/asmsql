@@ -22,7 +22,7 @@ use compiler::{
     compare_columns,
     json_values::{find_kernel, find_unusual},
 };
-use extension::{ListValues, Memory, Unread};
+use extension::{ListValues, Memory, NumberDictionary, Unread};
 use std::{
     collections::BTreeSet,
     ops::Range,
@@ -39,6 +39,18 @@ use std::{
 pub trait Columns {
     /// A column in all rows of the batch.
     fn all(&mut self, column: usize) -> Result<ColumnBatch>;
+
+    /// The dictionary of a column, if all of these rows have codes for it: those of the batch, or only some of them if nothing needs the others later. It's as for numbers, also if the entries
+    /// are texts.
+    fn dictionary(&mut self, _column: usize, _rows: Option<&[u32]>) -> Result<Option<NumberDictionary>> {
+        Ok(None)
+    }
+
+    /// The same rows of a column with a dictionary, but with one of these numbers for each of them in place of the value, see [`ReadBatch::read_as`](extension::ReadBatch::read_as). After
+    /// that, the values of numbers can't be read anymore.
+    fn read_as(&mut self, _column: usize, _rows: Option<&[u32]>, _numbers: &[u32]) -> Result<*const u32> {
+        unreachable!("it has no dictionary")
+    }
 
     /// Whether all rows can be read. If not, that's only an error if one of those that can't is left after filtering.
     fn can_read_all(&mut self) -> bool {
@@ -309,6 +321,9 @@ const ENOUGH: usize = 32;
 /// one in 10 rows passes, it's slower.
 const FEW_PASS: usize = 64;
 
+/// With fewer rows, a lookup doesn't ask for codes.
+const ENOUGH_FOR_CODES: usize = 64;
+
 /// Something that rows have to pass.
 enum Filter<'a> {
     Condition(BatchKernel<'a>),
@@ -377,6 +392,8 @@ pub struct Filters<'a> {
     needed_after: Vec<bool>,
     /// For each lookup, whether something needs to know which keys match. For others, it's enough that there is one.
     needs_matches: Vec<bool>,
+    /// For each lookup, the only column that its key needs, if that's one of the table itself.
+    only_columns: Vec<Option<(usize, ColumnType)>>,
     /// How many of the first ones can run in any order, and what's known about them.
     any_order: usize,
     order: Shared,
@@ -547,6 +564,8 @@ impl<'a> Filters<'a> {
             sources[column].iter().for_each(|source| needed[*source] = true);
         }
         let count = lookups.len();
+        let is_own = |column: &usize| scan.columns.get(*column).is_some_and(|own| own.function.is_none() && !own.is_calculated(&scan.columns));
+        let only_columns = lookups.iter().map(|lookup| lookup.only_column().filter(is_own).map(|column| (column, scan.columns[column].ty))).collect();
         let is_match_read = |position: usize| joined.iter().any(|joined| matches!(joined, Joined::Row { rows, .. } if *rows == position));
         let first_match = scan.columns.len();
         let on_disk = |number: usize| match &pass {
@@ -623,6 +642,7 @@ impl<'a> Filters<'a> {
             waits: waits_at,
             needed_after: needed,
             needs_matches,
+            only_columns,
             any_order,
             order,
             with_bound,
@@ -914,7 +934,7 @@ pub struct Batch<'a> {
     /// For those with something for each value of a list.
     each_value: Vec<Option<Box<EachValueBuffers<'a>>>>,
     reduce: Vec<Option<Box<ReduceBuffers<'a>>>>,
-    lookups: Vec<Option<LookupBuffers<'a>>>,
+    lookups: Vec<Option<Box<LookupBuffers<'a>>>>,
     /// Rows that have to wait for their match.
     deferred: Option<Keeping<'a>>,
     /// Output of a filter.
@@ -982,7 +1002,7 @@ impl<'a> Batch<'a> {
             items: filters.items.iter().map(|_| ItemBuffers::default()).collect(),
             each_value: filters.made.iter().map(|made| made.as_ref()?.each_value.as_ref().map(|each_value| Box::new(each_value.buffers()))).collect(),
             reduce: filters.made.iter().map(|made| made.as_ref()?.reduce.as_ref().map(|reduce| Box::new(reduce.buffers()))).collect(),
-            lookups: (0..lookups).map(|number| filters.buffers(number)).collect(),
+            lookups: (0..lookups).map(|number| filters.buffers(number).map(Box::new)).collect(),
             deferred: filters.deferring().map(|deferring| Keeping::First(Deferred::new(deferring))),
             numbers: vec![0; BATCH + SLACK],
             unused: vec![],
@@ -1129,7 +1149,7 @@ impl<'a> Batch<'a> {
 
     unsafe fn filter(&mut self, source: &mut dyn Columns, position: usize, state: &GroupState) -> Result<()> {
         let (filters, number) = (self.filters, self.order[position]);
-        if !matches!(filters.filters[number], Filter::Wait(..)) {
+        if !matches!(filters.filters[number], Filter::Wait(..) | Filter::Lookup(..)) {
             self.load(source, filters.filters[number].reads(), position)?;
         }
         let kept = match &filters.filters[number] {
@@ -1140,9 +1160,11 @@ impl<'a> Batch<'a> {
                 state.buffered as usize
             }
             Filter::Lookup(lookup_number, lookup) => {
-                let (count, buffers) = (self.count(), self.lookups[*lookup_number].as_mut().expect("it's one of the filters"));
                 let needs_matches = filters.needs_matches[*lookup_number];
-                let kept = unsafe { lookup.run(&mut self.columns, count, self.left.as_deref(), &mut self.numbers, needs_matches, buffers)? };
+                let mut buffers = self.lookups[*lookup_number].take().expect("it's one of the filters");
+                let kept = unsafe { self.look_up(source, position, (lookup, filters.only_columns[*lookup_number]), needs_matches, &mut buffers) };
+                let buffers = self.lookups[*lookup_number].insert(buffers);
+                let kept = kept?;
                 // From here on, this is like a column that was read for all rows.
                 let matches = ColumnBatch { values: buffers.matches.as_ptr().cast(), valid: null() };
                 self.whole[self.types.len() - filters.joined.len() - self.lookups.len() + lookup_number] = Some(matches);
@@ -1184,6 +1206,41 @@ impl<'a> Batch<'a> {
         self.is_loaded.fill(false);
         self.works = usize::MAX;
         Ok(())
+    }
+
+    /// Runs a lookup, by code if its key is a column that has some.
+    unsafe fn look_up(&mut self, source: &mut dyn Columns, position: usize, (lookup, only): (&Lookup<'a>, Option<(usize, ColumnType)>), needs_matches: bool, buffers: &mut LookupBuffers<'a>) -> Result<usize> {
+        let (count, entries) = (self.count(), &mut buffers.entries);
+        // Numbers can't be read again after that. A text can, but then it has to be there for all rows.
+        let is_last = |column: usize| self.last[column] <= position && lookup.only_needs_key();
+        let only = only.filter(|(column, ty)| *ty == ColumnType::Text || is_last(*column));
+        let mut has_codes = false;
+        if let Some((column, ty)) = only
+            && count >= ENOUGH_FOR_CODES
+            && entries.need_codes()
+            && !self.is_loaded[column]
+            && self.whole[column].is_none()
+        {
+            let dictionary = source.dictionary(column, self.left.as_deref().filter(|_| is_last(column)))?;
+            has_codes = dictionary.is_some();
+            if entries.are_worth_it(dictionary.as_ref(), count)
+                && let Some(dictionary) = dictionary
+                && unsafe { lookup.look_up_entries(&dictionary, (column, ty), &mut self.columns, &mut self.numbers, buffers) }
+                && buffers.entries.are_used()
+            {
+                let start = buffers.entries.are_measured().then(Instant::now);
+                let matches = source.read_as(column, self.left.as_deref(), buffers.entries.matches())?;
+                self.load(source, lookup.other_reads(), position)?;
+                let kept = unsafe { lookup.run_by_code(matches, &mut self.columns, count, self.left.as_deref(), &mut self.numbers, needs_matches, buffers) };
+                buffers.entries.measure(count, start);
+                return kept;
+            }
+        }
+        let start = (has_codes && buffers.entries.are_measured()).then(Instant::now);
+        self.load(source, lookup.reads(), position)?;
+        let kept = unsafe { lookup.run(&mut self.columns, count, self.left.as_deref(), &mut self.numbers, needs_matches, buffers) };
+        if has_codes { buffers.entries.measure(count, start) } else { buffers.entries.pass() }
+        kept
     }
 
     /// Makes sure that these columns are there for the rows that are left. `position` is the one of the filter that reads

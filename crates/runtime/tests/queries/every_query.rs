@@ -6,7 +6,7 @@ use super::{
     joins::tpch_query,
     orders::{random_rule, with_last},
 };
-use runtime::{Engine, JoinOptions, Options, QueryResult, SpillOptions, give_memory_back};
+use runtime::{Engine, JoinOptions, Options, QueryResult, SpillOptions, Value, give_memory_back};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -16,6 +16,8 @@ use std::{
 
 /// Of larger results, only the number of rows is compared.
 const MOST_ROWS: usize = 100_000;
+/// The same goes for results with a text that's longer than this, such as from `string_agg` over a whole table.
+const LONGEST_TEXT: usize = 1 << 20;
 
 /// The queries of TPC-H that have no file for the benchmark.
 const WITHOUT_JOINS: [(&str, &str); 2] = [
@@ -115,7 +117,10 @@ fn every_query_on_disk() {
             skipped.fetch_add(1, Relaxed);
             return;
         };
-        let (count, is_large) = (expected.rows.len(), expected.rows.len() > MOST_ROWS);
+        let count = expected.rows.len();
+        // Each comparison has several copies of all texts.
+        let has_long_texts = || expected.rows.iter().any(|row| row.flatten().any(|value| matches!(value, Value::Text(text) if text.len() > LONGEST_TEXT)));
+        let is_large = count > MOST_ROWS || has_long_texts();
         large.fetch_add(is_large as usize, Relaxed);
         let rows = if is_large { vec![] } else { cells(&expected) };
         // It can have GBs of texts.

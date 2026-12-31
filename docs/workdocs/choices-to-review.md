@@ -144,7 +144,7 @@ These are from the [design](postgresql.md). Only the ones about connecting are b
 <a id="reading-vortex-files"></a>
 ## Reading Vortex files
 
-These are from the [design](vortex.md), and nothing of it is built yet either.
+These are from the [design](vortex.md). Its first two steps are built, but no query can use them yet.
 
 - **Our own reader without the official library.** I'd do that, because our kernels need the encoded values, and because nobody can check 221 crates for broken files. The price: whenever an edition is frozen, somebody has to add what's new.
 - **Only frozen editions.** I'd refuse everything else, also `preview`, because an encoding could still change under the same name, and then we'd return wrong results without noticing. The error says so.

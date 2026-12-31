@@ -28,6 +28,8 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 - **If `heavy.sh` stops a group for lack of memory,** it prints no result, and a pipe such as `| tail` hides the exit code. So use `set -o pipefail`, or check that each group has its `test result`. `by_hand`, `joins::` and `recursion::` together are too much for one job, but fit as three at the same time.
 - **Random tests** get other numbers with `RANDOM_SEED=7`. `scripts/heavy.sh scripts/random_tests.py 45` runs all of them with new ones for 45 minutes, a few at a time, and prints how to repeat each failure. With `ALONE=1`, more of them run at once.
 - **To look at one random query with subqueries,** run `subqueries::try_queries` with `--ignored --nocapture`. `SUBQUERY_SEED` is the seed that's printed next to the query, and `SUBQUERY_SQL` has one or more queries, one per line. `SUBQUERY_WAY` is the number of the way to run it, where 0 is the usual one. If a test crashes or never ends, `SUBQUERY_PRINT=1` prints each query before it runs.
+- **Vortex files for the tests** are written by `scripts/vortex_files.py <folder for packages>`, with three versions of the official library. It needs `uv`, and compiling a small Rust program takes a few minutes the first time.
+- **After changes to how Vortex files are read,** `BROKEN_ALL=1 scripts/heavy.sh cargo test --workspace --release --test broken -- every_number` changes each number of all of these files to up to 19 others, which takes 9 minutes. Usually, it's only one in 23 of these changes.
 - **New instructions** take one entry in `crates/backend/src/inst.rs`. The tests cover them automatically.
 
 ## Measuring

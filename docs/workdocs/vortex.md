@@ -1,6 +1,6 @@
 # Reading Vortex files
 
-The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md), so nothing can be built before that. What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md). The test programs, with a small reader and the kernels, are in `local/experiments/vortex/`.
+The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md) before a query can use it. Until then, `crates/vortex` has functions of its own. **Steps 1 and 2 are [built](#what-steps-1-and-2-showed).** What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md). The test programs, with a small reader and the kernels, are in `local/experiments/vortex/`.
 
 **Goal:** `FROM 'orders.vortex'` works like a Parquet file, also with many files, folders and S3. It's faster than the library that everybody else uses, and a broken file never makes us use memory that isn't ours.
 
@@ -93,7 +93,7 @@ In this order, and each one only for the rows that are left:
 |---|---|
 | Integers with and without a sign, `f32`, `f64`, `bool`, `utf8` | The same |
 | `f16` | `FLOAT` |
-| `binary` | `BLOB`, once we have it |
+| `binary` | `BLOB`, once we have it. Until then, it's text, in `DType::ty` in `crates/vortex/src/types.rs` |
 | `decimal` with up to 38 digits | A decimal |
 | `vortex.date` in days or milliseconds | `DATE` |
 | `vortex.time`, `vortex.timestamp` | `TIME`, `TIMESTAMP`, or with nanoseconds `TIME_NS` and `TIMESTAMP_NS`. With a time zone, `TIMESTAMPTZ` |
@@ -107,7 +107,7 @@ In this order, and each one only for the rows that are left:
 
 | | What could go wrong | Check |
 |---|---|---|
-| Structure | Places outside of the file, the wrong number of children, trees that are endless or use the same node many times | Once: every place, 64 levels, and at most as many nodes as the footer has bytes |
+| Structure | Places outside of the file, the wrong number of children, trees that are endless or use the same node many times | Once: every place, 64 levels, and at most about as many nodes as there are bytes for |
 | Packed numbers | A buffer that's too short, more bits than the type has | Once: its size has to fit exactly |
 | Patches | A position outside of the batch | A comparison for each patch |
 | Codes of a dictionary | An entry that doesn't exist | None if the dictionary is filled up to all codes that the bits allow. Otherwise, the largest code of a batch |
@@ -163,6 +163,26 @@ column `payload` of events.vortex is stored as `vortex.pco`, which can't be read
 
 After step 1, everything works, but slowly. **The goal for step 7:** faster than both others in every query that reads much, and never slower than ours over Parquet with the same data, also with version 2.
 
+## What steps 1 and 2 showed
+
+**Built:** `crates/vortex` reads every encoding of the frozen editions, apart from those that are left out, with simple decoders. `src/lib.rs` says which file does what. It has no unsafe code, and depends on nothing but `extension`.
+
+- **Writers share equal parts of a tree.** A file without rows has 62 layouts in 288 bytes, because the same one is used again and again. So the limit for the number of nodes can't be strict. For layouts, it's an eighth of the bytes, plus four for each type. For arrays, it's a quarter of them. Both have a few more for tiny files.
+- **Limits of texts have two forms.** The smallest text is stored as it is. The largest one is a struct with a second field, because there may be no limit once it's cut off.
+- **Older files have more statistics,** such as sums, and their types depend on the column. We only decode those that we use.
+- **`decimal` can be stored with any width** in older files, and only with one in newer ones.
+- **The parts that a query reads can't be larger than the file.** Otherwise, a small file could name the same bytes many times, and need any amount of memory.
+- **Overflows are errors in this crate,** also in release mode. That's a setting in `Cargo.toml` for this crate alone. Kernels aren't affected by it.
+
+**The test files** have 0.98 MB together, and are written by `scripts/vortex_files.py`. They come from versions 0.36, 0.54 and 0.99, and from DuckDB. The official writer never uses some of the encodings on its own, so `scripts/vortex_encodings` writes these with the library. All values are the same as in Parquet files with what the official library reads from them. Only `f16` and a column that's nothing but null are tested on their own, because we can't read these from Parquet. One test checks that each encoding is in one of the files.
+
+**Broken files** are tested as for Parquet, in `tests/broken/`: with memory around all larger buffers that can't be accessed, and twice, with different bytes in new memory.
+
+- **Every number** that says something about a file was changed to up to 19 others: in the schema, the layouts, the statistics, the footer, and the descriptions of arrays with their settings. That's 441,550 files. Usually, the test takes one in 23 of these changes, which misses some mistakes, so `BROKEN_ALL=1` should run after larger changes.
+- **It found one bad mistake:** a text in a column of lists was passed on as it was, so generated code would have trusted its bytes as counts and places. The same went for decimals with more than 18 digits. Only the test that looks at everything in a list noticed it.
+- **60,000 files with random changes** and 25 that are made by hand are fine as well. Some of these say that they have 2^47 rows, or runs in runs in runs.
+- **A wrong file is an error, and never a panic** that gets out of the crate.
+
 ## Choices
 
-They're in the [choices to review](choices-to-review.md#reading-vortex-files), under "Reading Vortex files". Nothing of it is built yet.
+They're in the [choices to review](choices-to-review.md#reading-vortex-files), under "Reading Vortex files".

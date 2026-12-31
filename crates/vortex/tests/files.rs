@@ -1,0 +1,232 @@
+//! Reads files from others: from three versions of the official library, and from DuckDB's extension. Each has a Parquet file with the values that the official library reads from it, so our two
+//! readers have to return the same.
+
+#[allow(dead_code)]
+mod common;
+
+use common::{InMemory, Limited, block_on, file, files, folder, printed};
+use extension::{Column, Type, Zone, float_order};
+use runtime::{Engine, Options, Value};
+use std::{collections::BTreeSet, sync::atomic::Ordering::Relaxed};
+use vortex::{LimitValue, VortexFile};
+
+/// The columns that nothing else can read, because Parquet doesn't have their types.
+const WITHOUT_PARQUET: [&str; 2] = ["float16", "nothing"];
+
+/// How to get each of the [columns](Type::stored_types) that a value has, in SQL.
+fn parts(sql: String, ty: Type) -> Vec<String> {
+    // Each function needs a name of its own.
+    let each = |sql: &str, of: Type| {
+        let name = format!("x{}", sql.len());
+        parts(name.clone(), of).into_iter().map(|part| format!("list_transform({sql}, lambda {name}: {part})")).collect::<Vec<_>>()
+    };
+    match ty {
+        Type::Struct(of) => {
+            let fields = of.fields.iter().flat_map(|(name, ty)| parts(format!("{sql}.\"{name}\""), *ty));
+            [format!("CASE WHEN {sql} IS NULL THEN NULL ELSE true END")].into_iter().chain(fields).collect()
+        }
+        Type::List(of) if matches!(of, Type::Struct(_) | Type::Map(_) | Type::List(_)) && of.is_composite() => each(&sql, *of),
+        Type::Map((key, value)) => [parts(format!("map_keys({sql})"), Type::list(*key)), parts(format!("map_values({sql})"), Type::list(*value))].concat(),
+        _ => vec![sql],
+    }
+}
+
+/// The columns of a file with their types and how to get them in SQL. A decimal that doesn't fit into 64 bits is a large one.
+fn columns(file: &VortexFile) -> Vec<(String, String, Type)> {
+    let schema = file.schema();
+    let mut stored = schema.facts.columns.iter();
+    let mut columns = vec![];
+    for (number, name) in schema.names.iter().enumerate() {
+        let ty = schema.composite.get(&number).copied();
+        let sql = if let Some(ty) = ty { parts(format!("\"{name}\""), ty) } else { vec![format!("\"{name}\"")] };
+        for (sql, Column { ty, .. }) in sql.into_iter().zip(&mut stored) {
+            let ty = if let Type::Decimal { digits: digits @ 19.., scale } = *ty { Type::LargeDecimal { digits, scale } } else { *ty };
+            columns.push((name.clone(), sql, ty));
+        }
+    }
+    assert!(stored.next().is_none());
+    columns
+}
+
+/// All values of a column as text.
+fn read(file: &VortexFile, column: usize, ty: Type) -> Vec<String> {
+    let memory = Limited::new(100 << 20);
+    let fetched = block_on(file.read(&[column], 0..file.rows())).unwrap();
+    let mut batches = file.batches(&[(column, ty)], 0..file.rows(), &fetched, &memory);
+    let mut values = vec![];
+    while let Some(mut batch) = batches.next() {
+        let count = batch.rows().len();
+        let all = batch.all(0).unwrap();
+        values.extend((0..count).map(|row| printed(all, row, ty)));
+    }
+    drop(batches);
+    assert_eq!(memory.used.load(Relaxed), 0, "all of it is given back");
+    values
+}
+
+#[test]
+fn values_are_the_same_as_in_parquet() {
+    let mut problems = vec![];
+    for name in files() {
+        let file = InMemory::open(file(&name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(file.schema().unsupported, [], "{name}");
+        let mut engine = Engine::new(Options { time_zone: Zone::utc(), ..Default::default() });
+        let table = engine.open(&[folder().join(format!("{}.parquet", name.split('.').next().unwrap()))]).unwrap();
+        engine.add("t", table);
+        for (number, (column, sql, ty)) in columns(&file).into_iter().enumerate() {
+            let values = read(&file, number, ty);
+            assert_eq!(values.len(), file.rows(), "{name}, {sql}");
+            if WITHOUT_PARQUET.contains(&&column[..]) {
+                continue;
+            }
+            let expected = engine.query(&format!("SELECT {sql} FROM t")).unwrap_or_else(|error| panic!("{name}, {sql}: {error}"));
+            let expected: Vec<String> = expected.rows.iter().map(|mut row| row.next().unwrap().map_or("NULL".into(), |value| value.to_string())).collect();
+            assert_eq!(values.len(), expected.len(), "{name}, {sql}");
+            if let Some(row) = (0..values.len()).find(|row| values[*row] != expected[*row]) {
+                problems.push(format!("{name}, {sql} ({ty}), row {row}: {:.200} instead of {:.200}", values[row], expected[row]));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+#[test]
+fn types_that_parquet_does_not_have() {
+    let file = InMemory::open(file("others")).unwrap();
+    let schema = file.schema();
+    assert_eq!(schema.names, ["uuid", "float16", "nothing"]);
+    assert_eq!(schema.facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), [Type::Text, Type::Float32, Type::Int32]);
+    let values = read(&file, 1, Type::Float32);
+    // They are eighths up to 125, or null.
+    assert!(values.iter().all(|value| value == "NULL" || value.parse::<f32>().is_ok_and(|value| value * 8.0 == (value * 8.0).round() && (0.0..125.0).contains(&value))), "{values:?}");
+    assert!(values.iter().filter(|value| *value == "NULL").count() > 3 && values.iter().collect::<BTreeSet<_>>().len() > 50);
+    assert!(read(&file, 2, Type::Int32).iter().all(|value| value == "NULL"));
+}
+
+/// Everything that we can read is in one of these files.
+#[test]
+fn all_encodings() {
+    let mut found = BTreeSet::new();
+    for name in files() {
+        let file = InMemory::open(file(&name)).unwrap();
+        let columns: Vec<usize> = (0..file.schema().facts.columns.len()).collect();
+        let fetched = block_on(file.read(&columns, 0..file.rows())).unwrap();
+        found.extend(file.encodings(&fetched).unwrap().into_iter().map(str::to_string));
+    }
+    let expected = [
+        "fastlanes.bitpacked", "fastlanes.for", "fastlanes.rle", "vortex.alp", "vortex.alprd", "vortex.bool", "vortex.bytebool", "vortex.chunked", "vortex.constant", "vortex.datetimeparts",
+        "vortex.decimal", "vortex.decimal_byte_parts", "vortex.dict", "vortex.ext", "vortex.fixed_size_list", "vortex.fsst", "vortex.list", "vortex.listview", "vortex.map", "vortex.masked", "vortex.null",
+        "vortex.onpair", "vortex.primitive", "vortex.runend", "vortex.sequence", "vortex.sparse", "vortex.struct", "vortex.varbin", "vortex.varbinview", "vortex.zigzag",
+    ];
+    assert_eq!(found, expected.map(String::from).into());
+}
+
+/// Some rows are the same as in all of them, also from the middle of a file.
+#[test]
+fn some_rows() {
+    let mut state = 1;
+    for name in ["encodings", "numbers", "texts", "nested", "many_rows", "small_texts.0_36"] {
+        let file = InMemory::open(file(name)).unwrap();
+        for (number, (_, sql, ty)) in columns(&file).into_iter().enumerate() {
+            let all = read(&file, number, ty);
+            let memory = Limited::new(100 << 20);
+            let start = random::next(&mut state) as usize % file.rows();
+            let rows = start..file.rows().min(start + 3000);
+            let fetched = block_on(file.read(&[number], rows.clone())).unwrap();
+            let mut batches = file.batches(&[(number, ty)], rows, &fetched, &memory);
+            while let Some(mut batch) = batches.next() {
+                let first = batch.rows().start;
+                let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % 7 == 0).collect();
+                let values = batch.some(0, &some).unwrap();
+                for (i, row) in some.iter().enumerate() {
+                    assert_eq!(printed(values, i, ty), all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
+                }
+            }
+        }
+    }
+}
+
+/// What the files say about their columns has to be true for these. Otherwise, rows would be missing.
+#[test]
+fn statistics_are_right() {
+    let (mut limits, mut zones_with_limits) = (0, 0);
+    for name in files() {
+        let file = InMemory::open(file(&name)).unwrap();
+        for (number, (_, sql, ty)) in columns(&file).into_iter().enumerate() {
+            let memory = Limited::new(100 << 20);
+            let fetched = block_on(file.read(&[number], 0..file.rows())).unwrap();
+            // The numbers and texts of all rows.
+            let (mut numbers, mut texts, mut nulls) = (vec![], vec![], vec![]);
+            let mut batches = file.batches(&[(number, ty)], 0..file.rows(), &fetched, &memory);
+            while let Some(mut batch) = batches.next() {
+                let count = batch.rows().len();
+                let all = batch.all(0).unwrap();
+                for row in 0..count {
+                    let is_null = printed(all, row, ty) == "NULL" && !all.valid.is_null() && unsafe { *all.valid.add(row / 8) } >> (row % 8) & 1 == 0;
+                    nulls.push(is_null);
+                    unsafe {
+                        match ty.stored() {
+                            extension::ColumnType::Int32 => numbers.push(all.values.cast::<i32>().add(row).read_unaligned() as i64),
+                            extension::ColumnType::Int64 => numbers.push(all.values.cast::<i64>().add(row).read_unaligned()),
+                            extension::ColumnType::Text => {
+                                let text = all.values.cast::<extension::Bytes>().add(row).read_unaligned();
+                                if let Value::LargeDecimal(number, _) = Value::of_bytes(text.bytes(), ty) {
+                                    numbers.push(number.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+                                }
+                                texts.push(text.bytes().to_vec());
+                            }
+                        }
+                    }
+                }
+            }
+            let ordered = |row: usize| if ty.is_float() { float_order(numbers[row], ty.stored()) } else { numbers[row] };
+            let bounds = file.schema().facts.columns[number].bounds;
+            for row in (0..file.rows()).filter(|row| !nulls[*row]) {
+                assert!(ty.is_text() || (bounds.min..=bounds.max).contains(&ordered(row)), "{name}, {sql}: {bounds:?}, row {row} has {}", ordered(row));
+            }
+            assert!(bounds.nullable || !nulls.contains(&true), "{name}, {sql}");
+            let check = |known: &vortex::Statistics, rows: std::ops::Range<usize>, what: &str| {
+                let place = format!("{name}, {sql}, {what}: {known:?}");
+                assert!(known.nulls.is_none_or(|count| count == nulls[rows.clone()].iter().filter(|null| **null).count()), "{place}");
+                let is_nan = |row: usize| ty.is_float() && ordered(row) > ty.stored().infinity();
+                let present: Vec<usize> = rows.filter(|row| !nulls[*row] && !is_nan(*row)).collect();
+                for (limit, is_smallest) in [(&known.smallest, true), (&known.largest, false)] {
+                    let Some(limit) = limit else { continue };
+                    let is_exact = match &limit.value {
+                        LimitValue::Number(limit) => {
+                            assert!(present.iter().all(|row| if is_smallest { ordered(*row) >= *limit } else { ordered(*row) <= *limit }), "{place}");
+                            present.iter().any(|row| ordered(*row) == *limit)
+                        }
+                        LimitValue::Text(limit) => {
+                            assert!(present.iter().all(|row| if is_smallest { texts[*row] >= *limit } else { texts[*row] <= *limit }), "{place}");
+                            present.iter().any(|row| texts[*row] == *limit)
+                        }
+                    };
+                    assert!(is_exact || !limit.is_exact, "{place}");
+                }
+                known.smallest.is_some() as usize
+            };
+            limits += check(file.statistics(number), 0..file.rows(), "all");
+            for (zone, known) in block_on(file.zones(number, &memory)).unwrap_or_else(|error| panic!("{name}: {error}")).iter().enumerate() {
+                let rows = file.rows_of_zone(number).unwrap();
+                zones_with_limits += check(known, zone * rows..file.rows().min((zone + 1) * rows), &format!("zone {zone}"));
+            }
+        }
+    }
+    // Otherwise, this would test nothing.
+    assert!(limits > 200 && zones_with_limits > 200, "{limits} and {zones_with_limits}");
+}
+
+/// What only a query over one of these columns would notice.
+#[test]
+fn many_zones() {
+    let file = InMemory::open(file("many_rows")).unwrap();
+    let zone = file.schema().names.iter().position(|name| name == "zone").unwrap();
+    assert_eq!((file.rows(), file.rows_of_zone(zone)), (17_000, Some(8192)));
+    let zones = block_on(file.zones(zone, &Limited::new(1 << 20))).unwrap();
+    let limits: Vec<_> = zones.iter().map(|zone| (zone.smallest.clone().unwrap().value, zone.largest.clone().unwrap().value)).collect();
+    assert_eq!(limits, [0, 1, 2].map(|zone| (LimitValue::Number(zone), LimitValue::Number(zone))));
+    // A few rows need less than the whole file.
+    let bytes = |rows: std::ops::Range<usize>| file.needed(&[0, 1, 2, 3], rows).iter().map(|place| place.end - place.start).sum::<u64>();
+    assert!(bytes(0..1) <= bytes(0..17_000) && bytes(0..17_000) < file.size());
+}

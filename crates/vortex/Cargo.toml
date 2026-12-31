@@ -1,0 +1,12 @@
+[package]
+name = "vortex"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+extension = { path = "../extension" }
+
+[dev-dependencies]
+libc = "0.2.192"
+random = { path = "../random" }
+runtime = { path = "../runtime" }

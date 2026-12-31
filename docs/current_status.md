@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the interface of extensions, at the step where [formats become a `Table`](workdocs/extensions.md#steps) (step 14), and the structure of [Vortex](workdocs/vortex.md) files. Next to it: [joins on disk](workdocs/spilling.md), and what a new process does [before its query runs](research/20261230-where-the-time-goes.md). [PostgreSQL](workdocs/postgresql.md) goes on once the interface has tables.
+**Running now:** the interface of extensions, at the step where [formats become a `Table`](workdocs/extensions.md#steps) (step 14), and kernels for numbers in [Vortex](workdocs/vortex.md) files. Next to it: [joins on disk](workdocs/spilling.md), and what a new process does [before its query runs](research/20261230-where-the-time-goes.md). [PostgreSQL](workdocs/postgresql.md) goes on once the interface has tables.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -105,7 +105,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     2. **Everything has its new name:** `Text` is `Bytes`, because that becomes a part of the interface, and the program is `asmsql` everywhere in the code, the scripts and the docs.
     3. **Move Parquet, CSV and JSON behind the interface,** in the steps that are in the [design](workdocs/extensions.md#steps). The first one is done: the crate `extension` has the types, conditions, files, counted memory and kernels that everybody needs. Opening files is next. (Kuba agreed on 2026-12-30 how dictionaries should work. Grouping and joining by their codes waits until the extensions are done.)
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
-    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts.
+    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. The first two [steps](workdocs/vortex.md#steps) are done: `crates/vortex` reads all encodings with simple decoders, and is safe with broken files. No query can use it before the interface is there.
 
 15. **An interactive mode,** as in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
     - **Everything lasts for the session:** views, temporary tables, attached databases and their connections, generated code, and the footers of files, as long as these haven't changed. So macros and `SHOW TABLES` make sense then.
@@ -143,6 +143,10 @@ crates/compiler/       SQL → functions for the backend
   src/sort/              kernels for sorting
   src/*.rs               kernels for Parquet's encodings, Snappy, zstd, joins and windows
   tests/                 random pipelines and kernels, compared with simple versions
+
+crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
+crates/postgres/       the protocol of PostgreSQL. No query uses it yet
+crates/vortex/         Vortex files, the same
 
 crates/runtime/        everything around generated code: files, threads, memory
   src/lib.rs             `Engine`: tables, options, and running a query

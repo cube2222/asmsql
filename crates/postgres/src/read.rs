@@ -77,8 +77,7 @@ impl PartReader {
         let place = self.plan.columns[column].place;
         let is_text = self.plan.columns[column].reading.ty.stored_types()[0].is_text();
         (!self.reader.is_null(place, row)).then(|| match (&self.converted[place], is_text) {
-            (Some(converted), true) => Value::Bytes(converted.bytes(row)),
-            (Some(converted), false) => Value::Number(converted.number(row)),
+            (Some(converted), _) => Value::Bytes(converted.bytes(row)),
             (None, true) => Value::Bytes(self.reader.bytes(place, row)),
             (None, false) => Value::Number(self.reader.number(place, row)),
         })

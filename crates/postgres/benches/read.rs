@@ -37,9 +37,10 @@ fn field(name: &str) -> Field {
         "date" => Kind::Date,
         "timestamp" => Kind::Timestamp,
         "text" => Kind::Bytes,
+        "uuid" => Kind::Uuid,
         _ => {
             let (digits, scale) = name.strip_prefix("decimal(").and_then(|rest| rest.strip_suffix(')')?.split_once('.')).unwrap_or_else(|| panic!("`{name}` isn't known. A decimal is `decimal(15.2)`"));
-            Kind::Decimal { digits: digits.parse().unwrap(), scale: scale.parse().unwrap() }
+            Kind::Decimal { digits: digits.parse().unwrap(), scale: scale.parse().unwrap(), is_large: false }
         }
     };
     Field { kind, nullable }

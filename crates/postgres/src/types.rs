@@ -36,10 +36,6 @@ pub enum Sent {
 pub enum Conversion {
     /// The time in microseconds, the days and the months.
     Interval,
-    /// A `numeric` with more digits than a [`Kind::Decimal`] can have. If it isn't large, it still has to fit in 64 bits.
-    Decimal { digits: u8, scale: u8, is_large: bool },
-    /// 16 bytes, which become 36 characters.
-    Uuid,
     /// An array with values of this type.
     List(Box<Reading>),
 }
@@ -78,7 +74,7 @@ fn reading(ty: &RemoteType, zone: Zone) -> Result<Reading, String> {
         1184 => value(Type::TimestampTz(zone), Kind::Timestamp),
         1186 => Ok(Reading { ty: Type::Interval(IntervalKind::Parts), cast: "", from, sent: Sent::Other(Conversion::Interval) }),
         1700 => decimal(ty),
-        2950 => Ok(Reading { ty: Type::Text, cast: "", from, sent: Sent::Other(Conversion::Uuid) }),
+        2950 => value(Type::Text, Kind::Uuid),
         // `name`, `text` and `varchar`.
         19 | 25 | 1043 => value(Type::Text, Kind::Bytes),
         114 => value(Type::Json, Kind::Bytes),
@@ -104,13 +100,13 @@ fn decimal(ty: &RemoteType) -> Result<Reading, String> {
     }
     // With more digits, a value that's too large is an error while reading.
     let [digits, scale] = [digits.min(DIGITS) as u8, scale as u8];
-    let sent = if digits <= 18 { Sent::Value(Kind::Decimal { digits, scale }) } else { Sent::Other(Conversion::Decimal { digits, scale, is_large: false }) };
+    let sent = Sent::Value(Kind::Decimal { digits, scale, is_large: false });
     Ok(Reading { ty: Type::Decimal { digits, scale }, cast: "", from: (ty.number, ty.modifier), sent })
 }
 
 fn list(ty: &RemoteType, of: &RemoteType, zone: Zone) -> Result<Reading, String> {
     let of = reading(of, zone)?;
-    if matches!(of.sent, Sent::Other(Conversion::Decimal { .. })) {
+    if of.ty.can_be_large() {
         return Err("is a list of decimals with more than 18 digits, which isn't supported".into());
     }
     let (cast, from) = match of.cast {
@@ -130,9 +126,9 @@ impl Reading {
         reading(&column.ty, zone)
     }
 
-    /// The same, but as a [`Type::LargeDecimal`]. The planner decides that late.
+    /// The same, but as a [`Type::LargeDecimal`]. The planner decides that late. Otherwise, a number that doesn't fit in 64 bits is an error.
     pub fn into_large(mut self) -> Reading {
-        if let (Type::Decimal { digits, scale }, Sent::Other(Conversion::Decimal { is_large, .. })) = (self.ty, &mut self.sent) {
+        if let (Type::Decimal { digits, scale }, Sent::Value(Kind::Decimal { is_large, .. })) = (self.ty, &mut self.sent) {
             (self.ty, *is_large) = (Type::LargeDecimal { digits, scale }, true);
         }
         self

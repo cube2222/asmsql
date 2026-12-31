@@ -35,14 +35,17 @@ pub enum Kind {
     Timestamp,
     /// Microseconds since midnight.
     Time,
-    /// Up to 18 digits, of which `scale` come after the point. The server sends four digits at a time, and leaves out zeros at both ends:
+    /// Up to 38 digits, of which `scale` come after the point. The server sends four digits at a time, and leaves out zeros at both ends:
     ///
     /// ```text
     /// how many groups   the place of the first one: 0 is right before the point   0x4000 if it's negative   digits after the point   the groups
     /// ```
     ///
-    /// Each of these has 2 bytes. With up to nine digits, the number is written with 4 bytes, and otherwise with 8.
-    Decimal { digits: u8, scale: u8 },
+    /// Each of these has 2 bytes. With up to nine digits, the number is written with 4 bytes, and otherwise with 8, where larger ones are an error. With `is_large`, it's written as a
+    /// [`Type::LargeDecimal`](extension::Type::LargeDecimal).
+    Decimal { digits: u8, scale: u8, is_large: bool },
+    /// 16 bytes, which become a text with 36 characters.
+    Uuid,
     /// Any number of bytes, which stay where they are.
     Bytes,
 }
@@ -51,9 +54,9 @@ impl Kind {
     /// How many bytes a value has in its column.
     pub fn width(self) -> usize {
         match self {
+            Kind::Bytes | Kind::Uuid | Kind::Decimal { is_large: true, .. } => 16,
             Kind::Number { bytes: 2 | 4 } | Kind::Boolean | Kind::Date | Kind::Decimal { digits: ..=9, .. } => 4,
             Kind::Number { .. } | Kind::Timestamp | Kind::Time | Kind::Decimal { .. } => 8,
-            Kind::Bytes => 16,
         }
     }
 
@@ -64,10 +67,15 @@ impl Kind {
             Kind::Boolean => Some(1),
             Kind::Date => Some(4),
             Kind::Timestamp | Kind::Time => Some(8),
+            Kind::Uuid => Some(16),
             Kind::Decimal { .. } | Kind::Bytes => None,
         }
     }
 }
+
+/// The number of characters of a UUID, and how far the texts of two rows are apart. They come right after the values of the column.
+pub const UUID_TEXT: usize = 36;
+pub const UUID_ROOM: usize = 40;
 
 /// From 1970 to 2000, in days and in microseconds.
 pub const DAYS: i64 = 10_957;

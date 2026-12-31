@@ -42,14 +42,22 @@ impl fmt::Display for Wrong {
 impl Reader {
     /// Replaces everything that's [unusual](Reader::unusual) in the batch. Otherwise, returns the column with a value that can't be read.
     pub fn finish(&mut self) -> Result<(), (usize, Wrong)> {
+        let mut long = vec![];
         for place in 0..self.unusual().len() {
             let unusual = self.unusual()[place];
             let kind = self.shape().fields[unusual.column].kind;
             // The kernel has checked that they are there.
             let bytes = &self.rest(unusual.start)[..self.size(unusual.start)];
+            if let Kind::Decimal { digits, scale, is_large: true } = kind {
+                let number = decimal(bytes, scale).and_then(|number| with_digits(number, digits)).map_err(|wrong| (unusual.column, wrong))?;
+                long.push((unusual.column, unusual.row, large(number)));
+                continue;
+            }
             let value = number(kind, bytes).map_err(|wrong| (unusual.column, wrong))?;
             self.set_number(unusual.column, unusual.row, value);
         }
+        self.set_bytes(&long);
+        self.clear_unusual();
         Ok(())
     }
 
@@ -73,17 +81,28 @@ pub fn number(kind: Kind, bytes: &[u8]) -> Result<i64, Wrong> {
             i64::MIN => Ok(-i64::MAX),
             time => time.checked_add(MICROSECONDS).ok_or(Wrong::TooLate),
         },
-        Kind::Decimal { digits, scale } => {
-            let value = decimal(bytes, scale)?;
-            if value.unsigned_abs() >= 10u128.pow(digits as u32) { Err(Wrong::TooManyDigits) } else { Ok(value as i64) }
-        }
+        Kind::Decimal { digits, scale, .. } => i64::try_from(with_digits(decimal(bytes, scale)?, digits)?).map_err(|_| Wrong::TooManyDigits),
         Kind::Time => whole().and_then(|time| if (0..=calendar::DAY).contains(&time) { Ok(time) } else { Err(Wrong::Broken) }),
         Kind::Boolean => if let [byte] = bytes { Ok((*byte != 0) as i64) } else { Err(Wrong::Broken) },
         Kind::Number { bytes: 2 } => bytes.try_into().map(|bytes| i16::from_be_bytes(bytes) as i64).map_err(|_| Wrong::Broken),
         Kind::Number { bytes: 4 } => bytes.try_into().map(|bytes| i32::from_be_bytes(bytes) as i64).map_err(|_| Wrong::Broken),
         Kind::Number { .. } => whole(),
-        Kind::Bytes => unreachable!("it's no number"),
+        Kind::Uuid | Kind::Bytes => unreachable!("it's no number"),
     }
+}
+
+/// Checks that a number doesn't have more digits.
+fn with_digits(number: i128, digits: u8) -> Result<i128, Wrong> {
+    if number.unsigned_abs() >= 10u128.pow(digits as u32) { Err(Wrong::TooManyDigits) } else { Ok(number) }
+}
+
+/// As [`Type::LargeDecimal`](extension::Type::LargeDecimal) says.
+fn large(number: i128) -> Vec<u8> {
+    let short = &(number ^ 1 << 95).to_be_bytes()[4..];
+    if (-1i128 << 95..1 << 95).contains(&number) && !matches!(short[0], 0 | 255) {
+        return short.to_vec();
+    }
+    [&[if number < 0 { 0 } else { 255 }][..], &(number ^ 1 << 127).to_be_bytes()].concat()
 }
 
 /// The number without its point, which has `scale` digits after it.

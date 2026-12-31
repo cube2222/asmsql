@@ -2,9 +2,9 @@
 
 #![allow(unsafe_code)]
 
-use super::{Kind, Shape, generate::generate};
+use super::{Kind, Shape, UUID_ROOM, generate::generate};
 use crate::{Rows, rows::SLACK};
-use extension::{BATCH, Bytes, ColumnBatch, SharedKernels};
+use extension::{BATCH, Bytes, ColumnBatch, SharedKernels, TEXT_SLACK};
 
 type Function = unsafe extern "C" fn(row: *const u8, last: *const u8, count: usize, columns: *const [*mut u8; 2], notes: *mut u64, results: *mut Results) -> usize;
 
@@ -29,6 +29,8 @@ pub struct Reader {
     /// Room for a note about every value that could need one.
     notes: Vec<u64>,
     unusual: Vec<Unusual>,
+    /// The bytes of unusual values that need an address.
+    long: Vec<u8>,
 }
 
 struct Column {
@@ -62,11 +64,13 @@ impl Reader {
     pub fn new(shape: Shape) -> Reader {
         // The type is the one that all of them are generated for.
         let function = unsafe { KERNELS.get(shape.clone(), generate) };
-        let column = |kind: Kind, nullable: bool| Column { values: vec![0; BATCH * kind.width() / 8], valid: vec![0; if nullable { BATCH / 64 } else { 0 }] };
+        // The texts of UUIDs come after the values.
+        let texts = |kind: Kind| if kind == Kind::Uuid { BATCH * UUID_ROOM + TEXT_SLACK } else { 0 };
+        let column = |kind: Kind, nullable: bool| Column { values: vec![0; (BATCH * kind.width() + texts(kind)) / 8], valid: vec![0; if nullable { BATCH / 64 } else { 0 }] };
         let columns = shape.fields.iter().map(|field| column(field.kind, field.nullable)).collect();
         // Whole numbers and texts never need a note.
-        let noted = shape.fields.iter().filter(|field| !matches!(field.kind, Kind::Number { .. } | Kind::Boolean | Kind::Bytes)).count();
-        Reader { shape, function, rows: None, at: 0, count: 0, columns, notes: vec![0; noted * BATCH], unusual: vec![] }
+        let noted = shape.fields.iter().filter(|field| !matches!(field.kind, Kind::Number { .. } | Kind::Boolean | Kind::Uuid | Kind::Bytes)).count();
+        Reader { shape, function, rows: None, at: 0, count: 0, columns, notes: vec![0; noted * BATCH], unusual: vec![], long: vec![] }
     }
 
     /// Goes on with other rows. The ones before that are gone, and so are their texts.
@@ -157,11 +161,31 @@ impl Reader {
         }
     }
 
-    /// A value of a column with bytes. It's empty for a null.
+    /// Replaces values of columns that are stored like texts, given their columns, rows, and bytes. All of them have to come at once, because their bytes may move otherwise.
+    pub fn set_bytes(&mut self, values: &[(usize, usize, Vec<u8>)]) {
+        self.long = values.iter().flat_map(|(_, _, bytes)| bytes).copied().chain([0; TEXT_SLACK]).collect();
+        let mut start = 0;
+        for (column, row, bytes) in values {
+            assert!(self.shape.fields[*column].kind.width() == 16 && *row < BATCH, "the column has numbers");
+            let Bytes { first, rest } = Bytes::new(&self.long[start..start + bytes.len()]);
+            self.columns[*column].values[2 * row..2 * row + 2].copy_from_slice(&[first, rest]);
+            start += bytes.len();
+        }
+    }
+
+    /// A value of a column that's stored like a text. It's empty for a null, and also if it's still [unusual](Self::unusual).
     pub fn bytes(&self, column: usize, row: usize) -> &[u8] {
-        assert!(self.shape.fields[column].kind == Kind::Bytes && row < self.count, "the batch has no such text");
+        assert!(self.shape.fields[column].kind.width() == 16 && row < self.count, "the batch has no such text");
+        if self.unusual.iter().any(|unusual| (unusual.column, unusual.row) == (column, row)) {
+            return &[];
+        }
         let texts = self.columns[column].values.as_ptr().cast::<Bytes>();
-        // The kernel has written one for each row of the batch, and checked that all bytes are in the rows, which are still there.
+        // There's one for each row of the batch. The kernel has checked that all bytes are in the rows, or has written them after the values, and others are in `long`. All of these are still there.
         unsafe { (*texts.add(row)).bytes() }
+    }
+
+    /// If all of them were replaced.
+    pub fn clear_unusual(&mut self) {
+        self.unusual.clear();
     }
 }

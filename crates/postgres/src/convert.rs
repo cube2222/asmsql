@@ -1,7 +1,7 @@
-//! Makes values that are stored like texts and aren't sent like that: intervals, lists, large decimals and UUIDs. The kernel has already found their bytes.
+//! Makes intervals and lists out of what the server sends. The kernel has already found their bytes.
 
 use crate::{
-    kernels::{Reader, Wrong, decimal, number},
+    kernels::{Kind, Reader, Wrong, number},
     types::{Conversion, Reading, Sent},
 };
 use extension::{BATCH, Bytes, ColumnBatch, TEXT_SLACK, Type, calendar, float_order, from_float_order};
@@ -12,7 +12,7 @@ const MONTH: i64 = 30 * calendar::DAY;
 /// The values of a column for a batch.
 pub struct Converted {
     conversion: Conversion,
-    /// One or two numbers for each row.
+    /// Two numbers for each row, as they belong into a [`Bytes`].
     values: Vec<u64>,
     /// The bytes of all of them, and where each one ends.
     bytes: Vec<u8>,
@@ -24,25 +24,13 @@ impl Converted {
         Converted { conversion, values: vec![0; 2 * BATCH], bytes: vec![], ends: vec![] }
     }
 
-    fn has_numbers(&self) -> bool {
-        matches!(self.conversion, Conversion::Decimal { is_large: false, .. })
-    }
-
     /// Makes the values of a batch.
     pub fn convert(&mut self, reader: &Reader, column: usize) -> Result<(), Wrong> {
         self.bytes.clear();
         self.ends.clear();
         for row in 0..reader.count() {
-            let is_null = reader.is_null(column, row);
-            let bytes = reader.bytes(column, row);
-            if self.has_numbers() {
-                let Conversion::Decimal { digits, scale, .. } = self.conversion else { unreachable!("nothing else has numbers") };
-                let value = if is_null { 0 } else { of_digits(decimal(bytes, scale)?, digits)? };
-                self.values[row] = i64::try_from(value).map_err(|_| Wrong::TooManyDigits)? as u64;
-                continue;
-            }
-            if !is_null {
-                write(&self.conversion, bytes, &mut self.bytes)?;
+            if !reader.is_null(column, row) {
+                write(&self.conversion, reader.bytes(column, row), &mut self.bytes)?;
             }
             self.ends.push(self.bytes.len());
         }
@@ -64,33 +52,14 @@ impl Converted {
     }
 
     /// For looking at them outside of generated code.
-    pub fn number(&self, row: usize) -> i64 {
-        assert!(self.has_numbers(), "it has bytes");
-        self.values[row] as i64
-    }
-
     pub fn bytes(&self, row: usize) -> &[u8] {
         &self.bytes[if row == 0 { 0 } else { self.ends[row - 1] }..self.ends[row]]
     }
 }
 
-/// Checks that it doesn't have more digits.
-fn of_digits(value: i128, digits: u8) -> Result<i128, Wrong> {
-    if value.unsigned_abs() >= 10u128.pow(digits as u32) { Err(Wrong::TooManyDigits) } else { Ok(value) }
-}
-
 /// Adds a value to `to`.
 fn write(conversion: &Conversion, bytes: &[u8], to: &mut Vec<u8>) -> Result<(), Wrong> {
     match conversion {
-        Conversion::Uuid => {
-            let bytes: [u8; 16] = bytes.try_into().map_err(|_| Wrong::Broken)?;
-            for (number, byte) in bytes.into_iter().enumerate() {
-                if matches!(number, 4 | 6 | 8 | 10) {
-                    to.push(b'-');
-                }
-                to.extend([byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[digit as usize]));
-            }
-        }
         Conversion::Interval => {
             let bytes: &[u8; 16] = bytes.try_into().map_err(|_| Wrong::Broken)?;
             let [time, days, months] = [&bytes[..8], &bytes[8..12], &bytes[12..]];
@@ -107,17 +76,6 @@ fn write(conversion: &Conversion, bytes: &[u8], to: &mut Vec<u8>) -> Result<(), 
             match (i16::try_from(days), i16::try_from(months)) {
                 (Ok(days), Ok(months)) => to.extend([days, months].map(i16::to_le_bytes).as_flattened()),
                 _ => to.extend([days, months].map(i32::to_le_bytes).as_flattened()),
-            }
-        }
-        Conversion::Decimal { digits, scale, .. } => {
-            let value = of_digits(decimal(bytes, *scale)?, *digits)?;
-            // As `Type::LargeDecimal` says.
-            let short = &(value ^ 1 << 95).to_be_bytes()[4..];
-            if (-1i128 << 95..1 << 95).contains(&value) && !matches!(short[0], 0 | 255) {
-                to.extend(short);
-            } else {
-                to.push(if value < 0 { 0 } else { 255 });
-                to.extend((value ^ 1 << 127).to_be_bytes());
             }
         }
         Conversion::List(of) => list(of, bytes, to)?,
@@ -178,6 +136,7 @@ fn list(of: &Reading, bytes: &[u8], to: &mut Vec<u8>) -> Result<(), Wrong> {
             to.extend(bits);
             for (number, value) in values.into_iter().enumerate() {
                 match (value, sent) {
+                    (Some(value), Sent::Value(Kind::Uuid)) => uuid(value, to)?,
                     (Some(value), Sent::Value(_)) => to.extend(value),
                     (Some(value), Sent::Other(conversion)) => write(conversion, value, to)?,
                     (None, _) => {}
@@ -186,6 +145,18 @@ fn list(of: &Reading, bytes: &[u8], to: &mut Vec<u8>) -> Result<(), Wrong> {
                 to[ends + 4 * number..][..4].copy_from_slice(&end.to_le_bytes());
             }
         }
+    }
+    Ok(())
+}
+
+/// In a list, there are few of them, so this isn't made by the kernel.
+fn uuid(bytes: &[u8], to: &mut Vec<u8>) -> Result<(), Wrong> {
+    let bytes: [u8; 16] = bytes.try_into().map_err(|_| Wrong::Broken)?;
+    for (number, byte) in bytes.into_iter().enumerate() {
+        if matches!(number, 4 | 6 | 8 | 10) {
+            to.push(b'-');
+        }
+        to.extend([byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[digit as usize]));
     }
     Ok(())
 }

@@ -27,14 +27,22 @@ enum Value {
     Text(Vec<u8>),
 }
 
+/// As [`extension::Type::LargeDecimal`] says.
+fn large(number: i128) -> Vec<u8> {
+    const SIGN: i128 = 1 << 95;
+    if (SIGN - (1 << 88)..=SIGN).contains(&number.abs()) || number.abs() > SIGN {
+        // Those close to the limit are a bit different on both sides, and there are none in the tests.
+        return [&[if number < 0 { 0 } else { 255 }][..], &(number as u128 ^ 1 << 127).to_be_bytes()].concat();
+    }
+    (number + SIGN).to_be_bytes()[4..].to_vec()
+}
+
 /// What the server sends for a number that has `scale` digits after its point, in groups of four digits, without zeros at both ends.
 fn decimal(number: i128, scale: u8) -> Vec<u8> {
     let too_few = (4 - scale % 4) % 4;
-    let (mut left, mut groups) = (number.unsigned_abs() * 10u128.pow(too_few as u32), vec![]);
-    while left > 0 {
-        groups.push((left % 10_000) as u16);
-        left /= 10_000;
-    }
+    // With zeros at the end, it can have more than 38 digits.
+    let digits = if number == 0 { String::new() } else { number.unsigned_abs().to_string() + &"0".repeat(too_few as usize) };
+    let mut groups: Vec<u16> = digits.as_bytes().rchunks(4).map(|group| str::from_utf8(group).unwrap().parse().unwrap()).collect();
     let first = if groups.is_empty() { 0 } else { groups.len() as i16 - 1 - ((scale + too_few) / 4) as i16 };
     while groups.first() == Some(&0) {
         groups.remove(0);
@@ -76,7 +84,22 @@ fn value(random: &mut Random, kind: Kind) -> (Value, Vec<u8>) {
             let time = random.one_of(&[time % calendar::DAY, 0, calendar::DAY]);
             (Value::Number(time), time.to_be_bytes().to_vec())
         }
-        Kind::Decimal { digits, scale } => {
+        Kind::Uuid => {
+            let bytes: Vec<u8> = (0..16).map(|_| random.next() as u8).collect();
+            let hex: Vec<String> = [&bytes[..4], &bytes[4..6], &bytes[6..8], &bytes[8..10], &bytes[10..]].map(|part| part.iter().map(|byte| format!("{byte:02x}")).collect()).into();
+            (Value::Text(hex.join("-").into_bytes()), bytes)
+        }
+        Kind::Decimal { digits, scale, is_large: true } => {
+            // Many of them have fewer digits.
+            let number = random.next() as i64 as i128 * random.next() as i64 as i128 % 10i128.pow(1 + random.below(digits as usize) as u32);
+            let number = random.one_of(&[number, number, -number, number / 1_000_000 * 1_000_000, 10i128.pow(digits as u32) - 1, 0]);
+            (Value::Text(large(number)), decimal(number, scale))
+        }
+        Kind::Decimal { digits: digits @ 19.., scale, .. } => {
+            let number = random.one_of(&[any, any / 1_000_000 * 1_000_000, any % 1000]) as i128 % 10i128.pow(digits as u32);
+            (Value::Number(number as i64), decimal(number, scale))
+        }
+        Kind::Decimal { digits, scale, .. } => {
             let limit = 10i64.pow(digits as u32);
             let number = any % limit;
             let shorter = number / 10i64.pow(random.below(digits as usize) as u32);
@@ -94,8 +117,11 @@ fn value(random: &mut Random, kind: Kind) -> (Value, Vec<u8>) {
 fn kind(random: &mut Random) -> Kind {
     let digits = 1 + random.below(18) as u8;
     let scale = random.below(digits as usize + 1) as u8;
-    let decimal = Kind::Decimal { digits, scale };
-    random.one_of(&[Kind::Number { bytes: 2 }, Kind::Number { bytes: 4 }, Kind::Number { bytes: 8 }, Kind::Boolean, Kind::Date, Kind::Timestamp, Kind::Time, decimal, decimal, Kind::Bytes, Kind::Bytes])
+    let decimal = Kind::Decimal { digits, scale, is_large: false };
+    let digits = 19 + random.below(20) as u8;
+    let scale = random.below(digits as usize + 1) as u8;
+    let [wide, large] = [false, true].map(|is_large| Kind::Decimal { digits, scale, is_large });
+    random.one_of(&[wide, large, Kind::Uuid, Kind::Number { bytes: 2 }, Kind::Number { bytes: 4 }, Kind::Number { bytes: 8 }, Kind::Boolean, Kind::Date, Kind::Timestamp, Kind::Time, decimal, decimal, Kind::Bytes, Kind::Bytes])
 }
 
 fn message(values: &[Option<Vec<u8>>]) -> Vec<u8> {
@@ -106,7 +132,7 @@ fn message(values: &[Option<Vec<u8>>]) -> Vec<u8> {
 fn found(reader: &Reader, row: usize) -> Vec<Value> {
     let value = |(column, field): (usize, &Field)| match field.kind {
         _ if reader.is_null(column, row) => Value::Null,
-        Kind::Bytes => Value::Text(reader.bytes(column, row).to_vec()),
+        kind if kind.width() == 16 => Value::Text(reader.bytes(column, row).to_vec()),
         _ => Value::Number(reader.number(column, row)),
     };
     reader.shape().fields.iter().enumerate().map(value).collect()
@@ -237,7 +263,7 @@ fn broken_rows() {
 fn unusual_decimals() {
     let of = |groups: &[u16], first: i16, sign: u16| -> Vec<u8> { [groups.len() as u16, first as u16, sign, 0].into_iter().chain(groups.iter().copied()).flat_map(u16::to_be_bytes).collect() };
     let read = |bytes: Vec<u8>, digits: u8, scale: u8| {
-        let mut reader = Reader::new(Shape { fields: vec![Field { kind: Kind::Decimal { digits, scale }, nullable: false }] });
+        let mut reader = Reader::new(Shape { fields: vec![Field { kind: Kind::Decimal { digits, scale, is_large: false }, nullable: false }] });
         reader.start(Rows::new(&message(&[Some(bytes)])).unwrap());
         assert_eq!(reader.next(), Found::Batch);
         reader.finish().map(|()| reader.number(0, 0)).map_err(|(_, wrong)| wrong)
@@ -260,4 +286,14 @@ fn unusual_decimals() {
     let mut too_long = of(&[1, 2], 0, 0);
     too_long.extend([0, 0]);
     assert_eq!(read(too_long, 15, 2), Err(Wrong::Broken));
+    // With more digits, everything has to be checked, because the type may not say how many come after the point.
+    assert_eq!(read(of(&[1, 2300], 0, 0), 38, 2), Ok(123));
+    assert_eq!(read(of(&[1, 2345], 0, 0), 38, 2), Err(Wrong::TooPrecise));
+    assert_eq!(read(of(&[1, 2350], 0, 0), 38, 2), Err(Wrong::TooPrecise));
+    assert_eq!(read(of(&[1, 2325], 0, 0), 38, 2), Err(Wrong::TooPrecise));
+    assert_eq!(read(of(&[9, 2233, 7203, 6854], 3, 0), 38, 0), Ok(9_223_372_036_854));
+    assert_eq!(read(of(&[922, 3372, 368, 5477], 4, 0), 38, 0), Ok(9_223_372_036_854_770_000));
+    assert_eq!(read(of(&[922, 3372, 368, 5478], 4, 0), 38, 0), Err(Wrong::TooManyDigits));
+    assert_eq!(read(of(&[922, 3372, 368, 5477, 5807], 4, 0), 38, 0), Ok(i64::MAX));
+    assert_eq!(read(of(&[1], 5, 0), 38, 0), Err(Wrong::TooManyDigits));
 }

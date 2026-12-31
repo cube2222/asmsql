@@ -1,9 +1,9 @@
 //! The function that goes through rows.
 
-use super::{DAYS, Field, Kind, MICROSECONDS, Shape};
+use super::{DAYS, Field, Kind, MICROSECONDS, Shape, UUID_ROOM, UUID_TEXT};
 use crate::rows::SLACK;
-use backend::{BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
-use extension::{SHORT_TEXT, calendar};
+use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
+use extension::{BATCH, SHORT_TEXT, calendar};
 
 /// Goes through rows until one is broken, or until there are enough of them. Takes:
 ///
@@ -136,8 +136,8 @@ impl Reader {
         let back = f.label();
         match kind.sent() {
             Some(sent) => {
-                // Up to 12 bytes: the size, and the value.
-                self.need(f, 12);
+                // The size and the value, or a bit more if these are only a few bytes.
+                self.need(f, (4 + sent).max(8));
                 let otherwise = if nullable { self.later(f, number, back, Rare::Null { width: kind.width() }) } else { self.broken };
                 let skipped = if nullable { Skipped::Bytes(sent) } else { Skipped::Nothing };
                 self.fixed(f, number, kind, sent, otherwise, back, skipped, to);
@@ -161,7 +161,7 @@ impl Reader {
                 let left = f.distance(self.end, value);
                 f.branch_x(size, Cond::Gt, left, otherwise);
                 match kind {
-                    Kind::Decimal { digits, scale } => self.decimal(f, number, size, [digits, scale], back, to),
+                    Kind::Decimal { digits, scale, is_large } => self.decimal(f, number, size, [digits, scale], is_large, back, to),
                     _ => self.bytes(f, size, value, to),
                 }
                 let after = f.add_p(value, size);
@@ -209,6 +209,9 @@ impl Reader {
         let size = f.ldur_w(self.from, self.offset);
         let expected = f.constant::<X>((sent as u32).swap_bytes() as u64);
         f.branch_x(size, Cond::Ne, expected, otherwise);
+        if kind == Kind::Uuid {
+            return self.uuid(f, to);
+        }
         let value = f.ldur_x(self.from, self.offset + 4);
         let value = f.rev_x(value);
         let value = match kind {
@@ -230,6 +233,47 @@ impl Reader {
         f.str_x_at(value, to, self.at);
     }
 
+    /// Each half of a byte becomes a character, and there are four hyphens in between.
+    fn uuid(&mut self, f: &mut Builder, to: Var<P>) {
+        const NONE: u8 = 255;
+        let hyphens = |places: &[usize]| {
+            let mut bytes = [0; 16];
+            places.iter().for_each(|place| bytes[*place] = b'-');
+            bytes
+        };
+        let bytes = f.ldur_q(self.from, self.offset + 4).cast::<B16>();
+        let (digits, low) = (f.constant::<B16>(*b"0123456789abcdef"), f.constant::<B16>([15; 16]));
+        let (high, low) = (f.ushr_16b(bytes, 4), f.and::<B16>(bytes, low));
+        let [first, second] = [f.zip1_16b(high, low), f.zip2_16b(high, low)].map(|places| f.tbl_16b(digits, places));
+        // All 32 characters, moved to where they belong: 8, 4, 4, 4 and 12.
+        let places = f.constant::<B16>([0, 1, 2, 3, 4, 5, 6, 7, NONE, 8, 9, 10, 11, NONE, 12, 13]);
+        let start = f.tbl_16b(first, places);
+        let between = f.constant::<B16>(hyphens(&[8, 13]));
+        let start = f.orr::<B16>(start, between);
+        let middle = f.ext_16b(first, second, 14);
+        let places = f.constant::<B16>([0, 1, NONE, 2, 3, 4, 5, NONE, 6, 7, 8, 9, 10, 11, 12, 13]);
+        let middle = f.tbl_16b(middle, places);
+        let between = f.constant::<B16>(hyphens(&[2, 7]));
+        let middle = f.orr::<B16>(middle, between);
+        let last = f.umov_x_high(second.cast());
+        let last = f.lsr_x(last, 32);
+
+        let (texts, room) = (f.constant::<X>((16 * BATCH) as u64), f.constant::<X>(UUID_ROOM as u64));
+        let texts = f.add_p(to, texts);
+        let text = f.madd_p(texts, self.at.fixed(), room);
+        f.stp_q(start, middle, text, 0);
+        f.str_w(last, text, 32);
+        // The size and the first four characters.
+        let first = f.fmov_x_d(start.cast());
+        let first = f.lsl_x(first, 32);
+        let size = f.constant::<X>(UUID_TEXT as u64);
+        let first = f.orr_x(first, size);
+        let nothing = f.constant::<P>(0);
+        let address = f.distance(text, nothing);
+        let place = f.add_p_scaled(to, self.at.fixed(), 4);
+        f.stp_x(first, address, place, 0);
+    }
+
     /// As a [`Bytes`](extension::Bytes).
     fn bytes(&mut self, f: &mut Builder, size: Val<X>, value: Val<P>, to: Var<P>) {
         // The size and the first four bytes, and the eight after them.
@@ -249,7 +293,8 @@ impl Reader {
     }
 
     /// Up to four groups of digits are calculated here. That's enough for everything below a trillion with two digits after the point.
-    fn decimal(&mut self, f: &mut Builder, number: usize, size: Val<X>, [digits, scale]: [u8; 2], back: Label, to: Var<P>) {
+    #[allow(clippy::too_many_arguments)]
+    fn decimal(&mut self, f: &mut Builder, number: usize, size: Val<X>, [digits, scale]: [u8; 2], is_large: bool, back: Label, to: Var<P>) {
         let unusual = self.later(f, number, back, Rare::Unusual(Skipped::Size));
         let (from, offset) = (self.from, self.offset);
         let head = f.ldur_x(from, offset + 4);
@@ -287,14 +332,40 @@ impl Reader {
         let place = f.add_x(place, places);
         f.branch_x_imm(place, Cond::AboveEq, PLACES, unusual);
         let table = f.constant::<P>(SCALES[scale as usize % 4].as_ptr() as u64);
+        // Each entry has 32 bytes.
+        let place = f.lsl_x(place, 1);
         let entry = f.add_p_scaled(table, place, 4);
         let (shift, by) = f.ldp_x(entry, 0);
-        let value = f.lsr_x_by(whole, shift);
-        let value = f.mul_x(value, by);
-        let limit = f.constant::<X>(10u64.pow(digits as u32));
-        f.branch_x(value, Cond::AboveEq, limit, unusual);
+        let shifted = f.lsr_x_by(whole, shift);
+        let value = f.mul_x(shifted, by);
+        // With up to 18 digits, the type says that the number fits, and that it has no more digits after the point. For all others, that has to be checked.
+        if digits > 18 {
+            let back = f.lsl_x_by(shifted, shift);
+            f.branch_x(back, Cond::Ne, whole, unusual);
+            let (most_before, most_after) = f.ldp_x(entry, 16);
+            f.branch_x(whole, Cond::Above, most_before, unusual);
+            f.branch_x(value, Cond::Above, most_after, unusual);
+        } else {
+            let limit = f.constant::<X>(10u64.pow(digits as u32));
+            f.branch_x(value, Cond::AboveEq, limit, unusual);
+        }
         let value = f.negate_if_x(value, is_negative);
-        if (Kind::Decimal { digits, scale }).width() == 4 { f.str_w_at(value, to, self.at) } else { f.str_x_at(value, to, self.at) }
+        if is_large {
+            // A text with 12 bytes: the size, and then the number with 96 bits, with the most significant byte first and the sign flipped.
+            let high = f.asr_x(value, 63);
+            let sign = f.constant::<X>(1 << 31);
+            let high = f.eor_x(high, sign);
+            let high = f.rev_x(high);
+            let high = f.and_x_imm(high, Mask(BitRange { start: 32, len: 32 }));
+            let size = f.constant::<X>(12);
+            let (first, rest) = (f.orr_x(high, size), f.rev_x(value));
+            let place = f.add_p_scaled(to, self.at.fixed(), 4);
+            f.stp_x(first, rest, place, 0);
+        } else if digits <= 9 {
+            f.str_w_at(value, to, self.at);
+        } else {
+            f.str_x_at(value, to, self.at);
+        }
     }
 
     /// Emits what comes after everything else.
@@ -370,18 +441,21 @@ const PLACES: usize = 7;
 /// What a number whose last group is at a place has to be shifted by, and then multiplied with, given the scale modulo 4. In the first entry, there are up to three digits too much, which are always 0, so
 /// that the division has no rest: by a power of 2 with the shift, and by a power of 5 with the multiplication, because each odd number has another one that gives 1 with 64 bits. All others only
 /// need more zeros.
-static SCALES: [[[u64; 2]; PLACES]; 4] = {
-    let mut scales = [[[0; 2]; PLACES]; 4];
+///
+/// Then come the largest numbers that are fine before and after that. If zeros are added, the result has to fit in 63 bits. And if a division has a rest, the multiplication returns something above 10^17.
+static SCALES: [[[u64; 4]; PLACES]; 4] = {
+    let mut scales = [[[0; 4]; PLACES]; 4];
     let mut scale = 0;
     while scale < 4 {
         let too_many = (4 - scale) % 4;
         let mut place = 0;
         while place < PLACES {
             scales[scale][place] = if place == 0 {
-                [too_many as u64, inverse(5u64.pow(too_many as u32))]
+                [too_many as u64, inverse(5u64.pow(too_many as u32)), u64::MAX, 10u64.pow(16)]
             } else {
                 // With 20 digits and more, only 0 is possible.
-                [0, 10u64.wrapping_pow((4 * place - too_many) as u32)]
+                let zeros = (4 * place - too_many) as u32;
+                [0, 10u64.wrapping_pow(zeros), (i64::MAX as u128 / 10u128.pow(zeros)) as u64, u64::MAX]
             };
             place += 1;
         }

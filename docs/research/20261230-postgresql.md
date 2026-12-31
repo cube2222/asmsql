@@ -72,14 +72,15 @@ CPU seconds of our own process for 6M rows, without the kernel:
 
 | Columns | Server: ours | Server: DuckDB | Client: ours | of that, the kernel | Client: DuckDB |
 |---|---|---|---|---|---|
-| 2 `bigint`, a date, 2 `numeric(15,2)` | 204 | 253 | 36 | 6 | 110 |
-| 3 `bigint`, an integer, a date | 165 | 215 | 30 | 3 | 88 |
-| 4 texts | 180 | 222 | 35 | 6.5 | 147 |
-| All 16 of `lineitem` | 530 | 640 | 95 | 24 | 320 |
-| `bigint`, `timestamptz`, an integer and a `numeric` with nulls, a text | 143 | 187 | 26 | 5 | 98 |
+| 2 `bigint`, a date, 2 `numeric(15,2)` | 204 | 253 | 35 | 6 | 108 |
+| 3 `bigint`, an integer, a date | 165 | 215 | 29 | 3 | 86 |
+| 4 texts | 180 | 222 | 36 | 6.5 | 110 |
+| All 16 of `lineitem` | 530 | 640 | 102 | 24 | 266 |
+| `bigint`, `timestamptz`, an integer and a `numeric` with nulls, a text | 143 | 187 | 28 | 5 | 85 |
 
 - **The server needs 17 to 24% less with a normal query** than with `COPY`, which DuckDB uses.
-- **DuckDB also calculated a sum or a maximum of each column,** and we didn't. The time that it takes to start (0.21 s) is subtracted.
+- **A single column** takes the kernel 3 ns for each `uuid`, also with writing its 36 characters, and 3.5 ns for each `numeric` without a scale or with 25 digits. In simple Rust, these took 38, 27 and 18 ns. Intervals (12 ns) and arrays (43 ns with two numbers) are still done that way.
+- **DuckDB also calculated a sum or a maximum of each column,** and we didn't. What that takes over a table of its own is subtracted (2 to 54 ns), and so are the 0.21 s that it takes to start.
 
 <a id="whole-queries-within-postgresql"></a>
 ## Whole queries within PostgreSQL

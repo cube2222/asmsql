@@ -34,6 +34,16 @@ pub struct Column {
     /// What no number that isn't null can be outside of, if that has to be checked.
     limits: Option<[i64; 2]>,
     pub valid: Bits,
+    /// What's known about numbers that are unpacked.
+    known: Known,
+}
+
+/// About numbers that nobody has looked at yet, apart from the [others](Others).
+enum Known {
+    Nothing,
+    /// The bits of packed numbers say how large they can be.
+    Between([i64; 2]),
+    Among(Arc<Entries>),
 }
 
 enum Numbers {
@@ -243,7 +253,7 @@ impl Target<'_> {
 impl Column {
     /// `None` if there's no fast way.
     pub fn of(array: &Array, target: Target, segment: &[u8], room: &Room) -> Option<Self> {
-        let simple = |numbers: Numbers, valid: Bits| Column { len: array.len, bits: target.bits(), numbers, others: vec![], times: 1, limits: None, valid };
+        let simple = |numbers: Numbers, valid: Bits| Column { len: array.len, bits: target.bits(), numbers, others: vec![], times: 1, limits: None, valid, known: Known::Nothing };
         let valid = |valid| Bits::of_valid(valid, segment, room);
         Some(match &array.encoding {
             Encoding::Nulls => simple(Numbers::Same(0), Bits::All(false)),
@@ -364,7 +374,7 @@ impl Column {
             });
             let others = others.collect();
             let numbers = building.numbers(steps, arguments, Some(Dictionary { table, first }));
-            Some(Column { len, bits: entries.bits, numbers, others, times: 1, limits: None, valid: building.valid })
+            Some(Column { len, bits: entries.bits, numbers, others, times: 1, limits: None, valid: building.valid, known: Known::Among(entries.clone()) })
         });
         let of_entries = |codes: Column| Bits::OfEntries { codes: Arc::new(codes), each: entries.valid.clone().expect("only if there are nulls") };
         Some(match fast {
@@ -387,7 +397,7 @@ impl Column {
                         Numbers::Codes { codes: Box::new(codes), values: entries.clone(), kernel }
                     }
                 };
-                Column { len, bits: entries.bits, numbers, others: vec![], times: 1, limits: None, valid }
+                Column { len, bits: entries.bits, numbers, others: vec![], times: 1, limits: None, valid, known: Known::Nothing }
             }
         })
     }
@@ -613,7 +623,7 @@ impl Building {
         let valid = std::mem::replace(&mut self.valid, Bits::All(true));
         if let Some(value) = self.same {
             let (value, limits) = target.of_most(value);
-            return Some(Column { len, bits, numbers: Numbers::Same(value), others, times: 1, limits, valid });
+            return Some(Column { len, bits, numbers: Numbers::Same(value), others, times: 1, limits, valid, known: Known::Nothing });
         }
         let [low, high] = self.range;
         self.pending += added;
@@ -627,7 +637,8 @@ impl Building {
         let limits = (!self.is_float && !is_inside && !matches!(target, Target::Whole)).then_some([least, most]);
         (self.steps.len() <= MOST_STEPS).then_some(())?;
         let numbers = self.numbers(self.steps.clone(), self.arguments.clone(), None);
-        Some(Column { len, bits, numbers, others, times, limits, valid })
+        let known = if self.is_float || !is_inside { Known::Nothing } else { Known::Between([(low * times as i128) as i64, (high * times as i128) as i64]) };
+        Some(Column { len, bits, numbers, others, times, limits, valid, known })
     }
 }
 
@@ -643,6 +654,31 @@ fn full(number: Number) -> [i128; 2] {
 // ---- To rows ----
 
 impl Column {
+    /// Whether any of the numbers can match, given whether one between two others can. That only looks at what's there once for many rows.
+    pub fn can_match(&self, can_match: &dyn Fn(i64, i64) -> bool) -> bool {
+        if let Bits::All(false) = self.valid {
+            return false;
+        }
+        let any = |values: &[i64]| values.iter().any(|value| can_match(*value, *value));
+        let can_match_mostly = match &self.numbers {
+            Numbers::Same(value) => can_match(*value, *value),
+            Numbers::Sequence(first, step) => {
+                let last = first.wrapping_add(step.wrapping_mul(self.len.saturating_sub(1) as i64));
+                can_match(*first.min(&last), *first.max(&last))
+            }
+            // With short ones, it's better to look at the rows right away.
+            Numbers::Runs { values, .. } => values.len() * 8 > self.len || any(values),
+            Numbers::Codes { values, .. } => any(&values.values),
+            Numbers::Pieces { pieces, .. } => pieces.iter().any(|piece| piece.can_match(can_match)),
+            _ => match &self.known {
+                Known::Nothing => true,
+                Known::Between([least, most]) => can_match(*least, *most),
+                Known::Among(entries) => any(&entries.values),
+            },
+        };
+        can_match_mostly || self.others.iter().any(|others| any(&others.values))
+    }
+
     /// Writes the numbers of some rows from this place on. Those before it stay as they are, and there can be anything after them. At most [`BATCH`] can be there after that.
     pub fn write<T: Stored>(&self, segment: &[u8], rows: Range<usize>, space: &mut Space<T>, at: usize) {
         assert!(rows.end <= self.len && at + rows.len() <= BATCH && 8 * size_of::<T>() == self.bits, "a piece only has its own rows");

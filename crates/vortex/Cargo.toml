@@ -15,3 +15,7 @@ runtime = { path = "../runtime" }
 [[bench]]
 name = "columns"
 harness = false
+
+[[bench]]
+name = "conditions"
+harness = false

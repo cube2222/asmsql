@@ -72,6 +72,20 @@ impl Statistics {
         Column::new(ty, Bounds { min: known(&self.smallest, min), max: largest, nullable })
     }
 
+    /// The same for the rules of the engine, given the type of the column.
+    pub fn known(&self, ty: Type) -> extension::Statistics<'_> {
+        let number = |limit: &Option<Limit>| if let Some(Limit { value: LimitValue::Number(value), .. }) = limit { Some(*value) } else { None };
+        let is_exact = |limit: &Option<Limit>| limit.as_ref().is_some_and(|limit| limit.is_exact);
+        extension::Statistics {
+            min: number(&self.smallest),
+            max: number(&self.largest),
+            texts: [text_of(&self.smallest), text_of(&self.largest)],
+            nulls: self.nulls,
+            are_exact: is_exact(&self.smallest) && is_exact(&self.largest),
+            can_have_nan: ty.is_float() && self.nans != Some(0),
+        }
+    }
+
     /// From the older way to store them, which is only for the columns of the file.
     fn older(table: Table, ty: &DType, as_type: Type) -> Self {
         let limit = |bytes: usize, precision: usize| table.has(bytes).then(|| Limit::new(&Scalar::parse(table.bytes(bytes), ty), table.u8(precision) == 1, ty, as_type)).flatten();
@@ -103,6 +117,10 @@ impl Statistics {
             _ => {}
         }
     }
+}
+
+fn text_of(limit: &Option<Limit>) -> Option<&[u8]> {
+    if let Some(Limit { value: LimitValue::Text(text), .. }) = limit { Some(text) } else { None }
 }
 
 /// The sum of whole numbers. It has a larger type than these, and isn't there if it doesn't fit.

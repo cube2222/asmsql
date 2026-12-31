@@ -429,6 +429,19 @@ impl<'a> Array<'a> {
         Array { len, ty: ty.clone(), path: path.to_vec(), encoding }
     }
 
+    /// All values that an array has, each of them only once or a few times, without looking at its rows. `None` if that's not how it's stored.
+    pub fn different(node: &Node<'a>, ty: &DType, path: &[Step], room: &Room<'a>) -> Option<Self> {
+        let message = || Message::parse(node.metadata);
+        let open = |node: &Node<'a>, len: usize| Some(Array::open(node, ty, len, path, room));
+        match node.encoding {
+            "vortex.constant" => open(node, 1),
+            "vortex.dict" => open(node.child(1), message().size(1)),
+            "vortex.runend" => open(node.child(1), message().size(2)),
+            "vortex.masked" => Array::different(node.child(0), ty, path, room),
+            _ => None,
+        }
+    }
+
     /// The values of some rows, in any order.
     pub fn decode(&self, rows: &[usize], room: &Room<'a>) -> Values<'a> {
         require(rows.iter().all(|row| *row < self.len), "it refers to something that isn't there");

@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! VortexFile::open    footer, schema and layout → what can be read, and where it is
+//! needed_rows         statistics and zones → which rows can match the conditions of a query
 //! VortexFile::read    the segments for some rows of some columns
 //! Scan                segment → tree of encodings → chains for kernels, once for all threads
 //! Batches             chains → batches, as generated code reads them
@@ -15,6 +16,7 @@
 mod array;
 mod batch;
 mod bits;
+mod conditions;
 mod file;
 mod flat;
 mod kernels;
@@ -31,6 +33,7 @@ mod types;
 mod values;
 
 pub use batch::Batch;
+pub use conditions::Conditions;
 pub use file::{Fetched, VortexFile};
 pub use scan::{Batches, PART, Scan};
 pub use statistics::{Limit, LimitValue, Statistics};

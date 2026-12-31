@@ -4,10 +4,10 @@ use crate::{
     Bounds, Column, Facts, Result, Rows, Schema, Type,
     batch::{Columns, Results, TextKernels},
     chosen::ChosenRows,
-    sample,
     schedule::Stop,
     sink::{BATCH, Sink},
 };
+use extension::sample;
 use compiler::{Bytes, ColumnBatch, ColumnType, Expr, OutputColumn, PipelineColumn, ROWS_PER_STEP, TEXT_SLACK, float_order};
 use std::{any::Any, collections::BTreeMap, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 

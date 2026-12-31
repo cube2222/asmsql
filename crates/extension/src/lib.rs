@@ -17,6 +17,7 @@ mod format;
 mod kernels;
 mod memory;
 mod reader;
+pub mod sample;
 mod statistics;
 mod storage;
 mod table;

@@ -22,13 +22,12 @@ use crate::{
     batch::SameTexts,
     limit::{Counted, ReadMemory},
     outputs::{Outputs, OutputsBuffers},
-    sample,
     sink::BATCH,
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
 };
 use extension::{
     BestPieces, Chosen, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart, ListQuestion, ListValue, ListValues, Names, NeededFiles, NewTable, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch,
-    ReadWith, Reader, Reading, SeveralFiles, Start, Statistics, StoredColumn, Table, TableColumns, Thread, Values as ColumnValues, Wanted, WantedColumn, WrongOption,
+    ReadWith, Reader, Reading, SeveralFiles, Start, Statistics, StoredColumn, Table, TableColumns, Thread, Values as ColumnValues, Wanted, WantedColumn, WrongOption, sample,
 };
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};

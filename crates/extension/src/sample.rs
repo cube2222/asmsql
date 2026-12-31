@@ -3,8 +3,10 @@
 //! Values that are close together are often similar, so the rows come from many places. But reading a value means decompressing
 //! everything before it in its page, and pages can be as large as a row group. So most places are at the start of a row group, and
 //! next to each other.
+//!
+//! A format that's asked for [a sample](crate::ReadWith::is_sample) reads these [`places`] of these [`parts`], so that all of them choose their rows in the same way.
 
-use crate::sink::BATCH;
+use crate::BATCH;
 use std::ops::Range;
 
 /// How many places there are in a table, and how many rows each of them has. With this many rows, a filter that keeps one in a

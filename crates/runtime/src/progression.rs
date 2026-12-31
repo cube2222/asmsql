@@ -5,10 +5,10 @@ use crate::{
     Error, Facts, Result,
     batch::{Columns, TextKernels},
     memory::MORSEL,
-    sample,
     schedule::Stop,
     sink::{BATCH, Sink},
 };
+use extension::sample;
 use compiler::{ColumnBatch, Comparison, PipelineColumn, Progression, ROWS_PER_STEP, Scan};
 use std::{ops::Range, ptr::null, sync::Arc};
 

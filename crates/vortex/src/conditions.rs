@@ -2,7 +2,7 @@
 //!
 //! These are only hints: the engine looks at each row again that comes out. So a row that can't match may still come, but no row that matches may be missing, unless the file says something wrong.
 
-use extension::{Comparison, Condition, Hints, KeyCondition, Statistics, TextCondition, TextKeyCondition};
+use extension::{Comparison, Condition, Hints, KeyCondition, Statistics, TextCondition, TextKeyCondition, TextRange};
 use std::ops::Range;
 
 /// All of these have to be true. The numbers of their columns are those of the file.
@@ -37,6 +37,61 @@ impl Conditions<'_> {
             && self.keys.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_key(rows, condition))
             && self.texts.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_text(rows, condition))
             && self.text_keys.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_text_key(rows, condition))
+    }
+
+    /// Whether a text can match all conditions about its column.
+    pub fn can_match_text(&self, column: usize, text: &[u8]) -> bool {
+        self.can_match(column, 1, &Statistics { texts: [Some(text); 2], nulls: Some(0), ..Statistics::default() })
+    }
+
+    /// How long a text has to be for that. `None` if it can have any length.
+    pub fn lengths(&self, column: usize) -> Option<Lengths> {
+        let only = |range: &'_ TextRange| match (&range.from, &range.to) {
+            (Some(from), Some(to)) if from.text == to.text => Some(from.text.len()),
+            _ => None,
+        };
+        let texts = self.texts.iter().filter(|condition| condition.column == column && !condition.negated).filter_map(|condition| Some(Lengths::new([only(&condition.range)?].into_iter())));
+        let keys = self.text_keys.iter().filter(|condition| condition.column == column).map(|condition| Lengths::new(condition.texts.iter().map(|text| text.len())));
+        texts.chain(keys).reduce(Lengths::and)
+    }
+}
+
+/// Some lengths of texts. Compressed ones say how long they are, so most of them can be ruled out before they're decoded.
+#[derive(Debug)]
+pub struct Lengths {
+    /// For each length whether it's one of them. The last one isn't, and stands for all that are longer.
+    are_wanted: Vec<bool>,
+}
+
+impl Lengths {
+    fn new(lengths: impl Iterator<Item = usize>) -> Self {
+        let mut are_wanted = vec![false];
+        for len in lengths {
+            are_wanted.resize(are_wanted.len().max(len + 2), false);
+            are_wanted[len] = true;
+        }
+        Lengths { are_wanted }
+    }
+
+    /// Only those in both.
+    fn and(mut self, other: Self) -> Self {
+        self.are_wanted.truncate(other.are_wanted.len());
+        self.are_wanted.iter_mut().zip(other.are_wanted).for_each(|(is_wanted, other)| *is_wanted &= other);
+        *self.are_wanted.last_mut().expect("there's always one") = false;
+        self
+    }
+
+    /// Which of these are among them.
+    pub fn find(&self, lengths: &[i32]) -> Vec<u32> {
+        let last = self.are_wanted.len() - 1;
+        let (mut found, mut count) = (vec![0; lengths.len()], 0);
+        // Without a branch, because which ones have the right length is random.
+        for (i, len) in lengths.iter().enumerate() {
+            found[count] = i as u32;
+            count += self.are_wanted[(*len as u32 as usize).min(last)] as usize;
+        }
+        found.truncate(count);
+        found
     }
 }
 
@@ -118,5 +173,24 @@ mod tests {
         assert_eq!(in_both(&[0..20, 30..35], &[5..32]), [5..20, 30..32]);
         assert_eq!(in_both(&[0..10, 20..30], &[10..20]), []);
         assert_eq!(in_both(&[0..40], &[0..5, 10..15, 39..40]), [0..5, 10..15, 39..40]);
+    }
+
+    #[test]
+    fn lengths_of_texts() {
+        let only = |text: &str, negated: bool| TextCondition { column: 1, range: TextRange::only(text.as_bytes()), negated };
+        let one_of = |texts: &[&str]| TextKeyCondition { column: 1, texts: texts.iter().map(|text| text.as_bytes().into()).collect() };
+        let lengths = |texts: &[TextCondition], text_keys: &[TextKeyCondition]| {
+            let lengths = Conditions { texts, text_keys, ..Conditions::default() }.lengths(1)?;
+            Some(lengths.find(&[0, 1, 2, 3, 4, 5, 6, 7, 1 << 30, -1]))
+        };
+        assert_eq!(lengths(&[only("abc", false)], &[]), Some(vec![3]));
+        assert_eq!(lengths(&[only("", false)], &[]), Some(vec![0]));
+        assert_eq!(lengths(&[], &[one_of(&["a", "abcd", "abcde"])]), Some(vec![1, 4, 5]));
+        // All of them have to be true.
+        assert_eq!(lengths(&[only("abcd", false)], &[one_of(&["a", "abcd", "abcde"])]), Some(vec![4]));
+        assert_eq!(lengths(&[only("a", false), only("ab", false)], &[]), Some(vec![]));
+        // These can have any length.
+        assert_eq!(lengths(&[only("abc", true), TextCondition { column: 1, range: TextRange::starting_with(b"abc"), negated: false }], &[]), None);
+        assert_eq!(lengths(&[TextCondition { column: 0, ..only("abc", false) }], &[]), None);
     }
 }

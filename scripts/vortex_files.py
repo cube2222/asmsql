@@ -242,6 +242,13 @@ def many_rows(pa, count):
     }
 
 
+def many_texts(pa, count):
+    """So many different ones that it's worth it to decode only some of them."""
+    r = Random(10)
+    pages = [f"https://{WORDS[r.below(18)]}.example.com/{WORDS[r.below(18)]}/{WORDS[r.below(18)]}?page={r.below(1000)}" for _ in range(count // 5)]
+    return {"page": pa.array(with_nulls([pages[r.below(len(pages))] for _ in range(count)], r, 30))}
+
+
 # Which files there are: for each version, the name, the number of rows, and the columns. Files with the same name before the dot have the same values.
 WRITTEN = {
     "0.36.0": {"small_numbers.0_36": (60, [numbers, fractions]), "small_texts.0_36": (100, [texts])},
@@ -262,6 +269,7 @@ WRITTEN = {
         "maps": (100, [maps]),
         "others": (100, [others]),
         "many_rows": (17000, [many_rows]),
+        "many_texts": (4000, [many_texts]),
         "no_rows": (0, [numbers, texts, nested]),
     },
 }

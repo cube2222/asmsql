@@ -63,7 +63,7 @@ They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What ot
 
 1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
 2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and queries only ask for the rows and columns that they need. Connections are kept between statements, and joins can ask for up to a million keys. Next are groups that the server calculates, whose design is done. [Measurements](research/20261230-postgresql.md)
-3. **[Vortex](workdocs/vortex.md):** queries only read what can match, with kernels for numbers and texts. We're faster than DuckDB and DataFusion in 19 of 23 queries, and TPC-H and ClickBench take less time than over our Parquet files. The other four queries are about texts, which is next. [Measurements](research/20261230-vortex.md)
+3. **[Vortex](workdocs/vortex.md):** queries only read what can match, with kernels for numbers and texts. On 8 cores, we're the fastest in all of TPC-H and in 39 of 41 queries of ClickBench, compared with DuckDB and DataFusion over the same files. Next is `LIKE '%x%'` on compressed texts. [Measurements](research/20261230-vortex.md)
 
 ### Step 15: An interactive mode
 

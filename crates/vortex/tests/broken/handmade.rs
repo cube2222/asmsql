@@ -47,6 +47,7 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
     }),
     ("very many rows with a dictionary of very many equal texts", true, || single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &[("vortex.dict", vec![(1, 1 << 38), (2, 3)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], vec![0x3a, 1, b'a'])], 1 << 39, &[])),
     ("a dictionary of plain texts", true, || plain_texts(200)),
+    ("several pieces of these", true, || pieces_of_texts(5, 700)),
     ("an empty dictionary, and only nulls", true, || single(&[("vortex.dict", vec![(1, 0), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x08, 0]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
     ("a code that isn't in its dictionary", false, || single(&[("vortex.dict", vec![(1, 5), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
 ];
@@ -90,6 +91,11 @@ fn text_as(kind: u64, fields: Vec<Option<Flat>>) -> Vec<u8> {
 
 /// A file with [`PLAIN`] texts in turns, in a dictionary that has them as they are. The official writer would compress them.
 pub fn plain_texts(rows: u64) -> Vec<u8> {
+    pieces_of_texts(1, rows)
+}
+
+/// The same in several pieces, with so many rows each. They all have the same bytes.
+pub fn pieces_of_texts(pieces: usize, rows: u64) -> Vec<u8> {
     let ends = (0..=PLAIN.len()).map(|count| PLAIN[..count].iter().map(|text| text.len() as u32).sum::<u32>());
     let nodes: Vec<Node> = vec![
         ("vortex.dict", vec![(1, PLAIN.len() as u64), (2, 0)], vec![1, 2], vec![]),
@@ -97,13 +103,23 @@ pub fn plain_texts(rows: u64) -> Vec<u8> {
         ("vortex.varbin", vec![(1, 2)], vec![3], PLAIN.concat().into()),
         ("vortex.primitive", vec![], vec![], ends.flat_map(u32::to_le_bytes).collect()),
     ];
-    single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &nodes, rows, &[])
+    let (segment, names) = array_of(&nodes, &[]);
+    let piece = || Flat::Table(vec![Some(Flat::Number(0, 2)), Some(Flat::Number(rows, 8)), None, None, Some(Flat::Numbers(vec![0], 4))]);
+    let layout = if pieces == 1 { piece() } else { Flat::Table(vec![Some(Flat::Number(1, 2)), Some(Flat::Number(rows * pieces as u64, 8)), None, Some(Flat::Several((0..pieces).map(|_| piece()).collect()))]) };
+    file_with(&Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &layout.write(), Some(segment), &names, &["vortex.flat", "vortex.chunked"])
 }
 
 pub const PLAIN: [&str; 3] = ["a text that's too long for sixteen bytes", "short", "another one that has to be somewhere else"];
 
 fn single_of(ty: Vec<u8>, nodes: &[Node], rows: u64, settings: &[(usize, Vec<u8>)]) -> Vec<u8> {
-    let mut names: Vec<&str> = nodes.iter().map(|node| node.0).collect();
+    let (segment, names) = array_of(nodes, settings);
+    let layout = Flat::Table(vec![Some(Flat::Number(0, 2)), Some(Flat::Number(rows, 8)), None, None, Some(Flat::Numbers(vec![0], 4))]).write();
+    file(&ty, &layout, Some(segment), &names)
+}
+
+/// The bytes of an array, and the names of its encodings.
+fn array_of(nodes: &[Node], settings: &[(usize, Vec<u8>)]) -> (Vec<u8>, Vec<&'static str>) {
+    let mut names: Vec<&'static str> = nodes.iter().map(|node| node.0).collect();
     names.sort_unstable();
     names.dedup();
     fn tree(number: usize, nodes: &[Node], names: &[&str], settings: &[(usize, Vec<u8>)], buffers: &mut Vec<Vec<u8>>, left: &mut usize) -> Flat {
@@ -118,9 +134,7 @@ fn single_of(ty: Vec<u8>, nodes: &[Node], rows: u64, settings: &[(usize, Vec<u8>
     let root = tree(0, nodes, &names, settings, &mut buffers, &mut 1000);
     let places = buffers.iter().map(|buffer| vec![(0, 2), (0, 1), (0, 1), (buffer.len() as u64, 4)]).collect();
     let array = Flat::Table(vec![Some(root), Some(Flat::Structs(places))]).write();
-    let segment = [&buffers.concat()[..], &array, &(array.len() as u32).to_le_bytes()].concat();
-    let layout = Flat::Table(vec![Some(Flat::Number(0, 2)), Some(Flat::Number(rows, 8)), None, None, Some(Flat::Numbers(vec![0], 4))]).write();
-    file(&ty, &layout, Some(segment), &names)
+    ([&buffers.concat()[..], &array, &(array.len() as u32).to_le_bytes()].concat(), names)
 }
 
 fn numbers(value: &[u8], rows: u64) -> Vec<u8> {

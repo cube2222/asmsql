@@ -174,3 +174,38 @@ fn no_row_is_missing() {
     println!("{left_out_by_zones} rows were left out by zones, and {left_out_by_pieces} by what pieces have");
     assert!(left_out_by_zones > 100_000 && left_out_by_pieces > 10_000);
 }
+
+/// Texts say how long they are before they're decoded. So one that isn't there leaves out all rows, also if a batch has some of several pieces.
+#[test]
+fn a_text_that_is_not_there() {
+    let mut left_out = vec![];
+    for name in files() {
+        let file = InMemory::open(file(&name)).unwrap();
+        for (column, Column { ty, .. }) in file.schema().facts.columns.iter().enumerate() {
+            if ty.stored() != ColumnType::Text || matches!(ty, Type::List(_)) || file.rows() == 0 {
+                continue;
+            }
+            let Values::Texts(values) = read(&file, column, *ty) else { unreachable!("it has texts") };
+            // Another one that's as long as one of them.
+            let Some(mut text) = values[values.len() / 3].clone().filter(|text| !text.is_empty()) else { continue };
+            *text.last_mut().unwrap() = b'~';
+            let texts = [TextCondition { column, range: TextRange::only(&text), negated: false }];
+            let conditions = Conditions { texts: &texts, ..Conditions::default() };
+            let memory = Limited::new(100 << 20);
+            let fetched = block_on(file.read(&[column], 0..file.rows())).unwrap();
+            let scan = file.scan(&fetched, &memory).only(conditions);
+            // From another row on, no batch ends where a piece does.
+            for start in [0, 5] {
+                let mut batches = scan.batches(&[(column, *ty)], start..file.rows());
+                let mut rows = 0;
+                while let Some(batch) = batches.next() {
+                    rows += batch.rows().len();
+                }
+                left_out.push((name.clone(), rows == 0));
+            }
+        }
+    }
+    let of = |name: &str| left_out.iter().filter(|(of, is_empty)| of == name && *is_empty).count();
+    // Texts that are neither compressed nor in a dictionary don't have to be decoded, so nobody looks at them here.
+    assert_eq!(["many_rows", "texts", "small_texts.0_36", "small_texts.0_54"].map(of), [2, 12, 10, 14]);
+}

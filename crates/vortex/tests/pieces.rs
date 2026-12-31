@@ -15,7 +15,7 @@ mod model;
 use common::{InMemory, Limited, block_on, file, in_rows, printed};
 use extension::{
     BufferPool, Comparison, Condition, Error, FileFormat, Helping, Hints, NeededFiles, Needs, NewTable, Own, Part, PassOn, Progress, ReadBatch, ReadMemory, ReadWith, Reading, Result, Start, Table, TextCondition, TextRange, Thread,
-    Type, Wanted, WantedColumn, Zone,
+    Type, Values, Wanted, WantedColumn, Zone,
 };
 use futures_util::StreamExt;
 use std::{
@@ -72,6 +72,10 @@ struct Remembers<'t> {
     morsel: usize,
     rows: Vec<(usize, Range<usize>)>,
     values: Vec<Vec<String>>,
+    /// Only the values of every so many rows are read.
+    every: usize,
+    /// How many batches had codes.
+    with_codes: usize,
 }
 
 impl PassOn for Remembers<'_> {
@@ -84,9 +88,14 @@ impl PassOn for Remembers<'_> {
     fn end_morsel(&mut self) {}
 
     unsafe fn batch(&mut self, columns: &mut dyn ReadBatch, rows: Range<usize>) -> Result<()> {
+        let some: Vec<u32> = (0..rows.len() as u32).step_by(self.every).collect();
         for (number, ty) in self.types.iter().enumerate() {
-            let values = in_rows(columns.read(number, None)?.unwrap(), rows.len());
-            self.values[number].extend((0..rows.len()).map(|row| printed(values.batch, row, *ty)));
+            let few = if self.every > 1 { columns.read(number, Some(&some))? } else { None };
+            let are_all = few.is_none();
+            let values = if let Some(values) = few { values } else { columns.read(number, None)?.unwrap() };
+            self.with_codes += matches!(values, Values::Texts(_)) as usize;
+            let values = in_rows(values, if are_all { rows.len() } else { some.len() });
+            self.values[number].extend(some.iter().enumerate().map(|(i, row)| printed(values.batch, if are_all { *row as usize } else { i }, *ty)));
         }
         match self.rows.last_mut() {
             Some((morsel, last)) if *morsel == self.morsel && last.end == rows.start => last.end = rows.end,
@@ -117,6 +126,12 @@ fn open_bytes(bytes: Vec<u8>, rows_of_piece: usize) -> Arc<dyn Table> {
 
 /// Reads some pieces of a table, and returns which rows came, and their values.
 fn read(table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usize>, memory: &Limited) -> (Vec<(usize, Range<usize>)>, Vec<Vec<String>>) {
+    let (rows, values, _) = read_every(1, table, columns, hints, pieces, memory);
+    (rows, values)
+}
+
+/// The same with only one value in so many. Also returns how many batches had codes.
+fn read_every(every: usize, table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usize>, memory: &Limited) -> (Vec<(usize, Range<usize>)>, Vec<Vec<String>>, usize) {
     let types: Vec<Type> = columns.iter().map(|column| table.schema().facts.columns[*column].ty).collect();
     let wanted = Wanted { columns: columns.iter().zip(&types).map(|(number, ty)| WantedColumn { number: *number, ty: *ty, needs: Needs::ALL }).collect(), hints };
     let progress: Arc<dyn Progress> = Arc::new(All);
@@ -124,7 +139,7 @@ fn read(table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usi
     let needed = NeededFiles { files: vec![true], pieces, best: None, is_remote: false };
     let Reading { parts, reader, .. } = table.clone().read(needed, with);
     let pool = Arc::new(BufferPool::default());
-    let mut to = Remembers { types: &types, morsel: 0, rows: vec![], values: vec![vec![]; columns.len()] };
+    let mut to = Remembers { types: &types, morsel: 0, rows: vec![], values: vec![vec![]; columns.len()], every, with_codes: 0 };
     let (mut own, of_thread, mut used) = (Own::default(), ReadMemory::new(memory), vec![]);
     block_on(parts.for_each(|part| {
         let (mut part, fetch) = part.unwrap();
@@ -142,7 +157,7 @@ fn read(table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usi
         }
         ready(())
     }));
-    (to.rows, to.values)
+    (to.rows, to.values, to.with_codes)
 }
 
 #[test]
@@ -199,6 +214,21 @@ fn parts_share_dictionaries() {
     }
 }
 
+/// If only a few rows are needed, their entries are decoded one by one. Once that were many, all others are decoded as well.
+#[test]
+fn few_rows_of_a_shared_dictionary() {
+    let memory = Limited::new(1 << 20);
+    let (_, all) = read(&open("many_texts", 65_536), &[0], Hints::default(), vec![0], &memory);
+    for (every, are_single) in [(200, true), (20, false)] {
+        let (_, few, with_codes) = read_every(every, &open("many_texts", 500), &[0], Hints::default(), (0..8).collect(), &memory);
+        // 8 pieces have 500 rows each.
+        let expected: Vec<String> = all[0].chunks(500).flat_map(|piece| piece.iter().step_by(every).cloned()).collect();
+        assert_eq!(few[0], expected);
+        assert_eq!((with_codes == 0, with_codes < 8), (are_single, true), "{with_codes} batches with codes");
+        assert_eq!(memory.used.load(Relaxed), 0);
+    }
+}
+
 /// The same if the entries aren't compressed, and only a part of a piece. They would be right in the bytes of the first part that needs them.
 #[test]
 fn parts_share_plain_texts() {
@@ -206,6 +236,18 @@ fn parts_share_plain_texts() {
     let (_, values) = read(&open_bytes(handmade::plain_texts(200), 64), &[0], Hints::default(), vec![0, 1, 2, 3], &memory);
     let expected: Vec<&str> = handmade::PLAIN.into_iter().cycle().take(200).collect();
     assert_eq!(values[0], expected);
+}
+
+/// If a batch has rows of several pieces, it only comes if one of them can match.
+#[test]
+fn batches_of_several_pieces() {
+    let (table, memory) = (open_bytes(handmade::pieces_of_texts(5, 700), 65_536), Limited::new(1 << 20));
+    let rows = |text: &str| {
+        let condition = TextCondition { column: 0, range: TextRange::only(text.as_bytes()), negated: false };
+        read(&table, &[0], Hints { text_conditions: vec![condition], ..Hints::default() }, vec![0], &memory).0
+    };
+    assert_eq!(rows("nobody has this"), []);
+    assert_eq!(rows(handmade::PLAIN[1]), [(0, 0..3500)]);
 }
 
 /// Zones only save work. If there's no memory for them, or if they can't be read, all rows come.

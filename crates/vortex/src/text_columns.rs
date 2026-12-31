@@ -8,18 +8,19 @@
 use crate::{
     array::{Array, Encoding},
     bits::Bits,
-    kernels::{AFTER_LIMIT, LONGEST_SYMBOL, LONGEST_TOKEN, Symbols, Tokens, find_texts},
+    conditions::Lengths,
+    kernels::{AFTER_LIMIT, LONGEST_SYMBOL, LONGEST_TOKEN, Stored, Symbols, Tokens, find_texts},
     numbers::{Column, Entries, Space, Target, place},
     packed::BLOCK,
     texts::{MISSING_CODES, OTHER_LENGTH, UNUSUAL_TOKENS, tokens_are_fine},
     values::{Content, Room, Values},
 };
-use extension::{BATCH, Bytes, Dictionary, SHORT_TEXT, TEXT_SLACK, broken, require};
+use extension::{BATCH, Bytes, Dictionary, Memory, Result, SHORT_TEXT, TEXT_SLACK, broken, require};
 use std::{
     ops::Range,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -50,25 +51,50 @@ enum Codes {
 
 /// Texts that rows have codes for.
 pub struct TextEntries {
-    /// Empty in place of nulls. There's at least one, also if there are no entries.
-    texts: Vec<Bytes>,
     /// How many entries there are.
-    count: usize,
+    pub count: usize,
     valid: Option<Arc<Vec<bool>>>,
     /// No others have the same one.
     number: u64,
     /// Whether any row can match the conditions of the query.
     can_match: bool,
-    /// What the texts refer to, if it isn't in the file.
-    bytes: Vec<Vec<u8>>,
-    of_values: Option<Owned>,
+    /// This one comes before all others, with [`TEXT_SLACK`] more bytes.
+    first: Option<Vec<u8>>,
+    values: TextColumn,
+    /// The segment with the values, if it's another one than that of the codes.
+    pub segment: Option<u32>,
+    /// Whether nothing in the texts may refer to that segment.
+    lasts: bool,
+    /// Compressed ones are only decoded once somebody needs many of them.
+    texts: OnceLock<EntryTexts>,
+    /// For how many rows entries were decoded [one by one](Self::one_by_one).
+    asked: AtomicUsize,
 }
 
-/// What texts can refer to that belongs to a column.
-#[derive(Clone)]
-enum Owned {
-    Text(Arc<Vec<u8>>),
-    Entries(Arc<TextEntries>),
+struct EntryTexts {
+    /// Empty in place of nulls. There's at least one, also if there are no entries.
+    texts: Vec<Bytes>,
+    /// What they refer to, if it's neither in the file nor belongs to the column with the values.
+    bytes: Vec<Vec<u8>>,
+}
+
+/// For something that's counted already.
+struct Counted;
+
+impl Memory for Counted {
+    fn take(&self, _: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn give_back(&self, _: usize) {}
+}
+
+/// The segments that the rows of a piece refer to.
+#[derive(Clone, Copy)]
+pub struct Sources<'s> {
+    pub segment: &'s [u8],
+    /// The one with the entries of its dictionary, which can be the same.
+    pub of_entries: &'s [u8],
 }
 
 /// What a column is made with.
@@ -76,10 +102,17 @@ enum Owned {
 pub struct Given<'g, 'a> {
     pub segment: &'g [u8],
     pub room: &'g Room<'a>,
-    /// Whether a text can match the conditions of the query.
-    pub can_match: &'g dyn Fn(&[u8]) -> bool,
+    pub wanted: WantedTexts<'g>,
     /// Whether entries are needed for longer than the bytes of the segment. Then nothing in them may be in there.
     pub lasts: bool,
+}
+
+/// Which texts can match the conditions of the query.
+#[derive(Clone, Copy)]
+pub struct WantedTexts<'g> {
+    pub can_match: &'g dyn Fn(&[u8]) -> bool,
+    /// The lengths of all that can, if these are known.
+    pub lengths: Option<&'g Lengths>,
 }
 
 /// Which rows somebody wants.
@@ -119,6 +152,12 @@ struct Buffers {
 /// Larger buffers aren't kept for the next query.
 const MOST_KEPT: usize = 4 << 20;
 
+/// Looking at texts of the right length first is worth it if there's at most one in so many. If one of them matches, they are decoded a second time.
+pub const WORTH_IT: usize = 4;
+
+/// Entries are decoded one by one for up to one row in so many entries, and then all of them.
+const ONE_BY_ONE: usize = 16;
+
 /// How many codes of OnPair are decoded at once. With more, there would have to be more room after the last text, because each of them can have 16 bytes.
 const AT_ONCE: usize = 256;
 
@@ -138,6 +177,15 @@ impl Rows<'_> {
         }
     }
 
+    /// Writes the numbers of these rows. If there are only few, the others aren't unpacked.
+    fn write<T: Stored>(&self, column: &Column, segment: &[u8], out: &mut Space<T>) {
+        let is_done = self.some.is_some_and(|some| are_few(some.len(), self.all.len()) && column.write_some(segment, self.all.start, some, out));
+        if !is_done {
+            column.write(segment, self.all.clone(), out, 0);
+            self.pick(out.numbers_mut());
+        }
+    }
+
     /// Calls this with each of them, counted from the first one.
     fn each(&self, mut then: impl FnMut(usize)) {
         match self.some {
@@ -147,19 +195,24 @@ impl Rows<'_> {
     }
 }
 
+/// Up to about a 20th of some rows, unpacking each of them on its own is faster than all of them together.
+pub fn are_few(some: usize, all: usize) -> bool {
+    some * 20 <= all
+}
+
 // ---- From arrays ----
 
 impl TextColumn {
     /// `None` if there's no fast way.
     pub fn of(array: &Array, given: Given) -> Option<Self> {
-        let Given { segment, room, can_match, .. } = given;
+        let Given { segment, room, wanted, .. } = given;
         let len = array.len;
         let valid = |valid| Bits::of_valid(valid, segment, room);
         let column = |texts: Texts, valid: Bits| TextColumn { len, texts, valid };
         let without_nulls = |array: &Array, target: Target| Column::of(array, target, segment, room).filter(|column| column.valid.is_all());
         let of_entries = |values: &Array, first: Option<&Values>| {
             Entries::are_worth_it(values.len, len).then_some(())?;
-            Some(Arc::new(TextEntries::new(first, &TextColumn::of(values, given)?, len, given)))
+            Some(Arc::new(TextEntries::new(first, TextColumn::of(values, given)?, len, None, given)))
         };
         let nulls = || column(Texts::Same { text: vec![0; TEXT_SLACK].into(), can_match: false }, Bits::All(false));
         Some(match &array.encoding {
@@ -167,7 +220,7 @@ impl TextColumn {
             Encoding::Constant(value) if value.valid.is_some() => nulls(),
             Encoding::Constant(value) => {
                 let text = with_slack(value, room);
-                column(Texts::Same { can_match: can_match(&text[..text.len() - TEXT_SLACK]), text: text.into() }, Bits::All(true))
+                column(Texts::Same { can_match: (wanted.can_match)(&text[..text.len() - TEXT_SLACK]), text: text.into() }, Bits::All(true))
             }
             Encoding::Same(of) => TextColumn::of(of, given)?,
             Encoding::Masked { values, valid: of_all } => TextColumn::of(values, given)?.and_valid(valid(of_all)?),
@@ -219,15 +272,6 @@ impl TextColumn {
         TextColumn { valid: self.valid.and(valid), ..self }
     }
 
-    /// What has to stay in memory for its texts, apart from the file and the space of a batch.
-    fn owned(&self) -> Option<Owned> {
-        match &self.texts {
-            Texts::Same { text, .. } => Some(Owned::Text(text.clone())),
-            Texts::OfEntries { entries, .. } => Some(Owned::Entries(entries.clone())),
-            Texts::Plain { .. } | Texts::Views { .. } | Texts::Compressed { .. } => None,
-        }
-    }
-
     /// Whether any row can match the conditions of the query. That only looks at texts that are there once for many rows.
     pub fn can_match(&self) -> bool {
         let is_null = matches!(self.valid, Bits::All(false));
@@ -248,77 +292,114 @@ fn with_slack(value: &Values, room: &Room) -> Vec<u8> {
 
 impl TextEntries {
     /// If there's a first one, it comes before the values. `rows` is how many have a code for one of them.
-    pub fn new(first: Option<&Values>, values: &TextColumn, rows: usize, given: Given) -> Self {
+    pub fn new(first: Option<&Values>, values: TextColumn, rows: usize, segment_number: Option<u32>, given: Given) -> Self {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
-        let Given { segment, room, can_match, lasts } = given;
+        let Given { segment, room, wanted, lasts } = given;
         let count = first.is_some() as usize + values.len;
         room.take(count + 1, size_of::<Bytes>());
-        let mut entries = TextEntries { texts: Vec::with_capacity(count + 1), count, valid: None, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: false, bytes: vec![], of_values: values.owned() };
-        let mut valid = vec![];
-        if let Some(first) = first {
-            let text = with_slack(first, room);
-            entries.texts.push(Bytes::new(&text[..text.len() - TEXT_SLACK]));
-            entries.bytes.push(text);
-            valid.push(first.is_valid(0));
+        let valid = (!values.valid.is_all() || first.is_some_and(|first| !first.is_valid(0))).then(|| {
+            let of_values = values.valid.all(segment, values.len, room);
+            Arc::new(first.iter().map(|first| first.is_valid(0)).chain(of_values).collect())
+        });
+        let first = first.map(|first| with_slack(first, room));
+        let is_compressed = values.are_compressed();
+        let mut entries = TextEntries { count, valid, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: true, first, values, segment: segment_number, lasts, texts: OnceLock::new(), asked: AtomicUsize::new(0) };
+        if is_compressed {
+            entries.values.count_all(segment, room);
+        } else {
+            let _ = entries.texts.set(entries.decode(segment, room));
         }
-        let mut space = TextSpace { copies: lasts, ..TextSpace::default() };
-        for start in (0..values.len).step_by(BATCH) {
-            space.clear();
-            values.write(segment, &Rows { all: start..values.len.min(start + BATCH), some: None }, &mut space, room);
-            entries.texts.append(&mut space.texts);
-            // Their addresses stay the same.
-            entries.bytes.append(&mut space.buffers.all);
-        }
-        if !values.valid.is_all() || valid.contains(&false) {
-            valid.extend(values.valid.all(segment, values.len, room));
-            entries.texts.iter_mut().zip(&valid).filter(|(_, valid)| !**valid).for_each(|(text, _)| *text = Bytes::default());
-            entries.valid = Some(Arc::new(valid));
-        }
-        // They are compared one after the other, which isn't worth it if there are many.
-        entries.can_match = count > rows / 8 + 1 || entries.any(segment, can_match);
-        if entries.texts.is_empty() {
-            entries.texts.push(Bytes::default());
-        }
+        entries.can_match = entries.any_can_match(rows, segment, wanted);
         entries
+    }
+
+    fn any_can_match(&self, rows: usize, segment: &[u8], wanted: WantedTexts) -> bool {
+        let first_can = self.first.as_ref().is_some_and(|first| self.is_valid(0) && (wanted.can_match)(&first[..first.len() - TEXT_SLACK]));
+        if first_can {
+            return true;
+        }
+        let (mut space, room) = (TextSpace::default(), Room::new(&Counted));
+        let batches = (0..self.values.len).step_by(BATCH).map(|start| start..self.values.len.min(start + BATCH));
+        let mut most = self.count / WORTH_IT;
+        // The first batch that has a match, or where that isn't quick to say. Then all texts are compared one after the other, which isn't worth it if there are many.
+        let any = batches.map(|rows| self.values.matching(segment, rows, wanted, &mut most, &mut space, &room).map(|matching| !matching.is_empty())).find(|any| *any != Some(false));
+        any.map_or(false, |any| any.unwrap_or_else(|| self.count > rows / 8 + 1 || self.any(segment, wanted.can_match)))
+    }
+
+    /// Whether so many rows should get their entries [one by one](TextColumn::write_few), because so few were needed so far that decoding all of them isn't worth it. Whoever asks has to do that then.
+    pub fn one_by_one(&self, rows: usize) -> bool {
+        self.texts.get().is_none() && self.asked.fetch_add(rows, Ordering::Relaxed) + rows <= self.count / ONE_BY_ONE
+    }
+
+    fn is_valid(&self, number: usize) -> bool {
+        self.valid.as_ref().is_none_or(|valid| valid[number])
+    }
+
+    /// All of them, given the bytes of their segment.
+    fn texts(&self, segment: &[u8]) -> &EntryTexts {
+        self.texts.get_or_init(|| self.decode(segment, &Room::new(&Counted)))
+    }
+
+    fn decode(&self, segment: &[u8], room: &Room) -> EntryTexts {
+        let mut all = EntryTexts { texts: Vec::with_capacity(self.count + 1), bytes: vec![] };
+        all.texts.extend(self.first.iter().map(|first| Bytes::new(&first[..first.len() - TEXT_SLACK])));
+        let mut space = TextSpace { copies: self.lasts, ..TextSpace::default() };
+        for start in (0..self.values.len).step_by(BATCH) {
+            space.clear();
+            self.values.write(Sources { segment, of_entries: segment }, &Rows { all: start..self.values.len.min(start + BATCH), some: None }, &mut space, room);
+            all.texts.append(&mut space.texts);
+            // Their addresses stay the same.
+            all.bytes.append(&mut space.buffers.all);
+        }
+        if let Some(valid) = &self.valid {
+            all.texts.iter_mut().zip(&**valid).filter(|(_, valid)| !**valid).for_each(|(text, _)| *text = Bytes::default());
+        }
+        if all.texts.is_empty() {
+            all.texts.push(Bytes::default());
+        }
+        all
     }
 
     /// Whether this is the case for any of the texts.
     fn any(&self, segment: &[u8], is_one: &dyn Fn(&[u8]) -> bool) -> bool {
-        let is_valid = |number: usize| self.valid.as_ref().is_none_or(|valid| valid[number]);
-        let mut all_bytes = vec![segment];
-        self.add_bytes(&mut all_bytes);
-        self.texts.iter().enumerate().filter(|(number, _)| is_valid(*number)).any(|(_, text)| {
-            if !text.has_address() {
-                let bytes = [text.first.to_le_bytes(), text.rest.to_le_bytes()].concat();
-                return is_one(&bytes[4..4 + text.len()]);
-            }
-            let within = |bytes: &[u8]| {
-                let start = (text.rest as usize).wrapping_sub(bytes.as_ptr() as usize);
-                bytes.get(start..start.checked_add(text.len())?).map(is_one)
-            };
-            all_bytes.iter().copied().find_map(within).expect("a text is where it was written to")
-        })
+        let mut buffers = vec![segment];
+        self.add_bytes(segment, &mut buffers);
+        self.texts(segment).texts.iter().take(self.count).enumerate().filter(|(number, _)| self.is_valid(*number)).any(|(_, text)| with_bytes(text, &buffers, is_one))
     }
 
     /// Everything that isn't in the file.
-    fn add_bytes<'t>(&'t self, to: &mut Vec<&'t [u8]>) {
-        to.extend(self.bytes.iter().map(|bytes| &bytes[..]));
-        match &self.of_values {
-            Some(Owned::Text(text)) => to.push(text),
-            Some(Owned::Entries(entries)) => entries.add_bytes(to),
-            None => {}
+    fn add_bytes<'t>(&'t self, segment: &[u8], to: &mut Vec<&'t [u8]>) {
+        to.extend(self.first.iter().chain(&self.texts(segment).bytes).map(|bytes| &bytes[..]));
+        match &self.values.texts {
+            Texts::Same { text, .. } => to.push(text),
+            Texts::OfEntries { entries, .. } => entries.add_bytes(segment, to),
+            Texts::Plain { .. } | Texts::Views { .. } | Texts::Compressed { .. } => {}
         }
     }
 
     #[cfg(test)]
-    pub fn get(&self, number: usize) -> Bytes {
-        self.texts[number]
+    pub fn get(&self, number: usize, segment: &[u8]) -> Bytes {
+        self.texts(segment).texts[number]
     }
 
-    /// For the engine.
-    pub fn dictionary(&self) -> Dictionary {
-        Dictionary { entries: self.texts.as_ptr(), count: self.texts.len(), number: self.number }
+    /// For the engine, given the bytes of the segment with the values.
+    pub fn dictionary(&self, segment: &[u8]) -> Dictionary {
+        let texts = &self.texts(segment).texts;
+        Dictionary { entries: texts.as_ptr(), count: texts.len(), number: self.number }
     }
+}
+
+/// Calls this with the bytes of a text, which are in one of these buffers if it isn't a short one.
+fn with_bytes<R>(text: &Bytes, buffers: &[&[u8]], then: impl FnOnce(&[u8]) -> R) -> R {
+    if !text.has_address() {
+        let bytes = [text.first.to_le_bytes(), text.rest.to_le_bytes()].concat();
+        return then(&bytes[4..4 + text.len()]);
+    }
+    let found = buffers.iter().find_map(|buffer| {
+        let start = (text.rest as usize).wrapping_sub(buffer.as_ptr() as usize);
+        buffer.get(start..start.checked_add(text.len())?)
+    });
+    then(found.expect("a text is where it was written to"))
 }
 
 // ---- To rows ----
@@ -340,6 +421,11 @@ impl TextSpace {
 }
 
 impl Buffers {
+    /// How large one is made that has to have so many bytes, because the next batches need about as much.
+    fn size(len: usize) -> usize {
+        len + len / 4
+    }
+
     /// The number of another one, with anything in it.
     fn next(&mut self, len: usize, room: &Room) -> usize {
         if self.used == self.all.len() {
@@ -348,8 +434,7 @@ impl Buffers {
         }
         let (buffer, counted) = (&mut self.all[self.used], &mut self.counted[self.used]);
         self.used += 1;
-        // The next batches need about as much.
-        let more = len + len / 4;
+        let more = Buffers::size(len);
         if len > *counted {
             room.take(more - *counted, 1);
             *counted = more;
@@ -370,15 +455,72 @@ impl TextColumn {
     /// The codes of some rows, and what they stand for, if that's how they are stored. Nulls have any code.
     pub fn codes(&self, segment: &[u8], rows: &Rows, out: &mut Space<i32>) -> Option<&TextEntries> {
         let Texts::OfEntries { codes, entries } = &self.texts else { return None };
-        if !rows.some.is_some_and(|some| some.len() * 20 <= rows.all.len() && codes.write_some(segment, rows.all.start, some, out)) {
-            codes.write(segment, rows.all.clone(), out, 0);
-            rows.pick(out.numbers_mut());
-        }
+        rows.write(codes, segment, out);
         Some(entries)
     }
 
+    pub fn are_compressed(&self) -> bool {
+        matches!(self.texts, Texts::Compressed { .. })
+    }
+
+    /// What rows have codes for, if they have any.
+    pub fn entries(&self) -> Option<&TextEntries> {
+        if let Texts::OfEntries { entries, .. } = &self.texts { Some(entries) } else { None }
+    }
+
+    /// The same as [`Self::write`] for rows that have codes, but without decoding the entries that they don't need.
+    pub fn write_few(&self, Sources { segment, of_entries }: Sources, rows: &Rows, space: &mut TextSpace, room: &Room) {
+        let Texts::OfEntries { codes, entries } = &self.texts else { unreachable!("only entries can be decoded one by one") };
+        rows.write(codes, segment, &mut space.codes);
+        let codes: Vec<usize> = space.codes.numbers()[..rows.len()].iter().map(|code| *code as usize).collect();
+        let mut wanted = codes.clone();
+        wanted.sort_unstable();
+        wanted.dedup();
+        // Those of the wanted ones, one after the other.
+        let (before, first) = (space.texts.len(), entries.first.is_some() as usize);
+        if let (Some(text), Some(0)) = (&entries.first, wanted.first()) {
+            space.texts.push(Bytes::new(&text[..text.len() - TEXT_SLACK]));
+        }
+        let of_values = &wanted[wanted.partition_point(|code| *code < first)..];
+        for wanted in of_values.chunk_by(|a, b| (a - first) / BATCH == (b - first) / BATCH) {
+            let start = (wanted[0] - first) / BATCH * BATCH;
+            let some: Vec<u32> = wanted.iter().map(|code| (code - first - start) as u32).collect();
+            entries.values.write(Sources { segment: of_entries, of_entries }, &Rows { all: start..entries.values.len.min(start + BATCH), some: Some(&some) }, space, room);
+        }
+        let texts = space.texts.split_off(before);
+        space.texts.extend(codes.iter().map(|code| texts[wanted.binary_search(code).expect("it's one of them")]));
+    }
+
+    /// Which of some rows can match, going by how long compressed texts are before they're decoded. `None` if more than this many have the right length. There can be nulls among those that it
+    /// returns.
+    pub fn matching(&self, segment: &[u8], rows: Range<usize>, wanted: WantedTexts, most: &mut usize, space: &mut TextSpace, room: &Room) -> Option<Vec<u32>> {
+        let (Texts::Compressed { lengths, .. }, Some(wanted_lengths)) = (&self.texts, wanted.lengths) else { return None };
+        lengths.write(segment, rows.clone(), &mut space.lengths, 0);
+        let mut found = wanted_lengths.find(&space.lengths.numbers()[..rows.len()]);
+        *most = most.checked_sub(found.len())?;
+        space.clear();
+        self.write(Sources { segment, of_entries: segment }, &Rows { all: rows, some: Some(&found) }, space, room);
+        let buffers: Vec<&[u8]> = space.buffers.all.iter().map(|buffer| &buffer[..]).collect();
+        let mut texts = space.texts.iter();
+        found.retain(|_| with_bytes(texts.next().expect("there's one for each row"), &buffers, wanted.can_match));
+        Some(found)
+    }
+
+    /// Counts the memory that all of its texts take, if they are compressed.
+    fn count_all(&self, segment: &[u8], room: &Room) {
+        let Texts::Compressed { codes, lengths, .. } = &self.texts else { return };
+        let mut space = Space::<i32>::default();
+        for start in (0..self.len).step_by(BATCH) {
+            let rows = start..self.len.min(start + BATCH);
+            lengths.write(segment, rows.clone(), &mut space, 0);
+            let all = space.numbers()[..rows.len()].iter().map(|len| *len as usize).sum::<usize>();
+            require(all <= codes.longest() * codes.len(), OTHER_LENGTH);
+            room.take(Buffers::size(all + AFTER), 1);
+        }
+    }
+
     /// Adds the texts of some rows, at most [`BATCH`]. There can be anything in place of nulls.
-    pub fn write(&self, segment: &[u8], rows: &Rows, space: &mut TextSpace, room: &Room) {
+    pub fn write(&self, Sources { segment, of_entries }: Sources, rows: &Rows, space: &mut TextSpace, room: &Room) {
         let (first, count) = (space.texts.len(), rows.len());
         if count == 0 {
             return;
@@ -388,11 +530,12 @@ impl TextColumn {
             Texts::OfEntries { entries, .. } => {
                 self.codes(segment, rows, &mut space.codes);
                 space.loaded = 0..0;
-                space.texts.extend(space.codes.numbers()[..count].iter().map(|code| entries.texts[*code as usize]));
+                let texts = &entries.texts(of_entries).texts;
+                space.texts.extend(space.codes.numbers()[..count].iter().map(|code| texts[*code as usize]));
                 if space.copies {
-                    let mut all_bytes = vec![segment];
-                    entries.add_bytes(&mut all_bytes);
-                    space.copy(first, &all_bytes, room);
+                    let mut buffers = vec![of_entries];
+                    entries.add_bytes(of_entries, &mut buffers);
+                    space.copy(first, &buffers, room);
                 }
             }
             Texts::Plain { place, starts } => {
@@ -424,8 +567,7 @@ impl TextColumn {
                 space.copy(first, &buffers, room);
             }
             Texts::Compressed { codes, starts, lengths } => {
-                lengths.write(segment, rows.all.clone(), &mut space.lengths, 0);
-                rows.pick(space.lengths.numbers_mut());
+                rows.write(lengths, segment, &mut space.lengths);
                 space.find_codes(segment, starts, rows);
                 let bytes = codes.write(segment, count, space, room);
                 space.texts.resize(first + count, Bytes::default());
@@ -449,11 +591,7 @@ impl TextSpace {
         let mut at = 0;
         for text in texts.iter_mut().filter(is_long) {
             let len = text.len();
-            let found = buffers.iter().find_map(|buffer| {
-                let start = (text.rest as usize).wrapping_sub(buffer.as_ptr() as usize);
-                buffer.get(start..start.checked_add(len)?)
-            });
-            bytes[at..at + len].copy_from_slice(found.expect("a text is in one of these"));
+            with_bytes(text, buffers, |text| bytes[at..at + len].copy_from_slice(text));
             text.rest = bytes[at..].as_ptr() as u64;
             at += len;
         }
@@ -467,15 +605,28 @@ impl TextSpace {
             self.ranges.push(start..end);
             return;
         }
-        starts.write(segment, rows.all.start..rows.all.end + 1, &mut self.starts, 0);
-        let starts = self.starts.numbers();
-        rows.each(|row| {
-            let (start, end) = (starts[row] as usize, starts[row + 1] as usize);
-            match self.ranges.last_mut() {
-                Some(last) if last.end == start && last.start <= end => last.end = end,
-                _ => self.ranges.push(start..end),
-            }
-        });
+        let (starts_of, ranges) = (&mut self.starts, &mut self.ranges);
+        let mut add = |start: i64, end: i64| match ranges.last_mut() {
+            Some(last) if last.end == start as usize && last.start <= end as usize => last.end = end as usize,
+            _ => ranges.push(start as usize..end as usize),
+        };
+        // Each text ends where the next one starts.
+        let mut both: Vec<u32> = vec![];
+        if are_few(2 * rows.len(), rows.all.len()) {
+            rows.each(|row| both.extend([row as u32, row as u32 + 1]));
+            both.dedup();
+        }
+        if !both.is_empty() && starts.write_some(segment, rows.all.start, &both, starts_of) {
+            let (starts, mut at) = (starts_of.numbers(), 0);
+            rows.each(|row| {
+                at += both[at..].iter().position(|of| *of as usize == row).expect("it's one of these");
+                add(starts[at], starts[at + 1]);
+            });
+        } else {
+            starts.write(segment, rows.all.start..rows.all.end + 1, starts_of, 0);
+            let starts = starts_of.numbers();
+            rows.each(|row| add(starts[row], starts[row + 1]));
+        }
     }
 }
 
@@ -488,6 +639,14 @@ impl Codes {
         }
     }
 
+    /// How many bytes a code can stand for.
+    fn longest(&self) -> usize {
+        match self {
+            Codes::OnPair { .. } => LONGEST_TOKEN,
+            Codes::Fsst { .. } => LONGEST_SYMBOL,
+        }
+    }
+
     /// Writes texts right after each other, given their lengths, and where their codes are. Returns the number of their buffer.
     fn write(&self, segment: &[u8], count: usize, space: &mut TextSpace, room: &Room) -> usize {
         let TextSpace { ranges, lengths, buffers, codes: some_codes, loaded, .. } = space;
@@ -496,16 +655,16 @@ impl Codes {
         // Before there's memory for them, because a file can say anything.
         let of_codes = ranges.iter().map(|range| range.len()).sum::<usize>();
         let is_possible = match self {
-            Codes::OnPair { .. } => of_codes <= all && all <= LONGEST_TOKEN * of_codes,
-            Codes::Fsst { .. } => all <= LONGEST_SYMBOL * of_codes,
+            Codes::OnPair { .. } => of_codes <= all,
+            Codes::Fsst { .. } => true,
         };
-        require(is_possible, OTHER_LENGTH);
+        require(is_possible && all <= self.longest() * of_codes, OTHER_LENGTH);
         let number = buffers.next(all + AFTER, room);
         let bytes = &mut buffers.all[number];
         let mut at = 0;
         match self {
             Codes::OnPair { codes, tokens } => {
-                // All of them follow each other, or there are parts here and there.
+                // All of them follow each other, or there are parts here and there. Unpacking single codes isn't faster than whole blocks, even for one row in a thousand.
                 let step = if ranges.len() == 1 { BATCH } else { BLOCK };
                 for range in ranges {
                     while range.start < range.end {

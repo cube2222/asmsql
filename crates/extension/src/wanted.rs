@@ -52,10 +52,35 @@ pub struct Needs {
     pub lists: ListPart,
     /// If these are all that's needed of the lists. A reader that [answers](crate::ReadBatch::answers) them doesn't have to make any.
     pub questions: Vec<ListQuestion>,
+    /// Of texts: patterns that the query compares them with. A reader that can say [which rows match](crate::ReadBatch::matching) doesn't have to make the texts for that. It can still need them for
+    /// something else.
+    pub patterns: Vec<TextPattern>,
 }
 
 impl Needs {
-    pub const ALL: Needs = Needs { is_for_filters: false, only_parts: false, lists: ListPart::All, questions: vec![] };
+    pub const ALL: Needs = Needs { is_for_filters: false, only_parts: false, lists: ListPart::All, questions: vec![], patterns: vec![] };
+}
+
+/// A pattern of `LIKE` that only consists of texts and `%`. Everything else isn't passed on, such as `ILIKE` and `_`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextPattern {
+    /// What's between each `%`. A text has to start with the first part and end with the last one, and both can be empty. The others aren't, and come between these, one after the other. There are at
+    /// least two parts, because a pattern without `%` is a comparison.
+    pub parts: Vec<Arc<[u8]>>,
+}
+
+impl TextPattern {
+    /// A simple version, for tests and for what a reader can't answer in another way.
+    pub fn matches(&self, text: &[u8]) -> bool {
+        let (Some((first, rest)), Some(last)) = (self.parts.split_first(), self.parts.last()) else { return false };
+        let within = &rest[..rest.len() - 1];
+        let Some(mut left) = text.strip_prefix(&**first).and_then(|text| text.strip_suffix(&**last)) else { return false };
+        // The first place of each part leaves the most for the next ones.
+        within.iter().all(|part| {
+            let found = left.windows(part.len()).position(|bytes| *bytes == **part);
+            found.inspect(|at| left = &left[at + part.len()..]).is_some()
+        })
+    }
 }
 
 /// How much of a list some functions need. Another list where that's the same is just as good for them, and can have far fewer values.
@@ -114,4 +139,20 @@ impl ListQuestion {
 pub enum ListValue {
     Number(i64),
     Text(Arc<[u8]>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns() {
+        let matches = |pattern: &str, text: &str| TextPattern { parts: pattern.split('%').map(|part| part.as_bytes().into()).collect() }.matches(text.as_bytes());
+        for (pattern, text) in [("%", ""), ("%", "abc"), ("a%", "a"), ("%c", "abc"), ("%b%", "abc"), ("a%c", "ac"), ("%a%b%", "xaxbx"), ("%aa%a%", "aaa"), ("ab%b%", "abb"), ("%ä%", "xäx")] {
+            assert!(matches(pattern, text), "{pattern} and {text}");
+        }
+        for (pattern, text) in [("a%", ""), ("a%", "ba"), ("%c", "cb"), ("%b%", "ac"), ("aba%aba", "aba"), ("%a%b%", "ba"), ("%aa%aa%", "aaa"), ("ab%b%", "ab"), ("%b%b", "ab")] {
+            assert!(!matches(pattern, text), "{pattern} and {text}");
+        }
+    }
 }

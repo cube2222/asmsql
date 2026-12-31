@@ -50,6 +50,12 @@ impl Pattern {
         (start.1 == part.len()).then_some(start.0)
     }
 
+    /// What's between each `%`, if there's nothing else in it that stands for several characters.
+    pub fn texts(&self) -> Option<Vec<Vec<u8>>> {
+        let text = |part: &Vec<Symbol>| Some(start(part)).filter(|(_, symbols)| *symbols == part.len()).map(|(text, _)| text);
+        self.parts.iter().map(text).collect()
+    }
+
     /// All strings that match start with this. Also returns whether all that do match.
     pub fn prefix(&self) -> (Vec<u8>, bool) {
         let (bytes, symbols) = start(&self.parts[0]);

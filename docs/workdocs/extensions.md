@@ -105,6 +105,7 @@ struct ReadWith<'s> {
 
 | | |
 |---|---|
+| **`Needs::patterns`**, and `ReadBatch::matching` | Patterns such as `'%x%'` that a query compares a column with. A format can say itself which rows match, which can be far less work than making the texts. If it doesn't, or not for some batch, the engine does it. |
 | **`Hints`**, and `Needs` of each column | Conditions, a limit, which columns filters need first, and questions about a column, such as `a[1]`. The engine checks every row again. (Both are there, in `extension/src/wanted.rs`.) |
 | **`Table::pieces` and `statistics`** | Then the engine skips row groups, answers from footers, and reads the best ones first. It gives the reader the pieces that are needed, in the order in which it wants them. That's the only thing that a format can't ignore, but only one that has pieces gets it |
 | **`Table::prepare`** | Reads what the table still needs to know for a scan, such as the zones of Vortex. It's asynchronous, and gets all hints. What it reads stays with the table, so it's counted as memory of the statement. The engine waits for it right before each scan, because only then does it know the keys from other tables of a join. So estimates for the order of joins, which are made earlier, don't know the zones yet, unless they were read for another scan |

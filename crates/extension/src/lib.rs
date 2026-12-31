@@ -47,5 +47,5 @@ pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, Storage};
 pub use table::{FEW_KEYS, MOST_PLACES, Other, Pieces, Preparing, Sample, Table};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
-pub use wanted::{Hints, ListPart, ListQuestion, ListValue, Needs, Wanted, WantedColumn};
+pub use wanted::{Hints, ListPart, ListQuestion, ListValue, Needs, TextPattern, Wanted, WantedColumn};
 pub use zones::{CYCLE, Zone};

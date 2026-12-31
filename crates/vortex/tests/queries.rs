@@ -118,6 +118,8 @@ fn several_files() {
             "SELECT * FROM (SELECT * FROM t WHERE filename LIKE '%/1.%') ORDER BY id DESC, price, text LIMIT 5",
             "SELECT zone, part, text, price, id FROM t WHERE filename LIKE '%/1.%' AND zone = 1 ORDER BY id, price, text LIMIT 5 OFFSET 700",
             "SELECT count(*), min(id), max(id), sum(price) FROM t WHERE zone = 1",
+            // Only the best rows are read, and a function of a text leaves out some of them.
+            "SELECT id, price, text, upper(text) FROM (SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY zone, id % 500 ORDER BY id DESC, price, text) = 1) WHERE length(text) % 2 = 1 ORDER BY ALL",
             "SELECT count(*), min(text), max(price) FROM t WHERE id BETWEEN 9000 AND 9100",
             "SELECT x.id, x.text FROM t AS x JOIN (SELECT 16000 + i AS id FROM generate_series(1, 5) AS s(i)) AS y ON x.id = y.id ORDER BY ALL",
         ] {

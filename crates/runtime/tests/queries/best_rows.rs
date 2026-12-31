@@ -264,7 +264,17 @@ fn first_row_of_each(columns: &[TestColumn], random: &mut Random) -> String {
     let filter = random.pick(&["", "", " WHERE id % 5 <> 1", " WHERE small32_some > 20", " WHERE id < 0", " WHERE randomvarchar_never > 'b' AND id > 7"]);
     let number = format!("row_number() OVER (PARTITION BY {partition}{order})");
     let first = random.pick(&["n = 1", "n <= 1", "n < 2", "n = 1 AND id % 3 > 0", "n = 1 AND (small32_some > 0 OR n > 5)"]);
-    match random.below(8) {
+    match random.below(10) {
+        // Some of these rows are left out by a function of a text, or looked up by it, and then others need the same text.
+        8 | 9 => {
+            let (text, other) = (*random.pick(&["randomvarchar_never", "extremevarchar_some"]), list(2, random));
+            let w = format!("SELECT w.{text}, w.id, {}, length(w.{text}) AS l, {other} FROM (SELECT * FROM t{filter} QUALIFY {number} = 1) AS w", random.pick(&["1 AS o", "upper(w.randomvarchar_never) AS o"]));
+            match random.below(3) {
+                0 => format!("{w} WHERE length({text}) % 3 = 1"),
+                1 => format!("{w} WHERE lower({text}) > 'c' AND id % 3 > 0 AND length({text}) % 5 > 0"),
+                _ => format!("{w} JOIN (SELECT DISTINCT lower({text}) AS u FROM t WHERE id % 3 = 1) AS o ON o.u = lower(w.{text})"),
+            }
+        }
         0 | 1 => format!("SELECT {kept} FROM t{filter} QUALIFY {}", first.replace("n ", &format!("{number} "))),
         2 => format!("SELECT id, {kept}, {number} AS n FROM t{filter} QUALIFY {first}"),
         3 => format!("SELECT * FROM (SELECT *, {number} AS n FROM t{filter}) AS w WHERE {first}"),
@@ -355,6 +365,56 @@ fn groups_find_the_same_rows_as_sorting() {
         }
     }
     println!("compared {compared} results");
+}
+
+/// Only the best rows are read of a file, then a filter or a join leaves out some of them, by something that's calculated from a column. After that, others need the same column in the rows that are
+/// left. That's for all formats, and for texts, JSON, lists, and columns with a dictionary.
+#[test]
+fn several_things_of_the_same_column() {
+    let folder = Directory::new("best-rows");
+    // Each key has 20 rows, and each of the texts comes a few times.
+    let rows = "SELECT i AS id, (i * 7919) % 3000 AS k, 'a text with the number ' || (i * 31) % 9000 AS t, CASE WHEN i % 5 > 0 THEN 'text ' || (i * 17) % 40 END AS few, \
+        CASE WHEN i % 7 > 0 THEN repeat('z', i % 30) || i END AS u, json_object('a', i % 11, 'b', 'value ' || i, 'c', [i, i + 1]) AS j FROM range(60000) AS r(i)";
+    let mut engines: Vec<(String, Engine)> = vec![];
+    let everything: std::collections::BTreeSet<_> = Optimization::ALL.into_iter().collect();
+    for (name, options) in [
+        ("without optimizations", Options { optimizer: OptimizerOptions { without: everything, ..Default::default() }, ..Default::default() }),
+        ("default", Options::default()),
+        ("filters first", Options { filtering: Filtering::First, optimizer: OptimizerOptions { most_kept: Some(0), ..Default::default() }, ..Default::default() }),
+        ("filters together", Options { filtering: Filtering::Together, optimizer: OptimizerOptions { most_kept: Some(0), ..Default::default() }, ..Default::default() }),
+    ] {
+        engines.push((name.into(), Engine::new(Options { threads: 3, ..options })));
+    }
+    let path = |ending: &str| folder.0.join(format!("t.{ending}")).display().to_string();
+    for (ending, options) in [("parquet", " (ROW_GROUP_SIZE 7000)"), ("csv", ""), ("json", "")] {
+        engines[0].1.query(&format!("COPY ({rows}) TO '{}'{options}", path(ending))).unwrap();
+    }
+    let best = "(SELECT * FROM {t} QUALIFY row_number() OVER (PARTITION BY k ORDER BY id DESC) = 1) AS w";
+    let queries = [
+        format!("SELECT id, t, few, u FROM {best} WHERE upper(t) LIKE '%7'"),
+        format!("SELECT id, t, few, upper(few), u FROM {best} WHERE length(few) = 7"),
+        format!("SELECT id, t, few, u, lower(u) FROM {best} WHERE length(u) % 4 = 1 AND id % 3 > 0"),
+        format!("SELECT id, u FROM {best} WHERE upper(t) LIKE '%7' AND length(u) % 2 = 0 AND length(t) > 26"),
+        format!("SELECT id, j->>'b', j, j->'c'->>1 FROM {best} WHERE (j->>'a')::BIGINT = 3"),
+        format!("SELECT few, count(*), max(id), max(j->>'b') FROM {best} WHERE upper(few) > 'TEXT 3' AND j->>'b' > 'value 3' GROUP BY few"),
+        format!("SELECT w.id, w.t, o.t, w.u FROM {best} JOIN (SELECT t, id FROM {{t}} WHERE id < 5000) AS o ON upper(o.t) = upper(w.t)"),
+        // Stored for one more join.
+        format!("SELECT w.id, w.t, o.t, g.t, g.n FROM {best} JOIN (SELECT t, id FROM {{t}} WHERE id BETWEEN 3000 AND 4000) AS o ON upper(o.t) = upper(w.t) JOIN (SELECT t, count(*) AS n FROM {{t}} GROUP BY t) AS g ON g.t = w.t"),
+        "SELECT id, t, upper(t), u FROM {t} WHERE length(u) % 3 = 1 ORDER BY upper(t), id LIMIT 300".to_string(),
+        format!("SELECT id, t, few, j->>'b' FROM {best} WHERE upper(t) LIKE '%7' AND j->>'a' = '5' ORDER BY id % 100, id LIMIT 20"),
+    ];
+    for query in &queries {
+        let expected = exact_rows(&engines[0].1, &query.replace("{t}", &format!("({rows})")));
+        assert!(expected.len() > 3, "{query}");
+        for ending in ["parquet", "csv", "json"] {
+            for (name, engine) in &engines {
+                let sql = query.replace("{t}", &format!("'{}'", path(ending)));
+                let own = exact_rows(engine, &sql);
+                let differs = own.iter().zip(&expected).position(|(own, expected)| own != expected).unwrap_or(own.len().min(expected.len()));
+                assert!(own == expected, "{ending}, {name}: {sql}: {} rows instead of {}, and row {differs} has {}", own.len(), expected.len(), differences(own.get(differs), expected.get(differs)));
+            }
+        }
+    }
 }
 
 /// What a statement says about it, and that this is the right decision: small rows stay in the groups, and large ones are read again, unless they are from a join.

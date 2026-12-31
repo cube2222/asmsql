@@ -14,9 +14,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** queries over [PostgreSQL](workdocs/postgresql.md) (step 14), leaving out rows in [Vortex](workdocs/vortex.md) files, and a design for working with dictionary codes (step 13). Next to it: two mistakes that SQLStorm has found with [tables on disk](workdocs/spilling.md), and then results between the parts of a statement.
+**Running now:** [PostgreSQL](workdocs/postgresql.md) (step 14), leaving out rows in [Vortex](workdocs/vortex.md) files, a trial of joins that look up each entry of a dictionary only once (step 13), and results between the parts of a statement [on disk](workdocs/spilling.md). SQLStorm runs next to it, with tables on disk.
 
-**The whole suite** passed on 2026-12-31, with 1,419 tests, after `ATTACH`.
+**The whole suite** passed on 2026-12-31, with 1,424 tests, after `init.sql` and two fixes for joins on disk.
 
 **Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
 
@@ -61,7 +61,7 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 
 They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
 
-1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` comes with the next merge. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
+1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
 2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and passes on conditions, keys, limits and groups. Next are queries over it. [Measurements](research/20261230-postgresql.md)
 3. **[Vortex](workdocs/vortex.md):** queries can read these files, with kernels for numbers and texts. Next is leaving out rows and opening each dictionary only once, and then it's measured. Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. [Measurements](research/20261230-vortex.md)
 

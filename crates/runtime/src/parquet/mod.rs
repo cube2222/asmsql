@@ -17,16 +17,17 @@ pub mod thrift;
 mod wide;
 
 use crate::{
-    Bounds, Error, Facts, Result, Schema, Type, Zone,
+    Bounds, START_MEMORY, Error, Facts, Result, Schema, Type, Zone,
     bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
     converted::{ADVICE, ADVICE_FOR_NAMES, Other},
-    file_table::Contents,
+    file_table::{Contents, FileTable},
     from_file::FromFile,
     formats::{NewTable, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
     outputs::{Outputs, OutputsBuffers},
+    reader::{self, Helping, Own, ReadWith, Reader, Reading},
     sample,
     schedule::{Fetch, Fetched, Stop},
     sink::BATCH,
@@ -585,7 +586,83 @@ fn pieces_of(files: &[ParquetFile]) -> (Arc<[Piece]>, Arc<[usize]>) {
     (pieces.into(), first.into())
 }
 
+/// A morsel on its way, and what was fetched for it. Threads that get some of it share that.
+struct OwnPart {
+    morsel: Morsel,
+    data: Option<Arc<Fetched>>,
+}
+
+/// See [`Reader`].
+struct ParquetReader<'s> {
+    table: ParquetTable,
+    skipping: Skipping,
+    /// How many morsels there are.
+    count: usize,
+    with: ReadWith<'s>,
+}
+
+impl Reader for ParquetReader<'_> {
+    fn run(&self, reader::Part { file, pieces, own: part, data }: reader::Part, own: &mut Own, memory: &ReadMemory, to: &mut FromFile, helping: &Helping) -> Result<()> {
+        let OwnPart { morsel, data: shared } = *part.downcast().expect("it's one of its own");
+        let data = shared.unwrap_or_else(|| Arc::new(data.expect("it was fetched")));
+        let give = |morsel| (helping.give)(reader::Part { file, pieces: pieces.clone(), own: Box::new(OwnPart { morsel, data: Some(data.clone()) }), data: None });
+        let sharing = Sharing { helpers: helping.helpers, give: &give, least: self.with.options.parts.least };
+        self.table.run(morsel, &data, (&self.skipping, &self.with), own.get(), memory, to, &sharing)
+    }
+
+    fn finish(&self, fetched: usize) {
+        if self.with.scan.best_first.is_some() && fetched < self.count {
+            self.with.stop.note(|| format!("{fetched} of {} row groups were read, because the others have nothing that comes early enough", self.count));
+        }
+        self.skipping.results().for_each(|result| self.with.stop.note(|| result));
+    }
+}
+
 impl ParquetTable {
+    /// See [`Reading`].
+    pub(crate) fn read<'s>(&self, files: &FileTable, with: ReadWith<'s>) -> Reading<'s> {
+        let ReadWith { scan, wanted, chosen, is_sample, is_alone, threads, options, first: number, stop, .. } = with;
+        // Nobody knows where the first of the chosen rows are.
+        let (known, enough) = (files.known().expect("row groups are its pieces"), scan.enough.filter(|_| chosen.is_none()));
+        let mut morsels = self.morsels(wanted, known.needed(scan, enough), scan.finds_places, chosen);
+        let numbers = morsels.last().map_or(0, |(morsel, _)| morsel.number + self.parts_in(morsel).len());
+        for (morsel, fetch) in &mut morsels {
+            (morsel.number, fetch.number) = (morsel.number + number, fetch.number + number);
+        }
+        if is_sample {
+            self.sample(wanted, &mut morsels);
+        }
+        let best = scan.best_first.as_ref().map(|best| self.best_first(known, &mut morsels, best));
+        let is_certain = !scan.is_filtered && chosen.is_none() && scan.best_first.as_ref().is_some_and(|best| !best.are_groups);
+        if let Some(bounds) = best.clone().filter(|_| is_certain) {
+            bounds.into_iter().enumerate().for_each(|(key, bound)| stop.tighten(key, Some(bound)));
+        }
+        if is_alone && !is_sample {
+            stop.note(|| self.reading(wanted, &morsels));
+        }
+        let first = |count: usize| morsels.iter().take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>();
+        // The network should be busy right away.
+        let most = if files.is_remote() { options.memory } else { START_MEMORY.max(first(2 * threads)) };
+        let start = match &best {
+            // At least the ones that can be this good are read in any case.
+            Some(bounds) => {
+                let can_be_good = |least: &[Start]| least.iter().zip(bounds).any(|(least, bound)| bound.admits(least));
+                first(morsels.iter().filter(|(_, fetch)| can_be_good(&fetch.least)).count().max(threads)).min(most)
+            }
+            // The first morsel of each thread can be enough.
+            None if scan.can_end_early => first(threads).min(START_MEMORY),
+            None => most,
+        };
+        // A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
+        let skipping = Skipping::new(self, wanted, scan, is_sample || chosen.is_some(), options.skip);
+        let (count, each) = (morsels.len(), self.usual_memory(wanted, &morsels));
+        let table = self.clone();
+        let part = move |(morsel, fetch): (Morsel, Fetch)| (reader::Part { file: morsel.file, pieces: table.parts_in(&morsel), own: Box::new(OwnPart { morsel, data: None }), data: None }, fetch);
+        let parts = self.narrowed(morsels, wanted, skipping.clone(), stop).map(part).boxed();
+        let reader = Box::new(ParquetReader { table: self.clone(), skipping, count, with });
+        Reading { parts, reader, count, may_share: true, numbers, each, ahead: [start, options.memory - files.in_memory], in_order: false }
+    }
+
     /// With files that are open already. There has to be at least one. The table has the rows in their order, and its moments are shown in this zone.
     fn of_files(files: Vec<ParquetFile>, columns_of: ColumnsOf, zone: Zone, rows_of_part: usize) -> Result<Self> {
         let (mut columns, mut names, mut composite, mut unsupported) = (vec![], vec![], BTreeMap::new(), vec![]);
@@ -813,16 +890,6 @@ impl ParquetTable {
         !rows.is_empty()
     }
 
-    /// The same with numbers that start here, if others come before this table. Also returns how many numbers they have.
-    pub(crate) fn morsels_after(&self, first: usize, wanted: &Wanted, needed: impl Iterator<Item = usize>) -> (Vec<(Morsel, Fetch)>, usize) {
-        let mut morsels = self.morsels(wanted, needed, false, None);
-        let count = morsels.last().map_or(0, |(morsel, _)| morsel.number + self.parts_of(&self.files[morsel.file].metadata.row_groups[morsel.row_group]));
-        for (morsel, fetch) in &mut morsels {
-            (morsel.number, fetch.number) = (morsel.number + first, fetch.number + first);
-        }
-        (morsels, count)
-    }
-
     /// Which parts of the table a morsel is made of. Later, others can take some of them.
     pub(crate) fn parts_in(&self, morsel: &Morsel) -> Range<usize> {
         morsel.place..morsel.place + self.parts_of(&self.files[morsel.file].metadata.row_groups[morsel.row_group])
@@ -944,7 +1011,7 @@ impl ParquetTable {
         &self,
         mut morsel: Morsel,
         data: &Fetched,
-        Reading { skipping, wanted: of_table, stop }: &Reading,
+        (skipping, ReadWith { wanted: of_table, stop, .. }): (&Skipping, &ReadWith),
         buffers: &mut Vec<Buffers>,
         memory: &ReadMemory,
         to: &mut FromFile,
@@ -1128,7 +1195,7 @@ impl ParquetTable {
                     }
                 }
             };
-            readers.push(Reader { kind, next: 0, place });
+            readers.push(OpenColumn { kind, next: 0, place });
         }
         Ok(RowGroupBatch { readers, row_groups: &file.metadata.row_groups, row_group: morsel.row_group, before: None, start: 0, rows: 0 })
     }
@@ -1152,14 +1219,6 @@ fn numbers(wanted: &Wanted) -> Vec<usize> {
     wanted.columns.iter().map(|column| column.number).collect()
 }
 
-/// What a scan does with all of its morsels.
-pub(crate) struct Reading<'a> {
-    pub skipping: &'a Skipping,
-    /// What's fetched goes by the columns in here, also if a file has them in another way.
-    pub wanted: &'a Wanted,
-    pub stop: &'a Stop,
-}
-
 /// What a morsel needs from its file.
 struct Needed<'k> {
     columns: &'k [WantedColumn],
@@ -1168,7 +1227,8 @@ struct Needed<'k> {
     places: Vec<usize>,
 }
 
-struct Reader<'a> {
+/// A column that's being read.
+struct OpenColumn<'a> {
     kind: ReaderKind<'a>,
     /// The first row that it hasn't looked at.
     next: usize,
@@ -1197,7 +1257,7 @@ enum ReaderKind<'a> {
 
 /// The current batch of a row group.
 struct RowGroupBatch<'a> {
-    readers: Vec<Reader<'a>>,
+    readers: Vec<OpenColumn<'a>>,
     /// All row groups of its file, and the number of its own.
     row_groups: &'a [RowGroup],
     row_group: usize,
@@ -1216,7 +1276,7 @@ impl<'a> RowGroupBatch<'a> {
 
     /// Panics if the file is broken.
     fn read_trusted(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<ColumnValues>> {
-        let Reader { kind, next, .. } = &mut self.readers[column];
+        let OpenColumn { kind, next, .. } = &mut self.readers[column];
         if matches!(kind, ReaderKind::Presence(_)) && rows.is_some() {
             // Picking some of the rows wouldn't be faster.
             return Ok(None);
@@ -1251,7 +1311,7 @@ impl<'a> RowGroupBatch<'a> {
 
     /// A reader of lists, how many rows it has to skip, or `None` if it's done with this batch already, and where it is.
     fn lists(&mut self, column: usize) -> (&mut ListReader<'a>, Option<usize>, Place<'a>) {
-        let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[column] else { unreachable!("it has lists") };
+        let OpenColumn { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[column] else { unreachable!("it has lists") };
         let before = std::mem::replace(next, self.start + self.rows);
         (reader, self.start.checked_sub(before), *place)
     }

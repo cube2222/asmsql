@@ -54,7 +54,7 @@ trait Opener {
 
 ### A table says what it knows, and the engine does the skipping
 
-**What a format has to do** is two traits with three functions. (Draft of 2026-12-31. The code still has `Contents` in `file_table.rs` instead.)
+**What a format has to do** is two traits with three functions. (Draft of 2026-12-31. `Reader`, `Reading` and `Part` are in `runtime/src/reader.rs`, and Parquet, CSV and JSON use them. `Table` is still `Contents` in `file_table.rs`.)
 
 ```rust
 trait Table {
@@ -81,6 +81,15 @@ struct Wanted {
     hints: Hints,
 }
 ```
+
+**What the code has beyond this,** which only moves into the interface if a format there needs it:
+
+| | |
+|---|---|
+| **`Reading`** also says how many parts there are, how much memory a thread takes, how far to read ahead, and whether one thread should read all parts in their order | All of them can have defaults. Without them, the engine reads ahead as far as there's room |
+| **`Reader::feeders` and `feed`** | Threads that make more parts, for large gzip and zstd files. That's gone once the engine decompresses files for all formats (step 4) |
+| **`Reader::finish`** | Notes for the record of a statement |
+| **`ReadWith`** | What becomes `Wanted` and `Services`. `scan` is only left for the best rows and for samples, and `failure`, `pool`, `io` and `limit` only for CSV and JSON |
 
 **What it may do** saves work, and a format that ignores all of it still returns the right result:
 

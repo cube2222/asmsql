@@ -16,8 +16,8 @@ use crate::{
     Error, Result,
     broken::reading,
     decompress::{Decompressor, Frames, Kind},
-    limit::{Counted, QueryMemory, ReadMemory},
-    schedule::{Budget, BufferPool, Fetch, Fetched, Reservation, Stop},
+    limit::{Counted, ReadMemory},
+    schedule::{Budget, BufferPool, Fetch, Fetched, Reservation},
     storage::FileBytes,
 };
 use compiler::LINES_SLACK;
@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
     time::{Duration, Instant},
 };
-use tokio::{runtime::Runtime, task::JoinHandle};
+use tokio::task::JoinHandle;
 
 /// How files are split.
 #[derive(Clone, Copy)]
@@ -175,17 +175,9 @@ pub struct Progress {
 /// What the threads that only decompress need.
 pub struct Streams<'a, 'q> {
     pub scan: &'a Scan<'q>,
-    /// The files that they take, one after the other.
-    pub files: &'a [usize],
-    pub progress: &'a Progress,
     /// How many threads go through the lines.
     pub threads: usize,
-    /// How many pieces of a file to read ahead.
-    pub ahead: usize,
-    pub io: &'a Runtime,
     pub budget: Arc<Budget>,
-    pub memory: &'a QueryMemory,
-    pub stop: &'a Stop,
 }
 
 /// If the first frame has more bytes than this, a file is decompressed by a single thread. `pzstd` makes frames of up to 8 MB before they're compressed.
@@ -202,14 +194,14 @@ impl Streams<'_, '_> {
     /// Decompresses files until there are none left. They have more than one piece. `ready` passes on the pieces, and returns false if nobody needs them anymore.
     pub fn run(&self, ready: &dyn Fn(Result<(Morsel, Fetched)>) -> bool) {
         let mut decompressor = Decompressor::default();
-        while let Some(file) = self.files.get(self.progress.next.fetch_add(1, Relaxed)) && !self.stop.is_stopped() {
+        while let Some(file) = self.scan.streamed.get(self.scan.progress.next.fetch_add(1, Relaxed)) && !self.scan.stop.is_stopped() {
             // Each file counts its memory on its own, and the next one uses it again.
             let run = || self.file(*file, &mut decompressor, ready).err().flatten().map_or(Ok(()), Err);
             if let Err(error) = reading(|| self.scan.table.files[*file].storage.name(), run) {
                 ready(Err(error));
                 return;
             }
-            self.progress.done.fetch_add(1, Relaxed);
+            self.scan.progress.done.fetch_add(1, Relaxed);
         }
     }
 
@@ -219,7 +211,7 @@ impl Streams<'_, '_> {
         let send = |morsel: Morsel, data: Fetched| if ready(Ok((morsel, data))) { Ok(()) } else { Err(None) };
         let mut held = VecDeque::new();
         // If only the first rows are needed, there's only room for one piece at a time.
-        if self.ahead > 0 {
+        if self.scan.ahead > 0 {
             held.push_back(input.next(false)?);
             let is_done = match Kind::of(&held[0].0.ranges[0]) {
                 Kind::Zstd => self.frames(file, &mut input, &mut held, &send)?,
@@ -230,7 +222,7 @@ impl Streams<'_, '_> {
                 return Ok(());
             }
         }
-        let memory = ReadMemory::new(self.memory);
+        let memory = ReadMemory::new(self.scan.memory);
         let most = self.scan.pieces.chunk;
         decompressor.start();
         let mut start = 0;
@@ -250,7 +242,7 @@ impl Streams<'_, '_> {
             start += len as u64;
             if len >= most {
                 // Whoever has the piece waits for these, so they can't wait for room in the budget.
-                let _reservation = self.memory.reserve(3 * most).map_err(error)?;
+                let _reservation = self.scan.memory.reserve(3 * most).map_err(error)?;
                 self.rest(file, decompressor, &sender, &mut start)?;
             }
             decompressor.count(&memory);
@@ -264,7 +256,7 @@ impl Streams<'_, '_> {
         loop {
             match sender.send_timeout(chunk, PATIENCE) {
                 Ok(()) => return Ok(()),
-                Err(SendTimeoutError::Timeout(left)) if !self.stop.is_stopped() => chunk = left,
+                Err(SendTimeoutError::Timeout(left)) if !self.scan.stop.is_stopped() => chunk = left,
                 Err(_) => return Err(None),
             }
         }
@@ -312,7 +304,7 @@ impl Streams<'_, '_> {
             return Ok(false);
         }
         let mut reservations: VecDeque<Reservation> = held.drain(..).filter_map(|(_, reservation)| reservation).collect();
-        let mut in_memory = self.memory.nothing();
+        let mut in_memory = self.scan.memory.nothing();
         // The first byte that wasn't passed on, and the end of a frame that was found already.
         let mut start = 0;
         for piece in 0..input.pieces {
@@ -362,7 +354,7 @@ impl Streams<'_, '_> {
     /// [frames](Self::frames).
     fn blocks(&self, file: usize, input: &mut Input, held: &mut VecDeque<(Fetched, Option<Reservation>)>, send: &dyn Fn(Morsel, Fetched) -> Ended<()>) -> Ended<bool> {
         // Each file has a thread that decompresses it from start to end. With enough of them, all threads have something to do, and that costs less.
-        let threads = self.threads as f64 / (self.files.len() - self.progress.done.load(Relaxed)) as f64;
+        let threads = self.threads as f64 / (self.scan.streamed.len() - self.scan.progress.done.load(Relaxed)) as f64;
         if input.pieces == 1 || threads <= 2.0 {
             return Ok(false);
         }
@@ -404,14 +396,14 @@ struct Input<'a, 'q> {
 impl Input<'_, '_> {
     /// The next piece, and room for what comes out of it. Whoever has other pieces that weren't passed on can't wait for room, because that may never come. So then, there may be none.
     fn next(&mut self, has_others: bool) -> Ended<(Fetched, Option<Reservation>)> {
-        let Streams { scan, io, budget, stop, .. } = self.streams;
-        let Pieces { size, chunk, .. } = scan.pieces;
-        while self.next < self.pieces && self.reads.len() <= self.streams.ahead {
+        let Streams { scan, budget, .. } = self.streams;
+        let Scan { io, stop, pieces: Pieces { size, chunk, .. }, .. } = scan;
+        while self.next < self.pieces && self.reads.len() <= self.streams.scan.ahead {
             if !stop.needs(self.first + 2 * self.next) {
                 break;
             }
-            let start = self.next as u64 * size as u64;
-            let range = start..self.file.size.min(start + size as u64);
+            let start = self.next as u64 * *size as u64;
+            let range = start..self.file.size.min(start + *size as u64);
             let bytes = (range.end - range.start) as usize + chunk + 2 * LINES_SLACK;
             let reservation = match budget.try_reserve(bytes) {
                 // What's there already can go on without this one.
@@ -429,10 +421,10 @@ impl Input<'_, '_> {
     }
 
     fn wait_for<T>(&self, work: impl Future<Output = T>) -> Ended<T> {
-        self.streams.io.block_on(async {
+        self.streams.scan.io.block_on(async {
             tokio::select! {
                 biased;
-                () = self.streams.stop.stopped() => Err(None),
+                () = self.streams.scan.stop.stopped() => Err(None),
                 done = work => Ok(done),
             }
         })

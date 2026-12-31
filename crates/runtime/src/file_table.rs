@@ -2,7 +2,7 @@
 //! scan needs, the numbers of the rows, and [casts](crate::converted) if a file has other types than the table. A format only knows [what's in them](Contents).
 
 use crate::{
-    Error, Result, Storage,
+    ColumnBuffers, Error, Result, Storage,
     batch::TextKernels,
     chosen::ChosenRows,
     converted::{Casts, Other},
@@ -11,8 +11,8 @@ use crate::{
     from_file::FromFile,
     limit::ReadMemory,
     lines::{LineFile, LineTable},
-    outputs::OutputsBuffers,
     parquet::ParquetTable,
+    reader::{Helping, Part, ReadWith, Reader, Reading},
     sink::Sink,
     skipping::{Known, Pieces},
     union::SideSink,
@@ -22,7 +22,6 @@ use compiler::{Facts, Scan, Schema, Type};
 use extension::OpenFile;
 use std::{
     collections::HashSet,
-    ops::Range,
     sync::{Arc, OnceLock},
 };
 
@@ -233,6 +232,14 @@ impl FileTable {
         self.columns.needed_files(scan)
     }
 
+    /// Starts to read the files.
+    pub(crate) fn start<'s>(&self, with: ReadWith<'s>) -> Reading<'s> {
+        match &self.contents {
+            Contents::Parquet(table) => table.read(self, with),
+            Contents::Lines(table) => table.read(self, with),
+        }
+    }
+
     /// Everything that's known about its pieces. `None` if nobody knows what they are.
     pub fn known(&self) -> Option<Known<'_>> {
         self.contents.pieces().map(|table| Known { table, of_files: &self.columns, left_out: &self.left_out })
@@ -269,25 +276,24 @@ impl FileTable {
         Ok(Some(self.with_contents(Contents::Lines(sample), files)))
     }
 
-    /// Reads a morsel of a file for a sink that wants the columns of the table. `read` is only asked for those that are in the file, with the types that they have there. If it's known which
-    /// rows are needed, `chosen` also has the numbers of the parts that the morsel is made of.
-    ///
-    /// If files have different types, each of them needs a call of its own. Otherwise, `read` can go on with [another one](FromFile::start_file).
-    pub fn read(
+    /// Lets a reader go through a part for a sink that wants the columns of the table. The reader is only asked for those that are in the file, with the types that they have there. `chosen` are
+    /// the rows that are needed, if that's known.
+    pub(crate) fn run(
         &self,
-        file: usize,
+        (reader, part): (&dyn Reader, Part),
         (kernels, in_files, casts): (&TextKernels, &InFiles, &Casts),
-        chosen: Option<(&ChosenRows, Range<usize>)>,
-        (buffers, memory): (&mut Vec<OutputsBuffers>, &ReadMemory),
+        chosen: Option<&ChosenRows>,
+        (ColumnBuffers { own, outputs }, memory): (&mut ColumnBuffers, &ReadMemory),
         sink: &mut dyn Sink,
-        read: impl FnOnce(&mut FromFile) -> Result<()>,
+        helping: &Helping,
     ) -> Result<()> {
-        let read = |kernels: &TextKernels, in_files: &InFiles, sink: &mut dyn Sink| {
-            let chosen = chosen.map(|(chosen, parts)| chosen.of_morsels(parts, kernels.columns));
-            read(&mut FromFile::new((kernels, in_files), (&self.columns, file), chosen, buffers, memory, sink))
+        let (file, pieces) = (part.file, part.pieces.clone());
+        let run = |kernels: &TextKernels, in_files: &InFiles, sink: &mut dyn Sink| {
+            let chosen = chosen.map(|chosen| chosen.of_morsels(pieces, kernels.columns));
+            reader.run(part, own, memory, &mut FromFile::new((kernels, in_files), (&self.columns, file), chosen, outputs, memory, sink), helping)
         };
-        let Some(cast) = casts.of_file(self, file) else { return read(kernels, in_files, sink) };
+        let Some(cast) = casts.of_file(self, file) else { return run(kernels, in_files, sink) };
         let explain = |column: usize, error: Error| cast.explained(casts.scan, self, file, column, error);
-        read(&cast.kernels, &cast.in_files, &mut SideSink::new(&cast.shared, sink, Some(&explain)))
+        run(&cast.kernels, &cast.in_files, &mut SideSink::new(&cast.shared, sink, Some(&explain)))
     }
 }

@@ -28,22 +28,24 @@ mod skipped;
 mod split;
 
 use crate::{
+    START_MEMORY,
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     broken::{broken, catch, fail},
     decompress::{self, Decompressor},
-    file_table::Contents,
+    file_table::{Contents, FileTable},
     formats::{NewTable, TableFormat, TableOpener},
     from_file::FromFile,
     limit::{QueryMemory, Counted, ReadMemory},
-    schedule::{BufferPool, Fetch, Fetched, Stop},
+    reader::{Failure, Helping, Own, Part, ReadWith, Reader, Reading},
+    schedule::{Budget, BufferPool, Fetch, Fetched, Stop},
     storage::Storage,
 };
 use extension::{BoxFuture, Detailed, FileFormat, GivenOption, Names, Opener, OpenFile, Wanted, WrongOption};
 pub use batch::Buffers;
 use batch::{Batch, Finders};
 use options::Given;
-pub use compressed::{Pieces, Progress, Streams};
-use compressed::{More, PieceStart};
+pub use compressed::Pieces;
+use compressed::{More, PieceStart, Progress, Streams};
 use compiler::{Bytes, Converter, LINES_SLACK, NullsFn, ReadAs, grouped};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
@@ -51,6 +53,7 @@ use reading::Check;
 use sample::Density;
 use search::count;
 use split::{After, Before, Joined, Piece, STATES, Split, State};
+use futures_util::{StreamExt, stream};
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
@@ -58,6 +61,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
     time::Instant,
 };
+use tokio::runtime::Runtime;
 
 /// How to read files with lines.
 #[derive(Clone)]
@@ -591,6 +595,35 @@ fn facts_of(files: &[LineFile], columns: Vec<Column>, density: Density, ratio: O
 }
 
 impl LineTable {
+    /// See [`Reading`].
+    pub(crate) fn read<'s>(&self, files: &FileTable, with: ReadWith<'s>) -> Reading<'s> {
+        let ReadWith { scan, wanted, threads, options, first: number, is_alone, stop, .. } = with;
+        let (needed, (pieces, in_order)) = (&files.needed_files(scan), self.pieces(scan.enough, threads));
+        if is_alone {
+            stop.note(|| self.reading(needed));
+        }
+        let streamed = self.streams(needed, pieces);
+        // Those that are decompressed need room for what comes out of them.
+        let for_streams = if streamed.is_empty() { 0 } else { pieces.size + 2 * pieces.chunk };
+        let first = |count: usize| self.morsels(needed, pieces, 0).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams);
+        let most = options.memory - self.in_memory().min(options.memory / 2);
+        let ahead = match () {
+            // There's only room for one at a time.
+            () if in_order => [first(1); 2],
+            // If the lines are longer than in the sample, it goes on after these.
+            () if let Some(rows) = scan.enough => [self.usual_size(rows).saturating_add(first(1)), most],
+            () if scan.can_end_early => [first(threads), most],
+            () if files.is_remote() => [most; 2],
+            () => [START_MEMORY.max(first(2 * threads)), most],
+        };
+        let parts = self.morsels(needed, pieces, number).map(|(morsel, fetch)| (morsel.into(), fetch));
+        // If there are more files after these, they need room as well.
+        let pieces_ahead = if in_order { 0 } else if files.is_remote() && is_alone { 8 } else { 2 };
+        let reader = Scan { streamed, ahead: pieces_ahead, ..Scan::new(self.clone(), needed, pieces, with) };
+        let (numbers, count) = self.count_morsels(needed, pieces);
+        Reading { parts: stream::iter(parts).boxed(), reader: Box::new(reader), count, may_share: false, numbers, each: self.usual_memory(wanted, pieces), ahead, in_order }
+    }
+
     /// With their rows in this order. There has to be at least one. `given` is what a query says about them.
     async fn of_files(mut files: Vec<LineFile>, format: LineFormat, options: &LineOptions, given: &Given, zone: Zone) -> Result<Self> {
         let is_remote = files.iter().any(|file| file.storage.is_remote());
@@ -762,25 +795,6 @@ impl LineTable {
     }
 }
 
-/// The first line of all that can't be read, and the number of its morsel. Other threads may find another one sooner.
-#[derive(Default)]
-pub struct Failure(Mutex<Option<(usize, Error)>>);
-
-impl Failure {
-    /// Then nobody needs what comes later, but what's before that can still have another one.
-    fn note(&self, morsel: usize, error: Error, stop: &Stop) {
-        let mut first = self.0.lock().unwrap();
-        if first.as_ref().is_none_or(|(earlier, _)| morsel < *earlier) {
-            *first = Some((morsel, error));
-        }
-        stop.end_before(morsel);
-    }
-
-    pub fn take(&self) -> Option<Error> {
-        self.0.lock().unwrap().take().map(|(_, error)| error)
-    }
-}
-
 /// What all threads need for a query.
 pub struct Scan<'a> {
     table: LineTable,
@@ -788,10 +802,18 @@ pub struct Scan<'a> {
     plan: batch::ScanPlan,
     files: Vec<FileScan<'a>>,
     pool: &'a Arc<BufferPool>,
-    /// See [`Self::count_rows`], and [`Self::with_limit`].
+    /// See [`Self::count_rows`], and [`ReadWith::limit`].
     rows: AtomicUsize,
     limit: Option<(&'a AtomicUsize, usize)>,
     failure: &'a Failure,
+    /// Large compressed files, which get threads of their own, and how far these are.
+    streamed: Vec<usize>,
+    progress: Progress,
+    /// How many pieces of each of them to read ahead.
+    ahead: usize,
+    io: &'a Runtime,
+    memory: &'a QueryMemory,
+    stop: &'a Stop,
     /// Pieces that nobody works on yet, but that were in the queue already.
     ready: Mutex<Vec<(Piece, Option<Before>)>>,
     /// Memory for the marks of the next pieces.
@@ -811,18 +833,39 @@ struct FileScan<'a> {
     finders: OnceLock<std::result::Result<Option<Arc<Finders>>, (usize, String)>>,
 }
 
+impl From<Morsel> for Part {
+    fn from(morsel: Morsel) -> Self {
+        Part { file: morsel.file, pieces: 0..0, own: Box::new(morsel), data: None }
+    }
+}
+
+impl Reader for Scan<'_> {
+    fn run(&self, Part { own: morsel, data, .. }: Part, own: &mut Own, memory: &ReadMemory, to: &mut FromFile, _: &Helping) -> Result<()> {
+        self.go_through(*morsel.downcast().expect("it's one of its own"), data.expect("it was fetched"), own.get(), memory, to)
+    }
+
+    fn feeders(&self) -> usize {
+        self.streamed.len()
+    }
+
+    fn feed(&self, budget: &Arc<Budget>, threads: usize, pass_on: &dyn Fn(Result<Part>) -> bool) {
+        let streams = Streams { scan: self, threads, budget: budget.clone() };
+        streams.run(&|piece| pass_on(piece.map(|(morsel, data)| Part { data: Some(data), ..morsel.into() })));
+    }
+}
+
 impl<'a> Scan<'a> {
-    /// `first` is the number of the first morsel.
-    pub fn new(table: LineTable, needed: &[bool], pieces: Pieces, first: usize, wanted: &Wanted, memory: &'a QueryMemory, pool: &'a Arc<BufferPool>, failure: &'a Failure) -> Self {
+    pub fn new(table: LineTable, needed: &[bool], pieces: Pieces, ReadWith { wanted, first, limit, failure, memory, pool, io, stop, .. }: ReadWith<'a>) -> Self {
         let first = first_morsels(&table.files, needed, pieces, first).into_iter();
         let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), memory), first, starts: Mutex::default(), finders: OnceLock::new() };
         let files = table.files.iter().zip(first).map(file).collect();
-        Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, pool, rows: AtomicUsize::new(0), limit: None, failure, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
+        Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, pool, rows: AtomicUsize::new(0), limit, failure, streamed: vec![], progress: Progress::default(), ahead: 0, io, memory, stop, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
-    pub fn run(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<()> {
+    fn go_through(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile) -> Result<()> {
+        let stop = self.stop;
         let FileScan { split, first, .. } = &self.files[file];
         if !stop.needs(first + 2 * piece) {
             // Neither are those after it.
@@ -1080,11 +1123,6 @@ impl<'a> Scan<'a> {
         {
             fail(Error::NeedsAllFiles);
         }
-    }
-
-    /// If this is only a part of a table: how many rows all of them had so far, and for how many the query was planned.
-    pub fn with_limit(self, rows: &'a AtomicUsize, most: usize) -> Self {
-        Scan { limit: Some((rows, most)), ..self }
     }
 
     fn error(&self, file: usize, at: u64, what: impl std::fmt::Display) -> Error {

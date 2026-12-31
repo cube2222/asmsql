@@ -29,6 +29,26 @@ CLICKHOUSE = {
 # If a name is both a column and an alias, some queries mean the one and some the other. ClickHouse has to be told, so the second is tried if the first is an error.
 ALIASES = set()
 
+# Queries of ClickBench where several rows are equally good for the last places before the `LIMIT`. So engines return different ones, and we do from one run to the next, because it depends on which
+# thread is first. That was checked on 2026-12-31 with 10 of the 100 files: sorted by all columns, two versions of ours return the same. With other files, there may be more of them.
+TIES = {
+    "q18": "It has no order at all",
+    "q22": "Few of the texts have a count of their own",
+    "q25": "Several rows have the same second in `EventTime`",
+    "q32": "Nearly all groups have a single row",
+    "q33": "Nearly all groups have a single row",
+    "q39": "After the first 1,000 groups, many have the same count",
+    "q40": "After the first 1,000 groups, many have the same count",
+    "q41": "After the first 100 groups, many have the same count",
+}
+
+
+def with_all_columns(sql, count):
+    """The same query, but rows that are equal in its order are sorted by all of its columns."""
+    start, limit = sql.rsplit(" LIMIT ", 1)
+    columns = ", ".join(str(number) for number in range(1, count + 1))
+    return f"{start}{',' if ' ORDER BY ' in start else ' ORDER BY'} {columns} LIMIT {limit}"
+
 
 def queries(benchmark, scale):
     """The names of all queries, with their SQL in a single line."""
@@ -192,9 +212,12 @@ def same(a, b):
 
 
 def check(benchmark, all_tables, chosen, engines, limit):
-    """Compares with DuckDB. Different rows can be right as well, for example with a `LIMIT` whose order isn't complete."""
+    """Compares with DuckDB. If it's [known](TIES) that different rows can be right, they're sorted by all columns. There can be more queries like that."""
     for name, sql in chosen:
         results = {}
+        if benchmark == "clickbench" and name in TIES:
+            found = rows("duckdb", once("duckdb", all_tables, sql, limit, show=True)[1])
+            sql = with_all_columns(sql, len(found[0]))
         for engine in dict.fromkeys(["duckdb", *engines]):
             try:
                 results[engine] = rows(engine, once(engine, all_tables, sql, limit, show=True)[1])
@@ -256,4 +279,5 @@ def main():
                 print(time.strftime("%H:%M:%S"), benchmark, name, engine, *result, flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

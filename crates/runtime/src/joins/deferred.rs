@@ -11,7 +11,7 @@ use crate::{
     spill::{Spill, parts::{OfPart, PartWriter, RowsOnDisk, Split, by_part}},
     text::Texts,
 };
-use compiler::{Bytes, ColumnBatch, ColumnType, PipelineColumn, json_values::MISSING};
+use compiler::{Bytes, ColumnBatch, ColumnType, Contents, PipelineColumn, json_values::MISSING};
 use std::sync::Mutex;
 
 /// The number of a match that's on disk, given the round in which it's loaded. No table has that many rows.
@@ -43,7 +43,7 @@ pub struct Deferring<'a> {
     /// The matches that can be on disk.
     pub matches: Vec<MatchOnDisk>,
     /// What each column is, and the [errors](compiler::error_at) of texts that couldn't be converted.
-    kinds: Vec<Kind>,
+    contents: Vec<Contents>,
     errors: Mutex<Vec<Box<[u8]>>>,
 }
 
@@ -65,17 +65,6 @@ impl MatchOnDisk {
     }
 }
 
-/// What the values of a column are.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Number,
-    Text,
-    /// A number, and next to it one that says whether it's there.
-    TwoNumbers,
-    /// The same, but the second one can also be the address of an error.
-    WithError,
-}
-
 /// Where rows wait if several tables are on disk, by the number of rounds of each. Round 0 stands for the part in memory, so a row in round 0 of all tables doesn't wait.
 ///
 /// If the key of a match comes from another one that isn't there yet, it's also in round 0 for now. Once the other one is loaded, the row [waits again](Waiting::start_again) if it has to.
@@ -91,22 +80,18 @@ pub fn combinations(rounds: impl IntoIterator<Item = usize>) -> (Vec<usize>, usi
 impl<'a> Deferring<'a> {
     /// `matches` says for each table on disk where the matches are, in how many rounds it's loaded, and their [level](MatchOnDisk::level).
     pub fn new(Room { spill, options, memory }: Room<'a>, scan: &[PipelineColumn], columns: Vec<usize>, matches: &[(usize, usize, usize)]) -> Self {
+        let columns: Vec<usize> = columns.into_iter().filter(|column| scan[*column].contents(scan).is_some()).collect();
         let types: Vec<(ColumnType, bool)> = columns.iter().map(|column| (scan[*column].ty, scan[*column].nullable)).collect();
         let mut layout = RowLayout::new((0, &[]), &types);
-        let kind = |column: &usize| match &scan[*column].function {
-            Some(function) if function.has_errors() => Kind::WithError,
-            Some(function) if function.has_second_number() => Kind::TwoNumbers,
-            _ if scan[*column].ty == ColumnType::Text => Kind::Text,
-            _ => Kind::Number,
-        };
-        let kinds: Vec<Kind> = columns.iter().map(kind).collect();
-        kinds.iter().enumerate().filter(|(_, kind)| [Kind::TwoNumbers, Kind::WithError].contains(kind)).for_each(|(number, _)| layout.is_no_text(number));
+        let contents: Vec<Contents> = columns.iter().filter_map(|column| scan[*column].contents(scan)).collect();
+        let no_texts = contents.iter().enumerate().filter(|(_, contents)| [Contents::TwoNumbers, Contents::NumberOrError].contains(contents));
+        no_texts.for_each(|(number, _)| layout.is_no_text(number));
         let rows = RowsOnDisk { spill, options, memory, size: layout.size(), texts: layout.texts.clone() };
         let (steps, count) = combinations(matches.iter().map(|(_, rounds, _)| *rounds));
         let split = rows.split(count, options.spill.from, usize::MAX);
         let numbers = (0..scan.len()).map(|column| columns.iter().position(|other| *other == column)).collect();
         let matches = matches.iter().zip(steps).map(|((position, rounds, level), step)| MatchOnDisk { position: *position, level: *level, rounds: *rounds, step }).collect();
-        Deferring { rows, layout, split, columns, numbers, matches, kinds, errors: Mutex::default() }
+        Deferring { rows, layout, split, columns, numbers, matches, contents, errors: Mutex::default() }
     }
 
     /// Everything that threads have kept.
@@ -175,7 +160,7 @@ impl Deferred<'_, '_> {
     /// # Safety
     /// The columns that are needed again have to be there.
     pub unsafe fn keep(&mut self, columns: &[ColumnBatch]) -> Result<()> {
-        let Deferred { to: Deferring { rows: on_disk, layout, split, columns: needed, kinds, errors, .. }, parts, texts, rows, rounds, places, own, .. } = self;
+        let Deferred { to: Deferring { rows: on_disk, layout, split, columns: needed, contents, errors, .. }, parts, texts, rows, rounds, places, own, .. } = self;
         let mut sizes = vec![0; split.chosen.parts()];
         rounds.iter().for_each(|round| sizes[*round] += layout.size());
         let mut next = parts.places(&sizes)?;
@@ -191,14 +176,14 @@ impl Deferred<'_, '_> {
             let is_there = |row: u32| valid.is_null() || unsafe { *valid.add(row as usize / 8) } >> (row % 8) & 1 == 1;
             let is_present = |i: usize| is_there(rows[i]);
             let is_present: Option<&dyn Fn(usize) -> bool> = if valid.is_null() { None } else { Some(&is_present) };
-            if matches!(kinds[number], Kind::Number | Kind::TwoNumbers) {
+            if matches!(contents[number], Contents::Number | Contents::TwoNumbers) {
                 unsafe { layout.put(number, values, Some(rows), is_present, places) };
                 continue;
             }
             own.clear();
             // What's in place of a null can have an address without a string.
             own.extend(rows.iter().map(|row| if is_there(*row) { unsafe { *values.cast::<Bytes>().add(*row as usize) } } else { Bytes { first: 0, rest: 0 } }));
-            if kinds[number] == Kind::WithError {
+            if contents[number] == Contents::NumberOrError {
                 for value in own.iter_mut().filter(|value| !matches!(value.rest, 0 | MISSING)) {
                     let error: Box<[u8]> = unsafe { compiler::error_bytes(value.rest) }.into();
                     value.rest = error.as_ptr() as u64;

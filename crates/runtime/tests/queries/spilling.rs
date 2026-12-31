@@ -541,6 +541,45 @@ fn uneven_sorts() {
     println!("limit in MB, queries, had enough, put something on disk, split a range again: {all:?}");
 }
 
+/// Rows of a file that wait for a table on disk need their texts long after the file was read, also those within JSON, and of several values that are read at once.
+#[test]
+fn texts_of_files_that_wait() {
+    const ROWS: usize = 30_000;
+    let long = |row: usize| format!("the text of the row with the number {row}");
+    let folder = Directory::new("texts-that-wait");
+    let ints = |values: Vec<usize>| MemoryColumn::int64(&values.into_iter().map(|value| value as i64).collect::<Vec<_>>());
+    let texts: Vec<Option<String>> = (0..ROWS).map(|row| Some(long(row))).collect();
+    let json: Vec<Option<String>> = (0..ROWS).map(|row| Some(format!("{{\"n\":{row},\"t\":\"{}\",\"list\":[\"{}\",{row}]}}", long(row), long(row)))).collect();
+    let columns = vec![("n".to_string(), ints((0..ROWS).collect())), ("t".into(), MemoryColumn::text(&texts)), ("j".into(), MemoryColumn::text_as(Type::Json, &json))];
+    let mut engine = Engine::new(Options { spill: SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() }, record: true, ..options() });
+    engine.add("t", MemoryTable::new(columns.clone()));
+    // There's a second table on disk, which is found by another key.
+    engine.add("u", MemoryTable::new(columns));
+    let sum: usize = (0..ROWS).sum();
+    // By their digits, the one with only nines comes last.
+    let all = format!("{ROWS}|{sum}|{}|{}", long(0), long(9999));
+    for ending in ["json", "parquet"] {
+        let path = folder.0.join(format!("t.{ending}"));
+        engine.query(&format!("COPY t TO '{}'", path.display())).unwrap();
+        let of_file = format!("count(*), sum(f.n), min(f.t), max(f.t) FROM '{}' AS f JOIN t", path.display());
+        let of_json = format!("count(*), sum((f.j->>'n')::BIGINT), min(f.j->>'t'), max(f.j->'list'->>0) FROM '{}' AS f JOIN t", path.display());
+        for key in ["n", "t", "(j->>'n')::BIGINT", "j->>'t'", "j->'t'", "j->'list'", "j->'list'->>0", "upper(t)"] {
+            let [key, other] = ["f", "t"].map(|table| ["n", "t", "j"].into_iter().find_map(|column| {
+                let at = if key.starts_with("upper") { 6 } else { key.find("j->").unwrap_or(0) };
+                key[at..].starts_with(column).then(|| format!("{}{table}.{}", &key[..at], &key[at..]))
+            }).unwrap());
+            for what in [&of_file, &of_json] {
+                for more in ["", " JOIN u ON u.n = f.n", " JOIN u ON u.j->>'t' = f.j->>'t'"] {
+                    let sql = format!("SELECT {what} ON {key} = {other}{more}");
+                    let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+                    assert_eq!(sorted(&result), [all.clone()], "{sql}");
+                    assert!(result.record.iter().any(|note| note.text.contains("rows wait for the rest of")), "{sql}");
+                }
+            }
+        }
+    }
+}
+
 /// Joins of tables with uneven keys, some of which are on disk, with any limits and options. They have to return the same as with enough memory.
 #[test]
 fn uneven_joins() {
@@ -549,9 +588,10 @@ fn uneven_joins() {
     for seed in random::seeds("JOINS_SEED", "JOINS_TABLES", 15) {
         let mut random = Random(seed);
         // The last one has all keys, and is usually the largest. `k` is about the same in all of them, `l` only fits the second one, and `m` the third.
-        let count = 2 + random.below(3);
+        let (count, mut sizes) = (2 + random.below(3), vec![]);
         let tables: Vec<Vec<(String, MemoryColumn)>> = (0..count).map(|table| {
             let rows = if table == count - 1 { *random.pick(&[1000, 30_000, 150_000]) } else { *random.pick(&[0, 100, 5000, 40_000, 100_000]) };
+            sizes.push(rows);
             let different = *random.pick(&[1000, 50_000, 1 << 40]);
             // Now and then, some keys have many rows, but not so many that there are far too many pairs.
             let share = *random.pick(&[0, 0, 30]);
@@ -560,26 +600,45 @@ fn uneven_joins() {
                 (random.below(50) > 0).then_some(number as i64 % 300_000)
             };
             let keys: [Vec<Option<i64>>; 3] = [1, 7, 11].map(|scale| (0..rows).map(|_| key(scale)).collect());
+            let keys_of_json = keys[0].clone();
             let texts: Vec<Option<String>> = keys[0].iter().map(|key| key.map(|key| if key % 3 == 0 { format!("{key}") } else { format!("a rather long key with the number {key}") })).collect();
             let long: Vec<Option<String>> = (0..rows).map(|row| (row % 7 != 0).then(|| "x".repeat(row % 40) + &row.to_string())).collect();
             let [k, l, m] = keys.map(|keys| MemoryColumn::nullable(Type::Int64, &keys));
+            // The same values once more as JSON, for keys that are calculated.
+            let of_json = |row: usize| {
+                let number = keys_of_json[row].map_or("null".into(), |key| key.to_string());
+                let [text, long] = [&texts, &long].map(|texts| texts[row].as_ref().map_or("null".into(), |text| format!("\"{text}\"")));
+                Some(format!("{{\"k\":{number},\"t\":{text},\"list\":[{long},{row}]}}"))
+            };
+            let json: Vec<Option<String>> = (0..rows).map(of_json).collect();
             vec![
                 ("id".to_string(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>())), ("k".into(), k), ("l".into(), l), ("m".into(), m),
-                ("t".into(), MemoryColumn::text(&texts)), ("s".into(), MemoryColumn::text(&long)),
+                ("t".into(), MemoryColumn::text(&texts)), ("s".into(), MemoryColumn::text(&long)), ("j".into(), MemoryColumn::text_as(Type::Json, &json)),
             ]
         }).collect();
         let add = |engine: &mut Engine| tables.iter().enumerate().for_each(|(number, columns)| engine.add(&format!("t{number}"), MemoryTable::new(columns.clone())));
         let mut enough = Engine::new(options());
         add(&mut enough);
+        // Some of them are read from a file, where texts are soon gone after they were read.
+        let folder = Directory::new(&format!("uneven-joins-{seed}"));
+        let sources: Vec<String> = sizes.iter().enumerate().map(|(table, rows)| {
+            // A JSON file without any rows has no columns.
+            let ending = random.pick(&[None, Some("parquet"), Some("json")]).filter(|_| *rows > 0);
+            let Some(ending) = ending else { return format!("t{table}") };
+            let path = folder.0.join(format!("t{table}.{ending}"));
+            enough.query(&format!("COPY t{table} TO '{}'", path.display())).unwrap();
+            format!("'{}' AS t{table}", path.display())
+        }).collect();
         for _ in 0..8 {
             // Each table is joined to one of those before it, by one or two of the keys.
             let last = count - 1;
-            let mut from = format!("t{last}");
+            let mut from = sources[last].clone();
             for table in 0..last {
                 let other = if table > 0 && random.below(3) == 0 { random.below(table) } else { last };
-                let key = *random.pick(&["k", "k", "l", "m", "t"]);
+                let key = *random.pick(&["X.k", "X.k", "X.l", "X.m", "X.t", "(X.j->>'k')::BIGINT", "X.j->>'t'", "X.j->'t'", "X.j->'list'", "upper(X.t)"]);
+                let [key, of_other] = [table, other].map(|table| key.replace("X", &format!("t{table}")));
                 let more = if random.below(6) == 0 { format!(" AND t{table}.m = t{other}.m") } else { String::new() };
-                from += &format!(" JOIN t{table} ON t{table}.{key} = t{other}.{key}{more}");
+                from += &format!(" JOIN {} ON {key} = {of_other}{more}", sources[table]);
             }
             let filter = match random.below(4) {
                 0 => format!(" WHERE t{}.id % 3 = 1", random.below(count)),
@@ -587,14 +646,16 @@ fn uneven_joins() {
                 _ => String::new(),
             };
             let (a, b) = (random.below(count), random.below(count));
-            let what = match random.below(5) {
+            let what = match random.below(7) {
                 0 => "SELECT count(*)".to_string(),
                 1 => format!("SELECT count(*), sum(t{a}.id), min(t{b}.s), max(t{a}.t), sum(t{b}.id % 1000 * (t{a}.id % 1000))"),
                 2 => format!("SELECT t{a}.k % 50, count(*), sum(t{b}.id), max(t{b}.s)"),
                 3 => format!("SELECT t{a}.t, count(*), max(t{b}.id)"),
+                4 => format!("SELECT count(*), sum((t{a}.j->>'k')::BIGINT), min(t{b}.j->>'t'), max(t{a}.j->'list'), count(t{b}.j->'list'->>0)"),
+                5 => format!("SELECT (t{a}.j->>'k')::BIGINT % 50, count(*), max(t{b}.j->>'t'), min(lower(t{a}.s))"),
                 _ => format!("SELECT count(*), sum(x), max(y) FROM (SELECT t{a}.id AS x, t{b}.s AS y"),
             };
-            let end = if what.contains("FROM (") { ")" } else if what.contains("% 50") || what.starts_with(&format!("SELECT t{a}.t")) { " GROUP BY 1" } else { "" };
+            let end = if what.contains("FROM (") { ")" } else if what.contains("% 50,") || what.starts_with(&format!("SELECT t{a}.t")) { " GROUP BY 1" } else { "" };
             let sql = format!("{what} FROM {from}{filter}{end}");
             let expected = match enough.query(&sql) {
                 Err(Error::QueryMemory(_)) => continue,

@@ -44,7 +44,7 @@
 //! With joins, each table has a [`Scan`] of its own, whose lookups are filters as well. See [`Joins`](crate::Joins).
 
 use crate::{
-    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberForm, NumberSet, NumberTable, OffsetTable, Rank, RowFunction, TextCondition, TextKeyCondition, TextFunction,
+    AddedUp, Arithmetic, BestOfGroups, Bounds, ColumnType, Comparison, Condition, ConstantText, Contents, DateFunction, Expr, FloatFunction, KeyCondition, KeyEnd, NumberForm, NumberSet, NumberTable, OffsetTable, Rank, RowFunction, TextCondition, TextKeyCondition, TextFunction,
     Type,
     conversion_can_fail, GroupHashing};
 use std::{collections::BTreeSet, fmt, ops::Range, sync::Arc};
@@ -891,6 +891,16 @@ impl PipelineColumn {
             (_, _, Some(of)) if columns[of].is_calculated(columns) => vec![of],
             _ => vec![],
         }
+    }
+
+    /// What its values are, if it's read. `None` if it's several values at once, because then nobody needs anything but columns with a single one of them.
+    pub fn contents(&self, columns: &[PipelineColumn]) -> Option<Contents> {
+        let of_function = |function: &TextFunction| match (function, self.of.map(|of| &columns[of].function)) {
+            (TextFunction::JsonRecord(_), _) => None,
+            (TextFunction::JsonEntry(entry), Some(Some(TextFunction::JsonRecord(record)))) => Some(TextFunction::Json(record.functions[*entry].clone()).contents()),
+            _ => Some(function.contents()),
+        };
+        self.function.as_ref().map_or(Some(if self.ty == ColumnType::Text { Contents::Text } else { Contents::Number }), of_function)
     }
 
     /// Whether whoever reads the table has nothing to do with it.

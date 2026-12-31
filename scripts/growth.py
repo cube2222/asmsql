@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 data, factor, limit = f"{root}/local/data", 5, 90
+# What somebody has in `~/.config/asmsql/init.sql` shouldn't change anything here.
+os.environ["XDG_CONFIG_HOME"] = "/nothing"
 asmsql = os.environ.get("SQLASM", f"{root}/target/release/asmsql")
 
 

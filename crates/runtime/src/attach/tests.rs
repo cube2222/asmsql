@@ -1,7 +1,7 @@
 //! A source that writes down what it's asked for. Its tables have the numbers from 0 on in a column `a`, and as many parts as their name says.
 
 use crate::{
-    Cancel, Engine, Options, Zone,
+    Cancel, Engine, Init, Options, Zone,
     formats::tests::{FromServer, NUMBERS, rows_of},
 };
 use extension::{BoxFuture, Error, GivenOption, NeededFiles, ReadWith, Reading, Result, Schema, Setting, Source, SourceKind, SourceNames, Table, WrongOption};
@@ -53,7 +53,12 @@ impl Server {
     }
 
     fn engine(&self) -> Engine {
-        Engine::new(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), ..Options::default() }).with_source(self.clone())
+        self.engine_with(None)
+    }
+
+    fn engine_with(&self, init: Option<&str>) -> Engine {
+        let init = init.map(|sql| Init { name: "init.sql".into(), sql: sql.into() });
+        Engine::new(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), init, ..Options::default() }).with_source(self.clone())
     }
 }
 
@@ -189,6 +194,37 @@ fn what_goes_wrong() {
     assert_eq!(server.take().len(), 2);
     assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.csv")), "there's no table `csv`");
     assert_eq!(rows_of(&engine, "SELECT 1"), [[Some("1".to_string())]]);
+}
+
+/// What's attached before each call only opens something once a query needs it, also with views of it.
+#[test]
+fn before_each_call() {
+    let server = Server::default();
+    let views = "CREATE VIEW few AS SELECT a FROM one.\"2\" WHERE a < 10; CREATE VIEW wrong AS SELECT b FROM one.\"1\"; CREATE VIEW both AS SELECT * FROM few, wrong";
+    let engine = server.engine_with(Some(&format!("{ATTACH}{views}")));
+    let opened = || server.take().into_iter().filter(|line| line.contains(": open")).collect::<Vec<_>>();
+    assert_eq!(run(&engine, "SELECT 5"), Ok("5".into()));
+    assert_eq!(server.take(), ["attach server://me:secret@there/one", "one: finish, 0 open"]);
+    assert_eq!(run(&engine, "SELECT count(*) FROM few"), Ok("10".into()));
+    assert_eq!(opened(), ["one: open 2"]);
+    assert_eq!(run(&engine, "SELECT count(*) FROM one.\"3\" WHERE a < 7"), Ok("7".into()));
+    // Errors say where the mistake is, but only if it's there.
+    for (sql, expected) in [
+        ("SELECT * FROM wrong", "in the view `wrong` of init.sql: there is no column `b`"),
+        ("SELECT * FROM both", "in the view `both` of init.sql or one that it uses: there is no column `b`"),
+        ("CREATE TEMP TABLE t AS SELECT * FROM wrong", "in the view `wrong` of init.sql: there is no column `b`"),
+        ("CREATE VIEW v AS SELECT * FROM wrong", "in the view `v` or one that it uses: there is no column `b`"),
+        ("SELECT nope FROM few", "there is no column `nope`"),
+        ("ATTACH 'server://x' AS one", "not supported: `ATTACH` with the same name twice"),
+    ] {
+        assert_eq!(run(&engine, sql), Err(expected.into()), "{sql}");
+    }
+    for (init, expected) in [
+        ("ATTACH 'other://me:secret@x' AS one", "not supported: `ATTACH` of this kind of URL. There's `server://`, `srv://`"),
+        ("ATTACH \"server://me:secret@x\" AS one", "not supported: `ATTACH` without single quotes around the URL. Double quotes are for names. It's written as `ATTACH 'postgres://...' AS shop`"),
+    ] {
+        assert_eq!(run(&server.engine_with(Some(init)), "SELECT 5"), Err(format!("in init.sql: {expected}")));
+    }
 }
 
 /// Whatever is wrong with an `ATTACH`, the error only shows names of options.

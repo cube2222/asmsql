@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "local/tools"
+# What somebody has in `~/.config/asmsql/init.sql` shouldn't change anything here.
+os.environ["XDG_CONFIG_HOME"] = "/nothing"
 SQLASM = os.environ.get("SQLASM", str(ROOT / "target/debug/asmsql"))
 
 INTS = "(VALUES (1), (NULL), (3), (2)) t(x)"

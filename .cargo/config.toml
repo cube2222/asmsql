@@ -6,3 +6,5 @@ rustflags = ["-C", "target-cpu=native"]
 # 25 ms when it starts.
 [env]
 AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
+# Tests and benchmarks shouldn't depend on what somebody has in `~/.config/asmsql/init.sql`.
+XDG_CONFIG_HOME = "/nothing"

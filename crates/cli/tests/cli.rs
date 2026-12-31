@@ -1,6 +1,9 @@
 //! Runs the tool itself.
 
-use std::process::{Command, Output};
+use std::{
+    os::unix::fs::PermissionsExt,
+    process::{Command, Output},
+};
 
 fn asmsql(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_asmsql")).args(args).output().unwrap()
@@ -68,6 +71,43 @@ fn errors() {
         let output = asmsql(&[option]);
         assert!(output.status.success() && String::from_utf8(output.stdout).unwrap().starts_with(expected), "{option}");
     }
+}
+
+#[test]
+fn what_runs_before_each_call() {
+    let home = std::env::temp_dir().join(format!("init-test-{}", std::process::id()));
+    let file = home.join(".config/asmsql/init.sql");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let run = |args: &[&str]| {
+        let Output { stdout, stderr, .. } = Command::new(env!("CARGO_BIN_EXE_asmsql")).args(args).env("HOME", &home).env_remove("XDG_CONFIG_HOME").output().unwrap();
+        String::from_utf8([stderr, stdout].concat()).unwrap()
+    };
+    let write = |sql: &str, mode: u32| {
+        std::fs::write(&file, sql).unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    // It doesn't have to be there.
+    assert_eq!(run(&["SELECT 1 AS x"]), "x\n1\n");
+    let views = "-- Views.\nCREATE VIEW numbers AS SELECT range AS a FROM range(5);\nCREATE VIEW wrong AS SELECT b FROM range(5);\n";
+    write(views, 0o644);
+    assert_eq!(run(&["SELECT sum(a) AS x FROM numbers"]), "x\n10\n");
+    assert_eq!(run(&["SELECT * FROM wrong"]), format!("error: in the view `wrong` of {}: there is no column `b`\n", file.display()));
+    assert_eq!(run(&["--no-init", "SELECT sum(a) AS x FROM numbers"]), "error: there is no table `numbers`\n");
+    let moved = Command::new(env!("CARGO_BIN_EXE_asmsql")).arg("SELECT sum(a) AS x FROM numbers").env("XDG_CONFIG_HOME", home.join(".config")).env("HOME", "/nothing").output().unwrap();
+    assert_eq!(String::from_utf8(moved.stdout).unwrap(), "x\n10\n");
+    write("CREATE VIEW numbers AS\nSELEC 7", 0o644);
+    let error = run(&["SELECT 1"]);
+    assert!(error.starts_with(&format!("error: in {}: ", file.display())) && error.contains("Line: 2"), "{error}");
+    // Nobody else should read passwords.
+    let warning = format!("warning: others can read {0}, which has a password. `chmod 600 {0}` changes that.\n", file.display());
+    for (sql, has_password) in [("ATTACH 'x://me:secret@there/shop' AS shop", true), ("ATTACH 'x://there/shop?password=secret' AS shop", true), ("ATTACH 'x://me@there:5432/shop' AS shop", false)] {
+        write(sql, 0o600);
+        let error = run(&["SELECT 1"]);
+        assert!(error.starts_with(&format!("error: in {}: not supported: `ATTACH`", file.display())) && !error.contains("secret"), "{error}");
+        write(sql, 0o640);
+        assert_eq!(run(&["SELECT 1"]), format!("{}{error}", if has_password { &warning[..] } else { "" }));
+    }
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

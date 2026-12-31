@@ -19,7 +19,7 @@ use crate::{
     opening::Opening,
     storage::Storage,
 };
-use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, parts_of_name, without_query};
+use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, parts_of_name, without_query};
 use extension::{OpenFile, Opener, Source};
 use futures_util::future::try_join_all;
 use std::{
@@ -555,9 +555,9 @@ impl Engine {
     }
 
     /// The same as [`Self::tables_of`] for a view that's only checked. If no statement after it needs all files of a table, the first ones are enough to know the columns.
-    pub(crate) fn tables_of_view(&self, statement: &Statement, later: &VecDeque<Command>, opened: &mut Opened, cancel: &Cancel) -> Result<Vec<Arc<Table>>> {
+    pub(crate) fn tables_of_view(&self, statement: &Statement, later: &VecDeque<Entry>, opened: &mut Opened, cancel: &Cancel) -> Result<Vec<Arc<Table>>> {
         let reads_all = |command: &&Command| command.returns_rows() || matches!(command, Command::Table { .. });
-        let statements = later.iter().filter(reads_all).filter_map(Command::statement);
+        let statements = later.iter().map(|entry| &entry.command).filter(reads_all).filter_map(Command::statement);
         let needed: HashSet<&String> = statements.filter(|statement| !statement.has_filters() && !statement.may_end_early()).flat_map(|statement| statement.tables()).collect();
         let mut open = |name: &String| match self.find(name, opened, cancel)? {
             Found::Table(table) => Ok(table),

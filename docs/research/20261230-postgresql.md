@@ -200,7 +200,27 @@ With 10,000 at once, PostgreSQL goes through the whole table.
 | `sum(id), sum(amount) GROUP BY kind`, 5 groups | 688 | 356 | 188 | 212 |
 | The same by `person`, 90,001 groups | 960 | | 319 | 535 |
 
-Ours don't include putting the groups of all ranges together, which nothing does yet. For 90,001 groups, these are up to 90,001 rows for each range.
+Ours don't include putting the groups of all ranges together. For 90,001 groups, these are up to 90,001 rows for each range.
+
+<a id="groups-in-whole-queries"></a>
+**In whole queries of ours,** over TPC-H at scale factor 1, on the same machine over a socket. Alone on 2026-12-31, the best of three runs, in ms. "Rows" is the same program with `--without "grouping on a server"`:
+
+| | Groups come | Rows come | DuckDB, handing over | DuckDB without that |
+|---|---|---|---|---|
+| `count(*)` of `lineitem` | 84 | 106 | 71 | 146 |
+| 4 groups with 6 totals, as in Q1 but without calculations | 369 | 408 | 396 | 399 |
+| 4 totals of a year | 129 | 146 | 138 | 117 |
+| `count(DISTINCT l_shipmode)`, 7 values | 216 | 184 | 1,302 | 200 |
+| By day, 2,526 groups | 236 | 227 | 1 | 226 |
+| By supplier, 10,000 groups | 287 | 227 | 316 | 231 |
+| By part, 200,000 groups | 210 | 226 | 864 | 260 |
+| By order, 1.5M groups | 254 | 225 | 1,222 | 238 |
+| `orders` by customer, 100,000 groups | 67 | 69 | 274 | 71 |
+
+- **Without a network in between, it hardly makes a difference,** because the server is busy for as long in both cases. But the second query sends 332 MB as rows, and a few KB as groups. With 1 Gbit/s, sending these rows would take 2.7 s.
+- **By supplier, it takes 26% longer here.** That's 185 MB of rows, and about 6 MB as groups of each range. So it's faster with any network below 25 Gbit/s.
+- **By part and by order, our scan sends rows after all.** At first, we compared the number of groups with the rows of the whole table, and these two took 469 and 353 ms. Now it's about [a single range](../workdocs/postgresql.md#groups-and-totals).
+- **`GROUP BY l_shipdate` takes DuckDB 1 ms,** because PostgreSQL uses the index on that column for `ORDER BY l_shipdate LIMIT 10`, and stops after 10 days. We make all groups. Handing over the order and the limit together with the groups would do the same for us.
 
 **It changes results.** With another order of texts than that of their bytes, such as `COLLATE "en-US-x-icu"`, `max(w)` over apple, Banana, cherry and Zebra is `Zebra` if it's handed over, and otherwise `cherry`. `w < 'a'` finds nothing or two rows. DuckDB hands over all of this without looking at the collation.
 

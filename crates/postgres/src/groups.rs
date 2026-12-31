@@ -6,53 +6,45 @@
 //! **Only what means exactly the same there** is made by the server. So these aren't: sums and groups of floats, because of their order, `NaN` and `-0`, and anything about a `numeric` that doesn't say how many digits it has.
 
 use crate::{
-    catalog::{RemoteColumn, Relation},
+    catalog::{Estimates, Relation, RemoteColumn},
     conditions::Filter,
     kernels::Kind,
-    scan::{Output, Plan},
+    scan::{CONNECTIONS, MOST_NUMBERS, Output, PAGES_PER_CONNECTION, Plan},
     types::{Conversion, Reading, Sent, quoted},
 };
-use extension::Type;
+use extension::{Bounds, Column, Estimate, Facts, Partial, Schema, Type};
 
-/// What a query wants to know, with columns by their numbers among those that can be [read](crate::types::readable).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grouping {
-    /// Without any, there's a single group, also if there are no rows.
-    pub keys: Vec<usize>,
-    pub aggregates: Vec<Aggregate>,
-}
+/// If there are more groups than this part of the rows, it's better to send the rows.
+const MOST_GROUPS: f64 = 0.1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Aggregate {
-    /// All rows.
-    CountAll,
-    /// Those where the column isn't null.
-    Count(usize),
-    Sum(usize),
-    Average(usize),
-    /// Of booleans, these are whether all or any of them are true.
-    Min(usize),
-    Max(usize),
-}
+/// How many rows a range has once the scan knows how fast the server is, if the table is large enough. That's about what it groups in [`TIME`](crate::scan).
+const ROWS_OF_RANGE: f64 = 400_000.0;
 
-/// How an aggregate of the whole table comes out of the ones for each range, given their columns. These come after the keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Merge {
-    /// The sum of all, or 0 if there are none.
-    Count(usize),
-    /// The sum of all that aren't null. Only then it's clear whether it fits in its type.
-    Sum(usize),
-    Min(usize),
-    Max(usize),
-    /// A sum divided by a count. Null if that's 0.
-    Average { sum: usize, count: usize },
-}
+/// From this correlation on, a table counts as stored in the order of a column.
+const IN_ORDER: f64 = 0.95;
 
-/// A table with groups.
+/// The groups that a query wants.
 pub struct Grouped {
-    pub plan: Plan,
-    /// For each aggregate.
-    pub merges: Vec<Merge>,
+    /// The keys, and then what it wants to know.
+    outputs: Vec<Output>,
+    keys: Vec<String>,
+    /// About how many groups there are, if the statistics know that for all keys.
+    pub expected: Option<ExpectedGroups>,
+}
+
+/// About how many groups there are in a range of pages.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedGroups {
+    /// How many rows the table has.
+    rows: f64,
+    /// How many there are in all of it. Without any keys, it's one.
+    groups: f64,
+    /// Different values of the keys that are spread over the whole table, so each range can have all of them.
+    everywhere: f64,
+    /// Those of the others, by which the table is stored. A range only has its part of them.
+    in_order: f64,
+    /// How many rows the ranges have, once the scan has found out how fast the server is.
+    rows_of_range: f64,
 }
 
 /// What a column needs to have for an aggregate.
@@ -64,50 +56,124 @@ struct Of<'a> {
 }
 
 impl Grouped {
-    /// `None` if the server can't do all of it, or if that wouldn't mean the same.
-    pub fn new(relation: &Relation, readable: &[(usize, Reading)], grouping: &Grouping, filter: Filter) -> Option<Grouped> {
+    /// The columns are numbered among those that can be [read](crate::types::readable). `None` if the server can't do all of it, or if that wouldn't mean the same.
+    pub fn new(relation: &Relation, readable: &[(usize, Reading)], keys: &[usize], partial: &[Partial]) -> Option<Grouped> {
         let of = |number: usize| {
-            let (place, reading) = &readable[number];
+            // The one after them is the number of a row.
+            let (place, reading) = readable.get(number)?;
             let RemoteColumn { name, is_never_null, .. } = &relation.columns[*place];
             // The server can't compare JSON.
             let reading = if reading.from.0 == 114 { Reading { cast: "::text", from: (25, -1), ..reading.clone() } } else { reading.clone() };
-            Of { name, sql: compared(name, &reading), reading, is_never_null: *is_never_null }
+            Some(Of { name, sql: compared(name, &reading), reading, is_never_null: *is_never_null })
         };
         let mut outputs = vec![];
-        for key in &grouping.keys {
-            let Of { name, sql, reading, is_never_null } = of(*key);
+        for key in keys {
+            let Of { name, sql, reading, is_never_null } = of(*key)?;
             if !can_be_key(&reading) {
                 return None;
             }
-            outputs.push(Output { name: name.into(), row: sql.clone(), sql, reading, is_nullable: !is_never_null });
+            outputs.push(Output { name: name.into(), row: sql.clone(), sql, reading, is_nullable: !is_never_null, of_values: None });
         }
-        let has_keys = !grouping.keys.is_empty();
-        // Some of them can need the same.
-        let mut add = |output: Output| {
-            outputs.iter().skip(grouping.keys.len()).position(|other| other.sql == output.sql).map(|place| place + grouping.keys.len()).unwrap_or_else(|| {
-                outputs.push(output);
-                outputs.len() - 1
-            })
-        };
-        let mut merges = vec![];
-        for aggregate in &grouping.aggregates {
-            merges.push(match *aggregate {
-                Aggregate::CountAll => Merge::Count(add(count_all())),
-                Aggregate::Count(column) if of(column).is_never_null => Merge::Count(add(count_all())),
-                Aggregate::Count(column) => Merge::Count(add(count(&of(column)))),
-                Aggregate::Sum(column) => Merge::Sum(add(sum(&of(column), has_keys)?)),
-                Aggregate::Average(column) => {
-                    let of = of(column);
-                    let sum = add(sum(&of, has_keys)?);
-                    Merge::Average { sum, count: add(if of.is_never_null { count_all() } else { count(&of) }) }
-                }
-                Aggregate::Min(column) => Merge::Min(add(extreme(&of(column), true, has_keys)?)),
-                Aggregate::Max(column) => Merge::Max(add(extreme(&of(column), false, has_keys)?)),
+        let has_keys = !keys.is_empty();
+        for partial in partial {
+            outputs.push(match *partial {
+                Partial::Rows => count_all(),
+                Partial::Count(column) => count(&of(column)?),
+                Partial::Sum(column) => sum(&of(column)?, has_keys)?,
+                Partial::Min(column) => extreme(&of(column)?, true, has_keys)?,
+                Partial::Max(column) => extreme(&of(column)?, false, has_keys)?,
             });
         }
-        let keys = grouping.keys.iter().map(|key| of(*key).sql).collect();
-        Some(Grouped { plan: Plan::of_groups(relation, outputs, keys, filter), merges })
+        let expected = ExpectedGroups::new(relation, &outputs[..keys.len()]);
+        Some(Grouped { keys: outputs[..keys.len()].iter().map(|output| output.sql.clone()).collect(), outputs, expected })
     }
+
+    /// Whether it's better to send the rows, going by what's known before.
+    pub fn are_too_many(&self) -> bool {
+        self.expected.is_some_and(|expected| expected.are_too_many())
+    }
+
+    /// The query for some of its columns, in this order.
+    pub fn plan(&self, relation: &Relation, columns: &[usize], filter: Filter) -> Plan {
+        Plan::of_groups(relation, columns.iter().map(|column| self.outputs[*column].clone()).collect(), self.keys.clone(), self.expected, filter)
+    }
+
+    /// What its table looks like, given how many rows there are at most in the other one.
+    pub fn schema(&self, most_rows: usize) -> Schema {
+        let count = self.keys.len();
+        let columns = self.outputs.iter().enumerate().map(|(number, Output { reading, is_nullable, of_values, .. })| {
+            let ty = reading.ty.stored_types()[0];
+            let bounds = match of_values {
+                // Never more than all of them.
+                Some(limits) if number >= count => {
+                    let [min, max] = limits.map(|limit| limit as i128 * most_rows as i128);
+                    match (i64::try_from(min.min(0)), i64::try_from(max.max(0))) {
+                        (Ok(min), Ok(max)) => Bounds { min, max, nullable: *is_nullable },
+                        _ => return Column::any(ty, *is_nullable),
+                    }
+                }
+                _ => return Column::any(ty, *is_nullable),
+            };
+            Column::new(ty, bounds)
+        });
+        // Each range has one if there are no keys, also if it has no rows. It's an error if there are [too many](Plan::most_groups), and the rows of a table with more than that never come instead.
+        let facts = Facts { most_rows: most_rows.saturating_add(most_rows / 100 + 1000).min(MOST_NUMBERS as usize), estimated_rows: Estimate(self.expected.map_or(most_rows, |expected| (expected.groups as usize).saturating_mul(4)).min(most_rows)), columns: columns.collect() };
+        Schema::new(self.outputs.iter().map(|output| output.name.clone()), facts)
+    }
+}
+
+impl ExpectedGroups {
+    fn new(relation: &Relation, keys: &[Output]) -> Option<ExpectedGroups> {
+        let rows = relation.estimated_rows?.max(1.0);
+        let (mut everywhere, mut in_order) = (1.0, 1.0);
+        for key in keys {
+            let Estimates { different, order, .. } = relation.columns.iter().find(|column| column.name == key.name)?.estimates.as_ref()?;
+            // It's a part of the rows if it's negative.
+            let different = if *different < 0.0 { -different * rows } else { *different };
+            *if order.is_some_and(|order| order.abs() > IN_ORDER) { &mut in_order } else { &mut everywhere } *= different.max(1.0);
+        }
+        let has_ranges = relation.pages.is_some_and(|pages| pages.all > PAGES_PER_CONNECTION);
+        let rows_of_range = if has_ranges { (rows / (2 * CONNECTIONS) as f64).min(ROWS_OF_RANGE) } else { rows };
+        Some(ExpectedGroups { rows, groups: (everywhere * in_order).min(rows), everywhere, in_order, rows_of_range })
+    }
+
+    /// If nothing is known about the keys, only how many rows there are. It starts with groups then.
+    pub fn unknown(rows: f64) -> ExpectedGroups {
+        ExpectedGroups { rows, groups: rows, everywhere: 1.0, in_order: 1.0, rows_of_range: ROWS_OF_RANGE }
+    }
+
+    /// How many different keys there can be in a range. Not all of them have to come.
+    fn possible(&self, rows: f64) -> f64 {
+        self.everywhere * (self.in_order * rows / self.rows).max(1.0)
+    }
+
+    /// Whether it's better to send the rows.
+    pub fn are_too_many(&self) -> bool {
+        let rows = self.rows_of_range.max(1.0);
+        groups_in(rows, self.possible(rows)) > rows * MOST_GROUPS
+    }
+
+    /// The same estimate, after a range with this many rows has had this many groups.
+    pub fn corrected(self, rows: f64, groups: f64) -> ExpectedGroups {
+        let factor = possible_for(rows, groups) / self.possible(rows);
+        ExpectedGroups { everywhere: self.everywhere * factor, rows_of_range: self.rows_of_range.max(rows), ..self }
+    }
+}
+
+/// About how many groups some rows have, if each of them could be in any of these: `possible * (1 - e^(-rows / possible))`.
+fn groups_in(rows: f64, possible: f64) -> f64 {
+    -possible * (-rows / possible).exp_m1()
+}
+
+/// How many groups are possible if there were so many.
+fn possible_for(rows: f64, groups: f64) -> f64 {
+    // With as many as rows, it could be any number.
+    let (mut fewest, mut most) = (groups.max(1.0), rows.max(1.0) * 1e4);
+    for _ in 0..50 {
+        let middle = (fewest * most).sqrt();
+        *if groups_in(rows, middle) < groups { &mut fewest } else { &mut most } = middle;
+    }
+    fewest
 }
 
 /// A column as it has to be compared. Texts go by their bytes, whatever the server thinks about their order, or about which ones are the same.
@@ -141,11 +207,11 @@ fn without_digits(sql: &str) -> String {
 }
 
 fn count_all() -> Output {
-    Output { name: "count(*)".into(), sql: "count(*)".into(), row: "1::int8".into(), reading: BIGINT, is_nullable: false }
+    Output { name: "count(*)".into(), sql: "count(*)".into(), row: "1::int8".into(), reading: BIGINT, is_nullable: false, of_values: Some([0, 1]) }
 }
 
 fn count(Of { name, sql, .. }: &Of) -> Output {
-    Output { name: format!("count({name})"), sql: format!("count({sql})"), row: format!("({sql} IS NOT NULL)::int4::int8"), reading: BIGINT, is_nullable: false }
+    Output { name: format!("count({name})"), sql: format!("count({sql})"), row: format!("({sql} IS NOT NULL)::int4::int8"), reading: BIGINT, is_nullable: false, of_values: Some([0, 1]) }
 }
 
 /// Of whole numbers and decimals. The server makes a larger type of each, so that no sum of a range can be too large.
@@ -162,7 +228,10 @@ fn sum(Of { name, sql, reading, is_never_null }: &Of, has_keys: bool) -> Option<
         (_, 1700) => without_digits(sql),
         _ => format!("{sql}::numeric"),
     };
-    Some(Output { name: format!("sum({name})"), sql: format!("sum({sql})"), row, reading: result, is_nullable: !(has_keys && *is_never_null) })
+    // A decimal with more digits can be anything.
+    let limits = reading.ty.limits();
+    let of_values = (!reading.ty.can_be_large()).then_some([limits.min, limits.max]);
+    Some(Output { name: format!("sum({name})"), sql: format!("sum({sql})"), row, reading: result, is_nullable: !(has_keys && *is_never_null), of_values })
 }
 
 fn extreme(Of { name, sql, reading, is_never_null }: &Of, is_min: bool, has_keys: bool) -> Option<Output> {
@@ -181,5 +250,46 @@ fn extreme(Of { name, sql, reading, is_never_null }: &Of, is_min: bool, has_keys
         1700 => without_digits(sql),
         _ => sql.clone(),
     };
-    Some(Output { name: format!("{function}({name})"), sql: format!("{function}({sql})"), row, reading: result, is_nullable: !(has_keys && *is_never_null) })
+    Some(Output { name: format!("{function}({name})"), sql: format!("{function}({sql})"), row, reading: result, is_nullable: !(has_keys && *is_never_null), of_values: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many different values some keys of a table have: those that are everywhere, and those by which it's stored.
+    fn expected(rows: f64, everywhere: f64, in_order: f64) -> ExpectedGroups {
+        ExpectedGroups { rows, groups: everywhere * in_order, everywhere, in_order, rows_of_range: ROWS_OF_RANGE }
+    }
+
+    #[test]
+    fn groups_of_a_range() {
+        let rows = 6e6;
+        for (everywhere, in_order, are_too_many) in [
+            (1.0, 1.0, false),
+            (10_000.0, 1.0, false),
+            // One for 30 rows, but nearly half of them are in each range.
+            (200_000.0, 1.0, true),
+            (1.0, 200_000.0, false),
+            (1.0, 1_500_000.0, true),
+            // A few for each day, and then very many.
+            (100.0, 2500.0, false),
+            (100_000.0, 2500.0, true),
+        ] {
+            let known = expected(rows, everywhere, in_order);
+            assert_eq!(known.are_too_many(), are_too_many, "{known:?}");
+            // Whatever was expected before, the first range corrects it.
+            let first = 50_000.0;
+            let groups = groups_in(first, known.possible(first));
+            assert!((possible_for(first, groups) / known.possible(first) - 1.0).abs() < 0.01 || groups > 0.99 * first, "{known:?}");
+            for wrong in [0.1, 10.0] {
+                let wrong = ExpectedGroups { everywhere: everywhere * wrong, ..known };
+                assert_eq!(wrong.corrected(first, groups).are_too_many(), are_too_many, "{wrong:?}, {groups}");
+            }
+        }
+        // Nothing is known, and all of them are different.
+        assert!(!ExpectedGroups::unknown(rows).are_too_many());
+        assert!(ExpectedGroups::unknown(rows).corrected(50_000.0, 50_000.0).are_too_many());
+        assert!(!ExpectedGroups::unknown(rows).corrected(50_000.0, 20.0).are_too_many());
+    }
 }

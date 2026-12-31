@@ -14,6 +14,7 @@ mod facts;
 mod fetch;
 mod fitting;
 mod format;
+mod grouping;
 mod kernels;
 mod memory;
 mod reader;
@@ -37,6 +38,7 @@ pub use facts::{Column, Estimate, Facts, MomentPattern, ReadAs, Schema, Unsuppor
 pub use fetch::{Budget, BufferPool, Fetch, Fetched, Reservation};
 pub use fitting::{can_convert, common_in_files, common_type, digits};
 pub use format::{FileFormat, GivenOption, Names, NewTable, OpenFile, Opener, Setting, WrongOption};
+pub use grouping::{Grouping, Partial};
 pub use kernels::{Compiled, SharedKernels, compile, time_of_thread, working_time};
 pub use memory::{Buffer, Counted, Memory, ReadMemory, Taken};
 pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, Thread};

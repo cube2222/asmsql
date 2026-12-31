@@ -11,12 +11,12 @@
 //! another column. For a query, the last argument says what the columns are, and a `?` that one can be null. Without it, rows are only
 //! received.
 
-use extension::Zone;
+use extension::{Partial, Zone};
 use postgres::{
     Environment, Event, Query, Server, Settings,
     catalog::Name,
     conditions::Filter,
-    groups::{Aggregate, Grouped, Grouping},
+    groups::Grouped,
     kernels::{Field, Found, Kind, Reader, Shape},
     read::PartReader,
     scan::{Plan, Scan, Snapshot},
@@ -65,13 +65,13 @@ async fn table(server: Arc<Server>, table: &str, columns: &str, connections: usi
         let plan = Arc::new(match totals {
             None => Plan::new(&relations[0], &wanted, Filter::default(), None),
             Some(totals) => {
-                let aggregates = wanted.iter().enumerate().map(|(number, (_, reading))| {
+                let partial: Vec<Partial> = wanted.iter().enumerate().map(|(number, (_, reading))| {
                     let is_number = matches!(reading.sent, Sent::Value(Kind::Number { .. } | Kind::Decimal { .. }));
-                    if is_number { Aggregate::Sum(number) } else { Aggregate::Max(number) }
-                });
-                let aggregates = aggregates.collect();
+                    if is_number { Partial::Sum(number) } else { Partial::Max(number) }
+                }).collect();
                 let keys: Vec<usize> = totals.strip_prefix("groups:").map(|key| { wanted.push(column(key)); wanted.len() - 1 }).into_iter().collect();
-                Grouped::new(&relations[0], &wanted, &Grouping { keys, aggregates }, Filter::default()).expect("the server can do that").plan
+                let groups = Grouped::new(&relations[0], &wanted, &keys, &partial).expect("the server can do that");
+                groups.plan(&relations[0], &(0..keys.len() + partial.len()).collect::<Vec<_>>(), Filter::default())
             }
         });
         let (mut scan, mut reader) = (Scan::new(snapshot, plan.clone()), PartReader::new(plan));

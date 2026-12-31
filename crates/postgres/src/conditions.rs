@@ -114,6 +114,11 @@ impl Filter {
         self.conditions.is_empty() && !self.is_never
     }
 
+    /// The same if something was left out.
+    pub fn roughly(self) -> Filter {
+        Filter { is_rough: true, ..self }
+    }
+
     /// Whether exactly the rows pass that should. Then the server can do more with them than just sending them, because nobody has to look at them again.
     pub fn is_exact(&self) -> bool {
         self.is_never || !self.is_rough

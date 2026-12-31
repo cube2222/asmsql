@@ -100,12 +100,10 @@ fn about_null(expr: &Expr) -> Option<NullCondition> {
 }
 
 /// With more values than this in a `NOT IN`, there would be too many conditions.
-#[cfg_attr(not(test), expect(dead_code))]
 const MOST_OTHERS: usize = 100;
 
 /// All of a filter as conditions of single columns, so that somebody else can check them. Nothing is left over, and nothing is only true because of others. `None` if that's not possible, or if
 /// something in the filter could fail.
-#[cfg_attr(not(test), expect(dead_code))] // The rule that needs it comes next.
 pub fn all_conditions(predicate: &Expr, input: &dyn Fn(usize) -> Bounds) -> Option<Hints> {
     let [safe, others] = conjuncts(predicate, input);
     let mut all = Hints::default();
@@ -113,7 +111,6 @@ pub fn all_conditions(predicate: &Expr, input: &dyn Fn(usize) -> Bounds) -> Opti
 }
 
 /// Adds a condition that's exactly the same as this one, if there is any.
-#[cfg_attr(not(test), expect(dead_code))]
 fn add_all(expr: &Expr, to: &mut Hints) -> bool {
     let equal = |column: usize, constant: i64| Condition { column, op: Comparison::Eq, constant };
     if let Some(condition) = comparison(expr) {

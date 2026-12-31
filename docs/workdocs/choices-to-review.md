@@ -141,9 +141,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 <a id="reading-from-postgresql"></a>
 ## Reading from PostgreSQL
 
-These are from the [design](postgresql.md). Queries can read tables and views with `ATTACH`, and pass on conditions and limits. Passing on groups is built, but no query uses that yet.
+These are from the [design](postgresql.md). Queries can read tables and views with `ATTACH`, and pass on conditions, limits and groups.
 
-- **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
+- **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise. If PostgreSQL makes the groups, it's only an error if a `NaN` comes back, as with `sum` and `max`, but not with `count(*)`, which counts these rows. The same goes for dates that we can't show.
 - **Four connections** at most, unless `ATTACH ... (CONNECTIONS 8)` says otherwise. DuckDB takes 1.5 for each core, between 4 and 32. That costs speed if most of a table is read: with 8 instead of 4, seven queries took up to 26% less time on a machine with 8 cores. With 4, we're up to 45% slower than DuckDB there, and with as many as it has, usually faster. But everybody else on the server gets less of it.
 - **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.
 - **Enums are ordered by their text,** not in the order in which they were made.

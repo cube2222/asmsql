@@ -111,6 +111,7 @@ struct ReadWith<'s> {
 | **`Opener::more`** | A table of later files, for a scan that has started with the first of many. Without it, a statement waits until all files are open |
 | **`Table::sample`** and `is_for_one_thread` | Only for tables without pieces: rows from many places, for estimates, and whether it's so small that one thread is enough |
 | **`Table::most_keys`** | With how many keys of a join it gets a list of them. For files, 10,000 are enough to skip row groups. A server can want far more, because it can look them up |
+| **`Table::grouped`** | A table of groups of its rows, which are made where the rows are. The same group can come several times, and the engine groups them once more. It's the only one where the engine can't check anything again, so the table has to say no unless it does exactly the same. An answer is needed right away |
 | **`Table::other_types`** | Which columns have another type in a file, or aren't there. The engine casts them |
 | **`Thread`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
 

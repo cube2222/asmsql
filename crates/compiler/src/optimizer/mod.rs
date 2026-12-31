@@ -29,6 +29,7 @@ mod explain;
 pub mod extremes;
 mod file_filters;
 mod group_first;
+mod group_there;
 pub mod joins;
 mod inline;
 mod large_decimals;
@@ -50,6 +51,7 @@ mod through;
 pub use explain::explain;
 pub use file_filters::filters_of_files;
 pub use group_first::{GroupingTables, KeyCount, ManyPairs};
+pub use group_there::{AskForGroups, GroupsOfTable};
 pub use rules::Optimization;
 pub use source::Source;
 
@@ -394,7 +396,7 @@ impl<'a> Planner<'a> {
                 }
                 return Ok(None);
             };
-            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.group_first(query) || self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query) || self.enlarge_decimals(query)) {
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.group_first(query) || self.group_there(query) || self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query) || self.enlarge_decimals(query)) {
                 continue;
             }
             // Whether that can lead to something better is only known by now.

@@ -6,8 +6,8 @@ use common::{Postgres, ask, open, value};
 use random::number;
 use extension::{Facts, SourceKind, Zone};
 use postgres::Postgres as Source;
-use runtime::{Cancel, Engine, Options};
-use std::{fs, sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc::channel}, thread::{self, available_parallelism}, time::Duration};
+use runtime::{Cancel, Engine, Optimization, OptimizerOptions, Options};
+use std::{collections::BTreeSet, fs, sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc::channel}, thread::{self, available_parallelism}, time::Duration};
 use tokio::runtime::Runtime;
 
 type Rows = Vec<Vec<Option<String>>>;
@@ -74,7 +74,12 @@ impl Data {
     }
 
     fn engine(&self, threads: usize) -> Arc<Engine> {
-        Arc::new(Engine::new(Options { threads, ..Options::default() }).with_source(Source))
+        self.engine_without(threads, BTreeSet::new())
+    }
+
+    /// Without some optimizations. It says what it decides.
+    fn engine_without(&self, threads: usize, without: BTreeSet<Optimization>) -> Arc<Engine> {
+        Arc::new(Engine::new(Options { threads, record: true, optimizer: OptimizerOptions { without, ..OptimizerOptions::default() }, ..Options::default() }).with_source(Source))
     }
 
     /// Replaces names such as `{orders}`, and attaches the server.
@@ -168,7 +173,10 @@ fn errors() {
     assert_eq!(error("SELECT * FROM pg.a.b.c"), "`a.b.c` isn't a table in PostgreSQL. After the name of the database, there's a schema and a table");
     // One that only comes up while the rows are read.
     data.ask("CREATE VIEW broken AS SELECT id, 10 / (id - 250000) AS part FROM orders");
-    assert_eq!(error("SELECT sum(part) FROM {broken}"), "public.broken: PostgreSQL says: division by zero (22012)");
+    for sql in ["SELECT sum(part) FROM {broken}", "SELECT part FROM {broken} WHERE id > 200000 ORDER BY part + 1 LIMIT 3"] {
+        let error = error(sql);
+        assert!(error.starts_with("public.broken: PostgreSQL says: division by zero (22012)"), "{sql}: {error}");
+    }
     for (options, why) in [("CONNECTIONS 0", "from 1 to 64"), ("CONNECTIONS 'many'", "from 1 to 64"), ("CONNECTIONS 65", "from 1 to 64"), ("SPEED 5", "`speed`")] {
         let error = rows(&engine, &format!("ATTACH '{}' AS pg ({options}); SELECT 5", data.server.url("trusted"))).unwrap_err();
         assert!(error.contains(why), "{error}");
@@ -286,6 +294,57 @@ impl Random {
     }
 }
 
+/// Something with groups, which the server may make: whether it has groups over one table, and the query.
+fn query_with_groups(random: &mut Random) -> String {
+    let orders = random.one_of(&["{orders}", "{orders}", "{by_day}", "{recent}"]);
+    let mut keys: Vec<&str> = (0..random.below(4)).map(|_| random.one_of(&["status", "day", "small", "customer", "urgent", "price", "large", "placed", "ratio"])).collect();
+    keys.sort();
+    keys.dedup();
+    let filter = match random.below(4) {
+        0 => String::new(),
+        // Most of these are conditions of single columns.
+        1 | 2 => format!("WHERE {}", (0..1 + random.below(2)).map(|_| condition(random, 0)).collect::<Vec<_>>().join(" AND ")),
+        _ => format!("WHERE {}", condition(random, 2)),
+    };
+    // Often several of the same column.
+    let columns = [random.one_of(&COLUMNS).0, random.one_of(&["price", "small", "number", "id", "large", "customer"])];
+    let aggregates: Vec<String> = (0..1 + random.below(4)).enumerate().map(|(number, _)| {
+        let (any, numbers) = (columns[random.below(2)], columns[1]);
+        let aggregate = match random.below(11) {
+            0 | 1 => "count(*)".into(),
+            2 => format!("count(o.{any})"),
+            3 => format!("min(o.{any})"),
+            4 => format!("max(o.{any})"),
+            5 => format!("avg(o.{numbers})"),
+            6 => format!("count(DISTINCT o.{any})"),
+            7 => format!("sum(DISTINCT o.{numbers})"),
+            8 => "bool_or(o.urgent)".into(),
+            _ => format!("sum(o.{numbers})"),
+        };
+        format!("{aggregate} AS a{number}")
+    }).collect();
+    let by = |keys: &[&str]| keys.iter().map(|key| format!("o.{key}")).collect::<Vec<_>>().join(", ");
+    let list = keys.iter().map(|key| format!("o.{key}")).chain(aggregates).collect::<Vec<_>>().join(", ");
+    let having = random.one_of(&["", "", "HAVING count(*) > 100", "HAVING sum(o.id) > 10000000 AND count(*) < 100000", "HAVING max(o.price) IS NOT NULL", "HAVING min(o.small) = 0"]);
+    if keys.is_empty() {
+        return match random.below(3) {
+            0 => format!("SELECT {list}, count(*) > 5 FROM {orders} AS o {filter} {having}"),
+            _ => format!("SELECT {list} FROM {orders} AS o {filter}"),
+        };
+    }
+    let groups = format!("FROM {orders} AS o {filter} GROUP BY {} {having}", by(&keys));
+    let places = (1..=keys.len()).map(|place| place.to_string()).collect::<Vec<_>>().join(", ");
+    match random.below(9) {
+        0..3 => format!("SELECT {list} {groups}"),
+        3 | 4 => format!("SELECT {list} {groups} ORDER BY a0 {}, {places} LIMIT {} OFFSET {}", random.one_of(&["DESC", "", "NULLS FIRST"]), random.one_of(&[1, 10, 500]), random.one_of(&[0, 0, 3])),
+        5 => format!("SELECT DISTINCT {} FROM {orders} AS o {filter}", by(&keys)),
+        6 => format!("SELECT {list} FROM {orders} AS o {filter} GROUP BY {} ({}) {having}", random.one_of(&["ROLLUP", "CUBE"]), by(&keys)),
+        // With a join above the groups, and one that they could be made before.
+        7 => format!("SELECT c.name, g.* FROM (SELECT o.customer AS k, count(*) AS n, sum(o.price) AS s, max(o.note) AS m FROM {orders} AS o {filter} GROUP BY o.customer {having}) AS g JOIN {{customers}} AS c ON g.k = c.id WHERE c.id < {}", random.one_of(&[10, 5000])),
+        _ => format!("SELECT c.country, count(*), sum(o.price), avg(o.number){} FROM {orders} AS o JOIN {{customers}} AS c ON o.customer = c.id {filter} GROUP BY c.country", random.one_of(&["", ", count(DISTINCT o.small)"])),
+    }
+}
+
 /// The columns of orders, with constants that some, all or none of their values are close to.
 const COLUMNS: [(&str, &[&str]); 12] = [
     ("id", &["5", "77777", "299990", "300000", "3000000000", "150000.5", "-1"]),
@@ -359,6 +418,27 @@ fn query(random: &mut Random) -> String {
     }
 }
 
+/// Groups that the server makes, put together, have to be the same as if we had made them of all rows.
+#[test]
+fn random_groups() {
+    let Some(data) = &*DATA else { return };
+    let _turn = data.turn();
+    let (engine, always_rows) = (data.engine(4), data.engine_without(4, BTreeSet::from([Optimization::GroupingThere])));
+    let (mut random, mut found, mut made_there) = (Random(1), 0, 0);
+    let count = number("QUERIES", 200) as usize;
+    for number in 0..count {
+        let sql = query_with_groups(&mut random);
+        found += !data.compare(&engine, &sql).is_empty() as usize;
+        let is_there = engine.query(&data.on_server(&sql)).unwrap().record.iter().any(|note| note.text.contains("lets the table make its groups"));
+        made_there += is_there as usize;
+        if number % 10 == 0 {
+            data.compare(&always_rows, &sql);
+        }
+    }
+    println!("found something in {found}, and the server made groups for {made_there} of {count} queries");
+    assert!(found > count / 2 && made_there > count / 4, "{found}, {made_there}");
+}
+
 #[test]
 fn random_queries() {
     let Some(data) = &*DATA else { return };
@@ -381,7 +461,8 @@ fn asks_for_little() {
     let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
     data.ask("CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text COLLATE \"en-US-x-icu\", filler text)");
     data.ask("INSERT INTO t SELECT n, n % 1000, n % 7, 'text ' || n, repeat('x', 100) FROM generate_series(1, 400000) AS s(n); CREATE INDEX ON t (a); CREATE INDEX ON t (c); VACUUM ANALYZE t; CREATE VIEW v AS SELECT id, b FROM t WHERE b < 5");
-    let (engine, seen) = (data.engine(4), Mutex::new(0));
+    // This is about rows. For groups, there's another test.
+    let (engine, seen) = (data.engine_without(4, BTreeSet::from([Optimization::GroupingThere])), Mutex::new(0));
     // Everything that it was asked about these tables, apart from the catalog.
     let asked = |sql: &str| -> (Rows, Vec<String>) {
         let log = data.server.log();
@@ -467,4 +548,98 @@ fn asks_for_little() {
     let (rows, sql) = asked("SELECT count(DISTINCT id) FROM pg.t");
     assert_eq!(rows, one(400_000));
     assert!(sql.len() > 4 && sql.iter().all(|sql| sql.contains("ctid >=")), "{sql:?}");
+}
+
+/// Which groups the server makes itself.
+#[test]
+fn asks_for_groups() {
+    let Some(server) = Postgres::start("ssl = off\nlog_statement = 'all'", |_| {}) else { return };
+    let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
+    data.ask("CREATE COLLATION any_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false); CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text, loose text COLLATE any_case, f float8, big bigint, swing bigint, filler text)");
+    data.ask("INSERT INTO t SELECT n, n % 1000, n % 7, 'text ' || n % 50, chr(65 + n % 2 * 32), n / 4.0, n * 10000000000, CASE WHEN n <= 200000 THEN 9000000000000000000 ELSE -9000000000000000000 END, repeat('x', 100) FROM generate_series(1, 400000) AS s(n); VACUUM ANALYZE t; CREATE VIEW v AS SELECT id, b FROM t WHERE b < 5");
+    data.ask("CREATE TABLE totals (x bigint, k integer); INSERT INTO totals VALUES (9223372036854775807, 1), (9223372036854775807, 2), (-9223372036854775807, 2), (NULL, 3)");
+    data.ask("CREATE TABLE odd (n numeric(10, 2), at timestamp, k integer); INSERT INTO odd VALUES (1.5, '2024-01-01', 1), ('NaN', '294276-12-31', 2), (2.5, 'infinity', 1)");
+    let (engine, seen) = (data.engine(4), Mutex::new(0));
+    let asked = |sql: &str| -> (Result<Rows, String>, Vec<String>) {
+        *seen.lock().unwrap() = data.server.log().len();
+        let rows = rows(&engine, &format!("ATTACH '{}' AS pg; {sql}", data.server.url("trusted")));
+        let log = data.server.log()[*seen.lock().unwrap()..].to_string();
+        (rows, log.lines().filter_map(|line| Some(line.split_once("execute <unnamed>: ")?.1)).filter(|sql| sql.contains("\"public\".") && !sql.starts_with("EXPLAIN")).map(String::from).collect())
+    };
+    let row = |values: &[&str]| values.iter().map(|value| (*value != "null").then(|| value.to_string())).collect::<Vec<_>>();
+    let is_grouped = |sql: &[String]| !sql.is_empty() && sql.iter().all(|sql| sql.contains("GROUP BY") || sql.contains("count(") || sql.contains("sum(") || sql.contains("max("));
+
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t");
+    assert_eq!(rows.unwrap(), [row(&["400000"])]);
+    assert!(sql.len() > 3 && sql.iter().all(|sql| sql.starts_with("SELECT count(*) FROM \"public\".\"t\" WHERE ctid >=")), "{sql:?}");
+    // Each partial result only once, whatever is made of it. A sum and a count are enough for an average.
+    let (rows, sql) = asked("SELECT b, count(*), sum(a), avg(a), max(c), sum(a) * 2 FROM pg.t WHERE a >= 500 AND c <> 'text 7' GROUP BY b HAVING count(*) > 5 ORDER BY b LIMIT 1");
+    assert_eq!(rows.unwrap().len(), 1);
+    assert!(sql.len() > 3 && sql.iter().all(|sql| sql.contains("\"a\" >= $1") && sql.ends_with(" GROUP BY \"b\"") && sql.matches("sum(").count() == 1 && sql.matches("count(").count() == 2), "{sql:?}");
+    // With an index, it's a single query.
+    let (rows, sql) = asked("SELECT count(*), max(a) FROM pg.t WHERE id = 77777");
+    assert_eq!((rows.unwrap(), sql.len()), (vec![row(&["1", "777"])], 1));
+    assert!(is_grouped(&sql) && !sql[0].contains("ctid"), "{sql:?}");
+    // Something else, but also groups.
+    for (query, result) in [
+        ("SELECT DISTINCT b FROM pg.t WHERE b < 1", "0"),
+        ("SELECT count(DISTINCT a) FROM pg.t", "1000"),
+        ("SELECT count(*) FROM (SELECT b, c FROM pg.t GROUP BY ROLLUP (b, c)) AS s", "358"),
+        ("SELECT count(*) FROM pg.v", "285714"),
+        // The partial sums don't fit in 64 bits here, but the total does.
+        ("SELECT sum(swing) FROM pg.t", "0"),
+        ("SELECT sum(big) FROM pg.t", "800002000000000000000"),
+        ("SELECT count(*) FROM pg.t WHERE a = -5", "0"),
+        ("SELECT sum(a) FROM pg.t WHERE a = -5", "null"),
+        ("SELECT sum(n) FROM (SELECT b, count(*) AS n FROM pg.t GROUP BY b) AS g JOIN (VALUES (1), (2)) AS k(b) ON g.b = k.b", "114286"),
+    ] {
+        let (rows, sql) = asked(query);
+        if query.contains("sum(big)") {
+            // The total doesn't fit in 64 bits, and that's an error, as it would be here.
+            assert!(rows.is_err(), "{rows:?}");
+        } else {
+            assert_eq!(rows.unwrap_or_else(|error| panic!("{query}: {error}")), [row(&[result])], "{query}");
+        }
+        assert!(is_grouped(&sql), "{query}: {sql:?}");
+    }
+    // The server would do something else, or it isn't worth it.
+    for query in [
+        "SELECT count(*) FROM pg.t WHERE loose = 'a'",
+        "SELECT count(*) FROM pg.t WHERE c LIKE '%7'",
+        "SELECT count(*) FROM pg.t WHERE a % 2 = 1",
+        "SELECT sum(f) FROM pg.t",
+        "SELECT f, count(*) FROM pg.t GROUP BY f LIMIT 1",
+        "SELECT max(f) FROM pg.t",
+        "SELECT count(*) FROM (SELECT id, count(*) FROM pg.t GROUP BY id) AS s",
+        "SELECT median(a) FROM pg.t",
+        "SELECT string_agg(c, ',') FROM pg.t WHERE id < 5",
+    ] {
+        let (rows, sql) = asked(query);
+        rows.unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert!(!is_grouped(&sql), "{query}: {sql:?}");
+    }
+
+    // A total only has to fit at the end. If something is wrong here, it's also wrong there, and never a number that looks right.
+    let of_totals = |sql: &str| asked(sql).0.map(|rows| rows.concat().concat_all());
+    assert_eq!(of_totals("SELECT sum(x) FROM pg.totals WHERE k = 2"), Ok("0".into()));
+    assert_eq!(of_totals("SELECT sum(x) FROM pg.totals WHERE k = 1"), Ok("9223372036854775807".into()));
+    assert_eq!(of_totals("SELECT sum(x) FROM pg.totals WHERE k = 3"), Ok("null".into()));
+    assert!(of_totals("SELECT sum(x) FROM pg.totals WHERE k = 1 OR k = 1").is_ok());
+    data.ask("INSERT INTO totals VALUES (1, 1)");
+    let error = of_totals("SELECT sum(x) FROM pg.totals WHERE k = 1").unwrap_err();
+    assert!(error.contains("out of range"), "{error}");
+    for sql in ["SELECT sum(n) FROM pg.odd", "SELECT avg(n) FROM pg.odd", "SELECT max(n) FROM pg.odd", "SELECT n, count(*) FROM pg.odd GROUP BY n", "SELECT DISTINCT n FROM pg.odd", "SELECT min(at) FROM pg.odd WHERE k = 2", "SELECT count(DISTINCT at) FROM pg.odd"] {
+        assert!(of_totals(sql).is_err(), "{sql}: {:?}", of_totals(sql));
+    }
+    assert_eq!(of_totals("SELECT max(at) FROM pg.odd WHERE k = 1"), Ok("infinity".into()));
+}
+
+trait Together {
+    fn concat_all(self) -> String;
+}
+
+impl Together for Vec<Option<String>> {
+    fn concat_all(self) -> String {
+        self.into_iter().map(|value| value.unwrap_or("null".into())).collect::<Vec<_>>().join(" ")
+    }
 }

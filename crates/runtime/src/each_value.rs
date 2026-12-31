@@ -294,7 +294,7 @@ impl Columns for Values<'_, '_> {
             1 => self.places(),
             number => self.others.column(number - 2, &self.of.others, self.rows, self.of.width, self.parents),
         };
-        Ok(ColumnBatch { values: self.functions.calculate(self.results, column, values.values.cast(), self.parents.len())?, ..values })
+        Ok(ColumnBatch { values: self.functions.calculate(self.results, column, values.values.cast(), self.parents.len(), None)?, ..values })
     }
 
     fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<ColumnBatch>> {

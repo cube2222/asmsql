@@ -98,9 +98,8 @@ struct FieldBuffers {
 #[derive(Clone, Copy, PartialEq)]
 enum Others {
     Nowhere,
-    /// In those that something asked for. Others can only be asked for if that's all of them, because filters don't bring back
-    /// rows.
-    Some,
+    /// In so many that something asked for. Filters don't bring back rows, so if it's asked for as many or fewer, they are among these.
+    Some(usize),
     Everywhere,
 }
 
@@ -268,9 +267,10 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         let Some([_, others]) = &self.finders.separate else { return Ok(()) };
         let every: Vec<u32>;
         let rows = match (self.others, rows) {
-            (Others::Everywhere, _) | (Others::Some, Some(_)) => return Ok(()),
-            (Others::Nowhere, Some(rows)) => {
-                self.others = Others::Some;
+            (Others::Everywhere, _) => return Ok(()),
+            (Others::Some(found), Some(rows)) if rows.len() <= found => return Ok(()),
+            (Others::Nowhere | Others::Some(_), Some(rows)) => {
+                self.others = Others::Some(rows.len());
                 rows
             }
             (_, None) => {

@@ -37,3 +37,16 @@ SELECT s_name, p_name, ps_supplycost FROM (SELECT ps_partkey, ps_suppkey, ps_sup
 SELECT o_custkey, o_orderkey, o_comment FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey) = 1) AS latest WHERE upper(o_comment) LIKE '%SPECIAL%'
 ;
 SELECT latest.o_orderkey, latest.o_clerk, latest.o_comment, c_name FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_clerk ORDER BY o_totalprice DESC, o_orderkey) = 1) AS latest JOIN customer ON substring(c_name, 10) = lpad(substring(latest.o_clerk, 7), 9, '0') WHERE length(latest.o_comment) > 40
+;
+-- What people write around the latest row of each customer: conditions, `CASE`, joins and groups that need the same text in several ways
+SELECT o_custkey, CASE WHEN o_orderstatus = 'F' THEN upper(o_orderpriority) ELSE o_orderpriority END AS priority, left(o_comment, 12) AS start, length(o_comment) FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey DESC) = 1) AS latest WHERE o_comment LIKE '%regular%' AND o_orderpriority <> '5-LOW'
+;
+SELECT c_custkey, c_name, latest.o_orderkey, latest.o_comment, lower(latest.o_orderpriority) FROM customer LEFT JOIN (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey DESC) = 1) AS latest ON latest.o_custkey = c_custkey AND split_part(latest.o_orderpriority, '-', 1)::INT < 3 WHERE c_custkey < 20000 AND c_phone LIKE '1%'
+;
+SELECT split_part(o_orderpriority, '-', 2) AS priority, o_orderstatus, count(*), min(o_orderpriority), max(o_comment), sum(length(o_comment)) FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey DESC) = 1) AS latest WHERE substring(o_orderpriority, 1, 1) < '4' GROUP BY ALL
+;
+SELECT o_orderkey, o_comment, o_totalprice, upper(o_clerk) FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey DESC) = 1) AS latest WHERE trim(o_comment) LIKE 'c%' AND length(o_comment) % 2 = 0 ORDER BY o_totalprice DESC, o_orderkey LIMIT 25
+;
+SELECT o_orderkey, o_clerk, o_comment FROM (SELECT * FROM orders QUALIFY row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate DESC, o_orderkey DESC) = 1) AS latest WHERE upper(o_clerk) IN (SELECT upper(o_clerk) FROM orders WHERE o_orderkey < 200) AND NOT EXISTS (SELECT * FROM nation WHERE n_nationkey = length(o_comment))
+;
+SELECT p_name, s_name, l_comment, l_shipinstruct FROM (SELECT DISTINCT ON (l_partkey) * FROM lineitem ORDER BY l_partkey, l_shipdate DESC, l_orderkey, l_linenumber) AS last JOIN part ON p_partkey = l_partkey AND lower(p_mfgr) = 'manufacturer#1' JOIN supplier ON s_suppkey = l_suppkey WHERE lower(l_shipinstruct) LIKE '%person' AND replace(l_comment, ' ', '') LIKE 'a%'

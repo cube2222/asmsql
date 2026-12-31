@@ -479,12 +479,12 @@ impl UnnestBatch<'_, '_> {
             }
             return;
         };
-        if self.buffers.results[column].get(count).is_some() {
+        if self.buffers.results[column].get(count, positions).is_some() {
             return;
         }
         let JsonItems::All { functions, .. } = items else { unreachable!("only these have functions") };
         let records = &self.buffers.records[..self.count * functions.len()];
-        let (results, _) = self.buffers.results[column].add(count, *ty);
+        let (results, _) = self.buffers.results[column].add(count, *ty, positions);
         let results = unsafe { std::slice::from_raw_parts_mut(results.cast::<Bytes>(), count) };
         match positions {
             None => results.iter_mut().zip(records[entry..].iter().step_by(functions.len())).for_each(|(result, found)| *result = *found),
@@ -516,7 +516,7 @@ impl UnnestBatch<'_, '_> {
                     let ty = if shared.json.is_some() { ColumnType::Text } else { shared.lists[*list].ty };
                     all = buffers.picked[column].pick(all, ty, positions);
                 }
-                ColumnBatch { values: shared.functions.calculate(&mut buffers.results, column, all.values.cast(), positions.map_or(*count, <[u32]>::len))?, ..all }
+                ColumnBatch { values: shared.functions.calculate(&mut buffers.results, column, all.values.cast(), positions.map_or(*count, <[u32]>::len), positions)?, ..all }
             }
             UnnestColumn::Place => {
                 let places = &mut buffers.places;

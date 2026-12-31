@@ -715,7 +715,7 @@ impl MemoryBatch<'_> {
 impl Columns for MemoryBatch<'_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
         let stored = self.stored(column);
-        Ok(ColumnBatch { values: self.functions.calculate(&mut self.results, column, stored.values.cast(), self.rows)?, ..stored })
+        Ok(ColumnBatch { values: self.functions.calculate(&mut self.results, column, stored.values.cast(), self.rows, None)?, ..stored })
     }
 
     fn some(&mut self, column: usize, rows: &[u32], _: bool) -> Result<Option<ColumnBatch>> {
@@ -727,7 +727,7 @@ impl Columns for MemoryBatch<'_> {
         let mut texts: Vec<Bytes> = rows.iter().map(|row| texts[*row as usize]).collect();
         // Functions can read some more.
         texts.reserve(TEXT_SLACK / size_of::<Bytes>());
-        Ok(Some(ColumnBatch { values: self.functions.calculate(&mut self.results, column, texts.as_ptr(), rows.len())?, valid: null() }))
+        Ok(Some(ColumnBatch { values: self.functions.calculate(&mut self.results, column, texts.as_ptr(), rows.len(), Some(rows))?, valid: null() }))
     }
 }
 

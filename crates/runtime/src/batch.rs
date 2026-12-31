@@ -137,16 +137,16 @@ impl<'a> TextKernels<'a> {
     }
 
     /// Calculates a function of these strings, or of what another function makes of them. If the column has none, that's the strings
-    /// themselves. `results` are those of the batch, by column.
-    pub fn calculate(&self, results: &mut [Results], column: usize, texts: *const Bytes, count: usize) -> Result<*const u8> {
+    /// themselves. `results` are those of the batch, by column. `rows` says which rows they are from, unless that's the whole batch.
+    pub fn calculate(&self, results: &mut [Results], column: usize, texts: *const Bytes, count: usize, rows: Option<&[u32]>) -> Result<*const u8> {
         let Some(function) = self.get(column) else { return Ok(texts.cast()) };
         // Several functions can need the same one first.
-        if let Some(results) = results[column].get(count) {
+        if let Some(results) = results[column].get(count, rows) {
             return Ok(results);
         }
         let of = &self.columns[column];
-        let texts = if let Some(of) = of.of { self.calculate(results, of, texts, count)?.cast() } else { texts };
-        let (values, work) = results[column].add(count, of.ty);
+        let texts = if let Some(of) = of.of { self.calculate(results, of, texts, count, rows)?.cast() } else { texts };
+        let (values, work) = results[column].add(count, of.ty, rows);
         unsafe { function.run(texts, count, values, work)? };
         Ok(values)
     }
@@ -193,6 +193,8 @@ pub struct Results {
     /// For how many rows they are, the results, and their strings. Memory is used again for the next batch.
     runs: Vec<(usize, Vec<u8>, WorkBuffers)>,
     used: usize,
+    /// Only with assertions: which rows each of them is for.
+    of_rows: Vec<Vec<u32>>,
 }
 
 impl Results {
@@ -200,15 +202,22 @@ impl Results {
         self.used = 0;
     }
 
-    /// Those for this many rows. They are always the same ones, because rows are only ruled out.
-    pub fn get(&self, count: usize) -> Option<*const u8> {
-        self.runs[..self.used].iter().find(|run| run.0 == count).map(|run| run.1.as_ptr())
+    /// Those for this many rows. They are always the same ones, because rows are only ruled out. All tests look at that: `rows` says which ones they are,
+    /// unless it's the whole batch.
+    pub fn get(&self, count: usize, rows: Option<&[u32]>) -> Option<*const u8> {
+        let run = self.runs[..self.used].iter().position(|run| run.0 == count)?;
+        debug_assert!(self.of_rows[run] == numbers_of(rows, count), "there are results for {count} rows, but not for these ones");
+        Some(self.runs[run].1.as_ptr())
     }
 
     /// Memory for more of them.
-    pub fn add(&mut self, count: usize, ty: ColumnType) -> (*mut u8, &mut WorkBuffers) {
+    pub fn add(&mut self, count: usize, ty: ColumnType, rows: Option<&[u32]>) -> (*mut u8, &mut WorkBuffers) {
         if self.used == self.runs.len() {
             self.runs.push(Default::default());
+        }
+        if cfg!(debug_assertions) {
+            self.of_rows.truncate(self.used);
+            self.of_rows.push(numbers_of(rows, count));
         }
         let (rows, results, work) = &mut self.runs[self.used];
         self.used += 1;
@@ -216,6 +225,10 @@ impl Results {
         results.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
         (results.as_mut_ptr(), work)
     }
+}
+
+fn numbers_of(rows: Option<&[u32]>, count: usize) -> Vec<u32> {
+    rows.map_or_else(|| (0..count as u32).collect(), <[u32]>::to_vec)
 }
 
 impl<'a> TextKernel<'a> {

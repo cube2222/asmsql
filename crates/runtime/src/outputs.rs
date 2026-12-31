@@ -182,7 +182,7 @@ impl Source<'_> {
         if let (Given::Answer(values), None) = (self.given, of) {
             return Ok(values);
         }
-        if let Some(values) = outputs[number].buffers.values.get(count) {
+        if let Some(values) = outputs[number].buffers.values.get(count, self.needed) {
             return Ok(values);
         }
         // If the dictionary is large and few values are needed, it's not worth calculating all of it.
@@ -204,7 +204,7 @@ impl Source<'_> {
                 unsafe { pick(ColumnType::Int32, codes, needed, some) };
                 some.as_ptr()
             });
-            let (to, _) = values.add(count, *ty);
+            let (to, _) = values.add(count, *ty, self.needed);
             unsafe { pick_at(*ty, entries, codes, count, to) };
             return Ok(to);
         }
@@ -216,7 +216,7 @@ impl Source<'_> {
                 unsafe { pick(ColumnType::Text, unread.cast(), needed, some_texts) };
                 some_texts.as_ptr().cast()
             });
-            let (to, work) = values.add(count, *ty);
+            let (to, work) = values.add(count, *ty, self.needed);
             let function = function.expect("only values within it are needed");
             unsafe { function.run_unread(kernels[number], from_raw_parts(unread, count), to, work, |unread| from.text_of(unread))? };
             return Ok(to);
@@ -239,7 +239,7 @@ impl Source<'_> {
             }
         });
         let Some(function) = function else { return Ok(texts.cast()) };
-        let (to, work) = values.add(count, *ty);
+        let (to, work) = values.add(count, *ty, self.needed);
         unsafe { function.run(texts, count, to, work)? };
         Ok(to)
     }

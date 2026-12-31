@@ -77,3 +77,10 @@ SELECT jsonb_set(customer, '{nation}', to_jsonb(upper(customer->>'nation')))->>'
 ;
 -- DuckDB: items @? '$[*] ? (@.mode == "MAIL" && @.quantity > 45)' → len(list_filter(items::JSON[], lambda i: i->>'mode' = 'MAIL' AND (i->>'quantity')::INT > 45)) > 0
 SELECT count(*), max(id) FROM events WHERE items @? '$[*] ? (@.mode == "MAIL" && @.quantity > 45)'
+;
+-- The latest event of each customer, with conditions about some fields, and other fields of the same objects
+SELECT id, (customer->>'name') AS name, (customer->'phones'->>0) AS phone, note, upper(note) FROM (SELECT * FROM events QUALIFY row_number() OVER (PARTITION BY (customer->>'name') ORDER BY moment DESC, id DESC) = 1) AS latest WHERE (customer->>'nation') IN ('FRANCE', 'PERU') AND length(note) % 3 = 1
+;
+SELECT (customer->>'segment') AS segment, count(*), min(customer->>'name'), max(customer->>'nation'), sum(json_array_length(items)) FROM (SELECT * FROM events QUALIFY row_number() OVER (PARTITION BY (customer->>'name') ORDER BY moment DESC, id DESC) = 1) AS latest WHERE (items->0->>'mode') = 'MAIL' GROUP BY segment
+;
+SELECT e.id, n_regionkey, (customer->>'segment') AS segment, (items->0->>'part') AS part, (items->0->>'price')::DOUBLE AS price FROM (SELECT DISTINCT ON (customer->>'name') * FROM events ORDER BY (customer->>'name'), id) AS e JOIN nation ON n_name = (e.customer->>'nation') WHERE (e.customer->>'segment') LIKE 'A%' AND (items->0->>'quantity')::INT > 10

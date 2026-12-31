@@ -25,25 +25,28 @@ pub struct Shared<'a> {
     pub carried: Vec<(usize, Carrying)>,
 }
 
+/// What's stored of each row. After the last one, each table has one more row that stands for no match. Whoever finds nothing there gets that one, so it needs the right value for everything here.
+/// Most of these values are from [`Run::with_no_match`](super::Run::with_no_match), and those that are added later are from whoever does that: [`StoredTable::split_carried`], marks, and the best
+/// matches of [another table](super::slots::matches).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kept {
-    /// A column by its number in the table, and its type.
+    /// A column by its number in the table, and its type. Without a match, it's null.
     Column(usize, Type),
-    /// The number of the matching key in another table, given the number of that table.
+    /// The number of the matching key in another table, given the number of that table. Without a match, it's the one that stands for no match in there as well. 0 would be its first key.
     Match(usize),
-    /// Whether a link has a match, given its number.
+    /// Whether a link has a match, given its number. Without a match, it's 0.
     Mark(usize),
     /// One of these from the matching row in another table, given the number of that table.
     Carried(usize, Carried),
 }
 
-/// See [`Kept`].
+/// See [`Kept`]. Without a match, it's the same as there, whether the row itself has none, or the one that it's from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Carried {
     Column(usize, Type),
     Match(usize),
     Mark(usize),
-    /// 1 if there's a matching row, and 0 otherwise.
+    /// 1 if there's a matching row, and 0 without a match.
     HasRow,
     /// The same for the match of that row in a table whose rows have the same numbers.
     HasMatch(usize),

@@ -13,7 +13,7 @@ use super::{
     common::{all_on_disk, check_any_order, options, query_in_time},
     stored::{stored_files, stored_results},
 };
-use runtime::{Engine, Folder, GroupOptions, LineFormat, LocalFile, Options, Place, SpillOptions, Zone};
+use runtime::{Engine, Folder, GroupOptions, JoinOptions, LineFormat, LocalFile, Options, Place, SpillOptions, Zone};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -187,14 +187,16 @@ fn by_hand() {
     compare(options);
 }
 
-/// The same with groups on disk as soon as a thread has more than fit into a tiny table.
+/// The same with groups and stored tables on disk, as soon as a thread has more than fit into a tiny table. With `ON_DISK=3`, only some of the stored tables, depending on the number.
 #[test]
 fn by_hand_on_disk() {
     let on_disk = compare(|| {
         let groups = GroupOptions { table_size: 64 << 10, ..GroupOptions::default() };
         // On a real disk, unlike in all other tests.
         let to: Arc<dyn Place> = Arc::new(Folder(std::env::temp_dir()));
-        Options { groups, spill: SpillOptions { to: Some(to), block: 16 << 10..=64 << 10, ..all_on_disk(1 << 20) }, record: true, ..options() }
+        let some = random::number("ON_DISK", 0);
+        let joins = JoinOptions { on_disk: Some(some).filter(|some| *some > 0), largest_round: 100_000, ..JoinOptions::default() };
+        Options { groups, joins, spill: SpillOptions { to: Some(to), block: 16 << 10..=64 << 10, ..all_on_disk(1 << 20) }, record: true, ..options() }
     });
     println!("{on_disk} of them had groups on disk");
     assert!(on_disk > 100 || std::env::var("BY_HAND").is_ok());

@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Runs every query that we have with joined tables, groups and sorted rows on disk, and compares the results with those from memory: `scripts/on_disk.py [set]...`
+
+That's for after larger changes to what goes to disk. The sets are `job`, `tpcds`, `tpch`, `by_hand` and the open tenth of SQLStorm, which is `storm-job`, `storm-tpcds` and `storm-tpch`.
+Without any, it's all of them, but only an eighth of SQLStorm. `ALL=1` is for all of that as well.
+
+Each query runs three times: once with everything on disk that can be, and twice with only about half of the joined tables. Don't leave out the other two to save time: on 2026-12-31, left
+joins returned wrong values if a table on disk had found rows of another one in memory. That can't be tested with everything on disk. Which tables are on disk depends on
+`ON_DISK=<number>`. If a query returns other rows, the test finds out whether that's from a `LIMIT` at the end, from the order of texts in `string_agg`, or also happens in memory. All others have
+to be looked at, and are in `SEEN` after that. Everything goes through `scripts/heavy.sh`, in jobs of up to 5 minutes.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+repo = Path(__file__).resolve().parents[1]
+heavy, seed = repo / "scripts/heavy.sh", int(os.environ.get("ON_DISK", 1))
+# In how many parts each set runs.
+PARTS = {"job": 4, "tpcds": 4, "tpch": 1, "by_hand": 3, "storm-job": 32, "storm-tpcds": 32, "storm-tpch": 32}
+
+# Queries that leave open which rows they return, in a way that the test doesn't find out itself. Only add one after looking at it: what differs has to be from there.
+SEEN = {
+    "storm-tpcds/27587": "`row_number()` over customers with the same estimate",
+    "storm-tpch/21070": "a subquery with `LIMIT 1` and no order",
+    "storm-tpch/33504": "a subquery with `LIMIT 1` and no order",
+    "storm-tpch/4363": "a subquery with `LIMIT 1` and no order",
+}
+
+sets = sys.argv[1:] or list(PARTS)
+if unknown := set(sets) - set(PARTS):
+    sys.exit(f"there's no {', '.join(unknown)}. {__doc__}")
+build = subprocess.run([heavy, "cargo", "test", "--workspace", "--test", "queries", "--no-run", "--message-format=json"], cwd=repo, stdout=subprocess.PIPE, text=True)
+if build.returncode:
+    sys.exit("it doesn't compile")
+messages = [json.loads(line) for line in build.stdout.splitlines() if line.startswith("{")]
+built = next(message["executable"] for message in messages if message.get("target", {}).get("name") == "queries" and message.get("executable"))
+
+
+def run(job):
+    """The result of a part, and what went wrong."""
+    name, part = job
+    if name == "by_hand":
+        # Its own test compares it with DuckDB.
+        test, settings = ["by_hand::by_hand_on_disk"], {} if part == 1 else {"ON_DISK": str(seed + part)}
+    else:
+        test, settings = ["every_query_on_disk", "--ignored"], {"QUERIES": name, "PART": f"{part}/{PARTS[name]}", "ON_DISK": str(seed), "SEEN": ",".join(SEEN)}
+    for _ in range(3):
+        done = subprocess.run([heavy, "timeout", "300", program, *test, "--nocapture"], cwd=repo / "crates/runtime", env={**os.environ, **settings}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        # It was stopped because others needed the memory.
+        if done.returncode != 75:
+            break
+    lines = done.stdout.splitlines()
+    result = next((line[7:] for line in lines if line.startswith("RESULT ")), None) or f"{name} {part}: " + next((line for line in lines if line.startswith("test result")), "no result")
+    file = folder / f"{name}-{part}.txt"
+    file.write_text(done.stdout)
+    print(result + ("" if done.returncode == 0 else f"\n    FAILED with {done.returncode}, see {file}"), flush=True)
+    return done.returncode == 0
+
+
+folder = Path(tempfile.mkdtemp(prefix="on-disk-"))
+# So that the next build doesn't replace it.
+program = shutil.copy(built, folder / "queries")
+jobs = [(name, part) for name in sets for part in range(1, PARTS[name] + 1) if not name.startswith("storm") or sys.argv[1:] or "ALL" in os.environ or part % 8 == 1]
+# With `JOBS=2`, others get their turn more often.
+with ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as pool:
+    good = list(pool.map(run, jobs))
+os.remove(program)
+print(f"{sum(good)} of {len(jobs)} parts are fine")
+sys.exit(not all(good))

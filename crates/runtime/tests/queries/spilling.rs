@@ -744,7 +744,8 @@ fn uneven_joins() {
             ]
         }).collect();
         let add = |engine: &mut Engine| tables.iter().enumerate().for_each(|(number, columns)| engine.add(&format!("t{number}"), MemoryTable::new(columns.clone())));
-        let mut enough = Engine::new(options());
+        // Most queries need far less. With more, all tests at once could need too much.
+        let mut enough = Engine::new(Options { query_memory: 2 << 30, ..options() });
         add(&mut enough);
         // Some of them are read from a file, where texts are soon gone after they were read.
         let folder = Directory::new(&format!("uneven-joins-{seed}"));
@@ -781,8 +782,12 @@ fn uneven_joins() {
             }
             for table in joined..last {
                 let other = if table > 0 && random.below(3) == 0 { random.below(table) } else { last };
-                let more = if random.below(6) == 0 { format!(" AND t{table}.m = t{other}.m") } else { String::new() };
-                let kind = *random.pick(&["JOIN", "JOIN", "LEFT JOIN"]);
+                let more = match random.below(8) {
+                    0 => format!(" AND t{table}.m = t{other}.m"),
+                    1 => format!(" AND t{table}.id % 7 < t{other}.id % 5"),
+                    _ => String::new(),
+                };
+                let kind = *random.pick(&["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "FULL JOIN"]);
                 from += &format!(" {kind} {} ON {}{more}", from_table(table, &format!("t{table}")), on(key(&mut random), [table, other]));
             }
             let mut filter = match random.below(4) {
@@ -813,6 +818,10 @@ fn uneven_joins() {
             };
             let end = if what.contains("FROM (") { ")" } else if what.contains("% 50,") || what.starts_with(&format!("SELECT t{a}.t")) { " GROUP BY 1" } else { "" };
             let sql = format!("{what} FROM {from}{filter}{end}");
+            // To find a query that crashes, or needs far too much.
+            if std::env::var_os("JOINS_PRINT").is_some() {
+                println!("seed {seed}: {sql}");
+            }
             let expected = match enough.query(&sql) {
                 Err(Error::QueryMemory(_)) => continue,
                 result => sorted(&result.unwrap_or_else(|error| panic!("seed {seed}: {sql}: {error}"))),
@@ -827,17 +836,33 @@ fn uneven_joins() {
                 block: block..=block * *random.pick(&[1, 8]),
                 zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
             };
-            let rule = if random.below(2) == 0 { crate::orders::random_rule(random.next()) } else { JoinOptions::default().rule };
-            let joins = JoinOptions { rule, largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), hash_mask: *random.pick(&[u64::MAX, u64::MAX, 0xfff0_0000_0000_0fff, 0xc000_0000_0000_001f]), ..Default::default() };
+            let is_random = random.below(2) == 0;
+            let rule = if is_random { crate::orders::random_rule(random.next()) } else { JoinOptions::default().rule };
+            let joins = JoinOptions { rule, largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), on_disk: (random.below(2) == 0).then(|| random.next()), hash_mask: *random.pick(&[u64::MAX, u64::MAX, 0xfff0_0000_0000_0fff, 0xc000_0000_0000_001f]), ..Default::default() };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 1000]));
-            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd);
-            let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins, spill, record: true, ..options() });
+            if std::env::var_os("JOINS_PRINT").is_some() {
+                println!("{} rows, {threads} threads, {megabytes} MB", expected.len());
+            }
+            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}, tables {:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd, joins.on_disk);
+            let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins: joins.clone(), spill, record: true, ..options() });
             add(&mut engine);
             let engine: InTime = engine.into();
             let of_size = all.entry(megabytes).or_default();
             of_size[0] += 1;
-            let result = match engine.query(&sql) {
-                Err(Error::QueryMemory(_) | Error::JoinMemory { .. }) if megabytes < 1000 => continue,
+            // A random order can have far more pairs on the way.
+            let result = if is_random { crate::joins::query_in_time("random order", &engine, &sql) } else { Some(engine.query(&sql)) };
+            let Some(result) = result else { continue };
+            let result = match result {
+                Err(error) if error.to_string().contains("rows after joining") => continue,
+                Err(Error::QueryMemory(_) | Error::JoinMemory { .. }) => {
+                    // Going to disk never needs more than staying in memory. With tiny limits, there may be too little for the blocks.
+                    if megabytes >= 1000 {
+                        let mut in_memory = Engine::new(Options { threads, query_memory: megabytes << 20, joins, ..options() });
+                        add(&mut in_memory);
+                        assert!(matches!(in_memory.query(&sql), Err(Error::QueryMemory(_))), "seed {seed}: {sql}, {what}: it only needs too much memory with tables on disk");
+                    }
+                    continue;
+                }
                 result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}, {what}: {error}")),
             };
             of_size[1] += 1;
@@ -849,6 +874,20 @@ fn uneven_joins() {
         }
     }
     println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}");
+}
+
+/// A few rows with very long texts are sorted by something else, or by these texts. To choose ranges for them on disk, a sample of the rows is copied, which must not have the same texts many times.
+#[test]
+fn few_rows_with_very_long_texts() {
+    let texts: Vec<Option<String>> = (0..6).map(|row| Some(format!("{}{}", row * 5 % 6, "a long text ".repeat(200_000)))).collect();
+    let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
+    let mut engine = Engine::new(Options { query_memory: 100 << 20, spill, ..options() });
+    engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[3, 1, 2, 6, 5, 4])), ("t".into(), MemoryColumn::text(&texts))]));
+    for (sql, expected) in [("SELECT k, t FROM t ORDER BY k", [1, 2, 3, 4, 5, 6]), ("SELECT k, t FROM t ORDER BY t", [3, 4, 5, 6, 2, 1])] {
+        let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let keys: Vec<String> = result.rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect();
+        assert_eq!(keys, expected.map(|key: i64| key.to_string()), "{sql}");
+    }
 }
 
 /// Each order carries the long text of its customer once customers are on disk, so all orders together have three to six times the limit. That has to work every time, and not only if threads happen to

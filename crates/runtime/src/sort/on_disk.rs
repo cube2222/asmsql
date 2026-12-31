@@ -84,9 +84,12 @@ impl<'a> SortOnDisk<'a> {
     fn split(&self, rows: &[&[i64]], count: usize, from: usize) -> Result<Ranges> {
         let RowsOnDisk { memory, options, .. } = self.rows;
         let words = self.order.words;
-        let mut numbers = sample(rows, words, 2 * SAMPLES * count.next_power_of_two()).concat();
+        // With few rows, the same one comes many times, and a text can have many MB. So each one is only copied once, and only if rows are compared by it.
+        let mut samples = sample(rows, words, 2 * SAMPLES * count.next_power_of_two());
+        samples.dedup_by_key(|row| row.as_ptr());
+        let mut numbers = samples.concat();
         let mut texts = Texts::new(memory);
-        self.order.strings.iter().try_for_each(|at| unsafe { texts.keep_all(&mut numbers, words, *at) })?;
+        self.order.texts.iter().try_for_each(|text| unsafe { texts.keep_all(&mut numbers, words, text.at) })?;
         let pieces = [&numbers[..]];
         let splitters = if self.order.texts.is_empty() {
             Splitters::new(&pieces, self.order, count)

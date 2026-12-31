@@ -22,6 +22,8 @@ pub struct Progress<'a> {
     pub done: BTreeSet<usize>,
     /// The stored tables where each key has only one row, as far as they are finished. For all others, nobody knows.
     single: BTreeSet<usize>,
+    /// Those of which some rows are on disk.
+    pub(super) split: BTreeSet<usize>,
     /// What the table of the latest stage has got [from its only matches](Self::through).
     pub gained: BTreeSet<usize>,
     has_ended: bool,
@@ -30,11 +32,12 @@ pub struct Progress<'a> {
 impl<'a> Progress<'a> {
     pub fn new(joins: &'a Joins, finished: &[Finished]) -> Self {
         let left = (0..joins.tables.len()).collect();
-        let mut progress = Progress { joins, left, stored: vec![], waiting: vec![], marked: BTreeSet::new(), complete: BTreeSet::new(), done: BTreeSet::new(), single: BTreeSet::new(), gained: BTreeSet::new(), has_ended: false };
-        for Finished { stage, is_stored, most_matches, .. } in finished {
+        let mut progress = Progress { joins, left, stored: vec![], waiting: vec![], marked: BTreeSet::new(), complete: BTreeSet::new(), done: BTreeSet::new(), single: BTreeSet::new(), split: BTreeSet::new(), gained: BTreeSet::new(), has_ended: false };
+        for Finished { stage, is_stored, is_split, most_matches, .. } in finished {
             let is_possible = progress.add(stage);
             debug_assert!(is_possible, "{stage:?}");
             progress.single.extend((*is_stored && *most_matches <= 1).then_some(stage.table));
+            progress.split.extend((*is_stored && *is_split).then_some(stage.table));
         }
         progress
     }
@@ -176,6 +179,13 @@ impl<'a> Progress<'a> {
         lookups
     }
 
+    /// Whether only the last stage can look up a stored table: if rows without a match have to be added after that, or if its rows are on disk, and not all with the same key match. A row that
+    /// is stored itself can't carry any of those, because it has to stay once if none of them does.
+    pub fn is_only_at_the_end(&self, link: usize, table: usize, other: usize) -> bool {
+        let of = &self.joins.links[link];
+        self.joins.has_rest_of_rows(link, table) || self.split.contains(&other) && of.right == other && of.kind.adds_all() && of.has_rest()
+    }
+
     /// The current stage has looked up a stored table.
     fn looks_up(&mut self, other: usize, link: Option<usize>) {
         self.waiting.retain(|waiting| *waiting != other);
@@ -261,7 +271,7 @@ impl<'a> Progress<'a> {
         for other in others.into_iter().chain(of_left) {
             let Some(link) = self.lookup(table, *other) else { return false };
             self.looks_up(*other, link);
-            has_to_end |= link.is_some_and(|link| self.joins.has_rest_of_rows(link, table));
+            has_to_end |= link.is_some_and(|link| self.is_only_at_the_end(link, table, *other));
         }
         let is_new = |at: usize| !filters[..at].contains(&filters[at]) && !lookups.contains(&filters[at]);
         let is_possible = |at: usize| is_new(at) && self.stored(filters[at]).is_some_and(|filter| self.can_filter(table, filter));

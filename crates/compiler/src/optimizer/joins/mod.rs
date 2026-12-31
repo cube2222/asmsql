@@ -263,6 +263,8 @@ pub struct Finished {
     pub stage: Stage,
     /// Whether its rows are stored. If it has only marked those of another table, they aren't.
     pub is_stored: bool,
+    /// Whether some of its rows are on disk, so that whoever looks them up may have to wait.
+    pub is_split: bool,
     /// How many rows are stored.
     pub rows: usize,
     /// If it has marked the rows of another table, how many of these are left.
@@ -375,6 +377,14 @@ impl Joins {
         let mut progress = Progress::new(self, finished);
         stages.iter().all(|stage| progress.add(stage)) && progress.is_done()
     }
+
+    /// Whether everything can still be finished if some rows of these stages are on disk. They are stored at the same time.
+    pub fn can_be_split(&self, finished: &[Finished], stages: &[Stage]) -> bool {
+        let mut progress = Progress::new(self, finished);
+        let is_possible = stages.iter().all(|stage| progress.add(stage));
+        progress.split.extend(stages.iter().map(|stage| stage.table));
+        is_possible && self.any_stages(&progress).is_some()
+    }
 }
 
 /// What's known about a table since it was stored the last time.
@@ -479,7 +489,7 @@ mod tests {
         let columns = joins.stored_stage(stage, finished).columns.into_iter().map(|(number, _)| (number, Bounds::new(3, 50))).collect();
         let key_values = stage.keys.iter().map(|key| (*key, KeyValues::Numbers { min: 3, max: 50, all: None })).collect();
         let matches = stage.lookups.clone();
-        finished.push(Finished { stage: stage.clone(), is_stored: true, rows: 10, marked: 0, most_matches, order: None, order_range: None, end: None, lookup_time: 1.0, key_values, columns, matches, marks: vec![] });
+        finished.push(Finished { stage: stage.clone(), is_stored: true, is_split: false, rows: 10, marked: 0, most_matches, order: None, order_range: None, end: None, lookup_time: 1.0, key_values, columns, matches, marks: vec![] });
     }
 
     #[test]
@@ -654,7 +664,7 @@ mod tests {
                 let (matches, own_marks) = (stage.matches.iter().map(|(table, _)| *table).collect(), stage.marks.iter().map(|(link, _)| *link).collect());
                 done.iter_mut().rfind(|finished| finished.stage.table == stored && finished.is_stored).unwrap().matches.push(stages[0].table);
                 done.push(Finished {
-                    is_stored: true, rows: 5, marked: 10, most_matches: 1, order: None, order_range: None, end: None, lookup_time: 1.0, key_values: BTreeMap::new(), columns, matches, marks: own_marks,
+                    is_stored: true, is_split: false, rows: 5, marked: 10, most_matches: 1, order: None, order_range: None, end: None, lookup_time: 1.0, key_values: BTreeMap::new(), columns, matches, marks: own_marks,
                     stage: stages[0].clone(),
                 });
                 marks += 1;
@@ -662,7 +672,7 @@ mod tests {
                 joins.marking_stage(&stages[0], &done);
                 marks += 1;
                 let nothing = Finished {
-                    is_stored: false, rows: 0, marked: 10, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![],
+                    is_stored: false, is_split: false, rows: 0, marked: 10, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: BTreeMap::new(), columns: BTreeMap::new(), matches: vec![], marks: vec![],
                     stage: stages[0].clone(),
                 };
                 done.push(nothing);

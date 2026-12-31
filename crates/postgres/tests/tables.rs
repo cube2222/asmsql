@@ -492,5 +492,7 @@ async fn round_trips() {
         assert_eq!(proxy.seen.take(), (1, expected));
         assert_eq!(rows(&snapshot, &everything(&relations[0])).await.unwrap().len(), 100);
         assert_eq!(proxy.seen.take(), (0, 1));
+        drop((snapshot, relations));
+        proxy.seen.end().await;
     }
 }

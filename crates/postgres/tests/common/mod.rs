@@ -180,12 +180,35 @@ pub struct Seen {
     pub sent: Mutex<Vec<u8>>,
     /// Whether the last thing on a connection came from the server.
     has_answered: AtomicBool,
+    /// How many sides of connections can still send something.
+    open: AtomicUsize,
+}
+
+/// One side of a connection.
+struct Side(Arc<Seen>);
+
+impl Side {
+    fn new(seen: &Arc<Seen>) -> Side {
+        seen.open.fetch_add(1, SeqCst);
+        Side(seen.clone())
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, SeqCst);
+    }
 }
 
 impl Seen {
     /// Connections and trips since the last time.
     pub fn take(&self) -> (usize, usize) {
         (self.connections.swap(0, SeqCst), self.trips.swap(0, SeqCst))
+    }
+
+    /// Waits until all connections are closed. What they send before that would count for the next one, and nobody else waits for it.
+    pub async fn end(&self) {
+        until("connections should be closed", async || self.open.load(SeqCst) == 0).await;
     }
 }
 
@@ -202,15 +225,15 @@ impl Proxy {
                 shared.connections.fetch_add(1, SeqCst);
                 shared.has_answered.store(true, SeqCst);
                 let ((from_client, to_client), (from_server, to_server)) = (client.into_split(), server.into_split());
-                let (before, after) = (shared.clone(), shared.clone());
+                let (before, after) = (Side::new(&shared), Side::new(&shared));
                 pass_on(from_client, to_server, delay, move |bytes| {
-                    before.has_answered.swap(false, SeqCst).then(|| before.trips.fetch_add(1, SeqCst));
-                    let mut sent = before.sent.lock().unwrap();
+                    before.0.has_answered.swap(false, SeqCst).then(|| before.0.trips.fetch_add(1, SeqCst));
+                    let mut sent = before.0.sent.lock().unwrap();
                     if sent.len() < 1 << 20 {
                         sent.extend(bytes);
                     }
                 });
-                pass_on(from_server, to_client, delay, move |_| after.has_answered.store(true, SeqCst));
+                pass_on(from_server, to_client, delay, move |_| after.0.has_answered.store(true, SeqCst));
             }
         });
         Proxy { port: own, seen }
@@ -252,7 +275,7 @@ pub async fn trips(proxy: &Proxy, port: u16, url: &str) -> Vec<(usize, usize)> {
         // And after that, as always.
         assert_eq!(value(&mut connection, "SELECT 6").await, "6");
         connection.close().await;
-        sleep(Duration::from_millis(50)).await;
+        proxy.seen.end().await;
     }
     all
 }

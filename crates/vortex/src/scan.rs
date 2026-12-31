@@ -20,7 +20,10 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ops::Range,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 /// What all threads share that read a file.
@@ -30,11 +33,71 @@ pub struct Scan<'a> {
     pub(crate) memory: &'a dyn Memory,
     /// What was opened of each column.
     pieces: Once<Piece>,
-    entries: Once<SharedEntries>,
+    /// Unless others use the same ones.
+    own: Dictionaries,
+    shared: Option<&'a Dictionaries>,
     /// Only for leaving out rows that can't match.
     conditions: Conditions<'a>,
     /// How much memory these take.
     room: Mutex<usize>,
+}
+
+/// Dictionaries that several pieces of a column share, and maybe several scans of the same file, each with other rows. The last few of each column are kept, also if nobody uses them at the moment,
+/// because whoever comes next probably needs one of these. Whoever has made this gives back [their memory](Self::held).
+#[derive(Default)]
+pub struct Dictionaries {
+    /// The oldest ones come first.
+    all: Mutex<Vec<(Place, Arc<OnceLock<Option<Kept>>>)>>,
+    /// How much memory all of them take.
+    held: AtomicUsize,
+}
+
+struct Kept {
+    entries: SharedEntries,
+    bytes: usize,
+}
+
+/// How many that nobody uses are kept for each column.
+const IDLE: usize = 4;
+
+impl Dictionaries {
+    pub fn held(&self) -> usize {
+        self.held.load(Relaxed)
+    }
+
+    /// The first thread that needs a dictionary makes it, and others can look for something else meanwhile. `None` if there's no fast way.
+    fn get(&self, place: Place, memory: &dyn Memory, make: impl FnOnce(&Room) -> Option<SharedEntries>) -> Option<SharedEntries> {
+        let once = {
+            let mut all = self.all.lock().expect("nothing fails while it's locked");
+            if let Some((_, once)) = all.iter().find(|(other, _)| *other == place) {
+                once.clone()
+            } else {
+                let is_idle = |(of, once): &(Place, Arc<OnceLock<Option<Kept>>>)| of.0 == place.0 && Arc::strong_count(once) == 1 && once.get().is_some_and(|kept| kept.as_ref().is_none_or(|kept| kept.entries.is_idle()));
+                let mut too_many = (all.iter().filter(|kept| is_idle(kept)).count() + 1).saturating_sub(IDLE);
+                all.retain(|kept| {
+                    let is_removed = too_many > 0 && is_idle(kept);
+                    if is_removed {
+                        too_many -= 1;
+                        let bytes = kept.1.get().and_then(|kept| kept.as_ref()).map_or(0, |kept| kept.bytes);
+                        self.held.fetch_sub(bytes, Relaxed);
+                        memory.give_back(bytes);
+                    }
+                    !is_removed
+                });
+                all.push((place, Arc::default()));
+                all[all.len() - 1].1.clone()
+            }
+        };
+        let make = || {
+            let room = Room::new(memory);
+            make(&room).map(|entries| {
+                let bytes = room.keep();
+                self.held.fetch_add(bytes, Relaxed);
+                Kept { entries, bytes }
+            })
+        };
+        once.get_or_init(make).as_ref().map(|kept| kept.entries.clone())
+    }
 }
 
 /// Something that only the first thread makes that needs it. If that fails, the next one tries it again. It's `None` if there's no fast way.
@@ -48,7 +111,13 @@ pub const PART: usize = 65_536;
 
 impl<'a> Scan<'a> {
     pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched<'a>, memory: &'a dyn Memory) -> Self {
-        Scan { file, fetched, memory, pieces: Once::default(), entries: Once::default(), conditions: Conditions::default(), room: Mutex::default() }
+        Scan { file, fetched, memory, pieces: Once::default(), own: Dictionaries::default(), shared: None, conditions: Conditions::default(), room: Mutex::default() }
+    }
+
+    /// Uses dictionaries together with other scans of the same file, which have the same [conditions](Self::only).
+    pub fn sharing(mut self, dictionaries: &'a Dictionaries) -> Self {
+        self.shared = Some(dictionaries);
+        self
     }
 
     /// Leaves out batches where no row can match, because all values of a piece are known without unpacking them. All others come, whether their rows match or not.
@@ -60,8 +129,13 @@ impl<'a> Scan<'a> {
     /// Goes through some rows of these columns. Each one comes with its type from the schema. Only a decimal that [can be large](Type::can_be_large) can have a [`Type::LargeDecimal`] instead.
     /// Otherwise, it's an error if one of its values needs more than 64 bits.
     pub fn batches<'s>(&'s self, columns: &[(usize, Type)], rows: Range<usize>) -> Batches<'s> {
+        self.batches_in(columns, vec![rows])
+    }
+
+    /// The same for several ranges of rows, one after the other.
+    pub fn batches_in<'s>(&'s self, columns: &[(usize, Type)], rows: Vec<Range<usize>>) -> Batches<'s> {
         let columns = columns.iter().map(|(number, ty)| Wanted { number: *number, ty: *ty, segments: Segments::new(self.fetched, self.file.encodings(), self.memory), has_condition: self.conditions.columns().contains(number), piece: RefCell::default() }).collect();
-        Batches { scan: self, columns, left: rows.start..rows.end.min(self.file.rows()), spaces: Spaces::default(), room: Room::new(self.memory) }
+        Batches { scan: self, columns, left: 0..0, later: rows.into_iter(), spaces: Spaces::default(), room: Room::new(self.memory) }
     }
 
     /// The names of all encodings.
@@ -76,7 +150,7 @@ impl<'a> Scan<'a> {
 
     /// The same for a dictionary that several pieces share.
     pub(crate) fn entries(&self, column: usize, layout: &Layout, open: impl FnOnce(&Room) -> Option<SharedEntries>) -> Option<SharedEntries> {
-        self.entries.get((column, layout as *const Layout as usize), || self.keep(open)).map(|entries| (*entries).clone())
+        self.shared.unwrap_or(&self.own).get((column, layout as *const Layout as usize), self.memory, open)
     }
 
     /// Whether any number of a piece can match.
@@ -107,7 +181,7 @@ impl<'a> Scan<'a> {
 
 impl Drop for Scan<'_> {
     fn drop(&mut self) {
-        self.memory.give_back(*self.room.get_mut().expect("nothing fails while it's locked"));
+        self.memory.give_back(self.own.held() + *self.room.get_mut().expect("nothing fails while it's locked"));
     }
 }
 
@@ -130,6 +204,7 @@ pub struct Batches<'s> {
     scan: &'s Scan<'s>,
     columns: Vec<Wanted<'s>>,
     left: Range<usize>,
+    later: std::vec::IntoIter<Range<usize>>,
     /// Room for the next batches.
     pub(crate) spaces: Spaces<'s>,
     /// How much memory these take.
@@ -151,14 +226,19 @@ impl<'s> Batches<'s> {
     /// The next rows, of which the last ones can be fewer. Some rows before them can be missing, because they can't match the conditions of the query.
     pub fn next(&mut self) -> Option<Batch<'_, 's>> {
         let rows = loop {
+            if self.left.is_empty() {
+                let Some(next) = self.later.next() else { break 0..0 };
+                self.left = next.start..next.end.min(self.scan.file.rows());
+                continue;
+            }
             let rows = self.left.start..self.left.end.min(self.left.start + BATCH);
             // If something is broken there, that's an error once somebody reads the column.
-            let without_match = self.columns.iter().filter(|column| column.has_condition && !rows.is_empty()).find_map(|column| self.without_match(column, rows.clone()).ok().flatten());
+            let without_match = self.columns.iter().filter(|column| column.has_condition).find_map(|column| self.without_match(column, rows.clone()).ok().flatten());
             let Some(end) = without_match else { break rows };
             // Blocks start at whole batches.
             self.left.start = if end >= self.left.end { self.left.end } else { (end / BATCH * BATCH).max(rows.end) };
         };
-        self.left.start = rows.end;
+        self.left.start = self.left.start.max(rows.end);
         self.columns.iter().for_each(|column| column.segments.next_batch());
         (!rows.is_empty()).then(|| Batch::new(self, rows))
     }

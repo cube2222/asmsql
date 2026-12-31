@@ -79,10 +79,10 @@ fn keep(matches: &mut [bool], numbers: &[i64], holds: impl Fn(i64) -> bool) {
     matches.iter_mut().zip(numbers).for_each(|(matches, number)| *matches &= holds(*number));
 }
 
-/// The rows of all zones that are needed, given how many rows each of them has, apart from the last one, and how many there are.
-pub fn rows_of(zones: impl Iterator<Item = bool>, rows_of_zone: usize, rows: usize) -> Vec<Range<usize>> {
+/// The rows of some zones, if they are needed, from this one on. All zones have as many rows, apart from the last one, and the file has so many.
+pub fn rows_of(zones: impl Iterator<Item = bool>, first: usize, rows_of_zone: usize, rows: usize) -> Vec<Range<usize>> {
     let mut all: Vec<Range<usize>> = vec![];
-    for (zone, _) in zones.enumerate().filter(|(_, is_needed)| *is_needed) {
+    for (zone, _) in zones.enumerate().map(|(i, is_needed)| (first + i, is_needed)).filter(|(_, is_needed)| *is_needed) {
         let (start, end) = (zone * rows_of_zone, ((zone + 1) * rows_of_zone).min(rows));
         match all.last_mut() {
             Some(last) if last.end == start => last.end = end,
@@ -111,9 +111,10 @@ mod tests {
 
     #[test]
     fn ranges_of_rows() {
-        let zones = |bits: &[u8], rows: usize| rows_of(bits.iter().map(|bit| *bit == 1), 10, rows);
+        let zones = |bits: &[u8], rows: usize| rows_of(bits.iter().map(|bit| *bit == 1), 0, 10, rows);
         assert_eq!(zones(&[1, 1, 0, 1], 35), [0..20, 30..35]);
         assert_eq!(zones(&[0, 0], 20), []);
+        assert_eq!(rows_of([true, false, true].into_iter(), 2, 10, 45), [20..30, 40..45]);
         assert_eq!(in_both(&[0..20, 30..35], &[5..32]), [5..20, 30..32]);
         assert_eq!(in_both(&[0..10, 20..30], &[10..20]), []);
         assert_eq!(in_both(&[0..40], &[0..5, 10..15, 39..40]), [0..5, 10..15, 39..40]);

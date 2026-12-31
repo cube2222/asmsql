@@ -60,6 +60,9 @@ pub trait Stored: Whole + Copy + Default + 'static {
     fn as_i64(numbers: &mut [Self]) -> Option<&mut [i64]>;
 
     fn to_i64(self) -> i64;
+
+    /// Whether none of them is outside of these limits. The compiler makes vector instructions of this.
+    fn are_within(numbers: &[Self], limits: [i64; 2]) -> bool;
 }
 
 impl Stored for i32 {
@@ -74,6 +77,11 @@ impl Stored for i32 {
     fn to_i64(self) -> i64 {
         self as i64
     }
+
+    fn are_within(numbers: &[Self], [least, most]: [i64; 2]) -> bool {
+        let [smallest, largest] = numbers.iter().fold([i32::MAX, i32::MIN], |[smallest, largest], number| [smallest.min(*number), largest.max(*number)]);
+        numbers.is_empty() || smallest as i64 >= least && largest as i64 <= most
+    }
 }
 
 impl Stored for i64 {
@@ -87,6 +95,10 @@ impl Stored for i64 {
 
     fn to_i64(self) -> i64 {
         self
+    }
+
+    fn are_within(numbers: &[Self], [least, most]: [i64; 2]) -> bool {
+        !numbers.iter().fold(false, |any, number| any | (*number < least) | (*number > most))
     }
 }
 

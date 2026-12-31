@@ -208,6 +208,16 @@ pub enum For<'t> {
     Texts,
 }
 
+impl SharedEntries {
+    /// Whether nobody else has them.
+    pub fn is_idle(&self) -> bool {
+        match self {
+            SharedEntries::Numbers(entries) => Arc::strong_count(entries) == 1,
+            SharedEntries::Texts(entries) => Arc::strong_count(entries) == 1,
+        }
+    }
+}
+
 impl Piece {
     /// How many rows it has.
     pub fn len(&self) -> usize {
@@ -261,7 +271,7 @@ impl Layout {
                         For::Texts => {
                             let column = match wanted.entries {
                                 Some(SharedEntries::Texts(entries)) => TextColumn::of_codes(&array, entries, bytes, room)?,
-                                _ => TextColumn::of(&array, Given { segment: bytes, room, can_match: &|text| scan.can_match_text(wanted.column, text) })?,
+                                _ => TextColumn::of(&array, Given { segment: bytes, room, can_match: &|text| scan.can_match_text(wanted.column, text), lasts: false })?,
                             };
                             let can_match = column.can_match();
                             (PieceValues::Texts(column), can_match)
@@ -284,7 +294,7 @@ impl Layout {
                     (piece.len() == values.rows).then(|| match wanted.target {
                         For::Numbers(target) => SharedEntries::Numbers(Arc::new(Entries::new(piece.numbers(), target, segment, room))),
                         For::Texts => {
-                            let given = Given { segment, room, can_match: &|text| scan.can_match_text(wanted.column, text) };
+                            let given = Given { segment, room, can_match: &|text| scan.can_match_text(wanted.column, text), lasts: true };
                             SharedEntries::Texts(Arc::new(TextEntries::new(None, piece.texts(), self.rows, given)))
                         }
                     })

@@ -5,7 +5,7 @@ mod common;
 
 use common::{InMemory, Limited, block_on, file, files, in_rows};
 use extension::{Bytes, Column, ColumnType, Comparison, Condition, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, float_order};
-use std::{ops::Range, sync::Arc, sync::atomic::Ordering::Relaxed};
+use std::{ops::Range, sync::Arc};
 use vortex::{Conditions, VortexFile};
 
 /// The values of a column as conditions see them.
@@ -143,7 +143,12 @@ fn no_row_is_missing() {
             columns.sort_unstable();
             columns.dedup();
             let memory = Limited::new(100 << 20);
-            let needed = block_on(file.needed_rows(&random.conditions(), &memory)).unwrap();
+            block_on(file.read_zones(&columns, &memory)).unwrap();
+            let needed = file.needed_rows(0..file.rows(), &random.conditions());
+            // It's the same for some of the rows.
+            let half = file.rows() / 2;
+            let [first, second] = [0..half, half..file.rows()].map(|rows| file.needed_rows(rows, &random.conditions()));
+            assert_eq!(first.iter().chain(&second).map(|rows| rows.len()).sum::<usize>(), needed.iter().map(|rows| rows.len()).sum::<usize>(), "{name}: {first:?} and {second:?} instead of {needed:?}");
             assert!(needed.windows(2).all(|pair| pair[0].end < pair[1].start) && needed.iter().all(|rows| !rows.is_empty() && rows.end <= file.rows()), "{name}: {needed:?}");
             left_out_by_zones += file.rows() - needed.iter().map(|rows| rows.len()).sum::<usize>();
 
@@ -164,7 +169,6 @@ fn no_row_is_missing() {
             let missing = (0..file.rows()).find(|row| random.matches[*row] && !found[*row]);
             assert_eq!(missing, None, "{name}, {:?}", random.conditions());
             drop(scan);
-            assert_eq!(memory.used.load(Relaxed), 0, "all of it is given back");
         }
     }
     println!("{left_out_by_zones} rows were left out by zones, and {left_out_by_pieces} by what pieces have");

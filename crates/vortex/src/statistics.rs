@@ -179,6 +179,33 @@ fn has_variant(ty: &DType) -> bool {
     }
 }
 
+/// What's known about several zones together, given how many rows each of them has.
+pub fn together(zones: &[Statistics], ty: Type, rows: impl Fn(usize) -> usize) -> extension::Statistics<'_> {
+    let mut all: Option<extension::Statistics> = None;
+    let mut nulls = Some(0);
+    for (zone, known) in zones.iter().map(|known| known.known(ty)).enumerate() {
+        nulls = nulls.zip(known.nulls).map(|(before, nulls)| before + nulls);
+        // Without any value, it doesn't change the others.
+        if known.nulls == Some(rows(zone)) {
+            continue;
+        }
+        let Some(before) = all else {
+            all = Some(known);
+            continue;
+        };
+        let [first, last] = [before.texts, known.texts];
+        all = Some(extension::Statistics {
+            min: before.min.zip(known.min).map(|(a, b)| a.min(b)),
+            max: before.max.zip(known.max).map(|(a, b)| a.max(b)),
+            texts: [first[0].zip(last[0]).map(|(a, b)| a.min(b)), first[1].zip(last[1]).map(|(a, b)| a.max(b))],
+            nulls: None,
+            are_exact: before.are_exact && known.are_exact,
+            can_have_nan: before.can_have_nan || known.can_have_nan,
+        });
+    }
+    extension::Statistics { nulls, ..all.unwrap_or_default() }
+}
+
 /// Those of each zone, given the columns of the table with them, one after the other.
 pub fn of_zones(zones: usize, columns: Vec<(ZoneColumn, Values)>, ty: &DType, as_type: Type) -> Vec<Statistics> {
     let mut all = vec![Statistics::default(); zones];

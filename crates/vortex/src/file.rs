@@ -22,7 +22,10 @@ use std::{
     collections::BTreeSet,
     io,
     ops::Range,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 const MAGIC: &[u8; 4] = b"VTXF";
@@ -48,6 +51,16 @@ pub struct VortexFile {
     /// All of them, also those that can't be used.
     columns: Vec<FileColumn>,
     schema: Schema,
+    /// What was read about the zones of each stored column. There can be none.
+    zones: Vec<OnceLock<Option<InZones>>>,
+    held: AtomicUsize,
+}
+
+/// What a file says about each zone of a column.
+pub struct InZones {
+    /// How many rows each of them has, apart from the last one.
+    pub rows: usize,
+    pub all: Vec<Statistics>,
 }
 
 struct StoredColumn {
@@ -126,7 +139,8 @@ impl VortexFile {
         let unsupported = columns.iter().filter_map(|column| Some(UnsupportedColumn { name: column.name.clone(), reason: column.ty.as_ref().err()?.clone() })).collect();
         let schema = Schema { unsupported, ..Schema::with_types(names, &types, facts) };
         let encodings = footer.vector(0).tables().map(|table| table.text(0).to_string()).collect();
-        Ok(VortexFile { storage, size, encodings, segments, ty, layout, stored, columns, schema })
+        let zones = stored.iter().map(|_| OnceLock::new()).collect();
+        Ok(VortexFile { storage, size, encodings, segments, ty, layout, stored, columns, schema, zones, held: AtomicUsize::new(0) })
     }
 
     pub fn rows(&self) -> usize {
@@ -158,34 +172,74 @@ impl VortexFile {
         self.stored[column].known()
     }
 
-    /// How many rows each zone of a column has, if it has any.
-    pub fn rows_of_zone(&self, column: usize) -> Option<usize> {
-        self.zones_of(column).map(|(zones, _)| zones.rows)
+    /// Whether it says something about parts of a column, once that's [read](Self::read_zones).
+    pub fn has_zones(&self, column: usize) -> bool {
+        self.zones_of(column).is_some()
     }
 
-    /// What the file says about each zone of a column, which has to be read first.
-    pub async fn zones(&self, column: usize, memory: &(dyn Memory + Send)) -> Result<Vec<Statistics>> {
-        let fetched = self.fetch(self.segments_of_zones(&[column])).await?;
-        self.decode_zones(column, &fetched, memory)
+    /// Reads what it says about the zones of these columns, unless somebody has done that before. All of it comes with a single request, stays with the file, and is [counted](Self::held). If it can't be
+    /// used, or if there's no memory for it, nothing is known about them: it only saves work, so no query should fail because of it.
+    pub async fn read_zones(&self, columns: &[usize], memory: &dyn Memory) -> Result<()> {
+        let missing: Vec<usize> = columns.iter().copied().filter(|column| self.zones[*column].get().is_none()).collect();
+        let fetched = match self.places_of(self.segments_of_zones(&missing)) {
+            Ok(needed) if !needed.ranges.is_empty() => Some(self.fetch(needed).await?),
+            _ => None,
+        };
+        for column in missing {
+            let zones = fetched.as_ref().and_then(|fetched| self.decode_zones(column, fetched, memory).ok().flatten());
+            // Another thread can have been faster.
+            _ = self.zones[column].set(zones);
+        }
+        Ok(())
     }
 
-    /// Which rows can match these conditions, in order and without gaps between those that follow each other. That goes by the statistics of the file, and then by those of its zones, which are
-    /// read at once for all columns with a condition.
-    pub async fn needed_rows(&self, conditions: &Conditions<'_>, memory: &(dyn Memory + Send)) -> Result<Vec<Range<usize>>> {
-        let (rows, columns) = (self.rows(), conditions.columns());
-        let can_match = |column: usize, rows: usize, known: &Statistics| conditions.can_match(column, rows, &known.known(self.stored[column].ty));
-        if rows == 0 || !columns.iter().all(|column| can_match(*column, rows, self.statistics(*column))) {
-            return Ok(vec![]);
+    /// How much memory it takes for what was read about zones.
+    pub fn held(&self) -> usize {
+        self.held.load(Relaxed)
+    }
+
+    /// What it says about the zones of a column. `None` if there are none, or if nobody has read them.
+    pub fn zones(&self, column: usize) -> Option<&InZones> {
+        self.zones[column].get()?.as_ref()
+    }
+
+    /// Which of these rows can match some conditions, in order and without gaps between those that follow each other. That goes by everything that's known by now.
+    pub fn needed_rows(&self, rows: Range<usize>, conditions: &Conditions) -> Vec<Range<usize>> {
+        let mut needed = if rows.is_empty() { vec![] } else { vec![rows.clone()] };
+        for column in conditions.columns() {
+            let ty = self.stored[column].ty;
+            if !conditions.can_match(column, self.rows(), &self.known(column)) {
+                return vec![];
+            }
+            if let Some(InZones { rows: of_zone, all }) = self.zones(column) {
+                let first = rows.start / of_zone;
+                let zones = all.iter().enumerate().take(rows.end.div_ceil(*of_zone)).skip(first);
+                let can_match = zones.map(|(zone, known)| conditions.can_match(column, (*of_zone).min(self.rows() - zone * of_zone), &known.known(ty)));
+                needed = in_both(&needed, &rows_of(can_match, first, *of_zone, self.rows()));
+            }
         }
-        let fetched = self.fetch(self.segments_of_zones(&columns)).await?;
-        let mut needed = vec![0..rows];
-        for column in columns {
-            let Some(of_zone) = self.rows_of_zone(column) else { continue };
-            let zones = self.decode_zones(column, &fetched, memory)?;
-            let can_match = |(zone, known): (usize, &Statistics)| can_match(column, of_zone.min(rows - zone * of_zone), known);
-            needed = in_both(&needed, &rows_of(zones.iter().enumerate().map(can_match), of_zone, rows));
+        needed
+    }
+
+    /// What's known about some rows of a column.
+    pub fn known_in(&self, column: usize, rows: Range<usize>) -> extension::Statistics<'_> {
+        let (whole, all) = (self.known(column), self.rows());
+        if rows == (0..all) {
+            return whole;
         }
-        Ok(needed)
+        let Some(InZones { rows: of_zone, all: zones }) = self.zones(column).filter(|_| !rows.is_empty()) else {
+            // These have no other values than the whole column, but they may not have the smallest one.
+            let nulls = whole.nulls.filter(|nulls| *nulls == 0 || *nulls >= all).map(|nulls| nulls.min(rows.len()));
+            return extension::Statistics { nulls, are_exact: false, ..whole };
+        };
+        let (first, end) = (rows.start / of_zone, rows.end.div_ceil(*of_zone));
+        let known = statistics::together(&zones[first..end], self.stored[column].ty, |zone| (*of_zone).min(all - (first + zone) * of_zone));
+        let known = extension::Statistics { nulls: if self.stored[column].can_be_null { known.nulls } else { Some(0) }, ..known };
+        if first * of_zone == rows.start && (end * of_zone).min(all) == rows.end {
+            return known;
+        }
+        // Some of what's known is about rows before or after these.
+        extension::Statistics { nulls: known.nulls.filter(|nulls| *nulls == 0), are_exact: false, ..known }
     }
 
     fn segments_of_zones(&self, columns: &[usize]) -> BTreeSet<u32> {
@@ -197,19 +251,22 @@ impl VortexFile {
     }
 
     /// Given the bytes of at least these zones.
-    fn decode_zones(&self, column: usize, fetched: &Fetched, memory: &dyn Memory) -> Result<Vec<Statistics>> {
-        let Some((zones, ty)) = self.zones_of(column) else { return Ok(vec![]) };
+    fn decode_zones(&self, column: usize, fetched: &Fetched, memory: &dyn Memory) -> Result<Option<InZones>> {
+        let Some((zones, ty)) = self.zones_of(column) else { return Ok(None) };
         let table = Zones::ty(&zones.columns, ty);
         reading(|| self.place(column), || {
             let room = Room::new(memory);
-            room.take(zones.table.rows, size_of::<Statistics>() * (zones.columns.len() + 1));
+            // A text can have up to 64 bytes.
+            room.take(zones.table.rows, size_of::<Statistics>() + if self.stored[column].ty.is_text() { 2 * 64 } else { 0 });
             let rows: Vec<usize> = (0..zones.table.rows).collect();
             let decode = |path: &[Step]| {
                 let segments = Segments::new(fetched, &self.encodings, memory);
                 zones.table.decode(&rows, &table, path, &segments)
             };
             let columns = zones.known().map(|(column, path)| (column, decode(&path))).collect();
-            Ok(statistics::of_zones(zones.table.rows, columns, ty, self.stored[column].ty))
+            let all = statistics::of_zones(zones.table.rows, columns, ty, self.stored[column].ty);
+            self.held.fetch_add(room.keep(), Relaxed);
+            Ok(Some(InZones { rows: zones.rows, all }))
         })
     }
 
@@ -225,7 +282,11 @@ impl VortexFile {
                     (layout, ty, path) = (&fields[*number], &types[*number].1, rest);
                 }
                 // What it says about lists isn't about the values in them.
-                (LayoutKind::Zoned { zones: Some(zones), .. }, []) if !self.stored[column].ty.is_composite() => return (zones.are_logical || !is_in_struct).then_some((zones, ty)),
+                (LayoutKind::Zoned { zones: Some(zones), .. }, []) if !self.stored[column].ty.is_composite() => {
+                    // A small file can say that it has any number of them. Then they don't save much anyway.
+                    let are_few = zones.table.rows as u64 <= 1024 + self.size / 64;
+                    return ((zones.are_logical || !is_in_struct) && are_few).then_some((zones, ty));
+                }
                 (LayoutKind::Zoned { data, .. }, _) => layout = data,
                 _ => return None,
             }
@@ -233,14 +294,16 @@ impl VortexFile {
     }
 
     /// Which segments have some rows of these columns.
-    fn segments_of(&self, columns: &[usize], rows: Range<usize>) -> BTreeSet<u32> {
+    fn segments_of(&self, columns: &[usize], rows: &[Range<usize>]) -> BTreeSet<u32> {
         let mut segments = BTreeSet::new();
-        columns.iter().for_each(|column| self.layout.segments(rows.clone(), &self.stored[*column].path, &mut segments));
+        for column in columns {
+            rows.iter().for_each(|rows| self.layout.segments(rows.clone(), &self.stored[*column].path, &mut segments));
+        }
         segments
     }
 
     /// What has to be fetched for some rows of these columns.
-    pub fn needed(&self, columns: &[usize], rows: Range<usize>) -> Result<Needed> {
+    pub fn needed(&self, columns: &[usize], rows: &[Range<usize>]) -> Result<Needed> {
         self.places_of(self.segments_of(columns, rows))
     }
 
@@ -255,11 +318,10 @@ impl VortexFile {
 
     /// Reads what's needed for some rows of these columns.
     pub async fn read(&self, columns: &[usize], rows: Range<usize>) -> Result<Fetched<'static>> {
-        self.fetch(self.segments_of(columns, rows)).await
+        self.fetch(self.needed(columns, &[rows])?).await
     }
 
-    async fn fetch(&self, segments: BTreeSet<u32>) -> Result<Fetched<'static>> {
-        let Needed { segments, ranges } = self.places_of(segments)?;
+    async fn fetch(&self, Needed { segments, ranges }: Needed) -> Result<Fetched<'static>> {
         let mut fetched: Vec<Option<FileBytes>> = ranges.iter().map(|range| self.storage.cached(range.clone(), PADDING)).collect();
         let missing: Vec<&Range<u64>> = ranges.iter().zip(&fetched).filter(|(_, bytes)| bytes.is_none()).map(|(range, _)| range).collect();
         if !missing.is_empty() {

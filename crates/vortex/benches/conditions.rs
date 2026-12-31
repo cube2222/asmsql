@@ -50,7 +50,9 @@ fn main() {
     let mut bytes = std::fs::read(path).unwrap();
     // What can be read after the end.
     bytes.reserve(64);
-    let file = block_on(VortexFile::open(Arc::new(InMemory(Arc::new(bytes))), Zone::utc())).unwrap();
+    let bytes = Arc::new(bytes);
+    let open = || block_on(VortexFile::open(Arc::new(InMemory(bytes.clone())), Zone::utc())).unwrap();
+    let file = open();
     let memory = Limited::new(1 << 40);
     println!("{} rows\n\n{:28} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12}", file.rows(), "in µs", "zones", "rows left", "column", "pieces left", "filter", "all rows");
     for text in conditions {
@@ -60,7 +62,12 @@ fn main() {
         let ty = file.schema().facts.columns[column].ty;
         let all = [Condition { column, op, constant: text[at + 1..].parse().unwrap() }];
         let conditions = Conditions { numbers: &all, ..Conditions::default() };
-        let needed = || block_on(file.needed_rows(&conditions, &memory)).unwrap();
+        // Zones stay with their file, so each time it has to be opened again.
+        let needed = || {
+            let file = open();
+            block_on(file.read_zones(&[column], &memory)).unwrap();
+            file.needed_rows(0..file.rows(), &conditions)
+        };
         let zones = best(|| _ = black_box(needed()));
         let needed = needed();
         let fetched = block_on(file.read(&[column], 0..file.rows())).unwrap();

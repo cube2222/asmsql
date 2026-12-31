@@ -8,8 +8,11 @@ use runtime::{Engine, Options};
 use std::{fs, path::PathBuf};
 use vortex::VortexFormat;
 
+/// With pieces that are neither a multiple of a batch nor of a zone.
+const ROWS_OF_PIECE: usize = 960;
+
 fn engine(threads: usize) -> Engine {
-    Engine::new(Options { threads, ..Options::default() }).with_format(VortexFormat)
+    Engine::new(Options { threads, ..Options::default() }).with_format(VortexFormat { rows_of_piece: ROWS_OF_PIECE })
 }
 
 /// The rows, or what's wrong. Names of files don't matter, because each format has others.
@@ -58,7 +61,9 @@ fn all_columns() {
         let compare_with = |sql: &dyn Fn(&str) -> String| compare_two(&engine, (&sql("vortex"), &vortex), (&sql("parquet"), &parquet)) as usize;
         for (column, ty) in &columns {
             let x = |format: &str| of(column, ty, format);
-            let queries: [&dyn Fn(&str) -> String; 7] = [
+            // Conditions with a value from the middle, which is a constant or the result of a subquery, and as the key of a join.
+            let value = result_of(&engine, &format!("SELECT {}::VARCHAR FROM {vortex} ORDER BY 1 LIMIT 1 OFFSET (SELECT count({0}) // 2 FROM {vortex})", x("vortex"))).ok().and_then(|rows| rows.first()?[0].clone()).unwrap_or_default().replace('\'', "''");
+            let queries: [&dyn Fn(&str) -> String; 13] = [
                 &|format| format!("SELECT {} FROM t", x(format)),
                 &|format| format!("SELECT count(*), count({0}), count(DISTINCT {0}::VARCHAR), max({0}::VARCHAR) FROM t", x(format)),
                 &|format| format!("SELECT min({0}), max({0}) FROM t", x(format)),
@@ -66,13 +71,22 @@ fn all_columns() {
                 &|format| format!("SELECT {0} FROM t WHERE {0} IS NOT NULL LIMIT 5 OFFSET 3", x(format)),
                 &|format| format!("SELECT {0} FROM t WHERE {0}::VARCHAR LIKE '%1%'", x(format)),
                 &|format| format!("SELECT {0} FROM t ORDER BY {0} DESC LIMIT 20", x(format)),
+                &|format| format!("SELECT count(*), min({0}), max({0}) FROM t WHERE {0} = '{value}'", x(format)),
+                &|format| format!("SELECT {0}, count(*) FROM t WHERE {0} < '{value}' GROUP BY 1 ORDER BY 1", x(format)),
+                &|format| format!("SELECT count(*) FROM t WHERE {0} >= '{value}' OR {0} IS NULL", x(format)),
+                &|format| format!("SELECT count(*) FROM t WHERE {0} > (SELECT min({0}) FROM t)", x(format)),
+                &|format| format!("SELECT count(*) FROM t JOIN (SELECT DISTINCT {0} AS k FROM t WHERE {0} <= '{value}') AS u ON {0} = u.k", x(format)),
+                &|format| format!("SELECT {0} FROM t ORDER BY {0} LIMIT 7 OFFSET 2", x(format)),
             ];
             worked += queries.iter().map(|sql| compare_with(sql)).sum::<usize>();
         }
         let all = |format: &str| columns.iter().map(|(column, ty)| of(column, ty, format)).collect::<Vec<_>>().join(", ");
         worked += compare_with(&|format| format!("SELECT {} FROM t", all(format)));
+        for (column, ty) in columns.iter().take(5) {
+            worked += compare_with(&|format| format!("SELECT {} AS first, {} FROM t ORDER BY ALL LIMIT 3", of(column, ty, format), all(format)));
+        }
     }
-    assert!(worked > 1000, "only {worked} queries have no error");
+    assert!(worked > 2000, "only {worked} queries have no error");
 }
 
 /// What the engine adds to every format, over several files.
@@ -100,6 +114,12 @@ fn several_files() {
             "SELECT x.id, y.price FROM t AS x LEFT JOIN t AS y ON x.id = y.id + 1 AND x.filename = y.filename WHERE x.id < 50 ORDER BY ALL",
             "SELECT text, count(*), sum(price) FROM t WHERE zone % 3 = 1 GROUP BY text ORDER BY text LIMIT 100",
             "SELECT filename LIKE '%/0.%' AS first, id FROM t WHERE id % 1000 = 7 ORDER BY id DESC, first LIMIT 30",
+            // The best rows are found by one column, and then the others are read of only these.
+            "SELECT * FROM (SELECT * FROM t WHERE filename LIKE '%/1.%') ORDER BY id DESC LIMIT 5",
+            "SELECT text, price, id FROM t WHERE filename LIKE '%/1.%' AND zone = 1 ORDER BY id LIMIT 5 OFFSET 700",
+            "SELECT count(*), min(id), max(id), sum(price) FROM t WHERE zone = 1",
+            "SELECT count(*), min(text), max(price) FROM t WHERE id BETWEEN 9000 AND 9100",
+            "SELECT x.id, x.text FROM t AS x JOIN (SELECT 16000 + i AS id FROM generate_series(1, 5) AS s(i)) AS y ON x.id = y.id ORDER BY ALL",
         ] {
             assert!(compare(&engine, sql, &vortex, &parquet), "{sql} has to work");
         }

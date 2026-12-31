@@ -5,7 +5,7 @@ use crate::{
     numbers::Space,
     packed::Patches,
     random_chains::{Unlimited, Writer},
-    text_columns::{Given, Rows, TextColumn, TextSpace},
+    text_columns::{Given, Rows, TextColumn, TextEntries, TextSpace},
     texts::{Codes, Pairs, Plain, Views},
     types::{DType, Kind, Number},
     values::{Content, Room, Text, Values},
@@ -238,11 +238,20 @@ fn check(seed: u64) -> Vec<&'static str> {
 
     // Conditions can only look at texts that are there once for many rows.
     let wanted = texts[writer.below(len)].clone();
-    let Some(column) = TextColumn::of(&array, Given { segment: &segment, room: &room, can_match: &|text| Some(text) == wanted.as_deref() }) else {
+    let Some(column) = TextColumn::of(&array, Given { segment: &segment, room: &room, can_match: &|text| Some(text) == wanted.as_deref(), lasts: false }) else {
         writer.names.push("no fast way");
         return writer.names;
     };
     assert!(wanted.is_none() || column.can_match(), "seed {seed}, there's a row that matches, {:?}", writer.names);
+    // As the entries of a dictionary that's needed for longer than the bytes of the segment: they have their own copy of everything.
+    let given = Given { segment: &segment, room: &room, can_match: &|_| true, lasts: true };
+    let entries = TextEntries::new(None, &column, len, given);
+    let of_segment = segment.as_ptr_range();
+    for (row, text) in texts.iter().enumerate() {
+        let entry = entries.get(row);
+        assert_eq!(bytes_of(&entry), text.clone().unwrap_or_default(), "seed {seed}, entry {row}, {:?}", writer.names);
+        assert!(!entry.has_address() || !of_segment.contains(&(entry.rest as *const u8)), "seed {seed}, entry {row} is still in the segment, {:?}", writer.names);
+    }
     let mut space = TextSpace::default();
     for _ in 0..4 {
         // Two parts of a batch from anywhere, all of their rows or only some.

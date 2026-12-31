@@ -99,7 +99,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let can_spill = options.spill.to.is_some();
-    let engine = Engine::new(options).with_format(vortex::VortexFormat);
+    let engine = Engine::new(options).with_format(vortex::VortexFormat::default());
     let (mut start, mut is_first) = (Instant::now(), true);
     let done = engine.run_all(sql, &Cancel::new(), |result| {
         let total = start.elapsed();

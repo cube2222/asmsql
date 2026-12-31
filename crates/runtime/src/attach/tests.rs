@@ -1,0 +1,202 @@
+//! A source that writes down what it's asked for. Its tables have the numbers from 0 on in a column `a`, and as many parts as their name says.
+
+use crate::{
+    Cancel, Engine, Options, Zone,
+    formats::tests::{FromServer, NUMBERS, rows_of},
+};
+use extension::{BoxFuture, Error, GivenOption, NeededFiles, ReadWith, Reading, Result, Schema, Setting, Source, SourceKind, SourceNames, Table, WrongOption};
+use std::{
+    fs,
+    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::SeqCst}},
+    time::Duration,
+};
+use tokio::{sync::Barrier, time::timeout};
+
+#[derive(Clone, Default)]
+struct Server {
+    /// What has happened, in order.
+    log: Arc<Mutex<Vec<String>>>,
+    /// How many tables are open.
+    open: Arc<AtomicUsize>,
+    /// If set, each `open` waits until so many others have started as well.
+    at_once: Option<Arc<Barrier>>,
+}
+
+struct Attached(Server, String);
+
+struct OnServer(Arc<FromServer>, Server);
+
+impl Drop for OnServer {
+    fn drop(&mut self) {
+        self.1.open.fetch_sub(1, SeqCst);
+    }
+}
+
+impl Table for OnServer {
+    fn schema(&self) -> Schema {
+        self.0.schema()
+    }
+
+    fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        self.0.clone().read(needed, with)
+    }
+}
+
+impl Server {
+    fn log(&self, what: String) {
+        self.log.lock().unwrap().push(what);
+    }
+
+    /// What has happened since the last time.
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.log.lock().unwrap())
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::new(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), ..Options::default() }).with_source(self.clone())
+    }
+}
+
+impl SourceKind for Server {
+    fn names(&self) -> &'static SourceNames {
+        &SourceNames { schemes: &["server", "srv"], options: &[("connections", &["threads"]), ("schema", &[])] }
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        let wrong = options.iter().position(|option| option.name == "connections" && !matches!(option.setting, Setting::Number(1..)));
+        wrong.map_or(Ok(()), |number| Err(WrongOption { number, why: "There has to be at least one".into() }))
+    }
+
+    fn attach(&self, url: &str, options: &[GivenOption]) -> Result<Arc<dyn Source>> {
+        self.log(format!("attach {url}{}", options.iter().map(|option| format!(" {}={:?}", option.name, option.setting)).collect::<String>()));
+        Ok(Arc::new(Attached(self.clone(), url.rsplit('/').next().unwrap_or_default().into())))
+    }
+}
+
+impl Source for Attached {
+    fn open(self: Arc<Self>, names: Vec<Vec<String>>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
+        Box::pin(async move {
+            let Attached(server, name) = &*self;
+            let all: Vec<String> = names.iter().map(|name| name.join("/")).collect();
+            server.log(format!("{name}: open {}{}", all.join(", "), if zone == Zone::named("Europe/Warsaw").unwrap() { "" } else { " in another zone" }));
+            if let Some(barrier) = &server.at_once {
+                timeout(Duration::from_secs(20), barrier.wait()).await.expect("the other one opens at the same time");
+            }
+            let table = |name: &Vec<String>| {
+                let last = name.last().expect("it has a name");
+                let (parts, fails) = last.trim_start_matches("fails_").parse().map(|parts| (parts, last.starts_with("fails_").then_some(1))).map_err(|_| Error::Unreadable(format!("there's no table `{last}`")))?;
+                server.open.fetch_add(1, SeqCst);
+                Ok(Arc::new(OnServer(Arc::new(FromServer { parts, fails, ..FromServer::default() }), server.clone())) as _)
+            };
+            names.iter().map(table).collect()
+        })
+    }
+
+    fn finish(self: Arc<Self>) -> BoxFuture<()> {
+        Box::pin(async move {
+            // It still runs on the runtime of the engine.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.0.log(format!("{}: finish, {} open", self.1, self.0.open.load(SeqCst)));
+        })
+    }
+}
+
+const ATTACH: &str = "ATTACH 'server://me:secret@there/one' AS one; ";
+
+/// The first value of the last result, or the error.
+fn run(engine: &Engine, sql: &str) -> std::result::Result<String, String> {
+    let mut last = String::new();
+    let first = |result: crate::QueryResult| last = result.rows.iter().next().map_or("nothing".into(), |mut row| row.next().unwrap().map_or("NULL".into(), |value| value.to_string()));
+    engine.run_all(sql, &Cancel::new(), first).map(|()| last).map_err(|error| error.to_string())
+}
+
+#[test]
+fn tables_of_a_source() {
+    let server = Server::default();
+    let engine = server.engine();
+    let sum = |rows: usize| (rows * (rows - 1) / 2).to_string();
+    // Names are in lowercase, unless they are in quotes.
+    assert_eq!(run(&engine, &format!("{ATTACH}SELECT sum(a) FROM one.public.\"3\"")), Ok(sum(3 * NUMBERS)));
+    assert_eq!(server.take(), ["attach server://me:secret@there/one", "one: open public/3", "one: finish, 0 open"]);
+    // Without another name, a table is called by its last part. All tables of a statement are opened together, each of them once, also those of views.
+    let sql = "CREATE VIEW v AS SELECT a FROM ONE.\"Main\".\"2\" WHERE a < 10; SELECT count(*) FROM v JOIN one.b.\"1\" ON v.a = \"1\".a JOIN one.\"Main\".\"2\" AS other ON other.a = v.a";
+    assert_eq!(run(&engine, &format!("{ATTACH}{sql}")), Ok("10".into()));
+    let log = server.take();
+    let mut opened: Vec<&str> = log[log.len() - 2].strip_prefix("one: open ").unwrap().split(", ").collect();
+    opened.sort();
+    assert_eq!((opened, &log[log.len() - 1][..]), (vec!["Main/2", "b/1"], "one: finish, 0 open"));
+    // Each statement opens its own ones, and what was attached lasts until the last of them.
+    assert_eq!(run(&engine, &format!("{ATTACH}SELECT max(a) FROM one.\"1\"; DESCRIBE one.\"2\"; SELECT count(*) FROM (SELECT a FROM one.\"2\" LIMIT 7)")), Ok("7".into()));
+    assert_eq!(server.take()[1..], ["one: open 1", "one: open 2", "one: open 2", "one: finish, 0 open"]);
+    // Nobody needs it, so it doesn't connect.
+    assert_eq!(run(&engine, &format!("{ATTACH}SELECT 5")), Ok("5".into()));
+    assert_eq!(server.take(), ["attach server://me:secret@there/one", "one: finish, 0 open"]);
+}
+
+#[test]
+fn together_with_files_and_other_sources() {
+    let folder = std::env::temp_dir().join(format!("attach-test-{}", std::process::id()));
+    for part in 0..3 {
+        fs::create_dir_all(folder.join(format!("part={part}"))).unwrap();
+        fs::write(folder.join(format!("part={part}/x.csv")), format!("b\n{part}\n{}\n", part + 10)).unwrap();
+    }
+    let server = Server { at_once: Some(Arc::new(Barrier::new(2))), ..Server::default() };
+    let two = format!("{ATTACH}ATTACH 'srv://there/two' AS two (THREADS 4, schema 'x', READ_ONLY, TYPE srv); ");
+    assert_eq!(run(&server.engine(), &format!("{two}SELECT count(*) FROM one.\"1\" AS x JOIN two.\"2\" AS y ON x.a = y.a")), Ok(NUMBERS.to_string()));
+    let log = server.take();
+    assert_eq!(log[1], "attach srv://there/two connections=Number(4) schema=Text(\"x\")");
+    let mut opened = log[2..4].to_vec();
+    opened.sort();
+    assert_eq!(opened, ["one: open 1", "two: open 2"]);
+    // A filter about folders is planned before the files are opened, and that needs the columns of all tables.
+    let server = Server::default();
+    let files = format!("'{}/*/*.csv'", folder.display());
+    assert_eq!(run(&server.engine(), &format!("{ATTACH}SELECT sum(a) FROM {files} JOIN one.\"1\" ON a = b WHERE part = 2")), Ok("14".into()));
+    assert_eq!(run(&server.engine(), &format!("{ATTACH}SELECT sum(a) FROM {files} JOIN one.\"1\" ON a = b")), Ok("36".into()));
+    assert_eq!(server.take().iter().filter(|line| line.contains("open 1")).count(), 2);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn what_goes_wrong() {
+    let server = Server::default();
+    let engine = server.engine();
+    let with_error = |sql: &str| run(&engine, sql).unwrap_err();
+    // The source is always finished, and passwords never show up.
+    assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.nothing")), "there's no table `nothing`");
+    assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
+    assert_eq!(with_error(&format!("{ATTACH}SELECT sum(a) FROM one.fails_5")), "the server is gone");
+    assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
+    assert_eq!(with_error(&format!("{ATTACH}SELECT b FROM one.\"1\"")), with_error(&format!("{ATTACH}SELECT b FROM (SELECT a FROM one.\"1\")")));
+    assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
+    for (sql, expected) in [
+        ("ATTACH 'other://me:secret@x' AS o", "`ATTACH` of `other://`. There's `server://`, `srv://`"),
+        ("ATTACH 'me:secret' AS o", "`ATTACH` of anything but a URL. There's `server://`, `srv://`"),
+        ("ATTACH 'server://x' AS o (CONNECTIONS 0)", "this value for `connections` of `ATTACH`. There has to be at least one"),
+        ("ATTACH 'server://x' AS o (SPEED 1)", "the option `speed` of `ATTACH`. There are connections, schema, read_only, type"),
+        ("ATTACH 'server://x' AS o (THREADS 1, CONNECTIONS 2)", "`ATTACH` with `connections` twice"),
+        ("ATTACH 'server://x' AS o (READ_ONLY false)", "writing to something that was attached"),
+        ("ATTACH 'server://x' AS o; ATTACH 'server://y' AS O", "`ATTACH` with the name `o` twice"),
+        ("ATTACH 'server://x'", "the end in place of `AS`"),
+    ] {
+        assert_eq!(with_error(&format!("{sql}; SELECT 1")), format!("not supported: {expected}"), "{sql}");
+    }
+    assert!(Engine::new(Options::default()).query("SELECT * FROM one.\"1\"").is_err());
+    // That's a file, although something has the same name. Without quotes, it's a table.
+    server.take();
+    assert!(with_error(&format!("{ATTACH}SELECT * FROM 'one.csv'")).contains("one.csv"));
+    assert_eq!(server.take().len(), 2);
+    assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.csv")), "there's no table `csv`");
+    assert_eq!(rows_of(&engine, "SELECT 1"), [[Some("1".to_string())]]);
+}
+
+/// Whoever cancels a statement doesn't have to wait for its source for long.
+#[test]
+fn cancelling() {
+    let server = Server::default();
+    let engine = server.engine();
+    let cancel = Cancel::new();
+    cancel.cancel();
+    assert!(engine.run_all(&format!("{ATTACH}SELECT sum(a) FROM one.\"1000\""), &cancel, |_| {}).is_err());
+    assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
+}

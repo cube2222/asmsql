@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, attached, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -9,7 +9,7 @@ use sqlparser::{
     parser::{Parser, ParserError},
     tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace},
 };
-use std::{any::TypeId, cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
+use std::{any::TypeId, cell::{Cell, RefCell}, collections::{BTreeMap, HashMap, HashSet}, ops::ControlFlow, time::{SystemTime, UNIX_EPOCH}};
 
 /// A statement in SQL. Whenever more is known about its subqueries, it can be turned into a program again.
 #[derive(Clone)]
@@ -394,6 +394,11 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
 
 /// Parses a query.
 pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>> {
+    with_attached(tokens, &HashSet::new())
+}
+
+/// The same if something was attached with these names.
+pub(super) fn with_attached(tokens: Vec<TokenWithSpan>, attached: &HashSet<String>) -> Result<Box<ast::Query>> {
     // The parser only knows `TABLE t` within a query.
     let is_table = tokens.iter().find(|token| !matches!(token.token, Token::Whitespace(_))).is_some_and(|token| matches!(&token.token, Token::Word(word) if word.keyword == Keyword::TABLE));
     let tokens = if is_table { [&[TokenWithSpan::wrap(Token::LParen)][..], &tokens, &[TokenWithSpan::wrap(Token::RParen)]].concat() } else { tokens };
@@ -403,6 +408,7 @@ pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>>
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
     let mut statements = depth::while_parsing(nodes, || parser(tokens).parse_statements()).map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
     let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
+    attached::join_names(&mut query, attached);
     file_names::join_parts(&mut query);
     Ok(query)
 }

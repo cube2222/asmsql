@@ -3,6 +3,7 @@
 pub(crate) mod dates;
 mod array_of;
 mod as_of;
+mod attached;
 mod best_rows;
 mod blobs;
 mod changing_json;
@@ -70,6 +71,7 @@ use expression::{AliasScope, GroupScope, NoColumns, Scope, exact, expression, in
 use sqlparser::ast::{self, SelectItem, SetExpr, Visit, Visitor};
 pub use copy::{Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, different_names};
 pub use depth::{DEEPEST, with_levels};
+pub use attached::{Attach, parts_of_name};
 pub use file_options::{FileOptions, FileSource, Formats, moment_format, type_named, value_read_as, without_query};
 pub use script::{Command, commands};
 pub use statement::Statement;

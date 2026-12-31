@@ -4,6 +4,7 @@
 #[cfg(test)]
 extern crate self as runtime;
 
+mod attach;
 mod batch;
 mod best;
 mod bloom;
@@ -98,7 +99,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
 
-use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading};
+use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading, SourceKind};
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
@@ -437,6 +438,7 @@ pub(crate) const START_MEMORY: usize = 32 << 20;
 pub struct Engine {
     options: Options,
     formats: Vec<Arc<dyn FileFormat>>,
+    sources: Vec<Arc<dyn SourceKind>>,
     io: tokio::runtime::Runtime,
     s3: S3,
     web: Arc<Web>,
@@ -470,12 +472,18 @@ impl Engine {
         let web = Web::new(options.s3.patience, options.query_memory);
         let read_buffers = Arc::<BufferPool>::default();
         let background = Background { io: io.handle().clone(), buffers: read_buffers.clone() };
-        Engine { formats: formats::all(&options, &background), options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
+        Engine { formats: formats::all(&options, &background), sources: vec![], options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
     /// Adds a file format, such as one from another crate. If there's one with the same name already, this one takes its place. It also comes first if a file doesn't say by its name what it is.
     pub fn with_format(mut self, format: impl FileFormat + 'static) -> Self {
         self.formats.insert(0, Arc::new(format));
+        self
+    }
+
+    /// Adds a kind of source for `ATTACH`, such as from another crate.
+    pub fn with_source(mut self, kind: impl SourceKind + 'static) -> Self {
+        self.sources.insert(0, Arc::new(kind));
         self
     }
 
@@ -586,22 +594,30 @@ impl Engine {
         self.run_commands(compiler::commands(sql, self.options.time_zone, &self.formats)?, cancel, pass_on)
     }
 
-    fn run_commands(&self, commands: Vec<Command>, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
+    fn run_commands(&self, commands: Vec<Command>, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
         let mut opened = Opened::default();
+        let result = self.run_each(commands, &mut opened, cancel, pass_on);
+        self.finish_sources(std::mem::take(&mut opened.attached));
+        drop(opened);
+        result
+    }
+
+    fn run_each(&self, commands: Vec<Command>, opened: &mut Opened, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
         let mut commands = VecDeque::from(commands);
         while let Some(command) = commands.pop_front() {
             opened.later = commands.iter().filter_map(Command::statement).flat_map(|statement| statement.tables()).cloned().collect();
             let result = with_levels(command.statement().map_or(0, Statement::levels), || match command {
-                Command::Query(statement) => self.run_statement(statement, None, self.usual_notes(), &mut opened, cancel).map(Some),
-                Command::Copy { statement, to } => self.run_statement(statement, Some(&to), self.usual_notes(), &mut opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
-                Command::View { place, statement } => self.check_view(place, &statement, &commands, &mut opened, cancel).map(|()| None),
-                Command::Table { name, columns, statement } => self.store_table(name, &columns, statement, &mut opened, cancel).map(|()| None),
+                Command::Query(statement) => self.run_statement(statement, None, self.usual_notes(), opened, cancel).map(Some),
+                Command::Copy { statement, to } => self.run_statement(statement, Some(&to), self.usual_notes(), opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
+                Command::View { place, statement } => self.check_view(place, &statement, &commands, opened, cancel).map(|()| None),
+                Command::Table { name, columns, statement } => self.store_table(name, &columns, statement, opened, cancel).map(|()| None),
                 Command::DropTable(name) => {
                     opened.temporary.remove(&name);
                     Ok(None)
                 }
-                Command::Describe(statement) => self.describe(&statement, &mut opened, cancel).map(Some),
-                Command::Explain { statement, to, runs } => self.explain(statement, to.as_ref(), runs, &mut opened, cancel).map(Some),
+                Command::Attach(attach) => self.attach(attach, opened, cancel).map(|()| None),
+                Command::Describe(statement) => self.describe(&statement, opened, cancel).map(Some),
+                Command::Explain { statement, to, runs } => self.explain(statement, to.as_ref(), runs, opened, cancel).map(Some),
             })?;
             result.into_iter().for_each(&mut pass_on);
         }
@@ -649,8 +665,13 @@ impl Engine {
             // Later statements may read the new file.
             opened.clear();
         }
-        // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
-        self.io.spawn_blocking(move || drop(tables));
+        if tables.iter().any(|table| matches!(&**table, Table::Files(table) if !table.has_files)) {
+            // Then a source knows that the statement is over.
+            drop(tables);
+        } else {
+            // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
+            self.io.spawn_blocking(move || drop(tables));
+        }
         Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
     }
 

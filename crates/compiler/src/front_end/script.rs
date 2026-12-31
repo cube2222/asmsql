@@ -9,7 +9,7 @@
 //!
 //! A temporary table is stored in memory until the script ends. In a query, it's a table like any other.
 
-use super::{copy::{self, CopyTo}, depth, file_names, random, statement::{Statement, TableNames, parsed, tokenized, with_syntax}, unsupported, file_options::Formats};
+use super::{attached::{self, Attach}, copy::{self, CopyTo}, depth, file_names, random, statement::{Statement, TableNames, parsed, tokenized, with_attached}, unsupported, file_options::Formats};
 use crate::{Error, Result, Zone};
 use sqlparser::{
     ast::{self, Ident},
@@ -27,6 +27,7 @@ pub enum Command {
     Table { name: String, columns: Vec<String>, statement: Statement },
     /// `DROP TABLE`. The name is in lowercase.
     DropTable(String),
+    Attach(Attach),
     /// `DESCRIBE`, about the columns of the result.
     Describe(Statement),
     /// `EXPLAIN`, or with `runs`, `EXPLAIN ANALYZE`. The statement can be a query or `COPY`.
@@ -39,12 +40,12 @@ impl Command {
     pub fn statement(&self) -> Option<&Statement> {
         match self {
             Command::Query(statement) | Command::View { statement, .. } | Command::Table { statement, .. } | Command::Describe(statement) | Command::Explain { statement, .. } | Command::Copy { statement, .. } => Some(statement),
-            Command::DropTable(_) => None,
+            Command::DropTable(_) | Command::Attach(_) => None,
         }
     }
 
     pub fn returns_rows(&self) -> bool {
-        !matches!(self, Command::View { .. } | Command::Table { .. } | Command::DropTable(_)) && !matches!(self, Command::Copy { to, .. } if to.is_output())
+        !matches!(self, Command::View { .. } | Command::Table { .. } | Command::DropTable(_) | Command::Attach(_)) && !matches!(self, Command::Copy { to, .. } if to.is_output())
     }
 }
 
@@ -76,7 +77,7 @@ fn parsed_commands(sql: &str, zone: Zone, formats: Formats) -> Result<Vec<Comman
     let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
     // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
     depth::while_parsing(nodes, || {
-        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), unchecked: vec![], commands: vec![], zone, formats, seed: Cell::new(random::any_seed()) };
+        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), attached: HashSet::new(), unchecked: vec![], commands: vec![], zone, formats, seed: Cell::new(random::any_seed()) };
         statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)))?;
         script.check_views()?;
         Ok(script.commands)
@@ -88,6 +89,8 @@ struct Script<'a> {
     views: HashMap<String, View>,
     /// The names of the temporary tables that are there after the last command, in lowercase.
     tables: HashSet<String>,
+    /// The same for what was attached.
+    attached: HashSet<String>,
     /// The names of the views since the last command. If one of them uses another one, a single command is enough for both. With hundreds of views where each one uses the
     /// one before, their statements would be very large otherwise.
     unchecked: Vec<String>,
@@ -110,6 +113,14 @@ impl Script<'_> {
             return self.drop(tokens);
         }
         self.check_views()?;
+        if tokens.take("attach") {
+            let attach = attached::parse(tokens)?;
+            if !self.attached.insert(attach.name.clone()) {
+                return unsupported(format!("`ATTACH` with the name `{}` twice", attach.name));
+            }
+            self.commands.push(Command::Attach(attach));
+            return Ok(());
+        }
         let command = if tokens.take("describe") || tokens.take("desc") {
             Command::Describe(self.statement(tokens.of_table_or_query())?)
         } else if tokens.take("explain") {
@@ -127,7 +138,7 @@ impl Script<'_> {
             Command::Query(self.statement(first.to_vec())?)
         } else {
             let word = tokens.peek().expect("it isn't empty").token.to_string();
-            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
+            return unsupported(format!("a statement that starts with `{word}`. There are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `ATTACH`, `COPY ... TO`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
         };
         self.commands.push(command);
         Ok(())
@@ -191,7 +202,7 @@ impl Script<'_> {
             self.tables.insert(key);
             return Ok(());
         }
-        let (has_filters, query) = (has_filters(tokens.0), with_syntax(tokens.0.to_vec())?);
+        let (has_filters, query) = (has_filters(tokens.0), with_attached(tokens.0.to_vec(), &self.attached)?);
         // The others are about what had this name before.
         if is_there || self.unchecked.iter().any(|name| self.views[name].tables.contains(&key)) {
             self.check_views()?;
@@ -227,7 +238,7 @@ impl Script<'_> {
     /// A query with all views that it needs.
     fn statement(&self, tokens: Vec<TokenWithSpan>) -> Result<Statement> {
         let mut has_filters = has_filters(&tokens);
-        let mut query = with_syntax(tokens)?;
+        let mut query = with_attached(tokens, &self.attached)?;
         let needed = self.needed(&names_of_tables(&query))?;
         if !needed.is_empty() {
             let mut with = parsed("WITH a AS (SELECT 1) SELECT 1").with.expect("it's there");

@@ -6,6 +6,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
+- **Tables of something that was attached have names as in PostgreSQL:** without quotes, `shop.public.Orders` is the table `orders`. For DuckDB's own tables, it never matters how the letters are written. We haven't tried what its PostgreSQL extension does with a table called `Orders`.
+- **With something attached as `shop`, `FROM shop.csv` is its table `csv`,** and `FROM 'shop.csv'` in quotes is still a file.
+- **`ATTACH` takes `TYPE` and `READ_ONLY` as in DuckDB,** although nothing needs them. There's no `DETACH`, because everything ends with the last statement anyway, and the same name twice is an error.
 - **Bytes are written and shown as in PostgreSQL,** because the three others don't agree on anything there: `'\x00ff'::BLOB` has two bytes, and that's also how they look in the output, in CSV and in JSON. In DuckDB, `'\x00ff'` has three bytes, and `X'4142'` is shown as `AB`. DuckDB's `'\x00\xff'` works as well. There's a [table](../sql-semantics.md#bytes) with all of this.
 - **`X'00ff'` is a `BLOB`,** as in DuckDB and DataFusion. In PostgreSQL, it's a `BIT`, which we don't have.
 - **`b::VARCHAR` returns the digits, and `decode(b)` or `convert_from(b, 'UTF8')` the characters.** In DuckDB and DataFusion, the cast returns the characters if all bytes are ASCII.

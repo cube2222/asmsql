@@ -1,6 +1,7 @@
 //! Values that the kernel leaves out, one by one. That's slower, but knows everything that a server could send, and says what's wrong with it.
 
 use super::{DAYS, Kind, MICROSECONDS, Reader};
+use extension::calendar;
 use std::fmt;
 
 /// Why a value can't be read. It continues a sentence such as "the column `x` ...".
@@ -14,6 +15,11 @@ pub enum Wrong {
     /// After the point.
     TooPrecise,
     TooLate,
+    InfiniteInterval,
+    /// Its length doesn't fit in 64 bits.
+    LongInterval,
+    SeveralDimensions,
+    LongList,
 }
 
 impl fmt::Display for Wrong {
@@ -25,6 +31,10 @@ impl fmt::Display for Wrong {
             Wrong::TooManyDigits => "has a value with more digits than its type has",
             Wrong::TooPrecise => "has a value with more digits after the point than its type has",
             Wrong::TooLate => "has a timestamp after the year 294246, which is too late for us",
+            Wrong::InfiniteInterval => "has an infinite interval, and ours can't be infinite",
+            Wrong::LongInterval => "has an interval above 292,000 years, which is too long for us",
+            Wrong::SeveralDimensions => "has an array with several dimensions, and our lists only have one",
+            Wrong::LongList => "has an array with more than 4 GB",
         })
     }
 }
@@ -32,24 +42,25 @@ impl fmt::Display for Wrong {
 impl Reader {
     /// Replaces everything that's [unusual](Reader::unusual) in the batch. Otherwise, returns the column with a value that can't be read.
     pub fn finish(&mut self) -> Result<(), (usize, Wrong)> {
-        for number in 0..self.unusual().len() {
-            let unusual = self.unusual()[number];
+        for place in 0..self.unusual().len() {
+            let unusual = self.unusual()[place];
             let kind = self.shape().fields[unusual.column].kind;
-            let number = value(kind, self.rest(unusual.start), self.size(unusual.start)).map_err(|wrong| (unusual.column, wrong))?;
-            self.set_number(unusual.column, unusual.row, number);
+            // The kernel has checked that they are there.
+            let bytes = &self.rest(unusual.start)[..self.size(unusual.start)];
+            let value = number(kind, bytes).map_err(|wrong| (unusual.column, wrong))?;
+            self.set_number(unusual.column, unusual.row, value);
         }
         Ok(())
     }
 
-    /// How many bytes a value has. That's right before it, and the kernel has checked that they are there.
+    /// How many bytes a value has. That's right before it.
     fn size(&self, start: usize) -> usize {
         u32::from_be_bytes(self.rest(start - 4)[..4].try_into().expect("there are four")) as usize
     }
 }
 
-/// A single value as it's stored in a column, given the rows from there on.
-fn value(kind: Kind, rest: &[u8], size: usize) -> Result<i64, Wrong> {
-    let bytes = rest.get(..size).ok_or(Wrong::Broken)?;
+/// A single value as it's stored in a column.
+pub fn number(kind: Kind, bytes: &[u8]) -> Result<i64, Wrong> {
     let whole = || bytes.try_into().map(i64::from_be_bytes).map_err(|_| Wrong::Broken);
     match kind {
         Kind::Date => match bytes.try_into().map(i32::from_be_bytes).map_err(|_| Wrong::Broken)? {
@@ -66,8 +77,12 @@ fn value(kind: Kind, rest: &[u8], size: usize) -> Result<i64, Wrong> {
             let value = decimal(bytes, scale)?;
             if value.unsigned_abs() >= 10u128.pow(digits as u32) { Err(Wrong::TooManyDigits) } else { Ok(value as i64) }
         }
-        // The kernel only leaves out times that are after midnight, and nothing of the others.
-        _ => Err(Wrong::Broken),
+        Kind::Time => whole().and_then(|time| if (0..=calendar::DAY).contains(&time) { Ok(time) } else { Err(Wrong::Broken) }),
+        Kind::Boolean => if let [byte] = bytes { Ok((*byte != 0) as i64) } else { Err(Wrong::Broken) },
+        Kind::Number { bytes: 2 } => bytes.try_into().map(|bytes| i16::from_be_bytes(bytes) as i64).map_err(|_| Wrong::Broken),
+        Kind::Number { bytes: 4 } => bytes.try_into().map(|bytes| i32::from_be_bytes(bytes) as i64).map_err(|_| Wrong::Broken),
+        Kind::Number { .. } => whole(),
+        Kind::Bytes => unreachable!("it's no number"),
     }
 }
 

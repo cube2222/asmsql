@@ -1,27 +1,40 @@
-//! The protocol of PostgreSQL, from logging in to rows. This knows nothing about our engine, and only passes on what a server sends:
+//! Reads tables from PostgreSQL. There are two layers.
+//!
+//! **The protocol** knows nothing about our engine, and only passes on what a server sends:
 //!
 //! - [`Settings`] come from a URL, and from all other places where `psql` looks as well.
 //! - [`Server`] connects, with as few round trips as possible.
-//! - [`Connection`] sends queries, several at once if that's possible, and returns [`Rows`] as whole buffers. Generated code reads their values later.
+//! - [`Connection`] sends queries, several at once if that's possible, and returns [`Rows`] as whole buffers.
 //! - [`Canceller`] stops what a connection does.
+//!
+//! **Tables** are made of that:
+//!
+//! - [`catalog`] is what the server knows about them, and [`types`] says which of our types a column gets.
+//! - [`scan`] reads a table in ranges of pages, over several connections that all see the same data. What comes back are parts.
+//! - [`read`] goes through a part, and makes columns of it with [`kernels`] that are generated for exactly these.
 //!
 //! **A server isn't trusted more than a file.** Whatever it sends, the result is an error at worst, and never takes more memory than a limit. **Passwords never show up anywhere,** see
 //! [`Secret`].
 
 mod cancel;
+pub mod catalog;
 mod connection;
+mod convert;
 mod environment;
 mod error;
 pub mod kernels;
 mod login;
 mod messages;
+pub mod read;
 mod route;
 mod rows;
+pub mod scan;
 mod secret;
 mod server;
 pub mod settings;
 mod stream;
 mod tls;
+pub mod types;
 mod wire;
 
 pub use cancel::Canceller;

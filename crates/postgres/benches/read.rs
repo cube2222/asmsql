@@ -1,13 +1,23 @@
-//! How long it takes to read a result, and where the time goes:
+//! How long it takes to read a table or a result, and where the time goes:
 //!
 //! ```text
-//! cargo bench -p postgres --bench read -- postgres://... "SELECT ..." int8,decimal(15,2),text?
+//! cargo bench -p postgres --bench read -- postgres://... orders id,amount 4
+//! cargo bench -p postgres --bench read -- postgres://... "SELECT ..." int8,decimal(15.2),text?
 //! ```
 //!
-//! The last argument says what the columns are, and a `?` that one can be null. Without it, rows are only received.
+//! For a table, there are its columns and how many connections there may be. For a query, the last argument says what the columns are, and a `?` that one can be null. Without it, rows are only
+//! received.
 
-use postgres::{Environment, Event, Query, Server, Settings, kernels::{Field, Found, Kind, Reader, Shape}};
-use std::time::Instant;
+use extension::Zone;
+use postgres::{
+    Environment, Event, Query, Server, Settings,
+    catalog::Name,
+    kernels::{Field, Found, Kind, Reader, Shape},
+    read::PartReader,
+    scan::{Plan, Scan, Snapshot},
+    types::Reading,
+};
+use std::{sync::Arc, time::Instant};
 
 /// In user mode and in the kernel, in seconds.
 fn cpu() -> [f64; 2] {
@@ -35,12 +45,49 @@ fn field(name: &str) -> Field {
     Field { kind, nullable }
 }
 
+/// Everything with a single thread, apart from the server.
+async fn table(server: Arc<Server>, table: &str, columns: &str, connections: usize) -> Result<(), Box<dyn std::error::Error>> {
+    for _ in 0..3 {
+        let (start, before) = (Instant::now(), cpu());
+        let (snapshot, relations) = Snapshot::open(server.clone(), &[Name { schema: None, table: table.into() }], connections).await?;
+        let known = start.elapsed();
+        let wanted = columns.split(',').map(|name| {
+            let number = relations[0].columns.iter().position(|column| column.name == name).unwrap_or_else(|| panic!("there's no column `{name}`"));
+            (number, Reading::new(&relations[0].columns[number], Zone::utc()).unwrap())
+        });
+        let plan = Arc::new(Plan::new(&relations[0], &wanted.collect::<Vec<_>>()));
+        let (mut scan, mut reader) = (Scan::new(snapshot, plan.clone()), PartReader::new(plan));
+        let (mut rows, mut first, mut parsing) = (0, None, 0.0);
+        while let Some(part) = scan.next().await? {
+            first.get_or_insert_with(|| start.elapsed());
+            let start = Instant::now();
+            reader.start(part);
+            loop {
+                match reader.next()? {
+                    0 => break,
+                    count => rows += count,
+                }
+            }
+            parsing += start.elapsed().as_secs_f64();
+        }
+        let ([user, system], [user_before, system_before]) = (cpu(), before);
+        println!(
+            "{rows} rows: {:.3} s, of which reading them took {parsing:.3}. The table was known after {:.1} ms, and the first rows came after {:.1}. CPU: {:.3} + {:.3} s",
+            start.elapsed().as_secs_f64(), known.as_secs_f64() * 1e3, first.unwrap_or_default().as_secs_f64() * 1e3, user - user_before, system - system_before,
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Cargo adds one of its own.
     let arguments: Vec<String> = std::env::args().skip(1).filter(|argument| argument != "--bench").collect();
     let [url, sql, rest @ ..] = &arguments[..] else { panic!("it needs a URL and a query") };
     let server = Server::new(Settings::new(url, "read", &Environment::of_process())?)?;
+    if let ([columns, connections], false) = (rest, sql.contains(' ')) {
+        return table(Arc::new(server), sql, columns, connections.parse()?).await;
+    }
     let shape = rest.first().map(|fields| Shape { fields: fields.split(',').map(field).collect() });
     for _ in 0..3 {
         let mut reader = shape.clone().map(Reader::new);

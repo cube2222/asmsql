@@ -123,7 +123,11 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 **The kernel** is made for exactly these columns. It goes through all rows of a buffer, checks each length against the end of the buffer, and writes columns, like the kernels for CSV. A server isn't trusted more than a file.
 
-**Ranges start small and grow,** from 100 pages to about 100 ms of work each. So a `LIMIT` stops early, and new conditions are used soon.
+**Ranges start small and grow,** from 100 pages to about 100 ms of work each. So a `LIMIT` stops early, and new conditions are used soon. The next range is always on its way already, so no connection waits for us in between. The last one has no end, so rows can't be left out if a table has somehow got larger. And others only open once the first range is done and somebody wants more.
+
+**Stopping a query** is an error for PostgreSQL, which ends the transaction, and with it the snapshot. So each connection sets a `SAVEPOINT` before it reads anything, and goes back to that.
+
+**If somebody changes a table** between our first look and reading it, the types that come back are others than expected. That's an error.
 
 **A `LIMIT`** is passed on if all conditions are. Otherwise, the query asks for some rows at a time, which PostgreSQL's protocol can do for normal queries, but not for `COPY`.
 
@@ -220,6 +224,8 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: all settings, logging in, TLS, several queries at once, rows as buffers of 256 KB, cancelling, errors, and few [round trips](#connecting).
    - Left out: certificates of version 1 for `verify-ca` and `verify-full`, unless the same one is in `sslrootcert`. Old instructions for `openssl` made those, and `rustls` can't check them. The error says so.
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
+   - Done, also in `crates/postgres`: everything about the tables of a statement in one round trip (`catalog.rs`), our types for theirs (`types.rs`), the kernel for rows (`kernels/`), and reading in ranges over several connections with the same snapshot (`scan.rs` and `read.rs`).
+   - Left: `ATTACH`, and fitting it onto `Table` and `Reader`, once these are there.
 3. **Conditions and `LIMIT`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.
 4. **[Groups and totals](#groups-and-totals)** for each range of pages, which includes `count(*)`.
 5. **Keys from joins.**

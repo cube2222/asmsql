@@ -7,7 +7,7 @@ mod run;
 mod unusual;
 
 pub use run::{Found, Reader, Unusual};
-pub use unusual::{Wrong, decimal};
+pub use unusual::{Wrong, decimal, number};
 
 /// What the rows have in them, in this order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

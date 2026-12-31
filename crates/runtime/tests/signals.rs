@@ -7,9 +7,13 @@ use std::{
     io::{BufRead, BufReader},
     os::unix::process::{CommandExt, ExitStatusExt},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread,
     time::{Duration, Instant},
 };
+
+/// After this time, a child is stuck and gets killed. Otherwise, the test would wait forever.
+const LONGEST: Duration = Duration::from_secs(20);
 
 /// A server that never answers.
 struct Silent;
@@ -75,14 +79,25 @@ fn main() {
             })
         };
         let mut child = command.arg("query").stdout(Stdio::piped()).spawn().unwrap();
+        let id = child.id() as i32;
+        let (done, is_done) = mpsc::channel::<()>();
+        let limit = thread::spawn(move || {
+            if is_done.recv_timeout(LONGEST) == Err(mpsc::RecvTimeoutError::Timeout) {
+                unsafe { libc::kill(id, libc::SIGKILL) };
+            }
+        });
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(|line| line.unwrap());
-        assert_eq!(lines.next().as_deref(), Some("reading"));
+        let first = lines.next();
         let start = Instant::now();
-        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-        assert_eq!(lines.collect::<Vec<_>>(), ["finished"]);
+        unsafe { libc::kill(id, signal) };
+        let rest: Vec<String> = lines.collect();
         // It still ends like any other program at this signal.
-        assert_eq!(child.wait().unwrap().signal(), Some(signal));
-        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        let ended_by = child.wait().unwrap().signal();
+        let time = start.elapsed();
+        drop(done);
+        limit.join().unwrap();
+        assert_eq!((first.as_deref(), rest, ended_by), (Some("reading"), vec!["finished".to_string()], Some(signal)));
+        assert!(time < Duration::from_secs(3), "{time:?}");
     }
     println!("test signals ... ok");
 }

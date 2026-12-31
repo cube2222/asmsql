@@ -546,7 +546,9 @@ name = "postgres"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "backend",
  "base64",
+ "extension",
  "libc",
  "random",
  "stringprep",

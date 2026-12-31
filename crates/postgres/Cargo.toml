@@ -5,7 +5,9 @@ edition.workspace = true
 
 [dependencies]
 aws-lc-rs = "1.18.1"
+backend = { path = "../backend" }
 base64 = "0.23.1"
+extension = { path = "../extension" }
 libc = "0.2.192"
 stringprep = "0.1.5"
 thiserror = "2"
@@ -16,3 +18,7 @@ tokio = { version = "1.55.0", features = ["rt", "macros", "time", "net", "io-uti
 [dev-dependencies]
 random = { path = "../random" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
+
+[[bench]]
+name = "read"
+harness = false

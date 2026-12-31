@@ -12,6 +12,7 @@ mod cancel;
 mod connection;
 mod environment;
 mod error;
+pub mod kernels;
 mod login;
 mod messages;
 mod route;

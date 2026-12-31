@@ -37,6 +37,21 @@ pub struct Wire {
     longest_row: usize,
 }
 
+/// How many bytes at the start are rows with so many values, and how many rows these are. It stops at anything else, and possibly before the last one, so whoever calls this still has to look at what comes then.
+fn whole_rows(bytes: &[u8], columns: usize, longest: usize) -> (usize, usize) {
+    let (mut at, mut count) = (0, 0);
+    while let Some(start) = bytes[at..].first_chunk::<8>() {
+        // One byte for the kind, four with the length of what comes after that byte, and two with the number of values.
+        let start = u64::from_be_bytes(*start);
+        let len = (start >> 24) as u32 as usize + 1;
+        if start >> 56 != b'D' as u64 || (start >> 8) as u16 as usize != columns || len < HEADER + 2 || len > longest.min(bytes.len() - at) {
+            break;
+        }
+        (at, count) = (at + len, count + 1);
+    }
+    (at, count)
+}
+
 /// What comes next.
 pub enum Next {
     Rows(Rows),
@@ -86,6 +101,10 @@ impl Wire {
     /// Whoever drops this before it's done can call it again.
     pub async fn next(&mut self, columns: Option<usize>) -> Result<Next> {
         loop {
+            if let Some(columns) = columns {
+                let (bytes, count) = whole_rows(&self.incoming[self.unread.start + self.rows..self.unread.end], columns, self.longest_row);
+                (self.rows, self.count) = (self.rows + bytes, self.count + count);
+            }
             let left = &self.incoming[self.unread.start + self.rows..self.unread.end];
             let needed = match header(left)? {
                 Some((b'D', len)) if let Some(columns) = columns => {

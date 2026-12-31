@@ -154,6 +154,20 @@ The first three together made whole queries 15% faster on average, and none slow
 - **A hash with the CPU's AES instructions** takes 2.4 ns for a string of 13 to 64 bytes, instead of 3.8 for our first one.
 - **Sharing the copies of equal strings** in a result halved the memory for ClickBench's `Title` (230 instead of 458 MB for 1M rows), but took 23% more CPU time. So we don't.
 
+### Bytes with a fixed length
+
+Such as a hash or a UUID that the file doesn't call one. The values stay in the page, and each of them only gets an address and a length. For 5M rows with 16 random bytes each, on Graviton5 with 8 cores, with the start of the process (2026-12-31):
+
+| | DuckDB | Ours |
+|---|---|---|
+| `max(b), min(b)` | 49 ms | 3 ms |
+| `count(*) ... GROUP BY few`, with 1,000 different ones | 32 | 6.5 |
+| `count(DISTINCT b)` | 104 | 21 |
+| `WHERE b > 'f'` | 47 | 5.6 |
+| `max(md5(b))` | 176 | 77 |
+
+UUIDs take the same time as before, because they become texts.
+
 ## Fields that a query doesn't use, in JSON and CSV
 
 Hand-written code on one core of the Graviton5, in ms (2026-12-24). The JSON file has 852,000 [book reviews](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Books_5.json.gz) with 1.2 KB each, and the CSV file is TPC-H's `lineitem` with 6M rows:

@@ -269,7 +269,10 @@ They agree on how bytes are compared: one after the other, from 0 to 255, and sh
 | `b LIKE 'A%'` | Works | Error | Works | Error |
 | `1234::BYTEA` | `\x000004d2` | Error | **`d204000000000000`** | Error |
 
+- **PostgreSQL's form is the main one,** because it's never unclear what the bytes are, and what's shown can be read again. DuckDB's works as well wherever it can't mean anything else. The one trap is `'\x00ff'`.
+- **A text that isn't valid in that form is an error,** also if it becomes bytes by itself, as in `b = s`. `convert_to(s, 'UTF8')` takes it as it is, and `TRY_CAST` gives null.
 - **`substring` with a negative start** counts from the end, as for texts. In PostgreSQL, these are bytes before the first one.
+- **Not built, because hardly anybody needs it:** casts from and to numbers, `get_byte`, `position`, `overlay` and `trim` of bytes, and `encode(b, 'escape')`. PostgreSQL has all of them.
 
 ## Numbers as text
 

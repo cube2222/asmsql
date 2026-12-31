@@ -6,7 +6,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-- **Bytes are written and shown as in PostgreSQL,** because the three others don't agree on anything there: `'\x00ff'::BLOB` has two bytes, and that's also how they look in the output, in CSV and in JSON. In DuckDB, `'\x00ff'` has three bytes, and `X'4142'` is shown as `AB`. DuckDB's `'\x00\xff'` works as well. The [design](blob.md) has a table with all of this.
+- **Bytes are written and shown as in PostgreSQL,** because the three others don't agree on anything there: `'\x00ff'::BLOB` has two bytes, and that's also how they look in the output, in CSV and in JSON. In DuckDB, `'\x00ff'` has three bytes, and `X'4142'` is shown as `AB`. DuckDB's `'\x00\xff'` works as well. There's a [table](../sql-semantics.md#bytes) with all of this.
 - **`X'00ff'` is a `BLOB`,** as in DuckDB and DataFusion. In PostgreSQL, it's a `BIT`, which we don't have.
 - **`b::VARCHAR` returns the digits, and `decode(b)` or `convert_from(b, 'UTF8')` the characters.** In DuckDB and DataFusion, the cast returns the characters if all bytes are ASCII.
 - **`decode(x, 'base64')`, `from_base64` and `unhex` return a `BLOB` now,** as in the others. Before, it was text, so `from_base64(x) LIKE '%a%'` needs a `decode` around it.

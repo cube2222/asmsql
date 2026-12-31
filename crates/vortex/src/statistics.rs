@@ -8,7 +8,7 @@ use crate::{
     types::{DType, Kind, Path, Step},
     values::{Content, Values},
 };
-use extension::{Bounds, Column, Type, float_order};
+use extension::{Type, float_order};
 
 /// About some rows of a column.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,24 +55,7 @@ impl Limit {
 }
 
 impl Statistics {
-    /// What's known about a column, given its type.
-    pub fn column(&self, ty: Type, rows: usize, can_be_null: bool) -> Column {
-        let nullable = can_be_null && self.nulls != Some(0);
-        if rows == 0 || self.nulls == Some(rows) {
-            // Without any values, all bounds are right.
-            return Column::new(ty, Bounds { min: 0, max: 0, nullable: nullable && rows > 0 });
-        }
-        if ty.is_text() || ty.is_composite() {
-            return Column::any(ty, nullable);
-        }
-        let (min, max) = Column::widest(ty);
-        let known = |limit: &Option<Limit>, otherwise: i64| if let Some(Limit { value: LimitValue::Number(value), .. }) = limit { *value } else { otherwise };
-        // A `NaN` comes after everything else.
-        let largest = if ty.is_float() && self.nans != Some(0) { max } else { known(&self.largest, max) };
-        Column::new(ty, Bounds { min: known(&self.smallest, min), max: largest, nullable })
-    }
-
-    /// The same for the rules of the engine, given the type of the column.
+    /// For the rules of the engine, given the type of the column.
     pub fn known(&self, ty: Type) -> extension::Statistics<'_> {
         let number = |limit: &Option<Limit>| if let Some(Limit { value: LimitValue::Number(value), .. }) = limit { Some(*value) } else { None };
         let is_exact = |limit: &Option<Limit>| limit.as_ref().is_some_and(|limit| limit.is_exact);

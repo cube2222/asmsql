@@ -279,6 +279,6 @@ fn many_zones() {
     let limits: Vec<_> = zones.iter().map(|zone| (zone.smallest.clone().unwrap().value, zone.largest.clone().unwrap().value)).collect();
     assert_eq!(limits, [0, 1, 2].map(|zone| (LimitValue::Number(zone), LimitValue::Number(zone))));
     // A few rows need less than the whole file.
-    let bytes = |rows: std::ops::Range<usize>| file.needed(&[0, 1, 2, 3], rows).iter().map(|place| place.end - place.start).sum::<u64>();
+    let bytes = |rows: std::ops::Range<usize>| file.needed(&[0, 1, 2, 3], rows).unwrap().ranges.iter().map(|place| place.end - place.start).sum::<u64>();
     assert!(bytes(0..1) <= bytes(0..17_000) && bytes(0..17_000) < file.size());
 }

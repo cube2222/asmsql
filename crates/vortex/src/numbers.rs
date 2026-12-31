@@ -448,9 +448,10 @@ impl Column {
 }
 
 impl Entries {
-    /// Whether to decode all entries of a dictionary at once. If there are far more than rows, most of them aren't needed, and there may not even be enough memory.
+    /// Whether to decode all entries of a dictionary at once. If there are far more than rows, most of them aren't needed, and there may not even be enough memory. The official writer starts another
+    /// dictionary after 65,535 of them.
     pub fn are_worth_it(entries: usize, rows: usize) -> bool {
-        entries / 4 <= rows.max(BATCH)
+        entries / 4 <= rows.max(BATCH) && entries <= 1 << 24
     }
 
     pub fn new(values: &Column, target: Target, segment: &[u8], room: &Room) -> Self {

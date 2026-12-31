@@ -148,7 +148,10 @@ impl TextColumn {
         let valid = |valid| Bits::of_valid(valid, segment, room);
         let column = |texts: Texts, valid: Bits| TextColumn { len, texts, valid };
         let without_nulls = |array: &Array, target: Target| Column::of(array, target, segment, room).filter(|column| column.valid.is_all());
-        let of_entries = |values: &Array, first: Option<&Values>| Some(Arc::new(TextEntries::new(first, &TextColumn::of(values, given)?, len, given)));
+        let of_entries = |values: &Array, first: Option<&Values>| {
+            Entries::are_worth_it(values.len, len).then_some(())?;
+            Some(Arc::new(TextEntries::new(first, &TextColumn::of(values, given)?, len, given)))
+        };
         let nulls = || column(Texts::Same { text: vec![0; TEXT_SLACK].into(), can_match: false }, Bits::All(false));
         Some(match &array.encoding {
             Encoding::Nulls => nulls(),
@@ -174,10 +177,7 @@ impl TextColumn {
                 let codes = Codes::Fsst { place: place(of_texts.codes.bytes, segment), symbols: Symbols::new(of_texts.symbols.iter().copied()) };
                 column(Texts::Compressed { codes, starts: without_nulls(&of_texts.codes.starts.array, Target::Places)?, lengths: Column::of(lengths, Target::Lengths, segment, room)? }, valid(of_all)?)
             }
-            Encoding::Dictionary { codes, values } => {
-                Entries::are_worth_it(values.len, len).then_some(())?;
-                TextColumn::of_codes(codes, of_entries(values, None)?, segment, room)?
-            }
+            Encoding::Dictionary { codes, values } => TextColumn::of_codes(codes, of_entries(values, None)?, segment, room)?,
             Encoding::Runs { ends, offset, values } => {
                 let entries = of_entries(values, None)?;
                 let ends = Column::ends(ends, segment, room)?;
@@ -243,7 +243,6 @@ impl TextEntries {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         let Given { segment, room, can_match } = given;
         let count = first.is_some() as usize + values.len;
-        require(count <= i32::MAX as usize, "a dictionary in it is too large");
         room.take(count + 1, size_of::<Bytes>());
         let mut entries = TextEntries { texts: Vec::with_capacity(count + 1), count, valid: None, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: false, bytes: vec![], of_values: values.owned() };
         let mut valid = vec![];

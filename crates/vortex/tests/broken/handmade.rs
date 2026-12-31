@@ -14,8 +14,9 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
         file
     }),
     ("a file that's fine", true, || numbers(NUMBER, 3)),
-    ("very many rows with the same number", true, || numbers(NUMBER, 1 << 47)),
-    ("too many rows", false, || numbers(NUMBER, 1 << 60)),
+    ("very many rows with the same number", true, || numbers(NUMBER, 1 << 39)),
+    ("too many rows", false, || numbers(NUMBER, 1 << 40)),
+    ("far too many rows", false, || numbers(NUMBER, 1 << 60)),
     ("a few layouts that are the same", true, || with_layout(doubled(3, 1))),
     ("a few types that are the same", true, || with_type(doubled_types(3, 2))),
     ("layouts that lead to the same one again and again", false, || with_layout(doubled(62, 1))),
@@ -25,12 +26,12 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
     ("encodings that lead to the same one again and again", false, || with_array(doubled_arrays(60, 2))),
     ("encodings that are nested too deep", false, || with_array(doubled_arrays(5000, 1))),
     // Where each run ends would need far more memory than there is.
-    ("more runs than fit into memory", false, || single(&[("vortex.runend", vec![(1, 3), (2, 1 << 45)], vec![1, 2], vec![]), ("vortex.sequence", vec![], vec![], vec![]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 1 << 45, &[(1, sequence(1, 1))])),
+    ("more runs than fit into memory", false, || single(&[("vortex.runend", vec![(1, 3), (2, 1 << 35)], vec![1, 2], vec![]), ("vortex.sequence", vec![], vec![], vec![]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 1 << 35, &[(1, sequence(1, 1))])),
     ("runs whose ends are runs as well", false, || {
         // Each one would have to be decoded for each value of the one around it.
-        let mut nodes: Vec<Node> = (0..40).map(|i| ("vortex.runend", vec![(1, 3), (2, 1 << 45)], vec![i + 1, 41], vec![])).collect();
+        let mut nodes: Vec<Node> = (0..40).map(|i| ("vortex.runend", vec![(1, 3), (2, 1 << 35)], vec![i + 1, 41], vec![])).collect();
         nodes.extend([("vortex.sequence", vec![], vec![], vec![]), (CONSTANT, vec![], vec![], NUMBER.to_vec())]);
-        single(&nodes, 1 << 45, &[(40, sequence(1, 1))])
+        single(&nodes, 1 << 35, &[(40, sequence(1, 1))])
     }),
     ("a dictionary with more entries than there could be", true, || single(&[("vortex.dict", vec![(1, u32::MAX as u64), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
     ("a text as a text", true, || text_as(5, vec![])),
@@ -44,7 +45,7 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
         let value = [&[0x42, 9][..], &(10i128.pow(20)).to_le_bytes()[..9]].concat();
         single_of(ty.write(), &[(CONSTANT, vec![], vec![], value)], 1, &[])
     }),
-    ("very many rows with a dictionary of very many equal texts", true, || single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &[("vortex.dict", vec![(1, 1 << 40), (2, 3)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], vec![0x3a, 1, b'a'])], 1 << 47, &[])),
+    ("very many rows with a dictionary of very many equal texts", true, || single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &[("vortex.dict", vec![(1, 1 << 38), (2, 3)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], vec![0x3a, 1, b'a'])], 1 << 39, &[])),
     ("an empty dictionary, and only nulls", true, || single(&[("vortex.dict", vec![(1, 0), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x08, 0]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
     ("a code that isn't in its dictionary", false, || single(&[("vortex.dict", vec![(1, 5), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
 ];

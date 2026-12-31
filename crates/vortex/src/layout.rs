@@ -11,7 +11,7 @@ use crate::{
     types::{DType, Kind, Number, Path, Step},
     values::{Room, Values},
 };
-use extension::{Error, Memory, broken, fail, require};
+use extension::{Error, MOST_PLACES, Memory, broken, fail, require};
 use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc, sync::Arc};
 
 pub struct Layout {
@@ -59,8 +59,8 @@ pub enum ZoneColumn {
     Other,
 }
 
-/// The most rows of a file. No number of rows gets anywhere near 64 bits then.
-pub const MOST_ROWS: usize = 1 << 48;
+/// The most rows of a file. The engine can't number more of them, and no number of rows gets anywhere near 64 bits then.
+pub const MOST_ROWS: usize = MOST_PLACES - 1;
 
 impl Layout {
     /// `names` are those of all layouts in the file.
@@ -363,7 +363,7 @@ impl Zones {
 
 /// The segments that were read, and what was opened of them.
 pub struct Segments<'a> {
-    pub fetched: &'a Fetched,
+    pub fetched: &'a Fetched<'a>,
     /// Of all encodings.
     pub names: &'a [String],
     pub memory: &'a dyn Memory,
@@ -377,7 +377,7 @@ struct Opened<'a> {
 }
 
 impl<'a> Segments<'a> {
-    pub fn new(fetched: &'a Fetched, names: &'a [String], memory: &'a dyn Memory) -> Self {
+    pub fn new(fetched: &'a Fetched<'a>, names: &'a [String], memory: &'a dyn Memory) -> Self {
         Segments { fetched, names, memory, opened: RefCell::default() }
     }
 

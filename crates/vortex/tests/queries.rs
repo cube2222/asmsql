@@ -1,0 +1,153 @@
+//! Queries of the engine over Vortex files, which have to return the same as over Parquet files with the same rows.
+
+#[allow(dead_code)]
+mod common;
+
+use common::{file, files, folder};
+use runtime::{Engine, Options};
+use std::{fs, path::PathBuf};
+use vortex::VortexFormat;
+
+fn engine(threads: usize) -> Engine {
+    Engine::new(Options { threads, ..Options::default() }).with_format(VortexFormat)
+}
+
+/// The rows, or what's wrong. Names of files don't matter, because each format has others.
+fn result_of(engine: &Engine, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    let result = engine.query(sql).map_err(|error| error.to_string().replace(".vortex", "").replace(".parquet", ""))?;
+    Ok(result.rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect()).collect())
+}
+
+/// Runs a query over both, each with its table in place of `t`. Returns whether it has a result, because an error should be the same as well.
+#[track_caller]
+fn compare_two(engine: &Engine, (sql, table): (&str, &str), (other_sql, other_table): (&str, &str)) -> bool {
+    let [found, expected] = [(sql, table), (other_sql, other_table)].map(|(sql, table)| result_of(engine, &sql.replace("FROM t", &format!("FROM {table}")).replace("JOIN t", &format!("JOIN {table}"))));
+    if found != expected {
+        let row = found.iter().flatten().zip(expected.iter().flatten()).position(|(found, expected)| found != expected);
+        let short = |result: &Result<Vec<Vec<Option<String>>>, String>| match (result, row) {
+            (Ok(rows), Some(row)) => format!("{:.300}", format!("{:?} in row {row}", rows[row])),
+            (Ok(rows), None) => format!("{} rows", rows.len()),
+            (Err(error), _) => error.clone(),
+        };
+        panic!("{sql}, over {table}:\n{}\ninstead of\n{}", short(&found), short(&expected));
+    }
+    found.is_ok()
+}
+
+#[track_caller]
+fn compare(engine: &Engine, sql: &str, vortex: &str, parquet: &str) -> bool {
+    compare_two(engine, (sql, vortex), (sql, parquet))
+}
+
+/// The path of one of our files, as a table.
+fn path(name: &str) -> String {
+    format!("'{}/{name}'", folder().display())
+}
+
+/// Every column of all files, alone and with others.
+#[test]
+fn all_columns() {
+    let engine = engine(2);
+    let mut worked = 0;
+    for name in files() {
+        let (vortex, parquet) = (path(&format!("{name}.vortex")), path(&format!("{}.parquet", name.split('.').next().unwrap())));
+        // Parquet doesn't say what bytes are, so they are texts there. And it doesn't have some types at all.
+        let columns: Vec<(String, String)> = result_of(&engine, &format!("DESCRIBE SELECT * FROM {vortex}")).unwrap().into_iter().map(|row| (row[0].clone().unwrap(), row[1].clone().unwrap())).collect();
+        let columns: Vec<&(String, String)> = columns.iter().filter(|(name, _)| !["float16", "nothing"].contains(&&name[..])).collect();
+        let of = |column: &str, ty: &str, format: &str| if ty == "BLOB" && format == "parquet" { format!("encode(\"{column}\")") } else { format!("\"{column}\"") };
+        let compare_with = |sql: &dyn Fn(&str) -> String| compare_two(&engine, (&sql("vortex"), &vortex), (&sql("parquet"), &parquet)) as usize;
+        for (column, ty) in &columns {
+            let x = |format: &str| of(column, ty, format);
+            let queries: [&dyn Fn(&str) -> String; 7] = [
+                &|format| format!("SELECT {} FROM t", x(format)),
+                &|format| format!("SELECT count(*), count({0}), count(DISTINCT {0}::VARCHAR), max({0}::VARCHAR) FROM t", x(format)),
+                &|format| format!("SELECT min({0}), max({0}) FROM t", x(format)),
+                &|format| format!("SELECT {} AS x, count(*) FROM t GROUP BY x ORDER BY x", x(format)),
+                &|format| format!("SELECT {0} FROM t WHERE {0} IS NOT NULL LIMIT 5 OFFSET 3", x(format)),
+                &|format| format!("SELECT {0} FROM t WHERE {0}::VARCHAR LIKE '%1%'", x(format)),
+                &|format| format!("SELECT {0} FROM t ORDER BY {0} DESC LIMIT 20", x(format)),
+            ];
+            worked += queries.iter().map(|sql| compare_with(sql)).sum::<usize>();
+        }
+        let all = |format: &str| columns.iter().map(|(column, ty)| of(column, ty, format)).collect::<Vec<_>>().join(", ");
+        worked += compare_with(&|format| format!("SELECT {} FROM t", all(format)));
+    }
+    assert!(worked > 1000, "only {worked} queries have no error");
+}
+
+/// What the engine adds to every format, over several files.
+#[test]
+fn several_files() {
+    let to = std::env::temp_dir().join(format!("vortex-queries-{}", std::process::id()));
+    for (number, name) in ["many_rows", "many_rows", "many_rows"].into_iter().enumerate() {
+        let folder = to.join(format!("part={}", number / 2));
+        fs::create_dir_all(&folder).unwrap();
+        for ending in ["vortex", "parquet"] {
+            fs::copy(PathBuf::from(common::folder()).join(format!("{name}.{ending}")), folder.join(format!("{number}.{ending}"))).unwrap();
+        }
+    }
+    let [vortex, parquet] = ["vortex", "parquet"].map(|ending| format!("'{}/*/*.{ending}'", to.display()));
+    for threads in [1, 4] {
+        let engine = engine(threads);
+        for sql in [
+            "SELECT count(*) FROM t",
+            "SELECT part, count(*) FROM t GROUP BY part ORDER BY part",
+            "SELECT count(*) FROM t WHERE part = 1",
+            "SELECT split_part(split_part(filename, '/', -1), '.', 1) AS file, count(*) FROM t WHERE part < 1 GROUP BY file ORDER BY file",
+            "SELECT count(*) FROM (SELECT * FROM t LIMIT 5000)",
+            "SELECT count(*) FROM (SELECT DISTINCT random() FROM t)",
+            "SELECT DISTINCT * FROM t ORDER BY ALL LIMIT 1000",
+            "SELECT x.id, y.price FROM t AS x LEFT JOIN t AS y ON x.id = y.id + 1 AND x.filename = y.filename WHERE x.id < 50 ORDER BY ALL",
+            "SELECT text, count(*), sum(price) FROM t WHERE zone % 3 = 1 GROUP BY text ORDER BY text LIMIT 100",
+            "SELECT filename LIKE '%/0.%' AS first, id FROM t WHERE id % 1000 = 7 ORDER BY id DESC, first LIMIT 30",
+        ] {
+            assert!(compare(&engine, sql, &vortex, &parquet), "{sql} has to work");
+        }
+    }
+    fs::remove_dir_all(to).unwrap();
+}
+
+/// Files whose columns are in another order, or that don't have all of them.
+#[test]
+fn other_columns() {
+    let engine = engine(2);
+    // These are by different versions of the writer.
+    let (old, new) = (path("small_numbers.0_36.vortex"), path("small_numbers.0_54.vortex"));
+    let parquet = path("small_numbers.parquet");
+    let columns: Vec<String> = result_of(&engine, &format!("DESCRIBE SELECT * FROM {parquet}")).unwrap().into_iter().map(|row| format!("\"{}\"", row[0].clone().unwrap())).collect();
+    for (first, second) in [(&old, &new), (&new, &old)] {
+        for column in &columns {
+            compare(&engine, &format!("SELECT {column} AS x, count(*) FROM t GROUP BY x ORDER BY x"), &format!("read_vortex([{first}, {second}])"), &format!("read_parquet([{parquet}, {parquet}])"));
+        }
+    }
+    let [vortex, parquet] = [("vortex", "read_vortex"), ("parquet", "read_parquet")].map(|(ending, function)| (path(&format!("texts.{ending}")), path(&format!("numbers.{ending}")), function));
+    let [by_name_vortex, by_name_parquet] = [&vortex, &parquet].map(|(texts, numbers, function)| format!("{function}([{texts}, {numbers}], union_by_name = true)"));
+    assert!(compare(&engine, "SELECT count(*) FROM t", &by_name_vortex, &by_name_parquet));
+    let of = |table: &str| result_of(&engine, &format!("DESCRIBE SELECT * FROM {table}")).unwrap().into_iter().map(|row| row[0].clone().unwrap()).collect::<Vec<_>>();
+    let columns = [of(&vortex.0), of(&vortex.1)];
+    // If a type isn't the same in both, that's an error for now. And bytes are a text in Parquet.
+    let is_in_both = |column: &String| columns.iter().all(|columns| columns.contains(column));
+    let only_in_first = columns[0].iter().find(|column| !is_in_both(column)).unwrap();
+    let columns: Vec<&String> = columns.iter().flatten().filter(|column| !is_in_both(column) && *column != "bytes").collect();
+    assert!(columns.len() > 10);
+    for column in columns {
+        assert!(compare(&engine, &format!("SELECT count(*), count(\"{column}\"), min(\"{column}\"::VARCHAR) FROM t"), &by_name_vortex, &by_name_parquet), "{column} has to work");
+    }
+    // Without the option, it's an error that says which file is different, but only for columns that a query needs.
+    let of_both = format!("read_vortex([{}, {}])", vortex.0, vortex.1);
+    for (column, what) in [(&only_in_first[..], "isn't there in"), ("few", "is BIGINT in")] {
+        let error = result_of(&engine, &format!("SELECT \"{column}\" FROM {of_both}")).unwrap_err();
+        assert!([column, "which isn't the same in all files: it's VARCHAR in", what].iter().all(|part| error.contains(part)), "{error}");
+    }
+    assert!(result_of(&engine, &format!("SELECT count(*) FROM {of_both}")).is_ok());
+}
+
+/// The name of the function says what it is then.
+#[test]
+fn a_file_without_its_ending() {
+    let to = std::env::temp_dir().join(format!("vortex-without-ending-{}", std::process::id()));
+    fs::write(&to, file("numbers")).unwrap();
+    let engine = engine(1);
+    assert_eq!(result_of(&engine, &format!("SELECT count(*) FROM read_vortex('{}')", to.display())), result_of(&engine, &format!("SELECT count(*) FROM {}", path("numbers.vortex"))));
+    fs::remove_file(to).unwrap();
+}

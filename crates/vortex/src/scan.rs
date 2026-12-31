@@ -26,7 +26,7 @@ use std::{
 /// What all threads share that read a file.
 pub struct Scan<'a> {
     file: &'a VortexFile,
-    pub(crate) fetched: &'a Fetched,
+    pub(crate) fetched: &'a Fetched<'a>,
     pub(crate) memory: &'a dyn Memory,
     /// What was opened of each column.
     pieces: Once<Piece>,
@@ -47,7 +47,7 @@ type Place = (usize, usize);
 pub const PART: usize = 65_536;
 
 impl<'a> Scan<'a> {
-    pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched, memory: &'a dyn Memory) -> Self {
+    pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched<'a>, memory: &'a dyn Memory) -> Self {
         Scan { file, fetched, memory, pieces: Once::default(), entries: Once::default(), conditions: Conditions::default(), room: Mutex::default() }
     }
 

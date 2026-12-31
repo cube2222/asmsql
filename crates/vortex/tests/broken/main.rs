@@ -8,6 +8,8 @@
 //! - [`random_changes`] changes random bytes, also those of the values, and cuts files off.
 //! - [`handmade`] has files that say something that no official writer would.
 //!
+//! The last ones, and some of the random ones, are also read by queries.
+//!
 //! `BROKEN_FILE` only uses the files with this in their name, `BROKEN_SEED` and `BROKEN_FILES` are for the random ones, and with `BROKEN_ALL`, it's not only a part of all changes.
 
 #[path = "../common/mod.rs"]
@@ -27,6 +29,7 @@ use extension::{Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, E
 use guard::{Side, TOO_MUCH_MEMORY};
 use handmade::HANDMADE;
 use model::Model;
+use runtime::{Engine, Options};
 use std::{
     collections::BTreeMap,
     env::var,
@@ -39,7 +42,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
-use vortex::{Conditions, VortexFile};
+use vortex::{Conditions, VortexFile, VortexFormat};
 
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
@@ -151,16 +154,16 @@ fn child() {
             let step = parts[4].parse().unwrap();
             for number in (start..end).step_by(step) {
                 let (wanted, to) = changes[number];
-                check(number, &format!("{}, number {wanted} is {to}", parts[1]), changed(&model, changes[number]));
+                check(number, &format!("{}, number {wanted} is {to}", parts[1]), changed(&model, changes[number]), false);
             }
         }
         "random" => (start..end).for_each(|seed| {
             let (name, bytes) = random_file(seed as u64);
-            check(seed, &name, bytes);
+            check(seed, &name, bytes, seed % 10 == 0);
         }),
         "handmade" => {
             let (name, is_fine, make) = HANDMADE[start];
-            let outcomes = check(start, name, make());
+            let outcomes = check(start, name, make(), true);
             let fails = outcomes.iter().any(|outcome| outcome.is_err());
             if fails == is_fine {
                 println!("{MARK}problem {}", if is_fine { "it's a valid file" } else { "it should be an error" });
@@ -174,8 +177,8 @@ fn child() {
 
 type Outcome = Result<u64, String>;
 
-/// Reads a file twice, and says what's wrong with that.
-fn check(number: usize, name: &str, bytes: Vec<u8>) -> Vec<Outcome> {
+/// Reads a file twice, maybe also with queries, and says what's wrong with that.
+fn check(number: usize, name: &str, bytes: Vec<u8>, with_queries: bool) -> Vec<Outcome> {
     println!("{MARK}start {number} {name}");
     let runs = [(Side::After, 0xc9), (Side::Before, 0x9c)].map(|(side, pattern)| {
         let bytes = bytes.clone();
@@ -183,7 +186,10 @@ fn check(number: usize, name: &str, bytes: Vec<u8>) -> Vec<Outcome> {
         // Those that are caught only go into the error, and others are found here.
         set_hook(Box::new(|_| {}));
         guard::protect(side, pattern);
-        let run = catch_unwind(AssertUnwindSafe(|| read_all(bytes)));
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            let of_queries = if with_queries { run_queries(&bytes) } else { vec![] };
+            read_all(bytes).into_iter().chain(of_queries).collect::<Vec<_>>()
+        }));
         guard::stop_protecting();
         _ = take_hook();
         unsafe { libc::alarm(0) };
@@ -250,6 +256,23 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
         assert_eq!(memory.used.load(Relaxed), 0, "all of it is given back");
     }
     outcomes
+}
+
+/// What the engine says about a file.
+fn run_queries(bytes: &[u8]) -> Vec<Outcome> {
+    let path = std::env::temp_dir().join(format!("broken-{}.vortex", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    // With a single thread, the results don't depend on time.
+    let engine = Engine::new(Options { threads: 1, query_memory: MEMORY, ..Options::default() }).with_format(VortexFormat);
+    // A small file can have any number of rows.
+    let outcomes = ["SELECT * FROM t LIMIT 5000", "SELECT count(*) FROM (SELECT DISTINCT * FROM (SELECT * FROM t LIMIT 5000))"].map(|sql| {
+        let result = engine.query(&sql.replace("FROM t", &format!("FROM '{}'", path.display()))).map_err(|error| error.to_string().replace(&path.display().to_string(), "x.vortex"))?;
+        let mut hash = DefaultHasher::new();
+        result.rows.iter().for_each(|row| row.for_each(|value| value.map(|value| value.to_string()).hash(&mut hash)));
+        Ok(hash.finish())
+    });
+    std::fs::remove_file(path).unwrap();
+    outcomes.into()
 }
 
 /// Which rows are left with some conditions. What decides about that comes from the file, so it can be anything, but it has to be the same each time.

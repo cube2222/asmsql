@@ -61,6 +61,10 @@ async fn rows(snapshot: &Arc<Snapshot>, plan: &Arc<Plan>) -> Result<Vec<(i64, Ve
     while let Some(part) = scan.next().await? {
         reader.start(part);
         while reader.next()? > 0 {
+            for column in 0..plan.columns.len() {
+                // The engine would read from there otherwise.
+                assert_eq!(reader.column(column).valid.is_null(), !plan.shape.fields[plan.columns[column].place].nullable);
+            }
             let mut places = vec![];
             reader.places(None, &mut places);
             for (row, place) in places.into_iter().enumerate() {

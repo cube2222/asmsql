@@ -5,6 +5,7 @@
 use super::{Kind, Shape, UUID_ROOM, generate::generate};
 use crate::{Rows, rows::SLACK};
 use extension::{BATCH, Bytes, ColumnBatch, SharedKernels, TEXT_SLACK};
+use std::ptr::null;
 
 type Function = unsafe extern "C" fn(row: *const u8, last: *const u8, count: usize, columns: *const [*mut u8; 2], notes: *mut u64, results: *mut Results) -> usize;
 
@@ -109,6 +110,16 @@ impl Reader {
         Found::Batch
     }
 
+    /// Forgets the rows, but keeps everything for the next ones.
+    pub fn stop(&mut self) {
+        (self.rows, self.at, self.count) = (None, 0, 0);
+    }
+
+    /// How many bytes it has for itself, without the rows.
+    pub fn memory(&self) -> usize {
+        8 * (self.columns.iter().map(|column| column.values.len() + column.valid.len()).sum::<usize>() + self.notes.len()) + self.long.capacity()
+    }
+
     pub fn shape(&self) -> &Shape {
         &self.shape
     }
@@ -131,7 +142,7 @@ impl Reader {
     /// For generated code. That's valid until the next batch.
     pub fn batch(&self, column: usize) -> ColumnBatch {
         let Column { values, valid } = &self.columns[column];
-        ColumnBatch { values: values.as_ptr().cast(), valid: valid.as_ptr().cast() }
+        ColumnBatch { values: values.as_ptr().cast(), valid: if valid.is_empty() { null() } else { valid.as_ptr().cast() } }
     }
 
     pub fn is_null(&self, column: usize, row: usize) -> bool {

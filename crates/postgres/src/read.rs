@@ -36,6 +36,20 @@ impl PartReader {
         self.first = first;
     }
 
+    /// Forgets the part, so that its memory is free. It can still go on with another one.
+    pub fn stop(&mut self) {
+        self.reader.stop();
+    }
+
+    pub fn plan(&self) -> &Arc<Plan> {
+        &self.plan
+    }
+
+    /// How many bytes it has for itself, without the rows of the part.
+    pub fn memory(&self) -> usize {
+        self.reader.memory() + self.converted.iter().flatten().map(Converted::memory).sum::<usize>()
+    }
+
     /// Makes the next batch of the part, and returns how many rows it has. After the last one, that's 0. Everything about the batch before isn't valid anymore.
     pub fn next(&mut self) -> Result<usize> {
         self.first += self.reader.count() as u64;

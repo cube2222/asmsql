@@ -77,10 +77,11 @@ impl Server {
         tasks.push(runtime.spawn(task));
     }
 
-    /// Waits for everything that still has to be done on the server after a query, such as cancelling. All of it has a limit of its own. If the process ended before that, the server would only notice it later.
+    /// Waits for everything that still has to be done on the server after a query, such as cancelling, and closing connections after that. All of it has a limit of its own. If the process ended before that,
+    /// the server would only notice it later.
     pub async fn finish(&self) {
-        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
-        for task in tasks {
+        // The last one of a snapshot closes its connections, which is one more.
+        while let Some(task) = { self.tasks.lock().unwrap().pop() } {
             _ = task.await;
         }
     }

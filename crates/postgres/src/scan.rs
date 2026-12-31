@@ -150,6 +150,15 @@ impl Snapshot {
     }
 }
 
+/// Nobody needs it anymore, so its transactions end, and the server can clean up old rows again.
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        for Open { connection, .. } in std::mem::take(&mut *self.idle.lock().unwrap()) {
+            self.server.start(&self.runtime, connection.close());
+        }
+    }
+}
+
 /// How a server would run a query, by its own estimate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Expected {
@@ -629,10 +638,20 @@ impl Drop for Scan {
 }
 
 impl Running {
-    /// Returns the connection if it can be used again. If it's just being opened, that isn't worth it.
+    /// Returns the connection if it can be used again.
     async fn stop(self) -> Option<Open> {
-        self.canceller?.cancel().await.ok()?;
-        let Happened::Event(Busy { open: Open { mut connection, _counted }, .. }, _) = self.next.await else { return None };
+        if let Some(canceller) = self.canceller {
+            canceller.cancel().await.ok()?;
+        }
+        let Open { mut connection, _counted } = match self.next.await {
+            Happened::Event(Busy { open, .. }, _) => open,
+            // It was just being opened, and has asked for its first range already.
+            Happened::Opened(_, open) => {
+                let open = open.ok()?;
+                open.connection.canceller().cancel().await.ok()?;
+                open
+            }
+        };
         connection.send(&[Query::new(GO_BACK)]).ok()?;
         while !connection.is_idle() {
             // The first error says that it was stopped, and the next one that a query after that can't run.

@@ -16,8 +16,8 @@ use std::{
 
 const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--spill <folder>] [--sample <rows>] [--no-folders] [--union-by-name] [--time-zone <name>] <statements>
 
-There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, DESCRIBE, EXPLAIN
-and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
+There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, ATTACH, DESCRIBE,
+EXPLAIN and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
 
 Tables are paths of files, such as 'hits.parquet', 'hits_*.parquet', 's3://bucket/hits/*.parquet' or
 'https://example.com/hits.parquet'. For S3, it uses the same settings as AWS's own tools. Besides Parquet, it reads JSON with an array or many objects
@@ -29,6 +29,8 @@ The first of several files says what the columns are. With --union-by-name, all 
 missing ones are null, and types get larger where they differ.
 Files with other options can be read with read_csv, read_json and read_parquet, such as read_csv('x.txt', delim = ';', nullstr =
 'NA', union_by_name = true).
+ATTACH 'postgres://anna@db.example.com/shop' AS shop makes the tables of a PostgreSQL database available, such as
+shop.public.orders. It uses the same settings as psql, so the password can be in ~/.pgpass, where nobody else sees it.
 COPY (SELECT ...) TO 'result.parquet' writes a file. It can also be CSV or JSON, and have options, such as (HEADER false,
 DELIMITER ';', QUOTE '\"', NULL 'NA') for CSV, or (COMPRESSION zstd, ROW_GROUP_SIZE 100000) for Parquet. With
 (PARQUET_VERSION v2), Parquet files are smaller, but not every other program can read them. A file appears once it's
@@ -99,7 +101,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let can_spill = options.spill.to.is_some();
-    let engine = Engine::new(options).with_format(vortex::VortexFormat);
+    let engine = Engine::new(options).with_format(vortex::VortexFormat).with_source(postgres::Postgres);
     let (mut start, mut is_first) = (Instant::now(), true);
     let done = engine.run_all(sql, &Cancel::new(), |result| {
         let total = start.elapsed();

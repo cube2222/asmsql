@@ -231,7 +231,8 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Left out: certificates of version 1 for `verify-ca` and `verify-full`, unless the same one is in `sslrootcert`. Old instructions for `openssl` made those, and `rustls` can't check them. The error says so.
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
    - Done, also in `crates/postgres`: everything about the tables of a statement in one round trip (`catalog.rs`), our types for theirs (`types.rs`), the kernel for rows (`kernels/`), and reading in ranges over several connections with the same snapshot (`scan.rs` and `read.rs`).
-   - Left: `ATTACH`, and fitting it onto `Table` and `Reader`, once these are there.
+   - Done: `ATTACH` (`source.rs`), and tables and views for the engine (`table.rs`). 53 queries return the same as over Parquet files, alone, joined with each other and twice in the same one. At Ctrl-C, the server has stopped after a few milliseconds.
+   - Left out: each statement connects again. With several of them and a server far away, keeping the connection would save two or three round trips for each.
 3. **Conditions and `LIMIT`,** with `EXPLAIN`.
    - Done: SQL out of the hints, and the server's own estimates. For each type, random conditions return at least what ours do.
    - Left: `prepare` in the interface has to call it. Then the random queries run over tables in PostgreSQL as well, and have to return the same as over files.

@@ -1,6 +1,6 @@
 # Reading Vortex files
 
-The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md) before a query can use it. Until then, `crates/vortex` has functions of its own. **Steps 1 to 3 are built:** [the first two](#what-steps-1-and-2-showed), and [kernels for numbers](#what-step-3-showed). What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md). The test programs, with a small reader and the kernels, are in `local/experiments/vortex/`.
+The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md) before a query can use it. Until then, `crates/vortex` has functions of its own. **Steps 1 to 4 are built:** [the first two](#what-steps-1-and-2-showed), [kernels for numbers](#what-step-3-showed), and [conditions](#what-step-4-showed). What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md). The test programs, with a small reader and the kernels, are in `local/experiments/vortex/`.
 
 **Goal:** `FROM 'orders.vortex'` works like a Parquet file, also with many files, folders and S3. It's faster than the library that everybody else uses, and a broken file never makes us use memory that isn't ours.
 
@@ -80,10 +80,10 @@ In this order, and each one only for the rows that are left:
 
 1. **The file:** its bounds.
 2. **Zones:** bounds for each 8,192 rows.
-3. **Pieces:** if a constant is outside of what the bits can hold, the answer is the same for all rows without patches. For `constant` and `sequence`, it's one calculation.
-4. **Dictionaries and runs:** once for each value. With up to 64 entries, looking up the codes takes 0.07 ns for each row.
-5. **Packed numbers:** `=`, `<` and ranges become a bitmap, in 0.04 to 0.34 ns for each row.
-6. **Everything else** gets the values.
+3. **Pieces:** whether any value can match, going by what's there once for many rows: the entries of a dictionary, the values of runs, or how large packed numbers can be. If not, nothing is unpacked.
+4. **Everything else** gets the values, and the engine's filter looks at them.
+
+**Later, if the engine takes a bit for each row** instead of values: conditions on the codes of a dictionary, in 0.02 to 0.06 ns for each row. For other packed numbers, that [isn't worth it](../research/20261230-vortex.md#conditions-on-packed-numbers).
 
 **Up to 5% of the rows,** the other columns read single values, and otherwise whole batches. That's measured while the query runs, as for Parquet.
 
@@ -202,6 +202,16 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **Three attempts to make timestamps faster didn't help,** because we only guessed where the time went: other loops for putting the parts together, and fewer rows at a time. What helped was looking at how a writer stores them: the days are a dictionary over runs, so they're multiplied once for each entry.
 
 **What still goes through the simple decoder:** `f16`, booleans with a byte each, decimals that are stored with 128 bits, dictionaries with nulls among the entries of a block, and more steps over a dictionary or runs if the numbers have less than 64 bits. The official writer had none of these in the files that we measured. Texts, lists and structs with nulls come in the next steps.
+
+## What step 4 showed
+
+**Built:** `VortexFile::needed_rows` says which rows can match some `Conditions`, with the rules of the engine. It reads the zones of all columns with a condition at once, so it can run before anybody asks for rows. `Scan::only` takes the same conditions, and then batches from pieces without a match don't come. The code is in `conditions.rs`, `file.rs` and `scan.rs`.
+
+- **Finding `l_orderkey = 3000000` in 6M rows takes 55 µs,** and nearly all of that is for the zones.
+- **Texts are included,** if a piece has few different ones: up to an eighth of its rows, and at most 65,536.
+- **Comparing packed numbers is left out.** The reasons and numbers are in the [notes](../research/20261230-vortex.md#conditions-on-packed-numbers).
+- **Random conditions of all kinds** are tested over each column of all files, and broken files are read with conditions as well.
+- **For the interface:** `Statistics::known` gives what the engine's rules want for each zone. So zones can also be [pieces](extensions.md#a-table-says-what-it-knows-and-the-engine-does-the-skipping), once they were read.
 
 ## Choices
 

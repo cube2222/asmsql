@@ -4,8 +4,8 @@
 //! ALONE=1 scripts/heavy.sh cargo bench -p vortex --bench conditions -- lineitem.vortex l_partkey=12345 l_orderkey=3000000 "l_shipdate<8100"
 //! ```
 //!
-//! First which rows can match, going by the zones. Then going through the column for these rows, with and without leaving out pieces. The engine's own filter is measured over the same column in
-//! memory, because it always comes after that.
+//! First which rows can match, going by the zones. Then going through the column for these rows, with and without leaving out pieces. After that comes the engine's own filter, which is measured over
+//! the same column in memory. It's negative if the engine knows already that nothing matches.
 
 #[path = "../tests/common/mod.rs"]
 #[allow(dead_code)]
@@ -85,10 +85,11 @@ fn main() {
         let mut values = vec![];
         read(&[0..file.rows()], Conditions::default(), &mut |batch| values.extend(batch));
         let filter = (!values.is_empty()).then(|| {
+            // This reads the same from memory, and hardly has to do anything else.
             let mut engine = Engine::new(Options { threads: 1, ..Options::default() });
-            engine.add("m", MemoryTable::new(vec![("x".into(), MemoryColumn::typed(ty, &values)), ("y".into(), MemoryColumn::int64(&values))]));
-            let sql = format!("SELECT sum(y) FROM m WHERE x::BIGINT {} {}", &text[at..=at], if let extension::Type::Decimal { scale, .. } = ty { format!("{}", all[0].constant / 10i64.pow(scale as u32)) } else { all[0].constant.to_string() });
-            best(|| _ = black_box(engine.query(&sql).unwrap()))
+            engine.add("m", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&values)), ("y".into(), MemoryColumn::int64(&values))]));
+            let time = |sql: &str| best(|| _ = black_box(engine.query(sql).unwrap()));
+            time(&format!("SELECT sum(y) FROM m WHERE x {} {}", &text[at..=at], all[0].constant)) - time("SELECT bit_xor(x) FROM m")
         });
         println!("{text:28} {zones:10.0} {:12} {without:12.0} {with:12.0} {:>12} {everything:12.0}", needed.iter().map(|rows| rows.len()).sum::<usize>(), filter.map_or("-".into(), |time| format!("{time:.0}")));
     }

@@ -2,7 +2,7 @@
 //!
 //! These are only hints: the engine looks at each row again that comes out. So a row that can't match may still come, but no row that matches may be missing, unless the file says something wrong.
 
-use extension::{Condition, KeyCondition, Statistics, TextCondition, TextKeyCondition};
+use extension::{Comparison, Condition, KeyCondition, Statistics, TextCondition, TextKeyCondition};
 use std::ops::Range;
 
 /// All of these have to be true. The numbers of their columns are those of the file.
@@ -32,6 +32,45 @@ impl Conditions<'_> {
             && self.texts.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_text(rows, condition))
             && self.text_keys.iter().filter(|condition| condition.column == column).all(|condition| known.can_hold_text_key(rows, condition))
     }
+}
+
+impl Conditions<'_> {
+    /// Whether any of these numbers matches all conditions about a column.
+    pub fn any_matches(&self, column: usize, mut numbers: impl Iterator<Item = i64>) -> bool {
+        // There can be tens of thousands, so each condition has a loop over a few of them at a time.
+        let mut some = Vec::with_capacity(AT_ONCE);
+        loop {
+            some.clear();
+            some.extend(numbers.by_ref().take(AT_ONCE));
+            if some.is_empty() {
+                return false;
+            }
+            let mut matches = [true; AT_ONCE];
+            for Condition { op, constant, .. } in self.numbers.iter().filter(|condition| condition.column == column) {
+                let constant = *constant;
+                match op {
+                    Comparison::Eq => keep(&mut matches, &some, |number| number == constant),
+                    Comparison::Ne => keep(&mut matches, &some, |number| number != constant),
+                    Comparison::Lt => keep(&mut matches, &some, |number| number < constant),
+                    Comparison::Le => keep(&mut matches, &some, |number| number <= constant),
+                    Comparison::Gt => keep(&mut matches, &some, |number| number > constant),
+                    Comparison::Ge => keep(&mut matches, &some, |number| number >= constant),
+                }
+            }
+            for condition in self.keys.iter().filter(|condition| condition.column == column) {
+                keep(&mut matches, &some, |number| condition.can_hold(number, number));
+            }
+            if matches[..some.len()].contains(&true) {
+                return true;
+            }
+        }
+    }
+}
+
+const AT_ONCE: usize = 1024;
+
+fn keep(matches: &mut [bool], numbers: &[i64], holds: impl Fn(i64) -> bool) {
+    matches.iter_mut().zip(numbers).for_each(|(matches, number)| *matches &= holds(*number));
 }
 
 /// The rows of all zones that are needed, given how many rows each of them has, apart from the last one, and how many there are.

@@ -88,9 +88,13 @@ impl<'a> Scan<'a> {
     /// Whether any number of a piece can match.
     pub(crate) fn can_match_number(&self, number: usize, column: &Column) -> bool {
         let ty = self.file.type_of(number);
-        // Floats are compared by their order.
-        let known = |value: i64| Some(if ty.is_float() { float_order(value, ty.stored()) } else { value });
-        column.can_match(&|least, most| self.conditions.can_match(number, 1, &Statistics { min: known(least), max: known(most), nulls: Some(0), ..Statistics::default() }))
+        let between = |least: i64, most: i64| self.conditions.can_match(number, 1, &Statistics { min: Some(least), max: Some(most), nulls: Some(0), ..Statistics::default() });
+        if !ty.is_float() {
+            return column.can_match(&between, &|values| self.conditions.any_matches(number, values.iter().copied()));
+        }
+        // These are compared by their order.
+        let order = |value: i64| float_order(value, ty.stored());
+        column.can_match(&|least, most| between(order(least), order(most)), &|values| self.conditions.any_matches(number, values.iter().map(|value| order(*value))))
     }
 
     pub(crate) fn can_match_text(&self, number: usize, texts: &Values) -> bool {

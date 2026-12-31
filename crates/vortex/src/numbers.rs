@@ -654,12 +654,11 @@ fn full(number: Number) -> [i128; 2] {
 // ---- To rows ----
 
 impl Column {
-    /// Whether any of the numbers can match, given whether one between two others can. That only looks at what's there once for many rows.
-    pub fn can_match(&self, can_match: &dyn Fn(i64, i64) -> bool) -> bool {
+    /// Whether any of the numbers can match, given whether any one between two others can, and whether any of some can. That only looks at what's there once for many rows.
+    pub fn can_match(&self, can_match: &dyn Fn(i64, i64) -> bool, any: &dyn Fn(&[i64]) -> bool) -> bool {
         if let Bits::All(false) = self.valid {
             return false;
         }
-        let any = |values: &[i64]| values.iter().any(|value| can_match(*value, *value));
         let can_match_mostly = match &self.numbers {
             Numbers::Same(value) => can_match(*value, *value),
             Numbers::Sequence(first, step) => {
@@ -669,7 +668,7 @@ impl Column {
             // With short ones, it's better to look at the rows right away.
             Numbers::Runs { values, .. } => values.len() * 8 > self.len || any(values),
             Numbers::Codes { values, .. } => any(&values.values),
-            Numbers::Pieces { pieces, .. } => pieces.iter().any(|piece| piece.can_match(can_match)),
+            Numbers::Pieces { pieces, .. } => pieces.iter().any(|piece| piece.can_match(can_match, any)),
             _ => match &self.known {
                 Known::Nothing => true,
                 Known::Between([least, most]) => can_match(*least, *most),

@@ -188,6 +188,9 @@ pub struct Piece {
     pub can_match: bool,
 }
 
+/// The official writer starts another dictionary after 65,535 entries.
+const MOST_TEXTS: usize = 1 << 16;
+
 /// Some rows of a column with texts, of which there are only a few different ones.
 pub struct FewTexts {
     pub rows: usize,
@@ -255,8 +258,8 @@ impl Layout {
     /// The rows around a certain one that only have a few different texts, and the first of these rows. `None` if that's not how they're stored.
     pub fn few_texts(&self, row: usize, before: usize, ty: &DType, path: &[Step], column: usize, scan: &Scan) -> Option<(usize, Arc<FewTexts>)> {
         let rows = self.rows;
-        // It's not worth it for more than these, because the texts are compared one after the other.
-        let is_worth_it = |texts: usize| texts <= rows / 8 + 1;
+        // The texts are compared one after the other. A file can also say that it has any number of them.
+        let is_worth_it = |texts: usize| texts <= (rows / 8 + 1).min(MOST_TEXTS);
         match &self.kind {
             LayoutKind::Flat { segment, tree } => {
                 let few = scan.few_texts(column, self, |room| {

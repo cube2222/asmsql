@@ -392,7 +392,7 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
 impl Origin<'_, '_> {
     /// The error for a value that's different from those in the sample.
     fn misfit(&self, column: usize, place: usize, value: &[u8]) -> Error {
-        let LineTable { facts, names, .. } = &self.scan.table;
+        let LineTable { facts, names, .. } = &*self.scan.table;
         let ty = facts.columns[column].ty;
         // Otherwise, it would be the time that's written there, which can be hours away from the right one.
         let loses_zone = matches!(ty, Type::Timestamp | Type::TimestampNs) && parse_value(value, ty.in_zone(Zone::utc())).is_some() && has_zone(value);
@@ -464,7 +464,6 @@ mod tests {
     use crate::{
         Engine, LineFormat, Options, Table,
         limit::{QueryMemory, unlimited},
-        file_table::{Contents, FileTable},
         lines::State,
         storage::InMemory,
         reader::ReadWith,
@@ -485,11 +484,12 @@ mod tests {
         for (format, file) in [(LineFormat::Csv { delimiter: None }, csv), (LineFormat::Json, json)] {
             let bytes = [file.as_bytes(), &[0; LINES_SLACK]].concat();
             let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
-            let Table::Files(FileTable { contents: Contents::Lines(table), .. }) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
-            let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(table.schema())).unwrap();
+            let Table::Files(files) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
+            let table: Arc<LineTable> = files.contents();
+            let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(files.schema())).unwrap();
             let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
             let memory = QueryMemory::new(usize::MAX);
-            let of_files = InFiles::new(&pipelines.scan, &table.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
+            let of_files = InFiles::new(&pipelines.scan, &files.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
             let (options, pool, failure) = Default::default();
             let (io, stop) = (Runtime::new().unwrap(), Stop::new(&Cancel::new()));
             let with = ReadWith {
@@ -500,6 +500,7 @@ mod tests {
                 is_alone: true,
                 threads: 1,
                 options: &options,
+                most: options.memory,
                 first: 0,
                 limit: None,
                 failure: &failure,

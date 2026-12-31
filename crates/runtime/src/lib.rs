@@ -117,7 +117,7 @@ use opening::Opening;
 use parquet::ParquetFormat;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
-use reader::{Failure, Helping, Own, ReadWith, Reading, note_given};
+use reader::{Failure, Helping, Own, ReadWith, Reading, fitting, note_given};
 use record::Record;
 use s3::S3;
 use web::files::Web;
@@ -654,8 +654,8 @@ impl Engine {
     fn filtering(&self, table: &Table) -> Filtering {
         // Finding and converting fields is so expensive that everything else hardly matters.
         let is_text = match table {
-            Table::Files(table) => table.contents.is_text(),
-            Table::Growing(table) => table.first().contents.is_text(),
+            Table::Files(table) => table.is_text(),
+            Table::Growing(table) => table.first().is_text(),
             _ => false,
         };
         let is_expensive = is_text && self.options.filtering == Filtering::Adaptive;
@@ -761,14 +761,6 @@ impl Engine {
         let (mut most, given) = (0, AtomicUsize::new(0));
         // The reader can have threads of its own that make more parts.
         let mut for_feeders = None;
-        // With many columns, all threads together can need more than a small limit allows. Half of it is for the rest of the query.
-        let fitting = |threads: usize, each: usize| {
-            let fitting = threads.min((memory.left() / 2 / each.max(1)).max(1));
-            if fitting < threads {
-                stop.note(|| format!("only {fitting} of {threads} threads read, because each one needs about {} MB", each.div_ceil(1 << 20)));
-            }
-            fitting
-        };
         match table {
             Table::Memory(table) => {
                 let mut add = |(number, rows)| sender.send(Ok(Morsel::Memory(number, rows))).expect("the queue is open");
@@ -787,6 +779,7 @@ impl Engine {
                     is_alone: true,
                     threads,
                     options: &self.options,
+                    most: self.options.memory - files.in_memory.min(self.options.memory / 2),
                     first: 0,
                     limit: None,
                     failure: &failure,
@@ -796,7 +789,7 @@ impl Engine {
                     stop,
                 };
                 let Reading { parts, reader: own, count, may_share, each, ahead: [first, all], in_order, .. } = files.start(with);
-                most = if in_order { 1 } else { fitting(threads, each) };
+                most = if in_order { 1 } else { fitting(threads, each, memory, stop) };
                 let feeders = own.feeders();
                 threads = if may_share { most.min(count.max(1)) } else { most };
                 let budget = Budget::new(first, all);

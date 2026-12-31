@@ -54,7 +54,7 @@ trait Opener {
 
 ### A table says what it knows, and the engine does the skipping
 
-**What a format has to do** is two traits with three functions. (Draft of 2026-12-31. `Reader`, `Reading` and `Part` are in `runtime/src/reader.rs`, and Parquet, CSV and JSON use them. `Table` is still `Contents` in `file_table.rs`.)
+**What a format has to do** is two traits with three functions. (`Table` is `Contents` in `runtime/src/formats.rs` so far, and the others are in `runtime/src/reader.rs`. Parquet, CSV and JSON only use these. All of it moves to the crate `extension` once the types of the engine in it are gone.)
 
 ```rust
 trait Table {
@@ -98,10 +98,29 @@ struct Wanted {
 | **`Hints`**, and `Needs` of each column | Conditions, a limit, which columns filters need first, and questions about a column, such as `a[1]`. The engine checks every row again. (Both are there, in `extension/src/wanted.rs`.) |
 | **`Table::pieces` and `statistics`** | Then the engine skips row groups, answers from footers, and reads the best ones first. It gives the reader the pieces that are needed, in the order in which it wants them. That's the only thing that a format can't ignore, but only one that has pieces gets it |
 | **`Table::prepare`** | Reads what `statistics` needs, such as the zones of Vortex. It's asynchronous, and gets the columns with conditions or an order. The engine calls it before it asks for statistics, for all tables of a statement at the same time. What was read stays with the table, so the next call returns at once |
+| **`TableOpener::more`** | A table of later files, for a scan that has started with the first of many. Without it, a statement waits until all files are open |
+| **`Table::sample`** and `is_for_one_thread` | Only for tables without pieces: rows from many places, for estimates, and whether it's so small that one thread is enough |
 | **`Table::types_in`** | Which columns have another type in a file, or aren't there. The engine casts them |
 | **`Worker`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
 
-**The test for it is a tiny format** that only has these three functions, and ignores everything else. Its stream of parts is a plain list. It comes right after `Reader`, to see early whether this is simple enough.
+**The test for it is a tiny format** (`runtime/src/formats/tiny.rs`), which is also the example of how to write one: a line with names, and then rows of 64-bit numbers. It has these three functions, and ignores everything else. Its stream of parts is a plain list, with one for each file. Queries over it return the same as over CSV files: with filters, limits, joins, groups, folders and `filename`. Broken files are clear errors. What it has shown:
+
+- **It takes about 200 lines** with its comments, a third of them for opening files and checking what's in there.
+- **Whoever writes one doesn't have to know about pieces, statistics or hints.** Without pieces, the engine treats a table like CSV: it reads all files that the names don't rule out, and doesn't look up single rows later.
+- **The number of a part is there twice,** in what's fetched and in what the reader remembers. `Part` should have it, once `Fetch` is a part of the interface.
+- **It names 13 types that aren't in the crate `extension` yet,** next to 15 that are, and two constants. That's what's missing before Parquet, CSV and JSON can become crates:
+
+  | | What it takes |
+  |---|---|
+  | `TableFormat`, `TableOpener`, `Contents`, `NewTable`, `Reader`, `Part`, `Own` | They can move as they are, once the others below have |
+  | `Reading` | The same, but it has a `Fetch` for each part |
+  | `Fetch` | Moves together with `Fetched`, the budget for memory, and what says when to stop, from `schedule.rs` |
+  | `Helping` | A trait with two functions: how many threads have nothing to do, and giving them some of a part |
+  | `FromFile` | A trait with what a reader calls: passing on a batch, starting and ending a morsel or a file, and errors that only count if nobody has enough rows before them |
+  | `FileTable` | Only what formats ask it: which files and pieces are needed, and whether they're somewhere else |
+  | `ReadWith` | `Wanted`, and the services for memory, threads and fetching. It still has the scan and all options of the engine |
+
+  And the engine's own `Result`, in places where it only passes on errors of a query. For these, `extension::Error` has `Engine` already.
 
 **How others fit:**
 

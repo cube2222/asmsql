@@ -32,8 +32,8 @@ use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     broken::{broken, catch, fail},
     decompress::{self, Decompressor},
-    file_table::{Contents, FileTable},
-    formats::{NewTable, TableFormat, TableOpener},
+    file_table::FileTable,
+    formats::{Contents, NewTable, Sample, TableFormat, TableOpener},
     from_file::FromFile,
     limit::{QueryMemory, Counted, ReadMemory},
     reader::{Failure, Helping, Own, Part, ReadWith, Reader, Reading},
@@ -55,7 +55,8 @@ use search::count;
 use split::{After, Before, Joined, Piece, STATES, Split, State};
 use futures_util::{StreamExt, stream};
 use std::{
-    collections::{BTreeMap, HashMap},
+    any::Any,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     ops::Range,
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -423,10 +424,6 @@ impl LineFile {
     pub fn name(&self) -> String {
         self.storage.name()
     }
-
-    pub fn storage(&self) -> Arc<dyn Storage> {
-        self.storage.clone()
-    }
 }
 
 pub struct CsvFormat {
@@ -510,14 +507,21 @@ impl TableOpener for LineOpener {
         false
     }
 
-    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Contents>) -> BoxFuture<Result<Contents>> {
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Arc<dyn Contents>>) -> BoxFuture<Result<Arc<dyn Contents>>> {
         let files = files.into_iter().map(LineFile::from).collect();
         Box::pin(async move {
-            Ok(Contents::Lines(match like {
-                Some(Contents::Lines(like)) => like.with_files(files),
-                _ => LineTable::of_files(files, self.format, &self.options, &self.given, self.zone).await?,
-            }))
+            let table = match &like {
+                Some(like) => LineTable::of(&**like).with_files(files),
+                None => LineTable::of_files(files, self.format, &self.options, &self.given, self.zone).await?,
+            };
+            Ok(Arc::new(table) as _)
         })
+    }
+
+    fn more(&self, files: Vec<OpenFile>, first: &dyn Contents, _: &BTreeSet<usize>) -> Result<Arc<dyn Contents>> {
+        let table = LineTable::of(first).with_files(files.into_iter().map(LineFile::from).collect());
+        // If all files say together what the columns are, only some of them have been asked. Then a value that doesn't fit means that it needs the others.
+        Ok(Arc::new(LineTable { is_exact: table.is_exact || self.given.by_name, ..table }))
     }
 }
 
@@ -594,10 +598,14 @@ fn facts_of(files: &[LineFile], columns: Vec<Column>, density: Density, ratio: O
     Facts { most_rows, estimated_rows, columns }
 }
 
-impl LineTable {
-    /// See [`Reading`].
-    pub(crate) fn read<'s>(&self, files: &FileTable, with: ReadWith<'s>) -> Reading<'s> {
-        let ReadWith { scan, wanted, threads, options, first: number, is_alone, stop, .. } = with;
+impl Contents for LineTable {
+    /// What it has in the files.
+    fn schema(&self) -> Schema {
+        Schema { read_as: self.read_as.clone(), ..Schema::new(self.names.iter(), self.facts.clone()) }
+    }
+
+    fn read<'s>(self: Arc<Self>, files: &FileTable, with: ReadWith<'s>) -> Reading<'s> {
+        let ReadWith { scan, wanted, threads, most, first: number, is_alone, stop, .. } = with;
         let (needed, (pieces, in_order)) = (&files.needed_files(scan), self.pieces(scan.enough, threads));
         if is_alone {
             stop.note(|| self.reading(needed));
@@ -605,15 +613,19 @@ impl LineTable {
         let streamed = self.streams(needed, pieces);
         // Those that are decompressed need room for what comes out of them.
         let for_streams = if streamed.is_empty() { 0 } else { pieces.size + 2 * pieces.chunk };
-        let first = |count: usize| self.morsels(needed, pieces, 0).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams);
-        let most = options.memory - self.in_memory().min(options.memory / 2);
+        let first = |count: usize| match is_alone {
+            true => self.morsels(needed, pieces, 0).take(count).map(|(_, fetch)| fetch.bytes()).sum::<usize>().max(count * for_streams),
+            // Others can be larger.
+            false => count * self.usual_bytes(pieces),
+        };
+        let most = most - self.in_memory.min(most / 2);
         let ahead = match () {
             // There's only room for one at a time.
             () if in_order => [first(1); 2],
             // If the lines are longer than in the sample, it goes on after these.
             () if let Some(rows) = scan.enough => [self.usual_size(rows).saturating_add(first(1)), most],
             () if scan.can_end_early => [first(threads), most],
-            () if files.is_remote() => [most; 2],
+            () if files.is_remote() || !is_alone => [most; 2],
             () => [START_MEMORY.max(first(2 * threads)), most],
         };
         let parts = self.morsels(needed, pieces, number).map(|(morsel, fetch)| (morsel.into(), fetch));
@@ -622,6 +634,35 @@ impl LineTable {
         let reader = Scan { streamed, ahead: pieces_ahead, ..Scan::new(self.clone(), needed, pieces, with) };
         let (numbers, count) = self.count_morsels(needed, pieces);
         Reading { parts: stream::iter(parts).boxed(), reader: Box::new(reader), count, may_share: false, numbers, each: self.usual_memory(wanted, pieces), ahead, in_order }
+    }
+
+    /// The places are where lines start.
+    fn places_in_last(&self) -> usize {
+        self.files.last().map_or(0, |file| most_bytes(file, self.ratio.is_some()))
+    }
+
+    fn is_for_one_thread(&self, needed: &[bool]) -> bool {
+        let (pieces, _) = self.pieces(None, 1);
+        self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| pieces.count(file.size)).sum::<usize>() <= 1
+    }
+
+    fn sample(self: Arc<Self>) -> BoxFuture<Result<Option<Sample>>> {
+        Box::pin(async move {
+            let files = sample::lines(&self.files, self.density, &self.format, self.ratio.is_some(), self.are_apart).await?;
+            let storages = files.iter().map(|file| file.storage.clone()).collect();
+            Ok(Some((Arc::new(LineTable { files: files.into(), in_memory: 0, ratio: None, ..(*self).clone() }) as _, storages)))
+        })
+    }
+
+    fn uncertain(&self) -> &[String] {
+        &self.uncertain
+    }
+}
+
+impl LineTable {
+    /// What [`LineOpener`] has made.
+    fn of(contents: &dyn Contents) -> &LineTable {
+        (contents as &dyn Any).downcast_ref().expect("it has made that")
     }
 
     /// With their rows in this order. There has to be at least one. `given` is what a query says about them.
@@ -672,33 +713,6 @@ impl LineTable {
         LineTable { facts: facts_of(&files, self.facts.columns.clone(), self.density, self.ratio, self.shortest), files: files.into(), ..self.clone() }
     }
 
-    /// The same if all of its files say together what the columns are, but only some of them have been asked. Then more values mean that it needs the others.
-    pub(crate) fn of_first_files(self) -> LineTable {
-        LineTable { is_exact: true, ..self }
-    }
-
-    pub(crate) fn names(&self) -> &[String] {
-        &self.names
-    }
-
-    pub(crate) fn first(&self) -> &str {
-        &self.first
-    }
-
-    /// The names of the columns where only other files can say what they are.
-    pub(crate) fn uncertain(&self) -> &[String] {
-        &self.uncertain
-    }
-
-    pub(crate) fn line_files(&self) -> &[LineFile] {
-        &self.files
-    }
-
-    /// The places are where lines start.
-    pub(crate) fn places_in_last(&self) -> usize {
-        self.files.last().map_or(0, |file| most_bytes(file, self.ratio.is_some()))
-    }
-
     /// How many numbers the morsels of a scan have, and how many of these are read from the files. As everywhere here, `needed` says for each file whether a scan can need any of it.
     pub(crate) fn count_morsels(&self, needed: &[bool], pieces: Pieces) -> (usize, usize) {
         let counts = self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| pieces.count(file.size));
@@ -708,22 +722,6 @@ impl LineTable {
     /// How much room one of these pieces takes in memory at most.
     pub(crate) fn usual_bytes(&self, pieces: Pieces) -> usize {
         pieces.size.max(if self.ratio.is_some() { pieces.whole } else { 0 }) + LINES_SLACK + if self.ratio.is_some() { pieces.size + 2 * pieces.chunk } else { 0 }
-    }
-
-    /// How much memory the table takes while nothing is read from it.
-    pub(crate) fn in_memory(&self) -> usize {
-        self.in_memory
-    }
-
-    /// What it has in the files.
-    pub(crate) fn schema(&self) -> Schema {
-        Schema { read_as: self.read_as.clone(), ..Schema::new(self.names.iter(), self.facts.clone()) }
-    }
-
-    /// A small table with some lines from many places of this one.
-    pub(crate) async fn sample(&self) -> Result<LineTable> {
-        let files = sample::lines(&self.files, self.density, &self.format, self.ratio.is_some(), self.are_apart).await?;
-        Ok(LineTable { files: files.into(), in_memory: 0, ratio: None, ..self.clone() })
     }
 
     /// About how much of the files a query needs, given how many rows are enough.
@@ -753,12 +751,6 @@ impl LineTable {
         // They're copied, with some marks for each block.
         let for_objects = if self.are_apart { 2 * pieces.size } else { 0 };
         wanted.columns.len() * batch::FIXED + pieces.size + for_decompressing + for_objects
-    }
-
-    /// Whether a scan only needs a single piece.
-    pub(crate) fn has_one_piece(&self, needed: &[bool]) -> bool {
-        let (pieces, _) = self.pieces(None, 1);
-        self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| pieces.count(file.size)).sum::<usize>() <= 1
     }
 
     /// The files that need a thread of their own for decompressing them.
@@ -797,7 +789,7 @@ impl LineTable {
 
 /// What all threads need for a query.
 pub struct Scan<'a> {
-    table: LineTable,
+    table: Arc<LineTable>,
     pieces: Pieces,
     plan: batch::ScanPlan,
     files: Vec<FileScan<'a>>,
@@ -835,7 +827,7 @@ struct FileScan<'a> {
 
 impl From<Morsel> for Part {
     fn from(morsel: Morsel) -> Self {
-        Part { file: morsel.file, pieces: 0..0, own: Box::new(morsel), data: None }
+        Part::new(morsel.file, morsel)
     }
 }
 
@@ -855,7 +847,7 @@ impl Reader for Scan<'_> {
 }
 
 impl<'a> Scan<'a> {
-    pub fn new(table: LineTable, needed: &[bool], pieces: Pieces, ReadWith { wanted, first, limit, failure, memory, pool, io, stop, .. }: ReadWith<'a>) -> Self {
+    pub fn new(table: Arc<LineTable>, needed: &[bool], pieces: Pieces, ReadWith { wanted, first, limit, failure, memory, pool, io, stop, .. }: ReadWith<'a>) -> Self {
         let first = first_morsels(&table.files, needed, pieces, first).into_iter();
         let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), memory), first, starts: Mutex::default(), finders: OnceLock::new() };
         let files = table.files.iter().zip(first).map(file).collect();

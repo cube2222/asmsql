@@ -1,15 +1,29 @@
 //! What the engine needs to know about file formats, and which ones there are.
 
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tiny;
+
 use crate::{
-    Engine, Options, Result, decompress,
-    file_table::Contents,
+    Engine, Error, Options, Result, decompress,
+    converted::Other,
+    file_columns::MOST_PLACES,
+    file_table::FileTable,
     lines::{CsvFormat, JsonFormat},
     parquet::ParquetFormat,
-    storage::BoxFuture,
+    reader::{ReadWith, Reading},
+    skipping::Pieces,
+    storage::{BoxFuture, Storage},
 };
-use compiler::{FileSource, Zone};
+use compiler::{FileSource, Schema, Zone};
 use extension::{FileFormat, GivenOption, OpenFile, Opener};
-use std::sync::Arc;
+use std::{
+    any::Any,
+    collections::BTreeSet,
+    future::ready,
+    sync::Arc,
+};
 
 /// All file formats that a query can use. The first one that recognizes a file gets it.
 pub fn all(options: &Options) -> Vec<Arc<dyn TableFormat>> {
@@ -50,8 +64,61 @@ pub trait TableOpener: Opener {
     fn knows_columns(&self) -> bool;
 
     /// Of files with their rows in this order. There's at least one. `like` is what this format has made of some of them, and says what the columns are, if that matters.
-    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Contents>) -> BoxFuture<Result<Contents>>;
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Arc<dyn Contents>>) -> BoxFuture<Result<Arc<dyn Contents>>>;
+
+    /// A table of some more files, of which a scan only needs these columns. It has started already, with the columns of the first files. Without this, a statement always waits until all files are open.
+    fn more(&self, _files: Vec<OpenFile>, _first: &dyn Contents, _reads: &BTreeSet<usize>) -> Result<Arc<dyn Contents>> {
+        Err(Error::NeedsAllFiles)
+    }
 }
+
+/// What a format has made of one or more files. Columns that come from their names aren't a part of it.
+///
+/// Only the first two functions are needed. The others save work, or allow more.
+pub trait Contents: Any + Send + Sync {
+    /// The names and types of its columns, and what's known about them.
+    fn schema(&self) -> Schema;
+
+    /// Starts to read the files. The engine knows more about them, such as which ones a scan needs, going by their names.
+    fn read<'s>(self: Arc<Self>, files: &FileTable, with: ReadWith<'s>) -> Reading<'s>;
+
+    /// Its pieces, such as row groups. Then the engine finds out which ones a scan needs, answers questions without reading anything, and can read single rows again.
+    fn pieces(&self) -> Option<&dyn Pieces> {
+        None
+    }
+
+    /// Which of these columns have another type in a file, or aren't there. The engine casts them, and the reader is asked for the type of the file.
+    fn other_types(&self, _file: usize, _columns: &mut dyn Iterator<Item = usize>) -> Vec<Other> {
+        vec![]
+    }
+
+    /// Whether it can read decimals of 38 digits as numbers of 128 bits.
+    fn has_large_decimals(&self) -> bool {
+        false
+    }
+
+    /// How many [places](extension::ReadBatch::places) for rows the last file has at most.
+    fn places_in_last(&self) -> usize {
+        MOST_PLACES
+    }
+
+    /// Without pieces: whether these files are so small that several threads couldn't share the work.
+    fn is_for_one_thread(&self, _needed: &[bool]) -> bool {
+        false
+    }
+
+    /// Without pieces: a small table with some of the rows, from many places, and its files.
+    fn sample(self: Arc<Self>) -> BoxFuture<Result<Option<Sample>>> {
+        Box::pin(ready(Ok(None)))
+    }
+
+    /// The names of columns where only other files can say what they are.
+    fn uncertain(&self) -> &[String] {
+        &[]
+    }
+}
+
+pub type Sample = (Arc<dyn Contents>, Arc<[Arc<dyn Storage>]>);
 
 impl Engine {
     /// The same formats for the parser.

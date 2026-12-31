@@ -20,13 +20,12 @@ use crate::{
     batch::TextKernels,
     converted::{ADVICE, Casts},
     file_columns::Folders,
-    file_table::{Contents, FileTable},
+    file_table::FileTable,
     find::{File, Files, Wanted},
     limit::{QueryMemory, ReadMemory},
-    lines::{LineFile, LineTable},
     opening::Opening,
-    parquet::{DIFFERENT, ParquetFile},
-    reader::{self, Failure, Helping, ReadWith, Reader, Reading, note_given},
+    parquet::DIFFERENT,
+    reader::{self, Failure, Helping, ReadWith, Reader, Reading, fitting, note_given},
     schedule::{self, Budget, Fetched, Helpers, Stop},
     sink::Sink,
 };
@@ -52,6 +51,8 @@ pub struct GrowingTable {
     pub wanted: Wanted,
     /// The first files. What their folders are called decides about the types of these columns.
     pub first: Arc<Table>,
+    /// The same, as they were opened.
+    opened: Vec<OpenFile>,
     folders: Folders,
     facts: Facts,
 }
@@ -87,10 +88,11 @@ impl GrowingTable {
         let state = files.state.lock().await;
         let rows = usual_rows(first.as_files(), state.files.len().max(1));
         let rows = if state.has_all() { rows } else { rows * UNKNOWN_FILES as u128 };
+        let opened = state.first.as_ref().expect("they were opened for this").files.clone();
         drop(state);
         let columns = first.facts().columns.iter().map(|column| Column::any(column.ty, true)).collect();
         let facts = Facts { most_rows: MOST_ROWS, estimated_rows: Estimate(rows.min(MOST_ROWS as u128) as usize), columns };
-        GrowingTable { files, wanted, first, folders, facts }
+        GrowingTable { files, wanted, first, opened, folders, facts }
     }
 
     pub fn are_by_name(&self) -> bool {
@@ -149,34 +151,14 @@ impl GrowingTable {
     }
 
     /// Makes a table of some files, of which a scan only needs these columns.
-    fn chunk(&self, Opened { files, memory }: Opened, reads: &BTreeSet<usize>, engine: &Engine) -> Result<Chunk> {
-        let storages = files.iter().map(|file| file.file.clone()).collect();
-        let contents = match &self.first().contents {
-            Contents::Lines(first) => self.of_lines(first, files.into_iter().map(LineFile::from).collect()),
-            Contents::Parquet(first) => Contents::Parquet(first.with_files(files.into_iter().map(ParquetFile::from).collect(), reads, engine.options.time_zone)?),
-        };
-        Ok(Chunk { table: self.first().with_contents(contents, storages), memory })
-    }
-
-    fn of_lines(&self, first: &LineTable, files: Vec<LineFile>) -> Contents {
-        let table = first.with_files(files);
-        Contents::Lines(if self.are_by_name() { table.of_first_files() } else { table })
+    fn chunk(&self, Opened { files, memory }: Opened, reads: &BTreeSet<usize>) -> Result<Chunk> {
+        Ok(Chunk { table: self.first().more(&self.files.format, files, reads)?, memory })
     }
 
     /// The first files, if they are needed.
-    fn first_chunk(&self) -> Option<Chunk> {
-        let first = self.first();
-        let is_wanted = |name: String| self.wanted.has(&name);
-        let table = match &first.contents {
-            // It's only one, because opening it says what the columns are.
-            Contents::Parquet(_) => is_wanted(first.files()[0].name()).then(|| first.clone())?,
-            Contents::Lines(table) => {
-                let files: Vec<LineFile> = table.line_files().iter().filter(|file| is_wanted(file.name())).cloned().collect();
-                let storages = files.iter().map(LineFile::storage).collect();
-                (!files.is_empty()).then(|| first.with_contents(self.of_lines(table, files), storages))?
-            }
-        };
-        Some(Chunk { table, memory: vec![] })
+    fn first_chunk(&self, reads: &BTreeSet<usize>) -> Result<Option<Chunk>> {
+        let files: Vec<OpenFile> = self.opened.iter().filter(|file| self.wanted.has(&file.file.name())).cloned().collect();
+        if files.is_empty() { Ok(None) } else { self.chunk(Opened { files, memory: vec![] }, reads).map(Some) }
     }
 }
 
@@ -332,23 +314,28 @@ impl Engine {
         let conditions = scan.conditions.iter().map(|condition| condition.column).chain(scan.text_conditions.iter().map(|condition| condition.column));
         let reads: BTreeSet<usize> = scan.reads().into_iter().chain(conditions).chain(scan.key_conditions.iter().map(|condition| condition.column)).chain(scan.text_key_conditions.iter().map(|condition| condition.column)).collect();
 
-        // How far to read ahead.
+        // The rest is for files that are open.
         let most = self.options.memory / 2;
-        let (budget, threads) = match &table.first().contents {
-            Contents::Lines(first) => {
-                let (pieces, in_order) = first.pieces(scan.enough, self.options.threads);
-                let one = first.usual_bytes(pieces);
-                let budget = match scan.enough {
-                    _ if in_order => Budget::new(one, one),
-                    Some(rows) => Budget::new(first.usual_size(rows).saturating_add(one), most),
-                    None if scan.can_end_early => Budget::new(self.options.threads * one, most),
-                    None => Budget::new(most, most),
-                };
-                let each = first.usual_memory(wanted, pieces);
-                (budget, if in_order { 1 } else { self.options.threads.min((memory.left() / 2 / each.max(1)).max(1)) })
-            }
-            Contents::Parquet(_) => (Budget::new(if scan.can_end_early { most.min(self.options.threads << 20) } else { most }, most), self.options.threads),
+        let with = |first| ReadWith {
+            scan,
+            wanted,
+            chosen: None,
+            is_sample: false,
+            is_alone: false,
+            threads: self.options.threads,
+            options: &self.options,
+            most,
+            first,
+            limit: Some((rows, MOST_ROWS)),
+            failure,
+            memory,
+            pool: &self.read_buffers,
+            io: &self.io,
+            stop,
         };
+        // The first files say how far to read ahead.
+        let Reading { each, ahead: [start_with, most_ahead], in_order, .. } = table.first().start(with(0));
+        let (budget, threads) = (Budget::new(start_with, most_ahead), if in_order { 1 } else { fitting(self.options.threads, each, memory, stop) });
         // Whoever makes the morsels waits if nobody needs them yet.
         let (to_fetch, mut morsels) = mpsc::channel(if scan.can_end_early { 1 } else { 1 << 10 });
         let make = |(number, part): (usize, reader::Part), data: Fetched| OfChunk(number, reader::Part { data: Some(data), ..part });
@@ -384,7 +371,7 @@ impl Engine {
                     self.io.block_on(async { table.files.state.lock().await.hurry() });
                 }
                 let (mut number, mut morsels, mut files) = (0, 0, 0);
-                let mut next = table.first_chunk();
+                let mut next = table.first_chunk(&reads)?;
                 let mut streaming: Vec<std::thread::ScopedJoinHandle<()>> = vec![];
                 loop {
                     let chunk = match next.take() {
@@ -408,28 +395,12 @@ impl Engine {
                                 }
                             })?;
                             let Some(opened) = opened else { break };
-                            table.chunk(opened, &reads, self)?
+                            table.chunk(opened, &reads)?
                         }
                     };
                     let Chunk { table, memory: held } = chunk;
                     files += table.files().len();
-                    let with = ReadWith {
-                        scan,
-                        wanted,
-                        chosen: None,
-                        is_sample: false,
-                        is_alone: false,
-                        threads: self.options.threads,
-                        options: &self.options,
-                        first: morsels,
-                        limit: Some((rows, MOST_ROWS)),
-                        failure,
-                        memory,
-                        pool: &self.read_buffers,
-                        io: &self.io,
-                        stop,
-                    };
-                    let Reading { parts, reader, count: left, numbers, .. } = table.start(with);
+                    let Reading { parts, reader, count: left, numbers, .. } = table.start(with(morsels));
                     // They'd know that they have too many rows before anything is read.
                     if table.known().is_some_and(|known| rows.fetch_add(known.table.pieces().iter().map(|piece| piece.rows).sum(), Relaxed) > MOST_ROWS) {
                         return Err(Error::NeedsAllFiles);

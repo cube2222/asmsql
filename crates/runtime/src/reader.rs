@@ -24,8 +24,8 @@ use tokio::runtime::Runtime;
 /// What a thread takes at once.
 pub struct Part {
     pub file: usize,
-    /// If somebody knows which rows are needed, the numbers of the pieces that this is made of, see [`ChosenRows`].
-    pub pieces: Range<usize>,
+    /// If single rows are [read again](ChosenRows): which [parts of the table](crate::skipping::Pieces::parts) this has.
+    pub of_table: Range<usize>,
     /// Whatever the reader wants to remember.
     pub own: Box<dyn Any + Send>,
     /// What was fetched for it.
@@ -44,6 +44,8 @@ pub struct ReadWith<'s> {
     pub is_alone: bool,
     pub threads: usize,
     pub options: &'s Options,
+    /// How many bytes can be fetched ahead of what's processed.
+    pub most: usize,
     /// The number of the first morsel, if others come before these files.
     pub first: usize,
     /// If this is only a part of a table: how many rows all of them had so far, and for how many the query was planned.
@@ -72,6 +74,20 @@ pub struct Reading<'s> {
     pub ahead: [usize; 2],
     /// Whether only the first rows are needed, so that one thread should read one part after the other.
     pub in_order: bool,
+}
+
+impl Part {
+    /// One of a file, with whatever the reader wants to remember.
+    pub fn new(file: usize, own: impl Any + Send) -> Part {
+        Part { file, of_table: 0..0, own: Box::new(own), data: None }
+    }
+}
+
+impl<'s> Reading<'s> {
+    /// So many parts with a morsel each, for a reader that hardly needs any memory of its own. The engine fetches them as far ahead as there's room.
+    pub fn new(count: usize, parts: BoxStream<'static, (Part, Fetch)>, reader: impl Reader + 's, with: &ReadWith) -> Reading<'s> {
+        Reading { parts, reader: Box::new(reader), count, may_share: false, numbers: count, each: 0, ahead: [with.most; 2], in_order: false }
+    }
 }
 
 /// Goes through parts. All threads share it.
@@ -138,4 +154,13 @@ pub fn note_given(given: &AtomicUsize, stop: &Stop) {
     if given > 0 {
         stop.note(|| format!("parts of row groups went to {given} other thread{}", if given == 1 { "" } else { "s" }));
     }
+}
+
+/// How many threads can read if each of them takes about this much memory. With many columns, all of them together can need more than a small limit allows. Half of it is for the rest of the query.
+pub fn fitting(threads: usize, each: usize, memory: &QueryMemory, stop: &Stop) -> usize {
+    let fitting = threads.min((memory.left() / 2 / each.max(1)).max(1));
+    if fitting < threads {
+        stop.note(|| format!("only {fitting} of {threads} threads read, because each one needs about {} MB", each.div_ceil(1 << 20)));
+    }
+    fitting
 }

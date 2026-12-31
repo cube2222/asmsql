@@ -97,14 +97,15 @@ pub struct State {
     /// Where those of each path start.
     starts: Vec<usize>,
     /// Some of the first ones as a table.
-    first: Option<First>,
+    pub(crate) first: Option<First>,
     /// The first file of all, if others are being searched for since then. It says what the columns are if there are none.
     before: Option<File>,
 }
 
-struct First {
+pub(crate) struct First {
     table: Arc<Table>,
-    files: Vec<OpenFile>,
+    /// As they were opened.
+    pub(crate) files: Vec<OpenFile>,
     in_memory: usize,
 }
 

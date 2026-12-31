@@ -403,7 +403,7 @@ impl Table {
         let source = Source { name, is_slow: self.is_remote(), ..Source::default() };
         match self {
             Table::Memory(table) => Source { row: table.only_row(), ..source },
-            Table::Files(table) => Source { is_slow: source.is_slow || table.contents.is_text(), is_repeatable: table.is_repeatable(), has_large_decimals: table.contents.has_large_decimals(), ..source },
+            Table::Files(table) => Source { is_slow: source.is_slow || table.is_text(), is_repeatable: table.is_repeatable(), has_large_decimals: table.has_large_decimals(), ..source },
             Table::Growing(table) => table.first.source(source.name),
             Table::Union(_) | Table::Unnest(_) | Table::Chosen(_) | Table::Progression(_) => unreachable!("only queries have these"),
         }

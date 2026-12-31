@@ -82,6 +82,7 @@ pub use joins::{RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, M
 pub use kernels::Compiled;
 pub use file_table::FileTable;
 pub use lines::{LineFormat, LineOptions};
+pub use made::ResultOptions;
 pub use memory::{MemoryColumn, MemoryTable};
 pub use parquet::{SkipOptions, parts::PartOptions};
 /// For tests that write files.
@@ -382,6 +383,7 @@ pub struct Options {
     pub sort: SortOptions,
     pub joins: JoinOptions,
     pub rounds: RoundOptions,
+    pub results: ResultOptions,
     pub optimizer: OptimizerOptions,
     /// Whether results say what was decided while the query ran.
     pub record: bool,
@@ -418,6 +420,7 @@ impl Default for Options {
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
             rounds: RoundOptions::default(),
+            results: ResultOptions::default(),
             optimizer: OptimizerOptions::default(),
             record: false,
             s3: S3Options::default(),

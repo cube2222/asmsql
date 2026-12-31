@@ -81,7 +81,7 @@ impl Planner<'_> {
     }
 
     pub(super) fn find_check(&self, Check { query, .. }: &Check) -> Option<(Part, Running)> {
-        self.find(*query, For::Check, Then::Store { types: vec![Type::Int32], columns: vec![0], unless: None, adds_to: None }, None, &RefCell::default())
+        self.find(*query, For::Check, Then::Store { types: vec![Type::Int32], columns: vec![0], unless: None, adds_to: None, grows: false }, None, &RefCell::default())
     }
 
     /// Without any rows, the others don't have to run.

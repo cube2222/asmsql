@@ -2,7 +2,7 @@
 
 use crate::{common::*, memory::table, subqueries::{TABLES, compare_fixed, compare_without_each, random_tables}};
 use compiler::Error;
-use runtime::{Cancel, Engine, GroupOptions, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, Type};
+use runtime::{Cancel, Engine, GroupOptions, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, ResultOptions, Type};
 use std::time::{Duration, Instant};
 
 /// All of these are quick, but not if many tests run at once. Some have no end if something is wrong.
@@ -483,6 +483,32 @@ fn all_rounds_at_once() {
     }
 }
 
+/// The first part has more rows than fit into a chunk, and several threads make them. Later rounds are added at the end.
+#[test]
+fn many_rows_at_the_start() {
+    let count = 300_000i64;
+    let engine = engine();
+    let numbers = |sql: &str| -> Vec<i64> { rows(&run(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))).concat().into_iter().map(|value| value.unwrap() as i64).collect() };
+    // Every third number goes on twice.
+    let (third, sum) = (count / 3, |from: i64, to: i64, step: i64| (from..to).step_by(step as usize).sum::<i64>());
+    let expected = [count + 2 * third, sum(0, count, 1) + 2 * sum(0, count, 3) + 3 * count * third];
+    for first in ["SELECT i FROM range(300000) AS t(i)", "SELECT i FROM range(600000) AS t(i) WHERE i < 300000", "SELECT i % 300000 AS i FROM range(600000) AS t(i) GROUP BY 1"] {
+        for (union, second) in [
+            // All rounds at once, and one after the other, because each one needs all of the rows before.
+            ("UNION ALL", "SELECT i + 300000 FROM r WHERE i % 3 = 0 AND i < 600000"),
+            ("UNION ALL", "SELECT max(i) + 300000 FROM r WHERE i % 3 = 0 AND i < 600000 GROUP BY i"),
+            ("UNION", "SELECT i + 300000 FROM r WHERE i % 3 = 0 AND i < 600000"),
+            ("UNION ALL", "SELECT r.i + 300000 FROM r JOIN (SELECT i FROM range(600000) AS s(i) WHERE i % 3 = 0) AS s ON s.i = r.i"),
+        ] {
+            let sql = format!("WITH RECURSIVE r AS ({first} {union} {second}) SELECT count(*), sum(i) FROM r");
+            assert_eq!(numbers(&sql), expected, "{sql}");
+            // Something else reads the same rows, and must not get the ones of later rounds.
+            let sql = format!("WITH RECURSIVE a AS ({first}), r AS (SELECT i FROM a {union} {second}) SELECT count(*), sum(i), (SELECT count(*) FROM a), (SELECT max(i) FROM a) FROM r");
+            assert_eq!(numbers(&sql), [expected[0], expected[1], count, count - 1], "{sql}");
+        }
+    }
+}
+
 /// If only calculations are needed, rows come in the order of the rounds, however they run.
 #[test]
 fn rounds_are_in_order() {
@@ -581,7 +607,8 @@ fn ways_to_run_rounds(query_memory: usize) -> Vec<Engine> {
     let ways = [(None, false), (Some(1), false), (Some(3), false), (None, true)];
     let engine = |(first_rounds, is_planned): (Option<usize>, bool)| {
         let without = is_planned.then_some(Optimization::RoundsAtOnce).into_iter().collect();
-        Engine::new(Options { threads: 2, query_memory, optimizer: OptimizerOptions { first_rounds, without, ..Default::default() }, ..Default::default() })
+        let results = ResultOptions { chunk: 64, gathered: 0 };
+        Engine::new(Options { threads: 2, query_memory, results, optimizer: OptimizerOptions { first_rounds, without, ..Default::default() }, ..Default::default() })
     };
     ways.into_iter().map(engine).collect()
 }

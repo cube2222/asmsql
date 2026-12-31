@@ -235,7 +235,10 @@ impl Planner<'_> {
         }
         let find = |query: usize| self.find(query, For::Query(query), self.store(query), can_fail, seen);
         match rounds {
-            Rounds::First(first) => find(first),
+            Rounds::First(first) => {
+                let Then::Store { types, columns, unless, adds_to, .. } = self.store(first) else { unreachable!("its result is stored") };
+                self.find(first, For::Query(first), Then::Store { types, columns, unless, adds_to, grows: true }, can_fail, seen)
+            }
             _ if self.failure.is_some() => None,
             Rounds::SoFar { all, last, next: None } => {
                 let mut queries = self.queries_for_all_rounds(next);
@@ -251,7 +254,7 @@ impl Planner<'_> {
             }
             Rounds::SoFar { all, next: Some(round), .. } => {
                 let Then::Store { types, columns, .. } = self.store(round) else { unreachable!("its result is stored") };
-                self.find(round, For::Query(round), Then::Store { types, columns, unless: None, adds_to: Some(all) }, can_fail, seen)
+                self.find(round, For::Query(round), Then::Store { types, columns, unless: None, adds_to: Some(all), grows: false }, can_fail, seen)
             }
         }
     }

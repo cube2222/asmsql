@@ -123,7 +123,8 @@ impl<'a> Execution<'a> {
         let is_large = Cell::new(false);
         // Threads make the table right away if nothing else happens with all of its rows before.
         let making = match &part.then {
-            Then::Store { types, columns, unless: None, adds_to: None } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() && part.large.is_none() => Some(Making::new(columns.clone(), types.clone(), self.memory)),
+            // What a recursion adds rows to has even chunks, and so it's made once all rows are there.
+            Then::Store { types, columns, unless: None, adds_to: None, grows: false } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() && part.large.is_none() => Some(Making::new(columns.clone(), types.clone(), self.memory, &self.engine.options.results)),
             _ => None,
         };
         let making_rows = || self.rows_of(&part, &is_large, making.as_ref().map(|making| making as &dyn Target), &own_cancel);

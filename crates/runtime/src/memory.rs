@@ -110,8 +110,8 @@ impl Chunk {
 
 impl Chunk {
     /// With room for as many rows as it can have. For tables with many rows, growing it step by step would copy each value once more.
-    pub fn with_room(ty: Type) -> Chunk {
-        Chunk { values: Vec::with_capacity(bytes_for(MORSEL, ty)), valid: None }
+    pub fn with_room(rows: usize, ty: Type) -> Chunk {
+        Chunk { values: Vec::with_capacity(bytes_for(rows, ty)), valid: None }
     }
 
     /// These rows of several chunks, next to each other.
@@ -371,8 +371,8 @@ impl MemoryTable {
     }
 
     /// Made by several threads, each with chunks of its own. It has the columns with these numbers, and `columns` are their chunks and the bounds of their values. Each stretch comes with a number that
-    /// says in which order they are.
-    pub(crate) fn of_threads(outputs: &[usize], all: &[Type], columns: Vec<(Vec<Chunk>, Bounded)>, mut stretches: Vec<(usize, Stretch)>) -> Self {
+    /// says in which order they are. Up to `gathered` rows, everything is copied into a single chunk.
+    pub(crate) fn of_threads(outputs: &[usize], all: &[Type], columns: Vec<(Vec<Chunk>, Bounded)>, mut stretches: Vec<(usize, Stretch)>, gathered: usize) -> Self {
         // Those with the same number are from the same thread, in their order.
         stretches.sort_by_key(|(number, _)| *number);
         let mut rows = 0;
@@ -383,7 +383,7 @@ impl MemoryTable {
         };
         let stretches: Vec<Stretch> = stretches.into_iter().map(with_first).collect();
         // Then nobody has to go through many short stretches again and again.
-        let is_small = rows <= MORSEL;
+        let is_small = rows <= gathered;
         let mut table = MemoryTable::without_rows(outputs, all);
         for (number, (mut chunks, bounds)) in outputs.iter().zip(columns) {
             let column = table.columns[*number].as_mut().expect("it's one of these");
@@ -409,7 +409,7 @@ impl MemoryTable {
     /// Adds rows at the end. They come in pieces, where each row has this many numbers. `places` are those of the columns that this table has.
     /// If they are at most `few`, there's a faster way.
     pub(crate) fn add_rows(&mut self, pieces: &[&[i64]], width: usize, places: &[OutputColumn], few: usize, threads: usize) {
-        assert!(self.stretches.is_none(), "nothing is added to tables that all threads have made");
+        assert!(self.stretches.is_none(), "nothing is added to tables with uneven chunks");
         let (before, count) = (self.rows, pieces.iter().map(|piece| piece.len() / width).sum::<usize>());
         if count == 0 {
             return;
@@ -544,7 +544,7 @@ impl MemoryTable {
 
     /// Some of its rows, as parts of chunks. They are only there until others are added.
     pub(crate) fn parts(&self, rows: Range<usize>) -> Vec<LastRows> {
-        assert!(self.stretches.is_none(), "only recursions need this");
+        assert!(self.stretches.is_none(), "with uneven chunks, the number of a row doesn't say where it is");
         let part = |chunk: usize| {
             let (start, end) = (rows.start.max(chunk * MORSEL) % MORSEL, rows.end.min((chunk + 1) * MORSEL) - chunk * MORSEL);
             let mut bits = vec![];
@@ -766,6 +766,74 @@ mod tests {
             assert_eq!(table.row(row).collect::<Vec<_>>(), [Some([row as i64, 0]), Some([7, 0])]);
         }
         assert_eq!(table.facts().of(0), Bounds::new(0, rows as i64 - 1));
+    }
+
+    /// Chunks of several threads, each with rows from anywhere in the table. Whatever reads them has to find the same as in a table that was made at once.
+    #[test]
+    fn stretches_have_an_order() {
+        let ty = [Type::Int32, Type::Int64, Type::Text];
+        let place = |ty: Type, value: usize, present: Option<usize>| OutputColumn { ty, value, present };
+        let places = [place(ty[0], 0, Some(1)), place(ty[1], 2, None), place(ty[2], 3, None)];
+        const WIDTH: usize = 5;
+        let value = |row: usize| (row < 200_000 || mixed(row) % 4 > 0).then(|| mixed(row * 3) as i64 % 1000 - 500);
+        let text = |row: usize| Bytes::new(format!("{}", row % 1000).as_bytes());
+        for (threads, sizes) in [(1, [100, 3000, 64]), (3, [1, 70, 40_000]), (4, [5000, 128 * 1024, 1]), (2, [1, 1, 2])] {
+            // Which rows each morsel has, and the thread that makes them.
+            let (mut next, mut of_threads) = (0, vec![vec![]; threads]);
+            for morsel in 0..if sizes[2] == 2 { 5000 } else { 60 } {
+                let rows = next..next + sizes[mixed(morsel) % 3];
+                next = rows.end;
+                of_threads[mixed(morsel * 7) % threads].push((morsel, rows));
+            }
+            let (mut columns, mut stretches): (Vec<(Vec<Chunk>, Bounded)>, Vec<(usize, Stretch)>) = ((0..3).map(|_| (vec![], None)).collect(), vec![]);
+            for morsels in &of_threads {
+                let mut used = MORSEL;
+                for (morsel, rows) in morsels {
+                    let mut rows = rows.clone();
+                    used = used.next_multiple_of(64);
+                    while !rows.is_empty() {
+                        if used == MORSEL {
+                            columns.iter_mut().for_each(|(chunks, _)| chunks.push(Chunk::default()));
+                            used = 0;
+                        }
+                        let some = rows.start..rows.end.min(rows.start + MORSEL - used).min(rows.start + BATCH);
+                        let numbers: Vec<i64> = some.clone().flat_map(|row| {
+                            let text = text(row);
+                            [value(row).unwrap_or(7), value(row).is_some() as i64, row as i64 * 5, text.first as i64, text.rest as i64]
+                        }).collect();
+                        for ((chunks, bounds), place) in columns.iter_mut().zip(&places) {
+                            *bounds = wider(*bounds, chunks.last_mut().unwrap().add(used, &numbers, WIDTH, *place));
+                        }
+                        stretches.push((*morsel, Stretch { first: 0, chunk: columns[0].0.len() - 1, start: used, rows: some.len() }));
+                        used += some.len();
+                        rows.start = some.end;
+                    }
+                }
+            }
+            let mut table = MemoryTable::of_threads(&[0, 1, 2], &ty, columns, stretches, MORSEL);
+            assert_eq!((table.len(), table.stretches.is_none()), (next, next <= MORSEL), "sizes {sizes:?}");
+            let expected = |row: usize| [value(row).map(|value| [value, 0]), Some([row as i64 * 5, 0]), Some([text(row).first as i64, text(row).rest as i64])];
+            assert_eq!((0..next).find(|row| !table.row(*row).eq(expected(*row))), None, "sizes {sizes:?}");
+            let bounds = |column: usize| table.facts().columns[column].bounds;
+            let values = || (0..next).filter_map(value);
+            assert_eq!((bounds(0).min, bounds(0).max, bounds(0).nullable), (values().min().unwrap(), values().max().unwrap(), (0..next).any(|row| value(row).is_none())));
+            assert_eq!((bounds(1).min, bounds(1).max), (0, (next as i64 - 1) * 5));
+            // Morsels have all rows in order, never from two chunks, and start at whole words of bits.
+            for (enough, per_row) in [(None, 1), (Some(next / 2 + 1), 1), (None, 50)] {
+                let mut before = 0;
+                for (number, (own, rows)) in table.morsels(enough, per_row).enumerate() {
+                    let stretch = table.stretch_of(rows.start);
+                    assert!(own == number && rows.start == before && !rows.is_empty() && rows.end <= stretch.first + stretch.rows && (stretch.start + rows.start - stretch.first).is_multiple_of(64));
+                    before = rows.end;
+                }
+                assert_eq!(before, enough.unwrap_or(next));
+            }
+            let numbers: Vec<i64> = table.whole_numbers(1).concat().into_iter().map(i64::from_le_bytes).collect();
+            assert!(numbers.iter().copied().eq((0..next as i64).map(|row| row * 5)));
+            assert!(table.sample().all(|(_, rows)| !rows.is_empty() && rows.end <= next));
+            table.set_numbers(1);
+            assert!((0..next).all(|row| table.row(row).nth(1).unwrap() == Some([row as i64, 0])));
+        }
     }
 
     /// Adds rows in pieces of many sizes, and compares everything with a list of them. Chunks end at 128K rows.

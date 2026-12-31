@@ -14,12 +14,28 @@ use crate::{
 use compiler::{Bytes, OutputColumn};
 use std::{any::Any, ops::Range, slice::from_raw_parts_mut, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
+/// How stored results are made. Anything but the default is only for tests, so that small tables also have several chunks.
+#[derive(Clone, Copy, Debug)]
+pub struct ResultOptions {
+    /// How many rows a chunk has at most.
+    pub chunk: usize,
+    /// Up to so many rows are copied into a single chunk at the end.
+    pub gathered: usize,
+}
+
+impl Default for ResultOptions {
+    fn default() -> Self {
+        ResultOptions { chunk: MORSEL, gathered: MORSEL }
+    }
+}
+
 /// A table that all threads make together.
 pub struct Making<'a> {
     /// Which columns it has, and the types of these and all others.
     columns: Vec<usize>,
     types: Vec<Type>,
     memory: &'a QueryMemory,
+    options: &'a ResultOptions,
     rows: AtomicUsize,
     made: Mutex<Vec<Made<'a>>>,
     /// The strings that rows have the addresses of, and that others have made.
@@ -38,8 +54,8 @@ struct Made<'a> {
 }
 
 impl<'a> Making<'a> {
-    pub fn new(columns: Vec<usize>, types: Vec<Type>, memory: &'a QueryMemory) -> Self {
-        Making { columns, types, memory, rows: AtomicUsize::new(0), made: Mutex::default(), kept: Mutex::default() }
+    pub fn new(columns: Vec<usize>, types: Vec<Type>, memory: &'a QueryMemory, options: &'a ResultOptions) -> Self {
+        Making { columns, types, memory, options, rows: AtomicUsize::new(0), made: Mutex::default(), kept: Mutex::default() }
     }
 
     /// How many rows there are, once all threads are done.
@@ -62,7 +78,7 @@ impl<'a> Making<'a> {
             texts.push(made.texts);
             reservations.push(made.reservation);
         }
-        let mut table = MemoryTable::of_threads(&self.columns, &self.types, columns, stretches);
+        let mut table = MemoryTable::of_threads(&self.columns, &self.types, columns, stretches, self.options.gathered);
         let mut reservation = self.memory.nothing();
         reservations.into_iter().for_each(|other| reservation.join(other));
         reservation.shrink_to(table.bytes());
@@ -94,7 +110,7 @@ impl Target for Making<'_> {
 
     fn writer(&self, _: Stop, _: bool) -> Box<dyn RowWriter + Send + '_> {
         let empty = Made { chunks: self.columns.iter().map(|_| vec![]).collect(), bounds: vec![None; self.columns.len()], stretches: vec![], texts: Texts::new(self.memory), reservation: self.memory.nothing() };
-        Box::new(Writer { of: self, made: Some(empty), part: 0, used: MORSEL, bytes: 0 })
+        Box::new(Writer { of: self, made: Some(empty), part: 0, used: 0, is_full: true, bytes: 0 })
     }
 
     fn keep_texts(&self, groups: usize, texts: Vec<Vec<u8>>) -> Result<()> {
@@ -127,8 +143,9 @@ struct Writer<'t, 'a> {
     of: &'t Making<'a>,
     made: Option<Made<'a>>,
     part: usize,
-    /// How many rows of the last chunks are in use.
+    /// How many rows of the last chunks are in use, and whether the next ones need new chunks.
     used: usize,
+    is_full: bool,
     bytes: usize,
 }
 
@@ -137,20 +154,21 @@ impl RowWriter for Writer<'_, '_> {
         self.part = number;
         // Stretches start at a whole word of bits.
         self.used = self.used.next_multiple_of(64);
+        self.is_full |= self.used >= self.of.options.chunk;
     }
 
     unsafe fn add(&mut self, mut rows: &[i64], width: usize, places: &[OutputColumn], strings_stay: bool) -> Result<()> {
         let made = self.made.as_mut().expect("it's only taken at the end");
         while !rows.is_empty() {
-            if self.used == MORSEL {
+            if self.is_full {
                 for (column, chunks) in self.of.columns.iter().zip(&mut made.chunks) {
-                    chunks.push(if chunks.is_empty() { Chunk::default() } else { Chunk::with_room(self.of.types[*column]) });
+                    chunks.push(if chunks.is_empty() { Chunk::default() } else { Chunk::with_room(self.of.options.chunk, self.of.types[*column]) });
                     self.bytes += chunks[chunks.len() - 1].bytes();
                 }
-                self.used = 0;
+                (self.used, self.is_full) = (0, false);
             }
             let at = self.used;
-            let count = (rows.len() / width).min(MORSEL - at);
+            let count = (rows.len() / width).min(self.of.options.chunk - at);
             let now = &rows[..count * width];
             for ((chunks, bounds), place) in made.chunks.iter_mut().zip(&mut made.bounds).zip(places) {
                 let chunk = chunks.last_mut().expect("there's one");
@@ -167,6 +185,7 @@ impl RowWriter for Writer<'_, '_> {
                 _ => made.stretches.push((self.part, Stretch { first: 0, chunk: number, start: at, rows: count })),
             }
             self.used += count;
+            self.is_full = self.used == self.of.options.chunk;
             rows = &rows[count * width..];
         }
         made.reservation.grow_to(self.bytes)

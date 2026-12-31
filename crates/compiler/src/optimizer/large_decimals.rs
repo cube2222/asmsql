@@ -136,9 +136,9 @@ impl Planner<'_> {
         match then {
             Then::Return(_) => Then::Return(result),
             Then::Constant(wanted, _) => Then::Constant(*wanted, result[0].1),
-            Then::Store { unless, adds_to, .. } => {
+            Then::Store { unless, adds_to, grows, .. } => {
                 let Then::Store { types, columns, .. } = self.store(query) else { unreachable!("that's what it returns") };
-                Then::Store { types, columns, unless: *unless, adds_to: *adds_to }
+                Then::Store { types, columns, unless: *unless, adds_to: *adds_to, grows: *grows }
             }
             Then::Repeat { .. } => unreachable!("recursions have no groups"),
         }

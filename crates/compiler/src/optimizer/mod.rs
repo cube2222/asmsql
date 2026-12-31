@@ -148,8 +148,9 @@ pub enum Then {
     /// They are the result of the statement. These are the names and types of the columns, where a struct is a single one.
     Return(Vec<(String, Type)>),
     /// They become a table with columns of these types. The plan only makes some of them, which have these numbers. If there are as many rows as
-    /// in `unless`, nobody needs it. With `adds_to`, they are also added at the end of the result of another part, which has the same columns.
-    Store { types: Vec<Type>, columns: Vec<usize>, unless: Option<usize>, adds_to: Option<usize> },
+    /// in `unless`, nobody needs it. With `adds_to`, they are also added at the end of the result of another part, which has the same columns. That one is the first part of a recursion, and
+    /// has `grows`.
+    Store { types: Vec<Type>, columns: Vec<usize>, unless: Option<usize>, adds_to: Option<usize>, grows: bool },
     /// The plan is what every round of a recursion does, and reads the [last one](Origin::LastRound). It runs again and again, and its rows are added to the
     /// result `all`, which has the ones so far. The first `done` of these aren't from the last round. With `is_distinct`, only rows that aren't there yet are
     /// added. Once there are as many as in `look_at`, something may have enough of them, see [`Planner::grew`]. If it gets as many new ones as in `endless_after`,
@@ -441,7 +442,7 @@ impl<'a> Planner<'a> {
         match self.attempt(number) {
             Some(narrow::First::Attempt(attempt)) => {
                 let Attempt { plan, columns, types, most, .. } = &attempt;
-                let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None };
+                let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None, grows: false };
                 let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, large: None, then };
                 return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail, rows: 0 }));
             }
@@ -493,7 +494,7 @@ impl<'a> Planner<'a> {
     fn store(&self, number: usize) -> Then {
         let query = &self.program.queries[number];
         let unless = self.states[number].most.map(|most| most.saturating_add(1));
-        Then::Store { types: query.all_columns().iter().map(|column| column.ty).collect(), columns: query.outputs.clone(), unless, adds_to: None }
+        Then::Store { types: query.all_columns().iter().map(|column| column.ty).collect(), columns: query.outputs.clone(), unless, adds_to: None, grows: false }
     }
 
     /// Has to be told for every part that is done.

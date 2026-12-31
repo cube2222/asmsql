@@ -17,10 +17,9 @@ pub mod thrift;
 mod wide;
 
 use crate::{
-    Bounds, START_MEMORY, Error, Facts, Result, Schema, Type, Zone,
+    START_MEMORY, Error, Facts, Result, Schema, Type, Zone,
     broken::{reading, require},
     batch::SameTexts,
-    converted::{ADVICE, ADVICE_FOR_NAMES},
     limit::{Counted, ReadMemory},
     outputs::{Outputs, OutputsBuffers},
     sample,
@@ -29,16 +28,16 @@ use crate::{
 };
 use extension::{
     BestPieces, Chosen, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart, ListQuestion, ListValue, ListValues, Names, NeededFiles, NewTable, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch,
-    ReadWith, Reader, Reading, Start, Statistics, Table, Thread, Values as ColumnValues, Wanted, WantedColumn, WrongOption,
+    ReadWith, Reader, Reading, SeveralFiles, Start, Statistics, StoredColumn, Table, TableColumns, Thread, Values as ColumnValues, Wanted, WantedColumn, WrongOption,
 };
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{can_convert, common_in_files, ColumnBatch, ColumnType, Conversion, StructFields, UnsupportedColumn, grouped, lists::values_of};
+use compiler::{ColumnBatch, ColumnType, Conversion, StructFields, UnsupportedColumn, grouped, lists::values_of};
 use content::{PADDING, PageBuffer};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
 use parts::{Opening, Part, PartOptions, Sharing, Work};
 use lists::{ListBuffers, ListReader, Values};
-use metadata::{find_column, ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, PartOfColumn, Page, Physical, Presence, RowGroup, Schemas, TAIL, footer_len};
+use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, PartOfColumn, Page, Physical, Presence, RowGroup, Schemas, TAIL, footer_len};
 use futures_util::{FutureExt, StreamExt, future, stream::{self, Stream}};
 use present::{PresentBuffers, PresentReader, PresentValues};
 pub use runs::bits_at;
@@ -141,19 +140,11 @@ impl Skipping {
     }
 }
 
-/// Which files say what the columns are.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColumnsOf {
-    /// It's an error if another one doesn't have them.
-    First,
-    /// Columns that a file doesn't have are null, and types get as large as they have to be.
-    All,
-}
-
 /// One or more files. They can have their columns in a different order.
 #[derive(Clone)]
 pub struct ParquetTable {
-    columns_of: ColumnsOf,
+    /// See [`SeveralFiles::by_name`].
+    by_name: bool,
     files: Arc<Vec<ParquetFile>>,
     /// Those of structs come right after each other, see [`Type::stored_types`].
     columns: Arc<Vec<TableColumn>>,
@@ -206,6 +197,7 @@ fn schemas(files: &[ParquetFile]) -> (Vec<ParquetFile>, Arc<[u32]>) {
     (different, of_file)
 }
 
+#[derive(Clone)]
 enum InFile {
     Values {
         /// Its number among all columns of the file with values.
@@ -233,12 +225,6 @@ impl InFile {
     /// If the values become another type, the ones before that.
     fn own(&self) -> &InFile {
         if let InFile::Converted { own, .. } = self { own } else { self }
-    }
-
-    /// If the values become another type, whether that only changes how large the numbers can be. Then those in the footer mean the same.
-    fn has_same_numbers(&self) -> bool {
-        let is_whole = |ty: &Type| matches!(ty, Type::Int32 | Type::Int64 | Type::Small(_));
-        !matches!(self, InFile::Converted { from, to, .. } if !is_whole(from) || !is_whole(to))
     }
 
     /// The column of the file with that. For whether a struct is there, it's one of these if possible.
@@ -274,20 +260,7 @@ impl InFile {
                 Statistics { min: number, max: number, nulls, ..Statistics::default() }
             }
             InFile::Missing => Statistics::only_nulls(group.rows),
-            InFile::Converted { own, from, to } => {
-                let known = own.statistics(group, metadata, from.without_small());
-                let Bounds { min: least, max: most, .. } = to.limits();
-                let ends = known.min.zip(known.max).filter(|_| self.has_same_numbers());
-                Statistics {
-                    min: ends.map(|(min, _)| min.clamp(least, most)),
-                    max: ends.map(|(_, max)| max.clamp(least, most)),
-                    texts: [None; 2],
-                    // If one of them doesn't fit, that has to be an error.
-                    are_exact: known.are_exact && ends.is_some_and(|(min, max)| min >= least && max <= most),
-                    can_have_nan: to.is_float(),
-                    ..known
-                }
-            }
+            InFile::Converted { own, from, to } => own.statistics(group, metadata, from.without_small()).converted(*from, *to),
         }
     }
 }
@@ -314,137 +287,78 @@ pub struct ParquetFile {
     metadata: Arc<Metadata>,
 }
 
-pub(crate) const DIFFERENT: &str = "which isn't the same in all files";
-
-/// The same, with the first file that has another column than the first one of all.
-fn difference(name: &str, files: &[ParquetFile], columns: &[Option<&FileColumn>], columns_of: ColumnsOf, zone: Zone) -> String {
-    let in_files = |columns: &[Option<&FileColumn>]| in_all_files(name, columns, 0, columns_of, zone, &mut vec![]);
-    // With several files, they can also be fine one by one.
-    let first = columns.iter().position(Option::is_some).unwrap_or(0);
-    let other = (0..columns.len()).find(|other| in_files(&[columns[first], columns[*other]]).is_err()).or((0..columns.len()).find(|other| in_files(&columns[..*other + 1]).is_err())).unwrap_or(0);
-    let what = |file: usize| match (columns[file], columns[file].and_then(|column| in_files(&[Some(column)]).ok())) {
-        (None, _) => format!("{} doesn't have it", files[file].storage.name()),
-        (_, None) => format!("nobody can read it in {}", files[file].storage.name()),
-        (_, Some(ty)) => format!("it's {} in {}", ty.name(), files[file].storage.name()),
-    };
-    let advice = match columns_of {
-        ColumnsOf::First => ADVICE,
-        ColumnsOf::All => ADVICE_FOR_NAMES,
-    };
-    format!("{DIFFERENT}: {}, and {}. {advice}", what(first), what(other))
+/// The columns of a file for [`SeveralFiles`], and all that are stored for them.
+struct OfSchema {
+    columns: Vec<extension::FileColumn>,
+    stored: Vec<InFile>,
 }
 
-/// The columns of a table with these files, by their places in one of them, and their names.
-fn columns_of_all(files: &[ParquetFile], columns_of: ColumnsOf) -> Vec<(usize, &str)> {
-    let mut all: Vec<(usize, &str)> = vec![];
-    let count = if columns_of == ColumnsOf::First { 1 } else { files.len() };
-    for file in &files[..count] {
-        let start = all.len();
-        for (place, column) in file.metadata.schema.columns.iter().enumerate() {
-            // A file can have the same name twice, but not one of an earlier file.
-            if !all[..start].iter().any(|(_, name)| name.eq_ignore_ascii_case(&column.name)) {
-                all.push((place, &column.name));
+impl OfSchema {
+    fn new(file: &ParquetFile, zone: Zone) -> Self {
+        let mut stored = vec![];
+        let columns = file.metadata.schema.columns.iter().map(|column| {
+            let ty = column.content.as_ref().map(|content| content.ty(0, zone)).map_err(|reason| reason.to_string());
+            if let Ok(content) = &column.content {
+                content.add_stored(&mut stored);
             }
+            extension::FileColumn { name: column.name.clone(), ty }
+        });
+        OfSchema { columns: columns.collect(), stored }
+    }
+
+    /// What a column of the table is in this file.
+    fn of(&self, in_file: extension::InFile) -> InFile {
+        match in_file {
+            extension::InFile::Same(number) => self.stored[number].clone(),
+            extension::InFile::Converted { number, from, to } => InFile::Converted { own: Box::new(self.stored[number].clone()), from, to },
+            extension::InFile::Missing => InFile::Missing,
         }
     }
-    all
 }
 
-/// The type of a column that at least one of the files has, or why it can't be used, because it's missing in another one, or has a type that can't be [converted](can_convert). Adds the
-/// ones that it consists of. In structs, that can be about single fields, and then only these can't be used. All of it is in so many lists already.
-fn in_all_files<'f>(name: &str, files: &[Option<&'f FileColumn>], outside: usize, columns_of: ColumnsOf, zone: Zone, columns: &mut Vec<TableColumn>) -> std::result::Result<Type, &'static str> {
-    let first = files.iter().copied().flatten().next().expect("one of them has it").content.as_ref().map_err(|reason| *reason)?;
-    // `None` for the files that don't have it.
-    let content = |file: &Option<&'f FileColumn>| match file {
-        Some(file) => file.content.as_ref().map(Some).map_err(|_| DIFFERENT),
-        None if columns_of == ColumnsOf::All => Ok(None),
-        None => Err(DIFFERENT),
-    };
-    let contents: Vec<Option<&'f ColumnContent>> = files.iter().map(content).collect::<std::result::Result<_, _>>()?;
-    let mut add = |name: &str, ty: Type, kinds: Vec<InFile>| columns.push(TableColumn { name: name.into(), ty, files: InFiles { kinds, ..InFiles::default() } });
-    match first {
-        ColumnContent::Values(Leaf { ty, declared, .. }) => {
-            let in_sql = |ty: Type, declared: Type| if declared.without_small() == ty { declared } else { ty }.with_other_zone(zone);
-            let leaf = |content: &Option<&'f ColumnContent>| match content {
-                Some(ColumnContent::Values(leaf)) => Ok(Some((InFile::of_leaf(leaf), leaf.ty.with_other_zone(zone), in_sql(leaf.ty, leaf.declared)))),
-                Some(_) => Err(DIFFERENT),
-                None => Ok(None),
-            };
-            let leaves: Vec<Option<(InFile, Type, Type)>> = contents.iter().map(leaf).collect::<std::result::Result<_, _>>()?;
-            let of_first = in_sql(*ty, *declared);
-            let mut to = of_first;
-            if columns_of == ColumnsOf::All {
-                for (_, _, from) in leaves.iter().flatten() {
-                    to = common_in_files(to, *from).ok_or(DIFFERENT)?;
-                }
+/// The schemas of some files, with the name of the first one that has each of them.
+fn several<'s>(files: &[ParquetFile], schemas: &'s [OfSchema], by_name: bool) -> SeveralFiles<'s> {
+    SeveralFiles { files: files.iter().zip(schemas).map(|(file, of)| (file.storage.name(), &of.columns[..])).collect(), by_name }
+}
+
+impl ColumnContent {
+    /// Its type in SQL, without this many lists around it. Timestamps are shown in this time zone.
+    fn ty(&self, outside: usize, zone: Zone) -> Type {
+        let in_lists = |ty: Type, lists: usize| (outside..lists).fold(ty, |ty, _| Type::list(ty));
+        match self {
+            ColumnContent::Values(Leaf { ty, declared, .. }) => {
+                let ty = if declared.without_small() == *ty { *declared } else { *ty };
+                (0..outside).fold(ty.with_other_zone(zone), |ty, _| values_of(ty).expect("it's in as many lists"))
             }
-            let ty = if to == of_first { ty.with_other_zone(zone) } else { to.without_small() };
-            let kind = |leaf: Option<(InFile, Type, Type)>| match leaf {
-                None => Ok(InFile::Missing),
-                Some((own, stored, from)) if stored == ty && always_fits(from, to) => Ok(own),
-                Some((own, _, from)) if can_convert(from, to) => Ok(InFile::Converted { own: Box::new(own), from, to }),
-                Some(_) => Err(DIFFERENT),
-            };
-            add(name, ty, leaves.into_iter().map(kind).collect::<std::result::Result<_, _>>()?);
-            Ok((0..outside).fold(to, |ty, _| values_of(ty).expect("it's in as many lists")))
-        }
-        ColumnContent::Struct { is_there: Presence { lists, .. }, .. } => {
-            let depth = lists.len();
-            let of_struct = |content: &Option<&'f ColumnContent>| match *content {
-                Some(ColumnContent::Struct { is_there, fields }) if is_there.lists.len() == depth => Ok(Some((is_there, &fields[..]))),
-                Some(_) => Err(DIFFERENT),
-                None => Ok(None),
-            };
-            let structs: Vec<Option<(&'f Presence, &'f [FileColumn])>> = contents.iter().map(of_struct).collect::<std::result::Result<_, _>>()?;
-            let in_lists = |ty: Type, count: usize| (0..count).fold(ty, |ty, _| Type::list(ty));
-            add(name, in_lists(Type::Boolean, depth), structs.iter().map(|of| of.map_or(InFile::Missing, |(is_there, _)| InFile::Presence(is_there.clone()))).collect());
-            let before = columns.len() - 1;
-            let mut names: Vec<&str> = vec![];
-            for (_, fields) in structs.iter().flatten().take(if columns_of == ColumnsOf::First { 1 } else { usize::MAX }) {
-                let start = names.len();
-                for field in *fields {
-                    if !names[..start].iter().any(|known| known.eq_ignore_ascii_case(&field.name)) {
-                        names.push(&field.name);
+            ColumnContent::Struct { is_there: Presence { lists, .. }, fields } => {
+                let mut all = StructFields { fields: vec![], unsupported: vec![] };
+                for FileColumn { name, content } in fields {
+                    match content {
+                        Ok(content) => all.fields.push((name.clone(), content.ty(lists.len(), zone))),
+                        Err(reason) => all.unsupported.push((name.clone(), reason.to_string())),
                     }
                 }
+                in_lists(Type::of_fields(all), lists.len())
             }
-            let mut all = StructFields { fields: vec![], unsupported: vec![] };
-            for field in names {
-                let in_files: Vec<Option<&FileColumn>> = structs.iter().map(|of| of.and_then(|(_, fields)| find_column(fields, field))).collect();
-                match in_all_files(&format!("{name}.{field}"), &in_files, depth, columns_of, zone, columns) {
-                    Ok(ty) => all.fields.push((field.into(), ty)),
-                    Err(reason) => all.unsupported.push((field.into(), reason.into())),
-                }
+            ColumnContent::Map { lists, entries } => {
+                let [key, value] = [0, 1].map(|number| entries[number].content.as_ref().expect("it was checked before").ty(lists + 1, zone));
+                in_lists(Type::map(key, value), *lists)
             }
-            if all.fields.is_empty() {
-                columns.truncate(before);
-                return Err(DIFFERENT);
-            }
-            Ok(in_lists(Type::of_fields(all), depth - outside))
-        }
-        ColumnContent::Map { lists: depth, .. } => {
-            let of_map = |content: &Option<&'f ColumnContent>| match *content {
-                Some(ColumnContent::Map { lists, entries }) if lists == depth => Ok(Some(&entries[..])),
-                Some(_) => Err(DIFFERENT),
-                None => Ok(None),
-            };
-            let maps: Vec<Option<&'f [FileColumn]>> = contents.iter().map(of_map).collect::<std::result::Result<_, _>>()?;
-            let before = columns.len();
-            let mut part = |number: usize| in_all_files(&format!("{name}.{}", ["key", "value"][number]), &maps.iter().map(|entries| entries.map(|entries| &entries[number])).collect::<Vec<_>>(), depth + 1, columns_of, zone, columns);
-            let parts = part(0).and_then(|key| Ok((key, part(1)?)));
-            if parts.is_err() {
-                columns.truncate(before);
-            }
-            let (key, value) = parts?;
-            Ok((outside..*depth).fold(Type::map(key, value), |ty, _| Type::list(ty)))
         }
     }
-}
 
-/// Whether nothing has to be done for a number of one type to be one of another, because they are stored in the same way.
-fn always_fits(from: Type, to: Type) -> bool {
-    let has_room = |from: Bounds, to: Bounds| from.min >= to.min && from.max <= to.max;
-    from == to || from.without_small() == to || matches!((from, to), (Type::Small(from), Type::Small(to)) if has_room(from.limits(), to.limits()))
+    /// Adds everything that's [stored](Type::stored_types) for it.
+    fn add_stored(&self, to: &mut Vec<InFile>) {
+        let parts = match self {
+            ColumnContent::Values(leaf) => return to.push(InFile::of_leaf(leaf)),
+            ColumnContent::Struct { is_there, fields } => {
+                to.push(InFile::Presence(is_there.clone()));
+                fields
+            }
+            ColumnContent::Map { entries, .. } => entries,
+        };
+        parts.iter().filter_map(|part| part.content.as_ref().ok()).for_each(|content| content.add_stored(to));
+    }
 }
 
 /// A row group, or some parts of it.
@@ -499,15 +413,14 @@ impl FileFormat for ParquetFormat {
     }
 
     fn opener(&self, table: &NewTable) -> Arc<dyn Opener> {
-        let columns_of = if table.by_name { ColumnsOf::All } else { ColumnsOf::First };
-        Arc::new(ParquetOpener { schemas: Schemas::default(), columns_of, zone: table.zone, options: self.options })
+        Arc::new(ParquetOpener { schemas: Schemas::default(), by_name: table.by_name, zone: table.zone, options: self.options })
     }
 }
 
 /// Opens the files of a table, and makes that.
 struct ParquetOpener {
     schemas: Schemas,
-    columns_of: ColumnsOf,
+    by_name: bool,
     /// The moments in the table are shown in this one.
     zone: Zone,
     options: ParquetOptions,
@@ -535,17 +448,13 @@ impl Opener for ParquetOpener {
 
     fn table(self: Arc<Self>, files: Vec<OpenFile>, _: Option<Arc<dyn Table>>) -> BoxFuture<extension::Result<Arc<dyn Table>>> {
         let files = files.into_iter().map(ParquetFile::from).collect();
-        Box::pin(ready(ParquetTable::of_files(files, self.columns_of, self.zone, self.options).map(|table| Arc::new(table) as _).map_err(Into::into)))
+        Box::pin(ready(Ok(Arc::new(ParquetTable::of_files(files, self.by_name, self.zone, self.options)) as _)))
     }
 
     fn more(&self, files: Vec<OpenFile>, first: &dyn Table, reads: &BTreeSet<usize>) -> extension::Result<Option<Arc<dyn Table>>> {
         let first: &ParquetTable = (first as &dyn Any).downcast_ref().expect("it has made that");
         let files = files.into_iter().map(ParquetFile::from).collect();
-        // Some differences only matter once all files are known.
-        match first.with_files(files, reads, self.zone) {
-            Err(Error::NeedsAllFiles) => Ok(None),
-            table => Ok(Some(Arc::new(table?))),
-        }
+        Ok(first.with_files(files, reads, self.zone)?.map(|table| Arc::new(table) as _))
     }
 }
 
@@ -559,6 +468,15 @@ impl ParquetOpener {
             },
         )
     }
+}
+
+/// The columns of a table, given all different schemas, and which one each file has.
+fn columns_in(stored: Vec<StoredColumn>, schemas: &[OfSchema], of_file: &Arc<[u32]>) -> Vec<TableColumn> {
+    let column = |StoredColumn { name, ty, files }| {
+        let kinds = schemas.iter().zip(files).map(|(schema, in_file)| schema.of(in_file)).collect();
+        TableColumn { name, ty, files: InFiles { kinds, of_file: of_file.clone() } }
+    };
+    stored.into_iter().map(column).collect()
 }
 
 impl From<OpenFile> for ParquetFile {
@@ -715,65 +633,26 @@ impl Table for ParquetTable {
 
 impl ParquetTable {
     /// With files that are open already. There has to be at least one. The table has the rows in their order, and its moments are shown in this zone.
-    fn of_files(files: Vec<ParquetFile>, columns_of: ColumnsOf, zone: Zone, options: ParquetOptions) -> Result<Self> {
-        let (mut columns, mut names, mut composite, mut unsupported) = (vec![], vec![], BTreeMap::new(), vec![]);
+    fn of_files(files: Vec<ParquetFile>, by_name: bool, zone: Zone, options: ParquetOptions) -> Self {
         let (different, of_file) = schemas(&files);
-        for (place, name) in columns_of_all(&different, columns_of) {
-            let in_files: Vec<Option<&FileColumn>> = different.iter().map(|file| file.metadata.schema.column(place, name)).collect();
-            match in_all_files(name, &in_files, 0, columns_of, zone, &mut columns) {
-                Ok(ty) => {
-                    composite.extend(ty.is_composite().then_some((names.len(), ty)));
-                    names.push(name.to_string());
-                }
-                Err(DIFFERENT) => unsupported.push(UnsupportedColumn { name: name.into(), reason: difference(name, &different, &in_files, columns_of, zone) }),
-                Err(reason) => unsupported.push(UnsupportedColumn { name: name.into(), reason: reason.into() }),
-            }
-        }
-        columns.iter_mut().for_each(|column: &mut TableColumn| column.files.of_file = of_file.clone());
+        let schemas: Vec<OfSchema> = different.iter().map(|file| OfSchema::new(file, zone)).collect();
+        let TableColumns { names, types, unsupported, stored } = several(&different, &schemas, by_name).table();
+        let composite = types.into_iter().enumerate().filter(|(_, ty)| ty.is_composite()).collect();
         let row_groups: Vec<usize> = files.iter().flat_map(|file| &file.metadata.row_groups).map(|group| group.rows).collect();
         let rows_of_part = parts::rows_of_part(&row_groups, options.parts.rows);
         let (pieces, first_pieces) = pieces_of(&files);
-        Ok(ParquetTable { columns_of, files: Arc::new(files), columns: Arc::new(columns), names, composite, unsupported, pieces, first_pieces, rows_of_part, options })
+        ParquetTable { by_name, files: Arc::new(files), columns: Arc::new(columns_in(stored, &schemas, &of_file)), names, composite, unsupported, pieces, first_pieces, rows_of_part, options }
     }
 
-    /// A table with other files, of which a scan only reads these columns. It's an error if one of them can't be read there, or if this can only be a part of what it is in all files.
-    pub(crate) fn with_files(&self, files: Vec<ParquetFile>, reads: &BTreeSet<usize>, zone: Zone) -> Result<ParquetTable> {
+    /// A table with other files, of which a scan only reads these columns. It's an error if one of them can't be read there. `None` if this can only be a part of what it is in all files.
+    fn with_files(&self, files: Vec<ParquetFile>, reads: &BTreeSet<usize>, zone: Zone) -> extension::Result<Option<ParquetTable>> {
         // These say what the columns should be like.
-        let first = if self.columns_of == ColumnsOf::First { &self.files[..1] } else { &self.files[..] };
-        let all: Vec<ParquetFile> = first.iter().chain(&files).cloned().collect();
-        let ((all, of_file), (different, _)) = (schemas(&all), schemas(first));
-        let of_file: Arc<[u32]> = of_file[first.len()..].into();
-        let mut columns: Vec<TableColumn> = vec![];
-        for (place, name) in columns_of_all(&different, self.columns_of) {
-            let start = columns.len();
-            let of = |files: &[ParquetFile], columns: &mut Vec<TableColumn>| {
-                let in_files: Vec<Option<&FileColumn>> = files.iter().map(|file| file.metadata.schema.column(place, name)).collect();
-                in_all_files(name, &in_files, 0, self.columns_of, zone, columns)
-            };
-            let Ok(ty) = of(&different, &mut columns) else { continue };
-            let of_first = columns.split_off(start);
-            let ty_in_all = of(&all, &mut columns);
-            if self.columns_of == ColumnsOf::All && ty_in_all != Ok(ty) && reads.range(start..start + of_first.len()).next().is_some() {
-                return Err(Error::NeedsAllFiles);
-            }
-            // Fields of structs can be missing, and there can be others.
-            let mut found: Vec<Option<TableColumn>> = columns.split_off(start).into_iter().map(Some).collect();
-            for own in of_first {
-                let kinds = match found.iter_mut().find(|found| found.as_ref().is_some_and(|found| found.name == own.name)).and_then(Option::take) {
-                    Some(found) => found.files.kinds,
-                    None if reads.contains(&columns.len()) => {
-                        let in_files: Vec<Option<&FileColumn>> = all.iter().map(|file| file.metadata.schema.column(place, name)).collect();
-                        let reason = if own.name == name { difference(name, &all, &in_files, self.columns_of, zone) } else { format!("{DIFFERENT}. {ADVICE}") };
-                        return Err(compiler::Error::Unsupported(format!("column `{}`, {reason}", own.name)).into());
-                    }
-                    // Nobody looks at it, but the others have to keep their numbers.
-                    None => vec![],
-                };
-                columns.push(TableColumn { files: InFiles { kinds, of_file: of_file.clone() }, ..own });
-            }
-        }
+        let (first, _) = schemas(if self.by_name { &self.files[..] } else { &self.files[..1] });
+        let (more, of_file) = schemas(&files);
+        let [of_first, of_more] = [&first, &more].map(|files| files.iter().map(|file| OfSchema::new(file, zone)).collect::<Vec<_>>());
+        let Some(stored) = several(&first, &of_first, self.by_name).in_more(several(&more, &of_more, self.by_name), reads)? else { return Ok(None) };
         let (pieces, first_pieces) = pieces_of(&files);
-        Ok(ParquetTable { files: Arc::new(files), columns: Arc::new(columns), pieces, first_pieces, ..self.clone() })
+        Ok(Some(ParquetTable { files: Arc::new(files), columns: Arc::new(columns_in(stored, &of_more, &of_file)), pieces, first_pieces, ..self.clone() }))
     }
 
     /// Like [`Facts::of_pieces`], but faster: what's in memory next to each other comes one after the other, because there can be hundreds of thousands of row groups.

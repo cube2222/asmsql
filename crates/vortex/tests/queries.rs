@@ -125,21 +125,26 @@ fn other_columns() {
     assert!(compare(&engine, "SELECT count(*) FROM t", &by_name_vortex, &by_name_parquet));
     let of = |table: &str| result_of(&engine, &format!("DESCRIBE SELECT * FROM {table}")).unwrap().into_iter().map(|row| row[0].clone().unwrap()).collect::<Vec<_>>();
     let columns = [of(&vortex.0), of(&vortex.1)];
-    // If a type isn't the same in both, that's an error for now. And bytes are a text in Parquet.
     let is_in_both = |column: &String| columns.iter().all(|columns| columns.contains(column));
     let only_in_first = columns[0].iter().find(|column| !is_in_both(column)).unwrap();
-    let columns: Vec<&String> = columns.iter().flatten().filter(|column| !is_in_both(column) && *column != "bytes").collect();
+    assert!(columns[0].iter().any(|column| is_in_both(column)), "some have two types");
+    // Bytes are a text in Parquet.
+    let columns: Vec<&String> = columns.iter().flatten().filter(|column| *column != "bytes").collect();
     assert!(columns.len() > 10);
     for column in columns {
         assert!(compare(&engine, &format!("SELECT count(*), count(\"{column}\"), min(\"{column}\"::VARCHAR) FROM t"), &by_name_vortex, &by_name_parquet), "{column} has to work");
     }
-    // Without the option, it's an error that says which file is different, but only for columns that a query needs.
-    let of_both = format!("read_vortex([{}, {}])", vortex.0, vortex.1);
-    for (column, what) in [(&only_in_first[..], "isn't there in"), ("few", "is BIGINT in")] {
-        let error = result_of(&engine, &format!("SELECT \"{column}\" FROM {of_both}")).unwrap_err();
-        assert!([column, "which isn't the same in all files: it's VARCHAR in", what].iter().all(|part| error.contains(part)), "{error}");
+    // Without the option, the first file says what the columns are, and then it's an error if one is missing, or if a value can't be converted. But only if a query needs the column.
+    let of_both = |(texts, numbers, function): &(String, String, &str)| format!("{function}([{texts}, {numbers}])");
+    let missing = format!("SELECT \"{only_in_first}\" FROM t");
+    assert!(!compare(&engine, &missing, &of_both(&vortex), &of_both(&parquet)));
+    let error = result_of(&engine, &missing.replace("FROM t", &format!("FROM {}", of_both(&vortex)))).unwrap_err();
+    assert!(error.contains("which isn't the same in all files: it's VARCHAR in"), "{error}");
+    for sql in ["SELECT count(*) FROM t", "SELECT few, count(*) FROM t GROUP BY few ORDER BY few"] {
+        assert!(compare(&engine, sql, &of_both(&vortex), &of_both(&parquet)), "{sql} has to work");
     }
-    assert!(result_of(&engine, &format!("SELECT count(*) FROM {of_both}")).is_ok());
+    let turned = |(texts, numbers, function): &(String, String, &str)| format!("{function}([{numbers}, {texts}])");
+    assert!(!compare(&engine, "SELECT sum(few) FROM t", &turned(&vortex), &turned(&parquet)), "not every text is a number");
 }
 
 /// The name of the function says what it is then.

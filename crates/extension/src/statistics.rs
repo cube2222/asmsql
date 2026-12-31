@@ -32,6 +32,23 @@ impl Statistics<'_> {
         Statistics { nulls: Some(rows), ..Statistics::default() }
     }
 
+    /// The same if all values have become those of another type, such as in [some files](crate::InFile::Converted) of a table.
+    pub fn converted(self, from: Type, to: Type) -> Self {
+        // Then it only changes how large they can be.
+        let is_whole = |ty: Type| matches!(ty, Type::Int32 | Type::Int64 | Type::Small(_));
+        let ends = self.min.zip(self.max).filter(|_| is_whole(from) && is_whole(to));
+        let Bounds { min: least, max: most, .. } = to.limits();
+        Statistics {
+            min: ends.map(|(min, _)| min.clamp(least, most)),
+            max: ends.map(|(_, max)| max.clamp(least, most)),
+            texts: [None; 2],
+            // If one of them doesn't fit, that has to be an error.
+            are_exact: self.are_exact && ends.is_some_and(|(min, max)| min >= least && max <= most),
+            can_have_nan: to.is_float(),
+            nulls: self.nulls,
+        }
+    }
+
     #[inline]
     pub fn can_have_nulls(&self) -> bool {
         self.nulls != Some(0)

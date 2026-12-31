@@ -20,7 +20,6 @@ use super::{
 use crate::{
     Result, Type,
     kernels::{compile, lines, nulls},
-    converted::ADVICE,
 };
 use backend::Kernel;
 use compiler::{
@@ -28,6 +27,7 @@ use compiler::{
     csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
     ends, parse_value, type_named,
 };
+use extension::ADVICE;
 use std::{borrow::Cow, ops::Range, sync::{Arc, OnceLock}};
 
 /// If there's only one column, an empty line is a row with a null.

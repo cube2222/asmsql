@@ -18,18 +18,17 @@
 use crate::{
     ColumnBuffers, Engine, Error, Result, Table,
     batch::TextKernels,
-    converted::{ADVICE, Casts},
+    converted::Casts,
     file_columns::Folders,
     file_table::FileTable,
     find::{File, Files, Wanted},
     limit::{QueryMemory, ReadMemory},
     opening::Opening,
-    parquet::DIFFERENT,
     reader::{Giving, ScanProgress, fitting, note_given},
     schedule::{self, Helpers, Stop},
     sink::Sink,
 };
-use extension::{Budget, Fetched, OpenFile, Progress, ReadWith, Reader, Reading};
+use extension::{ADVICE, Budget, DIFFERENT, Fetched, OpenFile, Progress, ReadWith, Reader, Reading};
 use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then, grouped};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},

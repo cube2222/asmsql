@@ -7,22 +7,11 @@ use crate::{
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
     from_float_order, json_values::Form, large::{self, LARGEST}, math::Trigonometric, parse_text, plan::power_of_ten, text::{LONGEST_REPEATED, MOST_PADDED, cannot_convert, no_result},
 };
+use extension::common_type;
+pub use extension::digits;
 use std::{cmp::Ordering, sync::Arc};
 
 pub const MAX_DIGITS: u8 = 38;
-
-/// How many digits a type needs as a decimal, and how many of them come after the point.
-pub fn digits(ty: Type) -> Option<(u8, u8)> {
-    match ty {
-        Type::Int32 => Some((10, 0)),
-        Type::Int64 => Some((19, 0)),
-        Type::Small(small) => digits(small.stored()),
-        Type::Decimal { digits, scale } => Some((digits, scale)),
-        Type::Boolean | Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Interval(_) | Type::Float32 | Type::Float64 | Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::Struct(_) | Type::Map(_) | Type::LargeDecimal { .. } => None,
-        // Calculating with it takes some more, see `unsigned.rs`.
-        Type::UInt64 => None,
-    }
-}
 
 pub fn is_number(ty: Type) -> bool {
     digits(ty).is_some()
@@ -1430,34 +1419,12 @@ pub fn power(base: Expr, exponent: Expr) -> Result<Expr> {
 
 /// The type of a value that can come from several places with these types. As in DuckDB.
 pub fn common(left: Type, right: Type) -> Result<Type> {
-    if left == right {
-        return Ok(left);
-    }
-    if let Some(float) = common_float(left, right) {
-        return Ok(float);
-    }
     match (left, right) {
-        (Type::Small(left), Type::Small(right)) => Ok(integers::common(left, right)),
-        (Type::Small(small), other) | (other, Type::Small(small)) => common(small.stored(), other),
-        _ if is_moment(left) && is_moment(right) && let Some(zone) = left.zone().or(right.zone()) => {
-            Ok(if left.has_nanos() || right.has_nanos() { Type::TimestampTzNs(zone) } else { Type::TimestampTz(zone) })
-        }
-        _ if is_day(left) && is_day(right) => Ok(if length_of_day(left) > length_of_day(right) { left } else { right }),
-        (Type::Int32, Type::Int64) | (Type::Int64, Type::Int32) => Ok(Type::Int64),
-        _ if left.is_time_of_day() && right.is_time_of_day() => Ok(Type::TimeNs),
-        (Type::UInt64, other) | (other, Type::UInt64) => common(Type::Decimal { digits: 20, scale: 0 }, other),
-        // Any text can stay what it is, but not all of it is JSON.
-        (Type::Text, Type::Json) | (Type::Json, Type::Text) => Ok(Type::Text),
-        (Type::Text, Type::Blob) | (Type::Blob, Type::Text) => Ok(Type::Blob),
+        _ if left == right => Ok(left),
         (Type::List(left), Type::List(right)) => common(*left, *right).map(Type::list),
         (Type::Struct(left), Type::Struct(right)) => structs::common(left, right),
         (Type::Map(left), Type::Map(right)) => Ok(Type::map(common(left.0, right.0)?, common(left.1, right.1)?)),
-        (Type::Interval(left), Type::Interval(right)) => Ok(if [left, right].contains(&IntervalKind::Large) { intervals::LARGE } else { intervals::PARTS }),
-        _ => {
-            let (Some(l), Some(r)) = (digits(left), digits(right)) else { return unsupported(format!("choosing between {left} and {right}")) };
-            let scale = l.1.max(r.1);
-            Ok(Type::Decimal { digits: (scale + (l.0 - l.1).max(r.0 - r.1)).min(MAX_DIGITS), scale })
-        }
+        _ => common_type(left, right).map_or_else(|| unsupported(format!("choosing between {left} and {right}")), Ok),
     }
 }
 

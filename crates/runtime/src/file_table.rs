@@ -15,7 +15,7 @@ use crate::{
     wanted::InFiles,
 };
 use compiler::{Facts, Scan, Schema, Type};
-use extension::{BoxFuture, End, Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
+use extension::{BoxFuture, End, Grouping, Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
 use std::{
     collections::{BTreeSet, HashSet},
     io,
@@ -215,6 +215,12 @@ impl FileTable {
 
     pub fn most_keys(&self) -> usize {
         self.contents.most_keys()
+    }
+
+    /// See [`extension::Table::grouped`]. Only for a table without files.
+    pub fn grouped(&self, wanted: &Grouping) -> Option<FileTable> {
+        let groups = self.contents.clone().grouped(wanted)?;
+        Some(FileTable::without_files(&format!("groups of {}", self.first), groups))
     }
 
     /// What one of its columns is called, and the file that says so.

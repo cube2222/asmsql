@@ -7,6 +7,7 @@ use crate::{
     Canceller, Column, Connection, Error, Event, Query, Result, Rows, Server, Table, Transaction,
     catalog::{Name, Pages, Questions, Relation, relations},
     conditions::Filter,
+    groups::ExpectedGroups,
     kernels::{Field, Shape},
     types::{Reading, quoted},
 };
@@ -44,7 +45,7 @@ const GO_BACK: &str = "ROLLBACK TO SAVEPOINT before";
 pub const CONNECTIONS: usize = 4;
 
 /// A connection should have about so many pages to read, or it isn't worth opening it.
-const PAGES_PER_CONNECTION: u64 = 1000;
+pub(crate) const PAGES_PER_CONNECTION: u64 = 1000;
 
 /// The first range of a scan if that may be enough. It's less than a millisecond of work.
 const FIRST_PAGES: u64 = 100;
@@ -55,9 +56,11 @@ const MANY_PAGES: u64 = 10 * FIRST_PAGES;
 /// How long the server should work on a range. The time for understanding the query makes no difference then, and new conditions are still used soon.
 const TIME: Duration = Duration::from_millis(100);
 
-/// If there are more groups than this part of the rows, it's better to send the rows. And how many rows it takes to see that.
-const MOST_GROUPS: f64 = 0.1;
-const ROWS_FOR_JUDGING: f64 = 100_000.0;
+/// How many rows a range needs to have before anybody says that it had too many groups.
+const ROWS_FOR_JUDGING: f64 = 10_000.0;
+
+/// How many groups there can be at all.
+pub(crate) const MOST_NUMBERS: u64 = u32::MAX as u64;
 
 /// The largest part of the rows for which an index is used.
 pub(crate) const MOST_BY_INDEX: f64 = 0.05;
@@ -272,6 +275,8 @@ pub struct Plan {
     pages: Option<Pages>,
     /// How many rows there can be for each page number, in all partitions together.
     rows_per_page: u64,
+    /// It's an error if there are more groups than this, because the engine can't add up more numbers with 128 bits. It's an option for tests.
+    pub most_groups: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -280,12 +285,17 @@ struct Groups {
     keys: String,
     /// What's asked for if each row should come as a group of its own.
     rows: String,
-    /// About how many rows a page has, and how many groups there are in all, if that's known.
+    /// About how many rows a page has, and how many groups there are, if that's known.
     rows_per_page: f64,
-    expected: Option<f64>,
+    expected: Option<ExpectedGroups>,
+    /// Whether rows come instead in any case.
+    only_rows: bool,
+    /// Whether rows can come instead, if there are too many groups.
+    can_be_rows: bool,
 }
 
 /// Something that the server is asked for.
+#[derive(Clone)]
 pub(crate) struct Output {
     /// For errors.
     pub name: String,
@@ -294,6 +304,8 @@ pub(crate) struct Output {
     pub row: String,
     pub reading: Reading,
     pub is_nullable: bool,
+    /// If it's a sum or a count, the smallest and the largest number that each row can add.
+    pub of_values: Option<[i64; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -313,18 +325,18 @@ impl Plan {
         let outputs = wanted.iter().map(|(number, reading)| {
             let column = &relation.columns[*number];
             let sql = quoted(&column.name) + reading.cast;
-            Output { name: column.name.clone(), row: sql.clone(), sql, reading: reading.clone(), is_nullable: !column.is_never_null }
+            Output { name: column.name.clone(), row: sql.clone(), sql, reading: reading.clone(), is_nullable: !column.is_never_null, of_values: None }
         });
         let enough = enough.filter(|_| filter.is_empty());
         Plan::of(relation, outputs.collect(), None, filter, enough)
     }
 
-    /// For groups. The keys are written like the outputs with the same ones.
-    pub(crate) fn of_groups(relation: &Relation, outputs: Vec<Output>, keys: Vec<String>, filter: Filter) -> Plan {
-        Plan::of(relation, outputs, Some(keys), filter, None)
+    /// For groups by these keys, and about how many there are. If there turn out to be too many, rows come instead, unless the table could have more than 2^32 of them.
+    pub(crate) fn of_groups(relation: &Relation, outputs: Vec<Output>, keys: Vec<String>, expected: Option<ExpectedGroups>, filter: Filter) -> Plan {
+        Plan::of(relation, outputs, Some((keys, expected)), filter, None)
     }
 
-    fn of(relation: &Relation, outputs: Vec<Output>, keys: Option<Vec<String>>, filter: Filter, enough: Option<usize>) -> Plan {
+    fn of(relation: &Relation, outputs: Vec<Output>, keys: Option<(Vec<String>, Option<ExpectedGroups>)>, filter: Filter, enough: Option<usize>) -> Plan {
         let mut order: Vec<usize> = (0..outputs.len()).collect();
         order.sort_by_key(|number| (outputs[*number].reading.sent.kind().sent().is_none(), outputs[*number].is_nullable));
         let list = |of: fn(&Output) -> &String| order.iter().map(|number| of(&outputs[*number]).clone()).collect::<Vec<_>>().join(", ");
@@ -334,10 +346,12 @@ impl Plan {
             let place = order.iter().position(|other| *other == number).expect("all of them are in there");
             PlannedColumn { name: name.clone(), place, reading: reading.clone() }
         });
-        let groups = keys.map(|keys| Groups {
+        let groups = keys.map(|(keys, expected)| Groups {
             rows,
             rows_per_page: relation.estimated_rows.zip(relation.pages).map_or(0.0, |(rows, pages)| rows / pages.all.max(1) as f64),
-            expected: expected_groups(relation, &keys, &outputs),
+            expected,
+            only_rows: false,
+            can_be_rows: relation.pages.is_some_and(|pages| pages.all.saturating_mul(pages.rows) <= MOST_NUMBERS),
             keys: keys.join(", "),
         });
         // The server chooses between an index and all pages, and in a small table, neither takes long.
@@ -345,7 +359,7 @@ impl Plan {
         let pages = relation.pages.filter(|pages| !is_short && (filter.is_empty() || pages.all > PAGES_PER_CONNECTION));
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
         let table = format!("{}.{}", quoted(&relation.schema), quoted(&relation.name));
-        Plan { list, table, groups, filter, parts: vec![], enough, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page }
+        Plan { list, table, groups, filter, parts: vec![], enough, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page, most_groups: MOST_NUMBERS }
     }
 
     fn sql(&self, range: Range) -> String {
@@ -395,21 +409,22 @@ impl Plan {
     /// Every row comes as a group of its own.
     pub fn without_groups(&mut self) {
         if let Some(groups) = &mut self.groups {
-            groups.expected = Some(f64::INFINITY);
+            groups.only_rows = true;
         }
     }
 
     /// Whether groups hardly save anything, going by the estimates. It costs the server several times as much then to make them, and they still have to be sent.
     fn has_too_many_groups(&self) -> bool {
-        let (Some(groups), Some(pages)) = (&self.groups, self.pages) else { return false };
-        groups.expected.is_some_and(|expected| expected > pages.all as f64 * groups.rows_per_page * MOST_GROUPS)
+        let (Some(Groups { can_be_rows: true, expected, only_rows, .. }), Some(_)) = (&self.groups, self.pages) else { return false };
+        *only_rows || expected.is_some_and(|expected| expected.are_too_many())
     }
 
-    /// The same once a range with groups is finished. In a small one, there can be many although all of the table doesn't have more.
+    /// The same once a range with groups is finished. In a small one, there can be many although larger ones don't have more.
     fn returned_too_many_groups(&self, range: Range, groups: u64) -> bool {
-        let (Some(Groups { rows_per_page, .. }), Some(end), false) = (&self.groups, range.end, range.as_rows) else { return false };
+        let (Some(Groups { rows_per_page, can_be_rows: true, expected, .. }), Some(end), Some(pages), false) = (&self.groups, range.end, self.pages, range.as_rows) else { return false };
         let rows = (end - range.first) as f64 * rows_per_page;
-        rows > ROWS_FOR_JUDGING && groups as f64 > rows * MOST_GROUPS
+        let expected = expected.unwrap_or_else(|| ExpectedGroups::unknown(pages.all as f64 * rows_per_page));
+        rows > ROWS_FOR_JUDGING && expected.corrected(rows, groups as f64).are_too_many()
     }
 
     /// Asks a connection for a range.
@@ -448,18 +463,6 @@ impl Plan {
         }
         Ok(())
     }
-}
-
-/// About how many groups there are, if the statistics know that for all keys. Without any keys, it's one.
-fn expected_groups(relation: &Relation, keys: &[String], outputs: &[Output]) -> Option<f64> {
-    let rows = relation.estimated_rows?;
-    // The same key twice makes no more groups.
-    let keys = &outputs[..keys.len()];
-    let different = keys.iter().enumerate().filter(|(number, key)| keys[..*number].iter().all(|other| other.name != key.name)).map(|(_, key)| {
-        let different = relation.columns.iter().find(|column| column.name == key.name)?.estimates.as_ref()?.different;
-        Some(if different < 0.0 { -different * rows } else { different })
-    });
-    Some(different.product::<Option<f64>>()?.min(rows))
 }
 
 /// Some pages of a table.
@@ -552,6 +555,8 @@ pub struct Scan {
     /// How many connections it should have.
     most: usize,
     stage: Stage,
+    /// How many rows have come.
+    rows: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -593,7 +598,7 @@ impl Scan {
         let most = plan.connections().min(snapshot.most);
         let mut ranges = Ranges::new(plan.pages, plan.parts.len(), most as u64, if plan.can_end_early { FIRST_PAGES } else { MANY_PAGES });
         ranges.as_rows = plan.has_too_many_groups();
-        Scan { ranges, snapshot, plan, running: vec![], most, stage }
+        Scan { ranges, snapshot, plan, running: vec![], most, stage, rows: 0 }
     }
 
     /// The next rows, from any of the connections. `None` once there are no more. After an error, there are none either.
@@ -740,6 +745,10 @@ impl Scan {
             Event::Rows(rows) => {
                 let first = busy.ranges[0].first * self.plan.rows_per_page + busy.rows;
                 busy.rows += rows.len() as u64;
+                self.rows += rows.len() as u64;
+                if self.plan.groups.is_some() && self.rows > self.plan.most_groups {
+                    return Err(Error::Table(format!("it has more than {} groups, which is too many", self.plan.most_groups)));
+                }
                 part = Some(Part { rows, first });
             }
             Event::Done(_) => {

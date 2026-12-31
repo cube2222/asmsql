@@ -4,12 +4,13 @@ use crate::{
     Error,
     catalog::{Relation, RelationKind},
     conditions::{Filter, MOST_KEYS, only},
+    groups::Grouped,
     read::PartReader,
     rows::SIZE,
     scan::{MOST_BY_INDEX, Part as Rows, Plan, Scan, Snapshot},
     types::{Reading as ReadingColumn, readable, schema},
 };
-use extension::{Comparison, Counted, Estimate, FEW_KEYS, Fetch, Hints, Memory, NeededFiles, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Taken, Thread, Zone};
+use extension::{Comparison, Counted, Estimate, FEW_KEYS, Fetch, Grouping, Hints, Memory, NeededFiles, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Taken, Thread, Zone};
 use futures_util::{StreamExt, stream};
 use std::{collections::BTreeSet, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use tokio::sync::Notify;
@@ -117,20 +118,22 @@ impl RemoteTable {
 
     /// What the server can use of the hints, in a single query or in one for each range. For long lists of keys, that's only the smallest and largest one.
     fn filter(&self, hints: &Hints) -> Filter {
-        let mut hints = hints.clone();
+        let (all, mut hints) = (count_keys(hints), hints.clone());
         hints.key_conditions.retain(|condition| self.is_worth_it(condition.column, condition.numbers.len()));
         hints.text_key_conditions.retain(|condition| self.is_worth_it(condition.column, condition.texts.len()));
-        Filter::new(&hints, self.snapshot.is_utf8(), |number| {
+        let filter = Filter::new(&hints, self.snapshot.is_utf8(), |number| {
             let (number, reading) = &self.columns[number];
             (&self.relation.columns[*number], reading)
-        })
+        });
+        if count_keys(&hints) < all { filter.roughly() } else { filter }
     }
 
     /// Whether there's an index about a column with a condition. If not, nobody has to ask the server whether it would use one.
     fn has_index_for(&self, hints: &Hints) -> bool {
         let numbers = hints.conditions.iter().map(|condition| condition.column).chain(hints.key_conditions.iter().map(|condition| condition.column));
         let texts = hints.text_conditions.iter().map(|condition| condition.column).chain(hints.text_key_conditions.iter().map(|condition| condition.column));
-        let columns: BTreeSet<usize> = numbers.chain(texts).map(|column| self.columns[column].0).collect();
+        let nulls = hints.null_conditions.iter().map(|condition| condition.column);
+        let columns: BTreeSet<usize> = numbers.chain(texts).chain(nulls).map(|column| self.columns[column].0).collect();
         // Partitions can have indexes of their own.
         self.relation.kind == RelationKind::Partitioned || self.relation.indexes.iter().any(|index| index.columns.iter().flatten().any(|column| columns.contains(column)))
     }
@@ -216,81 +219,56 @@ impl RemoteTable {
         self.known.lock().unwrap().iter().find(|(known, count, _)| *count == keys && known == filter).map(|(.., way)| *way)
     }
 
-    /// With the name of the table, because the engine only knows the one of the query.
-    fn error(&self, error: Error) -> extension::Error {
-        let Relation { schema, name, .. } = &self.relation;
-        extension::Error::Unreadable(format!("{schema}.{name}: {error}"))
-    }
-}
-
-impl Table for RemoteTable {
-    fn schema(&self) -> Schema {
-        self.schema.clone()
-    }
-
     /// Asks the server whether it would use an index, if that isn't clear.
-    fn prepare<'s>(self: Arc<Self>, hints: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
-        Box::pin(async move {
-            let filter = self.filter(hints);
-            let plan = Plan::new(&self.relation, &self.columns, filter.clone(), None);
-            // Small tables and views are a single query anyway.
-            if filter.is_empty() || filter.is_never || !plan.has_ranges() || !self.has_index_for(hints) || self.known_way(&filter, hints).is_some() {
-                return Ok(());
-            }
-            let failed = |error| self.error(error);
-            let way = if self.has_few_rows(hints) {
-                Way::Index
-            } else if let Some(keys) = self.many_keys(hints) {
-                match self.is_for_parts(hints, &keys).await.map_err(failed)? {
-                    Some(true) => {
-                        // All of them are made before the first one is sent.
-                        Taken::new(self.parts(hints, &keys).iter().map(Filter::memory).sum(), memory)?.keep();
-                        Way::Parts
-                    }
-                    Some(false) => Way::Pages,
-                    None => return Ok(()),
+    async fn decide(&self, hints: &Hints, memory: &dyn Memory) -> Result<()> {
+        let filter = self.filter(hints);
+        let plan = Plan::new(&self.relation, &self.columns, filter.clone(), None);
+        // Small tables and views are a single query anyway.
+        if filter.is_empty() || filter.is_never || !plan.has_ranges() || !self.has_index_for(hints) || self.known_way(&filter, hints).is_some() {
+            return Ok(());
+        }
+        let failed = |error| self.error(error);
+        let way = if self.has_few_rows(hints) {
+            Way::Index
+        } else if let Some(keys) = self.many_keys(hints) {
+            match self.is_for_parts(hints, &keys).await.map_err(failed)? {
+                Some(true) => {
+                    // All of them are made before the first one is sent.
+                    Taken::new(self.parts(hints, &keys).iter().map(Filter::memory).sum(), memory)?.keep();
+                    Way::Parts
                 }
-            } else {
-                let Some(expected) = self.snapshot.explain(&[&plan]).await.map_err(failed)?.first().copied() else { return Ok(()) };
-                if expected.is_for_index(&self.relation) { Way::Index } else { Way::Pages }
-            };
-            self.known.lock().unwrap().push((filter, count_keys(hints), way));
-            Ok(())
-        })
+                Some(false) => Way::Pages,
+                None => return Ok(()),
+            }
+        } else {
+            let Some(expected) = self.snapshot.explain(&[&plan]).await.map_err(failed)?.first().copied() else { return Ok(()) };
+            if expected.is_for_index(&self.relation) { Way::Index } else { Way::Pages }
+        };
+        self.known.lock().unwrap().push((filter, count_keys(hints), way));
+        Ok(())
     }
 
-    fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
-        let columns: Vec<_> = with.wanted.columns.iter().map(|wanted| {
-            let (number, reading) = self.columns[wanted.number].clone();
-            (number, if wanted.ty.is_large() { reading.into_large() } else { reading })
-        }).collect();
-        let hints = &with.wanted.hints;
-        let plan = if with.is_sample {
-            let Some(plan) = Plan::sample(&self.relation, &columns, SAMPLED_PAGES) else {
-                // The planner goes on without one. A view could take as long for a few rows as for all of them.
-                let none = Err(extension::Error::Unsupported("a sample of a view in PostgreSQL".into()));
-                let plan = Arc::new(Plan::new(&self.relation, &columns, Filter::default(), None));
-                return Reading::new(None, stream::iter([none]).boxed(), TableReader { table: self, plan, with }, &with);
-            };
-            plan
-        } else {
-            let mut plan = Plan::new(&self.relation, &columns, self.filter(hints), hints.enough);
-            plan.can_end_early = hints.can_end_early;
-            let how = match self.known_way(&plan.filter, hints) {
-                Some(Way::Index) => {
-                    plan.use_index();
-                    ""
-                }
-                Some(Way::Parts) => {
-                    plan.use_index_for_parts(self.many_keys(hints).map_or(vec![], |keys| self.parts(hints, &keys)));
-                    ", some keys at a time"
-                }
-                _ if plan.has_ranges() => ", some pages at a time",
-                _ => "",
-            };
-            with.progress.note(&|| format!("PostgreSQL is asked for `{}`{how}", plan.description()));
-            plan
+    /// The same plan, but read in the way that was [decided on](Self::decide) for these conditions.
+    fn with_best_way(&self, mut plan: Plan, hints: &Hints, with: &ReadWith) -> Plan {
+        let how = match self.known_way(&plan.filter, hints) {
+            Some(Way::Index) => {
+                plan.use_index();
+                ""
+            }
+            Some(Way::Parts) => {
+                plan.use_index_for_parts(self.many_keys(hints).map_or(vec![], |keys| self.parts(hints, &keys)));
+                ", some keys at a time"
+            }
+            _ if plan.has_ranges() => ", some pages at a time",
+            _ => "",
         };
+        with.progress.note(&|| format!("PostgreSQL is asked for `{}`{how}", plan.description()));
+        plan
+    }
+
+    /// Starts to read what the server is asked for.
+    fn start<'s>(self: Arc<Self>, plan: Plan, with: ReadWith<'s>) -> Reading<'s> {
+        let hints = &with.wanted.hints;
         let plan = Arc::new(plan);
         let (scan, table) = (Scan::new(self.snapshot.clone(), plan.clone()), self.clone());
         let in_use = Arc::new(InUse::default());
@@ -320,6 +298,55 @@ impl Table for RemoteTable {
         Reading { each, ahead: [first, AHEAD].map(|bytes| bytes.min(with.most)), ..Reading::new(None, parts.boxed(), TableReader { table: self, plan, with }, &with) }
     }
 
+    /// With the name of the table, because the engine only knows the one of the query.
+    fn error(&self, error: Error) -> extension::Error {
+        let Relation { schema, name, .. } = &self.relation;
+        extension::Error::Unreadable(format!("{schema}.{name}: {error}"))
+    }
+}
+
+impl Table for RemoteTable {
+    fn schema(&self) -> Schema {
+        self.schema.clone()
+    }
+
+    fn prepare<'s>(self: Arc<Self>, hints: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
+        Box::pin(async move { self.decide(hints, memory).await })
+    }
+
+    fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        let columns: Vec<_> = with.wanted.columns.iter().map(|wanted| {
+            let (number, reading) = self.columns[wanted.number].clone();
+            (number, if wanted.ty.is_large() { reading.into_large() } else { reading })
+        }).collect();
+        let hints = &with.wanted.hints;
+        let plan = if with.is_sample {
+            let Some(plan) = Plan::sample(&self.relation, &columns, SAMPLED_PAGES) else {
+                // The planner goes on without one. A view could take as long for a few rows as for all of them.
+                let none = Err(extension::Error::Unsupported("a sample of a view in PostgreSQL".into()));
+                let plan = Arc::new(Plan::new(&self.relation, &columns, Filter::default(), None));
+                return Reading::new(None, stream::iter([none]).boxed(), TableReader { table: self, plan, with }, &with);
+            };
+            plan
+        } else {
+            let mut plan = Plan::new(&self.relation, &columns, self.filter(hints), hints.enough);
+            plan.can_end_early = hints.can_end_early;
+            self.with_best_way(plan, hints, &with)
+        };
+        self.start(plan, with)
+    }
+
+    fn grouped(self: Arc<Self>, wanted: &Grouping) -> Option<Arc<dyn Table>> {
+        // All keys have to be in there, and not only their range.
+        let filter = self.filter(&wanted.conditions);
+        let groups = Grouped::new(&self.relation, &self.columns, &wanted.keys, &wanted.partial)?;
+        if !filter.is_exact() || groups.are_too_many() {
+            return None;
+        }
+        let schema = groups.schema(self.schema.facts.most_rows);
+        Some(Arc::new(GroupedTable { of: self, conditions: wanted.conditions.clone(), groups, schema }))
+    }
+
     fn has_large_decimals(&self) -> bool {
         true
     }
@@ -334,6 +361,45 @@ impl Table for RemoteTable {
 
     fn is_for_one_thread(&self, _: &[bool]) -> bool {
         self.relation.pages.is_some_and(|pages| pages.all <= FEW_PAGES)
+    }
+}
+
+/// Groups that the server makes of a table, for one range of pages after the other.
+struct GroupedTable {
+    of: Arc<RemoteTable>,
+    /// Exactly these rows count.
+    conditions: Hints,
+    groups: Grouped,
+    schema: Schema,
+}
+
+impl Table for GroupedTable {
+    fn schema(&self) -> Schema {
+        self.schema.clone()
+    }
+
+    fn prepare<'s>(self: Arc<Self>, _: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
+        Box::pin(async move { self.of.decide(&self.conditions, memory).await })
+    }
+
+    fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        let RemoteTable { relation, .. } = &*self.of;
+        let columns: Vec<usize> = with.wanted.columns.iter().map(|wanted| wanted.number).collect();
+        let mut plan = self.groups.plan(relation, &columns, self.of.filter(&self.conditions));
+        for (number, wanted) in with.wanted.columns.iter().enumerate().filter(|(_, wanted)| wanted.ty.is_large()) {
+            debug_assert!(plan.columns[number].reading.ty.can_be_large(), "{:?}", wanted.ty);
+            plan.make_large(number);
+        }
+        let plan = self.of.with_best_way(plan, &self.conditions, &with);
+        self.of.clone().start(plan, with)
+    }
+
+    fn has_large_decimals(&self) -> bool {
+        true
+    }
+
+    fn is_for_one_thread(&self, needed: &[bool]) -> bool {
+        self.of.is_for_one_thread(needed)
     }
 }
 

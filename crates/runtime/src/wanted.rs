@@ -45,6 +45,7 @@ impl InFiles {
             text_conditions: scan.text_conditions.clone(),
             key_conditions: scan.key_conditions.clone(),
             text_key_conditions: scan.text_key_conditions.clone(),
+            null_conditions: scan.null_conditions.clone(),
             enough: scan.enough,
             best: scan.best_first.as_ref().map(|best| best_rows(best, scan.is_filtered)),
             can_end_early: scan.can_end_early,

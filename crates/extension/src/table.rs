@@ -1,6 +1,6 @@
 //! What the engine asks a table.
 
-use crate::{BoxFuture, Hints, Memory, NeededFiles, Piece, ReadWith, Reading, Result, Schema, Statistics, Storage, Type};
+use crate::{BoxFuture, Grouping, Hints, Memory, NeededFiles, Piece, ReadWith, Reading, Result, Schema, Statistics, Storage, Type};
 use std::{any::Any, collections::BTreeSet, future::ready, pin::Pin, sync::Arc};
 
 /// How many keys of a join a table wants to know, unless it says [something else](Table::most_keys).
@@ -52,6 +52,15 @@ pub trait Table: Any + Send + Sync {
     /// a list takes about as long as sorting it, so a table should only ask for a long one if that saves it much more.
     fn most_keys(&self) -> usize {
         FEW_KEYS
+    }
+
+    /// A table with groups of these rows, if it can make them where the rows are, such as on a server. It's `None` unless all of it means exactly the same there as in the engine, or if it isn't worth it, for
+    /// example because there are about as many groups as rows.
+    ///
+    /// The same group can come any number of times, and the engine puts them together. The columns are the keys, with the types that they have here, and then one for each partial result: counts are a
+    /// [`Type::Int64`] and never null, a sum is a decimal with up to 38 digits for that type and for decimals, and a [`Type::Int64`] for smaller ones, and everything else has the type of its column.
+    fn grouped(self: Arc<Self>, _wanted: &Grouping) -> Option<Arc<dyn Table>> {
+        None
     }
 
     /// How many [places](crate::ReadBatch::places) for rows the last file has at most.

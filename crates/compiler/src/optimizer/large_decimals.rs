@@ -20,7 +20,7 @@
 //!
 //! If something isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
-use super::{Planner, Then};
+use super::{Planner, Then, group_first::average};
 use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned, facts_of_sides};
 use std::{cell::Cell, collections::{BTreeMap, HashMap}};
 
@@ -158,16 +158,9 @@ impl Planner<'_> {
             let mut has_large = exprs.any(|expr| !expr.find(is_large_value).is_empty());
             let mut is_changed = has_large;
             plan.tables_mut().into_iter().for_each(|(origin, facts)| origin.for_each(facts, &mut |origin, facts| {
-                if !matches!(origin, Origin::Table(table) if self.sources[*table].has_large_decimals) {
-                    return;
-                }
-                for column in facts.columns.iter_mut().filter(|column| column.ty.can_be_large()) {
-                    // That's what the statistics say, or there are none.
-                    let is_large = column.bounds.min == i64::MIN || column.bounds.max == i64::MAX;
-                    if is_large || self.options.only_large_decimals {
-                        *column = enlarged(column);
-                        (has_large, is_changed) = (has_large || is_large, true);
-                    }
+                if matches!(origin, Origin::Table(table) if self.sources[*table].has_large_decimals) {
+                    let (is_large, has_changed) = self.enlarge_columns(facts, &|_| false);
+                    (has_large, is_changed) = (has_large || is_large, is_changed || has_changed);
                 }
             }));
             if !is_changed {
@@ -179,6 +172,28 @@ impl Planner<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Those columns of a table that can need 128 bits, and `others` that have them already. Returns whether there are any, and whether something has changed.
+    fn enlarge_columns(&self, facts: &mut Facts, others: &dyn Fn(usize) -> bool) -> (bool, bool) {
+        let (mut has_large, mut is_changed) = (false, false);
+        for (number, column) in facts.columns.iter_mut().enumerate().filter(|(_, column)| column.ty.can_be_large()) {
+            // That's what the statistics say, or there are none.
+            let is_large = column.bounds.min == i64::MIN || column.bounds.max == i64::MAX || others(number);
+            if is_large || self.options.only_large_decimals {
+                *column = enlarged(column);
+                (has_large, is_changed) = (has_large || is_large, true);
+            }
+        }
+        (has_large, is_changed)
+    }
+
+    /// Gives a query a plan that reads another table than before, some of whose columns can need 128 bits, and `others` certainly do. Returns whether that's possible.
+    pub(super) fn set_plan_with_table(&mut self, number: usize, mut plan: Plan, others: &dyn Fn(usize) -> bool) -> bool {
+        plan.tables_mut().into_iter().for_each(|(_, facts)| {
+            self.enlarge_columns(facts, others);
+        });
+        plan.with_types_of(&HashMap::new()).is_some_and(|(plan, types)| self.set_plan_with_types(number, plan, types))
     }
 
     /// Changes a query, and all that read it. These have to know which columns of its result have another type than before. Returns whether that's possible: some of them could do
@@ -527,7 +542,7 @@ impl Aggregate {
             None => Expr::of_pieces([(); PIECES as usize].map(|()| next()), scale),
         };
         match columns.next() {
-            Some(count) => Expr::float_arithmetic(Arithmetic::Divide, sum.large_to_float(), count.convert(Type::Float64)),
+            Some(count) => average(sum, count),
             None => sum,
         }
     }

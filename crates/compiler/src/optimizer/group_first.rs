@@ -516,12 +516,7 @@ impl<'a> Grouped<'a> {
                 // The sum may need more than 64 bits, and decimals can get 128.
                 let as_decimal = |value: &Expr| if let Type::Int32 | Type::Int64 = value.ty { value.clone().cast(Type::Decimal { digits: types::MAX_DIGITS, scale: 0 }) } else { value.clone() };
                 let (sum, count) = (self.sum(value, &as_decimal)?, self.total(Aggregate::Sum(self.count(value)?)));
-                let float = |number: Expr| if number.ty.is_float() { number } else { number.convert(Type::Float64) };
-                // As for any average, the point of a decimal is only put in at the end.
-                let Type::Decimal { scale, .. } = sum.ty else { return Some(Expr::float_arithmetic(Arithmetic::Divide, float(sum), float(count))) };
-                let unit = types::float(10f64.powi(scale as i32), Type::Float64);
-                let units = if scale == 0 { float(count) } else { Expr::float_arithmetic(Arithmetic::Multiply, float(count), unit) };
-                Expr::float_arithmetic(Arithmetic::Divide, float(sum.cast(Type::Int64)), units)
+                average(sum, count)
             }
             Aggregate::Min(value) | Aggregate::Max(value) | Aggregate::Bits { of: value, is_xor: false } if self.is_own(value) => {
                 let partial = self.of_groups(aggregate.clone(), value, self.without_row(value))?;
@@ -654,6 +649,20 @@ impl<'a> Grouped<'a> {
             _ => product(typed(&self.moved(value)), self.times()),
         }
     }
+}
+
+/// The average of some values, given their sum and how many they are.
+pub(super) fn average(sum: Expr, count: Expr) -> Expr {
+    let float = |number: Expr| if number.ty.is_float() { number } else { number.convert(Type::Float64) };
+    // As for any average, the point of a decimal is only put in at the end.
+    let (scale, sum) = match sum.ty {
+        Type::Decimal { scale, .. } => (scale, float(sum.cast(Type::Int64))),
+        Type::LargeDecimal { digits, scale } => (scale, sum.as_text(Type::LargeDecimal { digits, scale: 0 }).large_to_float()),
+        _ => return Expr::float_arithmetic(Arithmetic::Divide, float(sum), float(count)),
+    };
+    let unit = types::float(10f64.powi(scale as i32), Type::Float64);
+    let units = if scale == 0 { float(count) } else { Expr::float_arithmetic(Arithmetic::Multiply, float(count), unit) };
+    Expr::float_arithmetic(Arithmetic::Divide, sum, units)
 }
 
 /// What's added up in a sum of exact numbers, and whether it's subtracted. Floats would lose digits if it's done in another order.

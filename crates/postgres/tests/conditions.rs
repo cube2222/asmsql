@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Postgres, ask, open, settings};
-use extension::{Comparison, Condition, Hints, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Zone, float_order};
+use extension::{Comparison, Condition, Hints, KeyCondition, NullCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Zone, float_order};
 use postgres::{
     Server,
     catalog::{Name, Order, Relation},
@@ -79,7 +79,11 @@ async fn read(snapshot: &Arc<Snapshot>, relation: &Relation, filter: Filter, eno
 
 /// Whether a row matches, going by our own rules.
 fn matches(hints: &Hints, value: &Option<Known>) -> bool {
+    if hints.null_conditions.iter().any(|condition| condition.is_null != value.is_none()) {
+        return false;
+    }
     match value {
+        None if hints.conditions.is_empty() && hints.key_conditions.is_empty() && hints.text_conditions.is_empty() && hints.text_key_conditions.is_empty() => true,
         None => false,
         Some(Known::Number(number)) => hints.conditions.iter().all(|condition| condition.op.holds(*number, condition.constant)) && hints.key_conditions.iter().all(|condition| condition.numbers.contains(number)),
         Some(Known::Bytes(bytes)) => {
@@ -91,6 +95,12 @@ fn matches(hints: &Hints, value: &Option<Known>) -> bool {
 /// Mostly values that are there, or close to them.
 fn hints(random: &mut Random, known: &[Known]) -> Hints {
     let mut hints = Hints::default();
+    if random.below(8) == 0 {
+        hints.null_conditions.push(NullCondition { column: 1, is_null: random.below(2) == 0 });
+        if random.below(3) > 0 {
+            return hints;
+        }
+    }
     match &known[0] {
         Known::Number(_) => {
             let number = |random: &mut Random| {
@@ -140,8 +150,8 @@ fn hints(random: &mut Random, known: &[Known]) -> Hints {
     hints
 }
 
-/// Compares them for a table with an `id` and another column. Returns how many rows came, and how many of them were needed.
-async fn compare(url: &str, table: &str, random: &mut Random, count: usize) -> [usize; 2] {
+/// Compares them for a table with an `id` and another column. Returns how many rows came, how many of them were needed, and which part of the filters was exact.
+async fn compare(url: &str, table: &str, random: &mut Random, count: usize) -> (usize, usize, f64) {
     let server = Arc::new(Server::new(settings(url)).unwrap());
     let (snapshot, relations) = Snapshot::open(server, &[name(table)], 1).await.unwrap_or_else(|error| panic!("{table}: {error}"));
     let relation = &relations[0];
@@ -150,7 +160,7 @@ async fn compare(url: &str, table: &str, random: &mut Random, count: usize) -> [
     let mut known: Vec<Known> = all.values().flatten().cloned().collect();
     known.sort();
     known.dedup();
-    let mut counts = [0, 0];
+    let (mut came, mut needed_in_all, mut exact, mut filters) = (0, 0, 0, 0);
     // Each text comes before the same one with a space, also for a `char(n)`.
     let with_space = known.iter().filter_map(|known| match known {
         Known::Bytes(bytes) => {
@@ -167,48 +177,51 @@ async fn compare(url: &str, table: &str, random: &mut Random, count: usize) -> [
         for (id, value) in &needed {
             assert!(found.get(id) == Some(value), "{table}: {value:?} is missing with {hints:?}, which is {filter:?}");
         }
-        counts = [counts[0] + found.len(), counts[1] + needed.len()];
+        if filter.is_exact() {
+            assert_eq!(found.len(), needed.len(), "{table}: too many rows with {hints:?}, which is {filter:?}: {found:?}");
+        }
+        (came, needed_in_all, exact, filters) = (came + found.len(), needed_in_all + needed.len(), exact + filter.is_exact() as usize, filters + 1);
     }
-    counts
+    (came, needed_in_all, exact as f64 / filters as f64)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn all_types() {
     let Some(server) = &*SERVER else { return };
     let texts = "'', 'a', 'A', 'b', 'B', 'ab', 'aB', 'Ab', 'abc', 'zebra', 'Zebra', 'żółć', 'ÿ', 'é', 'e', 'E', '\u{ffff}', '\u{10000}', 'a b', 'a-b', 'ab ', '1', '10', '2'";
-    // Each with whether exactly the rows come that are needed. For texts, some conditions are about bytes that no text can have, and the opposite of these isn't passed on.
-    let types: Vec<(&str, String, bool)> = vec![
-        ("boolean", "true, false".into(), true),
-        ("smallint", "0, 1, -1, 5, -32768, 32767".into(), true),
-        ("integer", "0, 1, -1, 5, -2147483648, 2147483647, 1000000".into(), true),
-        ("bigint", "0, 1, -1, 5, -9223372036854775808, 9223372036854775807, 2147483648".into(), true),
-        ("oid", "0, 1, 4294967295, 2147483648".into(), true),
-        ("real", "0, '-0', 1.5, -1.5, 1e-40, 'NaN', 'infinity', '-infinity', 3e38".into(), true),
-        ("double precision", "0, '-0', 1.5, -1.5, 1e-320, 'NaN', 'infinity', '-infinity', 1e300".into(), true),
-        ("numeric(9, 2)", "0, 0.01, -0.01, 1.5, 9999999.99, -9999999.99, 1000000".into(), true),
-        ("numeric(18, 4)", "0, 0.0001, -0.01, 1.5, 99999999999999.9999, 1000000".into(), true),
-        ("numeric(5, -2)", "0, 100, -1200, 9999900".into(), true),
-        ("numeric(30, 3)", "0, 0.001, -0.01, 1.5, 9223372036854775.807, -9223372036854775.807".into(), true),
-        ("numeric", "0, 0.001, -0.01, 1.5, 1000000".into(), true),
-        ("date", "'1970-01-01', '2024-02-29', '4714-11-24 BC', '5874897-12-31', 'infinity', '-infinity', '2000-01-01'".into(), true),
-        ("time", "'00:00', '00:00:00.000001', '12:00', '24:00'".into(), true),
-        ("timestamp", "'1970-01-01', '2024-02-29 12:00', '4714-11-24 BC', '294246-12-31', 'infinity', '-infinity', '2000-01-01'".into(), true),
-        ("timestamptz", "'1970-01-01', '2024-02-29 12:00', '4714-11-24 00:00Z BC', '294246-12-31', 'infinity', '-infinity', '2000-01-01'".into(), true),
-        ("text", texts.into(), false),
-        ("varchar(20)", texts.into(), false),
-        ("text COLLATE \"C\"", texts.into(), false),
-        ("text COLLATE \"en-US-x-icu\"", texts.into(), false),
+    // Each with how often exactly the rows come that are needed, at least.
+    let types: Vec<(&str, String, f64)> = vec![
+        ("boolean", "true, false".into(), 1.0),
+        ("smallint", "0, 1, -1, 5, -32768, 32767".into(), 1.0),
+        ("integer", "0, 1, -1, 5, -2147483648, 2147483647, 1000000".into(), 1.0),
+        ("bigint", "0, 1, -1, 5, -9223372036854775808, 9223372036854775807, 2147483648".into(), 1.0),
+        ("oid", "0, 1, 4294967295, 2147483648".into(), 1.0),
+        ("real", "0, '-0', 1.5, -1.5, 1e-40, 'NaN', 'infinity', '-infinity', 3e38".into(), 1.0),
+        ("double precision", "0, '-0', 1.5, -1.5, 1e-320, 'NaN', 'infinity', '-infinity', 1e300".into(), 1.0),
+        ("numeric(9, 2)", "0, 0.01, -0.01, 1.5, 9999999.99, -9999999.99, 1000000".into(), 1.0),
+        ("numeric(18, 4)", "0, 0.0001, -0.01, 1.5, 99999999999999.9999, 1000000".into(), 1.0),
+        ("numeric(5, -2)", "0, 100, -1200, 9999900".into(), 1.0),
+        ("numeric(30, 3)", "0, 0.001, -0.01, 1.5, 9223372036854775.807, -9223372036854775.807".into(), 0.8),
+        ("numeric", "0, 0.001, -0.01, 1.5, 1000000".into(), 0.8),
+        ("date", "'1970-01-01', '2024-02-29', '4714-11-24 BC', '5874897-12-31', 'infinity', '-infinity', '2000-01-01'".into(), 1.0),
+        ("time", "'00:00', '00:00:00.000001', '12:00', '24:00'".into(), 1.0),
+        ("timestamp", "'1970-01-01', '2024-02-29 12:00', '4714-11-24 BC', '294246-12-31', 'infinity', '-infinity', '2000-01-01'".into(), 1.0),
+        ("timestamptz", "'1970-01-01', '2024-02-29 12:00', '4714-11-24 00:00Z BC', '294246-12-31', 'infinity', '-infinity', '2000-01-01'".into(), 1.0),
+        ("text", texts.into(), 1.0),
+        ("varchar(20)", texts.into(), 1.0),
+        ("text COLLATE \"C\"", texts.into(), 1.0),
+        ("text COLLATE \"en-US-x-icu\"", texts.into(), 1.0),
         // Here, `a` and `A` are the same for the server.
-        ("text COLLATE any_case", texts.into(), false),
-        ("char(6)", texts.into(), false),
-        ("name", texts.into(), false),
-        ("bytea", "'\\x', '\\x00', '\\x0001', '\\xff', '\\xff00', '\\x61', '\\x6162'".into(), false),
-        ("uuid", "'00000000-0000-0000-0000-000000000000', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', 'ffffffff-ffff-ffff-ffff-ffffffffffff', '0fffffff-ffff-ffff-ffff-ffffffffffff'".into(), false),
-        ("color", "'red', 'green', 'Blue'".into(), false),
-        ("jsonb", "'{\"b\": 1}', '1', '\"a\"', 'null'".into(), false),
-        ("inet", "'192.168.0.1/24', '::1', '10.0.0.1'".into(), false),
+        ("text COLLATE any_case", texts.into(), 0.3),
+        ("char(6)", texts.into(), 0.6),
+        ("name", texts.into(), 1.0),
+        ("bytea", "'\\x', '\\x00', '\\x0001', '\\xff', '\\xff00', '\\x61', '\\x6162'".into(), 1.0),
+        ("uuid", "'00000000-0000-0000-0000-000000000000', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', 'ffffffff-ffff-ffff-ffff-ffffffffffff', '0fffffff-ffff-ffff-ffff-ffffffffffff'".into(), 0.3),
+        ("color", "'red', 'green', 'Blue'".into(), 1.0),
+        ("jsonb", "'{\"b\": 1}', '1', '\"a\"', 'null'".into(), 1.0),
+        ("inet", "'192.168.0.1/24', '::1', '10.0.0.1'".into(), 1.0),
         // Nothing is passed on for these.
-        ("interval", "'1 day', '24 hours', '1 month', '0'".into(), false),
+        ("interval", "'1 day', '24 hours', '1 month', '0'".into(), 0.0),
     ];
     let mut sql = vec![
         "CREATE COLLATION any_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false)".to_string(),
@@ -223,10 +236,12 @@ async fn all_types() {
     }
     let url = database(server, "conditions", "", &sql).await;
     let mut random = Random(1);
-    for (number, (ty, _, is_exact)) in types.iter().enumerate() {
-        let [came, needed] = compare(&url, &format!("t{number}"), &mut random, 150).await;
-        println!("{ty}: {came} rows came, and {needed} of them were needed");
-        assert!(if *is_exact { came == needed } else { came < 4 * needed || *ty == "interval" }, "{ty}: {came}, {needed}");
+    for (number, (ty, _, least)) in types.iter().enumerate() {
+        let (came, needed, exact) = compare(&url, &format!("t{number}"), &mut random, 150).await;
+        println!("{ty}: {came} rows came, and {needed} of them were needed. {:.0}% of the filters were exact", 100.0 * exact);
+        assert!(came < 4 * needed || *ty == "interval", "{ty}: {came}, {needed}");
+        // Of an interval, the server only gets whether it's null.
+        assert!(exact >= *least && (*ty != "interval" || exact < 0.3), "{ty}: {exact} of the filters were exact");
         assert!(needed > 0, "{ty}");
     }
 }

@@ -3,12 +3,12 @@
 mod common;
 
 use common::{Postgres, ask, open, settings};
-use extension::{Comparison, Condition, Hints, Zone};
+use extension::{Comparison, Condition, Hints, Partial, Zone};
 use postgres::{
     Server,
     catalog::{Name, Relation},
     conditions::Filter,
-    groups::{Aggregate, Grouped, Grouping, Merge},
+    groups::Grouped,
     read::{PartReader, Value},
     scan::{CONNECTIONS, Plan, Scan, Snapshot},
     types::{Reading, readable},
@@ -32,13 +32,12 @@ enum Known {
     Bytes(Vec<u8>),
 }
 
-/// The result of an aggregate. An average is its sum and its count.
+/// The result of an aggregate.
 #[derive(Clone, Debug, PartialEq)]
 enum Total {
     Count(i64),
     Sum(Option<i128>),
     Best(Option<Known>),
-    Average(Option<i128>, i64),
 }
 
 /// All rows, where decimals with many digits are read as large ones.
@@ -89,34 +88,35 @@ fn grouped(rows: &[Vec<Known>], keys: &[usize], totals: impl Fn(&[&Vec<Known>]) 
     groups.into_iter().map(|(key, rows)| (key, totals(&rows))).collect()
 }
 
-/// As the query means it.
-fn directly(rows: &[Vec<Known>], Grouping { keys, aggregates }: &Grouping) -> BTreeMap<Vec<Known>, Vec<Total>> {
-    grouped(rows, keys, |rows| {
+/// Aggregates of rows, with the columns that they are about.
+fn totals(rows: &[&Vec<Known>], wanted: &[Partial]) -> Vec<Total> {
+    let of = |column: usize| rows.iter().map(move |row| row[column].clone());
+    wanted.iter().map(|wanted| match *wanted {
+        Partial::Rows => Total::Count(rows.len() as i64),
+        Partial::Count(column) => Total::Count(of(column).filter(|value| *value != Known::Null).count() as i64),
+        Partial::Sum(column) => Total::Sum(sum(of(column))),
+        Partial::Min(column) => Total::Best(best(of(column), true)),
+        Partial::Max(column) => Total::Best(best(of(column), false)),
+    }).collect()
+}
+
+/// Out of what the server has made of each range. The partial results come after the keys.
+fn merged(rows: &[Vec<Known>], keys: usize, wanted: &[Partial]) -> BTreeMap<Vec<Known>, Vec<Total>> {
+    grouped(rows, &(0..keys).collect::<Vec<_>>(), |rows| {
         let of = |column: usize| rows.iter().map(move |row| row[column].clone());
-        let count = |column: usize| of(column).filter(|value| *value != Known::Null).count() as i64;
-        aggregates.iter().map(|aggregate| match *aggregate {
-            Aggregate::CountAll => Total::Count(rows.len() as i64),
-            Aggregate::Count(column) => Total::Count(count(column)),
-            Aggregate::Sum(column) => Total::Sum(sum(of(column))),
-            Aggregate::Average(column) => Total::Average(sum(of(column)), count(column)),
-            Aggregate::Min(column) => Total::Best(best(of(column), true)),
-            Aggregate::Max(column) => Total::Best(best(of(column), false)),
+        wanted.iter().zip(keys..).map(|(wanted, column)| match wanted {
+            Partial::Rows | Partial::Count(_) => Total::Count(sum(of(column)).unwrap_or(0) as i64),
+            Partial::Sum(_) => Total::Sum(sum(of(column))),
+            Partial::Min(_) => Total::Best(best(of(column), true)),
+            Partial::Max(_) => Total::Best(best(of(column), false)),
         }).collect()
     })
 }
 
-/// Out of what the server has made of each range.
-fn merged(rows: &[Vec<Known>], keys: usize, merges: &[Merge]) -> BTreeMap<Vec<Known>, Vec<Total>> {
-    grouped(rows, &(0..keys).collect::<Vec<_>>(), |rows| {
-        let of = |column: usize| rows.iter().map(move |row| row[column].clone());
-        merges.iter().map(|merge| match *merge {
-            Merge::Count(column) => Total::Count(sum(of(column)).unwrap_or(0) as i64),
-            Merge::Sum(column) => Total::Sum(sum(of(column))),
-            Merge::Average { sum: column, count } => Total::Average(sum(of(column)), sum(of(count)).unwrap_or(0) as i64),
-            Merge::Min(column) => Total::Best(best(of(column), true)),
-            Merge::Max(column) => Total::Best(best(of(column), false)),
-        }).collect()
-    })
+/// All columns of the groups.
+fn plan(relation: &Relation, columns: &[(usize, Reading)], keys: &[usize], wanted: &[Partial], filter: Filter) -> Option<Plan> {
+    let groups = Grouped::new(relation, columns, keys, wanted)?;
+    Some(groups.plan(relation, &(0..keys.len() + wanted.len()).collect::<Vec<_>>(), filter))
 }
 
 async fn database(server: &Postgres, name: &str, sql: &[&str]) -> String {
@@ -162,22 +162,20 @@ async fn random_groups() {
         while possible < if table == "t" { 15 } else { 5 } {
             let column = |random: &mut Random| random.below(columns.len());
             // Never by the first one, which is different for each row.
-            let keys = (0..random.below(3)).map(|_| 1 + random.below(columns.len() - 1)).collect();
-            let aggregates = (0..1 + random.below(4)).map(|_| match random.below(6) {
-                0 => Aggregate::CountAll,
-                1 => Aggregate::Count(column(&mut random)),
-                2 => Aggregate::Sum(column(&mut random)),
-                3 => Aggregate::Average(column(&mut random)),
-                4 => Aggregate::Min(column(&mut random)),
-                _ => Aggregate::Max(column(&mut random)),
+            let keys: Vec<usize> = (0..random.below(3)).map(|_| 1 + random.below(columns.len() - 1)).collect();
+            let wanted: Vec<Partial> = (0..1 + random.below(4)).map(|_| match random.below(5) {
+                0 => Partial::Rows,
+                1 => Partial::Count(column(&mut random)),
+                2 => Partial::Sum(column(&mut random)),
+                3 => Partial::Min(column(&mut random)),
+                _ => Partial::Max(column(&mut random)),
             }).collect();
-            let grouping = Grouping { keys, aggregates };
             let hints = Hints { conditions: if random.below(3) == 0 { vec![Condition { column: 0, op: Comparison::Le, constant: 40_000 }] } else { vec![] }, ..Hints::default() };
             let filter = Filter::new(&hints, true, |number| (&relation.columns[columns[number].0], &columns[number].1));
-            let Some(Grouped { mut plan, merges }) = Grouped::new(&relation, &columns, &grouping, filter) else { continue };
+            let Some(mut plan) = plan(&relation, &columns, &keys, &wanted, filter) else { continue };
             possible += 1;
             let needed: Vec<Vec<Known>> = all.iter().filter(|row| hints.conditions.is_empty() || matches!(row[0], Known::Number(..=40_000))).cloned().collect();
-            let expected = directly(&needed, &grouping);
+            let expected = grouped(&needed, &keys, |rows| totals(rows, &wanted));
             let as_rows = possible % 3 == 0;
             if as_rows {
                 plan.without_groups();
@@ -186,9 +184,9 @@ async fn random_groups() {
             let found = rows(&snapshot, plan).await;
             if !as_rows {
                 fewest = fewest.min(found.len());
-                assert!(found.len() <= 50 * expected.len(), "{grouping:?}: {} rows for {} groups", found.len(), expected.len());
+                assert!(found.len() <= 50 * expected.len(), "{keys:?}, {wanted:?}: {} rows for {} groups", found.len(), expected.len());
             }
-            assert_eq!(merged(&found, grouping.keys.len(), &merges), expected, "{grouping:?} with {names:?}");
+            assert_eq!(merged(&found, keys.len(), &wanted), expected, "{keys:?}, {wanted:?} with {names:?}");
         }
         assert!(fewest < 100, "{fewest}");
     }
@@ -200,10 +198,10 @@ async fn left_out() {
     let Some(server) = &*SERVER else { return };
     let url = database(server, "left_out", &["CREATE TABLE t (a float8, b numeric, c integer[], d text, e bytea, f uuid, g json, h interval)"]).await;
     let (_, relation, columns) = snapshot(&url, "t").await;
-    let is_possible = |keys: &[usize], aggregates: &[Aggregate]| Grouped::new(&relation, &columns, &Grouping { keys: keys.to_vec(), aggregates: aggregates.to_vec() }, Filter::default()).is_some();
+    let is_possible = |keys: &[usize], wanted: &[Partial]| Grouped::new(&relation, &columns, keys, wanted).is_some();
     assert_eq!((0..8).map(|key| is_possible(&[key], &[])).collect::<Vec<_>>(), [false, false, false, true, true, true, true, true]);
-    assert!((0..8).all(|column| is_possible(&[], &[Aggregate::CountAll, Aggregate::Count(column)]) && !is_possible(&[], &[Aggregate::Sum(column)])));
-    assert_eq!((0..8).map(|column| is_possible(&[], &[Aggregate::Max(column)])).collect::<Vec<_>>(), [false, false, false, true, false, false, true, false]);
+    assert!((0..8).all(|column| is_possible(&[], &[Partial::Rows, Partial::Count(column)]) && !is_possible(&[], &[Partial::Sum(column)])));
+    assert_eq!((0..8).map(|column| is_possible(&[], &[Partial::Max(column)])).collect::<Vec<_>>(), [false, false, false, true, false, false, true, false]);
 }
 
 /// If there are many groups, the rows come instead, and nobody has to say so.
@@ -211,18 +209,16 @@ async fn left_out() {
 async fn too_many_groups() {
     let Some(server) = Postgres::start("ssl = off\nlog_statement = 'all'", |_| {}) else { return };
     let url = database(&server, "many", &[
-        "CREATE TABLE t AS SELECT n AS id, n % 10 AS few, n AS unexpected, repeat('x', 20) AS filler, n % 1000 AS more FROM generate_series(1, 2000000) AS s(n)",
+        "CREATE TABLE t AS SELECT n AS id, n % 10 AS few, n AS unexpected, repeat('x', 20) AS filler, n % 1000 AS more, n * 7919::int8 % 100000 AS spread, n / 20 AS in_order FROM generate_series(1, 2000000) AS s(n)",
         // This is what the statistics say after that.
         "ALTER TABLE t ALTER COLUMN unexpected SET (n_distinct = 10)",
         "ANALYZE t",
     ]).await;
     let mut before = [0, 0];
-    for (keys, groups) in [(vec![1], 10), (vec![4, 4], 1000), (vec![0], 2_000_000), (vec![2], 2_000_000)] {
+    for (keys, groups) in [(vec![1], 10), (vec![4], 1000), (vec![0], 2_000_000), (vec![2], 2_000_000), (vec![5], 100_000), (vec![6], 100_001)] {
         let (snapshot, relation, columns) = snapshot(&url, "t").await;
-        let grouping = Grouping { keys: keys.clone(), aggregates: vec![Aggregate::CountAll] };
-        let Grouped { plan, merges } = Grouped::new(&relation, &columns, &grouping, Filter::default()).unwrap();
-        let found = rows(&snapshot, plan).await;
-        let totals = merged(&found, keys.len(), &merges);
+        let found = rows(&snapshot, plan(&relation, &columns, &keys, &[Partial::Rows], Filter::default()).unwrap()).await;
+        let totals = merged(&found, keys.len(), &[Partial::Rows]);
         assert_eq!(totals.values().map(|totals| if let Total::Count(count) = totals[0] { count } else { panic!() }).sum::<i64>(), 2_000_000);
         assert_eq!(totals.len(), groups);
         // How many ranges had groups, and how many came as rows.
@@ -232,12 +228,29 @@ async fn too_many_groups() {
         let [with_groups, as_rows] = [now[0] - before[0], now[1] - before[1]];
         before = now;
         match keys[0] {
-            // The same key twice makes no more of them.
             1 | 4 => assert!(with_groups > 3 && as_rows == 0, "{with_groups}, {as_rows}"),
+            // Both have one for 20 rows. But if they are everywhere, each range has nearly all of them.
+            6 => assert!(with_groups > 3 && as_rows == 0, "{with_groups}, {as_rows}"),
             // The statistics know it.
-            0 => assert!(with_groups == 0 && as_rows > 3, "{with_groups}, {as_rows}"),
+            0 | 5 => assert!(with_groups == 0 && as_rows > 3, "{with_groups}, {as_rows}"),
             // The first ranges show it.
             _ => assert!(with_groups > 0 && as_rows > 0, "{with_groups}, {as_rows}"),
         }
     }
+    // Nobody could add up the numbers of so many.
+    let (snapshot, relation, columns) = snapshot(&url, "t").await;
+    let limited = |key: usize| {
+        let mut plan = plan(&relation, &columns, &[key], &[Partial::Rows], Filter::default()).unwrap();
+        plan.most_groups = 50_000;
+        plan
+    };
+    assert!(rows(&snapshot, limited(4)).await.len() < 50_000);
+    let mut scan = Scan::new(snapshot, Arc::new(limited(0)));
+    let error = loop {
+        match scan.next().await {
+            Ok(part) => assert!(part.is_some(), "there are more"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.to_string(), "it has more than 50000 groups, which is too many");
 }

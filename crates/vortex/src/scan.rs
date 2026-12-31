@@ -8,10 +8,11 @@
 
 use crate::{
     batch::{Batch, Spaces, Stored},
-    conditions::Conditions,
+    conditions::{Conditions, Lengths},
     file::{Fetched, VortexFile},
-    layout::{For, Layout, Piece, Segments, SharedEntries},
+    layout::{For, Layout, Piece, PieceValues, Segments, SharedEntries},
     numbers::{Column, Target},
+    text_columns::{WORTH_IT, WantedTexts},
     types::{DType, Kind, Shape, Step},
     values::{Room, Values},
 };
@@ -39,6 +40,8 @@ pub struct Scan<'a> {
     shared: Option<(&'a SharedPieces, Range<usize>)>,
     /// Only for leaving out rows that can't match.
     conditions: Conditions<'a>,
+    /// How long the texts of some columns have to be for these.
+    lengths: Vec<(usize, Lengths)>,
     /// How much memory these take.
     room: Mutex<usize>,
 }
@@ -128,7 +131,7 @@ pub const PART: usize = 65_536;
 
 impl<'a> Scan<'a> {
     pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched<'a>, memory: &'a dyn Memory) -> Self {
-        Scan { file, fetched, memory, pieces: Once::default(), own: SharedPieces::default(), shared: None, conditions: Conditions::default(), room: Mutex::default() }
+        Scan { file, fetched, memory, pieces: Once::default(), own: SharedPieces::default(), shared: None, conditions: Conditions::default(), lengths: vec![], room: Mutex::default() }
     }
 
     /// Only for these rows. What others need as well is used together with other scans of the same file, which have the same [conditions](Self::only).
@@ -140,6 +143,7 @@ impl<'a> Scan<'a> {
     /// Leaves out batches where no row can match, because all values of a piece are known without unpacking them. All others come, whether their rows match or not.
     pub fn only(mut self, conditions: Conditions<'a>) -> Self {
         self.conditions = conditions;
+        self.lengths = conditions.columns().into_iter().filter_map(|column| Some((column, conditions.lengths(column)?))).collect();
         self
     }
 
@@ -192,8 +196,10 @@ impl<'a> Scan<'a> {
         column.can_match(&|least, most| between(order(least), order(most)), &|values| self.conditions.any_matches(number, values.iter().map(|value| order(*value))))
     }
 
-    pub(crate) fn can_match_text(&self, number: usize, text: &[u8]) -> bool {
-        self.conditions.can_match(number, 1, &Statistics { texts: [Some(text); 2], nulls: Some(0), ..Statistics::default() })
+    /// Calls this with what the conditions say about the texts of a column.
+    pub(crate) fn with_wanted_texts<T>(&self, number: usize, then: impl FnOnce(WantedTexts) -> T) -> T {
+        let lengths = self.lengths.iter().find(|(column, _)| *column == number).map(|(_, lengths)| lengths);
+        then(WantedTexts { can_match: &|text| self.conditions.can_match_text(number, text), lengths })
     }
 
     fn keep<T>(&self, open: impl FnOnce(&Room) -> Option<T>) -> Option<T> {
@@ -284,14 +290,29 @@ impl<'s> Batches<'s> {
         (!rows.is_empty()).then(|| Batch::new(self, rows))
     }
 
-    /// Where the next rows are that can match, if none of these do.
+    /// Where the next rows are that can match, if none of these do. They can belong to several pieces.
     fn without_match(&self, column: &Wanted<'s>, rows: Range<usize>) -> Result<Option<usize>> {
-        let file = self.scan.file;
-        reading(|| file.place(column.number), || {
-            let Some((start, piece)) = self.piece_at(column, rows.start) else { return Ok(None) };
-            let end = start + piece.len();
-            Ok((!piece.can_match && rows.end <= end).then_some(end))
+        reading(|| self.scan.file.place(column.number), || {
+            let mut row = rows.start;
+            while row < rows.end {
+                let Some((start, piece)) = self.piece_at(column, row) else { return Ok(None) };
+                let end = start + piece.len();
+                let of_piece = row - start..rows.end.min(end) - start;
+                if piece.can_match && !self.has_no_text(column.number, &piece, of_piece) {
+                    return Ok(None);
+                }
+                row = if piece.can_match { rows.end.min(end) } else { end };
+            }
+            Ok(Some(row))
         })
+    }
+
+    /// Whether some rows of a piece have texts, and it's quick to say that none of them can match.
+    fn has_no_text(&self, column: usize, piece: &Piece, rows: Range<usize>) -> bool {
+        let PieceValues::Texts(texts) = &piece.values else { return false };
+        let mut most = rows.len() / WORTH_IT;
+        let matching = self.spaces.for_texts(|space| self.scan.with_wanted_texts(column, |wanted| texts.matching(self.segment(piece.segment), rows, wanted, &mut most, space, &self.room)));
+        matching.is_some_and(|matching| matching.is_empty())
     }
 
     /// The piece of a column with a certain row, and the first row of that. `None` if there's no fast way.

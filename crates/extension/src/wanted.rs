@@ -22,6 +22,8 @@ pub struct WantedColumn {
 }
 
 /// All of this can save work, but the engine looks at every row again.
+///
+/// A condition can also be about a column that comes from the names of files, such as `filename`. Their numbers come after those of all columns in the files, and the engine looks at them itself.
 #[derive(Clone, Debug, Default)]
 pub struct Hints {
     /// Rows only matter if all of these are true.

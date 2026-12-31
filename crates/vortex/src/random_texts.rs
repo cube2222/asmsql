@@ -2,15 +2,16 @@
 
 use crate::{
     array::{Array, Encoding},
+    conditions::Conditions,
     numbers::Space,
     packed::Patches,
     random_chains::{Unlimited, Writer},
-    text_columns::{Given, Rows, TextColumn, TextEntries, TextSpace},
+    text_columns::{Given, Rows, Sources, TextColumn, TextEntries, TextSpace, WORTH_IT, WantedTexts},
     texts::{Codes, Pairs, Plain, Views},
     types::{DType, Kind, Number},
     values::{Content, Room, Text, Values},
 };
-use extension::{BATCH, Bytes, reading};
+use extension::{BATCH, Bytes, TextCondition, TextRange, reading};
 use std::collections::HashMap;
 
 /// `None` is null.
@@ -238,21 +239,33 @@ fn check(seed: u64) -> Vec<&'static str> {
 
     // Conditions can only look at texts that are there once for many rows.
     let wanted = texts[writer.below(len)].clone();
-    let Some(column) = TextColumn::of(&array, Given { segment: &segment, room: &room, can_match: &|text| Some(text) == wanted.as_deref(), lasts: false }) else {
+    let is_wanted = |text: &[u8]| Some(text) == wanted.as_deref();
+    let conditions = wanted.as_ref().map(|text| TextCondition { column: 0, range: TextRange::only(text), negated: false });
+    let lengths = Conditions { texts: conditions.as_slice(), ..Conditions::default() }.lengths(0);
+    let wanted_texts = WantedTexts { can_match: &is_wanted, lengths: lengths.as_ref() };
+    let Some(column) = TextColumn::of(&array, Given { segment: &segment, room: &room, wanted: wanted_texts, lasts: false }) else {
         writer.names.push("no fast way");
         return writer.names;
     };
     assert!(wanted.is_none() || column.can_match(), "seed {seed}, there's a row that matches, {:?}", writer.names);
     // As the entries of a dictionary that's needed for longer than the bytes of the segment: they have their own copy of everything.
-    let given = Given { segment: &segment, room: &room, can_match: &|_| true, lasts: true };
-    let entries = TextEntries::new(None, &column, len, given);
+    let given = Given { segment: &segment, room: &room, wanted: WantedTexts { can_match: &|_| true, lengths: None }, lasts: true };
+    let entries = TextEntries::new(None, TextColumn::of(&array, given).expect("it had a fast way before"), len, None, given);
     let of_segment = segment.as_ptr_range();
     for (row, text) in texts.iter().enumerate() {
-        let entry = entries.get(row);
+        let entry = entries.get(row, &segment);
         assert_eq!(bytes_of(&entry), text.clone().unwrap_or_default(), "seed {seed}, entry {row}, {:?}", writer.names);
         assert!(!entry.has_address() || !of_segment.contains(&(entry.rest as *const u8)), "seed {seed}, entry {row} is still in the segment, {:?}", writer.names);
     }
     let mut space = TextSpace::default();
+    for start in (0..len).step_by(BATCH) {
+        let rows = start..len.min(start + BATCH);
+        let Some(found) = column.matching(&segment, rows.clone(), wanted_texts, &mut (rows.len() / WORTH_IT), &mut space, &room) else { continue };
+        writer.names.push("lengths");
+        // Nulls can be among them.
+        let found: Vec<usize> = found.into_iter().map(|row| start + row as usize).filter(|row| texts[*row].is_some()).collect();
+        assert_eq!(found, rows.filter(|row| texts[*row] == wanted).collect::<Vec<_>>(), "seed {seed}, texts that match, {:?}", writer.names);
+    }
     for _ in 0..4 {
         // Two parts of a batch from anywhere, all of their rows or only some.
         space.clear();
@@ -266,9 +279,9 @@ fn check(seed: u64) -> Vec<&'static str> {
             let mut codes = Space::default();
             if let Some(entries) = column.codes(&segment, &rows, &mut codes) {
                 writer.names.push("codes");
-                assert!(codes.numbers()[..rows.len()].iter().all(|code| (*code as usize) < entries.dictionary().count.max(1)));
+                assert!(codes.numbers()[..rows.len()].iter().all(|code| (*code as usize) < entries.dictionary(&segment).count.max(1)));
             }
-            column.write(&segment, &rows, &mut space, &room);
+            column.write(Sources { segment: &segment, of_entries: &segment }, &rows, &mut space, &room);
             expected.extend(some.unwrap_or_else(|| (0..all.len() as u32).collect()).into_iter().map(|row| all.start + row as usize));
         }
         assert_eq!(space.texts.len(), expected.len());
@@ -290,6 +303,6 @@ fn texts_with_random_encodings() {
     println!("{} have no fast way", names.iter().filter(|name| **name == "no fast way").count());
     names.sort_unstable();
     names.dedup();
-    names.retain(|name| ["codes", "dictionary", "fsst", "onpair", "plain", "runs", "sparse", "views"].contains(name));
-    assert_eq!(names.len(), 8, "{names:?}");
+    names.retain(|name| ["codes", "dictionary", "fsst", "lengths", "onpair", "plain", "runs", "sparse", "views"].contains(name));
+    assert_eq!(names.len(), 9, "{names:?}");
 }

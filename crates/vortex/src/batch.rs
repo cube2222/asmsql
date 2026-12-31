@@ -5,7 +5,7 @@ use crate::{
     kernels::Stored as AsNumber,
     numbers::Space,
     scan::Batches,
-    text_columns::{Rows, TextSpace, short_enough},
+    text_columns::{Rows, Sources, TextSpace, are_few, short_enough},
     types::{DType, Kind, Meaning, Number, Shape, Step, Unit},
     values::{Content, Decoded, Elements, Room, Values},
 };
@@ -28,6 +28,14 @@ pub struct Spaces {
 }
 
 impl Spaces {
+    /// For something that only needs texts for a moment.
+    pub(crate) fn for_texts<T>(&self, then: impl FnOnce(&mut TextSpace) -> T) -> T {
+        let mut space = self.texts.borrow_mut().pop().unwrap_or_default();
+        let result = then(&mut space);
+        self.texts.borrow_mut().push(space);
+        result
+    }
+
     pub(crate) fn pass_on(&mut self) {
         self.texts.get_mut().iter_mut().for_each(TextSpace::pass_on);
     }
@@ -111,7 +119,7 @@ impl<'b, 'a> Batch<'b, 'a> {
             match rows {
                 None => column.write(segment, of_piece.clone(), &mut space, at),
                 Some(rows) => {
-                    is_done = self.are_few(rows) && of_piece.len() == self.rows.len() && column.write_some(segment, of_piece.start, rows, &mut space);
+                    is_done = are_few(rows.len(), self.rows.len()) && of_piece.len() == self.rows.len() && column.write_some(segment, of_piece.start, rows, &mut space);
                     if !is_done {
                         return;
                     }
@@ -126,20 +134,15 @@ impl<'b, 'a> Batch<'b, 'a> {
         Ok(if is_fast { Found::BetterAll } else { Found::NoFastWay })
     }
 
-    /// Up to about a 20th of the rows, unpacking each of them on its own is faster than all of them together.
-    fn are_few(&self, rows: &[u32]) -> bool {
-        rows.len() * 20 <= self.rows.len()
-    }
-
     fn texts_in(&self, column: usize, rows: Option<&[u32]>) -> Result<Found> {
         let spaces = &self.from.spaces;
         let mut space = spaces.texts.borrow_mut().pop().unwrap_or_default();
         space.clear();
         let (mut valid, mut codes, mut is_better_all) = (None, None, false);
         let is_fast = self.from.pieces(column, self.rows.clone(), |piece, of_piece, at| {
-            let (texts, segment) = (piece.texts(), self.from.segment(piece.segment));
+            let (texts, segment, of_entries) = (piece.texts(), self.from.segment(piece.segment), self.from.segment(piece.of_entries));
             // Whatever is compressed is worth leaving out, unless it's only a few rows.
-            is_better_all |= rows.is_some_and(|rows| if texts.has_codes() { !self.are_few(rows) } else { rows.len() * 2 > self.rows.len() });
+            is_better_all |= rows.is_some_and(|rows| if texts.has_codes() { !are_few(rows.len(), self.rows.len()) } else { rows.len() * 2 > self.rows.len() });
             if is_better_all {
                 return;
             }
@@ -155,12 +158,12 @@ impl<'b, 'a> Batch<'b, 'a> {
             if is_whole {
                 let mut space = spaces.int32.borrow_mut().pop().unwrap_or_default();
                 if let Some(entries) = texts.codes(segment, &wanted, &mut space) {
-                    codes = Some((space, entries.dictionary()));
+                    codes = Some((space, entries.dictionary(of_entries)));
                     return;
                 }
                 spaces.int32.borrow_mut().push(space);
             }
-            texts.write(segment, &wanted, &mut space, &self.from.room);
+            texts.write(Sources { segment, of_entries }, &wanted, &mut space, &self.from.room);
         })?;
         if !is_fast || is_better_all {
             spaces.texts.borrow_mut().push(space);

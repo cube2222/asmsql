@@ -208,6 +208,18 @@ fn parts_share_plain_texts() {
     assert_eq!(values[0], expected);
 }
 
+/// If a batch has rows of several pieces, it only comes if one of them can match.
+#[test]
+fn batches_of_several_pieces() {
+    let (table, memory) = (open_bytes(handmade::pieces_of_texts(5, 700), 65_536), Limited::new(1 << 20));
+    let rows = |text: &str| {
+        let condition = TextCondition { column: 0, range: TextRange::only(text.as_bytes()), negated: false };
+        read(&table, &[0], Hints { text_conditions: vec![condition], ..Hints::default() }, vec![0], &memory).0
+    };
+    assert_eq!(rows("nobody has this"), []);
+    assert_eq!(rows(handmade::PLAIN[1]), [(0, 0..3500)]);
+}
+
 /// Zones only save work. If there's no memory for them, or if they can't be read, all rows come.
 #[test]
 fn without_zones() {

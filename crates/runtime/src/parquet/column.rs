@@ -544,13 +544,9 @@ impl Codes {
         let mask = (1u64 << self.width) - 1;
         let (mut at, mut picked) = (start, 0);
         let end = start + count;
-        // Calls the function for each position before `end`.
-        let mut pick = |end: usize, code: &dyn Fn(usize) -> u32| {
-            while let Some(position) = positions.get(picked).filter(|position| (**position as usize) < end) {
-                unsafe { out.add(picked).write_unaligned(code(*position as usize)) };
-                picked += 1;
-            }
-        };
+        // Where the next one is.
+        let position = |picked: usize| positions.get(picked).map_or(usize::MAX, |position| *position as usize);
+        let mut next = position(0);
         while at < end {
             match &mut self.run {
                 Run::Repeated { count: 0, .. } | Run::Packed { count: 0 } => self.run = Run::read(reader, self.width),
@@ -558,12 +554,19 @@ impl Codes {
                     let n = (end - at).min(*left);
                     *left -= n;
                     at += n;
-                    pick(at, &|_| *value as u32);
+                    // Many columns have short runs, and nobody can predict whether one of them is needed. So the first one is always written.
+                    unsafe { out.add(picked).write_unaligned(*value as u32) };
+                    picked += (next < at) as usize;
+                    next = position(picked);
+                    while next < at {
+                        unsafe { out.add(picked).write_unaligned(*value as u32) };
+                        picked += 1;
+                        next = position(picked);
+                    }
                 }
                 Run::Packed { count: left } => {
                     // The last group of the data can be cut short.
-                    let whole = (reader.data.len() - reader.pos).checked_div(self.width).unwrap_or(usize::MAX);
-                    let groups = ((end - at) / 8).min(*left / 8).min(whole);
+                    let groups = whole_groups(reader.data.len() - reader.pos, self.width, ((end - at) / 8).min(*left / 8));
                     if groups == 0 {
                         break;
                     }
@@ -571,12 +574,14 @@ impl Codes {
                     reader.pos += groups * self.width;
                     *left -= groups * 8;
                     at += groups * 8;
-                    pick(at, &|position| {
-                        let bit = (position - first) * self.width;
+                    while next < at {
+                        let bit = (next - first) * self.width;
                         // There's always something after the last group.
                         let word = unsafe { packed.add(bit / 8).cast::<u64>().read_unaligned() };
-                        (word >> (bit % 8) & mask) as u32
-                    });
+                        unsafe { out.add(picked).write_unaligned((word >> (bit % 8) & mask) as u32) };
+                        picked += 1;
+                        next = position(picked);
+                    }
                 }
             }
             if reader.pos > last {
@@ -616,8 +621,7 @@ impl Codes {
                 Run::Packed { count: left } => {
                     let data = &codes.data[codes.pos..];
                     // The group at the end of the data can be cut short.
-                    let before_last = data.len().saturating_sub(1).checked_div(self.width).unwrap_or(usize::MAX);
-                    let mut groups = (count - done).div_ceil(8).min(*left / 8).min(before_last);
+                    let mut groups = whole_groups(data.len().saturating_sub(1), self.width, (count - done).div_ceil(8).min(*left / 8));
                     if groups > 0 {
                         unsafe { kernel(data.as_ptr(), groups, dictionary, to.cast()) };
                     } else {
@@ -649,6 +653,20 @@ impl Run {
     /// Many columns have very short runs, so a call would take a good part of the time.
     #[inline(always)]
     fn read(reader: &mut Reader, width: usize) -> Run {
+        // Most runs have fewer than 64 values. Unless it's the end, all of their bytes can be read at once.
+        if let Some(bytes) = reader.data.get(reader.pos..).and_then(|rest| rest.first_chunk::<8>())
+            && bytes[0] < 0x80
+        {
+            let word = u64::from_le_bytes(*bytes);
+            let count = (word as usize & 0x7f) >> 1;
+            if word & 1 == 1 {
+                reader.pos += 1;
+                return Run::Packed { count: count << 3 };
+            }
+            reader.pos += 1 + width.div_ceil(8);
+            // The bytes can have more bits than a code.
+            return Run::Repeated { value: (word >> 8) as usize & ((1 << width) - 1), count };
+        }
         let header = reader.varint() as usize;
         if header & 1 == 1 {
             return Run::Packed { count: header >> 1 << 3 };
@@ -657,6 +675,11 @@ impl Run {
         // The bytes can have more bits than a code.
         Run::Repeated { value: value & ((1 << width) - 1), count: header >> 1 }
     }
+}
+
+/// How many of these groups of 8 values are in so many bytes. A division would take longer than all the rest of a short run, and nearly always, there are enough.
+fn whole_groups(bytes: usize, width: usize, groups: usize) -> usize {
+    if groups.saturating_mul(width) <= bytes { groups } else { bytes / width }
 }
 
 /// For a page with numbers.

@@ -234,6 +234,7 @@ pub type Shift64 = Number<0, 63, 1>;
 pub type Left32 = Number<0, 31, 1>;
 pub type Left64 = Number<0, 63, 1>;
 pub type Right8 = Number<1, 8, 1>;
+pub type Right16 = Number<1, 16, 1>;
 pub type Right32 = Number<1, 32, 1>;
 pub type Right64 = Number<1, 64, 1>;
 pub type Lane<const MAX: u32> = Number<0, MAX, 1>;

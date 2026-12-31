@@ -650,6 +650,7 @@ instructions! { cpu;
     /// Clears the high 64 bits.
     fmov_d_x(n: X) -> (d: D) "fmov d{d}, x{n}" [0x9e670000 | n << 5 | d] { n }
     dup_16b(n: X) -> (d: B16) "dup v{d}.16b, w{n}" [0x4e010c00 | n << 5 | d] { [n as u8; 16] }
+    dup_8h(n: X) -> (d: H8) "dup v{d}.8h, w{n}" [0x4e020c00 | n << 5 | d] { [n as u16; 8] }
     dup_4s(n: X) -> (d: S4) "dup v{d}.4s, w{n}" [0x4e040c00 | n << 5 | d] { [n as u32; 4] }
     dup_2d(n: X) -> (d: D2) "dup v{d}.2d, x{n}" [0x4e080c00 | n << 5 | d] { [n; 2] }
     dup_lane_4s(n: S4, lane: Lane<3>) -> (d: S4)
@@ -667,6 +668,17 @@ instructions! { cpu;
         "sub v{d}.16b, v{n}.16b, v{m}.16b" [0x6e208400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
     ushr_16b(n: B16, by: Right8) -> (d: B16)
         "ushr v{d}.16b, v{n}.16b, #{by}" [0x6f000400 | (16 - by) << 16 | n << 5 | d] { n.map(|n| (n as u32 >> by) as u8) }
+    ushr_8h(n: H8, by: Right16) -> (d: H8)
+        "ushr v{d}.8h, v{n}.8h, #{by}" [0x6f000400 | (32 - by) << 16 | n << 5 | d] { n.map(|n| (n as u32 >> by) as u16) }
+    /// The bits of `n` further to the left. Below them, those of `a` stay.
+    sli_16b(a: B16, n: B16, by: Lane<7>) -> (d: B16 = a)
+        "sli v{d}.16b, v{n}.16b, #{by}" [0x6f005400 | (8 + by) << 16 | n << 5 | d] { from_fn(|i| n[i] << by | a[i] & ((1 << by) - 1)) }
+    sli_8h(a: H8, n: H8, by: Lane<15>) -> (d: H8 = a)
+        "sli v{d}.8h, v{n}.8h, #{by}" [0x6f005400 | (16 + by) << 16 | n << 5 | d] { from_fn(|i| n[i] << by | a[i] & ((1 << by) - 1)) }
+    sli_4s(a: S4, n: S4, by: Lane<31>) -> (d: S4 = a)
+        "sli v{d}.4s, v{n}.4s, #{by}" [0x6f005400 | (32 + by) << 16 | n << 5 | d] { from_fn(|i| n[i] << by | a[i] & ((1 << by) - 1)) }
+    sli_2d(a: D2, n: D2, by: Lane<63>) -> (d: D2 = a)
+        "sli v{d}.2d, v{n}.2d, #{by}" [0x6f005400 | (64 + by) << 16 | n << 5 | d] { from_fn(|i| n[i] << by | a[i] & ((1 << by) - 1)) }
     /// The low product of each lane.
     mul_16b(n: B16, m: B16) -> (d: B16)
         "mul v{d}.16b, v{n}.16b, v{m}.16b" [0x4e209c00 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_mul(m[i])) }
@@ -698,6 +710,8 @@ instructions! { cpu;
         { from_fn(|i| { let from = if i < 8 { n } else { m }; from[i % 8 * 2].wrapping_add(from[i % 8 * 2 + 1]) }) }
     /// The sum of all lanes, which are unsigned.
     uaddlv_16b(n: B16) -> (d: D) "uaddlv h{d}, v{n}.16b" [0x6e303800 | n << 5 | d] { n.iter().map(|&n| n as u64).sum() }
+    add_8h(n: H8, m: H8) -> (d: H8)
+        "add v{d}.8h, v{n}.8h, v{m}.8h" [0x4e608400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
     add_4s(n: S4, m: S4) -> (d: S4)
         "add v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i])) }
     add_2d(n: D2, m: D2) -> (d: D2)
@@ -708,12 +722,22 @@ instructions! { cpu;
         "mul v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea09c00 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_mul(m[i])) }
     ushr_4s(n: S4, by: Right32) -> (d: S4)
         "ushr v{d}.4s, v{n}.4s, #{by}" [0x6f000400 | (64 - by) << 16 | n << 5 | d] { n.map(|n| (n as u64 >> by) as u32) }
+    ushr_2d(n: D2, by: Right64) -> (d: D2)
+        "ushr v{d}.2d, v{n}.2d, #{by}" [0x6f000400 | (128 - by) << 16 | n << 5 | d] { n.map(|n| (n as u128 >> by) as u64) }
     sshr_4s(n: S4, by: Right32) -> (d: S4)
         "sshr v{d}.4s, v{n}.4s, #{by}" [0x4f000400 | (64 - by) << 16 | n << 5 | d] { n.map(|n| (n as i32 as i64 >> by) as u32) }
     sshr_2d(n: D2, by: Right64) -> (d: D2)
         "sshr v{d}.2d, v{n}.2d, #{by}" [0x4f000400 | (128 - by) << 16 | n << 5 | d] { n.map(|n| (n as i64 as i128 >> by) as u64) }
     sub_2d(n: D2, m: D2) -> (d: D2)
         "sub v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee08400 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_sub(m[i])) }
+    /// Adds the low half of `m`, which is unsigned, to wider lanes.
+    uaddw_8h(n: H8, m: B16) -> (d: H8) "uaddw v{d}.8h, v{n}.8h, v{m}.8b" [0x2e201000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i] as u16)) }
+    uaddw_4s(n: S4, m: H8) -> (d: S4) "uaddw v{d}.4s, v{n}.4s, v{m}.4h" [0x2e601000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i] as u32)) }
+    uaddw_2d(n: D2, m: S4) -> (d: D2) "uaddw v{d}.2d, v{n}.2d, v{m}.2s" [0x2ea01000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i] as u64)) }
+    /// The same with the high half.
+    uaddw2_8h(n: H8, m: B16) -> (d: H8) "uaddw2 v{d}.8h, v{n}.8h, v{m}.16b" [0x6e201000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i + 8] as u16)) }
+    uaddw2_4s(n: S4, m: H8) -> (d: S4) "uaddw2 v{d}.4s, v{n}.4s, v{m}.8h" [0x6e601000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i + 4] as u32)) }
+    uaddw2_2d(n: D2, m: S4) -> (d: D2) "uaddw2 v{d}.2d, v{n}.2d, v{m}.4s" [0x6ea01000 | m << 16 | n << 5 | d] { from_fn(|i| n[i].wrapping_add(m[i + 2] as u64)) }
     /// Adds neighboring lanes, which are signed, to the wider lanes of `a`.
     sadalp_2d(a: D2, n: S4) -> (d: D2 = a)
         "sadalp v{d}.2d, v{n}.4s" [0x4ea06800 | n << 5 | d]
@@ -964,6 +988,8 @@ instructions! { cpu;
     /// Whether the lanes have any set bits in common.
     cmtst_16b(n: B16, m: B16) -> (d: B16)
         "cmtst v{d}.16b, v{n}.16b, v{m}.16b" [0x4e208c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] & m[i] != 0 { 0xff } else { 0 }) }
+    cmtst_8h(n: H8, m: H8) -> (d: H8)
+        "cmtst v{d}.8h, v{n}.8h, v{m}.8h" [0x4e608c00 | m << 16 | n << 5 | d] { from_fn(|i| if n[i] & m[i] != 0 { u16::MAX } else { 0 }) }
     cmeq_4s(n: S4, m: S4) -> (d: S4)
         "cmeq v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea08c00 | m << 16 | n << 5 | d] { from_fn(|i| mask32(n[i] == m[i])) }
     cmgt_4s(n: S4, m: S4) -> (d: S4)
@@ -1068,6 +1094,8 @@ instructions! { cpu;
     uzp1_4s(n: S4, m: S4) -> (d: S4) "uzp1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e801800 | m << 16 | n << 5 | d] { [n[0], n[2], m[0], m[2]] }
     /// The odd lanes of `n`, then those of `m`.
     uzp2_4s(n: S4, m: S4) -> (d: S4) "uzp2 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e805800 | m << 16 | n << 5 | d] { [n[1], n[3], m[1], m[3]] }
+    uzp1_8h(n: H8, m: H8) -> (d: H8)
+        "uzp1 v{d}.8h, v{n}.8h, v{m}.8h" [0x4e401800 | m << 16 | n << 5 | d] { from_fn(|i| if i < 4 { n[2 * i] } else { m[2 * i - 8] }) }
     /// The even lanes of `n`, then those of `m`.
     uzp1_16b(n: B16, m: B16) -> (d: B16)
         "uzp1 v{d}.16b, v{n}.16b, v{m}.16b" [0x4e001800 | m << 16 | n << 5 | d] { from_fn(|i| if i < 8 { n[2 * i] } else { m[2 * i - 16] }) }
@@ -1084,8 +1112,24 @@ instructions! { cpu;
     /// The high lanes of both, taking turns.
     zip2_16b(n: B16, m: B16) -> (d: B16)
         "zip2 v{d}.16b, v{n}.16b, v{m}.16b" [0x4e007800 | m << 16 | n << 5 | d] { from_fn(|i| if i % 2 == 0 { n[8 + i / 2] } else { m[8 + i / 2] }) }
+    zip1_8h(n: H8, m: H8) -> (d: H8)
+        "zip1 v{d}.8h, v{n}.8h, v{m}.8h" [0x4e403800 | m << 16 | n << 5 | d] { from_fn(|i| if i % 2 == 0 { n[i / 2] } else { m[i / 2] }) }
+    zip2_8h(n: H8, m: H8) -> (d: H8)
+        "zip2 v{d}.8h, v{n}.8h, v{m}.8h" [0x4e407800 | m << 16 | n << 5 | d] { from_fn(|i| if i % 2 == 0 { n[4 + i / 2] } else { m[4 + i / 2] }) }
+    zip1_4s(n: S4, m: S4) -> (d: S4) "zip1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e803800 | m << 16 | n << 5 | d] { [n[0], m[0], n[1], m[1]] }
+    zip2_4s(n: S4, m: S4) -> (d: S4) "zip2 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e807800 | m << 16 | n << 5 | d] { [n[2], m[2], n[3], m[3]] }
     /// The even lanes of both, taking turns.
     trn1_4s(n: S4, m: S4) -> (d: S4) "trn1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e802800 | m << 16 | n << 5 | d] { [n[0], m[0], n[2], m[2]] }
+    /// The low half of the lanes, with their sign extended.
+    sxtl_8h(n: B16) -> (d: H8) "sxtl v{d}.8h, v{n}.8b" [0x0f08a400 | n << 5 | d] { from_fn(|i| n[i] as i8 as u16) }
+    sxtl_4s(n: H8) -> (d: S4) "sxtl v{d}.4s, v{n}.4h" [0x0f10a400 | n << 5 | d] { from_fn(|i| n[i] as i16 as u32) }
+    /// The high half of the lanes, with their sign extended.
+    sxtl2_8h(n: B16) -> (d: H8) "sxtl2 v{d}.8h, v{n}.16b" [0x4f08a400 | n << 5 | d] { from_fn(|i| n[i + 8] as i8 as u16) }
+    sxtl2_4s(n: H8) -> (d: S4) "sxtl2 v{d}.4s, v{n}.8h" [0x4f10a400 | n << 5 | d] { from_fn(|i| n[i + 4] as i16 as u32) }
+    uxtl_8h(n: B16) -> (d: H8) "uxtl v{d}.8h, v{n}.8b" [0x2f08a400 | n << 5 | d] { from_fn(|i| n[i] as u16) }
+    uxtl_4s(n: H8) -> (d: S4) "uxtl v{d}.4s, v{n}.4h" [0x2f10a400 | n << 5 | d] { from_fn(|i| n[i] as u32) }
+    uxtl2_8h(n: B16) -> (d: H8) "uxtl2 v{d}.8h, v{n}.16b" [0x6f08a400 | n << 5 | d] { from_fn(|i| n[i + 8] as u16) }
+    uxtl2_4s(n: H8) -> (d: S4) "uxtl2 v{d}.4s, v{n}.8h" [0x6f10a400 | n << 5 | d] { from_fn(|i| n[i + 4] as u32) }
     /// The low two lanes, with their sign extended.
     sxtl_2d(n: S4) -> (d: D2) "sxtl v{d}.2d, v{n}.2s" [0x0f20a400 | n << 5 | d] { from_fn(|i| n[i] as i32 as u64) }
     /// The high two lanes, with their sign extended.

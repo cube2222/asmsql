@@ -183,7 +183,7 @@ impl<'a> Copies<'a> {
 /// A thread's end of the scan of the last table. The rest of the query is behind another sink.
 pub struct Worker<'a, S> {
     shared: &'a Copies<'a>,
-    batch: Batch<'a>,
+    pub batch: Batch<'a>,
     stop: &'a Stop,
     morsel: usize,
     /// The combinations before the matches of each branch are copied, and after all of them.

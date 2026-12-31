@@ -51,7 +51,7 @@ const MOST_UNUSED: usize = 256 << 10;
 impl<'a, 'm> Slots<'a, 'm> {
     /// `table` is the one that is read, and `count` how many rows the other one has.
     pub fn new(plan: &'a StoredStage, table: &JoinTable, stored: &Stored, count: usize, memory: &'m QueryMemory) -> Self {
-        let Shared { key, columns, .. } = Shared::new(plan, table, stored);
+        let Shared { key, columns, .. } = Shared::new(plan, table, stored, vec![]);
         Slots { key, is_largest: plan.best == Some(Best::Last), columns, slots: slots_of(&plan.scan), count, memory }
     }
 
@@ -268,7 +268,7 @@ pub fn best_rows<'m>(shared: &Slots<'_, 'm>, workers: Vec<Worker<'_, 'm>>, threa
                 best.iter().for_each(|(slot, found)| values.extend_from_slice(&found.columns[number].values[slot * width..(slot + 1) * width]));
                 Values { kept, values, present: best.iter().map(|(slot, found)| found.columns[number].present[*slot]).collect() }
             });
-            *chunk.lock().unwrap() = Some(Chunk::with_columns(best.iter().map(|(slot, _)| *slot as i64).collect(), columns.collect(), number, shared.memory)?);
+            *chunk.lock().unwrap() = Some(Chunk::with_columns(best.iter().map(|(slot, _)| *slot as i64).collect(), 1, columns.collect(), number, shared.memory)?);
             Ok(())
         })?;
     }

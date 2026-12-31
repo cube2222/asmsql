@@ -63,6 +63,22 @@ The numbers are from [TPC-H's tables](../development.md#data-and-tools) at scale
 - **If the numbers are evenly spaced,** as in a calendar, the place of a minute is calculated, and not searched for.
 - **If a group is also about the sessions,** as in `GROUP BY s.country, m.minute`, all countries are looked for first, if a sample of the sessions says that they are long enough. Then each group is a row of a table with every minute for each country. ([`combined.rs`](../../crates/compiler/src/optimizer/combined.rs))
 
+<a id="stored-tables-on-disk"></a>
+## Stored tables on disk
+
+With `--spill <folder>`, stored tables can take more memory than a query may have. ([`joins/on_disk.rs`](../../crates/runtime/src/joins/on_disk.rs))
+
+1. **While a table is stored,** all stored tables together may take half of the memory limit. If there's more, threads move the rows to partitions by the hash of their key, and the last partitions go to disk. So only as much is written as doesn't fit. A Bloom filter knows all keys, wherever they are.
+2. **Whoever looks up rows there** goes on right away with those that have a match in memory. If the key of a row is in a partition on disk and the filter has it, the row waits, also on disk if necessary. Everything else about its table is checked before that. ([`joins/deferred.rs`](../../crates/runtime/src/joins/deferred.rs))
+3. **Then the partitions are loaded,** as many at once as fit, and the rows that waited for them go through the rest of the stage. It's the same generated code, because each part is a normal stored table for as long as it's there.
+4. **If the rows that look something up are stored as well,** they carry the columns that are needed of their matches. The table on disk is gone after that, and row numbers never point to it. What rows carry becomes a table again, in which each row has the same number.
+
+**With several tables on disk,** a row waits for a combination of their parts. The parts of all but one table are loaded several times then. At most 256 combinations are possible, and with more, larger parts are loaded. If the key for the second table comes from a match in the first one, that match has to be there before anybody knows the partition. So once the first part is loaded, the row may wait again, for a combination that comes later.
+
+**The plan doesn't change,** because everything it goes by is known about all rows: how many there are, the bounds of their columns, and how many matches a key can have. For the latter, there are only counters by hash, so it can be a bit more than the truth. Grouping by row numbers and before the lookups, and stopping at too many pairs, are off then.
+
+**So far, that's only for inner joins with an equality.** All other tables have to fit.
+
 ## Grouping before the joins
 
 ```sql
@@ -125,6 +141,7 @@ Those in `FROM` also become tables in the join, or one of their own.
 - **Grouping by a stored row instead of its texts:** number of rows left
 - **Where to search for the best match:** measured time
 - **Reading small tables at once:** their sizes
+- **Which partitions of a stored table go to disk, and how many are loaded at once:** how much memory they take
 
 ## What's compiled at runtime
 
@@ -163,7 +180,7 @@ Mistakes here silently give wrong results:
 
 ## What it can't do well
 
-- **Memory:** stored tables have to fit into the query's limit, or it fails.
+- **Memory:** stored tables have to fit into the query's limit, or it fails. With `--spill`, [some can go to disk](#stored-tables-on-disk).
 - **Without an equality,** all pairs are compared if a condition is about both sides, [but only once](../../crates/compiler/src/optimizer/pairs.rs) if other tables would repeat them, or those that pass one or two inequalities.
 - **`ASOF JOIN` with a key and a time from different tables:** if `a.k = b.k` and `c.time >= b.time`, the join of `a` and `c` is stored first.
 - **The result of a `FULL JOIN`** is stored before others can be joined with it.

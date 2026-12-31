@@ -93,7 +93,7 @@ impl<'a> Results<'a> {
 
     /// How many numbers a chunk has at most.
     fn largest_chunk(&self) -> usize {
-        self.on_disk.map_or(LARGEST_CHUNK, |on_disk| on_disk.collected / 8)
+        self.on_disk.map_or(LARGEST_CHUNK, |on_disk| on_disk.rows.collected() / 8)
     }
 
     /// For groups. `strings_stay` says whether their strings do until there's a result.
@@ -280,7 +280,7 @@ impl<'a> Writer<'a> {
             pieces: vec![],
             // For strings, that means that they aren't known.
             bound: vec![u64::MAX; order.map_or(0, |order| order.key_bits.div_ceil(64) + 2 * order.texts.len())],
-            texts: Texts::with_chunks(shared.on_disk.map(|on_disk| on_disk.collected), shared.memory),
+            texts: Texts::with_chunks(shared.on_disk.map(|on_disk| on_disk.rows.collected()), shared.memory),
             texts_at: order.map_or_else(|| columns.collect(), |order| order.strings.clone()),
             errors_at: order.map_or(vec![], |order| order.errors.clone()),
             copies_texts: !shared.strings_stay,

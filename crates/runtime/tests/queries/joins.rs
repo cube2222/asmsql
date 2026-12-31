@@ -75,6 +75,14 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     for (name, optimizer, joins) in [("tables grouped first", always(seed), default.clone()), ("tables grouped first, in random orders", always(seed + 1), JoinOptions { rule: random_rule(seed + 90), ..default.clone() }), ("stops after some pairs", OptimizerOptions::default(), stopping)] {
         engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
     }
+    // All tables that can be are on disk, and loaded as a whole, or in several parts.
+    for (name, joins) in [
+        ("on disk", default.clone()), ("on disk, in random orders", JoinOptions { rule: random_rule(seed + 100), ..default.clone() }),
+        ("on disk, in small parts", JoinOptions { rule: random_rule(seed + 110), largest_round: 30_000, ..default.clone() }),
+        ("on disk, bad hashes", JoinOptions { rule: random_rule(seed + 120), largest_round: 100_000, hash_mask: 0xc000_0000_0000_001f, ..default }),
+    ] {
+        engines.push((name.into(), Engine::new(Options { threads: 3, joins, spill: all_on_disk(1 << 20), ..Default::default() })));
+    }
     random::some_of(seed, engines)
 }
 

@@ -2,7 +2,7 @@
 //! subqueries, and of the end-to-end suite. This is about limits, and about disks with problems.
 
 use crate::common::*;
-use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Place, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value};
+use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, JoinOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Place, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
@@ -539,4 +539,102 @@ fn uneven_sorts() {
         }
     }
     println!("limit in MB, queries, had enough, put something on disk, split a range again: {all:?}");
+}
+
+/// Joins of tables with uneven keys, some of which are on disk, with any limits and options. They have to return the same as with enough memory.
+#[test]
+fn uneven_joins() {
+    // How many queries there were with each limit, how many had enough memory, put a table on disk, and split a partition again.
+    let mut all: BTreeMap<usize, [usize; 4]> = BTreeMap::new();
+    for seed in random::seeds("JOINS_SEED", "JOINS_TABLES", 15) {
+        let mut random = Random(seed);
+        // The last one has all keys, and is usually the largest. `k` is about the same in all of them, `l` only fits the second one, and `m` the third.
+        let count = 2 + random.below(3);
+        let tables: Vec<Vec<(String, MemoryColumn)>> = (0..count).map(|table| {
+            let rows = if table == count - 1 { *random.pick(&[1000, 30_000, 150_000]) } else { *random.pick(&[0, 100, 5000, 40_000, 100_000]) };
+            let different = *random.pick(&[1000, 50_000, 1 << 40]);
+            // Now and then, some keys have many rows, but not so many that there are far too many pairs.
+            let share = *random.pick(&[0, 0, 30]);
+            let mut key = |scale: usize| {
+                let number = if random.below(100) < share { random.below(40) * scale } else { random.below(different) };
+                (random.below(50) > 0).then_some(number as i64 % 300_000)
+            };
+            let keys: [Vec<Option<i64>>; 3] = [1, 7, 11].map(|scale| (0..rows).map(|_| key(scale)).collect());
+            let texts: Vec<Option<String>> = keys[0].iter().map(|key| key.map(|key| if key % 3 == 0 { format!("{key}") } else { format!("a rather long key with the number {key}") })).collect();
+            let long: Vec<Option<String>> = (0..rows).map(|row| (row % 7 != 0).then(|| "x".repeat(row % 40) + &row.to_string())).collect();
+            let [k, l, m] = keys.map(|keys| MemoryColumn::nullable(Type::Int64, &keys));
+            vec![
+                ("id".to_string(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>())), ("k".into(), k), ("l".into(), l), ("m".into(), m),
+                ("t".into(), MemoryColumn::text(&texts)), ("s".into(), MemoryColumn::text(&long)),
+            ]
+        }).collect();
+        let add = |engine: &mut Engine| tables.iter().enumerate().for_each(|(number, columns)| engine.add(&format!("t{number}"), MemoryTable::new(columns.clone())));
+        let mut enough = Engine::new(options());
+        add(&mut enough);
+        for _ in 0..8 {
+            // Each table is joined to one of those before it, by one or two of the keys.
+            let last = count - 1;
+            let mut from = format!("t{last}");
+            for table in 0..last {
+                let other = if table > 0 && random.below(3) == 0 { random.below(table) } else { last };
+                let key = *random.pick(&["k", "k", "l", "m", "t"]);
+                let more = if random.below(6) == 0 { format!(" AND t{table}.m = t{other}.m") } else { String::new() };
+                from += &format!(" JOIN t{table} ON t{table}.{key} = t{other}.{key}{more}");
+            }
+            let filter = match random.below(4) {
+                0 => format!(" WHERE t{}.id % 3 = 1", random.below(count)),
+                1 => format!(" WHERE t0.id < t{last}.id"),
+                _ => String::new(),
+            };
+            let (a, b) = (random.below(count), random.below(count));
+            let what = match random.below(5) {
+                0 => "SELECT count(*)".to_string(),
+                1 => format!("SELECT count(*), sum(t{a}.id), min(t{b}.s), max(t{a}.t), sum(t{b}.id % 1000 * (t{a}.id % 1000))"),
+                2 => format!("SELECT t{a}.k % 50, count(*), sum(t{b}.id), max(t{b}.s)"),
+                3 => format!("SELECT t{a}.t, count(*), max(t{b}.id)"),
+                _ => format!("SELECT count(*), sum(x), max(y) FROM (SELECT t{a}.id AS x, t{b}.s AS y"),
+            };
+            let end = if what.contains("FROM (") { ")" } else if what.contains("% 50") || what.starts_with(&format!("SELECT t{a}.t")) { " GROUP BY 1" } else { "" };
+            let sql = format!("{what} FROM {from}{filter}{end}");
+            let expected = match enough.query(&sql) {
+                Err(Error::QueryMemory(_)) => continue,
+                result => sorted(&result.unwrap_or_else(|error| panic!("seed {seed}: {sql}: {error}"))),
+            };
+
+            let block = *random.pick(&[1, 4 << 10, 64 << 10]);
+            let from = *random.pick(&[0, 30, 75]);
+            let spill = SpillOptions {
+                to: Some(Arc::new(Shared(Arc::default()))),
+                from,
+                least: *random.pick(&[1, 64 << 10, 4 << 20]),
+                block: block..=block * *random.pick(&[1, 8]),
+                zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
+            };
+            let joins = JoinOptions { largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), ..Default::default() };
+            let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 1000]));
+            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, from {}, at least {}, blocks of {:?}, zstd {:?}", joins.largest_round, spill.from, spill.least, spill.block, spill.zstd);
+            let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins, spill, record: true, ..options() });
+            add(&mut engine);
+            let engine: InTime = engine.into();
+            let of_size = all.entry(megabytes).or_default();
+            of_size[0] += 1;
+            let result = match engine.query(&sql) {
+                Err(Error::QueryMemory(_)) if megabytes < 1000 => continue,
+                result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}, {what}: {error}")),
+            };
+            of_size[1] += 1;
+            of_size[2] += result.record.iter().any(|note| note.text.contains("rows wait for the rest of")) as usize;
+            of_size[3] += result.record.iter().any(|note| note.text.contains("was too large")) as usize;
+            let notes = || result.record.iter().map(|note| format!("\n{}", note.text)).collect::<String>();
+            assert!(sorted(&result) == expected, "seed {seed}: {sql}, {what}: {:?} instead of {:?}{}", sorted(&result).iter().take(5).collect::<Vec<_>>(), &expected[..expected.len().min(5)], notes());
+        }
+    }
+    println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}");
+}
+
+/// All rows as text, in any order.
+fn sorted(result: &runtime::QueryResult) -> Vec<String> {
+    let mut rows: Vec<String> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join("|")).collect();
+    rows.sort();
+    rows
 }

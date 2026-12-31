@@ -200,7 +200,7 @@ Each commit can be merged on its own. After those that touch what runs for each 
    1. `statistics`, and skipping in the engine (`runtime/src/skipping.rs`).
    2. `filename`, folders and the numbers of rows come from the engine, and not from each format. Skipping by them is in the same place by then.
    3. [Dictionaries](#dictionaries), before anything moves, because **that's the largest risk for speed.** Each step is measured and merged on its own:
-      - Split `parquet/text.rs` into reading and calculating, still within Parquet.
+      - Split `parquet/text.rs` into reading and calculating (`outputs.rs`), still within Parquet. That made no difference: between -1.3% and +0.4% of the CPU time for queries with functions of texts, and -0.1% to +0.5% for the four benchmarks.
       - Add the three kinds of columns to the engine. Parquet passes on codes, and everything else values.
       - Move the functions of all other tables to the same place.
       - Folders such as `year=2024` become a single value.

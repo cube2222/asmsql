@@ -1,32 +1,23 @@
-//! Reads a column with text in batches, or with something else that's stored like it. If the pages have codes, the values are only looked up at the end, and so are
-//! the results of functions, which only have to be calculated once for each entry of the dictionary.
+//! Reads a column with text in batches, or with something else that's stored like it. If the pages have codes, they are only checked, and `outputs.rs` looks up the values.
 
 use super::{
     column::{Codes, Encoded, NestedPage, Opening, Values, check_codes, code_width, gather, opening},
     content::{Content, PADDING, PageBuffer},
     metadata::{Encoding, Page, Physical},
     pages::{Ahead, Pages},
-    runs::{Definition, Levels, find_present},
+    outputs::{Loaded, LoadedBuffers, ROOM, find_some, pick},
+    runs::{Definition, Levels},
     strings::{StringBuffers, Strings},
     wide::{WideBuffers, WideKind, WideNumbers},
 };
 use crate::{
-    Result,
-    batch::{Results, TextKernel, TextKernels, WorkBuffers},
     broken::require,
-    kernels::decode,
     limit::{Buffer, ReadMemory},
     sink::BATCH,
 };
-use compiler::{Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK};
-use std::ptr::null;
+use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK};
 
 const _: () = assert!(TEXT_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
-
-/// Kernels work on this many values at once, so there has to be room for more than a batch. Functions of text can also read
-/// [`TEXT_SLACK`] bytes after the last string.
-const ROOM: usize = BATCH + ROWS_PER_STEP;
-const _: () = assert!(TEXT_SLACK <= ROWS_PER_STEP * size_of::<Bytes>());
 
 /// Buffers for reading a column, which are reused for all morsels.
 #[derive(Default)]
@@ -45,43 +36,6 @@ pub struct TextBuffers {
     some_valid: Vec<u8>,
     all_codes: Vec<u32>,
     loaded: LoadedBuffers,
-}
-
-/// For the rows of a batch.
-#[derive(Default)]
-pub struct LoadedBuffers {
-    /// The values that aren't null: codes, unless a page has none. Then all of them are strings.
-    codes: Vec<u32>,
-    texts: Vec<Bytes>,
-    valid: Vec<u8>,
-    outputs: Vec<OutputBuffers>,
-}
-
-/// For something that a query needs of the column: the strings themselves, or a function of them.
-#[derive(Default)]
-struct OutputBuffers {
-    /// The results for all entries of the dictionary, and memory for new strings that are part of them.
-    entries: Buffer<u8>,
-    entry_work: WorkBuffers,
-    /// Which of the batch's values are needed, and what they are.
-    positions: Vec<u32>,
-    codes: Vec<u32>,
-    texts: Vec<Bytes>,
-    values: Results,
-    /// The same at their rows.
-    expanded: Vec<u8>,
-    valid: Vec<u8>,
-}
-
-struct Output<'a> {
-    function: Option<TextKernel<'a>>,
-    /// If it's a function of another output, which one.
-    of: Option<usize>,
-    ty: ColumnType,
-    /// Whether the results for the dictionary are there, and how many values were calculated without them.
-    has_entries: bool,
-    calculated: usize,
-    buffers: &'a mut OutputBuffers,
 }
 
 pub struct TextReader<'a> {
@@ -107,22 +61,6 @@ pub struct TextReader<'a> {
     loaded: Loaded<'a>,
 }
 
-/// The rows of the current batch, and what the query needs of them. The values can also be [lists](super::lists), which look like strings.
-pub struct Loaded<'a> {
-    /// It always has at least one string, because kernels also look up some codes that aren't real.
-    dictionary: &'a mut Buffer<Bytes>,
-    memory: &'a ReadMemory<'a>,
-    codes: &'a mut Vec<u32>,
-    pub texts: &'a mut Vec<Bytes>,
-    pub valid: &'a mut Vec<u8>,
-    /// How many rows were read, whether that's all of them, how many of them have a value, and whether these are codes.
-    pub rows: usize,
-    pub has_all: bool,
-    pub present: usize,
-    has_codes: bool,
-    outputs: Vec<Output<'a>>,
-}
-
 struct OpenPage<'a> {
     /// Rows that haven't been read yet.
     rows: usize,
@@ -136,89 +74,8 @@ enum PageValues<'a> {
     Wide(WideNumbers<'a>),
 }
 
-/// What the query needs of a column: a function of it, or of another output with this number, and the type of the result.
-pub type Wanted<'a> = (Option<TextKernel<'a>>, Option<usize>, ColumnType);
-
-/// The outputs are columns of the query, by number.
-pub fn outputs_of<'a>(kernels: &'a TextKernels<'a>, outputs: &[usize]) -> Vec<Wanted<'a>> {
-    let of = |column: usize| kernels.columns[column].of.map(|of| outputs.iter().position(|column| *column == of).expect("it's about the same column"));
-    outputs.iter().map(|column| (kernels.get(*column), of(*column), kernels.columns[*column].ty)).collect()
-}
-
-impl<'a> Loaded<'a> {
-    pub fn new(dictionary: &'a mut Buffer<Bytes>, buffers: &'a mut LoadedBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
-        let LoadedBuffers { codes, texts, valid, outputs: output_buffers } = buffers;
-        codes.resize(ROOM, 0);
-        texts.resize(ROOM, Bytes::default());
-        valid.resize(BATCH / 8 + 8, 0);
-        output_buffers.resize_with(outputs.len(), Default::default);
-        // Those of another row group or file may not exist anymore.
-        dictionary.clear();
-        dictionary.push(Bytes::default());
-        let output = |((function, of, ty), buffers): (Wanted<'a>, &'a mut OutputBuffers)| Output { function, of, ty, has_entries: false, calculated: 0, buffers };
-        let outputs = outputs.into_iter().zip(output_buffers).map(output).collect();
-        Loaded { dictionary, memory, codes, texts, valid, rows: 0, has_all: true, present: 0, has_codes: true, outputs }
-    }
-
-    /// For values that aren't codes.
-    pub fn without_codes(self) -> Self {
-        Loaded { has_codes: false, ..self }
-    }
-
-    pub fn start_batch(&mut self) {
-        self.outputs.iter_mut().for_each(|output| output.buffers.values.start_batch());
-    }
-
-    /// Whether nothing is calculated from the values, and there's only a single output.
-    pub fn needs_only_values(&self) -> bool {
-        matches!(&self.outputs[..], [Output { function: None, .. }])
-    }
-
-    /// Whether the rest of the batch isn't needed if only some rows are asked for.
-    pub fn needs_only_some(&self, are_last: bool) -> bool {
-        are_last || self.outputs.len() == 1
-    }
-
-    /// Something that the query needs, at all rows of the batch or only at some of them. If only some were read, they have to
-    /// be the same. If it's called again for the same batch, it can only be for fewer rows.
-    pub fn output(&mut self, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
-        let rows = rows.filter(|_| self.has_all);
-        let has_nulls = self.present < self.rows;
-        let mut positions = std::mem::take(&mut self.outputs[number].buffers.positions);
-        let mut some_valid = std::mem::take(&mut self.outputs[number].buffers.valid);
-        // The values that are needed, or `None` for all.
-        let needed = match rows {
-            None => None,
-            Some(rows) if !has_nulls => Some(rows),
-            Some(rows) => {
-                find_some(self.valid, rows, &mut positions, &mut some_valid);
-                Some(&positions[..])
-            }
-        };
-        let count = needed.map_or(self.present, |needed| needed.len());
-        let source = Source { dictionary: self.dictionary, codes: self.has_codes.then_some(&self.codes[..]), texts: self.texts, needed, count, memory: self.memory };
-        let out = source.calculate(&mut self.outputs, number)?;
-
-        let Output { ty, buffers, .. } = &mut self.outputs[number];
-        (buffers.positions, buffers.valid) = (positions, some_valid);
-        if !has_nulls {
-            return Ok(ColumnBatch { values: out, valid: null() });
-        }
-        let OutputBuffers { expanded, valid, .. } = &mut **buffers;
-        let (rows, valid) = rows.map_or((self.rows, &mut *self.valid), |rows| (rows.len(), valid));
-        expanded.resize(ROOM * ty.width(), 0);
-        if count > 0 {
-            unsafe { decode(Decoder::Expand { ty: *ty })(out, rows.div_ceil(8), valid.as_mut_ptr(), expanded.as_mut_ptr()) };
-        } else {
-            // What's there can have addresses that nothing is at anymore. Expanding also writes empty strings for nulls.
-            expanded.fill(0);
-        }
-        Ok(ColumnBatch { values: expanded.as_ptr(), valid: valid.as_ptr() })
-    }
-}
-
 impl<'a> TextReader<'a> {
-    pub fn new(levels_mean: Option<Definition>, wide: Option<WideKind>, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, outputs: Vec<Wanted<'a>>, memory: &'a ReadMemory<'a>) -> Self {
+    pub fn new(levels_mean: Option<Definition>, wide: Option<WideKind>, pages: Vec<Page<'a>>, buffers: &'a mut TextBuffers, memory: &'a ReadMemory<'a>) -> Self {
         let TextBuffers { dictionary_page, dictionary, wide: wide_buffers, page, ahead, strings, levels, positions, some_valid, all_codes, loaded } = buffers;
         all_codes.resize(ROOM, 0);
         wide_buffers.dictionary.start_batch();
@@ -239,7 +96,7 @@ impl<'a> TextReader<'a> {
             positions,
             some_valid,
             all_codes,
-            loaded: Loaded::new(dictionary, loaded, outputs, memory),
+            loaded: Loaded::new(dictionary, loaded),
         }
     }
 
@@ -303,9 +160,9 @@ impl<'a> TextReader<'a> {
         Strings::new(Encoding::Plain, content, self.strings, self.memory).read(&mut self.loaded.dictionary[..page.values], self.strings, self.memory);
     }
 
-    /// See [`Loaded::output`].
-    pub fn output(&mut self, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
-        self.loaded.output(number, rows)
+    /// The rows that were loaded last.
+    pub fn loaded(&mut self) -> &mut Loaded<'a> {
+        &mut self.loaded
     }
 
     /// Whether the last values were all from the dictionary, so that their strings stay where they are.
@@ -344,14 +201,11 @@ impl<'a> TextReader<'a> {
 
     fn start_batch(&mut self) {
         self.strings.start_batch();
-        self.loaded.start_batch();
         (self.loaded.present, self.loaded.has_codes) = (0, true);
     }
 
-    /// Reads the next rows, or just some of them, if the query won't need others later (`are_last`). The strings are valid
-    /// until the next call.
-    pub fn load(&mut self, rows: usize, some: Option<&[u32]>, are_last: bool) {
-        let only = some.filter(|_| self.loaded.needs_only_some(are_last));
+    /// Reads the next rows, or only some of them, because nothing needs the others. The strings are valid until the next call.
+    pub fn load(&mut self, rows: usize, only: Option<&[u32]>) {
         self.start_batch();
         (self.loaded.rows, self.loaded.has_all) = (rows, true);
         if self.levels_mean.is_some() {
@@ -429,104 +283,8 @@ fn how(page: &Page) -> Opening {
     if encoding == Encoding::Dictionary || is_literal { Opening::InSteps } else { Opening::Whole }
 }
 
-/// The values of a batch that aren't null.
-struct Source<'a> {
-    dictionary: &'a [Bytes],
-    /// If there are none, the values are in `texts`.
-    codes: Option<&'a [u32]>,
-    texts: &'a [Bytes],
-    /// The ones that are needed, or `None` for all, and how many that is.
-    needed: Option<&'a [u32]>,
-    count: usize,
-    memory: &'a ReadMemory<'a>,
-}
-
-impl Source<'_> {
-    /// The values of an output, without gaps for nulls.
-    fn calculate(&self, outputs: &mut [Output], number: usize) -> Result<*const u8> {
-        let (count, of) = (self.count, outputs[number].of);
-        if let Some(values) = outputs[number].buffers.values.get(count) {
-            return Ok(values);
-        }
-        // If the dictionary is large and few values are needed, it's not worth calculating all of it.
-        let is_entry = self.codes.is_some() && {
-            let Output { function, has_entries, calculated, .. } = &mut outputs[number];
-            function.is_none() || *has_entries || {
-                *calculated += count;
-                *calculated >= self.dictionary.len()
-            }
-        };
-        let entries = is_entry.then(|| self.entries(outputs, number)).transpose()?;
-        let texts = of.filter(|_| !is_entry).map(|of| self.calculate(outputs, of)).transpose()?.map(|texts| texts.cast::<Bytes>());
-        let Output { function, ty, buffers, .. } = &mut outputs[number];
-        let OutputBuffers { codes: some_codes, texts: some_texts, values, .. } = &mut **buffers;
-        let codes = self.codes.filter(|_| texts.is_none()).map(|codes| {
-            self.needed.map_or(&codes[..count], |needed| {
-                pick(ColumnType::Int32, codes, needed, some_codes);
-                &some_codes[..count]
-            })
-        });
-        if let (Some(entries), Some(codes)) = (entries, codes) {
-            let (to, _) = values.add(count, *ty);
-            unsafe { gather(*ty, entries, codes.as_ptr(), count, to) };
-            Ok(to)
-        } else {
-            let texts = texts.unwrap_or_else(|| match (codes, self.needed) {
-                (Some(codes), _) => {
-                    pick(ColumnType::Text, self.dictionary, codes, some_texts);
-                    some_texts.as_ptr()
-                }
-                (None, Some(needed)) => {
-                    pick(ColumnType::Text, self.texts, needed, some_texts);
-                    some_texts.as_ptr()
-                }
-                (None, None) => self.texts.as_ptr(),
-            });
-            let Some(function) = function else { return Ok(texts.cast()) };
-            let (to, work) = values.add(count, *ty);
-            unsafe { function.run(texts, count, to, work)? };
-            Ok(to)
-        }
-    }
-
-    /// The results for all entries of the dictionary, which are only calculated once.
-    fn entries(&self, outputs: &mut [Output], number: usize) -> Result<*const u8> {
-        let texts = if let Some(of) = outputs[number].of { self.entries(outputs, of)?.cast() } else { self.dictionary.as_ptr() };
-        let Output { function, ty, has_entries, buffers, .. } = &mut outputs[number];
-        let Some(function) = function else { return Ok(texts.cast()) };
-        let buffers = &mut **buffers;
-        let entries = &mut buffers.entries;
-        if !std::mem::replace(has_entries, true) {
-            let size = self.dictionary.len() * ty.width() + TEXT_SLACK;
-            entries.make_room(size, self.memory);
-            entries.resize(size, 0);
-            unsafe { function.run(texts, self.dictionary.len(), entries.as_mut_ptr(), &mut buffers.entry_work)? };
-        }
-        Ok(entries.as_ptr())
-    }
-}
-
-/// Where the values of some rows of the batch are, and which rows have one. After the positions come 7 zeros.
-fn find_some(all: &[u8], rows: &[u32], positions: &mut Vec<u32>, valid: &mut Vec<u8>) {
-    valid.clear();
-    valid.resize(rows.len().div_ceil(64) * 8, 0);
-    find_present(all, 0, rows, 0..rows.len(), positions, valid);
-    let count = positions.len();
-    positions.extend([0; ROWS_PER_STEP]);
-    positions.truncate(count);
-}
-
 fn bytes(numbers: &mut [u32]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(numbers.as_mut_ptr().cast(), size_of_val(numbers)) }
-}
-
-/// Picks the values at some positions, after which come 7 zeros.
-fn pick<T>(ty: ColumnType, from: &[T], positions: &[u32], to: &mut Vec<T>)
-where
-    T: Copy + Default,
-{
-    to.resize(ROOM, T::default());
-    unsafe { gather(ty, from.as_ptr().cast(), positions.as_ptr(), positions.len(), to.as_mut_ptr().cast()) };
 }
 
 /// The codes of a page.
@@ -539,8 +297,13 @@ fn codes(mut content: Content) -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, Schema, Type, limit::{QueryMemory, unlimited}, parquet::metadata::PageKind};
-    use compiler::Pipelines;
+    use crate::{
+        Error, Schema, Type,
+        batch::TextKernels,
+        limit::{QueryMemory, unlimited},
+        parquet::{metadata::PageKind, outputs::{Outputs, OutputsBuffers, outputs_of}},
+    };
+    use compiler::{ColumnBatch, Pipelines};
 
     const TEXT: &str = "a string with an address";
 
@@ -559,12 +322,15 @@ mod tests {
         let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
         let memory = QueryMemory::new(usize::MAX);
         let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns, &memory), TextBuffers::default());
-        let mut reader = TextReader::new(Some(Definition { present: 1, most: 1 }), None, pages, &mut buffers, outputs_of(&kernels, &[0]), unlimited());
+        let mut reader = TextReader::new(Some(Definition { present: 1, most: 1 }), None, pages, &mut buffers, unlimited());
+        let mut of_outputs = OutputsBuffers::default();
+        let mut outputs = Outputs::new(outputs_of(&kernels, &[0]), &mut of_outputs, unlimited());
         for (rows, some, expected) in batches {
             let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());
             let some = padded.as_ref().map(|rows| &rows[..expected.len()]);
-            reader.load(*rows, some, true);
-            let ColumnBatch { values, valid } = reader.output(0, some).unwrap();
+            outputs.start_batch();
+            reader.load(*rows, some);
+            let ColumnBatch { values, valid } = outputs.output(reader.loaded(), 0, some).unwrap();
             for (i, expected) in expected.iter().enumerate() {
                 let is_valid = valid.is_null() || unsafe { *valid.add(i / 8) } >> (i % 8) & 1 == 1;
                 assert_eq!(is_valid, expected.is_some());

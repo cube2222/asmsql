@@ -23,7 +23,8 @@ use super::{
     present::PresentValues,
     runs::bits_at,
     strings::{BatchMemory, MOST_IN_BATCH},
-    text::{Loaded, LoadedBuffers, TextReader, outputs_of},
+    outputs::{Loaded, LoadedBuffers, Outputs, OutputsBuffers, outputs_of},
+    text::TextReader,
     thrift::Reader,
 };
 use crate::{
@@ -50,6 +51,7 @@ pub struct ListBuffers {
     /// Lists have no dictionary, but whoever uses these looks for one.
     dictionary: Buffer<Bytes>,
     loaded: LoadedBuffers,
+    outputs: OutputsBuffers,
     answers: AnswerBuffers,
     items: Vec<Item>,
     picks: Picks,
@@ -62,14 +64,15 @@ pub struct ReaderBuffers<'a> {
     rows: &'a mut Entries,
     dictionary: &'a mut Buffer<Bytes>,
     loaded: &'a mut LoadedBuffers,
+    outputs: &'a mut OutputsBuffers,
     items: &'a mut Vec<Item>,
     picks: &'a mut Picks,
 }
 
 impl ListBuffers {
     pub fn both(&mut self) -> (ReaderBuffers<'_>, &mut AnswerBuffers) {
-        let ListBuffers { levels, nests, rows, dictionary, loaded, answers, items, picks } = self;
-        (ReaderBuffers { levels, nests, rows, dictionary, loaded, items, picks }, answers)
+        let ListBuffers { levels, nests, rows, dictionary, loaded, outputs, answers, items, picks } = self;
+        (ReaderBuffers { levels, nests, rows, dictionary, loaded, outputs, items, picks }, answers)
     }
 }
 
@@ -77,6 +80,7 @@ pub struct ListReader<'a> {
     nest: Nest<'a>,
     rows: &'a mut Entries,
     loaded: Loaded<'a>,
+    outputs: Outputs<'a>,
     /// If that's all that's needed. Then there are no lists.
     questions: Option<Questions<'a>>,
     items: &'a mut Vec<Item>,
@@ -88,7 +92,7 @@ impl<'a> ListReader<'a> {
     /// `ty` is the type of the lists, and `values` reads what's in the innermost ones. The outputs are columns of the query, by number. `largest` are the largest levels of both
     /// kinds that the column can have.
     pub fn new(ty: Type, nesting: &Nesting, largest: [u8; 2], values: Values<'a>, buffers: ReaderBuffers<'a>, questions: Option<Questions<'a>>, needs: Needs, kernels: &'a TextKernels<'a>, outputs: &[usize], memory: &'a ReadMemory<'a>) -> Self {
-        let ReaderBuffers { levels, nests, rows, dictionary, loaded, items, picks } = buffers;
+        let ReaderBuffers { levels, nests, rows, dictionary, loaded, outputs: output_buffers, items, picks } = buffers;
         nests.resize_with(nesting.lists.len(), NestBuffers::default);
         let widths = largest.map(|largest| (u8::BITS - largest.leading_zeros()) as usize);
         let depth = nesting.lists.len() as u8;
@@ -103,17 +107,19 @@ impl<'a> ListReader<'a> {
             source = Source::Lists(Box::new(Nest::new(of, depth as u8 + 1, *levels, needs, source, buffers, memory)));
         }
         let Source::Lists(nest) = source else { unreachable!("there's at least one list") };
-        ListReader { nest: Nest { needs, ..*nest }, rows, loaded: Loaded::new(dictionary, loaded, outputs_of(kernels, outputs), memory).without_codes(), questions, items, picks, memory }
+        let loaded = Loaded { has_codes: false, ..Loaded::new(dictionary, loaded) };
+        let outputs = Outputs::new(outputs_of(kernels, outputs), output_buffers, memory);
+        ListReader { nest: Nest { needs, ..*nest }, rows, loaded, outputs, questions, items, picks, memory }
     }
 
-    /// See [`TextReader::load`].
+    /// Reads the next rows, or just some of them, if nothing needs others later.
     pub fn load(&mut self, rows: usize, some: Option<&[u32]>, are_last: bool) -> Result<()> {
-        let only = some.filter(|_| self.loaded.needs_only_some(are_last));
+        let only = some.filter(|_| self.outputs.need_only_some(are_last));
         if let Some(questions) = &mut self.questions {
             self.loaded.rows = rows;
             return questions.answer(&mut self.nest, rows, only, self.memory);
         }
-        self.loaded.start_batch();
+        self.outputs.start_batch();
         self.take(rows, only)?;
         let Entries { texts, levels: [_, definition] } = &mut *self.rows;
         std::mem::swap(self.loaded.texts, texts);
@@ -127,7 +133,7 @@ impl<'a> ListReader<'a> {
     pub fn output(&mut self, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
         match &mut self.questions {
             Some(questions) => questions.output(number, self.loaded.rows, rows),
-            None => self.loaded.output(number, rows),
+            None => self.outputs.output(&mut self.loaded, number, rows),
         }
     }
 
@@ -144,7 +150,7 @@ impl<'a> ListReader<'a> {
 
     /// Whether the lists themselves are all that's needed.
     pub fn needs_only_lists(&self) -> bool {
-        self.loaded.needs_only_values()
+        self.outputs.are_only_values()
     }
 
     /// The next rows are read with [`Self::next_values`], up to the end of them.
@@ -177,8 +183,8 @@ impl<'a> ListReader<'a> {
 /// What the values of the innermost lists are read with. It never sees any nulls.
 pub enum Values<'a> {
     Numbers(Box<ColumnReader<'a>>),
-    /// With the number of the output that has the texts themselves. The others are functions of them.
-    Text(Box<TextReader<'a>>, usize),
+    /// With what's needed of them. The last output has the texts themselves, and the others are functions of these.
+    Text(Box<TextReader<'a>>, Outputs<'a>),
     /// Structs, of which it only matters that they are there.
     Present(Box<PresentValues<'a>>),
 }
@@ -207,7 +213,10 @@ impl<'a> Values<'a> {
         }
         match self {
             Values::Numbers(reader) => chunk.numbers = reader.read(chunk.present).values,
-            Values::Text(reader, _) => reader.load(chunk.present, None, true),
+            Values::Text(reader, outputs) => {
+                outputs.start_batch();
+                reader.load(chunk.present, None);
+            }
             Values::Present(_) => {}
         }
     }
@@ -216,7 +225,7 @@ impl<'a> Values<'a> {
     fn read(&mut self, chunk: &Chunk) -> Result<*const u8> {
         Ok(match self {
             Values::Numbers(_) => chunk.numbers,
-            Values::Text(reader, plain) => reader.output(*plain, None)?.values,
+            Values::Text(reader, outputs) => outputs.texts(reader.loaded())?,
             Values::Present(reader) => reader.read(),
         })
     }
@@ -429,8 +438,8 @@ impl Source<'_> {
             return Ok(null());
         }
         values.load(chunk);
-        let Values::Text(reader, _) = values else { unreachable!("it was one just now") };
-        Ok(reader.output(number, None)?.values)
+        let Values::Text(reader, outputs) = values else { unreachable!("it was one just now") };
+        Ok(outputs.output(reader.loaded(), number, None)?.values)
     }
 
     /// Whether long texts of the last chunk stay where they are until the end of the row group.
@@ -460,9 +469,10 @@ impl Source<'_> {
                     picked.as_ptr()
                 }
             },
-            Values::Text(reader, plain) => {
-                reader.load(chunk.present, Some(places), true);
-                reader.output(*plain, None)?.values
+            Values::Text(reader, outputs) => {
+                outputs.start_batch();
+                reader.load(chunk.present, Some(places));
+                outputs.texts(reader.loaded())?
             }
             Values::Present(reader) => reader.read(),
         };

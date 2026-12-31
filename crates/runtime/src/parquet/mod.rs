@@ -6,6 +6,7 @@ pub mod content;
 mod index;
 mod lists;
 mod metadata;
+mod outputs;
 mod pages;
 pub mod parts;
 mod present;
@@ -56,7 +57,8 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
-use text::{TextBuffers, TextReader, outputs_of};
+use outputs::{Outputs, OutputsBuffers, outputs_of};
+use text::{TextBuffers, TextReader};
 use wide::{WideKind, kind_of};
 
 /// Buffers for reading a column, which are reused for all morsels.
@@ -64,6 +66,7 @@ use wide::{WideKind, kind_of};
 pub struct Buffers {
     numbers: ColumnBuffers,
     text: TextBuffers,
+    outputs: OutputsBuffers,
     lists: ListBuffers,
     present: PresentBuffers,
     /// The dictionary, if somebody has looked at it before the column is read.
@@ -1071,7 +1074,7 @@ impl ParquetTable {
             let column = &self.columns[*number];
             let ty = if let InFile::Converted { from, .. } = &column.files[morsel.file] { from.without_small() } else { column.ty };
             let place = Place { file, column };
-            let Buffers { numbers, text, lists, present, pages: counted, fixed, .. } = buffers;
+            let Buffers { numbers, text, outputs: output_buffers, lists, present, pages: counted, fixed, .. } = buffers;
             fixed.grow_to(FIXED, memory);
             let mut pages = |has: HasLevels, is_sampled: bool| -> Result<Vec<Page>> {
                 if let Some(pages) = searched.remove(number) {
@@ -1114,8 +1117,7 @@ impl ParquetTable {
                         };
                         let mut of_texts: Vec<_> = questions.iter().flat_map(|questions| questions.wanted.iter().map(is_same)).collect();
                         of_texts.push((None, None, ColumnType::Text));
-                        let plain = of_texts.len() - 1;
-                        Values::Text(Box::new(TextReader::new(None, kind_of(of, *conversion, true), pages, text, of_texts, memory)), plain)
+                        Values::Text(Box::new(TextReader::new(None, kind_of(of, *conversion, true), pages, text, memory)), Outputs::new(of_texts, output_buffers, memory))
                     } else {
                         Values::Numbers(Box::new(ColumnReader::new(of.stored(), *physical, *conversion, None, pages, numbers, memory)))
                     };
@@ -1130,7 +1132,7 @@ impl ParquetTable {
                             let is_part = |output: &usize| matches!(columns.columns[*output].function, Some(compiler::TextFunction::IntervalPart { .. }));
                             kind_of(ty, *conversion, !outputs.iter().all(is_part))
                         };
-                        ReaderKind::Text(Box::new(TextReader::new(levels, wide, pages, text, outputs_of(columns, outputs), memory)))
+                        ReaderKind::Text(Box::new(TextReader::new(levels, wide, pages, text, memory)), Outputs::new(outputs_of(columns, outputs), output_buffers, memory))
                     } else {
                         ReaderKind::Numbers(Box::new(ColumnReader::new(ty.stored(), *physical, *conversion, levels, pages, numbers, memory)))
                     }
@@ -1198,7 +1200,7 @@ impl fmt::Display for Place<'_> {
 enum ReaderKind<'a> {
     Presence(Box<PresentReader<'a>>),
     Numbers(Box<ColumnReader<'a>>),
-    Text(Box<TextReader<'a>>),
+    Text(Box<TextReader<'a>>, Outputs<'a>),
     Lists(Box<ListReader<'a>>),
 }
 
@@ -1254,13 +1256,14 @@ impl RowGroupBatch<'_> {
                 }
                 batch
             }
-            ReaderKind::Text(reader) => {
+            ReaderKind::Text(reader, outputs) => {
                 let before = std::mem::replace(next, end);
                 if before < end {
+                    outputs.start_batch();
                     reader.skip(self.start - before);
-                    reader.load(self.rows, rows, are_last);
+                    reader.load(self.rows, rows.filter(|_| outputs.need_only_some(are_last)));
                 }
-                Some(reader.output(output, rows)?)
+                Some(outputs.output(reader.loaded(), output, rows)?)
             }
             ReaderKind::Lists(reader) => {
                 let before = std::mem::replace(next, end);

@@ -6,6 +6,7 @@
 use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     objects::{AFTER_ARRAY, NO_COMMA},
+    options::Given,
     reading::{GivenFormat, Reading, given_types, moment_formats},
     sample::Sample,
     search::{count, find, find_far},
@@ -13,7 +14,7 @@ use super::{
 };
 use crate::{Result, Type, kernels, schedule::{BufferPool, Fetched}};
 use compiler::{
-    Bytes, Converter, Fields, FileOptions, Guess, NullsFn, ReadAs, Zone, ends, type_named,
+    Bytes, Converter, Fields, Guess, NullsFn, ReadAs, Zone, ends, type_named,
     json::{EscapedTexts, JsonLines, JsonSearch, Key},
     json_values::InLine,
 };
@@ -125,7 +126,7 @@ const EXCERPT: usize = 4 << 10;
 
 impl Json {
     /// Also returns the names of the columns, and how to read them.
-    pub fn new(samples: &[Sample], are_apart: bool, options: &FileOptions, zone: Zone) -> Result<(Json, Vec<(String, Reading)>)> {
+    pub fn new(samples: &[Sample], are_apart: bool, options: &Given, zone: Zone) -> Result<(Json, Vec<(String, Reading)>)> {
         let mut known = Known { formats: moment_formats(options, zone)?, ..Known::default() };
         for sample in samples {
             known.read(sample, zone).map_err(|Broken { at, what }| sample.error(at, what))?;

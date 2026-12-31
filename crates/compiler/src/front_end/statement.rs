@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -30,8 +30,8 @@ pub struct Statement {
 
 impl Statement {
     /// For a script that is a single query.
-    pub fn new(sql: &str, zone: Zone) -> Result<Statement> {
-        let mut commands: Vec<_> = commands(sql, zone)?.into_iter().filter(Command::returns_rows).collect();
+    pub fn new(sql: &str, zone: Zone, formats: Formats) -> Result<Statement> {
+        let mut commands: Vec<_> = commands(sql, zone, formats)?.into_iter().filter(Command::returns_rows).collect();
         match (commands.pop(), &commands[..]) {
             (Some(Command::Query(statement)), []) => Ok(statement),
             _ => unsupported("anything but a single query here"),
@@ -39,11 +39,11 @@ impl Statement {
     }
 
     /// `seed` is the one of the statement before, or anything for the first one.
-    pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, seed: i64, has_filters: bool) -> Result<Statement> {
+    pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, formats: Formats, seed: i64, has_filters: bool) -> Result<Statement> {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
         let mut only_selects = OnlySelects::default();
-        file_options::as_tables(&mut query)?;
+        file_options::as_tables(&mut query, formats)?;
         other_names::replace(&mut query, false);
         samples::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
         change_each(&mut query, &mut |query| {

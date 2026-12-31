@@ -32,9 +32,10 @@ backend ← extension ← kernels ← compiler ← runtime ← cli
 
 ```rust
 trait FileFormat {
-    fn names(&self) -> &Names;                       // endings, functions such as `read_parquet`, options
+    fn names(&self) -> &'static Names;               // endings, functions such as `read_parquet`, options
     fn recognizes(&self, start: &[u8]) -> bool;      // for pipes
-    fn opener(&self, options: &Options) -> Result<Arc<dyn Opener>>;    // for the files of one table
+    fn check(&self, options: &[GivenOption]) -> Result<(), WrongOption>;
+    fn opener(&self, table: &NewTable) -> Arc<dyn Opener>;    // for the files of one table
 }
 trait Opener {
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>>;
@@ -44,7 +45,8 @@ trait Opener {
 
 **Everything about where files are comes from the engine:** S3, `https://`, pipes, wildcards, folders as columns, `filename`, compression around the whole file, starting with the first of many files, and `union_by_name`.
 
-- **An `Opener` is for one table,** so options are read once, and there's a place for what its files share, such as their schema.
+- **The parser only knows what `names` says,** so nothing about a format is written down anywhere else. `check` makes mistakes in the options an error while parsing, before any statement runs. A few options are the same for all formats, such as `filename`, and only the engine knows these.
+- **An `Opener` is for one table,** so there's a place for what its files share, such as their schema. It also says whether an open file knows its columns, as with Parquet, or whether that takes a sample of its rows.
 - **There's one way to open a file,** as if every read took a while. For local files, the engine calls it on a thread that may wait for the disk, where nothing has to be handed over.
 - **`OpenFile` is a struct** with the file, its size, and whatever the format wants to remember. The engine only asks for the first two. It can also say from where on the end of the file is needed again. The engine keeps that if it was read anyway, and small files as a whole.
 - **`table` is asynchronous,** because CSV and JSON read a sample. For later files of the same table, it also needs the first table. How exactly is open.

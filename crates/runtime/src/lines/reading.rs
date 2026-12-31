@@ -2,8 +2,9 @@
 //!
 //! The format knows numbers, dates and a few other types. For everything else, it only reads the text of a value, and the query calculates the rest from that, see [`ReadAs`].
 
+use super::options::{ColumnTypes, Given};
 use crate::{Bounds, Error, Result, Type};
-use compiler::{ColumnTypes, Expr, FileOptions, MomentFormat, MomentPattern, ReadAs, Zone, moment_format, parse_value, type_named, value_read_as};
+use compiler::{Expr, MomentFormat, MomentPattern, ReadAs, Zone, moment_format, parse_value, type_named, value_read_as};
 use std::sync::Arc;
 
 /// A format of dates or timestamps that a query gives.
@@ -101,7 +102,7 @@ impl Reading {
 }
 
 /// The formats of dates and of timestamps, if a query says what they are.
-pub fn moment_formats(options: &FileOptions, zone: Zone) -> Result<[Option<GivenFormat>; 2]> {
+pub fn moment_formats(options: &Given, zone: Zone) -> Result<[Option<GivenFormat>; 2]> {
     let given = |format: &Option<String>, is_date: bool| -> Result<Option<GivenFormat>> {
         let Some(format) = format else { return Ok(None) };
         Ok(Some(GivenFormat { read: Arc::new(moment_format(format, is_date, zone)?), written: MomentPattern { format: format.clone(), zone } }))
@@ -110,7 +111,7 @@ pub fn moment_formats(options: &FileOptions, zone: Zone) -> Result<[Option<Given
 }
 
 /// The types that a query wants for columns with these names, if it says something about them.
-pub fn given_types(options: &FileOptions, names: &[String], zone: Zone) -> Result<Vec<Option<Type>>> {
+pub fn given_types(options: &Given, names: &[String], zone: Zone) -> Result<Vec<Option<Type>>> {
     let mut types = vec![None; names.len()];
     match &options.types {
         ColumnTypes::InOrder(all) if all.len() > names.len() => {

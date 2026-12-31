@@ -17,15 +17,15 @@ mod text;
 pub mod thrift;
 mod wide;
 
-use extension::{OpenFile, Opener};
 use crate::{
-    Bounds, Column, Error, Facts, Result, Schema, Type, Zone,
+    Bounds, Column, Error, Facts, Result, Schema, Table, Type, Zone,
     batch::{Columns, ListValues, TextKernels, stored_columns},
     bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
     extremes::Extremes,
     file_columns::{self, FileColumns, Folders, OfFile},
+    formats::{NewTable, TableFiles, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
     sample,
     schedule::{Fetch, Fetched, Stop},
@@ -33,6 +33,7 @@ use crate::{
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
     union::SideSink,
 };
+use extension::{FileFormat, GivenOption, Names, OpenFile, Opener, WrongOption};
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Condition, Conversion, ExtremeColumn, FirstKey, PipelineColumn, ROWS_PER_STEP, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
@@ -51,6 +52,7 @@ use search::Searches;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
+    future::ready,
     ops::{Index, Range},
     ptr::null,
     sync::{
@@ -527,13 +529,46 @@ impl ParquetFile {
     }
 }
 
-/// Reads the footers of the files of a table.
-#[derive(Default)]
-pub(crate) struct Footers {
-    schemas: Schemas,
+pub struct ParquetFormat {
+    /// See [`PartOptions::rows`].
+    pub rows_of_part: usize,
 }
 
-impl Opener for Footers {
+const NAMES: Names = Names { name: "parquet", endings: &["parquet"], can_be_compressed: false, functions: &["read_parquet", "parquet_scan"], options: &[("binary_as_string", &[])] };
+
+impl FileFormat for ParquetFormat {
+    fn names(&self) -> &'static Names {
+        &NAMES
+    }
+
+    fn recognizes(&self, start: &[u8]) -> bool {
+        start.starts_with(b"PAR1")
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        let wrong = options.iter().position(|option| option.setting.as_bool() != Some(true));
+        wrong.map_or(Ok(()), |number| Err(WrongOption { number, why: "Bytes are always read as text".into() }))
+    }
+}
+
+impl TableFormat for ParquetFormat {
+    fn opener(&self, table: &NewTable) -> Arc<dyn TableOpener> {
+        let columns_of = if table.by_name { ColumnsOf::All } else { ColumnsOf::First };
+        Arc::new(ParquetOpener { schemas: Schemas::default(), columns_of, zone: table.zone, rows_of_part: self.rows_of_part })
+    }
+}
+
+/// Opens the files of a table, and makes that.
+struct ParquetOpener {
+    schemas: Schemas,
+    columns_of: ColumnsOf,
+    /// The moments in the table are shown in this one.
+    zone: Zone,
+    /// See [`PartOptions::rows`].
+    rows_of_part: usize,
+}
+
+impl Opener for ParquetOpener {
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
         Box::pin(async move {
             let error = |source| Error::Io { name: file.name(), source };
@@ -550,7 +585,18 @@ impl Opener for Footers {
     }
 }
 
-impl Footers {
+impl TableOpener for ParquetOpener {
+    fn knows_columns(&self) -> bool {
+        true
+    }
+
+    fn table(self: Arc<Self>, TableFiles { files, in_memory, folders, .. }: TableFiles) -> BoxFuture<Result<Table>> {
+        let files = files.into_iter().map(ParquetFile::from).collect();
+        Box::pin(ready(ParquetTable::of_files(files, self.columns_of, folders, in_memory, self.zone, self.rows_of_part).map(Table::from)))
+    }
+}
+
+impl ParquetOpener {
     fn parse(&self, name: &str, size: u64, bytes: &[u8], footer_len: usize) -> Result<Metadata> {
         reading(
             || name.into(),
@@ -564,7 +610,7 @@ impl Footers {
 
 impl From<OpenFile> for ParquetFile {
     fn from(OpenFile { file, content, .. }: OpenFile) -> Self {
-        ParquetFile { storage: file, metadata: content.downcast().expect("these files are opened by `Footers`") }
+        ParquetFile { storage: file, metadata: content.downcast().expect("`ParquetOpener` has opened it") }
     }
 }
 

@@ -9,12 +9,7 @@
 //!
 //! A temporary table is stored in memory until the script ends. In a query, it's a table like any other.
 
-use super::{
-    copy::{self, CopyTo},
-    depth, file_names, random,
-    statement::{Statement, TableNames, parsed, tokenized, with_syntax},
-    unsupported,
-};
+use super::{copy::{self, CopyTo}, depth, file_names, random, statement::{Statement, TableNames, parsed, tokenized, with_syntax}, unsupported, file_options::Formats};
 use crate::{Error, Result, Zone};
 use sqlparser::{
     ast::{self, Ident},
@@ -71,24 +66,24 @@ fn has_filters(tokens: &[TokenWithSpan]) -> bool {
 }
 
 /// Everything in a script that something has to run for. The time zone is the one of the session.
-pub fn commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
-    parsed_commands(sql, zone).map_err(|error| if let Error::Syntax(_) = error { file_names::without_quotes(sql).unwrap_or(error) } else { error })
+pub fn commands(sql: &str, zone: Zone, formats: Formats) -> Result<Vec<Command>> {
+    parsed_commands(sql, zone, formats).map_err(|error| if let Error::Syntax(_) = error { file_names::without_quotes(sql, formats).unwrap_or(error) } else { error })
 }
 
-fn parsed_commands(sql: &str, zone: Zone) -> Result<Vec<Command>> {
+fn parsed_commands(sql: &str, zone: Zone, formats: Formats) -> Result<Vec<Command>> {
     let tokens = tokenized(sql)?;
     let statements: Vec<&[TokenWithSpan]> = tokens.split(|token| token.token == Token::SemiColon).collect();
     let nodes = statements.iter().map(|tokens| depth::most_nodes(tokens)).max().unwrap_or(0);
     // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
     depth::while_parsing(nodes, || {
-        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), unchecked: vec![], commands: vec![], zone, seed: Cell::new(random::any_seed()) };
+        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), unchecked: vec![], commands: vec![], zone, formats, seed: Cell::new(random::any_seed()) };
         statements.into_iter().try_for_each(|tokens| script.add(Tokens(tokens)))?;
         script.check_views()?;
         Ok(script.commands)
     })
 }
 
-struct Script {
+struct Script<'a> {
     /// By their names, in lowercase.
     views: HashMap<String, View>,
     /// The names of the temporary tables that are there after the last command, in lowercase.
@@ -98,11 +93,12 @@ struct Script {
     unchecked: Vec<String>,
     commands: Vec<Command>,
     zone: Zone,
+    formats: Formats<'a>,
     /// The one of the last statement, see [`random`].
     seed: Cell<i64>,
 }
 
-impl Script {
+impl Script<'_> {
     fn add(&mut self, mut tokens: Tokens) -> Result<()> {
         if tokens.peek().is_none() {
             return Ok(());
@@ -264,7 +260,7 @@ impl Script {
                 None => query.with = Some(with),
             }
         }
-        let statement = Statement::of(query, self.zone, self.seed.get(), has_filters)?;
+        let statement = Statement::of(query, self.zone, self.formats, self.seed.get(), has_filters)?;
         self.seed.set(statement.seed());
         Ok(statement)
     }

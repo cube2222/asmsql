@@ -3,15 +3,14 @@
 //! Some still need them, such as `my-file.csv`, because the name would be a calculation otherwise. The errors for these say so.
 
 use crate::Error;
-use super::{statement::QueryDialect, walk::walk_mut};
+use super::{file_options::Formats, statement::QueryDialect, walk::walk_mut};
 use sqlparser::{
     ast::{self, Ident, ObjectName, ObjectNamePart, SetExpr, VisitorMut},
     tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
 use std::ops::ControlFlow;
 
-/// What the names of the files that we can read end with, and what can come after that if they're compressed.
-const ENDINGS: [&str; 6] = ["parquet", "csv", "tsv", "json", "jsonl", "ndjson"];
+/// What can come after the ending of a file if it's compressed.
 const COMPRESSED: [&str; 2] = ["gz", "zst"];
 
 fn is_one_of(token: &Token, names: &[&str]) -> bool {
@@ -20,7 +19,7 @@ fn is_one_of(token: &Token, names: &[&str]) -> bool {
 
 /// Whether these tokens go on with the ending of a file, such as `.csv`. So whatever is before them is a name, even if it's a word such as `order`.
 pub fn is_ending(tokens: &[TokenWithSpan]) -> bool {
-    matches!(tokens, [point, ending, ..] if point.token == Token::Period && is_one_of(&ending.token, &ENDINGS))
+    matches!(tokens, [point, ending, ..] if point.token == Token::Period && matches!(ending.token, Token::Word(_)))
 }
 
 /// Makes a single name of each table whose name has several parts. There are no schemas, so it can only be a file.
@@ -62,7 +61,8 @@ pub fn join_parts(query: &mut ast::Query) {
 }
 
 /// If the syntax of a script is wrong because the name of a file has no quotes, an error that says so.
-pub fn without_quotes(sql: &str) -> Option<Error> {
+pub fn without_quotes(sql: &str, formats: Formats) -> Option<Error> {
+    let endings: Vec<&str> = formats.iter().flat_map(|format| format.names().endings).copied().collect();
     let mut tokens = vec![];
     // `folder/*.csv` starts a comment that never ends.
     let is_in_comment = Tokenizer::new(&QueryDialect, sql).tokenize_with_location_into_buf(&mut tokens).is_err_and(|error| error.message.contains("comment"));
@@ -78,7 +78,7 @@ pub fn without_quotes(sql: &str) -> Option<Error> {
         }
         // The point after a number belongs to it.
         let has_point = |token: &Token| *token == Token::Period || matches!(token, Token::Number(digits, _) if digits.ends_with('.'));
-        let is_file = |name: &[Token]| matches!(name, [.., point, ending] if has_point(point) && is_one_of(ending, &ENDINGS));
+        let is_file = |name: &[Token]| matches!(name, [.., point, ending] if has_point(point) && is_one_of(ending, &endings));
         let is_compressed = matches!(name, [file @ .., point, ending] if has_point(point) && is_one_of(ending, &COMPRESSED) && is_file(file));
         let is_simple = name.iter().all(|token| matches!(token, Token::Word(_) | Token::Period));
         ((is_file(name) || is_compressed) && !is_simple).then(|| Error::NeedsQuotes(name.iter().map(Token::to_string).collect()))

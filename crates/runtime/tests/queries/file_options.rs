@@ -150,7 +150,11 @@ fn mistakes() {
     std::fs::write(directory.0.join("title.csv"), "title\n\na,b\n1,x\n2,y\nz,1\n").unwrap();
     for (sql, expected) in [
         ("read_csv('~', delimm = ';')", "the option `delimm` of `read_csv`. There are delim, quote, escape, header, skip, names, nullstr,"),
-        ("read_parquet('~', delim = ';')", "the option `delim` of `read_parquet`. There are compression, binary_as_string, filename, hive_partitioning"),
+        ("read_parquet('~', delim = ';')", "the option `delim` of `read_parquet`. There are binary_as_string, compression, filename, hive_partitioning, union_by_name"),
+        ("read_json('~', header = true)", "the option `header` of `read_json`. There are format, columns, types,"),
+        ("read_parquet('~', binary_as_string = false)", "`binary_as_string = false` in `read_parquet`. Bytes are always read as text"),
+        ("read_csv('~', columns = {'a': 'INTEGER'}, types = {'b': 'INTEGER'})", "`types = {'b': 'INTEGER'}` in `read_csv`. There can't be `columns` and `types`"),
+        ("read_csv('~', skip = 1, sep = lower(';'))", "`sep = lower(';')` in `read_csv`. It has to be a constant"),
         ("read_csv('~', delim = '||')", "`delim = '||'` in `read_csv`. We only support a single byte"),
         ("read_csv('~', escape = '\\')", "it has to be the same as `quote`"),
         ("read_csv('~', header = 5)", "`header = 5` in `read_csv`. It's `true` or `false`"),

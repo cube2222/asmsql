@@ -8,11 +8,9 @@
 
 use crate::{
     Engine, Error, Result,
-    decompress::{Decompressor, Kind},
-    broken::catch,
     storage::{BoxFuture, End, FileBytes, InMemory, Storage},
 };
-use compiler::{FileKind, LINES_SLACK};
+use compiler::LINES_SLACK;
 use std::{
     fs::File,
     io::{self, Read},
@@ -21,15 +19,12 @@ use std::{
     sync::Arc,
 };
 
-/// How much to decompress for finding out what kind of file it is.
-pub const START: usize = 4096;
-
 /// What came out of one.
 #[derive(Clone)]
 pub(crate) struct Pipe {
     pub storage: Arc<dyn Storage>,
-    /// What kind of file it is, going by its first bytes.
-    pub kind: FileKind,
+    /// The name of its format, if its first bytes look like one.
+    pub format: Option<&'static str>,
 }
 
 /// Everything that came out.
@@ -84,25 +79,8 @@ impl Engine {
         if bytes.len() > limit {
             return Err(Error::QueryMemory(limit));
         }
-        let pipe = Pipe { kind: kind_of(&bytes), storage: Arc::new(Contents(InMemory::new(path.into(), bytes, LINES_SLACK))) };
+        let pipe = Pipe { format: self.recognize(&bytes), storage: Arc::new(Contents(InMemory::new(path.into(), bytes, LINES_SLACK))) };
         pipes.insert(path.into(), pipe.clone());
         Ok(Some(pipe))
-    }
-}
-
-/// What kind of file it is, going by its first bytes.
-pub fn kind_of(bytes: &[u8]) -> FileKind {
-    let mut decompressor = Decompressor::default();
-    let start = if Kind::of(bytes) == Kind::None {
-        bytes
-    } else {
-        decompressor.start();
-        decompressor.add(bytes, true);
-        catch(|| Ok(decompressor.next(START))).unwrap_or_default()
-    };
-    match start.trim_ascii_start() {
-        [b'P', b'A', b'R', b'1', ..] => FileKind::Parquet,
-        [b'{' | b'[', ..] => FileKind::Json,
-        _ => FileKind::Csv,
     }
 }

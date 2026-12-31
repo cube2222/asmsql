@@ -20,29 +20,32 @@ mod csv;
 mod json;
 mod marks;
 mod objects;
+mod options;
 mod reading;
 mod sample;
 mod search;
 mod skipped;
 mod split;
 
-use extension::{BoxFuture, Detailed, Opener, OpenFile};
 use crate::{
-    Column, Error, Estimate, Facts, Result, Schema, Zone,
+    Column, Error, Estimate, Facts, Result, Schema, Table, Zone,
     batch::{TextKernels, stored_columns},
     broken::{broken, catch, fail},
     decompress::{self, Decompressor},
     file_columns::{self, FileColumns, Folders},
+    formats::{NewTable, TableFiles, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
     sink::Sink,
     storage::Storage,
 };
+use extension::{BoxFuture, Detailed, FileFormat, GivenOption, Names, Opener, OpenFile, WrongOption};
 pub use batch::Buffers;
 use batch::{Batch, Finders};
+use options::Given;
 pub use compressed::{Pieces, Progress, Streams};
 use compressed::{More, PieceStart};
-use compiler::{Bytes, Converter, FileOptions, LINES_SLACK, NullsFn, PipelineColumn, ReadAs, grouped};
+use compiler::{Bytes, Converter, LINES_SLACK, NullsFn, PipelineColumn, ReadAs, grouped};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
 use reading::Check;
@@ -419,17 +422,94 @@ impl LineFile {
     }
 }
 
-/// Finds out how large files are, and leaves out this many of their first lines.
+pub struct CsvFormat {
+    pub options: LineOptions,
+}
+
+impl FileFormat for CsvFormat {
+    fn names(&self) -> &'static Names {
+        &options::CSV
+    }
+
+    /// Anything can be CSV.
+    fn recognizes(&self, _: &[u8]) -> bool {
+        true
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        Given::new(options).map(|_| ())
+    }
+}
+
+impl TableFormat for CsvFormat {
+    fn opener(&self, table: &NewTable) -> Arc<dyn TableOpener> {
+        let delimiter = table.uncompressed_path().ends_with(".tsv").then_some(b'\t');
+        Arc::new(LineOpener::new(LineFormat::Csv { delimiter }, &self.options, table))
+    }
+}
+
+pub struct JsonFormat {
+    pub options: LineOptions,
+}
+
+impl FileFormat for JsonFormat {
+    fn names(&self) -> &'static Names {
+        &options::JSON
+    }
+
+    fn recognizes(&self, start: &[u8]) -> bool {
+        matches!(start.trim_ascii_start(), [b'{' | b'[', ..])
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        Given::new(options).map(|_| ())
+    }
+}
+
+impl TableFormat for JsonFormat {
+    fn opener(&self, table: &NewTable) -> Arc<dyn TableOpener> {
+        Arc::new(LineOpener::new(LineFormat::Json, &self.options, table))
+    }
+}
+
+/// Opens the files of a table, and makes that.
 pub struct LineOpener {
-    pub skip: usize,
+    format: LineFormat,
+    given: Given,
+    options: LineOptions,
+    /// The moments in the table are shown in this one.
+    zone: Zone,
 }
 
 impl Opener for LineOpener {
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
         Box::pin(async move {
             let size = file.size().await.map_err(|source| Error::Io { name: file.name(), source })?;
-            let LineFile { storage: file, size } = skipped::without_lines(LineFile { storage: file, size }, self.skip).await?;
+            let LineFile { storage: file, size } = skipped::without_lines(LineFile { storage: file, size }, self.given.skip).await?;
             Ok(OpenFile { file, size, content: Arc::new(()), again: None })
+        })
+    }
+}
+
+impl LineOpener {
+    pub fn new(format: LineFormat, options: &LineOptions, table: &NewTable) -> LineOpener {
+        let given = Given { by_name: table.by_name, ..Given::new(table.options).expect("they were checked") };
+        LineOpener { format, given, options: options.clone(), zone: table.zone }
+    }
+}
+
+impl TableOpener for LineOpener {
+    fn knows_columns(&self) -> bool {
+        false
+    }
+
+    fn table(self: Arc<Self>, TableFiles { files, folders, like, .. }: TableFiles) -> BoxFuture<Result<Table>> {
+        let files = files.into_iter().map(LineFile::from).collect();
+        Box::pin(async move {
+            match like.as_deref() {
+                Some(Table::Lines(like)) => Ok(like.with_files(files, folders).into()),
+                _ => Ok(LineTable::of_files(files, folders, self.format, &self.options, &self.given, self.zone).await?.into()),
+            }
         })
     }
 }
@@ -515,10 +595,10 @@ impl LineTable {
     }
 
     /// With their rows in this order. There has to be at least one. `given` is what a query says about them.
-    pub(crate) async fn of_files(mut files: Vec<LineFile>, folders: Option<Folders>, format: LineFormat, options: &LineOptions, given: &FileOptions, zone: Zone) -> Result<Self> {
+    pub(crate) async fn of_files(mut files: Vec<LineFile>, folders: Option<Folders>, format: LineFormat, options: &LineOptions, given: &Given, zone: Zone) -> Result<Self> {
         let is_remote = files.iter().any(|file| file.storage.is_remote());
         let is_compressed = files.iter().any(|file| decompress::is_compressed(&file.storage.name()));
-        let mut sample = sample::read(&mut files, given.sample.unwrap_or(options.sample), given.by_name == Some(true), is_compressed, format == LineFormat::Json).await?;
+        let mut sample = sample::read(&mut files, given.sample.unwrap_or(options.sample), given.by_name, is_compressed, format == LineFormat::Json).await?;
         let mut are_apart = sample.iter().any(|sample| sample.are_apart());
         let ratio = sample::ratio(&sample);
         let (format, columns, shortest): (Arc<dyn Format>, _, _) = match format {
@@ -541,7 +621,7 @@ impl LineTable {
                 (Arc::new(json), columns, if are_apart { json::SHORTEST_LINE - 1 } else { json::SHORTEST_LINE })
             }
             LineFormat::Csv { delimiter } => {
-                let given = FileOptions { delimiter: given.delimiter.or(delimiter), ..given.clone() };
+                let given = Given { delimiter: given.delimiter.or(delimiter), ..given.clone() };
                 let (csv, columns) = csv::Csv::new(&sample, files.len(), &given, zone)?;
                 (Arc::new(csv), columns, csv::SHORTEST_LINE)
             }

@@ -49,7 +49,7 @@ pub use chance::random_bits;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use math::Trigonometric;
-pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, ColumnTypes, FileKind, FileOptions, FileSource, can_convert, common_in_files, commands, different_names, moment_format, type_named, value_read_as, without_query, with_levels};
+pub use front_end::{Command, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, FileOptions, FileSource, Formats, can_convert, common_in_files, commands, different_names, moment_format, type_named, value_read_as, without_query, with_levels};
 pub use generate::{
     CONCAT_SLACK, DIVISION_BY_ZERO, DONE, GroupState, NOT_FULL, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PartitionRoom, PipelineFn, SUM_OVERFLOW, TextRoom, constants,
 };
@@ -145,7 +145,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// For a statement that is a single query, also after merging its subqueries. `schema_of` looks up a table by name. It's called once
 /// for each of them.
 pub fn parse<E: From<Error>>(sql: &str, schema_of: impl FnMut(&str) -> std::result::Result<Schema, E>) -> std::result::Result<Query, E> {
-    let statement = Statement::new(sql, Zone::utc())?;
+    let statement = Statement::new(sql, Zone::utc(), &[])?;
     let schemas = statement.tables().iter().map(|name| &name[..]).map(schema_of).collect::<std::result::Result<Vec<Schema>, E>>()?;
     let options = OptimizerOptions::default();
     let front_end = |known: &Known| statement.program(&schemas, known);

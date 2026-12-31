@@ -2,7 +2,7 @@
 //! any size. `json.rs` and `csv.rs` write the files, and have the tests that are only about one of the two.
 
 use crate::{common::*, csv, json};
-use runtime::{BoxFuture, End, Engine, Error, Filtering, LineFormat, LineOptions, LineTable, Options, Storage, Type, Zone};
+use runtime::{BoxFuture, End, Engine, Error, Filtering, LineFormat, LineOptions, Options, Storage, Table, Type, Zone};
 use std::{
     io,
     ops::Range,
@@ -104,12 +104,12 @@ pub fn engine_with(piece: usize, filtering: Filtering) -> Engine {
     Engine::new(Options { threads: 3, filtering, lines: LineOptions { sample: usize::MAX, piece, remote_piece: piece }, ..options() })
 }
 
-pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<LineTable> {
+pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<Table> {
     open_as_they_are(engine, format, sometimes_compressed(files), is_slow)
 }
 
 /// The same without compressing any of them, for tests that depend on how many rows are expected.
-pub fn open_as_they_are(engine: &Engine, format: LineFormat, files: Vec<Vec<u8>>, is_slow: bool) -> runtime::Result<LineTable> {
+pub fn open_as_they_are(engine: &Engine, format: LineFormat, files: Vec<Vec<u8>>, is_slow: bool) -> runtime::Result<Table> {
     let file = |(i, bytes): (usize, _)| -> Arc<dyn Storage> { Arc::new(File { name: format!("file {i:03}"), bytes, is_slow, read: Arc::default() }) };
     engine.open_lines(format, files.into_iter().enumerate().map(file).collect())
 }

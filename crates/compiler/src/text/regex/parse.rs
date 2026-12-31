@@ -1,6 +1,7 @@
 //! Reads regular expressions, with the syntax and the meaning that they have in RE2, which DuckDB uses. Except that `\w`, `\d`,
 //! `\s` and `\b` are about all of Unicode, as in Rust's `regex`, which DataFusion uses.
 
+use crate::text::case::with_cases;
 use regex_syntax::hir::{Class, HirKind};
 use std::{collections::BTreeMap, sync::{Arc, LazyLock}};
 
@@ -88,7 +89,7 @@ static CASES: LazyLock<BTreeMap<char, Vec<char>>> = LazyLock::new(|| {
         }
         char
     };
-    for char in '\0'..='\u{1ffff}' {
+    for char in with_cases() {
         let only = |mut cases: Box<dyn Iterator<Item = char>>| cases.next().filter(|_| cases.next().is_none());
         for case in [only(Box::new(char.to_lowercase())), only(Box::new(char.to_uppercase()))].into_iter().flatten() {
             // A Turkish letter that isn't the lowercase of any other for everyone else.

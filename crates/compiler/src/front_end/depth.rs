@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn levels_of_statements() {
-        let levels = |sql: &str| Statement::new(sql, Zone::utc()).map(|statement| statement.levels());
+        let levels = |sql: &str| Statement::new(sql, Zone::utc(), &[]).map(|statement| statement.levels());
         let of_query = |own: usize| LEVELS_OF_QUERY + own;
         assert_eq!(levels("SELECT 1").unwrap(), of_query(1));
         assert_eq!(levels("SELECT a + b * c, d FROM t").unwrap(), of_query(3));

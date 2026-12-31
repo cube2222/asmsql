@@ -12,7 +12,7 @@ use crate::{
     random_columns::random_column,
 };
 use compiler::IntervalKind;
-use runtime::{BoxFuture, End, Engine, Filtering, Options, ParquetTable, PartOptions, Schema, SkipOptions, Storage, Type};
+use runtime::{BoxFuture, End, Engine, Filtering, Options, PartOptions, Schema, SkipOptions, Storage, Table, Type};
 use std::{
     io,
     ops::Range,
@@ -92,7 +92,7 @@ impl Storage for InMemory {
     }
 }
 
-fn check_schema(table: &ParquetTable, columns: &[TestColumn], rows: usize) {
+fn check_schema(table: &Table, columns: &[TestColumn], rows: usize) {
     // Others in between can have several columns.
     let (names, Schema { facts, .. }) = (table.schema().stored_names(), table.schema());
     assert_eq!((facts.most_rows, facts.estimated_rows.0), (rows, rows));

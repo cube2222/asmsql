@@ -61,7 +61,7 @@ pub struct Results<'a> {
     /// If only the best rows of each partition are needed.
     best_of_each: Option<Kernel>,
     /// If the rows go to a file right away, and don't become a result.
-    to: Option<&'a dyn Target>,
+    pub to: Option<&'a dyn Target>,
     /// The same once they're sorted.
     pub sorted_to: Option<&'a dyn Target>,
     /// If rows that are sorted can go to disk.
@@ -320,7 +320,7 @@ impl<'a> Writer<'a> {
             let kept = new.min(needed.saturating_sub(before));
             numbers.truncate(start + kept * self.width);
             if let Some(file) = &mut self.file {
-                unsafe { file.add(&numbers[start..], self.width, &self.shared.query.columns)? };
+                unsafe { file.add(&numbers[start..], self.width, &self.shared.query.columns, !self.copies_texts)? };
                 numbers.truncate(start);
             } else {
                 self.add_piece(start);

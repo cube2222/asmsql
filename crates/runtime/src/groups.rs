@@ -1562,6 +1562,10 @@ fn finish_with<'a>(
     let rows = collect(results, writers, shared.options, cancel)?;
     chunks.extend(texts.into_iter().flat_map(GroupTexts::into_chunks));
     chunks.extend(old_texts.into_iter().flat_map(OldTexts::into_chunks));
+    if let Some(to) = results.to {
+        to.keep_texts(count, chunks)?;
+        return Ok(rows);
+    }
     rows.keep_texts(count, chunks, shared.memory)
 }
 

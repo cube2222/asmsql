@@ -252,7 +252,7 @@ impl RowWriter for LineWriter<'_, '_> {
         self.to.blocks.start(number);
     }
 
-    unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn]) -> Result<()> {
+    unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn], _: bool) -> Result<()> {
         let at = columns[0].value;
         let lines = || rows.chunks_exact(width).map(|row| unsafe { &*row[at..at + 2].as_ptr().cast::<Bytes>() });
         let bytes = &mut self.block.bytes;

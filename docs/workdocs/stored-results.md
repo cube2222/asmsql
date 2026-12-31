@@ -12,7 +12,7 @@ groups in hash tables → rows of the result → columns → next part
 ```
 
 1. **The last pipeline of a part writes rows,** with 8 bytes for each number, and 16 for text. For groups, that's when `avg` is calculated, and `HAVING` is checked.
-2. **All threads turn the rows into columns** (`MemoryTable::of_result` in `runtime/src/memory.rs`). They also find the smallest and largest values and nulls, which the next part then knows for certain.
+2. **They become columns.** Since 2026-12-31, each thread does that with every batch, as long as it's in its cache. (`runtime/src/made.rs`) Before, that only happened once all rows were there. It also finds the smallest and largest values and nulls, which the next part then knows for certain.
 
 If the next part is a join and the result isn't its last table, the rows are stored once more, in the table for lookups.
 
@@ -23,6 +23,8 @@ If the next part is a join and the result isn't its last table, the rows are sto
 - **Functions of text over groups** turn small batches of rows into columns in the cache. (`runtime/src/group_table.rs`)
 
 ## What the second copy costs
+
+This was measured when all rows were there first, before they became columns.
 
 20M rows are grouped, and the groups are joined with 200,000 rows. Elapsed time in ms, best of 7, on a busy Graviton5 with 4 cores:
 

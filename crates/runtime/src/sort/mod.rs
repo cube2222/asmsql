@@ -147,7 +147,7 @@ fn sort_rows<'a>(
             in_order(threads, tasks.into_iter().enumerate(), cancel, start, |(sorting, writer), (number, task)| {
                 writer.start_part(first + number);
                 sorting.run(task, &|start, rows| overlap(&wanted, start, rows), &mut |start, sorted| {
-                    unsafe { writer.add(&make(start, sorted)?.numbers, shared.query.width, &shared.query.columns) }
+                    unsafe { writer.add(&make(start, sorted)?.numbers, shared.query.width, &shared.query.columns, false) }
                 })?;
                 writer.end_part()
             })?;

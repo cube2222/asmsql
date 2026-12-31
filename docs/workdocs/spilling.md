@@ -8,7 +8,7 @@ Designed on 2026-12-29.
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
 | 4. Joins | Inner, left and full joins, `EXISTS`, `NOT EXISTS` and `IN` are built, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
-| 5. Results between parts | Not started, see [below](#results-between-parts) |
+| 5. Results between parts | Threads make the columns now, and nothing goes to disk yet, see [below](#results-between-parts) |
 | 6. Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
 
 **To continue,** start with what's left open in [step 1](#what-step-1-leaves-open) and [step 3](#what-step-3-leaves-open). `runtime/src/spill/` knows nothing about groups or sorting, so joins can use it as it is: it writes rows with their texts, reads them again, waits for the disk, and chooses what goes there (`Chosen`).
@@ -294,55 +294,66 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 **What can't go to disk:** other joins without an equality, totals over ranges without pairs, recursions, and queries where the order of the last table matters, such as `string_agg` without `ORDER BY`. The error says which table has to fit.
 
 <a id="results-between-parts"></a>
-## Step 5: results between parts (a design from 2026-12-31, nothing is built)
+## Step 5: results between parts (the first two of four steps are built)
 
-A result that another part reads, such as a subquery with groups or a `WITH`, has to fit into memory today, even twice for a moment.
+A result that another part reads, such as a subquery with groups or a `WITH`, has to fit into memory today.
 
-### What happens today
-
-1. Each thread collects rows, with 8 bytes for each number and 16 for each text.
-2. Once the part is done, all threads turn the rows into columns, which are often half as large or less. (`MemoryTable::add_rows`)
-3. Only then the rows are gone. So at that moment, both are there.
-
-**What that means for the queries of TPC-DS that fail with 100 MB,** at scale factor 5:
+**Large results in TPC-DS,** at scale factor 5:
 
 | | Its largest results | Read how often |
 |---|---|---|
-| Q97 | 2.7M and 1.4M rows with two numbers. As rows, that's at least 43 and 23 MB, and as columns 22 and 11 | once |
+| Q97 | 2.7M and 1.4M rows with two numbers | once |
 | Q78 | 2.4M, 1.3M and 0.7M rows with groups and sums | once |
 | Q51 | 2.3M and 0.7M rows. Its window functions also need all rows at once, which is [step 6](#what-step-3-leaves-open) | once |
 | Q87 | 1.4M and 0.7M rows with names, for `EXCEPT` | once, and smaller ones twice |
 | Q75 | 0.5M, 0.3M and 0.1M rows with seven columns | once |
 | Q14 | lists of items, for a `WITH` | twice |
 
-### The idea: threads make the columns themselves
+### Built: threads make the columns themselves
 
-**As soon as a thread has a chunk full of rows, it turns them into columns, and uses the same memory for its next rows.** They're still in the cache then. So there's never more than one chunk of rows for each thread. That's for everybody, with or without `--spill`.
+Before, each thread collected rows, with 8 bytes for each number. Once the part was done, all threads turned them into columns, and only then the rows were gone. So for a moment, both were there.
 
-- **There's a place for that already:** `COPY` gets rows while a part runs, as a `Target`. A stored result becomes a second one of these. It also takes care of the order, because each piece says which part of the table it's from.
-- **Small results stay as they are.** If a thread never fills a chunk, its rows become columns at the end, as today.
-- **Chunks have different lengths then,** because each thread has its own. Today, all but the last one have 128K rows, and the number of a row says in which chunk it is. That needs a list of where each chunk starts.
+**Now each batch of rows becomes columns right away,** while it's still in the cache. ([`made.rs`](../../crates/runtime/src/made.rs)) That's for everybody, with or without `--spill`.
 
-**If too much memory is in use, a full chunk goes to disk,** with a block for each column. So whoever reads the table only reads the columns that it needs. Blocks are the same as everywhere else, with their own texts.
+- **It's a `Target`, like a file for `COPY`.** So the kernels are the same, and each piece says which part of the table it's from.
+- **Each thread has chunks of its own,** so they have different lengths. The table has a list of stretches: which rows of which chunk come next. They're sorted by the number of the morsel, so the order of rows is the same as before. Each stretch starts at a multiple of 64 rows, for whole words of bits, and is a morsel for whoever reads it.
+- **With up to 128K rows, everything is copied into one chunk at the end,** so that nobody has to go through many short stretches again and again.
+- **Rows still come first** if something else happens with all of them: window functions, a `LIMIT`, and what a recursion adds.
 
-**What the planner knows stays the same:** how many rows there are, the smallest and largest value of each column, and whether it has nulls. That's collected while the columns are made. Each chunk keeps its own values as well, so a filter can leave out whole chunks, like row groups in a file. Nobody knows how many different values there are, and that's no different today.
+**Nothing got slower** (8 threads, 2026-12-31, medians of 3 to 15 runs in turns, while other jobs ran). The second build of the old version says how much is only chance:
 
-**If a result is only read once more, its chunks can be gone as soon as they were read,** in memory and on disk. Today, that's only before the next part starts. (`Planner::is_needed`) It isn't possible if the part that reads it may run again in another way, for example because it needed too much memory.
+| | CPU time | Old version, built again | Memory |
+|---|---|---|---|
+| TPC-H | +0.2% | +0.1% | -0.4% |
+| TPC-DS | -0.8% | -0.1% | -1.5% |
+| Join Order Benchmark | -1.2% | -0.7% | -1.0% |
+| 21 queries over 20M rows, most of them with a stored result | -0.1% | -0.2% | +0.1% |
+| Ten queries of TPC-DS with large results, scale factor 5 | -1.0% | +0.1% | -7.9% |
+
+**Only a few queries need much less memory:** Q14 took 470 MB instead of 703, and six others 7 to 14% less. In most, the grouping before that needs the most memory, and not its result.
+
+### Next: chunks on disk
+
+**If too much memory is in use, a full chunk goes to disk,** with a block for each column. So whoever reads the table only reads the columns that it needs. Blocks are the same as everywhere else, with their own texts. A chunk is also full by its bytes, because 128K rows with texts of 1 KB would be 128 MB for each thread.
+
+**What the planner knows stays the same:** how many rows there are, the smallest and largest value of each column, and whether it has nulls. That's collected while the columns are made. Each chunk keeps its own values as well, so a filter can leave out whole chunks, like row groups in a file.
+
+**If a result is only read once more, its chunks can be gone as soon as they were read,** in memory and on disk. Today, that's only before the next part starts. (`Planner::is_needed`) It isn't possible if the part that reads them may run again in another way, for example because it needed too much memory.
 
 ### Is that the same as passing results on without storing them?
 
-No, but both start in the same place. [That plan](stored-results.md) would add a third target, which gives the rows straight to whoever reads them. Then nothing is known about them before the next part is planned, so it can't replace a table everywhere. I'd build the table first. It helps all of the queries above, and doesn't change any plan.
+No, but both start in the same place. [That plan](stored-results.md) would add a third target, which gives the rows straight to whoever reads them. Then nothing is known about them before the next part is planned, so it can't replace a table everywhere.
 
 ### What stays in memory
 
 - **What a recursion passes on,** and all of its rows so far. They get new rows at the end after each round, and are read by row numbers.
 - **Constants,** and results that only have a few rows.
 
-### Steps, each a commit of its own
+### Steps
 
-1. **Chunks of different lengths** in tables in memory. Nothing else changes.
-2. **Threads make the columns.** It's measured without `--spill`. In an [old measurement](stored-results.md#what-the-second-copy-costs), the second copy took 16 to 48% of the time for 8.5M groups, and about 1% for up to 100,000. Part of that was getting memory on a single thread, which is fixed, so I expect less now. If anything gets slower, it stops here until we know why.
-3. **Chunks on disk,** and only the columns that are needed are read.
+1. Chunks of different lengths in tables in memory: built.
+2. Threads make the columns: built.
+3. **Chunks on disk,** where only the columns that are needed are read.
 4. **Chunks are gone once they were read** for the last time.
 
 **Tests:** `uneven_joins` gets a `WITH` that's used once or twice, `UNION ALL`, `INTERSECT` and `EXCEPT`, and groups whose result is joined. The end-to-end suite runs with everything on disk already.
@@ -353,16 +364,6 @@ No, but both start in the same place. [That plan](stored-results.md) would add a
 SELECT count(*), sum(t1.id), min(t0.s), max(t1.t) FROM t1 FULL JOIN t0 ON t0.k = t1.k
 WHERE NOT EXISTS (SELECT * FROM t0 AS e WHERE e.j->'t' = t1.j->'t')
 ```
-
-### Which code changes
-
-| File | What |
-|---|---|
-| `memory.rs` | most of it: chunks with their own lengths, which can be on disk |
-| `program.rs` | about 50 lines, where a result is stored |
-| `rows.rs` and `group_table.rs` | nothing, or a few lines. They know targets already |
-| `lib.rs` | only what passes the target on |
-| `reader.rs`, and the kinds of tables | nothing. It's still `Table::Memory` |
 
 ## Tests
 

@@ -7,6 +7,7 @@ use crate::{
     chosen::ChosenTable,
     copy::{Copy, Target},
     limit::{QueryMemory, Reservation},
+    made::Making,
     progression::ProgressionTable,
     record::in_ms,
     recursion::Queue,
@@ -120,7 +121,13 @@ impl<'a> Execution<'a> {
         let is_attempt = matches!(part.then, Then::Store { unless: Some(_), .. });
         let needs_less = planner.can_need_less_memory(part.number);
         let is_large = Cell::new(false);
-        let rows = match if is_attempt || needs_less { catch(|| self.rows_of(&part, &is_large, &own_cancel)) } else { self.rows_of(&part, &is_large, &own_cancel) } {
+        // Threads make the table right away if nothing else happens with all of its rows before.
+        let making = match &part.then {
+            Then::Store { types, columns, unless: None, adds_to: None } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() && part.large.is_none() => Some(Making::new(columns.clone(), types.clone(), self.memory)),
+            _ => None,
+        };
+        let making_rows = || self.rows_of(&part, &is_large, making.as_ref().map(|making| making as &dyn Target), &own_cancel);
+        let rows = match if is_attempt || needs_less { catch(making_rows) } else { making_rows() } {
             Ok(rows) => rows,
             Err(error) if matches!(error, crate::Error::TooMany) || is_attempt && matches!(error, crate::Error::QueryMemory(_)) => {
                 planner.finished(part.number, Outcome::TooMany);
@@ -137,7 +144,9 @@ impl<'a> Execution<'a> {
             Err(crate::Error::Compiler(error)) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             Err(error) => return Err(error),
         };
-        cancel.note(|| format!("part {} has {} row{}, after {}", part.number, grouped(rows.len()), if rows.len() == 1 { "" } else { "s" }, in_ms(start.elapsed())));
+        let making = making.filter(|making| making.len() > 0);
+        let count = making.as_ref().map_or(rows.len(), Making::len);
+        cancel.note(|| format!("part {} has {} row{}, after {}", part.number, grouped(count), if count == 1 { "" } else { "s" }, in_ms(start.elapsed())));
         // With too many rows, it becomes a part of another query again, as it was before.
         let has_too_many = matches!(part.then, Then::Store { unless: Some(many), .. } if rows.len() >= many);
         let then = if is_large.get() && !has_too_many { planner.has_large_decimals(part.number, &part.then) } else { part.then };
@@ -154,6 +163,7 @@ impl<'a> Execution<'a> {
                 Err(error) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             },
             _ if has_too_many => Outcome::TooMany,
+            Then::Store { .. } if let Some(making) = making => Outcome::Stored(self.stored(part.number, making.table()?, part.numbered)),
             Then::Store { types, columns, adds_to, .. } => match self.store(part.number, rows, &columns, &types, adds_to, part.numbered) {
                 Err(crate::Error::QueryMemory(_)) if is_attempt => Outcome::TooMany,
                 stored => Outcome::Stored(stored?),
@@ -221,9 +231,9 @@ impl<'a> Execution<'a> {
         reservation.grow_to(all.bytes())
     }
 
-    /// Sets `is_large` if it ran with its [large plan](Part::large).
-    fn rows_of(&self, part: &Part, is_large: &Cell<bool>, cancel: &Cancel) -> Result<Rows> {
-        let (Some(copy), Then::Return(columns)) = (self.copy, &part.then) else { return self.collected(part, is_large, None, cancel) };
+    /// Sets `is_large` if it ran with its [large plan](Part::large). If the result is stored, its rows can go to `making`, and then there are none here.
+    fn rows_of(&self, part: &Part, is_large: &Cell<bool>, making: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+        let (Some(copy), Then::Return(columns)) = (self.copy, &part.then) else { return self.collected(part, is_large, making, cancel) };
         // If the part fails, it may run again in another way.
         let can_fail = || part.plan.operators().iter().any(|operator| matches!(operator, Plan::Aggregate { .. })) || part.plan.exprs().iter().any(|expr| expr.is_fallible());
         let (to, rows) = match &part.large {
@@ -397,9 +407,16 @@ impl<'a> Execution<'a> {
             self.keep_texts(number, texts, size)?;
             all = self.result(number).map(MemoryTable::facts);
         }
-        let stored = Stored { facts: table.facts(), row: table.only_row(), all };
-        self.stored.insert(part, (Arc::new(table.into()), reservation));
+        let stored = Stored { all, ..self.stored(part, (table, reservation), None) };
         Ok(stored)
+    }
+
+    /// The same for a table that's there already.
+    fn stored(&mut self, part: usize, (mut table, reservation): (MemoryTable, Reservation<'a>), numbered: Option<usize>) -> Stored {
+        numbered.into_iter().for_each(|column| table.set_numbers(column));
+        let stored = Stored { facts: table.facts(), row: table.only_row(), all: None };
+        self.stored.insert(part, (Arc::new(table.into()), reservation));
+        stored
     }
 }
 

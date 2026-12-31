@@ -344,7 +344,7 @@ impl RowWriter for ColumnWriter<'_, '_> {
         self.to.pieces.start(number);
     }
 
-    unsafe fn add(&mut self, rows: &[i64], width: usize, outputs: &[OutputColumn]) -> Result<()> {
+    unsafe fn add(&mut self, rows: &[i64], width: usize, outputs: &[OutputColumn], _: bool) -> Result<()> {
         let piece = self.piece.get_or_insert_with(|| Piece { rows: 0, columns: outputs.iter().zip(&self.are_different).map(|(output, are_different)| Column::new(start_of(output.ty, *are_different), output)).collect() });
         for (column, output) in piece.columns.iter_mut().zip(outputs) {
             unsafe { column.add(rows, width, output) };

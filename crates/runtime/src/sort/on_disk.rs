@@ -223,7 +223,7 @@ fn sort_each<'a>(on_disk: &SortOnDisk<'a>, ranges: Vec<(usize, OfPart<'a>)>, don
         let first = done.parts.fetch_add(ranges.len(), Relaxed);
         in_order(threads, ranges.into_iter().enumerate(), cancel, || Ok(to.writer(Stop::new(cancel), false)), |writer, (number, (start, range))| {
             writer.start_part(first + number);
-            sort(start, range, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns) })?;
+            sort(start, range, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns, false) })?;
             writer.end_part()
         })?;
         return Ok(());
@@ -285,7 +285,7 @@ fn pass_on_equal<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, mut start: usi
         let first = done.parts.fetch_add(tasks.len(), Relaxed);
         in_order(threads, tasks.into_iter().enumerate(), cancel, || Ok((begin(), to.writer(Stop::new(cancel), false))), |(sorting, writer), (number, (start, piece))| {
             writer.start_part(first + number);
-            make(sorting, start, piece, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns) })?;
+            make(sorting, start, piece, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns, false) })?;
             writer.end_part()
         })?;
         return Ok(());

@@ -66,6 +66,11 @@ pub trait Target: Sync {
     /// A thread's end of it.
     fn writer(&self, stop: Stop, are_some: bool) -> Box<dyn RowWriter + Send + '_>;
 
+    /// All strings that were said to stay. They are from so many groups. If nobody needs them anymore, nothing has to be done.
+    fn keep_texts(&self, _groups: usize, _texts: Vec<Vec<u8>>) -> Result<()> {
+        Ok(())
+    }
+
     /// Writes the rest. Returns how many rows there are.
     fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize>;
 }
@@ -77,8 +82,8 @@ pub trait RowWriter {
     /// Adds some rows. Each has `width` numbers. This waits if there are too many already, unless the query stops.
     ///
     /// # Safety
-    /// Their strings must be there. They aren't needed anymore afterwards.
-    unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn]) -> Result<()>;
+    /// Their strings must be there. They aren't needed anymore afterwards, unless they stay until [`Target::keep_texts`] anyway.
+    unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn], strings_stay: bool) -> Result<()>;
 
     fn end_part(&mut self) -> Result<()>;
 
@@ -173,7 +178,7 @@ impl<'a> Copy<'a> {
         in_order(threads, tasks.into_iter().enumerate(), cancel, start, |writer, (number, pieces)| {
             writer.start_part(number);
             // Their strings are in memory for as long as the rows.
-            pieces.into_iter().try_for_each(|piece| unsafe { writer.add(piece, width, rows.columns()) })?;
+            pieces.into_iter().try_for_each(|piece| unsafe { writer.add(piece, width, rows.columns(), true) })?;
             writer.end_part()
         })?;
         Ok(())

@@ -71,11 +71,11 @@ use crate::{
     rows,
     schedule::{self, Cancel, Stop, in_parallel},
     sink::{BATCH, Sink},
-    spill::Spill,
+    spill::{self, Spill, parts::Piece},
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
+use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, Link, LinkKind, MarkingStage, PairFilter, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
 use copies::{Copies, PairCount};
 use ends::Ends;
 use estimates::{Asked, Samples};
@@ -89,7 +89,7 @@ use std::{
     time::Instant,
 };
 use deferred::{Waiting, combinations};
-use on_disk::{Collecting, TableOnDisk};
+use on_disk::{Collecting, Elsewhere, RowsAgain, TableOnDisk};
 use slots::Slots;
 use store::{Carried, Collected, Kept};
 use ways::Lazy;
@@ -323,6 +323,28 @@ struct Run<'a> {
     stored: Stored<'a>,
 }
 
+/// What's in memory while rows go on that have waited for it.
+struct Round<'s, 'a> {
+    stored: &'s Stored<'a>,
+    /// If one of the tables comes first, the number of its round, or 0 for the part that was in memory from the start.
+    of_first: usize,
+    step: Step<'a>,
+}
+
+enum Step<'a> {
+    /// Those that have waited for this combination.
+    Rows(usize),
+    /// Nothing else looks up rows in this part of the first table. These are the rows of each of its units, as they were on disk.
+    End(Vec<Vec<spill::Rows<'a>>>),
+}
+
+/// The parts of tables on disk that are in memory now, with their rounds.
+struct Loaded<'a> {
+    tables: Vec<Option<(usize, Stored<'a>)>>,
+    /// The rows of each unit of the first table, as they were on disk.
+    rows: Vec<Vec<spill::Rows<'a>>>,
+}
+
 /// A table that was just stored.
 struct NewTable<'a> {
     finished: Finished,
@@ -476,15 +498,19 @@ impl<'a> Run<'a> {
     }
 
     /// Whether the rows of a stage may go to disk if they don't fit. Then that has to be possible for everything that comes after it.
-    fn can_be_split(&self, stage: &Stage, plan: &StoredStage) -> bool {
+    fn can_be_split(&self, stage: &Stage, plan: &StoredStage, carries: bool) -> bool {
         let Joins { tables, links, keys, .. } = self.joins;
         let has_key = !stage.keys.is_empty() && !stage.keys.iter().any(|key| keys[*key].is_constant);
-        has_key && links.is_empty() && !tables.iter().any(|table| table.keeps_order) && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0
+        // Outer joins need rows without a match as well.
+        let is_possible = |link: &Link| !link.kind.adds_right();
+        // What rows carry has the same numbers as they do, which isn't the case anymore if they are read again from the disk.
+        let is_possible_again = !plan.is_read_again || !carries && !links.iter().any(|link| link.kind.is_best() && link.connects_left(stage.table));
+        has_key && links.iter().all(is_possible) && is_possible_again && !tables.iter().any(|table| table.keeps_order) && plan.orders.is_empty() && plan.best.is_none() && plan.equal == 0
     }
 
     /// The tables on disk that a stage looks up, and in how many rounds each is loaded.
     fn tables_on_disk(&self, stage: &Stage, cancel: &Cancel) -> Result<Vec<(usize, usize)>> {
-        let all: Vec<_> = self.on_disk.iter().filter(|(table, _)| stage.lookups.contains(table)).collect();
+        let all: Vec<_> = self.on_disk.iter().filter(|(table, _)| stage.lookups.contains(table) || stage.marks == Some(*table)).collect();
         let mut tables: Vec<_> = all.iter().map(|(table, on_disk)| (*table, on_disk.lock().unwrap())).collect();
         let count = tables.len();
         let mut rounds = tables.iter_mut().map(|(_, on_disk)| on_disk.split_large(count, cancel)).collect::<Result<Vec<usize>>>()?;
@@ -507,9 +533,10 @@ impl<'a> Run<'a> {
         Pass::First { lookups, room: Room { spill: self.spill.expect("that's where they are"), options: &self.engine.options, memory: self.memory } }
     }
 
-    /// Loads the tables on disk that a stage has to wait for, one part after the other. If there are several, that happens for each combination that some rows wait for. `run` gets the tables
-    /// as they are then, the number of the combination, and the rows that wait.
-    fn each_round(&self, waits_for: &[(usize, usize)], waiting: &mut Waiting, stop: &Stop, cancel: &Cancel, run: &mut dyn FnMut(&Stored, usize, &mut Waiting) -> Result<()>) -> Result<()> {
+    /// Loads the tables on disk that a stage has to wait for, one part after the other. If there are several, that happens for each combination that some rows wait for. With `first`, all parts
+    /// of that table are loaded, whether rows wait for them or not, and each of them only once. If others look up rows in the tables after that, they are `kept`.
+    #[allow(clippy::too_many_arguments)]
+    fn each_round(&self, (waits_for, first, kept): (&[(usize, usize)], Option<usize>, bool), waiting: &mut Waiting, stop: &Stop, cancel: &Cancel, run: &mut dyn FnMut(Round<'_, 'a>, &mut Waiting) -> Result<()>) -> Result<()> {
         let on_disk = |table: usize| &self.on_disk.iter().find(|(number, _)| *number == table).expect("it's on disk").1;
         cancel.note(|| {
             let of_tables = waits_for.iter().map(|(table, rounds)| format!("{} in {rounds} parts", self.names[*table])).collect::<Vec<_>>().join(" and ");
@@ -517,41 +544,67 @@ impl<'a> Run<'a> {
         });
         let matches = &waiting.deferring().matches;
         let round_of = |number: usize, combination: usize| matches[number].round_in(combination);
+        let first = first.map(|first| waits_for.iter().position(|(table, _)| *table == first).expect("it's one of them"));
         // The first ones change the least. All parts of the others are loaded again for each part of these, so they should be the smaller ones. But if the key of one comes from a match in another
         // one, that has to be there first.
         let sizes: Vec<usize> = waits_for.iter().map(|(table, _)| on_disk(*table).lock().unwrap().size()).collect();
         let mut order: Vec<usize> = (0..waits_for.len()).collect();
-        order.sort_by_key(|number| (matches[*number].level, std::cmp::Reverse(sizes[*number])));
+        order.sort_by_key(|number| (matches[*number].level, Some(*number) != first, std::cmp::Reverse(sizes[*number])));
+        if first.is_some_and(|first| order[0] != first) {
+            return Err(Error::QueryMemory(self.memory.limit()));
+        }
         let mut all: Vec<usize> = (1..waiting.combinations()).collect();
         all.sort_by_key(|combination| order.iter().map(|number| round_of(*number, *combination)).collect::<Vec<_>>());
-        let mut loaded: Vec<Option<(usize, Stored)>> = waits_for.iter().map(|_| None).collect();
-        for (position, combination) in all.iter().enumerate() {
-            if stop.is_stopped() {
-                break;
-            }
-            if waiting.is_empty(*combination) {
-                continue;
-            }
-            // What isn't needed anymore has to be gone before anything else is loaded.
-            for (number, loaded) in loaded.iter_mut().enumerate() {
-                loaded.take_if(|(round, _)| *round != round_of(number, *combination));
-            }
-            for (number, (table, _)) in waits_for.iter().enumerate() {
-                let round = round_of(number, *combination);
-                if round > 0 && loaded[number].is_none() {
-                    // As long as it's needed, it stays loaded.
-                    let after = all[position..].iter().filter(|other| waiting.may_have_some(**other)).skip_while(|other| round_of(number, **other) == round);
-                    let is_last = !after.into_iter().any(|other| round_of(number, *other) == round);
-                    let (own, carried) = on_disk(*table).lock().unwrap().load(round - 1, is_last, cancel)?;
-                    loaded[number] = Some((round, [(*table, own)].into_iter().chain(carried).map(|(number, table)| (number, Arc::new(table))).collect()));
+        let mut loaded = Loaded { tables: waits_for.iter().map(|_| None).collect(), rows: vec![] };
+        let mut position = 0;
+        for group in all.chunk_by(|a, b| first.is_none_or(|first| round_of(first, *a) == round_of(first, *b))) {
+            let of_first = first.map_or(0, |first| round_of(first, group[0]));
+            for combination in group {
+                if stop.is_stopped() {
+                    return Ok(());
                 }
+                if !waiting.is_empty(*combination) {
+                    let rounds = |number: usize| Some(round_of(number, *combination));
+                    let stored = self.load((waits_for, first, kept), &rounds, &all[position..], waiting, &mut loaded, cancel)?;
+                    run(Round { stored: &stored, of_first, step: Step::Rows(*combination) }, waiting)?;
+                }
+                position += 1;
             }
-            let mut stored: Stored = loaded.iter().flatten().flat_map(|(_, tables)| tables).cloned().collect();
-            let others: Stored = self.stored.iter().filter(|(number, _)| stored.iter().all(|(other, _)| other != number)).cloned().collect();
-            stored.extend(others);
-            run(&stored, *combination, waiting)?;
+            if of_first > 0 {
+                // The other tables stay as they are, because the next combinations may need the same parts.
+                let rounds = |number: usize| (Some(number) == first).then_some(of_first);
+                let stored = self.load((waits_for, first, kept), &rounds, &[], waiting, &mut loaded, cancel)?;
+                run(Round { stored: &stored, of_first, step: Step::End(std::mem::take(&mut loaded.rows)) }, waiting)?;
+            }
         }
         Ok(())
+    }
+
+    /// All tables with some rounds of them, unless it doesn't matter what's there of one. What isn't loaded yet is, and what isn't needed anymore is gone before that. `later` are all
+    /// combinations from there on.
+    #[allow(clippy::too_many_arguments)]
+    fn load(&self, (waits_for, first, kept): (&[(usize, usize)], Option<usize>, bool), rounds: &dyn Fn(usize) -> Option<usize>, later: &[usize], waiting: &Waiting, loaded: &mut Loaded<'a>, cancel: &Cancel) -> Result<Stored<'a>> {
+        let matches = &waiting.deferring().matches;
+        for (number, loaded) in loaded.tables.iter_mut().enumerate() {
+            loaded.take_if(|(before, _)| rounds(number).is_some_and(|round| round != *before));
+        }
+        for (number, ((table, _), found)) in waits_for.iter().zip(matches).enumerate() {
+            let round = rounds(number).unwrap_or(0);
+            if round > 0 && loaded.tables[number].is_none() {
+                // As long as it's needed, it stays loaded.
+                let after = later.iter().filter(|other| waiting.may_have_some(**other)).skip_while(|other| found.round_in(**other) == round);
+                // The first one is written again.
+                let is_last = !after.into_iter().any(|other| found.round_in(*other) == round) && (!kept || Some(number) == first);
+                let on_disk = &self.on_disk.iter().find(|(number, _)| number == table).expect("it's on disk").1;
+                let (own, carried, rows) = on_disk.lock().unwrap().load(round - 1, is_last, Some(number) == first, cancel)?;
+                loaded.rows.extend(rows);
+                loaded.tables[number] = Some((round, [(*table, own)].into_iter().chain(carried).map(|(number, table)| (number, Arc::new(table))).collect()));
+            }
+        }
+        let mut stored: Stored = loaded.tables.iter().flatten().flat_map(|(_, tables)| tables).cloned().collect();
+        let others: Stored = self.stored.iter().filter(|(number, _)| stored.iter().all(|(other, _)| other != number)).cloned().collect();
+        stored.extend(others);
+        Ok(stored)
     }
 
     /// Reads a table, and stores the rows that are left.
@@ -559,23 +612,31 @@ impl<'a> Run<'a> {
         let Run { engine, joins, memory, .. } = *self;
         let plan = joins.stored_stage(stage, &self.finished);
         let waits_for = self.tables_on_disk(stage, cancel)?;
-        let to_carry = waits_for.iter().map(|(table, _)| Carrying::new(*table, &self.stored, |table, number| joins.tables[table].facts.columns[number].ty)).collect();
+        let is_single = |table: usize| joins.link_between(stage.table, table).is_some_and(|link| joins.links[link].kind == LinkKind::Single && joins.links[link].right == table);
+        let ty = |table: usize, number: usize| joins.tables[table].facts.columns[number].ty;
+        let to_carry = waits_for.iter().map(|(table, _)| Carrying::new(*table, &self.stored, ty, |table| joins.can_be_missing(table), is_single(*table))).collect();
         let shared = store::Shared::new(&plan, &joins.tables[stage.table], &self.stored, to_carry);
         let columns = self.with_no_match(shared.kept());
         let width = plan.key.width - plan.width_of_orders() - plan.equal;
         // For aggregates over ranges, each row of one table also comes on its own, without any of the others.
         let comes_alone = joins.running.as_ref().is_some_and(|running| running.table != stage.table);
         let texts = &plan.key.texts[..plan.key.texts.partition_point(|at| *at < width)];
-        let layout = Layout { width, texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted };
-        let collecting = self.spill.filter(|_| self.can_be_split(stage, &plan)).map(|spill| {
+        let layout = Layout { width, texts, columns, can_be_missing: joins.can_be_missing(stage.table) || comes_alone, only_keys: plan.only_keys, orders: &plan.orders, best: plan.best, is_sorted: plan.is_sorted, keeps_places: false };
+        let collecting = self.spill.filter(|_| self.can_be_split(stage, &plan, !shared.carried.is_empty())).map(|spill| {
             let can_be_null = |kept: Kept| match kept {
                 Kept::Column(number, _) => joins.tables[stage.table].facts.columns[number].bounds.nullable,
-                Kept::Carried(table, Carried::Column(number, _)) => joins.tables[table].facts.columns[number].bounds.nullable,
+                Kept::Carried(table, Carried::Column(number, _)) => joins.can_be_missing(table) || joins.tables[table].facts.columns[number].bounds.nullable,
                 _ => false,
             };
             let can_be_null: Vec<bool> = shared.kept().map(can_be_null).collect();
             Collecting::new(spill, &engine.options, memory, &layout, &can_be_null, joins.tables[stage.table].facts.estimated_rows.0)
         });
+        // If there's too little memory for a table that can't go to disk, the error says so.
+        let must_fit = self.spill.is_some() && collecting.is_none();
+        let before = (memory.must_fit(), memory.used());
+        if must_fit {
+            memory.set_must_fit(Some(self.names[stage.table].clone()));
+        }
         let stop = Stop::new(cancel);
         let mut collected: Vec<Collected> = {
             let across = JoinedColumns::new(&plan.scan.joined, &self.stored, memory)?;
@@ -586,7 +647,8 @@ impl<'a> Run<'a> {
             let mut collected: Vec<_> = workers.into_iter().map(|worker| worker.done).collect();
             if let Some(mut waiting) = waiting {
                 collected.resize_with(engine.options.threads, || Collected::new(collecting.as_ref(), memory));
-                self.each_round(&waits_for, &mut waiting, &stop, cancel, &mut |stored, round, waiting| {
+                self.each_round((&waits_for, None, false), &mut waiting, &stop, cancel, &mut |Round { stored, step, .. }, waiting| {
+                    let Step::Rows(round) = step else { return Ok(()) };
                     let across = JoinedColumns::new(&plan.scan.joined, stored, memory)?;
                     let filters = self.filters(&plan.scan, stored, &across, shared.reads(), Pass::Again(waiting.deferring(), round))?;
                     let again = waiting.start_again(collected.len());
@@ -605,12 +667,12 @@ impl<'a> Run<'a> {
         }
         let in_partitions = match &collecting {
             Some(collecting) if collecting.is_in_use() || collecting.is_too_large() => {
-                let writers = std::mem::take(&mut collected).into_iter().map(|collected| (collected.writer.expect("rows can go to disk"), collected.rows));
+                let writers = std::mem::take(&mut collected).into_iter().map(|collected| (collected.writer.expect("rows can go to disk"), collected.rows, collected.without_key));
                 Some(collecting.partitioned(writers.collect(), cancel)?)
             }
             _ => None,
         };
-        let rows = collected.into_iter().map(|collected| collected.rows).collect();
+        let rows = collected.into_iter().flat_map(|collected| [collected.rows, collected.without_key]).collect();
         let (mut table, mut on_disk) = match collecting.zip(in_partitions) {
             Some((collecting, rows)) => collecting.finish(rows, cancel)?,
             None => (StoredTable::new(rows, &layout, &engine.options, memory, cancel)?, None),
@@ -622,6 +684,9 @@ impl<'a> Run<'a> {
             on_disk.iter_mut().for_each(|on_disk| on_disk.carries.push(carrying.clone()));
         }
         on_disk.iter_mut().for_each(|on_disk| on_disk.is_needed = table.is_needed);
+        if must_fit && memory.used().saturating_sub(before.1) < memory.limit() / 4 {
+            memory.set_must_fit(before.0);
+        }
         Ok(NewTable { finished: self.finished_with(stage, &plan, &table), table, on_disk, carried, waited_for: waits_for.into_iter().map(|(table, _)| table).collect() })
     }
 
@@ -670,7 +735,10 @@ impl<'a> Run<'a> {
         if self.joins.link_between(stage.table, stored).is_some_and(|link| self.joins.links[link].finds_best) {
             return self.find_best(stage, stored);
         }
-        let (link, marks, rows, reservation) = self.marks(stage, stored)?;
+        let (link, marks, rows, reservation, elsewhere) = self.marks(stage, stored)?;
+        for (table, elsewhere) in elsewhere {
+            self.table_mut(table).elsewhere.as_mut().expect("some of its rows are on disk").0 = elsewhere;
+        }
         let nothing = Finished { stage: stage.clone(), is_stored: false, rows: 0, marked: rows, most_matches: 0, order: None, order_range: None, end: None, lookup_time: 0.0, key_values: Default::default(), columns: Default::default(), matches: vec![], marks: vec![] };
         self.finished.push(nothing);
         self.table_mut(stored).add_marks(link, marks, reservation);
@@ -682,6 +750,9 @@ impl<'a> Run<'a> {
         let Run { engine, joins, memory, cancel, .. } = *self;
         let link = joins.link_between(stage.table, stored).expect("there's a link between them");
         let plan = joins.finding_stage(stage, &self.finished);
+        if !self.tables_on_disk(stage, cancel)?.is_empty() {
+            return Err(Error::QueryMemory(memory.limit()));
+        }
         let left = find(&self.stored, stored);
         let slots = Slots::new(&plan, &joins.tables[stage.table], &self.stored, left.rows, memory);
         let rows = {
@@ -691,7 +762,7 @@ impl<'a> Run<'a> {
             slots::best_rows(&slots, workers, engine.options.threads, cancel)?
         };
         let with_own: Vec<i64> = rows.iter().flat_map(|rows| &rows.chunks).flat_map(|chunk| chunk.keys.iter().copied()).collect();
-        let layout = Layout { width: 1, texts: &[], columns: self.with_no_match(slots.columns()), can_be_missing: joins.can_be_missing(stage.table), only_keys: false, orders: &[], best: None, is_sorted: false };
+        let layout = Layout { width: 1, texts: &[], columns: self.with_no_match(slots.columns()), can_be_missing: joins.can_be_missing(stage.table), only_keys: false, orders: &[], best: None, is_sorted: false, keeps_places: false };
         let mut table = StoredTable::new(rows, &layout, &engine.options, memory, cancel)?;
         table.is_needed |= joins.needs_presence(stage.table);
 
@@ -713,26 +784,78 @@ impl<'a> Run<'a> {
         Ok(rows)
     }
 
-    /// Returns the link that this is about, whether each row has a match, how many rows are left, and the memory for the marks.
-    fn marks(&self, stage: &Stage, stored: usize) -> Result<(usize, StoredColumn, usize, Reservation<'a>)> {
+    /// What rows of a scan and those of a stored table with this number need so that they match, apart from having the same key.
+    fn check<'c>(&'c self, condition: &'c Option<PairFilter>, scan: &Scan, table: &'c StoredTable<'c>, (now, number): (&Stored, usize)) -> Result<Option<Check<'c>>> {
+        condition.as_ref().map(|condition| Check::new(condition, table, scan, &[number], now, &self.engine.options.joins, self.memory)?.with_own_ends(self.memory)).transpose()
+    }
+
+    /// Returns the link that this is about, whether each row has a match, how many rows are left, and the memory for the marks. For tables on disk, also what those who look up rows after that
+    /// have to know. The rows of this one that are there have their marks as well then.
+    #[allow(clippy::type_complexity)]
+    fn marks(&self, stage: &Stage, stored: usize) -> Result<(usize, StoredColumn, usize, Reservation<'a>, Vec<(usize, Arc<Elsewhere>)>)> {
         let Run { joins, memory, cancel, .. } = *self;
         let MarkingStage { scan, link, condition } = &joins.marking_stage(stage, &self.finished);
         let table = find(&self.stored, stored);
-        let check = condition.as_ref().map(|condition| Check::new(condition, table, scan, &[stored], &self.stored, &self.engine.options.joins, memory)?.with_own_ends(memory)).transpose()?;
-        let marks = Marks::new(table, check.as_ref(), memory)?;
-        {
-            let marking = Marking { table, matches: scan.columns.len() + scan.lookups.len() - 1, check, marks: &marks };
-            let across = JoinedColumns::new(&scan.joined, &self.stored, memory)?;
-            let filters = self.filters(scan, &self.stored, &across, marking.reads(), Pass::Only)?;
-            self.scan(stage, scan, &Stop::new(cancel), || Ok(marks::Worker::new(&marking, Batch::new(&filters, &scan.columns))))?;
-        }
-        let (column, marked) = marks.column(table, self.engine.options.threads, cancel)?;
-        let rows = match joins.links[*link].kind {
-            LinkKind::Semi => marked,
-            LinkKind::Anti => table.rows - marked,
-            _ => table.rows,
+        let check_now = self.check(condition, scan, table, (&self.stored, stored))?;
+        let marks = Marks::new(table, check_now.as_ref(), memory)?;
+        let matches = scan.columns.len() + scan.lookups.len() - 1;
+        let threads = self.engine.options.threads;
+        // Of rows that something else rules out, nothing is needed anymore.
+        let kind = joins.links[*link].kind;
+        let only = match kind {
+            kind if kind.needs_match() => Some(true),
+            LinkKind::Anti => Some(false),
+            _ => None,
         };
-        Ok((*link, column, rows, marks.reservation))
+        let left = |rows: usize, marked: usize| only.map_or(rows, |only| if only { marked } else { rows - marked });
+        // How many rows are left on disk.
+        let mut left_on_disk = 0;
+        let waits_for = self.tables_on_disk(stage, cancel)?;
+        let on_disk = |table: usize| self.on_disk.iter().find(|(number, _)| *number == table).map(|(_, on_disk)| on_disk);
+        {
+            let stop = Stop::new(cancel);
+            let marking = Marking { table, matches, check: check_now, marks: &marks };
+            let across = JoinedColumns::new(&scan.joined, &self.stored, memory)?;
+            let filters = self.filters(scan, &self.stored, &across, marking.reads(), self.first_pass(scan, &waits_for))?;
+            let mut workers = self.scan(stage, scan, &stop, || Ok(marks::Worker::new(&marking, Batch::new(&filters, &scan.columns))))?;
+            if let Some(deferring) = filters.deferring() {
+                let mut waiting = deferring.waiting(workers.iter_mut().filter_map(|worker| worker.batch.take_deferred()).collect());
+                let own = on_disk(stored);
+                let mut of_round: (usize, Option<Marks>) = (0, None);
+                self.each_round((&waits_for, own.map(|_| stored), true), &mut waiting, &stop, cancel, &mut |Round { stored: now, of_first, step }, waiting| {
+                    let table = find(now, stored);
+                    let check = self.check(condition, scan, table, (now, stored))?;
+                    if of_first != of_round.0 {
+                        of_round = (of_first, Some(Marks::new(table, check.as_ref(), memory)?));
+                    }
+                    let marks = of_round.1.as_ref().unwrap_or(&marks);
+                    match step {
+                        Step::Rows(combination) => {
+                            let marking = Marking { table, matches, check, marks };
+                            let across = JoinedColumns::new(&scan.joined, now, memory)?;
+                            let filters = self.filters(scan, now, &across, marking.reads(), Pass::Again(waiting.deferring(), combination))?;
+                            let again = waiting.start_again(threads);
+                            let mut workers: Vec<_> = again.iter().map(|again| marks::Worker::new(&marking, Batch::new(&filters, &scan.columns).deferring_to(again))).collect();
+                            waiting.pass_on(combination, 0, &stop, cancel, workers.iter_mut().map(|worker| worker as &mut (dyn Sink + Send)).collect())?;
+                            drop(workers);
+                            waiting.add_again(again);
+                        }
+                        Step::End(rows) => {
+                            let (column, marked) = marks.column(table, threads, cancel)?;
+                            left_on_disk += left(table.rows, marked);
+                            own.expect("it comes first").lock().unwrap().mark(table, rows, &column, only, cancel)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let (column, marked) = marks.column(table, threads, cancel)?;
+        let elsewhere = waits_for.iter().map(|(table, _)| {
+            let mut on_disk = on_disk(*table).expect("rows have waited for it").lock().unwrap();
+            (*table, if *table == stored { on_disk.end_marking(*link) } else { on_disk.start_again() })
+        });
+        Ok((*link, column, left_on_disk + left(table.rows, marked), marks.reservation, elsewhere.collect()))
     }
 
     /// The filters of a stage, including its lookups. These always run on their own, before anything else needs the rows.
@@ -761,13 +884,37 @@ impl<'a> Run<'a> {
         }
         let others = table.matches.iter().chain(&table.marks);
         columns.extend(others.map(|(_, column)| StoredValues { values: column.all(), width: ColumnType::Int32.width() }));
+        // Those on disk come after the ones in memory.
+        let on_disk = self.on_disk.iter().find(|(number, _)| *number == stage.table);
+        let mut again = on_disk.map(|(_, on_disk)| on_disk.lock().unwrap().rows_again());
+        let pieces = again.as_mut().map(RowsAgain::take_pieces).unwrap_or_default();
         let (sender, ready) = crossbeam_channel::unbounded();
-        memory::morsels(table.rows).for_each(|morsel| sender.send(Ok(morsel)).expect("the queue is open"));
+        let count = memory::morsels(table.rows).count();
+        let tasks = memory::morsels(table.rows).map(Task::Morsel).chain(pieces.into_iter().enumerate().map(|(number, piece)| Task::Piece(count + number, piece)));
+        tasks.for_each(|task| sender.send(Ok(task)).expect("the queue is open"));
         let threads = self.engine.options.threads.min(sender.len().max(1));
         drop(sender);
         let kernels = &TextKernels::new(&scan.columns, self.memory);
-        schedule::run_workers(threads, ready, stop, start, |sink, morsel| memory::run(&columns, morsel, kernels, sink, stop))
+        let of_table = self.joins.tables[stage.table].facts.columns.len();
+        let number_of = |kept: Kept| match kept {
+            Kept::Column(number, _) => Some(number),
+            Kept::Match(other) => table.matches.iter().position(|(number, _)| *number == other).map(|at| of_table + at),
+            Kept::Mark(link) => table.marks.iter().position(|(number, _)| *number == link).map(|at| of_table + table.matches.len() + at),
+            Kept::Carried(..) => None,
+        };
+        let again = again.as_ref();
+        schedule::run_workers(threads, ready, stop, start, |sink, task| match task {
+            Task::Morsel(morsel) => memory::run(&columns, morsel, kernels, sink, stop),
+            Task::Piece(number, piece) => again.expect("that's where they are from").pass_on(piece, number, columns.len(), number_of, kernels, sink, stop),
+        })
     }
+}
+
+/// Some rows of a table that's read again.
+enum Task<'a> {
+    Morsel(std::ops::Range<usize>),
+    /// They are on disk. With the number of the morsel that they are.
+    Piece(usize, Piece<'a>),
 }
 
 /// The rows of the last table with all of their matches.
@@ -826,6 +973,21 @@ impl LastTable<'_, '_> {
     }
 }
 
+/// Adds rows of a stored table without a match, with a thread for each worker. Returns the number of the next morsel.
+fn add_rest<S: Sink + Send>(workers: &mut [copies::Worker<S>], rows: Vec<u32>, are_alone: bool, morsel: usize, stop: &Stop, run: &Run) -> Result<usize> {
+    let parts = marks::parts(rows.len());
+    let (count, threads) = (parts.len(), workers.len().min(parts.len()).max(1));
+    // They go on with what the threads have so far.
+    let workers = Mutex::new(workers.iter_mut().collect::<Vec<_>>());
+    in_parallel(threads, parts.enumerate(), run.cancel, || Ok(workers.lock().unwrap().pop().expect("there's one for each thread")), |worker, (number, part)| {
+        if stop.is_stopped() {
+            return Ok(());
+        }
+        worker.add_rest(morsel + number, rows[part].chunks(BATCH).map(|rows| rows.to_vec()), are_alone)
+    })?;
+    Ok(morsel + count)
+}
+
 impl Input for LastTable<'_, '_> {
     fn read<S: Sink + Send>(&self, stop: &Stop, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         if let Some((early, shared)) = self.early {
@@ -834,31 +996,49 @@ impl Input for LastTable<'_, '_> {
         let (run, LastStage { scan, pipelines, rest_of, running, .. }) = (self.run, self.last);
         let functions = TextKernels::new(&pipelines.scan.columns, run.memory);
         let copies = Copies::new(self.last, &functions, &run.stored, &run.engine.options.joins, run.memory)?.counting(run.pairs(self.stage, self.last));
+        let marks = rest_of.map(|_| copies.new_marks(run.memory)).transpose()?;
+        let copies = copies.marking(marks.clone());
         let across = JoinedColumns::new(&scan.joined, &run.stored, run.memory)?;
         let waits_for = run.tables_on_disk(self.stage, run.cancel)?;
         let filters = run.filters(scan, &run.stored, &across, copies.reads(), run.first_pass(scan, &waits_for))?;
         let start_rest = start;
         let start = || Ok(copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, start_rest()?));
         let mut workers = run.scan(self.stage, scan, stop, &start)?;
+        let (first, mut next_morsel) = (&copies, copies.next_morsel());
         if let Some(deferring) = filters.deferring() {
             let mut waiting = deferring.waiting(workers.iter_mut().filter_map(|worker| worker.batch.take_deferred()).collect());
-            let (mut all, mut morsel) = (workers.into_iter().map(|worker| worker.inner).collect::<Vec<_>>(), copies.next_morsel());
+            let (mut all, mut morsel) = (workers.into_iter().map(|worker| worker.inner).collect::<Vec<_>>(), next_morsel);
             while all.len() < run.engine.options.threads {
                 all.push(start_rest()?);
             }
-            run.each_round(&waits_for, &mut waiting, stop, run.cancel, &mut |stored, round, waiting| {
+            // If its rows come last, each part has to be complete once.
+            let rest_on_disk = rest_of.filter(|table| waits_for.iter().any(|(other, _)| other == table));
+            let mut of_round = (0, marks);
+            run.each_round((&waits_for, rest_on_disk, false), &mut waiting, stop, run.cancel, &mut |Round { stored, of_first, step }, waiting| {
                 let copies = Copies::new(self.last, &functions, stored, &run.engine.options.joins, run.memory)?;
+                if of_first != of_round.0 {
+                    of_round = (of_first, Some(copies.new_marks(run.memory)?));
+                }
+                let copies = copies.go_on(first).marking(of_round.1.clone());
                 let across = JoinedColumns::new(&scan.joined, stored, run.memory)?;
-                let filters = run.filters(scan, stored, &across, copies.reads(), Pass::Again(waiting.deferring(), round))?;
+                let filters = run.filters(scan, stored, &across, copies.reads(), Pass::Again(waiting.deferring(), if let Step::Rows(combination) = step { combination } else { 0 }))?;
                 let again = waiting.start_again(all.len());
                 let go_on = |(rest, again)| copies::Worker::new(&copies, Batch::new(&filters, &scan.columns).deferring_to(again), stop, rest);
                 let mut workers: Vec<_> = std::mem::take(&mut all).into_iter().zip(&again).map(go_on).collect();
-                morsel = waiting.pass_on(round, morsel, stop, run.cancel, workers.iter_mut().map(|worker| worker as &mut (dyn Sink + Send)).collect())?;
+                match step {
+                    Step::Rows(combination) => morsel = waiting.pass_on(combination, morsel, stop, run.cancel, workers.iter_mut().map(|worker| worker as &mut (dyn Sink + Send)).collect())?,
+                    Step::End(_) => {
+                        let (table, marks) = (rest_on_disk.expect("it comes first"), copies.marks.as_ref().expect("that says which rows have none"));
+                        let rows = marks.missing(find(stored, table), run.engine.options.threads, run.cancel)?;
+                        morsel = add_rest(&mut workers, rows, false, morsel, stop, run)?;
+                    }
+                }
                 all = workers.into_iter().map(|worker| worker.inner).collect();
                 waiting.add_again(again);
                 Ok(())
             })?;
-            return Ok(all);
+            let go_on = |inner| copies::Worker::new(&copies, Batch::new(&filters, &scan.columns), stop, inner);
+            (workers, next_morsel) = (all.into_iter().map(go_on).collect(), morsel);
         }
         // The rows that come after all others, and whether there's nothing to look up for them.
         let rest = match (rest_of, &copies.marks, running) {
@@ -867,22 +1047,10 @@ impl Input for LastTable<'_, '_> {
             _ => None,
         };
         if let Some((rows, are_alone)) = rest.filter(|_| !stop.is_stopped()) {
-            let next = copies.next_morsel();
-            let parts = marks::parts(rows.len()).enumerate();
-            let threads = run.engine.options.threads.min(parts.len()).max(1);
-            // They go on with what the threads have so far.
-            let before = Mutex::new(workers);
-            let go_on = || {
-                let before = before.lock().unwrap().pop();
-                before.map_or_else(&start, Ok)
-            };
-            workers = in_parallel(threads, parts, run.cancel, go_on, |worker, (number, part)| {
-                if stop.is_stopped() {
-                    return Ok(());
-                }
-                worker.add_rest(next + number, rows[part].chunks(BATCH).map(|rows| rows.to_vec()), are_alone)
-            })?;
-            workers.append(&mut before.into_inner().unwrap());
+            while workers.len() < run.engine.options.threads {
+                workers.push(start()?);
+            }
+            add_rest(&mut workers, rows, are_alone, next_morsel, stop, run)?;
         }
         Ok(workers.into_iter().map(|worker| worker.inner).collect())
     }

@@ -62,6 +62,9 @@ fn guess(value: &[u8]) -> Option<Type> {
 /// How many bits are for the place of a row in its file.
 const BITS_IN_FILE: u32 = 40;
 
+/// How many places for rows a file can have.
+pub const MOST_PLACES: usize = 1 << BITS_IN_FILE;
+
 /// What the numbers of the rows in a file start with. What's added to it says where a row is in there. That can be anything that only this row has, for example where its
 /// line starts.
 pub fn first_number(file: usize) -> i64 {
@@ -70,7 +73,7 @@ pub fn first_number(file: usize) -> i64 {
 
 /// The column with these numbers. The last file has this many places.
 pub fn row_numbers(files: usize, places: usize) -> Column {
-    Column::new(Type::Int64, Bounds::new(0, first_number(files.max(1) - 1) + places.clamp(1, 1 << BITS_IN_FILE) as i64 - 1))
+    Column::new(Type::Int64, Bounds::new(0, first_number(files.max(1) - 1) + places.clamp(1, MOST_PLACES) as i64 - 1))
 }
 
 #[derive(Clone, Debug, PartialEq)]

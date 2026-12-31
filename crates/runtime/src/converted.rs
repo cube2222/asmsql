@@ -40,7 +40,7 @@ impl<'a> Casts<'a> {
 
     /// What a file needs. `None` if it has the types of the table.
     pub fn of_file(&self, table: &FileTable, file: usize) -> Option<Arc<Cast<'a>>> {
-        let others = table.contents.other_types(file, self.scan.columns.iter().map(|column| column.number));
+        let others = table.other_types(file, self.scan.columns.iter().map(|column| column.number));
         if others.is_empty() {
             return None;
         }
@@ -72,7 +72,7 @@ impl Cast<'_> {
         let number = scan.columns[column].number;
         match (self.others.iter().find(|(other, ..)| *other == number), error) {
             (Some((_, Some(from), to)), Error::Compiler(error)) if error.is_about_row() => {
-                let (name, first, file) = (table.contents.name_of(number), table.contents.first(), table.files()[file].name());
+                let ((name, first), file) = (table.name_of(number), table.files()[file].name());
                 let what = match error {
                     compiler::Error::NotConverted(what) => format!("converting {what} isn't possible"),
                     compiler::Error::OutOfRange => "not all of its values fit".into(),

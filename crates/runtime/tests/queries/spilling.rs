@@ -575,6 +575,41 @@ fn texts_of_files_that_wait() {
     }
 }
 
+/// A table on disk whose rows are marked by two larger ones, one after the other, and then read again. Its texts and what's calculated from them have to be right after that.
+#[test]
+fn rows_that_are_marked_twice() {
+    const ROWS: usize = 6000;
+    let folder = Directory::new("marked-twice");
+    let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
+    let text = |row: usize| format!("a text that is long enough for number {row:05}");
+    let texts: Vec<Option<String>> = (0..ROWS).map(|row| Some(text(row))).collect();
+    let json: Vec<Option<String>> = (0..ROWS).map(|row| Some(format!("{{\"k\":{row},\"t\":\"{}\"}}", text(row)))).collect();
+    let mut tables = vec![
+        ("l", vec![("k".to_string(), ints(ROWS, &|row| row)), ("t".into(), MemoryColumn::text(&texts)), ("j".into(), MemoryColumn::text_as(Type::Json, &json))]),
+        // Every second row has a match in one, and every third one in the other.
+        ("even", vec![("k".to_string(), ints(10 * ROWS, &|row| row % ROWS / 2 * 2))]), ("third", vec![("k".to_string(), ints(10 * ROWS, &|row| row % ROWS / 3 * 3))]),
+    ];
+    let mut engine = Engine::new(Options { spill: SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() }, record: true, ..options() });
+    tables.drain(..).for_each(|(name, columns)| engine.add(name, MemoryTable::new(columns)));
+    for ending in ["json", "parquet"] {
+        engine.query(&format!("COPY l TO '{}'", folder.0.join(format!("l.{ending}")).display())).unwrap();
+    }
+    let files = ["json", "parquet"].map(|ending| format!("'{}'", folder.0.join(format!("l.{ending}")).display()));
+    for from in files.iter().map(String::as_str).chain(["l"]) {
+        for (condition, is_left) in [
+            ("EXISTS (SELECT * FROM even WHERE even.k = x.k) AND NOT EXISTS (SELECT * FROM third WHERE third.k = x.k)", &(|row: usize| row.is_multiple_of(2) && !row.is_multiple_of(3)) as &dyn Fn(usize) -> bool),
+            ("(x.j->>'k')::BIGINT IN (SELECT k FROM even) AND x.k IN (SELECT k FROM third)", &|row| row.is_multiple_of(6)),
+            ("x.k % 5 = 0 OR EXISTS (SELECT * FROM even WHERE even.k = x.k) AND x.k NOT IN (SELECT k FROM third)", &|row| row.is_multiple_of(5) || row.is_multiple_of(2) && !row.is_multiple_of(3)),
+        ] {
+            let sql = format!("SELECT count(*), sum(k), min(t), max(j->>'t') FROM {from} AS x WHERE {condition}");
+            let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let left: Vec<usize> = (0..ROWS).filter(|row| is_left(*row)).collect();
+            assert_eq!(sorted(&result), [format!("{}|{}|{}|{}", left.len(), left.iter().sum::<usize>(), text(left[0]), text(left[left.len() - 1]))], "{sql}");
+            assert!(result.record.iter().any(|note| note.text.contains("rows wait for the rest of")), "{sql}");
+        }
+    }
+}
+
 /// Joins of tables with uneven keys, some of which are on disk, with any limits and options. They have to return the same as with enough memory.
 #[test]
 fn uneven_joins() {
@@ -622,24 +657,45 @@ fn uneven_joins() {
             let Some(ending) = ending else { return format!("t{table}") };
             let path = folder.0.join(format!("t{table}.{ending}"));
             enough.query(&format!("COPY t{table} TO '{}'", path.display())).unwrap();
-            format!("'{}' AS t{table}", path.display())
+            format!("'{}'", path.display())
         }).collect();
         for _ in 0..8 {
             // Each table is joined to one of those before it, by one or two of the keys.
             let last = count - 1;
-            let mut from = sources[last].clone();
-            for table in 0..last {
-                let other = if table > 0 && random.below(3) == 0 { random.below(table) } else { last };
-                let key = *random.pick(&["X.k", "X.k", "X.l", "X.m", "X.t", "(X.j->>'k')::BIGINT", "X.j->>'t'", "X.j->'t'", "X.j->'list'", "upper(X.t)"]);
-                let [key, of_other] = [table, other].map(|table| key.replace("X", &format!("t{table}")));
-                let more = if random.below(6) == 0 { format!(" AND t{table}.m = t{other}.m") } else { String::new() };
-                from += &format!(" JOIN {} ON {key} = {of_other}{more}", sources[table]);
+            let from_table = |table: usize, name: &str| format!("{} AS {name}", sources[table]);
+            let key = |random: &mut Random| *random.pick(&["X.k", "X.k", "X.l", "X.m", "X.t", "(X.j->>'k')::BIGINT", "X.j->>'t'", "X.j->'t'", "X.j->'list'", "upper(X.t)"]);
+            let on = |key: &str, tables: [usize; 2]| tables.map(|table| key.replace('X', &format!("t{table}"))).join(" = ");
+            let mut from = from_table(last, &format!("t{last}"));
+            // Now and then, the right side of an outer join is a join itself.
+            let is_nested = count > 2 && random.below(3) == 0;
+            if is_nested {
+                let (kind, of) = (*random.pick(&["JOIN", "LEFT JOIN"]), random.below(2));
+                let [both, inner, outer] = [(); 3].map(|()| key(&mut random));
+                let [a, b] = [0, 1].map(|table| from_table(table, &format!("t{table}")));
+                from += &format!(" LEFT JOIN ({a} {kind} {b} ON {} AND {}) ON {} AND {}", on(both, [0, 1]), on(inner, [0, 1]), on(both, [of, last]), on(outer, [of, last]));
             }
-            let filter = match random.below(4) {
+            for table in if is_nested { 2 } else { 0 }..last {
+                let other = if table > 0 && random.below(3) == 0 { random.below(table) } else { last };
+                let more = if random.below(6) == 0 { format!(" AND t{table}.m = t{other}.m") } else { String::new() };
+                let kind = *random.pick(&["JOIN", "JOIN", "LEFT JOIN"]);
+                from += &format!(" {kind} {} ON {}{more}", from_table(table, &format!("t{table}")), on(key(&mut random), [table, other]));
+            }
+            let mut filter = match random.below(4) {
                 0 => format!(" WHERE t{}.id % 3 = 1", random.below(count)),
                 1 => format!(" WHERE t0.id < t{last}.id"),
-                _ => String::new(),
+                _ => " WHERE true".to_string(),
             };
+            if random.below(3) == 0 {
+                let (table, key) = (from_table(random.below(count), "e"), key(&mut random));
+                let [own, other] = ["e", "OTHER"].map(|name| key.replace('X', name));
+                let more = *random.pick(&["", " AND e.id > OTHER.id", " AND e.j->>'t' <> OTHER.s"]);
+                filter += &match random.below(4) {
+                    0 => format!(" AND EXISTS (SELECT * FROM {table} WHERE {own} = {other}{more})"),
+                    1 => format!(" AND NOT EXISTS (SELECT * FROM {table} WHERE {own} = {other}{more})"),
+                    2 => format!(" AND {other} IN (SELECT {own} FROM {table} WHERE id % 2 = 0)"),
+                    _ => format!(" AND (OTHER.id % 5 = 0 OR EXISTS (SELECT * FROM {table} WHERE {own} = {other}{more}))"),
+                }.replace("OTHER", &format!("t{}", random.below(count)));
+            }
             let (a, b) = (random.below(count), random.below(count));
             let what = match random.below(7) {
                 0 => "SELECT count(*)".to_string(),
@@ -666,23 +722,25 @@ fn uneven_joins() {
                 block: block..=block * *random.pick(&[1, 8]),
                 zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
             };
-            let joins = JoinOptions { largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), ..Default::default() };
+            let rule = if random.below(2) == 0 { crate::orders::random_rule(random.next()) } else { JoinOptions::default().rule };
+            let joins = JoinOptions { rule, largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), hash_mask: *random.pick(&[u64::MAX, u64::MAX, 0xfff0_0000_0000_0fff, 0xc000_0000_0000_001f]), ..Default::default() };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 1000]));
-            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, from {}, at least {}, blocks of {:?}, zstd {:?}", joins.largest_round, spill.from, spill.least, spill.block, spill.zstd);
+            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd);
             let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins, spill, record: true, ..options() });
             add(&mut engine);
             let engine: InTime = engine.into();
             let of_size = all.entry(megabytes).or_default();
             of_size[0] += 1;
             let result = match engine.query(&sql) {
-                Err(Error::QueryMemory(_)) if megabytes < 1000 => continue,
+                Err(Error::QueryMemory(_) | Error::JoinMemory { .. }) if megabytes < 1000 => continue,
                 result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}, {what}: {error}")),
             };
             of_size[1] += 1;
             of_size[2] += result.record.iter().any(|note| note.text.contains("rows wait for the rest of")) as usize;
             of_size[3] += result.record.iter().any(|note| note.text.contains("was too large")) as usize;
-            let notes = || result.record.iter().map(|note| format!("\n{}", note.text)).collect::<String>();
-            assert!(sorted(&result) == expected, "seed {seed}: {sql}, {what}: {:?} instead of {:?}{}", sorted(&result).iter().take(5).collect::<Vec<_>>(), &expected[..expected.len().min(5)], notes());
+            let ours = sorted(&result);
+            let differs = ours.iter().zip(&expected).position(|(ours, expected)| ours != expected).unwrap_or(ours.len().min(expected.len()));
+            assert!(ours == expected, "seed {seed}: {sql}, {what}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}{}", ours.len(), expected.len(), ours.get(differs), expected.get(differs), note_of(&result));
         }
     }
     println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}");

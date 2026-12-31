@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-31, with 1,365 tests, after `BLOB`, less memory for joins on disk, kernels for Vortex, and types for what a query wants from a format. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-31, with 1,369 tests, after all formats are read in the same way, with a tiny format as the example, and tables for `EXISTS` and `IN` can go to disk. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -97,13 +97,13 @@ The machine has 8 cores and 32 GB since 2026-12-28.
       2. Only otherwise, write a few loops by hand, for the packed columns of TPC-H Q1 and Q6. The numbers go into the [notes](research/20261228-generating-code.md) either way.
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
-    - [Spill to disk](workdocs/spilling.md) with `--spill <folder>`: groups, sorted rows and inner joins are done. 30M groups take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Sorting 30M rows into a file takes 1.7 s with 250 MB, and 3.5 in DuckDB. 30M items with their orders take 363 ms with 250 MB, and 1,197 in DuckDB. Next are the other kinds of joins, results between the parts of a statement, and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+    - [Spill to disk](workdocs/spilling.md) with `--spill <folder>`: groups, sorted rows, inner joins, `EXISTS` and `IN` are done. 30M groups take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Sorting 30M rows into a file takes 1.7 s with 250 MB, and 3.5 in DuckDB. 30M items with their orders take 363 ms with 250 MB, and 1,197 in DuckDB. Next are left joins, results between the parts of a statement, and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
     1. **[A design for the interface](workdocs/extensions.md)** is written, and Kuba agreed to it on 2026-12-30. It's tried on paper with PostgreSQL and Vortex. It has two levels, for sources and for file formats. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
     2. **Everything has its new name:** `Text` is `Bytes`, because that becomes a part of the interface, and the program is `asmsql` everywhere in the code, the scripts and the docs.
-    3. **Move Parquet, CSV and JSON behind the interface,** in the steps that are in the [design](workdocs/extensions.md#steps). The first one is done: the crate `extension` has the types, conditions, files, counted memory and kernels that everybody needs. Opening files is next. (Kuba agreed on 2026-12-30 how dictionaries should work. Grouping and joining by their codes waits until the extensions are done.)
+    3. **Move Parquet, CSV and JSON behind the interface,** in the steps that are in the [design](workdocs/extensions.md#steps). All of them are read in the same way now, and `runtime/src/formats/tiny.rs` is the example of a whole format. Next, 13 types have to move into the crate `extension`. (Kuba agreed on 2026-12-30 how dictionaries should work. Grouping and joining by their codes waits until the extensions are done.)
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
     5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. The first two [steps](workdocs/vortex.md#steps) are done: `crates/vortex` reads all encodings with simple decoders, and is safe with broken files. No query can use it before the interface is there.
 
@@ -156,6 +156,7 @@ crates/runtime/        everything around generated code: files, threads, memory
   src/lines/             reading JSON and CSV files
   src/s3/                files on S3
   src/groups.rs, joins/, sort/, recursion.rs, rows.rs, totals.rs   running each kind of query
+  src/reader.rs          how files of all formats are read. `formats/tiny.rs` is an example, and `from_file.rs` is between readers and queries
   src/file_table.rs      tables made of files, for all formats. `skipping.rs` says which pieces are needed, and `file_columns.rs` has the columns from their names
   src/limit.rs           the memory limit of a query
   tests/queries/         whole queries against DuckDB. `by_hand/` is the suite on realistic data, as plain `.sql` files

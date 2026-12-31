@@ -11,19 +11,22 @@
 use super::{
     packed::RowLayout,
     store::{Chunk, Kept, Rows as StoredRows, Values},
-    table::{Carrying, Layout, StoredTable, range},
+    table::{Carrying, Layout, StoredColumn, StoredTable, range, size_of_values},
 };
 use crate::{
     Options, Result,
     kernels::key_finder,
     limit::{QueryMemory, Reservation},
-    schedule::{Cancel, in_parallel},
-    sink::BATCH,
-    spill::{Block, Spill, parts::{MOST_PARTS, OfPart, PartWriter, Piece, RowsOnDisk, Split, by_part, split_all}},
+    batch::TextKernels,
+    memory::{self, StoredValues},
+    schedule::{Cancel, Stop, in_parallel},
+    sink::{BATCH, Sink},
+    spill::{Block, Rows, Spill, parts::{MOST_PARTS, OfPart, PartWriter, Piece, RowsOnDisk, Split, by_part, split_all}},
     text::Texts,
 };
-use compiler::{Bounds, ColumnType, KeyFindFn, KeyFinder, KeyShape, KeyState, filter_bits};
+use compiler::{Bounds, ColumnBatch, ColumnType, KeyFindFn, KeyFinder, KeyShape, KeyState, filter_bits};
 use std::{
+    collections::HashMap,
     ops::Range,
     ptr::{null, null_mut},
     sync::{Arc, Mutex, OnceLock, atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed}},
@@ -88,37 +91,34 @@ fn counter(hash: u64) -> usize {
 
 /// Which keys of a table are on disk.
 pub struct Elsewhere {
-    hash: KeyHash,
-    filter: Vec<AtomicU64>,
+    hash: Arc<KeyHash>,
+    filter: Arc<Vec<AtomicU64>>,
     /// In which round each place is loaded, once that's decided. 0 is for those in memory.
     rounds: OnceLock<Vec<u16>>,
-    pub known: Known,
+    pub known: Arc<Known>,
 }
 
 impl Elsewhere {
-    /// Adds the keys that could be on disk to the ones that were found, as the numbers of some keys in order. All places from `first` on are there. `add` gets the number of each new one,
-    /// and the round in which it's loaded, or 0 before that's decided.
+    /// Finds the keys that could be on disk, among those that weren't found. `found` are the numbers of the others, in order. All places from `first` on are there. For each key, there's its
+    /// number, and the round in which it's loaded, or 0 before that's decided.
     ///
     /// # Safety
     /// The texts of the keys have to be there.
-    pub unsafe fn add_possible(&self, first: usize, keys: &[i64], found: &mut Vec<u32>, hashes: &mut Vec<u64>, unused: &mut Vec<u32>, mut add: impl FnMut(u32, u16)) {
+    pub unsafe fn find_possible(&self, first: usize, keys: &[i64], found: &[u32], hashes: &mut Vec<u64>, possible: &mut Vec<(u32, u16)>) {
         unsafe { self.hash.run(keys, &self.filter, hashes) };
         let rounds = self.rounds.get();
-        unused.clear();
+        possible.clear();
         let mut next = found.iter().copied().peekable();
         for (key, hash) in hashes.iter().enumerate() {
             let key = key as u32;
             if next.next_if_eq(&key).is_some() {
-                unused.push(key);
                 continue;
             }
             let (place, bits) = (place(*hash), filter_bits(*hash));
             if place >= first && self.filter[*hash as usize & (self.filter.len() - 1)].load(Relaxed) & bits == bits {
-                unused.push(key);
-                add(key, rounds.map_or(0, |rounds| rounds[place]));
+                possible.push((key, rounds.map_or(0, |rounds| rounds[place])));
             }
         }
-        std::mem::swap(found, unused);
     }
 }
 
@@ -369,40 +369,48 @@ struct Blueprint<'a> {
 }
 
 impl<'a> Blueprint<'a> {
-    /// The table with all of these rows. `texts` are those that rows in memory have the addresses of.
-    fn table<'b>(&self, rows: impl Iterator<Item = Source<'b, 'a>>, texts: Vec<Texts<'a>>, cancel: &Cancel) -> Result<StoredTable<'a>>
+    /// The table with all of these rows, and of those without a key, which nobody finds. `texts` are those that rows in memory have the addresses of. With `keeps_rows`, the rows are also
+    /// returned as they were.
+    fn table<'b>(&self, rows: impl Iterator<Item = Source<'b, 'a>>, (texts, without_key): (Vec<Texts<'a>>, Vec<StoredRows<'a>>), keeps_rows: bool, cancel: &Cancel) -> Result<(StoredTable<'a>, Vec<Rows<'a>>)>
     where
         'a: 'b,
     {
         let RowsOnDisk { options, memory, .. } = self.rows;
         let pieces: Vec<Source> = rows.collect();
         let threads = options.threads.min(pieces.len()).max(1);
-        let made = in_parallel(threads, pieces.into_iter(), cancel, || Ok((vec![], vec![])), |(chunks, kept), piece| {
+        let made = in_parallel(threads, pieces.into_iter().enumerate(), cancel, || Ok((vec![], vec![])), |(chunks, kept), (number, piece)| {
             let was_on_disk = !matches!(piece, Source::Piece(Ok(_)));
             let rows = match piece {
                 Source::Piece(piece) => self.rows.rows_of(piece)?,
                 Source::Again(block) => self.rows.read_again(block)?,
             };
+            // The order of the chunks is the one of the pieces.
             for some in rows.words().chunks(ROWS_IN_CHUNK * self.layout.words) {
-                chunks.push(self.chunk(some, memory)?);
+                chunks.push(self.chunk(some, number, memory)?);
             }
             // Then their texts come right after them.
-            if was_on_disk && !self.layout.texts.is_empty() {
-                kept.push(rows);
+            if keeps_rows || was_on_disk && !self.layout.texts.is_empty() {
+                kept.push((number, rows));
             }
             Ok(())
         })?;
         let (chunks, kept): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+        let mut kept: Vec<_> = kept.into_iter().flatten().collect();
+        kept.sort_by_key(|(number, _)| *number);
+        let kept: Vec<Rows> = kept.into_iter().map(|(_, rows)| rows).collect();
         let chunks = chunks.into_iter().map(|chunks| StoredRows { chunks, without_key: vec![], texts: Texts::new(memory) });
         let texts = texts.into_iter().map(|texts| StoredRows { chunks: vec![], without_key: vec![], texts });
         let OwnLayout { width, texts: of_key, columns, can_be_missing, only_keys } = &self.own;
-        let layout = Layout { width: *width, texts: of_key, columns: columns.clone(), can_be_missing: *can_be_missing, only_keys: *only_keys, orders: &[], best: None, is_sorted: false };
-        let mut table = StoredTable::new(chunks.chain(texts).collect(), &layout, options, memory, cancel)?;
-        table.keep_rows(kept.into_iter().flatten().collect());
-        Ok(table)
+        let layout = Layout { width: *width, texts: of_key, columns: columns.clone(), can_be_missing: *can_be_missing, only_keys: *only_keys, orders: &[], best: None, is_sorted: false, keeps_places: keeps_rows };
+        let mut table = StoredTable::new(chunks.chain(texts).chain(without_key).collect(), &layout, options, memory, cancel)?;
+        if keeps_rows {
+            return Ok((table, kept));
+        }
+        table.keep_rows(kept);
+        Ok((table, vec![]))
     }
 
-    fn chunk(&self, rows: &[u64], memory: &'a QueryMemory) -> Result<Chunk<'a>> {
+    fn chunk(&self, rows: &[u64], morsel: usize, memory: &'a QueryMemory) -> Result<Chunk<'a>> {
         let RowLayout { width, words, .. } = self.layout;
         let mut keys = Vec::with_capacity(rows.len() / words * width);
         rows.chunks_exact(words).for_each(|row| keys.extend(row[..width].iter().map(|number| *number as i64)));
@@ -411,7 +419,7 @@ impl<'a> Blueprint<'a> {
             self.layout.get(number, rows, &mut values, &mut present);
             Values { kept: *kept, values, present }
         });
-        Chunk::with_columns(keys, width, columns.collect(), 0, memory)
+        Chunk::with_columns(keys, width, columns.collect(), morsel, memory)
     }
 }
 
@@ -424,6 +432,8 @@ pub struct TableOnDisk<'a> {
     elsewhere: Arc<Elsewhere>,
     /// The part of the rows for some range of places, in order.
     units: Vec<Unit<'a>>,
+    /// The rows of the first units once they are [marked](Self::mark).
+    marked: Vec<OfPart<'a>>,
     /// How many bytes each round may load at most, and which units these are.
     most: usize,
     rounds: Vec<Range<usize>>,
@@ -444,12 +454,16 @@ struct Unit<'a> {
 
 impl<'a> Collecting<'a> {
     /// Moves everything to partitions, and decides which of them stay in memory. Then `finish` makes a table of these.
-    pub fn partitioned(&self, writers: Vec<(PartitionWriter<'_, 'a>, StoredRows<'a>)>, cancel: &Cancel) -> Result<InPartitions<'a>> {
+    pub fn partitioned(&self, writers: Vec<(PartitionWriter<'_, 'a>, StoredRows<'a>, StoredRows<'a>)>, cancel: &Cancel) -> Result<InPartitions<'a>> {
         let RowsOnDisk { options, memory, .. } = self.rows;
         let partitions = self.partitions(true)?.expect("they are necessary");
         let threads = options.threads.min(writers.len()).max(1);
-        let writers = in_parallel(threads, writers.into_iter(), cancel, || Ok(vec![]), |done, (mut writer, mut rows)| {
-            assert!(rows.without_key.is_empty(), "nothing needs rows without a key");
+        let without_key = Mutex::new(vec![]);
+        let writers = in_parallel(threads, writers.into_iter(), cancel, || Ok(vec![]), |done, (mut writer, mut rows, others)| {
+            for chunk in &others.without_key {
+                partitions.known.lock().unwrap().add(Known::of(chunk));
+            }
+            without_key.lock().unwrap().push(others);
             writer.take(&mut rows.chunks, &mut rows.texts, true)?;
             writer.texts.push(rows.texts);
             let sizes = writer.parts.as_ref().map(PartWriter::sizes);
@@ -483,27 +497,27 @@ impl<'a> Collecting<'a> {
             let [written, before] = self.rows.spill.written().map(|bytes| bytes.div_ceil(1 << 20));
             cancel.note(|| format!("  {} of {} partitions of the next table went to disk, {before} MB so far, and {written} after compressing them", parts.len() - first, parts.len()));
         }
-        Ok(InPartitions { parts, first, texts: texts.into_iter().flatten().collect() })
+        Ok(InPartitions { parts, first, texts: texts.into_iter().flatten().collect(), without_key: without_key.into_inner().unwrap() })
     }
 
     /// Makes a table of what's in memory. If some rows aren't, also returns these.
-    pub fn finish(self, InPartitions { mut parts, first, texts }: InPartitions<'a>, cancel: &Cancel) -> Result<(StoredTable<'a>, Option<TableOnDisk<'a>>)> {
+    pub fn finish(self, InPartitions { mut parts, first, texts, without_key }: InPartitions<'a>, cancel: &Cancel) -> Result<(StoredTable<'a>, Option<TableOnDisk<'a>>)> {
         let Collecting { rows, layout, own, hash, partitions, reservation, .. } = self;
         let Partitions { bits, filter, counters, known, .. } = partitions.into_inner().expect("all rows are in partitions");
         let blueprint = Blueprint { rows, layout, own };
         let on_disk = parts.split_off(first);
-        let mut table = blueprint.table(parts.into_iter().flat_map(OfPart::pieces).map(Source::Piece), texts, cancel)?;
+        let (mut table, _) = blueprint.table(parts.into_iter().flat_map(OfPart::pieces).map(Source::Piece), (texts, without_key), false, cancel)?;
         if on_disk.iter().all(|part| part.bytes().0 == 0) {
             return Ok((table, None));
         }
         let shift = ROUND_BITS - bits;
         let most_matches = counters.into_iter().map(AtomicU32::into_inner).max().unwrap_or(0) as usize;
         let known = Known { most_matches, ..known.into_inner().unwrap() };
-        let elsewhere = Arc::new(Elsewhere { hash, filter, rounds: OnceLock::new(), known });
+        let elsewhere = Arc::new(Elsewhere { hash: Arc::new(hash), filter: Arc::new(filter), rounds: OnceLock::new(), known: Arc::new(known) });
         table.has_more(elsewhere.clone(), first << shift);
         let unit = |(number, rows): (usize, OfPart<'a>)| Unit { places: (first + number) << shift..(first + number + 1) << shift, rows, is_final: false };
         let units = on_disk.into_iter().enumerate().map(unit).collect();
-        Ok((table, Some(TableOnDisk { blueprint, elsewhere, units, most: 0, rounds: vec![], is_needed: false, carries: vec![], _reservation: reservation.into_inner().unwrap() })))
+        Ok((table, Some(TableOnDisk { blueprint, elsewhere, units, marked: vec![], most: 0, rounds: vec![], is_needed: false, carries: vec![], _reservation: reservation.into_inner().unwrap() })))
     }
 }
 
@@ -512,6 +526,8 @@ pub struct InPartitions<'a> {
     parts: Vec<OfPart<'a>>,
     first: usize,
     texts: Vec<Texts<'a>>,
+    /// Those without a key always stay in memory.
+    without_key: Vec<StoredRows<'a>>,
 }
 
 impl<'a> TableOnDisk<'a> {
@@ -601,21 +617,135 @@ impl<'a> TableOnDisk<'a> {
         self.units.iter().map(|unit| unit.rows.bytes().1).sum()
     }
 
-    /// The table for a round, and all others that it [carries](StoredTable::split_carried). If it's the last time, its space on disk is given back.
+    /// The table for a round, and all others that it [carries](StoredTable::split_carried). If it's the last time, its space on disk is given back. With `keeps_rows`, the rows of each unit
+    /// are also returned as they were.
     #[allow(clippy::type_complexity)]
-    pub fn load(&mut self, round: usize, is_last: bool, cancel: &Cancel) -> Result<(StoredTable<'a>, Vec<(usize, StoredTable<'a>)>)> {
+    pub fn load(&mut self, round: usize, is_last: bool, keeps_rows: bool, cancel: &Cancel) -> Result<(StoredTable<'a>, Vec<(usize, StoredTable<'a>)>, Vec<Vec<Rows<'a>>>)> {
         let units = &mut self.units[self.rounds[round].clone()];
-        let mut table = if is_last {
-            self.blueprint.table(units.iter_mut().flat_map(|unit| std::mem::take(&mut unit.rows).pieces().map(Source::Piece)), vec![], cancel)?
+        let pieces: Vec<usize> = units.iter().map(|unit| unit.rows.rows.len() + unit.rows.blocks.len()).collect();
+        let (mut table, rows) = if is_last {
+            self.blueprint.table(units.iter_mut().flat_map(|unit| std::mem::take(&mut unit.rows).pieces().map(Source::Piece)), (vec![], vec![]), keeps_rows, cancel)?
         } else {
-            self.blueprint.table(units.iter().flat_map(|unit| &unit.rows.blocks).map(Source::Again), vec![], cancel)?
+            self.blueprint.table(units.iter().flat_map(|unit| &unit.rows.blocks).map(Source::Again), (vec![], vec![]), keeps_rows, cancel)?
         };
+        let mut rows = rows.into_iter();
+        let rows = pieces.into_iter().filter(|_| keeps_rows).map(|count| rows.by_ref().take(count).collect()).collect();
         table.is_needed = self.is_needed;
         let mut carried = vec![];
         for carrying in &self.carries {
             carried.extend(table.split_carried(carrying, self.blueprint.rows.memory)?);
         }
-        Ok((table, carried))
+        Ok((table, carried, rows))
+    }
+
+    /// All of its rows on disk, to read them again. Nobody looks them up anymore.
+    pub fn rows_again(&mut self) -> RowsAgain<'a> {
+        let Blueprint { rows, layout, own } = &self.blueprint;
+        let pieces = std::mem::take(&mut self.units).into_iter().flat_map(|unit| unit.rows.pieces()).collect();
+        RowsAgain { rows: rows.clone(), layout: layout.clone(), kept: own.columns.iter().map(|(kept, _)| *kept).collect(), pieces }
+    }
+
+    /// Writes the rows of a round again, together with whether each of them has a match. `rows` are those of each unit as they were before `table` was made of them. If only those are needed
+    /// that have one, or that have none, `only` says which ones. All rounds have to come, one after the other.
+    pub fn mark(&mut self, table: &StoredTable, rows: Vec<Vec<Rows<'a>>>, marks: &StoredColumn, only: Option<bool>, cancel: &Cancel) -> Result<()> {
+        let Blueprint { rows: on_disk, layout, .. } = &self.blueprint;
+        let new = layout.with_number();
+        let on_disk = RowsOnDisk { size: new.size(), ..on_disk.clone() };
+        let (units, split) = (rows.len(), on_disk.split(rows.len(), 0, usize::MAX));
+        // Which unit each piece is from, and the number of its first row.
+        let (mut starts, mut next) = (HashMap::new(), 0);
+        for (unit, rows) in rows.iter().enumerate().flat_map(|(unit, rows)| rows.iter().map(move |rows| (unit, rows))) {
+            starts.insert(rows.words().as_ptr() as usize, (unit, next));
+            next += rows.words().len() / layout.words;
+        }
+        let marks = Shared(marks.all().values.cast::<u32>());
+        let parts = split_all(&on_disk, &split, rows.into_iter().flatten().filter(|rows| !rows.words().is_empty()).map(Ok), cancel, |rows, parts| {
+            let (unit, first) = starts[&(rows.words().as_ptr() as usize)];
+            let mark = |row: usize| unsafe { *marks.get().add(table.places.as_ref().map_or(first + row, |places| places[first + row] as usize)) };
+            for (number, some) in rows.words().chunks(BATCH * layout.words).enumerate() {
+                let marked = some.chunks_exact(layout.words).enumerate().map(|(row, words)| (words, mark(number * BATCH + row)));
+                let left: Vec<(&[u64], u32)> = marked.filter(|(_, mark)| only.is_none_or(|only| only == (*mark == 1))).collect();
+                let mut sizes = vec![0; units];
+                sizes[unit] = left.len() * new.size();
+                let mut place = parts.places(&sizes)?[unit];
+                for (words, mark) in left {
+                    unsafe {
+                        place.copy_from_nonoverlapping(words.as_ptr(), layout.words);
+                        place.add(layout.words).write(mark as u64);
+                        place = place.add(new.words);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        self.marked.extend(parts);
+        Ok(())
+    }
+
+    /// From now on, its rows have the marks of a link as one more column. Returns the same as [`start_again`](Self::start_again).
+    pub fn end_marking(&mut self, link: usize) -> Arc<Elsewhere> {
+        assert_eq!(self.marked.len(), self.units.len(), "all rows are marked");
+        for (unit, rows) in self.units.iter_mut().zip(std::mem::take(&mut self.marked)) {
+            unit.rows = rows;
+        }
+        let Blueprint { rows, layout, own } = &mut self.blueprint;
+        *layout = layout.with_number();
+        rows.size = layout.size();
+        own.columns.push((Kept::Mark(link), 0));
+        self.start_again()
+    }
+
+    /// Somebody else looks up rows now, in rounds of their own. Returns what the part in memory needs to know for that.
+    pub fn start_again(&mut self) -> Arc<Elsewhere> {
+        let Elsewhere { hash, filter, known, .. } = &*self.elsewhere;
+        self.elsewhere = Arc::new(Elsewhere { hash: hash.clone(), filter: filter.clone(), rounds: OnceLock::new(), known: known.clone() });
+        self.elsewhere.clone()
+    }
+}
+
+/// Several threads read what it points to.
+struct Shared(*const u32);
+
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn get(&self) -> *const u32 {
+        self.0
+    }
+}
+
+/// Rows of a stored table on disk that are only read again.
+pub struct RowsAgain<'a> {
+    rows: RowsOnDisk<'a>,
+    layout: RowLayout,
+    kept: Vec<Kept>,
+    pieces: Vec<Piece<'a>>,
+}
+
+impl<'a> RowsAgain<'a> {
+    /// The parts that threads work on.
+    pub fn take_pieces(&mut self) -> Vec<Piece<'a>> {
+        std::mem::take(&mut self.pieces)
+    }
+
+    /// Passes some of the rows on, like a morsel with this number of a table in memory. `count` is how many columns that has, and `number_of` says where each thing is that was kept.
+    pub fn pass_on(&self, piece: Piece<'a>, number: usize, count: usize, number_of: impl Fn(Kept) -> Option<usize>, kernels: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+        let rows = self.rows.rows_of(piece)?;
+        let mut buffers: Vec<(Vec<u8>, Vec<u8>)> = self.kept.iter().map(|_| (vec![], vec![])).collect();
+        let mut columns = vec![StoredValues::NONE; count];
+        let len = rows.words().len() / self.layout.words;
+        for (own, (kept, (values, valid))) in self.kept.iter().zip(&mut buffers).enumerate() {
+            let Some(at) = number_of(*kept) else { continue };
+            let (ty, mut present) = (kept.stored(), vec![]);
+            self.layout.get(own, rows.words(), values, &mut present);
+            values.resize(size_of_values(len, ty), 0);
+            if !present.is_empty() {
+                present.chunks(8).for_each(|present| valid.push(present.iter().rev().fold(0, |bits, present| bits << 1 | present)));
+                valid.resize(valid.len().next_multiple_of(8) + 8, 0);
+            }
+            columns[at] = StoredValues { values: ColumnBatch { values: values.as_ptr(), valid: if present.is_empty() { null() } else { valid.as_ptr() } }, width: ty.width() };
+        }
+        memory::run_morsel(&columns, number, 0..len, kernels, sink, stop)
     }
 }
 

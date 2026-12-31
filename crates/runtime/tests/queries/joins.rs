@@ -81,7 +81,7 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         ("on disk, in small parts", JoinOptions { rule: random_rule(seed + 110), largest_round: 30_000, ..default.clone() }),
         ("on disk, bad hashes", JoinOptions { rule: random_rule(seed + 120), largest_round: 100_000, hash_mask: 0xc000_0000_0000_001f, ..default }),
     ] {
-        engines.push((name.into(), Engine::new(Options { threads: 3, joins, spill: all_on_disk(1 << 20), ..Default::default() })));
+        engines.push((name.into(), Engine::new(Options { threads: 3, joins, spill: all_on_disk(1 << 20), record: true, ..Default::default() })));
     }
     random::some_of(seed, engines)
 }

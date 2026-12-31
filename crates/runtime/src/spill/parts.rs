@@ -22,6 +22,7 @@ const FIRST_CHUNK: usize = 4 << 10;
 const LARGEST_CHUNK: usize = 1 << 20;
 
 /// What all threads share for rows that can go to disk.
+#[derive(Clone)]
 pub struct RowsOnDisk<'a> {
     pub spill: &'a Spill<'a>,
     pub options: &'a Options,

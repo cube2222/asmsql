@@ -1076,8 +1076,14 @@ pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected:
 type SplitRow = (Row, Vec<Float>);
 type Float = Option<(bool, f64)>;
 
+/// What the engine has written down while the query ran, if it did.
+pub fn note_of(result: &runtime::QueryResult) -> String {
+    result.record.iter().map(|note| format!("\n{}", note.text)).collect()
+}
+
 /// Compares rows in any order.
 pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row]) {
+    let result = ours;
     let rows: Vec<Vec<Option<Value>>> = ours.rows.iter().map(|row| row.collect()).collect();
     let floats = floats(ours);
     let cell = |value: &Option<Value>| match value {
@@ -1094,7 +1100,8 @@ pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row
     let differs = rows.iter().zip(&expected).position(|pair| !same(&pair));
     if let Some(differs) = differs.or((rows.len() != expected.len()).then_some(rows.len().min(expected.len()))) {
         let (ours, theirs) = (rows.get(differs), expected.get(differs));
-        panic!("{query}: {} rows instead of {}, and row {differs} is {ours:?} instead of {theirs:?}", rows.len(), expected.len());
+        let notes = note_of(result);
+        panic!("{query}: {} rows instead of {}, and row {differs} is {ours:?} instead of {theirs:?}{notes}", rows.len(), expected.len());
     }
 }
 

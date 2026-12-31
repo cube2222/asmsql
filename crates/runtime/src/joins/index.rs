@@ -82,12 +82,12 @@ pub struct Found {
     parts: Vec<i64>,
     /// For keys that could be [on disk](super::on_disk).
     pub other_hashes: Vec<u64>,
-    pub unused: Vec<u32>,
+    pub possible: Vec<(u32, u16)>,
 }
 
 impl Default for Found {
     fn default() -> Self {
-        Found { hashes: vec![], matches: vec![], keys: vec![], choice: KeyFilter::choice(), parts: vec![], other_hashes: vec![], unused: vec![] }
+        Found { hashes: vec![], matches: vec![], keys: vec![], choice: KeyFilter::choice(), parts: vec![], other_hashes: vec![], possible: vec![] }
     }
 }
 

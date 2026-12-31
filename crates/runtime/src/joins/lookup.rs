@@ -1,6 +1,6 @@
 //! Looks up the rows of a batch in a stored table.
 
-use super::{JoinOptions, LOOKED_UP, best::{BestFinder, BestMatches}, check::{Check, Checker}, index::Found, table::StoredTable};
+use super::{JoinOptions, LOOKED_UP, best::{BestFinder, BestMatches}, check::{Check, Checker}, deferred::match_in_round, index::Found, table::StoredTable};
 use crate::{
     Result,
     limit::QueryMemory,
@@ -69,13 +69,15 @@ pub struct LookupBuffers<'a> {
     rows: Vec<u32>,
     of_keys: Vec<u32>,
     has_match: Vec<bool>,
+    /// Rows whose match could be on disk, and the [number](match_in_round) that stands for that.
+    waiting: Vec<(u32, u32)>,
 }
 
 impl<'a> LookupBuffers<'a> {
     pub fn new(lookup: &'a Lookup<'a>) -> Self {
         let finder = lookup.best.as_ref().map(BestFinder::new);
         let checker = lookup.check.as_ref().map(Checker::new);
-        LookupBuffers { keys: vec![], found: Found::default(), matches: vec![], checker, finder, rows: vec![], of_keys: vec![], has_match: vec![] }
+        LookupBuffers { keys: vec![], found: Found::default(), matches: vec![], checker, finder, rows: vec![], of_keys: vec![], has_match: vec![], waiting: vec![] }
     }
 }
 
@@ -115,7 +117,7 @@ impl<'a> Lookup<'a> {
         unsafe { self.key.run(columns, count, numbers, keys)? };
         let kept = unsafe { self.table.find(keys, keys.len() / self.key.rows.width, found) };
         matches.resize(BATCH + ROWS_PER_STEP, 0);
-        if self.keeps != Keeps::Matched || self.check.is_some() || self.best.is_some() {
+        if self.keeps != Keeps::Matched || self.check.is_some() || self.best.is_some() || !found.possible.is_empty() {
             return self.keep(columns, count, left, numbers, kept, buffers);
         }
         if !self.key.rows.can_be_null && left.is_none() {
@@ -139,12 +141,15 @@ impl<'a> Lookup<'a> {
 
     /// The same for anything but rows that only need the same key.
     fn keep(&self, columns: &[ColumnBatch], count: usize, left: Option<&[u32]>, numbers: &mut [u32], kept: usize, buffers: &mut LookupBuffers) -> Result<usize> {
-        let LookupBuffers { found, matches, checker, finder, rows, of_keys, has_match, .. } = buffers;
+        let LookupBuffers { found, matches, checker, finder, rows, of_keys, has_match, waiting, .. } = buffers;
         let found_keys = &found.keys[..kept];
         rows.clear();
         rows.extend(found_keys.iter().map(|key| if self.key.rows.can_be_null { numbers[*key as usize] } else { *key }));
         of_keys.clear();
         of_keys.extend(found_keys.iter().map(|key| found.matches[*key as usize]));
+        // What they match is only known once it's loaded, and so is whether they stay. Until then, they do.
+        waiting.clear();
+        waiting.extend(found.possible.iter().map(|(key, round)| (if self.key.rows.can_be_null { numbers[*key as usize] } else { *key }, match_in_round(*round))));
         if let Some(finder) = finder {
             finder.run(checker.as_mut(), &mut |position| Ok(columns[position]), rows, of_keys)?;
         } else if let Some(checker) = checker
@@ -160,29 +165,48 @@ impl<'a> Lookup<'a> {
             of_keys.truncate(next);
         }
         let in_batch = |row: u32| left.map_or(row, |left| left[row as usize]) as usize;
-        match self.keeps {
+        let count = match self.keeps {
             Keeps::Matched => {
-                numbers[..rows.len()].copy_from_slice(rows);
-                rows.iter().zip(of_keys).for_each(|(row, key)| matches[in_batch(*row)] = *key);
-                Ok(rows.len())
+                let mut others = waiting.iter().map(|(row, _)| *row).peekable();
+                let mut next = 0;
+                for (row, key) in rows.iter().zip(of_keys) {
+                    while let Some(other) = others.next_if(|other| other < row) {
+                        numbers[next] = other;
+                        next += 1;
+                    }
+                    numbers[next] = *row;
+                    next += 1;
+                    matches[in_batch(*row)] = *key;
+                }
+                for other in others {
+                    numbers[next] = other;
+                    next += 1;
+                }
+                next
             }
             Keeps::Unmatched => {
                 has_match.clear();
                 has_match.resize(count, false);
                 rows.iter().for_each(|row| has_match[*row as usize] = true);
+                // Nothing else is in there, but some of it could look like a match on disk.
+                if self.table.elsewhere.is_some() {
+                    matches.fill(0);
+                }
                 let mut next = 0;
                 for (row, has_match) in has_match.iter().enumerate() {
                     numbers[next] = row as u32;
                     next += !has_match as usize;
                 }
-                Ok(next)
+                next
             }
             Keeps::All | Keeps::Marked => {
                 let is_mark = self.keeps == Keeps::Marked;
                 matches.fill(if is_mark { 0 } else { self.table.no_match() });
                 rows.iter().zip(of_keys).for_each(|(row, key)| matches[in_batch(*row)] = if is_mark { 1 } else { *key });
-                Ok(count)
+                count
             }
-        }
+        };
+        waiting.iter().for_each(|(row, number)| matches[in_batch(*row)] = *number);
+        Ok(count)
     }
 }

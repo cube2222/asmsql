@@ -1,5 +1,5 @@
 //! Where blocks are in a file. Once nobody needs a block anymore, others use its space, so that the file only gets as large as what's needed at the same time. These places are still in the
-//! page cache, so writing there again is as cheap as it gets.
+//! page cache, so writing there again is as cheap as it gets. A block only gives its space back once it was read, and that waits until it was written. So a late write never lands on another block.
 //!
 //! If nobody uses it again, the system would still write it to the disk at some time. So it's told now and then that nobody needs these places, by punching holes. If something is just being
 //! written there, that waits for it, so it happens in the background.

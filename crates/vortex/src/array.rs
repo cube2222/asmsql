@@ -356,8 +356,8 @@ impl<'a> Array<'a> {
                 Encoding::Sparse { fill: Values::single(&Scalar::parse(node.buffer(0), ty), ty, path), patches }
             }
             "vortex.varbin" => {
-                let starts = on.ascending(0, message(node).number_type(1), len + 1);
-                Encoding::Texts { texts: Plain::new(starts, node.buffer(0)), valid: on.valid(1) }
+                let starts = on.ascending_later(0, message(node).number_type(1), len + 1, 0);
+                Encoding::Texts { texts: Plain { starts, bytes: node.buffer(0) }, valid: on.valid(1) }
             }
             "vortex.varbinview" => {
                 let Some((views, buffers)) = node.buffers.split_last() else { broken("a buffer of an encoding is missing") };
@@ -367,24 +367,24 @@ impl<'a> Array<'a> {
                 let message = message(node);
                 let (symbols, symbol_lengths) = (node.buffer(0), node.buffer(1));
                 if let Some(bytes) = node.buffers.get(2) {
-                    let starts = on.ascending(1, message.number_type(2), len + 1);
-                    Encoding::Codes { codes: Codes::new(symbols, symbol_lengths, Plain::new(starts, bytes)), lengths: on.numbers(0, message.number_type(1), len), valid: on.valid(2) }
+                    let starts = on.ascending_later(1, message.number_type(2), len + 1, 0);
+                    Encoding::Codes { codes: Codes::new(symbols, symbol_lengths, Plain { starts, bytes }), lengths: on.numbers(0, message.number_type(1), len), valid: on.valid(2) }
                 } else {
                     // Older files have the codes in an array of their own, which has the nulls.
                     let of = node.child(0);
                     require(of.encoding == "vortex.varbin", "the codes of its texts have an encoding that can't be read yet");
                     let inner = Opening { node: of, ..on };
-                    let starts = inner.ascending(0, Message::parse(of.metadata).number_type(1), len + 1);
-                    Encoding::Codes { codes: Codes::new(symbols, symbol_lengths, Plain::new(starts, of.buffer(0))), lengths: on.numbers(1, message.number_type(1), len), valid: inner.valid(1) }
+                    let starts = inner.ascending_later(0, Message::parse(of.metadata).number_type(1), len + 1, 0);
+                    Encoding::Codes { codes: Codes::new(symbols, symbol_lengths, Plain { starts, bytes: of.buffer(0) }), lengths: on.numbers(1, message.number_type(1), len), valid: inner.valid(1) }
                 }
             }
             "vortex.onpair" => {
                 let message = message(node);
                 let (tokens, count) = (message.size(3), message.size(4));
                 require(tokens <= 1 << 16, "a dictionary in it is too large");
-                let tokens = Plain::new(on.ascending(0, message.number_type(5), tokens + 1), node.buffer(0));
-                let starts = on.ascending(2, message.number_type(7), len + 1);
-                Encoding::Pairs { pairs: Pairs::new(tokens, starts, on.numbers(1, message.number_type(6), count)), lengths: on.numbers(3, message.number_type(1), len), valid: on.valid(4) }
+                let tokens = Plain { starts: on.ascending_later(0, message.number_type(5), tokens + 1, 0), bytes: node.buffer(0) };
+                let starts = on.ascending_later(2, message.number_type(7), len + 1, 0);
+                Encoding::Pairs { pairs: Pairs { tokens, starts, codes: on.numbers(1, message.number_type(6), count) }, lengths: on.numbers(3, message.number_type(1), len), valid: on.valid(4) }
             }
             "vortex.list" => {
                 let (message, (of, _)) = (message(node), list(stored, path));
@@ -427,19 +427,6 @@ impl<'a> Array<'a> {
             other => unsupported(other),
         };
         Array { len, ty: ty.clone(), path: path.to_vec(), encoding }
-    }
-
-    /// All values that an array has, each of them only once or a few times, without looking at its rows. `None` if that's not how it's stored.
-    pub fn different(node: &Node<'a>, ty: &DType, path: &[Step], room: &Room<'a>) -> Option<Self> {
-        let message = || Message::parse(node.metadata);
-        let open = |node: &Node<'a>, len: usize| Some(Array::open(node, ty, len, path, room));
-        match node.encoding {
-            "vortex.constant" => open(node, 1),
-            "vortex.dict" => open(node.child(1), message().size(1)),
-            "vortex.runend" => open(node.child(1), message().size(2)),
-            "vortex.masked" => Array::different(node.child(0), ty, path, room),
-            _ => None,
-        }
     }
 
     /// The values of some rows, in any order.

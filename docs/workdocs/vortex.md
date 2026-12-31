@@ -159,7 +159,7 @@ column `payload` of events.vortex is stored as `vortex.pco`, which can't be read
 2. **Broken files,** with the tests that we have for Parquet. This comes early, so that each kernel after it is tested as well.
 3. **Kernels for numbers:** chains, dictionaries, runs, nulls and patches, and parts for several threads. Random chains are compared with the simple decoder.
 4. **Conditions:** zones, dictionaries, and packed numbers.
-5. **Texts:** OnPair and FSST, then patterns on codes.
+5. **Texts:** OnPair and FSST, then patterns on codes. In between, the format is [connected to the engine](#connected).
 6. **Lists, structs, maps, and zstd.**
 7. **Measuring:** ClickBench, TPC-H and TPC-DS as Vortex files against DuckDB and DataFusion, on 32 cores, the M4 and S3.
 
@@ -212,6 +212,17 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **Comparing packed numbers is left out.** The reasons and numbers are in the [notes](../research/20261230-vortex.md#conditions-on-packed-numbers).
 - **Random conditions of all kinds** are tested over each column of all files. Broken files are read with conditions as well, and all 441,550 with a wrong number and 20,000 with random changes are fine.
 - **For the interface:** `Statistics::known` gives what the engine's rules want for each zone. So zones can also be [pieces](extensions.md#a-table-says-what-it-knows-and-the-engine-does-the-skipping), once they were read.
+
+<a id="connected"></a>
+## What connecting it to the engine showed
+
+**Built, before texts were done, so that people can use it:** `FROM 'x.vortex'` and `read_vortex(...)`. All of it is in `src/format.rs`, which only needs `extension`. `main.rs` of the program is the only other place that names Vortex.
+
+- **The simplest way came first:** a part has up to 65,536 rows, and says which bytes these need. Zones, conditions, and a better way to choose parts come next, with a measurement.
+- **Every column of all test files returns the same as over Parquet,** in more than 1,000 queries: as it is, sorted, grouped, filtered, cast to text, and with a `LIMIT`. If a query is an error, it has to be the same one.
+- **Folders, `filename`, row numbers and joins over several files** worked at the first attempt, because all of that is in the engine.
+- **Broken files go through the engine as well.** That found that a list of parts, made in advance, is dangerous: a file with a few hundred bytes can say that it has 2^47 rows. Now each part is made when it's needed. And a file with 2^40 rows or more is an error, because the engine can't number them.
+- **Missing in the interface:** a common way to match the columns of several files, how to choose rows for a sample, memory for `prepare`, and parts that fail.
 
 ## Choices
 

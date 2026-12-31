@@ -2,13 +2,17 @@
 //!
 //! What a kernel does is a [`Chain`], and there's one for each different one. Everything else is passed on as arguments, so all pieces and files share them. Some chains need two of them, because
 //! not all steps are [faster](Chain::split) in the same loop.
+//!
+//! Runs, moments and [texts] have kernels of their own.
 
 mod generate;
 mod moments;
 mod run;
 mod runs;
+mod texts;
 
-pub use run::{Dictionary, Kernel, MORE, Stored, Table, put_moments_together, repeat_runs};
+pub use run::{Dictionary, Kernel, MORE, Stored, Symbols, Table, Tokens, find_texts, put_moments_together, repeat_runs};
+pub use texts::{AFTER_LIMIT, LONGEST_SYMBOL, LONGEST_TOKEN};
 
 /// Where numbers come from, and what happens to them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

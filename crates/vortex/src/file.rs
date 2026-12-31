@@ -17,9 +17,9 @@ use crate::{
     types::{DType, Kind, Path, Step},
     values::Room,
 };
-use extension::{Error, Facts, FileBytes, Memory, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
+use extension::{Error, Facts, FileBytes, Memory, Piece, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io,
     ops::Range,
     sync::Arc,
@@ -53,6 +53,7 @@ struct FileColumn {
     /// Which part of the file's type it is.
     path: Path,
     ty: Type,
+    can_be_null: bool,
     statistics: Statistics,
 }
 
@@ -101,6 +102,7 @@ impl VortexFile {
             Kind::Struct(fields) => fields.iter().enumerate().map(|(number, (name, ty))| (name.clone(), vec![Step::Field(number)], ty)).collect(),
             _ => vec![("value".into(), vec![], &ty)],
         };
+        let of_file = &ty;
         let (mut columns, mut names, mut types, mut unsupported) = (vec![], vec![], vec![], vec![]);
         for (name, path, field) in fields {
             match field.ty(zone) {
@@ -111,15 +113,17 @@ impl VortexFile {
                         let path = [&path[..], &part].concat();
                         // Those of a struct say whether it's there.
                         let statistics = known.iter().find(|(of, _)| *of == path).map(|(_, known)| known.clone()).unwrap_or_default();
-                        FileColumn { name, path, ty, statistics }
+                        FileColumn { name, can_be_null: can_be_null(of_file, &path), path, ty, statistics }
                     }));
                     names.push(name);
                     types.push(as_type);
                 }
             }
         }
-        let facts = columns.iter().map(|column| column.statistics.column(column.ty, layout.rows, can_be_null(&ty, &column.path))).collect();
-        let schema = Schema { unsupported, ..Schema::with_types(names, &types, Facts::exact(layout.rows, facts)) };
+        let columns: Vec<FileColumn> = columns;
+        let stored: Vec<Type> = columns.iter().map(|column| column.ty).collect();
+        let facts = Facts::of_pieces(&[Piece { rows: layout.rows, file: 0 }], &stored, |_, column| columns[column].known());
+        let schema = Schema { unsupported, ..Schema::with_types(names, &types, facts) };
         let encodings = footer.vector(0).tables().map(|table| table.text(0).to_string()).collect();
         Ok(VortexFile { storage, size, encodings, segments, ty, layout, columns, schema })
     }
@@ -143,6 +147,11 @@ impl VortexFile {
         &self.columns[column].statistics
     }
 
+    /// The same for the rules of the engine.
+    pub fn known(&self, column: usize) -> extension::Statistics<'_> {
+        self.columns[column].known()
+    }
+
     /// How many rows each zone of a column has, if it has any.
     pub fn rows_of_zone(&self, column: usize) -> Option<usize> {
         self.zones_of(column).map(|(zones, _)| zones.rows)
@@ -150,7 +159,7 @@ impl VortexFile {
 
     /// What the file says about each zone of a column, which has to be read first.
     pub async fn zones(&self, column: usize, memory: &(dyn Memory + Send)) -> Result<Vec<Statistics>> {
-        let fetched = self.fetch(&self.segments_of_zones(&[column])).await?;
+        let fetched = self.fetch(self.segments_of_zones(&[column])).await?;
         self.decode_zones(column, &fetched, memory)
     }
 
@@ -162,7 +171,7 @@ impl VortexFile {
         if rows == 0 || !columns.iter().all(|column| can_match(*column, rows, self.statistics(*column))) {
             return Ok(vec![]);
         }
-        let fetched = self.fetch(&self.segments_of_zones(&columns)).await?;
+        let fetched = self.fetch(self.segments_of_zones(&columns)).await?;
         let mut needed = vec![0..rows];
         for column in columns {
             let Some(of_zone) = self.rows_of_zone(column) else { continue };
@@ -224,37 +233,37 @@ impl VortexFile {
         segments
     }
 
-    /// Where these are in the file.
-    pub fn needed(&self, columns: &[usize], rows: Range<usize>) -> Vec<Range<u64>> {
-        self.segments_of(columns, rows).into_iter().filter_map(|segment| Some(self.segments.get(segment as usize)?.0.clone())).collect()
+    /// What has to be fetched for some rows of these columns.
+    pub fn needed(&self, columns: &[usize], rows: Range<usize>) -> Result<Needed> {
+        self.places_of(self.segments_of(columns, rows))
+    }
+
+    fn places_of(&self, segments: BTreeSet<u32>) -> Result<Needed> {
+        reading(|| self.storage.name(), || {
+            let ranges: Vec<Range<u64>> = segments.iter().map(|segment| self.place_of(*segment)).collect();
+            // If many of them had the same bytes, a small file would need any amount of memory.
+            require(ranges.iter().map(|range| range.end - range.start).sum::<u64>() <= self.size, "its parts are larger than the file");
+            Ok(Needed { segments: segments.into_iter().collect(), ranges })
+        })
     }
 
     /// Reads what's needed for some rows of these columns.
-    pub async fn read(&self, columns: &[usize], rows: Range<usize>) -> Result<Fetched> {
-        self.fetch(&self.segments_of(columns, rows)).await
+    pub async fn read(&self, columns: &[usize], rows: Range<usize>) -> Result<Fetched<'static>> {
+        self.fetch(self.segments_of(columns, rows)).await
     }
 
-    async fn fetch(&self, segments: &BTreeSet<u32>) -> Result<Fetched> {
-        let (mut fetched, mut missing, mut bytes) = (BTreeMap::new(), vec![], 0);
-        for segment in segments {
-            let place = reading(|| self.storage.name(), || {
-                let place = self.place_of(*segment);
-                bytes += place.end - place.start;
-                // If many of them had the same bytes, a small file would need any amount of memory.
-                require(bytes <= self.size, "its parts are larger than the file");
-                Ok(place)
-            })?;
-            match self.storage.cached(place.clone(), PADDING) {
-                Some(bytes) => _ = fetched.insert(*segment, bytes),
-                None => missing.push((*segment, place)),
-            }
-        }
+    async fn fetch(&self, segments: BTreeSet<u32>) -> Result<Fetched<'static>> {
+        let Needed { segments, ranges } = self.places_of(segments)?;
+        let mut fetched: Vec<Option<FileBytes>> = ranges.iter().map(|range| self.storage.cached(range.clone(), PADDING)).collect();
+        let missing: Vec<&Range<u64>> = ranges.iter().zip(&fetched).filter(|(_, bytes)| bytes.is_none()).map(|(range, _)| range).collect();
         if !missing.is_empty() {
-            let buffers = missing.iter().map(|(_, place)| (place.clone(), vec![0; (place.end - place.start) as usize + PADDING])).collect();
+            let len = |range: &Range<u64>| (range.end - range.start) as usize;
+            let buffers = missing.iter().map(|range| ((*range).clone(), vec![0; len(range) + PADDING])).collect();
             let read = self.storage.read(buffers).await.map_err(|source| Error::Io { name: self.storage.name(), source })?;
-            fetched.extend(missing.into_iter().zip(read).map(|((segment, place), bytes)| (segment, FileBytes::Buffer(bytes, (place.end - place.start) as usize))));
+            let mut read = missing.into_iter().map(len).zip(read).map(|(len, bytes)| FileBytes::Buffer(bytes, len));
+            fetched.iter_mut().filter(|bytes| bytes.is_none()).for_each(|bytes| *bytes = read.next());
         }
-        Ok(Fetched { segments: fetched })
+        Ok(Fetched { segments, bytes: Bytes::Own(fetched.into_iter().map(|bytes| bytes.expect("all of them were read")).collect()) })
     }
 
     fn place_of(&self, segment: u32) -> Range<u64> {
@@ -264,7 +273,7 @@ impl VortexFile {
     }
 
     /// For reading its rows, given the bytes of everything that these need.
-    pub fn scan<'a>(&'a self, fetched: &'a Fetched, memory: &'a dyn Memory) -> Scan<'a> {
+    pub fn scan<'a>(&'a self, fetched: &'a Fetched<'a>, memory: &'a dyn Memory) -> Scan<'a> {
         Scan::new(self, fetched, memory)
     }
 
@@ -288,11 +297,11 @@ impl VortexFile {
     }
 
     /// The names of all encodings among the segments that were read.
-    pub fn encodings_in<'a>(&'a self, fetched: &'a Fetched) -> Result<BTreeSet<&'a str>> {
+    pub fn encodings_in<'a>(&'a self, fetched: &'a Fetched<'a>) -> Result<BTreeSet<&'a str>> {
         let mut names = BTreeSet::new();
         reading(|| self.storage.name(), || {
             // The trees of some files are in their layouts, but these have them in both places.
-            fetched.segments.values().for_each(|segment| Node::parse(segment, None, &self.encodings).encodings(&mut names));
+            fetched.all().iter().for_each(|segment| Node::parse(segment, None, &self.encodings).encodings(&mut names));
             Ok(())
         })?;
         Ok(names)
@@ -309,17 +318,52 @@ fn can_be_null(ty: &DType, path: &[Step]) -> bool {
     ty.nullable || matches!((&ty.kind, path), (Kind::Struct(fields), [Step::Field(number), rest @ ..]) if can_be_null(&fields[*number].1, rest))
 }
 
-/// How many bytes can be read after each segment. Texts can refer to it, and are read a bit further than they are long.
-const PADDING: usize = TEXT_SLACK;
-
-/// The bytes of some segments.
-pub struct Fetched {
-    segments: BTreeMap<u32, FileBytes>,
+impl FileColumn {
+    fn known(&self) -> extension::Statistics<'_> {
+        let known = self.statistics.known(self.ty);
+        if self.can_be_null { known } else { extension::Statistics { nulls: Some(0), ..known } }
+    }
 }
 
-impl Fetched {
+/// How many bytes can be read after each segment. Texts can refer to it, and are read a bit further than they are long.
+pub const PADDING: usize = TEXT_SLACK;
+
+/// Some segments, and where they are in the file.
+pub struct Needed {
+    /// In order.
+    segments: Vec<u32>,
+    pub ranges: Vec<Range<u64>>,
+}
+
+/// The bytes of some segments.
+pub struct Fetched<'f> {
+    segments: Vec<u32>,
+    bytes: Bytes<'f>,
+}
+
+enum Bytes<'f> {
+    Own(Vec<FileBytes>),
+    /// What the engine has fetched.
+    Given(&'f [FileBytes]),
+}
+
+impl<'f> Fetched<'f> {
+    /// The bytes of each range. After these, [`PADDING`] more can be read.
+    pub fn new(Needed { segments, .. }: Needed, bytes: &'f [FileBytes]) -> Self {
+        assert_eq!(segments.len(), bytes.len(), "each range was fetched");
+        Fetched { segments, bytes: Bytes::Given(bytes) }
+    }
+
+    fn all(&self) -> &[FileBytes] {
+        match &self.bytes {
+            Bytes::Own(bytes) => bytes,
+            Bytes::Given(bytes) => bytes,
+        }
+    }
+
     pub fn get(&self, segment: u32) -> &[u8] {
-        self.segments.get(&segment).unwrap_or_else(|| broken("a part of it is needed that wasn't read"))
+        let Ok(number) = self.segments.binary_search(&segment) else { broken("a part of it is needed that wasn't read") };
+        &self.all()[number]
     }
 }
 

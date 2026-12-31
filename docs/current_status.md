@@ -105,7 +105,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
     2. **Everything has its new name:** `Text` is `Bytes`, because that becomes a part of the interface, and the program is `asmsql` everywhere in the code, the scripts and the docs.
     3. **Move Parquet, CSV and JSON behind the interface,** in the steps that are in the [design](workdocs/extensions.md#steps). All of them are read in the same way now, and `runtime/src/formats/tiny.rs` is the example of a whole format. It only uses the crate `extension`, and others give the engine a format with `Engine::with_format`. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. (Kuba agreed on 2026-12-30 how dictionaries should work. Grouping and joining by their codes waits until the extensions are done.)
     4. **PostgreSQL as the first extension:** passing on filters, asking for only the keys that a join needs, and reading over several connections in the same snapshot. The [design](workdocs/postgresql.md) is done, with [measurements](research/20261230-postgresql.md). It adds seven things to the interface, which are listed there.
-    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. The first four [steps](workdocs/vortex.md#steps) are done: `crates/vortex` reads all encodings, numbers with kernels, leaves out rows that can't match, and is safe with broken files. Texts are next. No query can use it before the interface is there.
+    5. **[Vortex](https://docs.vortex.dev/specs/file-format) as the second one,** with kernels of its own, to see whether the interface really fits both. (Kuba) The [design](workdocs/vortex.md) is done, with [measurements](research/20261230-vortex.md). Over the first version of Parquet, others with Vortex are faster than we are in 10 of 23 queries, and over the second one in 5, all about texts. The first four [steps](workdocs/vortex.md#steps) are done: `crates/vortex` reads all encodings, numbers with kernels, leaves out rows that can't match, and is safe with broken files. Queries can read them since 2026-12-31, as a format from outside, but nothing saves work there yet: leaving out rows, conditions, and opening each dictionary only once come next. Then it's measured.
 
 15. **An interactive mode,** as in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
     - **Everything lasts for the session:** views, temporary tables, attached databases and their connections, generated code, and the footers of files, as long as these haven't changed. So macros and `SHOW TABLES` make sense then.
@@ -146,7 +146,7 @@ crates/compiler/       SQL → functions for the backend
 
 crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
 crates/postgres/       the protocol of PostgreSQL. No query uses it yet
-crates/vortex/         Vortex files, the same
+crates/vortex/         Vortex files, as a format that only `crates/cli/src/main.rs` names
 
 crates/runtime/        everything around generated code: files, threads, memory
   src/lib.rs             `Engine`: tables, options, and running a query

@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{InMemory, Limited, block_on, file, files};
+use common::{InMemory, Limited, block_on, file, files, in_rows};
 use extension::{Bytes, Column, ColumnType, Comparison, Condition, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, float_order};
 use std::{ops::Range, sync::Arc, sync::atomic::Ordering::Relaxed};
 use vortex::{Conditions, VortexFile};
@@ -23,7 +23,8 @@ fn read(file: &VortexFile, column: usize, ty: Type) -> Values {
     let (mut numbers, mut texts) = (vec![], vec![]);
     while let Some(mut batch) = batches.next() {
         let count = batch.rows().len();
-        let all = batch.all(0).unwrap();
+        let all = in_rows(batch.read(0, None).unwrap(), count);
+        let all = all.batch;
         for row in 0..count {
             // The batch says that all of this can be read.
             unsafe {

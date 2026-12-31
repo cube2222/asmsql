@@ -5,12 +5,13 @@ use crate::{
     file::Fetched,
     flat::Table,
     numbers::{Column, Entries, Target},
+    text_columns::{Given, TextColumn, TextEntries},
     proto::Message,
     scan::Scan,
     types::{DType, Kind, Number, Path, Step},
     values::{Room, Values},
 };
-use extension::{Error, Memory, broken, fail, require};
+use extension::{Error, MOST_PLACES, Memory, broken, fail, require};
 use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc, sync::Arc};
 
 pub struct Layout {
@@ -58,8 +59,8 @@ pub enum ZoneColumn {
     Other,
 }
 
-/// The most rows of a file. No number of rows gets anywhere near 64 bits then.
-pub const MOST_ROWS: usize = 1 << 48;
+/// The most rows of a file. The engine can't number more of them, and no number of rows gets anywhere near 64 bits then.
+pub const MOST_ROWS: usize = MOST_PLACES - 1;
 
 impl Layout {
     /// `names` are those of all layouts in the file.
@@ -180,21 +181,49 @@ impl Layout {
     }
 }
 
-/// Some rows of a column with numbers, and the segment whose bytes it refers to.
+/// Some rows of a column that have a fast way, and the segment whose bytes they refer to.
 pub struct Piece {
-    pub column: Column,
+    pub values: PieceValues,
     pub segment: u32,
     /// Whether any of its rows can match the conditions of the query.
     pub can_match: bool,
 }
 
-/// The official writer starts another dictionary after 65,535 entries.
-const MOST_TEXTS: usize = 1 << 16;
+pub enum PieceValues {
+    Numbers(Column),
+    Texts(TextColumn),
+}
 
-/// Some rows of a column with texts, of which there are only a few different ones.
-pub struct FewTexts {
-    pub rows: usize,
-    pub can_match: bool,
+/// A dictionary that several pieces share.
+#[derive(Clone)]
+pub enum SharedEntries {
+    Numbers(Arc<Entries>),
+    Texts(Arc<TextEntries>),
+}
+
+/// What somebody wants of a column.
+#[derive(Clone, Copy)]
+pub enum For<'t> {
+    Numbers(Target<'t>),
+    Texts,
+}
+
+impl Piece {
+    /// How many rows it has.
+    pub fn len(&self) -> usize {
+        match &self.values {
+            PieceValues::Numbers(column) => column.len,
+            PieceValues::Texts(column) => column.len,
+        }
+    }
+
+    pub fn numbers(&self) -> &Column {
+        if let PieceValues::Numbers(column) = &self.values { column } else { unreachable!("nobody asks for numbers of a column with texts") }
+    }
+
+    pub fn texts(&self) -> &TextColumn {
+        if let PieceValues::Texts(column) = &self.values { column } else { unreachable!("nobody asks for texts of a column with numbers") }
+    }
 }
 
 /// What somebody wants from a layout.
@@ -202,14 +231,14 @@ struct Search<'q> {
     row: usize,
     /// The number of its column.
     column: usize,
-    target: Target<'q>,
+    target: For<'q>,
     /// The entries of its dictionary, if the layout has codes.
-    entries: Option<Arc<Entries>>,
+    entries: Option<SharedEntries>,
 }
 
 impl Layout {
     /// The piece of a column with a certain row, and the first row of that. `None` if there's no fast way to decode it.
-    pub fn piece(&self, row: usize, ty: &DType, path: &[Step], target: Target, column: usize, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
+    pub fn piece(&self, row: usize, ty: &DType, path: &[Step], target: For, column: usize, scan: &Scan) -> Option<(usize, Arc<Piece>)> {
         self.search(0, ty, path, Search { row, column, target, entries: None }, scan)
     }
 
@@ -220,13 +249,25 @@ impl Layout {
                 let piece = scan.piece(wanted.column, self, |room| {
                     let bytes = scan.fetched.get(*segment);
                     let array = Array::open(&Node::parse(bytes, tree.as_deref(), scan.encodings()), ty, self.rows, path, room);
-                    let column = match wanted.entries {
-                        Some(entries) => Column::of_codes(&array, entries, bytes, room),
-                        None => Column::of(&array, wanted.target, bytes, room),
+                    let (values, can_match) = match wanted.target {
+                        For::Numbers(target) => {
+                            let column = match wanted.entries {
+                                Some(SharedEntries::Numbers(entries)) => Column::of_codes(&array, entries, bytes, room)?,
+                                _ => Column::of(&array, target, bytes, room)?,
+                            };
+                            let can_match = scan.can_match_number(wanted.column, &column);
+                            (PieceValues::Numbers(column), can_match)
+                        }
+                        For::Texts => {
+                            let column = match wanted.entries {
+                                Some(SharedEntries::Texts(entries)) => TextColumn::of_codes(&array, entries, bytes, room)?,
+                                _ => TextColumn::of(&array, Given { segment: bytes, room, can_match: &|text| scan.can_match_text(wanted.column, text) })?,
+                            };
+                            let can_match = column.can_match();
+                            (PieceValues::Texts(column), can_match)
+                        }
                     };
-                    let column = column?;
-                    let can_match = scan.can_match_number(wanted.column, &column);
-                    Some(Piece { column, segment: *segment, can_match })
+                    Some(Piece { values, segment: *segment, can_match })
                 });
                 Some((before, piece?))
             }
@@ -239,7 +280,14 @@ impl Layout {
                 let entries = scan.entries(wanted.column, values, |room| {
                     // These are only opened for this, so nobody else needs them.
                     let (_, piece) = values.search(0, ty, path, Search { row: 0, entries: None, ..wanted }, scan)?;
-                    (piece.column.len == values.rows).then(|| Entries::new(&piece.column, wanted.target, scan.fetched.get(piece.segment), room))
+                    let segment = scan.fetched.get(piece.segment);
+                    (piece.len() == values.rows).then(|| match wanted.target {
+                        For::Numbers(target) => SharedEntries::Numbers(Arc::new(Entries::new(piece.numbers(), target, segment, room))),
+                        For::Texts => {
+                            let given = Given { segment, room, can_match: &|text| scan.can_match_text(wanted.column, text) };
+                            SharedEntries::Texts(Arc::new(TextEntries::new(None, piece.texts(), self.rows, given)))
+                        }
+                    })
                 });
                 wanted.entries = Some(entries?);
                 codes.search(before, codes_type, &[], wanted, scan)
@@ -250,45 +298,6 @@ impl Layout {
                 fields[*number].search(before, &types[*number].1, path, wanted, scan)
             }
             LayoutKind::Struct { .. } | LayoutKind::Unsupported(_) => None,
-        }
-    }
-}
-
-impl Layout {
-    /// The rows around a certain one that only have a few different texts, and the first of these rows. `None` if that's not how they're stored.
-    pub fn few_texts(&self, row: usize, before: usize, ty: &DType, path: &[Step], column: usize, scan: &Scan) -> Option<(usize, Arc<FewTexts>)> {
-        let rows = self.rows;
-        // The texts are compared one after the other. A file can also say that it has any number of them.
-        let is_worth_it = |texts: usize| texts <= (rows / 8 + 1).min(MOST_TEXTS);
-        match &self.kind {
-            LayoutKind::Flat { segment, tree } => {
-                let few = scan.few_texts(column, self, |room| {
-                    let node = Node::parse(scan.fetched.get(*segment), tree.as_deref(), scan.encodings());
-                    let different = Array::different(&node, ty, path, room).filter(|different| is_worth_it(different.len))?;
-                    let texts = different.decode(&(0..different.len).collect::<Vec<_>>(), room);
-                    Some(FewTexts { rows, can_match: scan.can_match_text(column, &texts) })
-                });
-                Some((before, few?))
-            }
-            LayoutKind::Chunked { starts, chunks } => {
-                let number = starts.partition_point(|start| before + start <= row) - 1;
-                chunks[number].few_texts(row, before + starts[number], ty, path, column, scan)
-            }
-            LayoutKind::Dictionary { values, .. } => {
-                let few = scan.few_texts(column, self, |_| {
-                    is_worth_it(values.rows).then_some(())?;
-                    let segments = Segments::new(scan.fetched, scan.encodings(), scan.memory);
-                    let texts = values.decode(&(0..values.rows).collect::<Vec<_>>(), ty, path, &segments);
-                    Some(FewTexts { rows, can_match: scan.can_match_text(column, &texts) })
-                });
-                Some((before, few?))
-            }
-            LayoutKind::Zoned { data, .. } => data.few_texts(row, before, ty, path, column, scan),
-            LayoutKind::Struct { fields, .. } => {
-                let (Kind::Struct(types), [Step::Field(number), path @ ..]) = (&ty.stored().kind, path) else { return None };
-                fields[*number].few_texts(row, before, &types[*number].1, path, column, scan)
-            }
-            LayoutKind::Unsupported(_) => None,
         }
     }
 }
@@ -354,7 +363,7 @@ impl Zones {
 
 /// The segments that were read, and what was opened of them.
 pub struct Segments<'a> {
-    pub fetched: &'a Fetched,
+    pub fetched: &'a Fetched<'a>,
     /// Of all encodings.
     pub names: &'a [String],
     pub memory: &'a dyn Memory,
@@ -368,7 +377,7 @@ struct Opened<'a> {
 }
 
 impl<'a> Segments<'a> {
-    pub fn new(fetched: &'a Fetched, names: &'a [String], memory: &'a dyn Memory) -> Self {
+    pub fn new(fetched: &'a Fetched<'a>, names: &'a [String], memory: &'a dyn Memory) -> Self {
         Segments { fetched, names, memory, opened: RefCell::default() }
     }
 

@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 backend = { path = "../backend" }
 extension = { path = "../extension" }
+futures-util = "0.3.34"
 
 [dev-dependencies]
 libc = "0.2.192"

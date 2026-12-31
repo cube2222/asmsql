@@ -65,6 +65,13 @@ impl Bits {
         matches!(self, Bits::All(true))
     }
 
+    /// The one of a single row.
+    pub fn is_set(&self, segment: &[u8], row: usize) -> bool {
+        let mut words = [0; 2];
+        self.write(segment, row..row + 1, &mut words, 0);
+        words[0] & 1 == 1
+    }
+
     pub fn all(&self, segment: &[u8], len: usize, room: &Room) -> Vec<bool> {
         room.take(len, 1);
         let mut words = vec![0; len.div_ceil(64) + 1];

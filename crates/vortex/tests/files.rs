@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{InMemory, Limited, block_on, file, files, folder, printed};
+use common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed};
 use extension::{Column, Type, Zone, float_order};
 use runtime::{Engine, Options, Value};
 use std::{
@@ -62,8 +62,8 @@ fn read(file: &VortexFile, column: usize, ty: Type) -> Vec<String> {
     let mut values = vec![];
     while let Some(mut batch) = batches.next() {
         let count = batch.rows().len();
-        let all = batch.all(0).unwrap();
-        values.extend((0..count).map(|row| printed(all, row, ty)));
+        let all = in_rows(batch.read(0, None).unwrap(), count);
+        values.extend((0..count).map(|row| printed(all.batch, row, ty)));
     }
     drop(batches);
     drop(scan);
@@ -149,9 +149,9 @@ fn some_rows() {
                 // Very few of them can go another way.
                 let one_in = [7, 50][random::next(&mut state) as usize % 2];
                 let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % one_in == 0).collect();
-                let values = batch.some(0, &some).unwrap();
+                let values = in_rows(batch.read(0, Some(&some)).unwrap(), some.len());
                 for (i, row) in some.iter().enumerate() {
-                    assert_eq!(printed(values, i, ty), all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
+                    assert_eq!(printed(values.batch, i, ty), all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
                 }
             }
         }
@@ -183,8 +183,8 @@ fn several_threads() {
                         while let Some(mut batch) = batches.next() {
                             let rows = batch.rows();
                             for (number, (_, ty)) in columns.iter().enumerate() {
-                                let all = batch.all(number).unwrap();
-                                rows.clone().enumerate().for_each(|(i, row)| assert_eq!(printed(all, i, *ty), expected[number][row], "{name}, column {number}, row {row}"));
+                                let all = in_rows(batch.read(number, None).unwrap(), rows.len());
+                                rows.clone().enumerate().for_each(|(i, row)| assert_eq!(printed(all.batch, i, *ty), expected[number][row], "{name}, column {number}, row {row}"));
                             }
                         }
                     }
@@ -211,7 +211,8 @@ fn statistics_are_right() {
             let mut batches = scan.batches(&[(number, ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
-                let all = batch.all(0).unwrap();
+                let all = in_rows(batch.read(0, None).unwrap(), count);
+                let all = all.batch;
                 for row in 0..count {
                     let is_null = printed(all, row, ty) == "NULL" && !all.valid.is_null() && unsafe { *all.valid.add(row / 8) } >> (row % 8) & 1 == 0;
                     nulls.push(is_null);
@@ -278,6 +279,6 @@ fn many_zones() {
     let limits: Vec<_> = zones.iter().map(|zone| (zone.smallest.clone().unwrap().value, zone.largest.clone().unwrap().value)).collect();
     assert_eq!(limits, [0, 1, 2].map(|zone| (LimitValue::Number(zone), LimitValue::Number(zone))));
     // A few rows need less than the whole file.
-    let bytes = |rows: std::ops::Range<usize>| file.needed(&[0, 1, 2, 3], rows).iter().map(|place| place.end - place.start).sum::<u64>();
+    let bytes = |rows: std::ops::Range<usize>| file.needed(&[0, 1, 2, 3], rows).unwrap().ranges.iter().map(|place| place.end - place.start).sum::<u64>();
     assert!(bytes(0..1) <= bytes(0..17_000) && bytes(0..17_000) < file.size());
 }

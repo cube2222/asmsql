@@ -215,6 +215,20 @@ fn files_from_everywhere() {
     }
 }
 
+/// Linux keeps the files in `/dev/shm` in memory. They're normal ones, so they're read again once they've changed.
+#[test]
+#[cfg(target_os = "linux")]
+fn files_in_shared_memory() {
+    let path = format!("/dev/shm/options-changed-{}.csv", std::process::id());
+    let engine = engine();
+    let sums = [1, 2].map(|number| {
+        std::fs::write(&path, format!("a\n{number}\n")).unwrap();
+        rows(&engine.query(&format!("SELECT sum(a) FROM '{path}'")).unwrap())
+    });
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(sums, [[[Some(1)]], [[Some(2)]]]);
+}
+
 /// What comes out of a pipe can only be read once, also if a query uses it twice, or several do. Its first bytes say what it is.
 #[test]
 fn pipes() {

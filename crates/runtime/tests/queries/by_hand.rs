@@ -13,7 +13,7 @@ use super::{
     common::{all_on_disk, check_any_order, options, query_in_time},
     stored::{stored_files, stored_results},
 };
-use runtime::{Engine, GroupOptions, LineFormat, LocalFile, Options, SpillOptions, Zone};
+use runtime::{Engine, Folder, GroupOptions, LineFormat, LocalFile, Options, Place, SpillOptions, Zone};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -192,7 +192,9 @@ fn by_hand() {
 fn by_hand_on_disk() {
     let on_disk = compare(|| {
         let groups = GroupOptions { table_size: 64 << 10, ..GroupOptions::default() };
-        Options { groups, spill: SpillOptions { block: 16 << 10..=64 << 10, ..all_on_disk(1 << 20) }, record: true, ..options() }
+        // On a real disk, unlike in all other tests.
+        let to: Arc<dyn Place> = Arc::new(Folder(std::env::temp_dir()));
+        Options { groups, spill: SpillOptions { to: Some(to), block: 16 << 10..=64 << 10, ..all_on_disk(1 << 20) }, record: true, ..options() }
     });
     println!("{on_disk} of them had groups on disk");
     assert!(on_disk > 100 || std::env::var("BY_HAND").is_ok());

@@ -63,7 +63,8 @@ impl Storage for Contents {
 
 /// Whether something is there, but isn't a normal file or a folder. With `asmsql ... < x.csv`, `/dev/stdin` is a normal file, but its name doesn't say of which kind.
 fn is_pipe(path: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|file| !file.is_dir() && (!file.is_file() || path.starts_with("/dev/")))
+    let is_open_already = path == "/dev/stdin" || path.starts_with("/dev/fd/") || path.starts_with("/proc/self/fd/");
+    std::fs::metadata(path).is_ok_and(|file| !file.is_dir() && (!file.is_file() || is_open_already))
 }
 
 impl Engine {

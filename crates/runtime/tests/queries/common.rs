@@ -128,7 +128,13 @@ pub fn all_grouping_engines() -> Vec<(&'static str, InTime)> {
 /// Everything goes to disk that can. A thread takes at least so much memory for what it reads again, in bytes. If that's tiny, blocks are also compressed as much as possible.
 pub fn all_on_disk(least: usize) -> SpillOptions {
     let zstd = if least == 1 { UseZstd::Always } else { UseZstd::IfBusy };
-    SpillOptions { to: Some(Arc::new(Folder(std::env::temp_dir()))), from: 0, least, block: 1..=1, zstd }
+    SpillOptions { to: Some(Arc::new(Folder(folder_in_memory()))), from: 0, least, block: 1..=1, zstd }
+}
+
+/// With a block for each group, there are a million tiny ones. If other things keep a real disk busy, some of these really have to be written before they're read again, and then a query can take minutes.
+fn folder_in_memory() -> PathBuf {
+    let memory = PathBuf::from("/dev/shm");
+    if memory.is_dir() { memory } else { std::env::temp_dir() }
 }
 
 /// One where all decimals with more than 18 digits have 128 bits, also if they're small.

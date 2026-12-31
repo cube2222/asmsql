@@ -5,7 +5,7 @@ use futures_util::{StreamExt, stream};
 use runtime::{Cancel, Engine, Options, clean_up_at_signals};
 use std::{
     io::{BufRead, BufReader},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -66,7 +66,15 @@ fn main() {
         return;
     }
     for signal in [libc::SIGINT, libc::SIGTERM] {
-        let mut child = Command::new(std::env::current_exe().unwrap()).arg("query").stdout(Stdio::piped()).spawn().unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        // If a shell has started this test in the background, Ctrl-C is ignored, and `clean_up_at_signals` leaves it like that.
+        unsafe {
+            command.pre_exec(move || {
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            })
+        };
+        let mut child = command.arg("query").stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map(|line| line.unwrap());
         assert_eq!(lines.next().as_deref(), Some("reading"));
         let start = Instant::now();

@@ -560,7 +560,8 @@ impl<'a> Run<'a> {
             let of_first = first.map_or(0, |first| round_of(first, group[0]));
             for combination in group {
                 if stop.is_stopped() {
-                    return Ok(());
+                    // Otherwise, whoever has asked for it would go on as if all rounds were done.
+                    return if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) };
                 }
                 if !waiting.is_empty(*combination) {
                     let rounds = |number: usize| Some(round_of(number, *combination));
@@ -576,7 +577,8 @@ impl<'a> Run<'a> {
                 run(Round { stored: &stored, of_first, step: Step::End(std::mem::take(&mut loaded.rows)) }, waiting)?;
             }
         }
-        Ok(())
+        // The same goes for the last one.
+        if cancel.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
     }
 
     /// All tables with some rounds of them, unless it doesn't matter what's there of one. What isn't loaded yet is, and what isn't needed anymore is gone before that. `later` are all

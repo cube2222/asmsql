@@ -34,10 +34,15 @@ struct Fake {
     most_open: AtomicUsize,
     written: Arc<AtomicUsize>,
     read: Arc<AtomicUsize>,
+    /// How often something was written or read, and what's cancelled the time with this number.
+    calls: Arc<AtomicUsize>,
+    cancels: Option<(usize, Cancel)>,
 }
 
 struct FakeDisk {
     problem: Problem,
+    calls: Arc<AtomicUsize>,
+    cancels: Option<(usize, Cancel)>,
     blocks: Mutex<HashMap<u64, Vec<u8>>>,
     written: Arc<AtomicUsize>,
     read: Arc<AtomicUsize>,
@@ -54,6 +59,15 @@ impl Fake {
     }
 }
 
+impl FakeDisk {
+    fn count(&self) {
+        let call = self.calls.fetch_add(1, Relaxed) + 1;
+        if let Some((_, cancel)) = self.cancels.as_ref().filter(|(at, _)| *at == call) {
+            cancel.cancel();
+        }
+    }
+}
+
 struct Shared(Arc<Fake>);
 
 impl Place for Shared {
@@ -62,7 +76,7 @@ impl Place for Shared {
     }
 
     fn open(&self) -> io::Result<Arc<dyn Disk>> {
-        let disk = Arc::new(FakeDisk { problem: self.0.problem, blocks: Mutex::default(), written: self.0.written.clone(), read: self.0.read.clone() });
+        let disk = Arc::new(FakeDisk { problem: self.0.problem, calls: self.0.calls.clone(), cancels: self.0.cancels.clone(), blocks: Mutex::default(), written: self.0.written.clone(), read: self.0.read.clone() });
         let mut all = self.0.all.lock().unwrap();
         all.push(Arc::downgrade(&disk));
         self.0.most_open.fetch_max(all.iter().filter(|disk| disk.strong_count() > 0).count(), Relaxed);
@@ -72,6 +86,7 @@ impl Place for Shared {
 
 impl Disk for FakeDisk {
     fn write(&self, at: u64, parts: &[&[u8]]) -> io::Result<()> {
+        self.count();
         if let Problem::Slow(time) = self.problem {
             std::thread::sleep(time);
         }
@@ -85,6 +100,7 @@ impl Disk for FakeDisk {
     }
 
     fn read(&self, at: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.count();
         if self.problem == Problem::Unreadable {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
@@ -628,6 +644,44 @@ fn parts_of_two_tables_that_are_needed_again() {
         let result = engine.query("SELECT count(*), count(r.k), count(o.m), sum(l.k) FROM l LEFT JOIN (r JOIN o ON o.m = r.m) ON l.k = r.k").unwrap();
         assert_eq!(numbers(&result), [4000, 2000, 2000, (0..3000).sum::<i64>() + (0..1000).map(|row| 3 * row).sum::<i64>()]);
         assert!(result.record.iter().any(|note| note.text.contains("l in ") && note.text.contains("o in ")), "both tables are on disk");
+    }
+}
+
+/// Joins with tables on disk are cancelled whenever something is written or read. Then there's no result, or the right one if that was at the very end, but never a part of it.
+#[test]
+fn joins_that_are_cancelled() {
+    let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
+    let small = vec![("k".to_string(), ints(3000, &|row| row))];
+    let [even, third] = [2, 3].map(|step| vec![("k".to_string(), ints(20_000, &|row| row % 3000 / step * step)), ("v".into(), ints(20_000, &|row| row % 10))]);
+    for sql in [
+        "SELECT count(*), sum(k) FROM small WHERE EXISTS (SELECT * FROM even WHERE even.k = small.k)",
+        "SELECT count(*), sum(k) FROM small WHERE EXISTS (SELECT * FROM even WHERE even.k = small.k) AND NOT EXISTS (SELECT * FROM third WHERE third.k = small.k)",
+        "SELECT count(*), sum(small.k), count(even.v) FROM small LEFT JOIN (even JOIN third ON third.k = even.k) ON even.k = small.k",
+        "SELECT count(*), sum(even.v) FROM even JOIN small ON small.k = even.k JOIN third ON third.k = small.k AND third.v = even.v",
+    ] {
+        let run = |at: usize| {
+            let cancel = Cancel::new();
+            let fake = Arc::new(Fake { cancels: Some((at, cancel.clone())), ..Default::default() });
+            let spill = SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), from: 0, ..Default::default() };
+            let mut engine = Engine::new(Options { spill, joins: JoinOptions { largest_round: 20_000, ..Default::default() }, ..options() });
+            for (name, columns) in [("small", &small), ("even", &even), ("third", &third)] {
+                engine.add(name, MemoryTable::new(columns.clone()));
+            }
+            let result = engine.query_with(sql, &cancel);
+            fake.is_closed_soon(sql);
+            (result, fake.calls.load(Relaxed))
+        };
+        let (expected, calls) = run(usize::MAX);
+        let expected = sorted(&expected.unwrap());
+        assert!(calls > 10, "{sql}: only {calls} calls");
+        let mut cancelled = 0;
+        for at in (1..=calls).step_by((calls / 60).max(1)) {
+            match run(at).0 {
+                Err(Error::Cancelled) => cancelled += 1,
+                result => assert_eq!(sorted(&result.unwrap()), expected, "{sql}, cancelled at call {at} of {calls}"),
+            }
+        }
+        assert!(cancelled > 10, "{sql}: it was only cancelled {cancelled} times");
     }
 }
 

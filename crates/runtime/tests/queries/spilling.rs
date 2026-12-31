@@ -876,6 +876,20 @@ fn uneven_joins() {
     println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}");
 }
 
+/// A few rows with very long texts are sorted by something else, or by these texts. To choose ranges for them on disk, a sample of the rows is copied, which must not have the same texts many times.
+#[test]
+fn few_rows_with_very_long_texts() {
+    let texts: Vec<Option<String>> = (0..6).map(|row| Some(format!("{}{}", row * 5 % 6, "a long text ".repeat(200_000)))).collect();
+    let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
+    let mut engine = Engine::new(Options { query_memory: 100 << 20, spill, ..options() });
+    engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[3, 1, 2, 6, 5, 4])), ("t".into(), MemoryColumn::text(&texts))]));
+    for (sql, expected) in [("SELECT k, t FROM t ORDER BY k", [1, 2, 3, 4, 5, 6]), ("SELECT k, t FROM t ORDER BY t", [3, 4, 5, 6, 2, 1])] {
+        let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let keys: Vec<String> = result.rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect();
+        assert_eq!(keys, expected.map(|key: i64| key.to_string()), "{sql}");
+    }
+}
+
 /// Each order carries the long text of its customer once customers are on disk, so all orders together have three to six times the limit. That has to work every time, and not only if threads happen to
 /// have the right parts at the right moment.
 #[test]

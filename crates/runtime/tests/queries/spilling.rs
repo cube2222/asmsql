@@ -688,6 +688,35 @@ fn uneven_joins() {
     println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}");
 }
 
+/// Each order carries the long text of its customer once customers are on disk, so all orders together have three to six times the limit. That has to work every time, and not only if threads happen to
+/// have the right parts at the right moment.
+#[test]
+fn rows_that_carry_long_texts() {
+    const CUSTOMERS: usize = 40_000;
+    const ORDERS: usize = 200_000;
+    let ints = |values: &mut dyn Iterator<Item = usize>| MemoryColumn::int64(&values.map(|value| value as i64).collect::<Vec<_>>());
+    let text = |customer: usize| format!("customer {customer:05} {}", "with a long comment ".repeat(20));
+    let texts: Vec<Option<String>> = (0..CUSTOMERS).map(|customer| Some(text(customer))).collect();
+    let customers = vec![("k".to_string(), ints(&mut (0..CUSTOMERS))), ("t".into(), MemoryColumn::text(&texts))];
+    let orders = vec![("k".to_string(), ints(&mut (0..ORDERS))), ("c".into(), ints(&mut (0..ORDERS).map(|order| order * 7919 % CUSTOMERS)))];
+    let items = vec![("o".to_string(), ints(&mut (0..3 * ORDERS).map(|item| item * 7919 % ORDERS)))];
+    let engine = |megabytes: usize| {
+        let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
+        let mut engine = Engine::new(Options { query_memory: megabytes << 20, spill, record: true, ..options() });
+        for (name, columns) in [("customers", &customers), ("orders", &orders), ("items", &items)] {
+            engine.add(name, MemoryTable::new(columns.clone()));
+        }
+        engine
+    };
+    let sql = "SELECT count(*), min(t), max(t), sum(o) FROM items JOIN orders ON orders.k = o JOIN customers ON customers.k = c";
+    let expected = [format!("{}|{}|{}|{}", 3 * ORDERS, text(0), text(CUSTOMERS - 1), 3 * (0..ORDERS).sum::<usize>())];
+    for megabytes in [16, 24, 32].repeat(4) {
+        let result = query_in_time(&engine(megabytes), sql, 60).unwrap_or_else(|error| panic!("with {megabytes} MB: {error}"));
+        assert_eq!(sorted(&result), expected, "with {megabytes} MB");
+        assert_eq!(result.record.iter().filter(|note| note.text.contains("rows wait for the rest of")).count(), 2, "both tables are on disk");
+    }
+}
+
 /// All rows as text, in any order.
 fn sorted(result: &runtime::QueryResult) -> Vec<String> {
     let mut rows: Vec<String> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join("|")).collect();

@@ -1,7 +1,8 @@
 //! Rows that are split into parts, of which some are in memory and all others on disk. For sorts, that's ranges of the key, and for joins partitions by its hash.
 
 use super::{Block, Chosen, Rows, Spill, TextsAt};
-use crate::{Options, Result, limit::QueryMemory, schedule::{Cancel, in_parallel}, text::Texts};
+use crate::{Error, Options, Result, limit::QueryMemory, schedule::{Cancel, in_parallel}, text::Texts};
+use compiler::Bytes;
 use std::{mem::{replace, take}, ptr::null_mut, sync::atomic::Ordering::Relaxed};
 
 /// Each thread keeps up to a block of each part that's on disk. All of these together can't have more than this part of the limit, so if that's small, there are fewer parts.
@@ -135,6 +136,34 @@ impl<'r, 'a> PartWriter<'r, 'a> {
             start
         };
         Ok(new.iter().enumerate().map(place).collect())
+    }
+
+    /// How many bytes each part has in memory with its long texts, and how many more there would be with what's on disk.
+    pub fn sizes(&self) -> Vec<[usize; 2]> {
+        let RowsOnDisk { size, texts, .. } = self.on_disk;
+        let of_texts = |rows: &Rows, at: usize| rows.words().iter().skip(at).step_by(size / 8).map(|first| Bytes { first: *first, rest: 0 }).filter(Bytes::has_address).map(|text| text.len()).sum::<usize>();
+        let of_rows = |rows: &Rows| rows.bytes + texts.iter().map(|at| of_texts(rows, *at)).sum::<usize>();
+        self.rows.iter().zip(&self.blocks).map(|(rows, blocks)| [rows.iter().map(of_rows).sum(), blocks.iter().map(Block::len).sum()]).collect()
+    }
+
+    /// Rows that were written don't need their texts anymore. So those in memory get copies of theirs, and all others are gone. If there's no memory for that, these rows are written as well, and
+    /// come back together with their texts.
+    pub fn keep_texts(&mut self, texts: Vec<Texts<'a>>) -> Result<Vec<Texts<'a>>> {
+        if texts.iter().all(|texts| texts.bytes() == 0) {
+            return Ok(texts);
+        }
+        let mut own = Texts::with_chunks(Some(self.on_disk.collected()), self.on_disk.memory);
+        let words = self.on_disk.size / 8;
+        let copied = self.rows.iter_mut().flatten().try_for_each(|rows| {
+            let all = unsafe { std::slice::from_raw_parts_mut(rows.memory.as_mut_ptr().cast(), rows.bytes / 8) };
+            self.on_disk.texts.iter().try_for_each(|at| unsafe { own.keep_all(all, words, *at) })
+        });
+        match copied {
+            Err(Error::QueryMemory(_)) => self.write_all()?,
+            result => result?,
+        }
+        drop(texts);
+        Ok(vec![own])
     }
 
     /// Makes sure that so many more bytes fit into the last chunk of each part.

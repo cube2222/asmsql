@@ -273,8 +273,9 @@ impl<'a> Collecting<'a> {
 pub struct PartitionWriter<'r, 'a> {
     collecting: &'r Collecting<'a>,
     parts: Option<PartWriter<'r, 'a>>,
-    /// How many bytes it had the last time.
+    /// How many bytes it had the last time, and how many of them were texts.
     collected: usize,
+    of_texts: usize,
     hashes: Vec<u64>,
     places: Vec<*mut u64>,
     /// Texts that rows in memory have the addresses of.
@@ -286,7 +287,7 @@ unsafe impl Send for PartitionWriter<'_, '_> {}
 
 impl<'r, 'a> PartitionWriter<'r, 'a> {
     pub fn new(collecting: &'r Collecting<'a>) -> Self {
-        PartitionWriter { collecting, parts: None, collected: 0, hashes: vec![], places: vec![], texts: vec![] }
+        PartitionWriter { collecting, parts: None, collected: 0, of_texts: 0, hashes: vec![], places: vec![], texts: vec![] }
     }
 
     /// Takes all rows of the thread if there's too little memory for them, or if there was before. `texts` are theirs, and are new after that if no row has any of their addresses.
@@ -304,15 +305,21 @@ impl<'r, 'a> PartitionWriter<'r, 'a> {
         {
             parts.write_all()?;
             *texts = Texts::with_chunks(Some(on_disk.collected()), on_disk.memory);
+            self.of_texts = 0;
         }
         Ok(())
+    }
+
+    /// Whether there are many new texts since the last time that it took rows. A chunk of short rows can have texts of several MB.
+    pub fn has_many(&self, texts: &Texts) -> bool {
+        texts.bytes() > self.of_texts + self.collecting.rows.collected()
     }
 
     /// Tells the others how many bytes these rows have, which aren't in partitions so far.
     pub fn count(&mut self, chunks: &[Chunk<'a>], texts: &Texts<'a>) {
         let bytes = chunks.iter().map(|chunk| chunk.rows).sum::<usize>() * self.collecting.layout.size() + texts.bytes();
         self.collecting.collected.fetch_add(bytes.saturating_sub(self.collected), Relaxed);
-        self.collected = bytes;
+        (self.collected, self.of_texts) = (bytes, texts.bytes());
     }
 
     /// Copies rows to their partitions. They still have the same texts.
@@ -445,17 +452,29 @@ impl<'a> Collecting<'a> {
             assert!(rows.without_key.is_empty(), "nothing needs rows without a key");
             writer.take(&mut rows.chunks, &mut rows.texts, true)?;
             writer.texts.push(rows.texts);
-            done.push(writer);
+            let sizes = writer.parts.as_ref().map(PartWriter::sizes);
+            done.push((writer, sizes));
             Ok(())
         })?;
-        let writers: Vec<_> = writers.into_iter().flatten().collect();
+        let (writers, sizes): (Vec<_>, Vec<_>) = writers.into_iter().flatten().unzip();
         let Split { chosen, .. } = &partitions.split;
-        let of_texts = writers.iter().flat_map(|writer| &writer.texts).map(Texts::bytes).sum::<usize>() as f64;
+        let sizes = sizes.into_iter().flatten().fold(vec![[0; 2]; chosen.parts()], |all, sizes| all.into_iter().zip(sizes).map(|(all, size)| [all[0] + size[0], all[1] + size[1]]).collect());
+        // Threads have written some rows of parts that could stay in memory, because they had too many texts. These would be read again right away, so they count as well.
         let of_rows: usize = chosen.in_memory.iter().map(|bytes| bytes.load(Relaxed)).sum();
-        let first = chosen.choose(memory, || 1.0 + of_texts / of_rows.max(1) as f64);
+        let first = chosen.choose(memory, || sizes.iter().map(|size| size[0]).sum::<usize>() as f64 / of_rows.max(1) as f64);
+        let mut left = self.most;
+        let fits = |[in_memory, on_disk]: &&[usize; 2]| left.checked_sub(in_memory + on_disk).inspect(|less| left = *less).is_some();
+        let first = sizes[..first].iter().take_while(fits).count();
+        chosen.choose_from(first);
         let done = in_parallel(threads, writers.into_iter(), cancel, || Ok(vec![]), |done, mut writer| {
-            writer.parts.iter_mut().try_for_each(|parts| parts.write_from(first))?;
-            done.push((writer.parts, writer.texts));
+            let mut texts = std::mem::take(&mut writer.texts);
+            if let Some(parts) = &mut writer.parts {
+                parts.write_from(first)?;
+                if first < chosen.parts() {
+                    texts = parts.keep_texts(texts)?;
+                }
+            }
+            done.push((writer.parts, texts));
             Ok(())
         })?;
         let (parts, texts): (Vec<_>, Vec<_>) = done.into_iter().flatten().unzip();

@@ -6,7 +6,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-- **There will be a type `BLOB` for bytes.** Kuba left that to Claude on 2026-12-30. It's for PostgreSQL's `bytea`, `binary` in Vortex, and bytes with a fixed length in Parquet. Other bytes in Parquet stay text, as Kuba has decided, because many old files don't label their texts. It's stored like a text, so it costs little, but functions for texts don't take it, and it's never shown as broken text.
 - **A few things don't work yet for intervals with several parts,** such as `1 month 2 hours`: `mode`, `sum(DISTINCT ...)`, `array_agg(DISTINCT ...)`, comparing lists of them, and `UNION` without `ALL` in a recursion. They're clear errors.
 - **An `ASOF JOIN` by null has no matches,** instead of being an error.
 - **`GROUP BY` with a `LIMIT` and no order returns the groups with the smallest keys,** and they come sorted. That's up to a limit of 10,000, and if one of the keys is a number, a date or the like. Otherwise, it's any groups, as before.

@@ -108,6 +108,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 - A group of a regular expression that matched nothing is an empty string. Asking for one that the pattern doesn't have is an error.
 - `substring` with a negative start counts from the end, as in DuckDB.
 - `string_agg` also takes numbers. A missing separator is an error.
+- Bytes have a type of their own, `BLOB`: for `bytea` in PostgreSQL, `binary` in Vortex, and bytes with a fixed length in Parquet. It's stored like a text, but only functions that make sense for bytes take it, such as `length` and `hex`.
 - Timestamps with nanoseconds have a type of their own, `TIMESTAMP_NS`, and aren't cut. The same goes for the time of a day, as `TIME_NS`.
 - Whole numbers can be cast to dates.
 - Dates and timestamps can be infinite, as in PostgreSQL and DuckDB, such as `valid_to = 'infinity'`. That also goes for those in Parquet files.

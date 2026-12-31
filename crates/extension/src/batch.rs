@@ -26,7 +26,7 @@ pub struct ColumnBatch {
 /// What a reader has of a column for the rows of a batch. Everything that these point to stays as it is until the next batch.
 #[derive(Clone, Copy, Debug)]
 pub enum Values {
-    /// A value for each row.
+    /// A value for each row that was asked for. Texts are empty in place of nulls.
     Rows(ColumnBatch),
     Texts(Texts),
 }
@@ -69,6 +69,11 @@ pub trait ReadBatch {
     ///
     /// It's called once for each column that isn't [answered](Self::answers), or a second time for all rows if it was `None`.
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>>;
+
+    /// Whether all rows can be read. If not, that's only an error if one of those that can't is left after filtering.
+    fn can_read_all(&mut self) -> bool {
+        true
+    }
 
     /// Where rows are in their file, for all of the batch or for some of them, after what's in there already. No other row of the file has the same place, and later ones have larger places.
     /// That can be the number of the row, or where its line starts, up to 2^40.

@@ -14,12 +14,11 @@
 //! After them, there's one more column with a number for each row that no other one of the table has, see [`first_number`].
 
 use crate::{
-    Error, Result,
-    batch::{Columns, Results, TextKernels},
-    sink::{BATCH, Sink},
+    Result,
+    batch::{Results, TextKernels},
+    sink::BATCH,
 };
 use compiler::{Bounds, Bytes, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Type, UnsupportedColumn, Zone, parse_value, without_query};
-use extension::ListValues;
 use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
 
 const FILE_NAME: &str = "filename";
@@ -245,6 +244,11 @@ impl FileColumns {
         (self.has_name && self.folders.shown.is_none()).then(|| FILE_NAME.into()).into_iter().collect()
     }
 
+    /// How many columns the files have themselves.
+    pub fn count_in_files(&self) -> usize {
+        self.first
+    }
+
     /// Whether it isn't a column of the files.
     pub fn has(&self, column: usize) -> bool {
         column >= self.first
@@ -373,18 +377,6 @@ pub fn is_needed(folders: &Folders, first: usize, file: &str, filters: &[Expr]) 
 /// No row has a value.
 static NONE_VALID: [u8; (BATCH + ROWS_PER_STEP).div_ceil(8) + 8] = [0; (BATCH + ROWS_PER_STEP).div_ceil(8) + 8];
 
-/// Reads files with a sink that also has these columns, starting with this file. So whoever reads them only passes on what's in there, and says [where its rows are](Columns::places), and
-/// when it goes on with [another one](Sink::start_file).
-pub fn with_file<T>(kernels: &TextKernels, columns: &FileColumns, file: usize, sink: &mut dyn Sink, read: impl FnOnce(&mut dyn Sink) -> T) -> T {
-    let is_needed = kernels.columns.iter().any(|column| columns.has(column.number));
-    if is_needed { read(&mut WithFile { of_file: OfFile::new(kernels, columns, file), sink }) } else { read(sink) }
-}
-
-struct WithFile<'a, 's> {
-    of_file: OfFile<'a>,
-    sink: &'s mut dyn Sink,
-}
-
 /// The columns in the rows of a single file.
 pub struct OfFile<'a> {
     kernels: &'a TextKernels<'a>,
@@ -404,12 +396,22 @@ impl<'a> OfFile<'a> {
         OfFile { kernels, columns, file, values: vec![], results: vec![], texts: vec![], numbers: vec![] }
     }
 
+    /// Goes on with another file.
+    pub fn start(&mut self, file: usize) {
+        if file != self.file {
+            self.file = file;
+            self.values.clear();
+            self.results.clear();
+            self.texts.clear();
+        }
+    }
+
     /// Whether it isn't in the file, given its number in the query.
     pub fn has(&self, column: usize) -> bool {
         self.columns.has(self.kernels.columns[column].number)
     }
 
-    /// One of them, given what adds the [places](Columns::places) of the rows.
+    /// One of them, given what adds the [places](extension::ReadBatch::places) of the rows.
     pub fn read(&mut self, column: usize, places: impl FnOnce(&mut Vec<i64>)) -> Result<ColumnBatch> {
         if !self.columns.numbers_rows(self.kernels.columns[column].number) {
             return self.value(column);
@@ -444,78 +446,6 @@ impl<'a> OfFile<'a> {
             };
         }
         Ok(ColumnBatch { values: self.values[column].as_ptr(), valid: if value.is_some() { null() } else { NONE_VALID.as_ptr() } })
-    }
-}
-
-impl Sink for WithFile<'_, '_> {
-    fn start_file(&mut self, file: usize) {
-        if file != self.of_file.file {
-            self.of_file.file = file;
-            self.of_file.values.clear();
-            self.of_file.results.clear();
-            self.of_file.texts.clear();
-        }
-    }
-
-    fn start_morsel(&mut self, number: usize) {
-        self.sink.start_morsel(number);
-    }
-
-    unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        unsafe { self.sink.batch(&mut FileBatch { of_file: &mut self.of_file, columns }, rows) }
-    }
-
-    fn ends_at_errors(&self) -> bool {
-        self.sink.ends_at_errors()
-    }
-
-    fn fail(&mut self, error: Error) -> Result<()> {
-        self.sink.fail(error)
-    }
-
-    fn end_morsel(&mut self) {
-        self.sink.end_morsel();
-    }
-}
-
-/// A batch of a file, together with these columns.
-struct FileBatch<'b, 'a> {
-    of_file: &'b mut OfFile<'a>,
-    columns: &'b mut dyn Columns,
-}
-
-impl Columns for FileBatch<'_, '_> {
-    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        if self.of_file.has(column) { self.of_file.read(column, |places| self.columns.places(None, places)) } else { self.columns.all(column) }
-    }
-
-    fn can_read_all(&mut self) -> bool {
-        self.columns.can_read_all()
-    }
-
-    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
-        if self.of_file.has(column) { self.of_file.read(column, |places| self.columns.places(Some(rows), places)).map(Some) } else { self.columns.some(column, rows, are_last) }
-    }
-
-    fn has_list_values(&self, column: usize) -> bool {
-        !self.of_file.has(column) && self.columns.has_list_values(column)
-    }
-
-    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
-        self.columns.list_values(column, rows)
-    }
-
-    fn beside(&mut self, lists: usize, places: usize) -> Result<Option<ColumnBatch>> {
-        // The places can come from the name of a folder, and nobody below this knows them.
-        if self.of_file.has(lists) || self.of_file.has(places) { Ok(None) } else { self.columns.beside(lists, places) }
-    }
-
-    fn has_items(&self, column: usize) -> bool {
-        !self.of_file.has(column) && self.columns.has_items(column)
-    }
-
-    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
-        self.columns.items(column, places, rows)
     }
 }
 

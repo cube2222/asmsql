@@ -6,7 +6,7 @@ use crate::{
     batch::{Results, TextKernel, TextKernels, WorkBuffers},
     kernels::decode,
     limit::{Buffer, ReadMemory},
-    pick::{ROOM, find_some, pick, pick_at},
+    pick::{ROOM, find_some, pick, pick_at, pick_bits},
 };
 use compiler::{Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK};
 use extension::{Dictionary, TextValues, Texts};
@@ -84,22 +84,27 @@ impl<'a> Outputs<'a> {
         self.all.iter_mut().for_each(|output| output.buffers.values.start_batch());
     }
 
-    /// Whether nothing is calculated from the values, and there's only a single output.
-    pub fn are_only_values(&self) -> bool {
-        matches!(&self.all[..], [Output { function: None, .. }])
-    }
-
-    /// Whether the rest of the batch isn't needed if only some rows are asked for. `are_last` is whether no other column needs it.
-    pub fn need_only_some(&self, are_last: bool) -> bool {
-        are_last || self.all.len() == 1
-    }
-
     /// Something that the query needs of texts without nulls.
     pub fn of_all(&mut self, texts: Texts, number: usize) -> Result<*const u8> {
         Ok(self.output(texts, number, None)?.values)
     }
 
-    /// Something that the query needs, for all rows of these texts, or only for some of them. If it's called again for the same batch, it can only be for fewer rows.
+    /// Something that the query needs of a text in each of so many rows, or only in some of them. In place of nulls, there are empty ones.
+    pub fn in_place(&mut self, ColumnBatch { values, valid }: ColumnBatch, all: usize, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
+        let source = Source { values: TextValues::Texts(values.cast()), needed: rows, count: rows.map_or(all, |rows| rows.len()), memory: self.memory };
+        let values = source.calculate(&mut self.all, number)?;
+        let valid = match rows {
+            Some(rows) if !valid.is_null() => {
+                let some = &mut self.all[number].buffers.valid;
+                unsafe { pick_bits(valid, rows, some) };
+                some.as_ptr()
+            }
+            _ => valid,
+        };
+        Ok(ColumnBatch { values, valid })
+    }
+
+    /// The same for texts without gaps for nulls, for all of their rows or only for some of them. If it's called again for the same batch, it can only be for fewer rows.
     pub fn output(&mut self, Texts { values, count: present, rows: all, valid }: Texts, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
         let has_nulls = !valid.is_null();
         let mut positions = std::mem::take(&mut self.all[number].buffers.positions);

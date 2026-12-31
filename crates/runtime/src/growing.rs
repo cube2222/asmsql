@@ -379,7 +379,8 @@ impl Engine {
             let chunk = chunks.lock().unwrap()[&number].clone();
             match (&chunk.of, &chunk.table.contents, morsel) {
                 (RunningChunk::Lines(scan), _, MorselOf::Lines(morsel, data)) => {
-                    chunk.table.read_calculated(morsel.file, kernels, casts, sink, |sink| scan.run(morsel, data, &mut buffers.lines, memory, sink, stop))?;
+                    let ColumnBuffers { lines, outputs, .. } = buffers;
+                    chunk.table.read(morsel.file, (kernels, casts), None, (outputs, memory), sink, |_, to| scan.run(morsel, data, lines, memory, to, stop))?;
                 }
                 (RunningChunk::Parquet(skipping), Contents::Parquet(table), MorselOf::Parquet(morsel, data)) => {
                     let give = |morsel| {

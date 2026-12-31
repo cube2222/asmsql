@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     Bounds, Error, Result,
-    batch::{Columns, Picked, Results, TextKernels, WorkBuffers, stored_columns},
+    batch::{Picked, Results, TextKernels, WorkBuffers},
     kernels::{compile, converter},
     limit::{Counted, QueryMemory, ReadMemory},
     sink::BATCH,
@@ -19,6 +19,7 @@ use compiler::{
     json_values::{InLine, find_kernel, find_unusual},
     parse_value,
 };
+use extension::{ReadBatch, Values};
 use std::{ptr::null, sync::OnceLock};
 
 /// Like [`TextFn`](compiler::TextFn), but for JSON in lines.
@@ -33,9 +34,6 @@ pub struct ScanPlan<'a> {
     /// The numbers of the table's columns that it needs.
     pub columns: Vec<usize>,
     fields: Vec<Field>,
-    /// Where each column of the query is: its field, and which of the outputs it is. The others are about the name of the file, or nothing asks for them, because they
-    /// are calculated from others.
-    outputs: Vec<Option<(usize, usize)>>,
     pub finders: Finders,
 }
 
@@ -76,7 +74,8 @@ struct Field {
 impl<'a> ScanPlan<'a> {
     pub fn new(table: &LineTable, scan: &compiler::Scan, kernels: &'a TextKernels<'a>) -> Self {
         let filtered = scan.read_by_filters();
-        let field = |(column, outputs): (usize, Vec<usize>)| {
+        let field = |(column, outputs): &(usize, Vec<usize>)| {
+            let (column, outputs) = (*column, outputs.clone());
             let ty = table.facts.columns[column].ty;
             // The others are functions of these.
             let mut first = outputs.iter().map(|output| &kernels.columns[*output]).filter(|column| column.of.is_none());
@@ -84,11 +83,9 @@ impl<'a> ScanPlan<'a> {
             let paths = has_paths.then(|| outputs.iter().map(|_| OnceLock::new()).collect());
             Field { column, ty, is_first: outputs.iter().any(|output| filtered.contains(output)), paths, outputs }
         };
-        let fields: Vec<Field> = stored_columns(kernels.columns).into_iter().filter(|(column, _)| *column < table.names.len()).map(field).collect();
-        let place = |column: usize| fields.iter().enumerate().find_map(|(i, field)| Some((i, field.outputs.iter().position(|output| *output == column)?)));
-        let outputs = (0..kernels.columns.len()).map(place).collect();
+        let fields: Vec<Field> = kernels.in_files(table.names.len()).columns.iter().map(field).collect();
         let finders = Finders::new(&fields, &*table.format);
-        ScanPlan { kernels, columns: fields.iter().map(|field| field.column).collect(), fields, outputs, finders }
+        ScanPlan { kernels, columns: fields.iter().map(|field| field.column).collect(), fields, finders }
     }
 
     /// For a file that has its own format.
@@ -156,37 +153,34 @@ const MANY_LEFT: usize = 80;
 /// Batches with fewer rows than this don't say much about the next ones.
 const SMALL: usize = 64;
 
-/// What the outputs of a field are calculated from.
+/// Some JSON that nobody has looked at yet, for so many rows.
 #[derive(Clone, Copy)]
-enum Source<'q, 'a> {
-    Texts(*const Bytes),
-    /// The text of the field hasn't been looked at yet.
-    InLines { from: *const InLine, paths: &'a [OnceLock<Kernel>], lines: Lines<'a>, origin: Origin<'q, 'a> },
+struct Source<'q, 'a> {
+    from: *const InLine,
+    count: usize,
+    paths: &'a [OnceLock<Kernel>],
+    lines: Lines<'a>,
+    origin: Origin<'q, 'a>,
 }
 
-/// Calculates an output of a field: a function of its strings, or of what another function makes of them. `columns` has the
-/// column of the query for each output.
-fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuffers], number: usize, source: Source, count: usize) -> Result<*const u8> {
+/// Calculates an output of a field with [`Field::paths`]: what's at a path, or a function of what another output has. `columns` has the column of the query for each output.
+fn calculate(kernels: &TextKernels, columns: &[usize], outputs: &mut [OutputBuffers], number: usize, source: Source) -> Result<*const u8> {
+    let Source { from, count, paths, lines, origin } = source;
     // Several functions can need the same one first.
     if let Some(results) = outputs[number].results.get(count) {
         return Ok(results);
     }
     let PipelineColumn { function, of, ty, .. } = &kernels.columns[columns[number]];
-    let texts = match (of, source) {
-        (Some(of), _) => {
-            let of = columns.iter().position(|column| column == of).expect("it's about the same field");
-            calculate(kernels, columns, outputs, of, source, count)?.cast()
-        }
-        (None, Source::Texts(texts)) => texts,
-        (None, Source::InLines { from, paths, lines, origin }) => {
-            let function = function.as_ref().expect("only functions are needed");
-            let (results, work) = outputs[number].results.add(count, *ty);
-            let texts = unsafe { std::slice::from_raw_parts(from, count) };
-            let found = unsafe { find_in_lines(function, &paths[number], texts, results, work, lines, kernels.memory) };
-            return found.map(|()| results.cast_const()).map_err(|broken| origin.broken(broken));
-        }
+    let Some(of) = of else {
+        let function = function.as_ref().expect("only functions are needed");
+        let (results, work) = outputs[number].results.add(count, *ty);
+        let texts = unsafe { std::slice::from_raw_parts(from, count) };
+        let found = unsafe { find_in_lines(function, &paths[number], texts, results, work, lines, kernels.memory) };
+        return found.map(|()| results.cast_const()).map_err(|broken| origin.broken(broken));
     };
-    let Some(function) = kernels.get(columns[number]) else { return Ok(texts.cast()) };
+    let of = columns.iter().position(|column| column == of).expect("it's about the same field");
+    let texts = calculate(kernels, columns, outputs, of, source)?.cast();
+    let function = kernels.get(columns[number]).expect("it's a function of the other one");
     let (results, work) = outputs[number].results.add(count, *ty);
     unsafe { function.run(texts, count, results, work)? };
     Ok(results)
@@ -357,35 +351,34 @@ impl<'q, 'a, 'b> Batch<'q, 'a, 'b> {
         self.at = self.begin;
     }
 
-    fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
-        let (number, output) = self.scan.plan.outputs[column].expect("it's a column of the file");
+    /// Finds a field if it wasn't yet, and converts it, or only locates it. If nothing needs the other rows, it's only in some of them.
+    fn load(&mut self, number: usize, only: Option<&[u32]>) -> Result<(ColumnBatch, Converted)> {
         let field = &self.scan.plan.fields[number];
         if self.buffers.fields[number].converted.is_none() {
-            let only = rows.filter(|_| are_last || field.outputs.len() == 1);
             if !field.is_first {
-                self.left = self.left.max(rows.map_or(self.rows, |rows| rows.len()));
+                self.left = self.left.max(only.map_or(self.rows, |rows| rows.len()));
                 self.find_others(only)?;
             }
             if field.paths.is_some() { self.locate(number, only) } else { self.convert(number, only, None)? }
         }
+        let FieldBuffers { values, valid, converted, .. } = &self.buffers.fields[number];
+        let converted = converted.expect("it was converted before");
+        Ok((ColumnBatch { values: values.as_ptr(), valid: if converted.has_nulls { valid.as_ptr() } else { null() } }, converted))
+    }
 
-        let FieldBuffers { values, valid, outputs, converted, .. } = &mut self.buffers.fields[number];
-        let Converted { has_all, has_nulls, rows: count } = converted.expect("it was converted before");
-        let values = ColumnBatch { values: values.as_ptr(), valid: if has_nulls { valid.as_ptr() } else { null() } };
-        if !field.ty.is_text() {
-            return Ok(values);
-        }
+    /// What's at some paths in a field, see [`Field::paths`].
+    fn find(&mut self, number: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
+        let field = &self.scan.plan.fields[number];
+        let (places, Converted { has_all, rows: count, .. }) = self.load(number, rows.filter(|_| are_last || field.outputs.len() == 1))?;
+        let outputs = &mut self.buffers.fields[number].outputs;
         outputs.resize_with(field.outputs.len(), Default::default);
-        let (texts, count) = match rows {
-            Some(rows) if has_all => (outputs[output].picked.pick(values, ColumnType::Text, rows), rows.len()),
-            _ => (values, count),
+        let (places, count) = match rows {
+            Some(rows) if has_all => (outputs[output].picked.pick(places, ColumnType::Text, rows), rows.len()),
+            _ => (places, count),
         };
-        let source = match &field.paths {
-            Some(paths) => Source::InLines { from: texts.values.cast(), paths, lines: self.lines, origin: self.origin },
-            None => Source::Texts(texts.values.cast()),
-        };
-        let results = calculate(self.scan.plan.kernels, &field.outputs, outputs, output, source, count)?;
-        Ok(ColumnBatch { values: results, ..texts })
+        let paths = field.paths.as_ref().expect("it has some");
+        let source = Source { from: places.values.cast(), count, paths, lines: self.lines, origin: self.origin };
+        Ok(ColumnBatch { values: calculate(self.scan.plan.kernels, &field.outputs, outputs, output, source)?, ..places })
     }
 
     /// Finds the fields that no filter needs, if they weren't found in these rows yet.
@@ -549,13 +542,17 @@ impl Origin<'_, '_> {
     }
 }
 
-impl Columns for Batch<'_, '_, '_> {
-    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        self.read(column, None, false)
+impl ReadBatch for Batch<'_, '_, '_> {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<Values>> {
+        Ok(Some(Values::Rows(self.load(column, rows)?.0)))
     }
 
-    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
-        self.read(column, Some(rows), are_last).map(Some)
+    fn answers(&self, column: usize) -> bool {
+        self.scan.plan.fields[column].paths.is_some()
+    }
+
+    fn answer(&mut self, column: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> extension::Result<ColumnBatch> {
+        Ok(self.find(column, output, rows, are_last)?)
     }
 
     fn can_read_all(&mut self) -> bool {
@@ -611,7 +608,10 @@ mod tests {
             let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, before: 0, marks: &marks }, 0, &mut buffers, unlimited());
             let mut row = 0;
             while let Some(rows) = batch.next().unwrap() {
-                let [numbers, texts] = [0, 1].map(|column| batch.all(column).unwrap());
+                let [numbers, texts] = [0, 1].map(|column| {
+                    let Some(Values::Rows(values)) = batch.read(column, None).unwrap() else { panic!("there's a value in each row") };
+                    values
+                });
                 for i in 0..rows {
                     let is_valid = |column: ColumnBatch| column.valid.is_null() || unsafe { *column.valid.add(i / 8) } >> (i % 8) & 1 == 1;
                     let (number, text) = unsafe { (*numbers.values.cast::<i64>().add(i), *texts.values.cast::<Bytes>().add(i)) };

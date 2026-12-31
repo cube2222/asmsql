@@ -870,7 +870,8 @@ impl Engine {
             }
             (Table::Files(files), Morsel::Lines(morsel, data)) => {
                 let lines = lines.get().expect("the scan has started");
-                files.read_calculated(morsel.file, kernels, casts, sink, |sink| lines.run(morsel, data, &mut buffers.lines, memory, sink, stop))
+                let ColumnBuffers { lines: buffers, outputs, .. } = buffers;
+                files.read(morsel.file, (kernels, casts), None, (outputs, memory), sink, |_, to| lines.run(morsel, data, buffers, memory, to, stop))
             }
             _ => unreachable!("morsels belong to their table"),
         };

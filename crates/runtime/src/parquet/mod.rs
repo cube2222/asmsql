@@ -844,9 +844,9 @@ impl ParquetTable {
     }
 
     /// What some columns need, if the columns of a scan decided about what was fetched. Usually, they are the same.
-    fn wanted(&self, columns: &TextKernels, of_scan: &TextKernels, file: usize) -> Wanted {
-        let leaves = self.leaves(&self.stored_columns(of_scan.columns), file).0;
-        let columns = self.stored_columns(columns.columns);
+    fn wanted<'k>(&self, columns: &'k TextKernels, of_scan: &TextKernels, file: usize) -> Wanted<'k> {
+        let leaves = self.leaves(&of_scan.in_files(self.columns.len()).columns, file).0;
+        let columns = &columns.in_files(self.columns.len()).columns[..];
         let place = |(number, _): &(usize, Vec<usize>)| {
             let leaf = self.columns[*number].files[file].leaf_among(&leaves).expect("columns that aren't there are constants");
             leaves.iter().position(|other| *other == leaf).expect("it was fetched")
@@ -1168,9 +1168,9 @@ pub(crate) struct Reading<'a> {
 }
 
 /// What a morsel needs from its file.
-struct Wanted {
+struct Wanted<'k> {
     /// The numbers of the columns, and where they go, see [`stored_columns`].
-    columns: Vec<(usize, Vec<usize>)>,
+    columns: &'k [(usize, Vec<usize>)],
     /// Those of the file that were fetched, and which of them each one needs.
     leaves: Vec<usize>,
     places: Vec<usize>,

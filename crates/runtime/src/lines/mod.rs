@@ -34,9 +34,9 @@ use crate::{
     decompress::{self, Decompressor},
     file_table::Contents,
     formats::{NewTable, TableFormat, TableOpener},
+    from_file::FromFile,
     limit::{Counted, ReadMemory},
     schedule::{BufferPool, Fetch, Fetched, Stop},
-    sink::Sink,
     storage::Storage,
 };
 use extension::{BoxFuture, Detailed, FileFormat, GivenOption, Names, Opener, OpenFile, WrongOption};
@@ -823,7 +823,7 @@ impl<'a> Scan<'a> {
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
-    pub fn run(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
+    pub fn run(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<()> {
         let FileScan { split, first, .. } = &self.files[file];
         if !stop.needs(first + 2 * piece) {
             // Neither are those after it.
@@ -846,9 +846,9 @@ impl<'a> Scan<'a> {
                 break;
             }
             // It can be from another one than the morsel.
-            sink.start_file(piece.file);
-            if let More::Nothing = piece.more { self.run_piece(&mut piece, before, buffers, memory, sink, stop)? } else {
-                let others = self.run_chunks(&mut piece, before, buffers, memory, sink, stop)?;
+            to.start_file(piece.file);
+            if let More::Nothing = piece.more { self.run_piece(&mut piece, before, buffers, memory, to, stop)? } else {
+                let others = self.run_chunks(&mut piece, before, buffers, memory, to, stop)?;
                 self.ready.lock().unwrap().extend(others.into_iter().rev());
             }
             self.spare.lock().unwrap().push(piece.marks);
@@ -883,7 +883,7 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn run_piece(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
+    fn run_piece(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<()> {
         let FileScan { split, first, .. } = &self.files[piece.file];
         let number = first + 2 * piece.number;
         // Later lines need it even less.
@@ -895,17 +895,17 @@ impl<'a> Scan<'a> {
         }
         let lines = self.table.format.lines(&piece.data.ranges[0], before.unwrap_or_default().state, &mut piece.marks);
         for joined in split.join(piece, &lines)? {
-            self.run_joined(piece.file, &joined, buffers, memory, sink, stop)?;
+            self.run_joined(piece.file, &joined, buffers, memory, to, stop)?;
         }
         if lines.is_none() {
             // Everyone has to know that no line ends here.
-            sink.start_morsel(number);
-            sink.end_morsel();
+            to.start_morsel(number);
+            to.end_morsel();
         }
         let range = lines.unwrap_or(0..0);
         let from = if self.table.format.marks_all() { 0 } else { range.start };
         let lines = Lines { bytes: &piece[from..range.end], start: range.start - from, before: from, marks: &piece.marks };
-        self.run_lines(number + 1, piece.file, Ok(lines), piece.start, buffers, memory, sink, stop)
+        self.run_lines(number + 1, piece.file, Ok(lines), piece.start, buffers, memory, to, stop)
     }
 
     /// The same if the bytes of the piece come in several chunks. Returns pieces that had to wait for this one.
@@ -915,7 +915,7 @@ impl<'a> Scan<'a> {
     /// ...⏎line⏎line⏎li       ne⏎line⏎line⏎lin       e⏎line⏎li...
     /// └─┘└─────────────────────────────────────────────────┘└──┘   the lines in the middle are one morsel, like those of any other piece
     /// ```
-    fn run_chunks(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<Vec<(Piece, Option<Before>)>> {
+    fn run_chunks(&self, piece: &mut Piece, before: Option<Before>, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<Vec<(Piece, Option<Before>)>> {
         let (file, format) = (piece.file, &*self.table.format);
         let FileScan { split, first, .. } = &self.files[file];
         let number = first + 2 * piece.number;
@@ -933,31 +933,31 @@ impl<'a> Scan<'a> {
             let bytes = &piece.data.ranges[0];
             let lines = format.lines(bytes, state.unwrap_or_default().state, &mut piece.marks);
             let has_end = lines.is_some();
-            let Range { start: from, end: to } = lines.unwrap_or(bytes.len()..bytes.len());
+            let Range { start: from, end } = lines.unwrap_or(bytes.len()..bytes.len());
             open.add(&bytes[..from])?;
             // Whoever found out what comes before it has already seen the first chunk.
             if state.is_some() && !has_line && !is_first {
                 split.go_on_with_first_line(&bytes[..from], has_end, |line| self.see_first_line(file, line))?;
             }
             if has_end {
-                let line = std::mem::replace(&mut open, split.part(start + piece.marks.place(to)));
-                open.add(&bytes[to..])?;
+                let line = std::mem::replace(&mut open, split.part(start + piece.marks.place(end)));
+                open.add(&bytes[end..])?;
                 let mut is_fine = true;
                 if has_line {
                     let line = split.line_of(line, piece.number)?;
-                    is_fine = self.run_row(file, number + 1, &line, buffers, memory, sink, stop)?;
+                    is_fine = self.run_row(file, number + 1, &line, buffers, memory, to, stop)?;
                 } else {
                     if let Some(joined) = split.end_line(piece.number, line)? {
-                        self.run_joined(file, &joined, buffers, memory, sink, stop)?;
+                        self.run_joined(file, &joined, buffers, memory, to, stop)?;
                     }
-                    sink.start_morsel(number + 1);
+                    to.start_morsel(number + 1);
                     has_line = true;
                 }
                 let before = if format.marks_all() { 0 } else { from };
-                let lines = Lines { bytes: &bytes[before..to], start: from - before, before, marks: &piece.marks };
-                if !is_fine || !self.run_batches(number + 1, file, Ok(lines), start, buffers, memory, sink, stop)? {
+                let lines = Lines { bytes: &bytes[before..end], start: from - before, before, marks: &piece.marks };
+                if !is_fine || !self.run_batches(number + 1, file, Ok(lines), start, buffers, memory, to, stop)? {
                     // Nobody needs what comes after a line that fails.
-                    sink.end_morsel();
+                    to.end_morsel();
                     split.abandon();
                     return Ok(vec![]);
                 }
@@ -972,33 +972,33 @@ impl<'a> Scan<'a> {
             memory.add(piece.marks.size().saturating_sub(before));
         }
         let joined = if has_line {
-            sink.end_morsel();
+            to.end_morsel();
             split.start_line(piece.number, open)?
         } else {
             for number in [number, number + 1] {
-                sink.start_morsel(number);
-                sink.end_morsel();
+                to.start_morsel(number);
+                to.end_morsel();
             }
             split.middle_of_line(piece.number, open)?
         };
         let others = state.map_or(Ok(vec![]), |before| split.close(before, format, |line| self.see_first_line(file, line)))?;
         if let Some(joined) = joined {
-            self.run_joined(file, &joined, buffers, memory, sink, stop)?;
+            self.run_joined(file, &joined, buffers, memory, to, stop)?;
         }
         Ok(others)
     }
 
     /// Processes a joined line, without the part that isn't a row.
-    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
+    fn run_joined(&self, file: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<()> {
         let number = self.files[file].first + 2 * joined.ends_in;
-        sink.start_morsel(number);
-        self.run_row(file, number, joined, buffers, memory, sink, stop)?;
-        sink.end_morsel();
+        to.start_morsel(number);
+        self.run_row(file, number, joined, buffers, memory, to, stop)?;
+        to.end_morsel();
         Ok(())
     }
 
     /// The same within a morsel. Returns whether there was no error.
-    fn run_row(&self, file: usize, number: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<bool> {
+    fn run_row(&self, file: usize, number: usize, joined: &Joined, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<bool> {
         let format = &*self.table.format;
         let mut marks = self.spare_marks();
         let mut start = joined.start;
@@ -1027,22 +1027,22 @@ impl<'a> Scan<'a> {
             Ok(bytes)
         };
         let row = find_row().map(|bytes| Lines { bytes, start: 0, before: 0, marks: &marks });
-        let is_fine = self.run_batches(number, file, row, start, buffers, memory, sink, stop)?;
+        let is_fine = self.run_batches(number, file, row, start, buffers, memory, to, stop)?;
         self.spare.lock().unwrap().push(marks);
         Ok(is_fine)
     }
 
     /// Passes the rows in some lines to the sink, or the reason why there are none. `number` is the one of their morsel, and
     /// `start` the place of their piece in the file.
-    fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<()> {
-        sink.start_morsel(number);
-        self.run_batches(number, file, lines, start, buffers, memory, sink, stop)?;
-        sink.end_morsel();
+    fn run_lines(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<()> {
+        to.start_morsel(number);
+        self.run_batches(number, file, lines, start, buffers, memory, to, stop)?;
+        to.end_morsel();
         Ok(())
     }
 
     /// The same within a morsel. Returns whether there was no error.
-    fn run_batches(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, sink: &mut dyn Sink, stop: &Stop) -> Result<bool> {
+    fn run_batches(&self, number: usize, file: usize, lines: Result<Lines>, start: u64, buffers: &mut Buffers, memory: &ReadMemory, to: &mut FromFile, stop: &Stop) -> Result<bool> {
         let result = lines.and_then(|lines| {
             let mut batch = Batch::new(self, file, self.finders(file)?, lines, start, buffers, memory);
             while !stop.is_stopped()
@@ -1053,8 +1053,8 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 self.count_rows(rows);
-                match unsafe { sink.batch(&mut batch, rows) } {
-                    Err(Error::Detailed(_)) if rows > 1 && sink.ends_at_errors() => batch.repeat_carefully(),
+                match unsafe { to.batch(&mut batch, 0..rows) } {
+                    Err(Error::Detailed(_)) if rows > 1 && to.ends_at_errors() => batch.repeat_carefully(),
                     result => result?,
                 }
             }
@@ -1062,7 +1062,7 @@ impl<'a> Scan<'a> {
         });
         match result {
             Err(error @ Error::Detailed(_)) => {
-                if let Err(error) = sink.fail(error) {
+                if let Err(error) = to.fail(error) {
                     self.failure.note(number, error, stop);
                 }
                 Ok(false)

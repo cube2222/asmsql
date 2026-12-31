@@ -9,6 +9,7 @@ use crate::{
     joins::{Lookup, LookupBuffers},
     kernels::{compile, decode},
     limit::QueryMemory,
+    pick::pick_bits,
     order::{Order, Shared},
     patterns::{PatternBuffers, Patterns},
     sink::{BATCH, BatchKernel, NO_STATE},
@@ -45,12 +46,6 @@ pub trait Columns {
     /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
     /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
-
-    /// Where rows are in their file, for all of the batch or for some of them, after what's in there already. No other row of the file has the same place, and later ones have larger places.
-    /// That can be the number of the row, or where its line starts, up to 2^40. Only readers of files need it.
-    fn places(&mut self, _rows: Option<&[u32]>, _places: &mut Vec<i64>) {
-        unreachable!("only files have places")
-    }
 
     /// Whether the values of the lists in a column can be read without making the lists.
     fn has_list_values(&self, _column: usize) -> bool {
@@ -107,6 +102,15 @@ pub struct TextKernels<'a> {
     others: Vec<OnceLock<Kernel>>,
     /// For columns with lists of which only one text matters: whether a text is that one.
     of_values: Vec<OnceLock<ValueKernel>>,
+    in_files: OnceLock<InFiles>,
+}
+
+/// See [`TextKernels::in_files`].
+pub struct InFiles {
+    /// See [`stored_columns`].
+    pub columns: Vec<(usize, Vec<usize>)>,
+    /// Which of these each column of the query is made of, and which of its outputs it is. The others aren't in the files, or are calculated from others.
+    pub places: Vec<Option<(usize, usize)>>,
 }
 
 struct ValueKernel {
@@ -118,7 +122,24 @@ struct ValueKernel {
 impl<'a> TextKernels<'a> {
     pub fn new(columns: &'a [PipelineColumn], memory: &'a QueryMemory) -> Self {
         let kernels = || columns.iter().map(|_| OnceLock::new()).collect();
-        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect() }
+        TextKernels { columns, memory, kernels: kernels(), others: kernels(), of_values: columns.iter().map(|_| OnceLock::new()).collect(), in_files: OnceLock::new() }
+    }
+
+    /// What a scan needs of its files, given how many columns these have. That's the same for all of them, and only found out once, because there can be thousands of small ones.
+    pub fn in_files(&self, count: usize) -> &InFiles {
+        self.in_files.get_or_init(|| {
+            let columns: Vec<_> = stored_columns(self.columns).into_iter().filter(|(number, _)| *number < count).collect();
+            let mut places = vec![None; self.columns.len()];
+            for (number, (_, outputs)) in columns.iter().enumerate() {
+                outputs.iter().enumerate().for_each(|(output, column)| places[*column] = Some((number, output)));
+            }
+            InFiles { columns, places }
+        })
+    }
+
+    /// Whether this column is needed as it is in the file, and nothing else is calculated from the same one.
+    pub fn is_plain(&self, InFiles { columns, .. }: &InFiles, number: usize) -> bool {
+        matches!(columns[number].1[..], [column] if self.columns[column].function.is_none())
     }
 
     /// Whether a value of a list in this column is the same as a text. It has to be the same one every time.
@@ -589,12 +610,7 @@ impl Picked {
         if from.valid.is_null() {
             return ColumnBatch { values: self.values.as_ptr(), valid: null() };
         }
-        self.valid.clear();
-        for positions in positions.chunks(64) {
-            let bit = |at: &u32| unsafe { *from.valid.add(*at as usize / 8) } as u64 >> (at % 8) & 1;
-            let word = positions.iter().enumerate().fold(0, |word, (i, at)| word | bit(at) << i);
-            self.valid.extend(word.to_le_bytes());
-        }
+        unsafe { pick_bits(from.valid, positions, &mut self.valid) };
         ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
     }
 

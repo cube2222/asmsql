@@ -217,12 +217,17 @@ Each commit can be merged on its own. After those that touch what runs for each 
    2. `filename`, folders and the numbers of rows come from the engine, and not from each format. Skipping by them is in the same place by then.
    3. [Dictionaries](#dictionaries), before anything moves, because **that's the largest risk for speed.** Each step is measured and merged on its own:
       - Split `parquet/text.rs` into reading and calculating (`outputs.rs`), still within Parquet. That made no difference: between -1.3% and +0.4% of the CPU time for queries with functions of texts, and -0.1% to +0.5% for the four benchmarks.
-      - Add codes and texts to the interface, next to plain values, and let Parquet pass them on. The engine calculates the functions (`from_file.rs`, `outputs.rs`). That made no difference either: between -2.3% and -0.5% for queries with functions of texts, and -1.2% to +0.4% for the four benchmarks. Only Parquet uses it so far.
-      - Move the functions of all other tables to the same place.
-      - Folders such as `year=2024` become a single value.
+      - Add codes and texts to the interface, next to plain values, and let Parquet pass them on. The engine calculates the functions (`from_file.rs`, `outputs.rs`). That made no difference either: between -2.3% and -0.5% for queries with functions of texts, and -1.2% to +0.4% for the four benchmarks. CSV and JSON came next, with the same interface.
+      - The functions of all other tables were in one place already (`TextKernels::calculate`): stored tables, unions, `unnest` and so on. None of them has a dictionary, so nothing moves.
+      - Folders such as `year=2024` are calculated once for each file already (`OfFile` in `file_columns.rs`). A single value as a third kind of column only comes with a format that has some, such as Vortex.
       - After the first two: the four benchmarks, and all queries with `LIKE` on their own. **If anything loses more than 1%, it stops there,** and the calculating half stays a helper that a format calls itself.
       - Tests: random files with and without dictionaries, with nulls, mixed pages and few rows left, compared with the same data as plain values.
-   4. `Table` and `Reader`, then the crates `kernels`, `parquet` and `lines`.
+   4. `Table` and `Reader`, then the crates `kernels`, `parquet` and `lines`. What both formats still take from `compiler` and `runtime` says in which order:
+      - **JSON that nobody has read yet as another kind of values:** where it is in the file. Then the engine looks for the paths there, and CSV and JSON don't calculate any functions anymore.
+      - **What a query wants,** as a type of its own: columns, conditions, limits, and questions about lists such as `a[1]`. Today, formats look at `Scan` and `TextFunction` for that.
+      - **Fetching:** `Fetch`, `Fetched`, budgets, and when to stop. Then `Table` and `Reader`, so that `scan_one` in `lib.rs` has one way for all formats.
+      - **The first of many files** with the same parts (`growing.rs`).
+      - **The generators of kernels** go into the crates. `kernels` has what both sides need, such as Snappy, zstd, gzip, and reading numbers and dates.
 4. **Many files** for all formats in the same way.
 5. **Writing files** with `COPY`.
 6. **A tiny format as a test and an example,** with a kernel of its own, as if it came from somebody else. It's also the documentation of how to write one.

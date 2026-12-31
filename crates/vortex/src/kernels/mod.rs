@@ -61,6 +61,11 @@ impl Step {
         }
     }
 
+    /// Whether it takes codes. This is always the first step.
+    pub fn looks_up(self) -> bool {
+        matches!(self, Step::LookUp { .. } | Step::LookUpBytes { .. })
+    }
+
     /// How many bits its results have.
     pub fn result(self, word: usize) -> usize {
         match self {

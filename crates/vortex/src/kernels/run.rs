@@ -101,8 +101,12 @@ impl Table {
 impl Kernel {
     /// For the arguments, there's a 0 where the dictionary belongs, if the chain has one.
     pub fn new(chain: Chain, mut arguments: Vec<u64>, dictionary: Option<Dictionary>) -> Self {
-        if let (Source::Packed { width, .. }, Some(Step::LookUp { .. }), Some(Dictionary { table, first })) = (chain.source, chain.steps.first(), &dictionary) {
-            assert!(first + (1 << width) <= table.len(), "all codes that the bits allow need an entry");
+        if let Source::Packed { width, .. } = chain.source {
+            // Nobody compares packed codes with the size of their dictionary, because the bits say how large they can be. After another step, that wouldn't be known.
+            assert!(!chain.steps.iter().skip(1).any(|step| step.looks_up()), "nothing can change codes before they are looked up");
+            if let (Some(Step::LookUp { .. }), Some(Dictionary { table, first })) = (chain.steps.first(), &dictionary) {
+                assert!(first + (1 << width) <= table.len(), "all codes that the bits allow need an entry");
+            }
         }
         let (first, second) = chain.split();
         let later = arguments.split_off(first.steps.iter().map(|step| step.arguments()).sum());
@@ -152,7 +156,7 @@ impl Stage {
     fn new(chain: Chain, mut arguments: Vec<u64>, dictionary: Option<Dictionary>) -> Self {
         assert_eq!(chain.steps.iter().map(|step| step.arguments()).sum::<usize>(), arguments.len(), "each step has its arguments");
         for (number, step) in chain.steps.iter().enumerate() {
-            if let Step::LookUp { .. } | Step::LookUpBytes { .. } = step {
+            if step.looks_up() {
                 assert!(number == 0, "nothing can change codes before they are looked up");
                 let Some(Dictionary { table, first }) = &dictionary else { panic!("a chain with codes needs a dictionary") };
                 arguments[0] = match (&**table, *step) {
@@ -257,6 +261,21 @@ pub const MORE: usize = 128;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Adding a number belongs to unpacking, and what comes after it is a kernel of its own, where the codes would come first. So this has to be noticed before the chain is split.
+    #[test]
+    fn packed_codes_cannot_be_changed_before_looking_up() {
+        let table = || Some(Dictionary { table: Arc::new(Table::Int64(vec![0; 16])), first: 0 });
+        let bytes = || Some(Dictionary { table: Arc::new(Table::Bytes { entries: 16, planes: vec![0; 16] }), first: 0 });
+        let new = |steps: Vec<Step>, arguments: Vec<u64>, dictionary: Option<Dictionary>| std::panic::catch_unwind(|| Kernel::new(Chain { source: Source::Packed { word: 8, width: 4 }, steps }, arguments, dictionary)).is_ok();
+        assert!(new(vec![Step::LookUp { to: 64 }], vec![0], table()));
+        assert!(!new(vec![Step::Add, Step::LookUp { to: 64 }], vec![5, 0], table()));
+        assert!(!new(vec![Step::Widen { to: 16, signed: false }, Step::LookUp { to: 64 }], vec![0], table()));
+        assert!(!new(vec![Step::Add, Step::LookUpBytes { entries: 16, bytes: 1 }], vec![5, 0], bytes()));
+        // The bits allow 32 codes, and there are only 16 entries.
+        let too_many = Chain { source: Source::Packed { word: 8, width: 5 }, steps: vec![Step::LookUp { to: 64 }] };
+        assert!(std::panic::catch_unwind(|| Kernel::new(too_many, vec![0], table())).is_err());
+    }
 
     /// Nobody knows in which order these are in a broken file.
     #[test]

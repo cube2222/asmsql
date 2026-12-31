@@ -17,6 +17,8 @@ pub struct QueryMemory {
     for_writing: AtomicUsize,
     /// What somebody has left for as long as the query needs it.
     left: Mutex<Vec<Vec<u8>>>,
+    /// The name of a large joined table that can't go to disk, although there is one. For the error if there's too little memory.
+    must_fit: Mutex<Option<String>>,
 }
 
 /// How often a thread that waits looks if the query was cancelled.
@@ -41,11 +43,20 @@ struct AllLater {
 
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default() }
+        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default(), must_fit: Mutex::default() }
     }
 
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// See [`Error::JoinMemory`](crate::Error::JoinMemory).
+    pub fn must_fit(&self) -> Option<String> {
+        self.must_fit.lock().unwrap().clone()
+    }
+
+    pub fn set_must_fit(&self, table: Option<String>) {
+        *self.must_fit.lock().unwrap() = table;
     }
 
     /// How much is in use.

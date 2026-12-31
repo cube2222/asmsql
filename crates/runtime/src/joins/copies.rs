@@ -24,7 +24,7 @@ use crate::{
 use compiler::{CopiedLink, LastStage, RunningStage};
 use std::{
     slice::from_raw_parts,
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
     time::Instant,
 };
 
@@ -35,12 +35,12 @@ pub struct Copies<'a> {
     branches: Vec<Branch<'a>>,
     sources: Sources<'a>,
     /// Which rows of the first table have a match, if the others have to be added.
-    pub marks: Option<Marks<'a>>,
+    pub marks: Option<Arc<Marks<'a>>>,
     /// If each key of the only table that's looked up is needed just once, those that were there already.
     seen: Option<Marks<'a>>,
     /// How many rows there were so far, if there mustn't be more than some number.
     most_rows: Option<usize>,
-    count: AtomicUsize,
+    count: Arc<AtomicUsize>,
     /// The number of the largest morsel so far.
     last_morsel: AtomicUsize,
     /// If it stops once it's clear that there will be far too many pairs.
@@ -158,9 +158,24 @@ impl<'a> Copies<'a> {
         };
         let branches = tables.iter().zip(firsts).enumerate().map(branch).collect::<Result<Vec<Branch>>>()?;
         let sources = Sources::new(sources, functions, scan.columns.len(), &tables, stored, memory)?;
-        let marks = rest_of.map(|_| Marks::new(branches[0].table, branches[0].check.as_ref(), memory)).transpose()?;
         let seen = branches.first().filter(|_| *once).map(|branch| Marks::new(branch.table, None, memory)).transpose()?;
-        Ok(Copies { branches, sources, marks, seen, most_rows: *most_rows, count: AtomicUsize::new(0), last_morsel: AtomicUsize::new(0), pairs: None })
+        Ok(Copies { branches, sources, marks: None, seen, most_rows: *most_rows, count: Arc::default(), last_morsel: AtomicUsize::new(0), pairs: None })
+    }
+
+    /// Goes on for other rows of the last table, with other parts of the tables that are looked up.
+    pub fn go_on(self, before: &Copies) -> Self {
+        Copies { count: before.count.clone(), ..self }
+    }
+
+    /// Room for which rows of the first table have a match.
+    pub fn new_marks<'m>(&self, memory: &'m QueryMemory) -> Result<Arc<Marks<'m>>> {
+        let first = &self.branches[0];
+        Marks::new(first.table, first.check.as_ref(), memory).map(Arc::new)
+    }
+
+    /// Writes that down.
+    pub fn marking(self, marks: Option<Arc<Marks<'a>>>) -> Self {
+        Copies { marks, ..self }
     }
 
     pub fn counting(self, pairs: Option<PairCount>) -> Self {

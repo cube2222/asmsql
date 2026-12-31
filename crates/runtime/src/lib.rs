@@ -155,6 +155,9 @@ pub enum Error {
     Detailed(Box<dyn Detailed>),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),
+    /// The same if there's a disk for what doesn't fit, but it can't be used for this joined table.
+    #[error("the query needs more than the limit of {} MB of memory. The joined table `{table}` has to fit there, because this kind of join can't use the disk", .limit >> 20)]
+    JoinMemory { limit: usize, table: String },
     #[error("a text has more than 4 GB")]
     TextTooLong,
     #[error("a list has more than 4 GB")]
@@ -613,7 +616,11 @@ impl Engine {
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
         let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
         self.keep_memory(memory.most());
-        let (rows, names) = result.map_err(|error| if let Error::Detailed(error) = error { self.io.block_on(error.with_details()).into() } else { error })?;
+        let (rows, names) = result.map_err(|error| match (error, memory.must_fit()) {
+            (Error::Detailed(error), _) => self.io.block_on(error.with_details()).into(),
+            (Error::QueryMemory(limit), Some(table)) => Error::JoinMemory { limit, table },
+            (error, _) => error,
+        })?;
         if let Some(copy) = copy {
             copy.finish()?;
             // Later statements may read the new file.

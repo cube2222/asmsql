@@ -43,6 +43,10 @@ pub enum Carried {
     Column(usize, Type),
     Match(usize),
     Mark(usize),
+    /// 1 if there's a matching row, and 0 otherwise.
+    HasRow,
+    /// The same for the match of that row in a table whose rows have the same numbers.
+    HasMatch(usize),
 }
 
 impl Kept {
@@ -265,6 +269,8 @@ pub struct Worker<'a, 'c, 'm> {
     memory: &'m QueryMemory,
     /// The tables with the rows that are [carried](Shared::carried), as far as they are in memory now, and their values.
     carried: Vec<(&'a StoredTable<'a>, Vec<ColumnBatch>)>,
+    /// Some of these values.
+    _made: Vec<Vec<u32>>,
     pub done: Collected<'c, 'm>,
     /// For each column with text.
     copied: Vec<Option<Box<Copied>>>,
@@ -287,6 +293,8 @@ struct Pairs {
 /// What a thread has collected.
 pub struct Collected<'a, 'm> {
     pub rows: Rows<'m>,
+    /// Those without a key, with texts of their own. They stay in memory if the others go to disk.
+    pub without_key: Rows<'m>,
     /// If rows can go to disk.
     pub writer: Option<PartitionWriter<'a, 'm>>,
     most_rows: usize,
@@ -294,9 +302,9 @@ pub struct Collected<'a, 'm> {
 
 impl<'a, 'm> Collected<'a, 'm> {
     pub fn new(collecting: Option<&'a Collecting<'m>>, memory: &'m QueryMemory) -> Self {
-        let rows = Rows { chunks: vec![], without_key: vec![], texts: Texts::new(memory) };
+        let [rows, without_key] = [(); 2].map(|()| Rows { chunks: vec![], without_key: vec![], texts: Texts::new(memory) });
         let most_rows = collecting.map_or(LARGEST_CHUNK, |collecting| collecting.most_rows().min(LARGEST_CHUNK));
-        Collected { rows, writer: collecting.map(PartitionWriter::new), most_rows }
+        Collected { rows, without_key, writer: collecting.map(PartitionWriter::new), most_rows }
     }
 }
 
@@ -304,8 +312,14 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
     pub fn new(shared: &'a Shared<'a>, batch: Batch<'a>, stored: &'a Stored<'a>, done: Collected<'c, 'm>, memory: &'m QueryMemory) -> Self {
         let copied = shared.kept().map(|kept| (kept.stored() == ColumnType::Text).then(|| Box::new(Copied::new()))).collect();
         let picked = shared.kept().map(|_| Picked::default()).collect();
-        let carried = shared.carried.iter().map(|(_, carrying)| (find(stored, carrying.table()), carrying.values(stored))).collect();
-        Worker { shared, batch, memory, carried, done, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP], picked, pairs: shared.carried.iter().map(|_| Pairs::default()).collect(), morsel: 0 }
+        let mut all_made = vec![];
+        let mut values = |carrying: &Carrying| {
+            let (values, made) = carrying.values(stored);
+            all_made.extend(made);
+            values
+        };
+        let carried = shared.carried.iter().map(|(_, carrying)| (find(stored, carrying.table()), values(carrying))).collect();
+        Worker { shared, batch, memory, carried, _made: all_made, done, copied, keys: vec![], numbers: vec![0; BATCH + ROWS_PER_STEP], picked, pairs: shared.carried.iter().map(|_| Pairs::default()).collect(), morsel: 0 }
     }
 
     fn add(&mut self, source: &mut dyn Columns, count: usize) -> Result<()> {
@@ -315,12 +329,14 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
         let with_key = keys.len() / shared.key.rows.width;
         if !shared.carried.is_empty() {
             let found = shared.carried.iter().map(|(position, _)| Ok(batch.column(source, *position)?.values.cast::<u32>())).collect::<Result<Vec<_>>>()?;
-            // Rows without a key never have a match in another table.
-            let row = |i: usize| if shared.key.rows.can_be_null { numbers[i] } else { i as u32 };
+            let row = |i: usize| if with_key < count { numbers[i] } else { i as u32 };
             let rows: Vec<u32> = (0..with_key).map(row).collect();
-            let all_keys = std::mem::take(keys);
-            let mut pairs = std::mem::take(&mut self.pairs);
-            self.add_pairs(&columns, &found, (&rows, &all_keys), (0..with_key as u32).collect(), vec![], &mut pairs)?;
+            let mut next = rows.iter().copied().peekable();
+            let others: Vec<u32> = (0..count as u32).filter(|row| next.next_if_eq(row).is_none()).collect();
+            let (all_keys, mut pairs) = (std::mem::take(keys), std::mem::take(&mut self.pairs));
+            for (rows, keys) in [(&rows, Some(&all_keys[..])), (&others, None)] {
+                self.add_pairs(&columns, &found, (rows, keys), (0..rows.len() as u32).collect(), vec![], &mut pairs)?;
+            }
             (self.keys, self.pairs) = (all_keys, pairs);
             return Ok(());
         }
@@ -341,30 +357,36 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
         Ok(())
     }
 
-    /// Adds each row with each of its matches in the tables whose rows are carried. `found` has these matches, for all rows of the batch. `with_key` are the rows with a key, and all of these
-    /// keys. `own` are the numbers of some of them, together with their rows in the first tables. The matches in all others are still missing.
-    fn add_pairs(&mut self, columns: &[ColumnBatch], found: &[*const u32], with_key: (&[u32], &[i64]), own: Vec<u32>, of_tables: Vec<Vec<u32>>, pairs: &mut [Pairs]) -> Result<()> {
-        let ((rows, keys), width) = (with_key, self.shared.key.rows.width);
+    /// Adds each row with each of its matches in the tables whose rows are carried. `found` has these matches, for all rows of the batch. `rows_with_keys` are some of these rows, and their keys
+    /// if they have one. `own` are the numbers of some of them, together with their rows in the first tables. The matches in all others are still missing.
+    fn add_pairs(&mut self, columns: &[ColumnBatch], found: &[*const u32], rows_with_keys: (&[u32], Option<&[i64]>), own: Vec<u32>, of_tables: Vec<Vec<u32>>, pairs: &mut [Pairs]) -> Result<()> {
+        if own.is_empty() {
+            return Ok(());
+        }
+        let ((rows, keys), width) = (rows_with_keys, self.shared.key.rows.width);
         let Some((next, pairs)) = pairs.split_first_mut() else {
             let positions: Vec<u32> = own.iter().map(|own| rows[*own as usize]).collect();
             self.keys.clear();
             self.keys.reserve(own.len() * width + ROWS_PER_STEP);
-            own.iter().for_each(|own| self.keys.extend_from_slice(&keys[*own as usize * width..][..width]));
+            if let Some(keys) = keys {
+                own.iter().for_each(|own| self.keys.extend_from_slice(&keys[*own as usize * width..][..width]));
+            }
             let (of_own, of_others) = self.picked.split_at_mut(columns.len());
             let of_own = columns.iter().zip(&self.shared.columns).zip(of_own).map(|((column, (_, kept)), picked)| picked.pick(*column, kept.stored(), &positions));
             let values = self.carried.iter().zip(&of_tables).flat_map(|((_, values), rows)| values.iter().map(move |values| (values, rows)));
             let others = self.shared.kept().skip(columns.len()).zip(values).zip(of_others).map(|((kept, (values, rows)), picked)| picked.pick(*values, kept.stored(), rows));
             let all: Vec<ColumnBatch> = of_own.chain(others).collect();
-            return self.push(&all, positions.len(), true);
+            return self.push(&all, positions.len(), keys.is_some());
         };
-        if own.is_empty() {
-            return Ok(());
-        }
         let number = of_tables.len();
         let starts = self.carried[number].0.starts();
         let Pairs { matches, found: of_rows, .. } = next;
         of_rows.clear();
         of_rows.extend(own.iter().map(|own| unsafe { *found[number].add(rows[*own as usize] as usize) }));
+        let has_several = |starts: &[u32]| of_rows.iter().any(|key| starts[*key as usize + 1] - starts[*key as usize] > 1);
+        if self.shared.carried[number].1.is_single && starts.is_some_and(has_several) {
+            return Err(compiler::Error::SeveralRows.into());
+        }
         match starts {
             None => matches.of_rows(of_rows),
             Some(starts) => matches.start(of_rows, starts),
@@ -373,9 +395,7 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
             let pick = |list: &[u32]| matches.copies.iter().map(|copy| list[*copy as usize]).collect::<Vec<u32>>();
             let mut after: Vec<Vec<u32>> = of_tables.iter().map(|rows| pick(rows)).collect();
             after.push(matches.rows.clone());
-            if !matches.copies.is_empty() {
-                self.add_pairs(columns, found, with_key, pick(&own), after, pairs)?;
-            }
+            self.add_pairs(columns, found, rows_with_keys, pick(&own), after, pairs)?;
             if starts.is_none() {
                 break;
             }
@@ -385,7 +405,8 @@ impl<'a, 'c, 'm> Worker<'a, 'c, 'm> {
 
     /// Adds rows to the last chunk. If they have one, their keys are in `keys`, where texts still have the addresses that they have in the batch.
     fn push(&mut self, columns: &[ColumnBatch], count: usize, has_key: bool) -> Result<()> {
-        let Worker { shared, memory, done: Collected { rows: Rows { chunks, without_key, texts }, writer, most_rows }, copied, keys, morsel, .. } = self;
+        let Worker { shared, memory, done: Collected { rows, without_key, writer, most_rows }, copied, keys, morsel, .. } = self;
+        let Rows { chunks, without_key, texts } = if has_key { rows } else { without_key };
         let is_full = |chunks: &[Chunk]| {
             let last = chunks.last().filter(|chunk| shared.orders.is_empty() || chunk.morsel == *morsel);
             last.is_none_or(|chunk| chunk.room - chunk.rows < count)

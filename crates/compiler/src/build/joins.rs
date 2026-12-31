@@ -40,6 +40,8 @@ pub struct StoredStage {
     pub marks: Vec<(usize, ColumnSource)>,
     /// Whether it's enough to know which keys there are, and not which rows have them.
     pub only_keys: bool,
+    /// Whether its rows may be read again, or come after all others if they have no match.
+    pub is_read_again: bool,
 }
 
 /// Reads a table to mark rows of a stored one, which its scan looks up.
@@ -141,7 +143,7 @@ impl Joins {
         let has_nothing = columns.is_empty() && orders.is_empty() && !is_read_again;
         let is_only_there = !self.is_copied(stage.table) || self.is_only_there(stage.table) && matches.is_empty() && marks.is_empty();
         let only_keys = has_nothing && is_only_there;
-        StoredStage { scan: table.scan(), key, orders, is_sorted, equal, best: best.map(|(_, best)| best), columns, matches, marks, only_keys }
+        StoredStage { scan: table.scan(), key, orders, is_sorted, equal, best: best.map(|(_, best)| best), columns, matches, marks, only_keys, is_read_again }
     }
 
     /// The pipelines for a stage that marks rows of a stored table.
@@ -183,7 +185,7 @@ impl Joins {
         let joined = self.joined_facts(stage, finished, &table, 1, false);
         self.go_across(&mut table, stage, finished, &joined, None);
         let last = if best.is_largest { Best::Last } else { Best::First };
-        StoredStage { scan: table.scan(), key, orders: vec![], is_sorted: false, equal: of_equal.len(), best: Some(last), columns, matches, marks, only_keys: false }
+        StoredStage { scan: table.scan(), key, orders: vec![], is_sorted: false, equal: of_equal.len(), best: Some(last), columns, matches, marks, only_keys: false, is_read_again: false }
     }
 
     /// The pipelines for the last stage. All others are finished, so it's known how many rows there can be.

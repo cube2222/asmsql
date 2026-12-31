@@ -7,7 +7,7 @@ Designed on 2026-12-29.
 | 1. Groups | Built, see [below](#step-1-groups-built). [How it works](../architecture/grouping-and-sorting.md#groups-on-disk) is in the architecture |
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
-| 4. Joins | Inner joins are built, and the other kinds are next, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
+| 4. Joins | Inner joins, `EXISTS`, `NOT EXISTS` and `IN` are built, and outer joins are next, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
 | 5. Results between parts | Not started, see [below](#results-between-parts) |
 | 6. Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
 
@@ -213,9 +213,9 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 ## Step 4: joins
 
-**Inner joins with an equality are built,** with any number of tables on disk. Still missing are:
+**Inner joins, `EXISTS`, `NOT EXISTS` and `IN` are built,** if there's an equality, with any number of tables on disk. Still missing are:
 
-- the other kinds: outer joins, `EXISTS`, `NOT EXISTS`, `IN`, and also inequalities, `ASOF` and periods if there's an equality as well,
+- outer joins, `ASOF`, periods and tables that are sorted for an inequality, if there's an equality as well,
 - keys with too many rows, and inner joins without an equality.
 
 **Large joins with less and less memory** (TPC-H at scale factor 5, 8 threads, 2026-12-31). Each number is the time in ms, and after it how many MB were written. The better one of two runs, while other jobs ran, with the folder in memory.
@@ -251,15 +251,14 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 |---|---|---|---|---|
 | TPC-H | 200 MB | Q10 | None | Q10 and Q13 |
 | | 100 MB | Q9 and Q10 | None | 11 of 22, among them both of these |
-| | 50 MB | Q9, Q10 and Q21 | Q21 | All but Q1 and Q6 |
+| | 50 MB | Q9, Q10 and Q21 | None | All but Q1 and Q6 |
 | TPC-DS | 400 MB | Q78 | Q78 | Q78 |
-| | 100 MB | Q4, Q11, Q14, Q51, Q64, Q67, Q74, Q75, Q78, Q87, Q95 and Q97 | The same without Q64 and Q74. But Q74 and Q23 did once in 10 runs each | 28 of 99, among them all of these but Q97 |
+| | 100 MB | Q4, Q11, Q14, Q51, Q64, Q67, Q74, Q75, Q78, Q87, Q95 and Q97 | The same without Q64, Q74 and Q95. But Q74 and Q23 did once in 10 runs each | 28 of 99, among them all of these but Q97 |
 
 - **Q4 and Q11** group large results, and their groups, results and joined tables all need memory at the same time.
-- **Q21 and Q95** mark rows of a stored table, which are then read again. That's for the other kinds of joins.
 - **Q14, Q51, Q75, Q87 and Q97** fail because of [results that are stored between parts](#results-between-parts). Q78 needs both. Q67 fails in a grouping.
 
-**Without the flag, nothing got slower:** 1,798 and 1,794 ms of CPU time for TPC-H, 5,423 and 5,281 for ClickBench, and 1,912 and 1,914 for our own queries about groups. Memory is within 2%.
+**Without the flag, nothing got measurably slower:** 1,798 and 1,794 ms of CPU time for TPC-H, 5,964 and 5,994 for TPC-DS, 5,423 and 5,281 for ClickBench, and 1,912 and 1,914 for our own queries about groups. Memory is within 2%.
 
 ### Choices
 
@@ -282,7 +281,7 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 **The other kinds of joins** can do the same, because everything about a key is in one partition. Inner joins without an equality are loaded in pieces.
 
-**What can't go to disk:** other joins without an equality, totals over ranges without pairs, recursions, and queries where the order of the last table matters, such as `string_agg` without `ORDER BY`. They fail with the usual message, which should say so.
+**What can't go to disk:** other joins without an equality, totals over ranges without pairs, recursions, and queries where the order of the last table matters, such as `string_agg` without `ORDER BY`. The error says which table has to fit.
 
 <a id="results-between-parts"></a>
 ## Step 5: results between parts

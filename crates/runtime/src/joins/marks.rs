@@ -191,7 +191,7 @@ impl Marking<'_> {
 
 pub struct Worker<'a> {
     shared: &'a Marking<'a>,
-    batch: Batch<'a>,
+    pub batch: Batch<'a>,
     checker: Option<Checker<'a>>,
     /// The rows that may match, and their keys. Then the pairs of them.
     rows: Vec<u32>,

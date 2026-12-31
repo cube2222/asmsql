@@ -154,6 +154,18 @@ pub struct Link {
     pub finds_best: bool,
 }
 
+impl Link {
+    /// Whether rows with the same keys may still not match.
+    pub fn has_rest(&self) -> bool {
+        !self.rest.is_empty()
+    }
+
+    /// Whether a table on its left can have all of its keys.
+    pub fn connects_left(&self, table: usize) -> bool {
+        self.left.contains(&table)
+    }
+}
+
 /// Which row of a table is the best match. See [`BestMatch`](crate::BestMatch).
 #[derive(Clone, Debug)]
 pub struct BestOfTable {
@@ -189,6 +201,11 @@ impl LinkKind {
     /// Whether rows of the right side stay without one of the left side.
     pub fn keeps_right(self) -> bool {
         matches!(self, LinkKind::Full | LinkKind::Best { keeps_right: true, .. })
+    }
+
+    /// Whether a row only gets the best one of its matches.
+    pub fn is_best(self) -> bool {
+        matches!(self, LinkKind::Best { .. })
     }
 
     /// Whether only rows of the left side are needed that have a match.

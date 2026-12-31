@@ -78,7 +78,9 @@ With `--spill <folder>`, stored tables can take more memory than a query may hav
 
 **The plan doesn't change,** because everything it goes by is known about all rows: how many there are, the bounds of their columns, and how many matches a key can have. For the latter, there are only counters by hash, so it can be a bit more than the truth. Grouping by row numbers and before the lookups, and stopping at too many pairs, are off then.
 
-**So far, that's only for inner joins with an equality.** All other tables have to fit.
+**If rows of the stored table are marked,** as for `EXISTS` with a larger table on the other side, each part is loaded once, also if no row waits for it. Once all rows that waited are done, the part is written again together with its marks. After that, another join can mark it as well, look up its rows, or read it again.
+
+**What has to fit:** all tables of a query with an outer join, an `ASOF` join or a recursion, tables that are sorted for an inequality, and those of joins without an equality. The same goes if the order of the last table matters, such as for `string_agg` without `ORDER BY`. The error says which table that is.
 
 ## Grouping before the joins
 

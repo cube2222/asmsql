@@ -13,8 +13,8 @@ use std::ptr::null;
 pub struct RowLayout {
     /// How many numbers of a key come first.
     pub width: usize,
-    /// For each column, the byte where it starts, and its type.
-    columns: Vec<(usize, ColumnType)>,
+    /// For each column, the byte where it starts, its type, and whether it can be null.
+    columns: Vec<(usize, ColumnType, bool)>,
     /// The word with the bits of the first 64 columns, if any can be null.
     present: Option<usize>,
     /// How many words a row has, and at which of them texts start.
@@ -27,10 +27,10 @@ impl RowLayout {
     pub fn new((width, texts): (usize, &[usize]), types: &[(ColumnType, bool)]) -> Self {
         let mut next = width * 8;
         let mut texts = texts.to_vec();
-        let mut columns = vec![(0, ColumnType::Int32); types.len()];
+        let mut columns = vec![(0, ColumnType::Int32, false); types.len()];
         for is_wide in [true, false] {
-            for (column, (ty, _)) in columns.iter_mut().zip(types).filter(|(_, (ty, _))| (ty.width() >= 8) == is_wide) {
-                *column = (next, *ty);
+            for (column, (ty, can_be_null)) in columns.iter_mut().zip(types).filter(|(_, (ty, _))| (ty.width() >= 8) == is_wide) {
+                *column = (next, *ty, *can_be_null);
                 if *ty == ColumnType::Text {
                     texts.push(next / 8);
                 }
@@ -42,6 +42,14 @@ impl RowLayout {
         let words = next + if can_be_null { types.len().div_ceil(64) } else { 0 };
         // Rows without any values still have to be counted.
         RowLayout { width, columns, present: can_be_null.then_some(next), words: words.max(1), texts }
+    }
+
+    /// The same with one more number after everything else, which is never null.
+    pub fn with_number(&self) -> Self {
+        let mut layout = self.clone();
+        layout.columns.push((self.size(), ColumnType::Int32, false));
+        layout.words += 1;
+        layout
     }
 
     /// How many bytes a row has.
@@ -75,7 +83,7 @@ impl RowLayout {
     /// # Safety
     /// See `start`.
     pub unsafe fn put(&self, column: usize, values: *const u8, rows: Option<&[u32]>, is_present: Option<&dyn Fn(usize) -> bool>, places: &[*mut u64]) {
-        let (at, ty) = self.columns[column];
+        let (at, ty, can_be_null) = self.columns[column];
         unsafe {
             match ty {
                 ColumnType::Int32 => scatter::<4>(values, rows, at, places),
@@ -83,7 +91,7 @@ impl RowLayout {
                 ColumnType::Text => scatter::<16>(values, rows, at, places),
             }
         }
-        if let (Some(first), Some(is_present)) = (self.present, is_present) {
+        if let (Some(first), Some(is_present)) = (self.present.filter(|_| can_be_null), is_present) {
             let (word, bit) = (first + column / 64, 1 << (column % 64));
             for (_, place) in places.iter().enumerate().filter(|(row, _)| !is_present(*row)) {
                 unsafe { *place.add(word) &= !bit };
@@ -93,7 +101,7 @@ impl RowLayout {
 
     /// Reads the values of a column from some rows, one after the other. Then `values` has these, and `present` a byte for each row, or nothing if no value is null.
     pub fn get(&self, column: usize, rows: &[u64], values: &mut Vec<u8>, present: &mut Vec<u8>) {
-        let (at, ty) = self.columns[column];
+        let (at, ty, can_be_null) = self.columns[column];
         let count = rows.len() / self.words;
         let before = values.len();
         values.reserve(count * ty.width());
@@ -106,7 +114,7 @@ impl RowLayout {
             }
             values.set_len(before + count * ty.width());
         }
-        let Some(first) = self.present else { return };
+        let Some(first) = self.present.filter(|_| can_be_null) else { return };
         let (word, shift) = (first + column / 64, column % 64);
         let is_present = |row: &[u64]| (row[word] >> shift & 1) as u8;
         if present.is_empty() && rows.chunks_exact(self.words).all(|row| is_present(row) == 1) {

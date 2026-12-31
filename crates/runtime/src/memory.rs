@@ -25,7 +25,7 @@ pub type Value = Option<[i64; 2]>;
 pub struct MemoryColumn {
     ty: Type,
     rows: usize,
-    /// All but the last one have [`MORSEL`] rows. Only the first one can move when rows are added.
+    /// All but the last one have [`MORSEL`] rows, unless the table has [stretches](MemoryTable::stretches). Only the first one can move when rows are added.
     chunks: Vec<Chunk>,
     /// The smallest and largest value, or the order of floats.
     min: i64,
@@ -38,26 +38,39 @@ pub struct MemoryColumn {
 
 /// Some rows of a column.
 #[derive(Clone, Default)]
-struct Chunk {
+pub struct Chunk {
     /// With room to read up to the next multiple of `ROWS_PER_STEP`, and [`TEXT_SLACK`] bytes after the last row.
-    values: Vec<u8>,
+    pub values: Vec<u8>,
     /// A bit for each row, set if it isn't null, or `None` if none are. Has whole groups of 64.
     valid: Option<Vec<u8>>,
 }
 
-type Bounded = Option<(i64, i64)>;
+/// Some rows that are next to each other, both in the table and in a chunk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stretch {
+    /// The number of the first one in the table.
+    pub first: usize,
+    pub chunk: usize,
+    /// The number of the first one in the chunk. That's a multiple of 64, so that there are whole words of bits.
+    pub start: usize,
+    pub rows: usize,
+}
 
-fn wider(a: Bounded, b: Bounded) -> Bounded {
+/// The smallest and largest number, or the order of floats, if there is any.
+pub type Bounded = Option<(i64, i64)>;
+
+pub fn wider(a: Bounded, b: Bounded) -> Bounded {
     [a, b].into_iter().flatten().reduce(|(min, max), (other_min, other_max)| (min.min(other_min), max.max(other_max)))
 }
 
 impl Chunk {
     /// Adds rows of a result after those that are there. `from` is where the column is in there. Returns their smallest and largest number, if there is one.
-    fn add(&mut self, before: usize, rows: &[i64], width: usize, from: OutputColumn) -> Bounded {
+    pub fn add(&mut self, before: usize, rows: &[i64], width: usize, from: OutputColumn) -> Bounded {
         let OutputColumn { ty, value, present } = from;
         let (stored, count) = (ty.stored(), rows.len() / width);
         let (row, after) = (|| rows.chunks_exact(width), before + count);
-        self.values.truncate(before * stored.width());
+        // There can be some room between two stretches.
+        self.values.resize(before * stored.width(), 0);
         self.values.reserve(bytes_for(after, ty) - self.values.len());
         let room = &mut self.values.spare_capacity_mut()[..count * stored.width()];
         match stored {
@@ -90,8 +103,33 @@ impl Chunk {
         (min <= max).then_some((min, max))
     }
 
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.values.capacity() + self.valid.as_ref().map_or(0, Vec::capacity)
+    }
+}
+
+impl Chunk {
+    /// With room for as many rows as it can have. For tables with many rows, growing it step by step would copy each value once more.
+    pub fn with_room(ty: Type) -> Chunk {
+        Chunk { values: Vec::with_capacity(bytes_for(MORSEL, ty)), valid: None }
+    }
+
+    /// These rows of several chunks, next to each other.
+    fn gathered(chunks: &[Chunk], stretches: &[Stretch], ty: Type) -> Chunk {
+        let (width, rows) = (ty.stored().width(), stretches.iter().map(|stretch| stretch.rows).sum::<usize>());
+        let mut values = Vec::with_capacity(bytes_for(rows, ty));
+        stretches.iter().for_each(|Stretch { chunk, start, rows, .. }| values.extend_from_slice(&chunks[*chunk].values[start * width..(start + rows) * width]));
+        values.resize(bytes_for(rows, ty), 0);
+        let has_bits = stretches.iter().any(|stretch| chunks[stretch.chunk].valid.is_some());
+        let valid = has_bits.then(|| {
+            let mut bits = vec![0; rows.div_ceil(64) * 8];
+            for Stretch { first, chunk, start, rows } in stretches {
+                let is_present = |row: usize| chunks[*chunk].valid.as_ref().is_none_or(|valid| valid[(start + row) / 8] >> ((start + row) % 8) & 1 == 1);
+                (0..*rows).for_each(|row| bits[(first + row) / 8] |= (is_present(row) as u8) << ((first + row) % 8));
+            }
+            bits
+        });
+        Chunk { values, valid }
     }
 }
 
@@ -179,8 +217,9 @@ impl MemoryColumn {
         self.has_bounds = true;
     }
 
-    fn value(&self, row: usize) -> Value {
-        let (Chunk { values, valid }, row) = (&self.chunks[row / MORSEL], row % MORSEL);
+    /// The value of a row of a chunk.
+    fn value(&self, chunk: usize, row: usize) -> Value {
+        let Chunk { values, valid } = &self.chunks[chunk];
         if valid.as_ref().is_some_and(|valid| valid[row / 8] >> (row % 8) & 1 == 0) {
             return None;
         }
@@ -194,7 +233,7 @@ impl MemoryColumn {
 
     /// The value in the first row as a constant.
     fn first(&self) -> Expr {
-        match self.value(0) {
+        match self.value(0, 0) {
             None => Expr::null(self.ty),
             Some([first, rest]) if self.ty.is_text() => {
                 let text = Bytes { first: first as u64, rest: rest as u64 };
@@ -279,6 +318,11 @@ impl StoredValues {
         let ColumnBatch { values, valid } = self.values;
         ColumnBatch { values: values.wrapping_add(start * self.width), valid: if valid.is_null() { valid } else { valid.wrapping_add(start / 8) } }
     }
+
+    /// The same, as if there was nothing before it.
+    fn after(self, start: usize) -> StoredValues {
+        StoredValues { values: self.from(start), ..self }
+    }
 }
 
 pub struct MemoryTable {
@@ -290,6 +334,8 @@ pub struct MemoryTable {
     /// These are known for the others as well.
     types: Vec<Type>,
     rows: usize,
+    /// If chunks have different lengths, because each thread has its own: where all rows are, in their order.
+    stretches: Option<Vec<Stretch>>,
     /// How much memory the columns take, including the room for more rows, and their strings.
     bytes: usize,
     /// Whether there's one more column with the number of each row, which isn't stored. Results of queries don't have that.
@@ -321,7 +367,37 @@ impl MemoryTable {
     pub(crate) fn without_rows(outputs: &[usize], all: &[Type]) -> Self {
         let mut columns = vec![None; all.len()];
         outputs.iter().for_each(|number| columns[*number] = Some(MemoryColumn::new(all[*number], 0, std::iter::empty(), std::iter::empty())));
-        MemoryTable { names: vec![], composite: BTreeMap::new(), columns, types: all.to_vec(), rows: 0, bytes: 0, numbers_rows: false }
+        MemoryTable { names: vec![], composite: BTreeMap::new(), columns, types: all.to_vec(), rows: 0, stretches: None, bytes: 0, numbers_rows: false }
+    }
+
+    /// Made by several threads, each with chunks of its own. It has the columns with these numbers, and `columns` are their chunks and the bounds of their values. Each stretch comes with a number that
+    /// says in which order they are.
+    pub(crate) fn of_threads(outputs: &[usize], all: &[Type], columns: Vec<(Vec<Chunk>, Bounded)>, mut stretches: Vec<(usize, Stretch)>) -> Self {
+        // Those with the same number are from the same thread, in their order.
+        stretches.sort_by_key(|(number, _)| *number);
+        let mut rows = 0;
+        let with_first = |(_, stretch): (usize, Stretch)| {
+            let first = rows;
+            rows += stretch.rows;
+            Stretch { first, ..stretch }
+        };
+        let stretches: Vec<Stretch> = stretches.into_iter().map(with_first).collect();
+        // Then nobody has to go through many short stretches again and again.
+        let is_small = rows <= MORSEL;
+        let mut table = MemoryTable::without_rows(outputs, all);
+        for (number, (mut chunks, bounds)) in outputs.iter().zip(columns) {
+            let column = table.columns[*number].as_mut().expect("it's one of these");
+            if is_small {
+                chunks = if rows == 0 { vec![] } else { vec![Chunk::gathered(&chunks, &stretches, column.ty)] };
+            } else {
+                // The last one of each thread can have much more room than rows.
+                chunks.iter_mut().filter(|chunk| chunk.values.capacity() / 4 > chunk.values.len() / 3).for_each(|chunk| chunk.values.shrink_to_fit());
+            }
+            table.bytes += chunks.iter().map(Chunk::bytes).sum::<usize>();
+            (column.rows, column.chunks) = (rows, chunks);
+            bounds.into_iter().for_each(|bounds| column.include(bounds));
+        }
+        MemoryTable { rows, stretches: (!is_small).then_some(stretches), ..table }
     }
 
     /// Keeps the strings of rows for as long as the table. They take this many bytes, if they aren't counted elsewhere.
@@ -333,6 +409,7 @@ impl MemoryTable {
     /// Adds rows at the end. They come in pieces, where each row has this many numbers. `places` are those of the columns that this table has.
     /// If they are at most `few`, there's a faster way.
     pub(crate) fn add_rows(&mut self, pieces: &[&[i64]], width: usize, places: &[OutputColumn], few: usize, threads: usize) {
+        assert!(self.stretches.is_none(), "nothing is added to tables that all threads have made");
         let (before, count) = (self.rows, pieces.iter().map(|piece| piece.len() / width).sum::<usize>());
         if count == 0 {
             return;
@@ -423,11 +500,13 @@ impl MemoryTable {
 
     /// Replaces the values of a column by the number of each row, which starts at 0.
     pub(crate) fn set_numbers(&mut self, column: usize) {
+        let stretches: Vec<Stretch> = self.all_stretches().collect();
         let Some(column) = &mut self.columns[column] else { return };
         assert_eq!(column.ty.stored(), ColumnType::Int64, "that's how numbers of rows are stored");
-        // After the last row of a chunk, there's some more room.
-        let numbers = column.chunks.iter_mut().flat_map(|chunk| chunk.values.chunks_exact_mut(8).take(MORSEL));
-        (0..self.rows as i64).zip(numbers).for_each(|(number, value)| value.copy_from_slice(&number.to_le_bytes()));
+        for Stretch { first, chunk, start, rows } in stretches {
+            let values = &mut column.chunks[chunk].values.as_chunks_mut().0[start..start + rows];
+            (first as i64..).zip(values).for_each(|(number, value)| *value = number.to_le_bytes());
+        }
         (column.min, column.max) = (0, (self.rows as i64 - 1).max(0));
     }
 
@@ -446,8 +525,26 @@ impl MemoryTable {
         self.bytes.max(self.rows)
     }
 
+    /// Where all of its rows are.
+    fn all_stretches(&self) -> impl Iterator<Item = Stretch> {
+        let same = self.stretches.is_none().then(|| morsels(self.rows).enumerate().map(|(chunk, rows)| Stretch { first: rows.start, chunk, start: 0, rows: rows.len() }));
+        same.into_iter().flatten().chain(self.stretches.iter().flatten().copied())
+    }
+
+    /// The one with this row.
+    fn stretch_of(&self, row: usize) -> Stretch {
+        match &self.stretches {
+            Some(stretches) => stretches[stretches.partition_point(|stretch| stretch.first <= row) - 1],
+            None => {
+                let first = row / MORSEL * MORSEL;
+                Stretch { first, chunk: row / MORSEL, start: 0, rows: MORSEL.min(self.rows - first) }
+            }
+        }
+    }
+
     /// Some of its rows, as parts of chunks. They are only there until others are added.
     pub(crate) fn parts(&self, rows: Range<usize>) -> Vec<LastRows> {
+        assert!(self.stretches.is_none(), "only recursions need this");
         let part = |chunk: usize| {
             let (start, end) = (rows.start.max(chunk * MORSEL) % MORSEL, rows.end.min((chunk + 1) * MORSEL) - chunk * MORSEL);
             let mut bits = vec![];
@@ -465,7 +562,8 @@ impl MemoryTable {
 
     /// What a row has in each of the columns that are there.
     pub(crate) fn row(&self, number: usize) -> impl Iterator<Item = Value> {
-        self.columns.iter().flatten().map(move |column| column.value(number))
+        let Stretch { first, chunk, start, .. } = self.stretch_of(number);
+        self.columns.iter().flatten().map(move |column| column.value(chunk, start + number - first))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -482,7 +580,7 @@ impl MemoryTable {
         let types = columns.iter().map(|(_, column)| column.ty).collect();
         let (names, columns): (Vec<String>, Vec<Option<MemoryColumn>>) = columns.into_iter().map(|(name, column)| (name, Some(column))).unzip();
         let bytes = columns.iter().flatten().flat_map(|column| &column.chunks).map(Chunk::bytes).sum();
-        MemoryTable { names, composite: BTreeMap::new(), columns, types, rows, bytes, numbers_rows: true }
+        MemoryTable { names, composite: BTreeMap::new(), columns, types, rows, stretches: None, bytes, numbers_rows: true }
     }
 
     /// The values as constants, if there's just one row. Not if one is NaN, because comparing a column with that constant could skip a part of a
@@ -511,15 +609,19 @@ impl MemoryTable {
 
     /// The bytes of all values of a column with 64-bit numbers that are never null, in several pieces.
     pub(crate) fn whole_numbers(&self, column: usize) -> Vec<&[[u8; 8]]> {
-        let chunks = self.columns[column].iter().flat_map(|column| &column.chunks);
-        chunks.zip(self.morsels(None, 1)).map(|(chunk, (_, rows))| &chunk.values.as_chunks().0[..rows.len()]).collect()
+        let Some(column) = &self.columns[column] else { return vec![] };
+        self.all_stretches().map(|Stretch { chunk, start, rows, .. }| &column.chunks[chunk].values.as_chunks().0[start..start + rows]).collect()
     }
 
     /// The parts that threads work on, with their numbers. Leaves out the last ones if fewer rows are enough. They are smaller if somebody makes more rows of each one, see
     /// [`Scan::per_row`](compiler::Scan::per_row), but never from two chunks.
     pub(crate) fn morsels(&self, enough: Option<usize>, per_row: usize) -> impl Iterator<Item = (usize, Range<usize>)> {
         let (rows, size) = (self.rows.min(enough.unwrap_or(usize::MAX)), (MORSEL / per_row.min(MORSEL).next_power_of_two()).max(sample::WORD));
-        (0..rows).step_by(size).map(move |start| start..rows.min(start + size)).enumerate()
+        let of_stretch = move |stretch: Stretch| {
+            let end = rows.min(stretch.first + stretch.rows);
+            (stretch.first..end).step_by(size).map(move |start| start..end.min(start + size))
+        };
+        self.all_stretches().take_while(move |stretch| stretch.first < rows).flat_map(of_stretch).enumerate()
     }
 
     /// Some rows from many places, with the numbers of the morsels that they are from.
@@ -527,7 +629,16 @@ impl MemoryTable {
         let words = (self.rows / sample::PLACES).max(sample::ROWS) / sample::WORD;
         // Patterns in the data often repeat after a power of two, so an odd number is better.
         let words = if words * sample::WORD > 2 * sample::ROWS { words - (words + 1) % 2 } else { words };
-        (0..self.rows).step_by(words * sample::WORD).take(sample::PLACES).map(|start| (start / MORSEL, start..self.rows.min(start + sample::ROWS).min((start / MORSEL + 1) * MORSEL)))
+        let place = |row: usize| {
+            let stretch = self.stretch_of(row);
+            let start = row - (row - stretch.first) % sample::WORD;
+            let number = self.stretches.as_ref().map_or(stretch.chunk, |stretches| stretches.partition_point(|other| other.first < stretch.first));
+            (number, start..(stretch.first + stretch.rows).min(start + sample::ROWS))
+        };
+        let mut places: Vec<(usize, Range<usize>)> = (0..self.rows).step_by(words * sample::WORD).take(sample::PLACES).map(place).collect();
+        // Two of them can be in the same part of a short stretch.
+        places.dedup_by_key(|(_, rows)| rows.start);
+        places.into_iter()
     }
 
     /// Passes on the rows of a morsel, or of a part of one.
@@ -537,15 +648,16 @@ impl MemoryTable {
         let is_number = |column: &PipelineColumn| self.numbers_rows && column.number == self.columns.len();
         let missing = read().find(|column| !is_number(column) && self.columns[column.number].is_none());
         assert!(missing.is_none(), "{missing:?} isn't in this result");
-        let chunk = morsel.start / MORSEL;
-        let mut stored: Vec<StoredValues> = self.columns.iter().map(|column| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(chunk))).collect();
+        let Stretch { first, chunk, start, rows } = self.stretch_of(morsel.start);
+        let of_column = |column: &Option<MemoryColumn>| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(chunk).after(start));
+        let mut stored: Vec<StoredValues> = self.columns.iter().map(of_column).collect();
         let mut numbers: Vec<i64> = vec![];
         if read().any(is_number) {
-            numbers.reserve(MORSEL + ROWS_PER_STEP);
-            numbers.extend((0..MORSEL).map(|row| (chunk * MORSEL + row) as i64));
+            numbers.reserve(rows + ROWS_PER_STEP);
+            numbers.extend((first..first + rows).map(|row| row as i64));
             stored.push(StoredValues { values: ColumnBatch { values: numbers.as_ptr().cast(), valid: null() }, width: size_of::<i64>() });
         }
-        run_some(&stored, number, morsel.start - chunk * MORSEL..morsel.end - chunk * MORSEL, chosen, columns, sink, stop)
+        run_some(&stored, number, morsel.start - first..morsel.end - first, chosen, columns, sink, stop)
     }
 }
 

@@ -379,7 +379,7 @@ impl Engine {
             let chunk = chunks.lock().unwrap()[&number].clone();
             match (&chunk.of, &chunk.table.contents, morsel) {
                 (RunningChunk::Lines(scan), _, MorselOf::Lines(morsel, data)) => {
-                    chunk.table.read(morsel.file, kernels, casts, sink, |_, sink| scan.run(morsel, data, &mut buffers.lines, memory, sink, stop))?;
+                    chunk.table.read_calculated(morsel.file, kernels, casts, sink, |sink| scan.run(morsel, data, &mut buffers.lines, memory, sink, stop))?;
                 }
                 (RunningChunk::Parquet(skipping), Contents::Parquet(table), MorselOf::Parquet(morsel, data)) => {
                     let give = |morsel| {
@@ -387,8 +387,9 @@ impl Engine {
                         give(Morsel(number, MorselOf::Parquet(morsel, data.clone())));
                     };
                     let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given };
-                    let reading = Reading { chosen: None, skipping, columns: kernels, stop };
-                    chunk.table.read(morsel.file, kernels, casts, sink, |columns, sink| table.run(morsel, &data, &reading, columns, &mut buffers.parquet, memory, sink, &sharing))?;
+                    let reading = Reading { skipping, columns: kernels, stop };
+                    let ColumnBuffers { parquet, outputs, .. } = buffers;
+                    chunk.table.read(morsel.file, (kernels, casts), None, (outputs, memory), sink, |columns, to| table.run(morsel, &data, &reading, columns, parquet, memory, to, &sharing))?;
                 }
                 _ => unreachable!("morsels belong to their chunk"),
             }

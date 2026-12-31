@@ -278,6 +278,39 @@ fn nan_that_is_not_in_the_footer() {
     }
 }
 
+/// Each row group has a dictionary of its own, which can be as large as the one before. If a column has too many different values, a row group goes on without one, and then a batch can have both.
+#[test]
+fn dictionaries_of_row_groups() {
+    let directory = Directory::new("parquet-test-dictionaries");
+    let file = directory.0.join("t.parquet");
+    let script = "import sys, pyarrow as pa, pyarrow.parquet as pq\n\
+        few = lambda name: [f'{name} number {i * 7 % 8} of eight' if i % 11 else None for i in range(5000)]\n\
+        many = [f'some number {i % 8}' if i < 1700 else f'other number {i}' for i in range(5000)]\n\
+        s = few('first') + few('later') + many + few('third') + few('first')\n\
+        table = pa.table({'id': pa.array(range(len(s)), pa.int32()), 's': s})\n\
+        pq.write_table(table, sys.argv[1], row_group_size=5000, data_page_size=2000, write_batch_size=100, dictionary_pagesize_limit=5000)";
+    let mut command = Command::new("uv");
+    command.args(["run", "--quiet", "--no-project", "--with", "pyarrow", "python", "-c", script]).arg(&file);
+    assert!(command.status().unwrap().success());
+    let encodings = format!("SELECT string_agg(encodings, ' ' ORDER BY row_group_id) FROM parquet_metadata('{}') WHERE path_in_schema = 's'", file.display());
+    let Some(Cell::Text(encodings)) = &expected("", &[encodings])[0][0][0] else { panic!("there are some") };
+    assert_eq!(encodings.matches("RLE_DICTIONARY").count(), 5, "{encodings}");
+    let queries = [
+        "SELECT id, upper(s), s FROM t", "SELECT upper(s), length(upper(s)), count(*), min(id) FROM t GROUP BY 1, 2", "SELECT count(*), sum(id) FROM t WHERE s LIKE '%er number 3%'", "SELECT id, s FROM t WHERE s LIKE '%7%' AND id % 100 = 6",
+        // Few rows are left, so a function isn't always worth it for a whole dictionary.
+        "SELECT id, reverse(s), length(s) FROM t WHERE id % 1000 IN (3, 11)", "SELECT id, left(upper(s), 7), s FROM t WHERE id BETWEEN 11000 AND 13000 AND id % 3 = 0", "SELECT max(s), min(upper(s)), count(DISTINCT s) FROM t WHERE id < 12000",
+        "SELECT id FROM t WHERE upper(s) = 'LATER NUMBER 5 OF EIGHT' OR s = 'other number 14321'",
+    ].map(String::from);
+    let expected = expected(&format!("CREATE VIEW t AS FROM '{}';\n", file.display()), &queries);
+    for threads in [1, 4] {
+        let mut engine = Engine::new(Options { threads, ..options() });
+        engine.add("t", engine.open(&[&file]).unwrap());
+        for (query, expected) in queries.iter().zip(&expected) {
+            check(&format!("{query}, {threads} threads"), engine.query(query), expected);
+        }
+    }
+}
+
 /// Writers can also split up the bytes of whole numbers and decimals.
 #[test]
 fn split_bytes_of_other_types() {

@@ -18,21 +18,23 @@ mod wide;
 
 use crate::{
     Bounds, Error, Facts, Result, Schema, Type, Zone,
-    batch::{Columns, ListValues, TextKernels, is_large, stored_columns},
+    batch::{TextKernels, is_large, stored_columns},
     bound::{Bound, Start},
     broken::{reading, require},
     chosen::ChosenRows,
     converted::{ADVICE, ADVICE_FOR_NAMES, Other},
     file_table::Contents,
+    from_file::FromFile,
     formats::{NewTable, TableFormat, TableOpener},
     limit::{Counted, ReadMemory},
+    outputs::{Outputs, OutputsBuffers},
     sample,
     schedule::{Fetch, Fetched, Stop},
-    sink::{BATCH, Sink},
+    sink::BATCH,
     skipping::{BestPieces, Known, Pieces},
     storage::{BoxFuture, End, Storage, USUAL_FOOTER},
 };
-use extension::{FileFormat, GivenOption, InPieces, Names, OpenFile, Opener, Piece, Statistics, WrongOption};
+use extension::{FileFormat, GivenOption, InPieces, ListValues, Names, OpenFile, Opener, Piece, ReadBatch, Statistics, Values as ColumnValues, WrongOption};
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
 use compiler::{can_convert, common_in_files, BestFirst, ColumnBatch, ColumnType, Conversion, PipelineColumn, Scan, StructFields, UnsupportedColumn, grouped, lists::{ConstantItem, Needs, values_of}};
@@ -56,7 +58,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
-use text::{TextBuffers, TextReader, outputs_of};
+use text::{TextBuffers, TextReader};
 use wide::{WideKind, kind_of};
 
 /// Buffers for reading a column, which are reused for all morsels.
@@ -64,6 +66,7 @@ use wide::{WideKind, kind_of};
 pub struct Buffers {
     numbers: ColumnBuffers,
     text: TextBuffers,
+    outputs: OutputsBuffers,
     lists: ListBuffers,
     present: PresentBuffers,
     /// The dictionary, if somebody has looked at it before the column is read.
@@ -820,6 +823,11 @@ impl ParquetTable {
         (morsels, count)
     }
 
+    /// Which parts of the table a morsel is made of. Later, others can take some of them.
+    pub(crate) fn parts_in(&self, morsel: &Morsel) -> Range<usize> {
+        morsel.place..morsel.place + self.parts_of(&self.files[morsel.file].metadata.row_groups[morsel.row_group])
+    }
+
     /// The columns of a file that some of these need, each of them once. Whether a struct is there comes from the same one as a field that's read anyway. Also returns
     /// which of them each one needs, if the file has it.
     fn leaves(&self, stored: &[(usize, Vec<usize>)], file: usize) -> (Vec<usize>, Vec<Option<usize>>) {
@@ -942,11 +950,11 @@ impl ParquetTable {
         &self,
         mut morsel: Morsel,
         data: &Fetched,
-        Reading { chosen, skipping, columns: of_scan, stop }: &Reading,
+        Reading { skipping, columns: of_scan, stop }: &Reading,
         columns: &TextKernels,
         buffers: &mut Vec<Buffers>,
         memory: &ReadMemory,
-        sink: &mut dyn Sink,
+        to: &mut FromFile,
         sharing: &Sharing,
     ) -> Result<()> {
         if stop.is_stopped() || !stop.needs(morsel.number) || !stop.is_needed(&morsel.least) {
@@ -972,12 +980,11 @@ impl ParquetTable {
         let Some(parts) = parts else {
             // Others may wait for these numbers.
             for number in morsel.number..morsel.number + count {
-                sink.start_morsel(number);
-                sink.end_morsel();
+                to.start_morsel(number);
+                to.end_morsel();
             }
             return Ok(());
         };
-        let mut chosen = chosen.map(|chosen| chosen.of_morsels(morsel.place..morsel.place + count, columns.columns));
         let mut work = Work::new(parts, count);
         // Usually, the parts are in order, and this only happens once.
         while !work.parts.is_empty() {
@@ -989,7 +996,7 @@ impl ParquetTable {
                 if is_done() {
                     continue;
                 }
-                sink.start_morsel(morsel.number + part.number);
+                to.start_morsel(morsel.number + part.number);
                 for Stretch { rows: all, least } in part.stretches {
                     for start in all.clone().step_by(BATCH) {
                         if is_done() || !stop.is_needed(&least) {
@@ -997,14 +1004,11 @@ impl ParquetTable {
                         }
                         let rows = BATCH.min(all.end - start);
                         batch.start(start, rows);
-                        match &mut chosen {
-                            Some(chosen) => unsafe { chosen.batch(start..start + rows, &mut batch, sink)? },
-                            None => unsafe { sink.batch(&mut batch, rows)? },
-                        }
+                        unsafe { to.batch(&mut batch, start..start + rows)? };
                         sharing.share(&mut work, rows, || self.opening(&morsel, data, &wanted, memory), |given| Morsel { parts: Some(given), ..morsel.clone() })?;
                     }
                 }
-                sink.end_morsel();
+                to.end_morsel();
             }
         }
         Ok(())
@@ -1071,7 +1075,7 @@ impl ParquetTable {
             let column = &self.columns[*number];
             let ty = if let InFile::Converted { from, .. } = &column.files[morsel.file] { from.without_small() } else { column.ty };
             let place = Place { file, column };
-            let Buffers { numbers, text, lists, present, pages: counted, fixed, .. } = buffers;
+            let Buffers { numbers, text, outputs: output_buffers, lists, present, pages: counted, fixed, .. } = buffers;
             fixed.grow_to(FIXED, memory);
             let mut pages = |has: HasLevels, is_sampled: bool| -> Result<Vec<Page>> {
                 if let Some(pages) = searched.remove(number) {
@@ -1091,7 +1095,7 @@ impl ParquetTable {
                     let (lists, answers) = lists.both();
                     let of = values_of(ty).expect("it's a list");
                     let questions = if nesting.lists.len() == 1 { Questions::new(of, columns, outputs, answers) } else { None };
-                    ReaderKind::Lists(Box::new(ListReader::new(ty, &nesting, [deepest, most], values, lists, questions, columns.needs(outputs), columns, outputs, memory)))
+                    ReaderKind::Lists(Box::new(ListReader::new(ty, &nesting, [deepest, most], values, lists, questions, columns.needs(outputs), memory)))
                 }
                 InFile::Presence(presence) => {
                     let (_, most, lists) = *presence.leaves.iter().find(|(leaf, ..)| *leaf == leaves[range]).expect("it's one of them");
@@ -1115,11 +1119,11 @@ impl ParquetTable {
                         let mut of_texts: Vec<_> = questions.iter().flat_map(|questions| questions.wanted.iter().map(is_same)).collect();
                         of_texts.push((None, None, ColumnType::Text));
                         let plain = of_texts.len() - 1;
-                        Values::Text(Box::new(TextReader::new(None, kind_of(of, *conversion, true), pages, text, of_texts, memory)), plain)
+                        Values::Text(Box::new(TextReader::new(None, kind_of(of, *conversion, true), pages, text, memory)), Outputs::new(of_texts, output_buffers, memory), plain)
                     } else {
                         Values::Numbers(Box::new(ColumnReader::new(of.stored(), *physical, *conversion, None, pages, numbers, memory)))
                     };
-                    ReaderKind::Lists(Box::new(ListReader::new(ty, nesting, [nesting.lists.len() as u8, nesting.value], values, lists, questions, needs, columns, outputs, memory)))
+                    ReaderKind::Lists(Box::new(ListReader::new(ty, nesting, [nesting.lists.len() as u8, nesting.value], values, lists, questions, needs, memory)))
                 }
                 InFile::Values { physical, conversion, level, nesting: None, .. } => {
                     let levels = (*level > 0).then_some(Definition { present: *level, most: *level });
@@ -1130,7 +1134,7 @@ impl ParquetTable {
                             let is_part = |output: &usize| matches!(columns.columns[*output].function, Some(compiler::TextFunction::IntervalPart { .. }));
                             kind_of(ty, *conversion, !outputs.iter().all(is_part))
                         };
-                        ReaderKind::Text(Box::new(TextReader::new(levels, wide, pages, text, outputs_of(columns, outputs), memory)))
+                        ReaderKind::Text(Box::new(TextReader::new(levels, wide, pages, text, memory)))
                     } else {
                         ReaderKind::Numbers(Box::new(ColumnReader::new(ty.stored(), *physical, *conversion, levels, pages, numbers, memory)))
                     }
@@ -1138,9 +1142,7 @@ impl ParquetTable {
             };
             readers.push(Reader { kind, next: 0, place });
         }
-        let find = |column: usize| wanted.iter().enumerate().find_map(|(i, (_, outputs))| Some((i, outputs.iter().position(|output| *output == column)?)));
-        let outputs = (0..columns.columns.len()).map(find).collect();
-        Ok(RowGroupBatch { readers, outputs, row_groups: &file.metadata.row_groups, row_group: morsel.row_group, before: None, start: 0, rows: 0 })
+        Ok(RowGroupBatch { readers, row_groups: &file.metadata.row_groups, row_group: morsel.row_group, before: None, start: 0, rows: 0 })
     }
 }
 
@@ -1159,7 +1161,6 @@ impl Morsel {
 
 /// What a scan does with all of its morsels.
 pub(crate) struct Reading<'a> {
-    pub chosen: Option<&'a ChosenRows>,
     pub skipping: &'a Skipping,
     /// The columns of the table that it wants. What's fetched goes by these, also if a file has them in another way.
     pub columns: &'a TextKernels<'a>,
@@ -1205,8 +1206,6 @@ enum ReaderKind<'a> {
 /// The current batch of a row group.
 struct RowGroupBatch<'a> {
     readers: Vec<Reader<'a>>,
-    /// Where each column of the query is: its reader, and which of its outputs it is. Nothing asks for the others, because they aren't in the file, or are calculated from others.
-    outputs: Vec<Option<(usize, usize)>>,
     /// All row groups of its file, and the number of its own.
     row_groups: &'a [RowGroup],
     row_group: usize,
@@ -1217,70 +1216,59 @@ struct RowGroupBatch<'a> {
     rows: usize,
 }
 
-impl RowGroupBatch<'_> {
+impl<'a> RowGroupBatch<'a> {
     /// Moves on to other rows, after all that it had before.
     fn start(&mut self, start: usize, rows: usize) {
         (self.start, self.rows) = (start, rows);
     }
 
-    /// `are_last` is whether nothing will need other rows of the batch, if there are some.
-    fn read(&mut self, column: usize, rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
-        let (reader, output) = self.outputs[column].expect("it's a column of the file");
-        let place = self.readers[reader].place;
-        reading(|| place.to_string(), || self.read_trusted((reader, output), rows, are_last))
-    }
-
     /// Panics if the file is broken.
-    fn read_trusted(&mut self, (reader, output): (usize, usize), rows: Option<&[u32]>, are_last: bool) -> Result<Option<ColumnBatch>> {
-        let Reader { kind, next, .. } = &mut self.readers[reader];
-        let end = self.start + self.rows;
-        Ok(match kind {
+    fn read_trusted(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<ColumnValues>> {
+        let Reader { kind, next, .. } = &mut self.readers[column];
+        if matches!(kind, ReaderKind::Presence(_)) && rows.is_some() {
             // Picking some of the rows wouldn't be faster.
-            ReaderKind::Presence(_) if rows.is_some() => None,
+            return Ok(None);
+        }
+        assert!(*next <= self.start, "nothing is read twice");
+        let skipped = self.start - std::mem::replace(next, self.start + self.rows);
+        Ok(Some(match kind {
             ReaderKind::Presence(reader) => {
-                assert!(*next <= self.start, "nothing is read twice");
-                reader.skip(self.start - std::mem::replace(next, end));
-                Some(reader.read(self.rows))
+                reader.skip(skipped);
+                ColumnValues::Rows(reader.read(self.rows))
             }
             ReaderKind::Numbers(reader) => {
-                assert!(*next <= self.start, "nothing is read twice");
-                reader.skip(self.start - std::mem::replace(next, self.start));
-                let batch = match rows {
-                    None => Some(reader.read(self.rows)),
-                    Some(rows) => reader.read_some(self.rows, rows),
+                reader.skip(skipped);
+                let Some(rows) = rows else { return Ok(Some(ColumnValues::Rows(reader.read(self.rows)))) };
+                let Some(some) = reader.read_some(self.rows, rows) else {
+                    *next = self.start;
+                    return Ok(None);
                 };
-                if batch.is_some() {
-                    *next = end;
-                }
-                batch
+                ColumnValues::Rows(some)
             }
             ReaderKind::Text(reader) => {
-                let before = std::mem::replace(next, end);
-                if before < end {
-                    reader.skip(self.start - before);
-                    reader.load(self.rows, rows, are_last);
-                }
-                Some(reader.output(output, rows)?)
+                reader.skip(skipped);
+                reader.load(self.rows, rows);
+                ColumnValues::Texts(reader.texts())
             }
             ReaderKind::Lists(reader) => {
-                let before = std::mem::replace(next, end);
-                if before < end {
-                    reader.skip(self.start - before)?;
-                    reader.load(self.rows, rows, are_last)?;
-                }
-                Some(reader.output(output, rows)?)
+                reader.skip(skipped)?;
+                ColumnValues::Texts(reader.load(self.rows, rows)?)
             }
-        })
+        }))
+    }
+
+    /// A reader of lists, how many rows it has to skip, or `None` if it's done with this batch already, and where it is.
+    fn lists(&mut self, column: usize) -> (&mut ListReader<'a>, Option<usize>, Place<'a>) {
+        let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[column] else { unreachable!("it has lists") };
+        let before = std::mem::replace(next, self.start + self.rows);
+        (reader, self.start.checked_sub(before), *place)
     }
 }
 
-impl Columns for RowGroupBatch<'_> {
-    fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        Ok(self.read(column, None, false)?.expect("all rows can always be read"))
-    }
-
-    fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>> {
-        self.read(column, Some(rows), are_last)
+impl ReadBatch for RowGroupBatch<'_> {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<ColumnValues>> {
+        let place = self.readers[column].place;
+        Ok(reading(|| place.to_string(), || self.read_trusted(column, rows))?)
     }
 
     /// They are the numbers of the rows.
@@ -1293,38 +1281,52 @@ impl Columns for RowGroupBatch<'_> {
         }
     }
 
-    fn has_list_values(&self, column: usize) -> bool {
-        self.outputs[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.needs_only_lists()))
+    fn answers(&self, column: usize) -> bool {
+        matches!(&self.readers[column].kind, ReaderKind::Lists(reader) if reader.has_questions())
     }
 
-    fn has_items(&self, column: usize) -> bool {
-        self.outputs[column].is_some_and(|(reader, _)| matches!(&self.readers[reader].kind, ReaderKind::Lists(reader) if reader.has_values_at_places()))
-    }
-
-    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
-        let (reader, _) = self.outputs[column].expect("it's a column of the file");
-        let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
-        let read = || {
-            assert!(*next <= self.start, "nothing is read twice");
-            reader.skip(self.start - std::mem::replace(next, self.start + self.rows))?;
-            reader.values_at(places, self.rows, rows)
+    fn answer(&mut self, column: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> extension::Result<ColumnBatch> {
+        let all = self.rows;
+        let (reader, skipped, place) = self.lists(column);
+        let answer = || {
+            if let Some(skipped) = skipped {
+                reader.skip(skipped)?;
+                reader.answer(all, rows, are_last)?;
+            }
+            reader.answered(output, all, rows)
         };
-        reading(|| place.to_string(), read)
+        Ok(reading(|| place.to_string(), answer)?)
     }
 
-    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
-        let (reader, _) = self.outputs[column].expect("it's a column of the file");
-        let Reader { kind: ReaderKind::Lists(reader), next, place } = &mut self.readers[reader] else { unreachable!("it has lists") };
+    fn has_list_values(&self, column: usize) -> bool {
+        matches!(&self.readers[column].kind, ReaderKind::Lists(_))
+    }
+
+    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> extension::Result<ListValues> {
+        let all = self.rows;
+        let (reader, skipped, place) = self.lists(column);
         let read = || {
-            let end = self.start + self.rows;
-            if *next < end {
-                reader.skip(self.start - *next)?;
-                reader.start_values(self.rows);
-                *next = end;
+            if let Some(skipped) = skipped {
+                reader.skip(skipped)?;
+                reader.start_values(all);
             }
             reader.next_values(rows)
         };
-        reading(|| place.to_string(), read)
+        Ok(reading(|| place.to_string(), read)?)
+    }
+
+    fn has_items(&self, column: usize) -> bool {
+        matches!(&self.readers[column].kind, ReaderKind::Lists(reader) if reader.has_values_at_places())
+    }
+
+    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> extension::Result<Vec<ColumnBatch>> {
+        let all = self.rows;
+        let (reader, skipped, place) = self.lists(column);
+        let read = || {
+            reader.skip(skipped.expect("nothing is read twice"))?;
+            reader.values_at(places, all, rows)
+        };
+        Ok(reading(|| place.to_string(), read)?)
     }
 }
 

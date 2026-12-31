@@ -23,6 +23,7 @@ mod file_table;
 mod find;
 mod first;
 mod formats;
+mod from_file;
 mod group_table;
 mod groups;
 #[cfg(test)]
@@ -37,9 +38,11 @@ mod lines;
 mod memory;
 mod opening;
 mod order;
+mod outputs;
 mod parquet;
 mod pipes;
 mod patterns;
+mod pick;
 mod pieces;
 mod process;
 mod program;
@@ -452,6 +455,8 @@ pub struct Engine {
 struct ColumnBuffers {
     parquet: Vec<parquet::Buffers>,
     lines: lines::Buffers,
+    /// For what's calculated from each column of a file.
+    outputs: Vec<outputs::OutputsBuffers>,
 }
 
 impl Engine {
@@ -865,12 +870,14 @@ impl Engine {
             (Table::Files(files @ FileTable { contents: Contents::Parquet(table), .. }), Morsel::Parquet(morsel, data)) => {
                 let give = |morsel| give(Morsel::Parquet(morsel, data.clone()));
                 let sharing = Sharing { helpers, give: &give, least: self.options.parts.least, given: &given };
-                let reading = Reading { chosen, skipping: &skipping, columns: kernels, stop };
-                files.read(morsel.file, kernels, casts, sink, |columns, sink| table.run(morsel, &data, &reading, columns, &mut buffers.parquet, memory, sink, &sharing))
+                let reading = Reading { skipping: &skipping, columns: kernels, stop };
+                let chosen = chosen.map(|chosen| (chosen, table.parts_in(&morsel)));
+                let ColumnBuffers { parquet, outputs, .. } = buffers;
+                files.read(morsel.file, (kernels, casts), chosen, (outputs, memory), sink, |columns, to| table.run(morsel, &data, &reading, columns, parquet, memory, to, &sharing))
             }
             (Table::Files(files), Morsel::Lines(morsel, data)) => {
                 let lines = lines.get().expect("the scan has started");
-                files.read(morsel.file, kernels, casts, sink, |_, sink| lines.run(morsel, data, &mut buffers.lines, memory, sink, stop))
+                files.read_calculated(morsel.file, kernels, casts, sink, |sink| lines.run(morsel, data, &mut buffers.lines, memory, sink, stop))
             }
             _ => unreachable!("morsels belong to their table"),
         };

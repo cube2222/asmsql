@@ -12,7 +12,7 @@
 
 use crate::{
     Engine, Error, Part, Result,
-    batch::{Columns, ListValues, Picked, Results, TextKernels, WorkBuffers},
+    batch::{Columns, Picked, Results, TextKernels, WorkBuffers},
     kernels::compile,
     limit::QueryMemory,
     parquet::bits_at,
@@ -22,6 +22,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{Added, Bytes, ColumnBatch, ColumnType, Facts, JsonRows, JsonWay, PipelineColumn, ROWS_PER_STEP, Scan, TEXT_SLACK, TextFunction, Type, UnnestColumn, UnnestScan, Unnested, WorkSize, error_at, json_values::{MISSING, items::{self, ItemsFn, ItemsState, JsonItems}}, lists, unnest::{SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest}};
+use extension::ListValues;
 use std::{ptr::{null, null_mut}, slice::from_raw_parts, sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 pub struct UnnestTable {

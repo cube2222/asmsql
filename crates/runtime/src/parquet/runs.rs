@@ -5,7 +5,6 @@ use crate::{broken::require, kernels::{levels_reached, unpack_levels}};
 #[cfg(test)]
 use compiler::levels::PACKED_SLACK;
 use compiler::levels::LEVELS_AT_ONCE;
-use std::ops::Range;
 
 /// What the definition levels of a column mean, if there are no lists. Such a level says how much of what's around a value is there: for a field of a struct that can be null
 /// as well, it's 0 without the struct, 1 if only the field is null, and 2 for a value.
@@ -133,27 +132,6 @@ fn set_bits(bitmap: &mut [u8], at: usize, count: usize, bits: impl Fn(usize) -> 
         done += n;
     }
     set
-}
-
-/// Finds out which rows have a value, given the bits of all rows, and where these values are among those that come after the
-/// row `first`. The rows are in order. Sets their bits by their places in `rows`, but only looks at those in the range.
-pub fn find_present(valid: &[u8], first: usize, rows: &[u32], range: Range<usize>, positions: &mut Vec<u32>, bits: &mut [u8]) {
-    positions.clear();
-    let before = |row: usize| (valid[row / 8] & ((1 << (row % 8)) - 1)).count_ones();
-    // How many values there are before the current byte.
-    let (mut byte, mut count) = (first / 8, before(first).wrapping_neg());
-    for i in range {
-        let row = rows[i] as usize;
-        while byte < row / 8 {
-            count = count.wrapping_add(valid[byte].count_ones());
-            byte += 1;
-        }
-        let bit = valid[byte] >> (row % 8) & 1;
-        if bit == 1 {
-            positions.push(count.wrapping_add(before(row)));
-        }
-        bits[i / 8] |= bit << (i % 8);
-    }
 }
 
 /// At least 56 bits, starting with any one. There are zeros after the end of the data.

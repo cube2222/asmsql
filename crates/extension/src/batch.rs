@@ -2,6 +2,8 @@
 //!
 //! It never checks any of this, so whoever makes a batch has to guarantee what's said here. That's the case for files as well that come from somebody that nobody trusts.
 
+use crate::Result;
+
 /// How many rows the generated code gets at once. A multiple of 64, so that batches start at whole
 /// words of a bitmap.
 pub const BATCH: usize = 2048;
@@ -19,6 +21,97 @@ pub struct ColumnBatch {
     /// A bit for each row, set if it isn't null. Only used by the code for batches with nulls. It must
     /// be possible to read up to the next multiple of 64 rows.
     pub valid: *const u8,
+}
+
+/// What a reader has of a column for the rows of a batch. Everything that these point to stays as it is until the next batch.
+#[derive(Clone, Copy, Debug)]
+pub enum Values {
+    /// A value for each row.
+    Rows(ColumnBatch),
+    Texts(Texts),
+}
+
+/// Texts, or something else that's stored like them. Nulls leave no gaps.
+#[derive(Clone, Copy, Debug)]
+pub struct Texts {
+    pub values: TextValues,
+    /// How many there are.
+    pub count: usize,
+    /// For how many rows: those that were asked for, or all of the batch, because the reader had to go through these anyway.
+    pub rows: usize,
+    /// A bit for each row, set if it has one. Null if all of them do. It must be possible to read up to the next multiple of 64 rows.
+    pub valid: *const u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum TextValues {
+    /// It must be possible to read [`ROWS_PER_STEP`] more of them.
+    Texts(*const Bytes),
+    /// The number of an entry in the dictionary for each text, followed by 7 zeros. The engine doesn't look whether there is such an entry, so whoever reads the codes from a file has to.
+    Codes(*const u32, Dictionary),
+}
+
+/// The engine only calculates a function once for each entry, unless few rows are left.
+#[derive(Clone, Copy, Debug)]
+pub struct Dictionary {
+    pub entries: *const Bytes,
+    /// At least one, because the zeros after the codes are looked up as well. After the last entry, [`TEXT_SLACK`] more bytes can be read.
+    pub count: usize,
+    /// Results for the entries are kept for as long as this stays the same. So another dictionary of the same column needs another number.
+    pub number: u64,
+}
+
+/// The rows that a reader of a file is at. The engine only asks for a column once something needs it. The columns are those of the file that a scan needs, in the order in which they first
+/// come among the columns of the scan.
+pub trait ReadBatch {
+    /// A column in all rows, or only in some of them, because nothing needs the others. After the numbers of these come 7 more that are 0. `None` if it isn't faster than reading all of them.
+    /// Only [`Texts`] can also be for all rows if just some were asked for.
+    ///
+    /// It's called once for each column that isn't [answered](Self::answers), or a second time for all rows if it was `None`.
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>>;
+
+    /// Where rows are in their file, for all of the batch or for some of them, after what's in there already. No other row of the file has the same place, and later ones have larger places.
+    /// That can be the number of the row, or where its line starts, up to 2^40.
+    fn places(&mut self, rows: Option<&[u32]>, places: &mut Vec<i64>);
+
+    /// Whether the reader calculates everything itself that the query needs of a column, because that's faster than making its values.
+    fn answers(&self, _column: usize) -> bool {
+        false
+    }
+
+    /// One of these results, by its number among those of the column. If it's asked for only some rows, `are_last` is whether no other column needs any more of them. Then it can only be asked
+    /// for fewer rows later.
+    fn answer(&mut self, _column: usize, _output: usize, _rows: Option<&[u32]>, _are_last: bool) -> Result<ColumnBatch> {
+        unreachable!("it has no answers")
+    }
+
+    /// Whether the values of the lists in a column can be read without making the lists. It's only asked if nothing else is needed of them.
+    fn has_list_values(&self, _column: usize) -> bool {
+        false
+    }
+
+    /// Those values. Each call returns the next ones of the batch, up to 2,048, and writes the row of each if that's needed. There has to be room for one more. After the last one,
+    /// there are none. They are valid until the next call for the same column.
+    fn list_values(&mut self, _column: usize, _rows: Option<&mut [u32]>) -> Result<ListValues> {
+        unreachable!("the lists have to be read")
+    }
+
+    /// Whether single values of the lists in a column can be read without making the lists.
+    fn has_items(&self, _column: usize) -> bool {
+        false
+    }
+
+    /// Those values. For each of them, there's the place in the list for each row of the batch, where 1 is the first one, -1 the last one, and 0 none. If only some rows are needed, the others
+    /// can have anything.
+    fn items(&mut self, _column: usize, _places: &[Vec<i64>], _rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
+        unreachable!("the lists have to be read")
+    }
+}
+
+/// See [`ReadBatch::list_values`].
+pub struct ListValues {
+    pub values: ColumnBatch,
+    pub count: usize,
 }
 
 /// A string the way generated code sees it: its length in 32 bits, and then all of its bytes with zeros after

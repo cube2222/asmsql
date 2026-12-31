@@ -13,7 +13,7 @@ use crate::{
     batch::{Batch, Columns, OfTable, TableKernel},
     best::Best,
     broken::fail,
-    bound::{Bound, TextBound},
+    bound::{Bound, of_text},
     copy::{RowWriter, Target},
     first::FirstRows,
     kernels::compile,
@@ -154,7 +154,7 @@ impl<'a> Results<'a> {
             a_word.cmp(b_word).then(if key.descending { order.reverse() } else { order })
         };
         let Some((word, text)) = rows.chunks_exact(order.words).map(start).max_by(compare) else { return };
-        let new = Bound { word, text: Some(TextBound::new(unsafe { text.bytes() }, order)) };
+        let new = Bound { word, text: Some(of_text(unsafe { text.bytes() }, order)) };
         let mut largest = self.largest_text.lock().unwrap();
         if largest.as_ref().is_none_or(|largest| largest.is_stricter(&new)) {
             *largest = Some(new);
@@ -554,7 +554,7 @@ impl<'a> Writer<'a> {
             // The best string is an empty one. In a descending order, that's never at zero, unless it's null.
             let has_better = bound.iter().any(|word| *word > 0) || strings.iter().any(|text| !text.is_empty());
             if order.first_text().is_some() {
-                text = Some(TextBound::new(unsafe { strings[0].bytes() }, order));
+                text = Some(of_text(unsafe { strings[0].bytes() }, order));
             }
             bound.extend(strings.iter().flat_map(|text| [text.first, text.rest]));
             has_better

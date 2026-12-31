@@ -317,13 +317,12 @@ impl Engine {
         // The rest is for files that are open.
         let most = self.options.memory / 2;
         let with = |first| ReadWith {
-            scan,
             wanted,
             chosen: None,
+            finds_places: scan.finds_places,
             is_sample: false,
             is_alone: false,
             threads: self.options.threads,
-            options: &self.options,
             most,
             first,
             limit: Some((rows, MOST_ROWS)),
@@ -334,7 +333,7 @@ impl Engine {
             stop,
         };
         // The first files say how far to read ahead.
-        let Reading { each, ahead: [start_with, most_ahead], in_order, .. } = table.first().start(with(0));
+        let Reading { each, ahead: [start_with, most_ahead], in_order, .. } = table.first().start(scan, with(0));
         let (budget, threads) = (Budget::new(start_with, most_ahead), if in_order { 1 } else { fitting(self.options.threads, each, memory, stop) });
         // Whoever makes the morsels waits if nobody needs them yet.
         let (to_fetch, mut morsels) = mpsc::channel(if scan.can_end_early { 1 } else { 1 << 10 });
@@ -400,7 +399,7 @@ impl Engine {
                     };
                     let Chunk { table, memory: held } = chunk;
                     files += table.files().len();
-                    let Reading { parts, reader, count: left, numbers, .. } = table.start(with(morsels));
+                    let Reading { parts, reader, count: left, numbers, .. } = table.start(scan, with(morsels));
                     // They'd know that they have too many rows before anything is read.
                     if table.known().is_some_and(|known| rows.fetch_add(known.table.pieces().iter().map(|piece| piece.rows).sum(), Relaxed) > MOST_ROWS) {
                         return Err(Error::NeedsAllFiles);

@@ -4,10 +4,14 @@ use crate::{
     bound::{Bound, Start},
     extremes::Extremes,
     file_columns::FileColumns,
+    reader::BestPieces,
 };
 use compiler::{BestFirst, Condition, ExtremeColumn, FirstKey, Scan, Type};
-use extension::{Piece, Statistics};
-use std::collections::{BTreeSet, HashSet};
+use extension::{BestKey, BestRows, KeyOrder, Piece, Statistics};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 /// A table that knows something about its pieces.
 pub trait Pieces {
@@ -36,16 +40,6 @@ pub struct Known<'t> {
     pub of_files: &'t FileColumns,
     /// Pieces that no scan reads, because everything about them is known.
     pub left_out: &'t HashSet<usize>,
-}
-
-/// In which order to read some pieces, if only the best rows are needed.
-pub struct BestPieces {
-    /// Which ones come first, by their places among those that were asked for.
-    pub order: Vec<usize>,
-    /// The first start that the rows of each one can have, for each key.
-    pub least: Vec<Vec<Start>>,
-    /// For each key, a bound for the best rows, if there are as many as needed and all of them pass the filter.
-    pub bounds: Vec<Bound>,
 }
 
 impl<'t> Known<'t> {
@@ -126,13 +120,14 @@ impl<'t> Known<'t> {
     }
 
     /// Puts the pieces first that can have the best rows by any of the keys. For groups, the bounds are only a guess, as if the first piece had enough of them.
-    pub fn best_first(&self, pieces: &[usize], BestFirst { keys, needed, are_groups }: &BestFirst) -> BestPieces {
+    /// Also returns for each key a bound for the best rows, if there are as many as needed and all of them pass the filter.
+    pub fn best_first(&self, pieces: &[usize], BestFirst { keys, needed, are_groups }: &BestFirst) -> (BestPieces, Vec<Bound>) {
         let mut least: Vec<Vec<Start>> = pieces.iter().map(|_| vec![]).collect();
         // Where each piece comes by any of the keys.
         let mut places = vec![usize::MAX; pieces.len()];
         let mut order: Vec<usize> = (0..pieces.len()).collect();
         let bounds = keys.iter().map(|key| {
-            let descending = key.text.is_some_and(|text| text.descending);
+            let descending = is_descending(key);
             let mut most = vec![];
             for (number, least) in pieces.iter().zip(&mut least) {
                 let [first, last] = self.ends_by(*number, key);
@@ -143,9 +138,11 @@ impl<'t> Known<'t> {
             order.iter().enumerate().for_each(|(at, place)| places[*place] = places[*place].min(at));
             Bound::of_enough(most, if *are_groups { 1 } else { *needed }, descending)
         });
-        let bounds = bounds.collect();
+        let bounds: Vec<Bound> = bounds.collect();
         order.sort_by_key(|place| places[*place]);
-        BestPieces { order, least, bounds }
+        let can_be_good = |least: &&Vec<Start>| least.iter().zip(&bounds).any(|(least, bound)| bound.admits(least));
+        let probably = least.iter().filter(can_be_good).count();
+        (BestPieces { order, least, probably }, bounds)
     }
 
     fn ends_by(&self, number: usize, key: &FirstKey) -> [Start; 2] {
@@ -163,8 +160,27 @@ fn extremes_of(known: &Statistics) -> Option<[Option<i64>; 2]> {
     ends.map(|(min, max)| [Some(min), Some(max)])
 }
 
+/// The same for formats, which look at smaller pieces such as pages.
+pub fn best_rows(BestFirst { keys, needed, are_groups }: &BestFirst, is_filtered: bool) -> BestRows {
+    let key = |key: &FirstKey| BestKey { column: key.column, descending: is_descending(key), order: Arc::new(ByKey(key.clone())) };
+    BestRows { keys: keys.iter().map(key).collect(), needed: *needed, is_certain: !is_filtered && !are_groups }
+}
+
+fn is_descending(key: &FirstKey) -> bool {
+    key.text.is_some_and(|text| text.descending)
+}
+
+#[derive(Debug)]
+struct ByKey(FirstKey);
+
+impl KeyOrder for ByKey {
+    fn ends(&self, known: &Statistics, rows: usize, ty: Type) -> [Start; 2] {
+        ends_by(&self.0, known, rows, ty)
+    }
+}
+
 /// The first and the last start that rows can have by a key, given what's known about its column.
-pub fn ends_by(key: &FirstKey, known: &Statistics, rows: usize, ty: Type) -> [Start; 2] {
+fn ends_by(key: &FirstKey, known: &Statistics, rows: usize, ty: Type) -> [Start; 2] {
     if key.text.is_some() {
         let texts = (known.nulls != Some(rows)).then_some(known.texts);
         return key.first_texts(texts, known.can_have_nulls()).map(Start::from);

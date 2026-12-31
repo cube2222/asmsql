@@ -5,13 +5,13 @@
 //! ```
 
 use crate::{
-    Error, Options, Result,
+    Error, Result,
+    bound::Start,
     chosen::ChosenRows,
     from_file::FromFile,
     limit::{QueryMemory, ReadMemory},
     schedule::{Budget, BufferPool, Fetch, Fetched, Helpers, Stop},
 };
-use compiler::Scan;
 use extension::Wanted;
 use futures_util::stream::BoxStream;
 use std::{
@@ -32,18 +32,42 @@ pub struct Part {
     pub data: Option<Fetched>,
 }
 
-/// Everything that a scan knows and offers.
+/// What a scan needs of some files, going by everything that the engine knows about them.
+pub struct NeededFiles {
+    /// For each file, whether it's needed.
+    pub files: Vec<bool>,
+    /// If the table has [pieces](crate::skipping::Pieces): the numbers of those that are needed, in the order of the table. No others may be read, because what the engine knows about them can be a part of
+    /// the result already.
+    pub pieces: Vec<usize>,
+    /// If only the best rows are needed.
+    pub best: Option<BestPieces>,
+    /// Whether the files are somewhere else, so that every read takes a while to start.
+    pub is_remote: bool,
+}
+
+/// In which order to read some pieces, if only the best rows are needed.
+pub struct BestPieces {
+    /// Which ones come first, by their places among those that are needed.
+    pub order: Vec<usize>,
+    /// The first start that the rows of each one can have, for each key.
+    pub least: Vec<Vec<Start>>,
+    /// How many of them, from the first one on, probably have all of these rows.
+    pub probably: usize,
+}
+
+/// Everything else that a scan knows and offers.
 #[derive(Clone, Copy)]
 pub struct ReadWith<'s> {
-    pub scan: &'s Scan,
     pub wanted: &'s Wanted,
+    /// If single rows are read again, which ones.
     pub chosen: Option<&'s ChosenRows>,
+    /// Whether every part of the table has to have its own number, also those that aren't read, because single rows are read again later.
+    pub finds_places: bool,
     /// Whether it should only read a few rows, from many places.
     pub is_sample: bool,
     /// Whether these are all files of the table, and not only some of many.
     pub is_alone: bool,
     pub threads: usize,
-    pub options: &'s Options,
     /// How many bytes can be fetched ahead of what's processed.
     pub most: usize,
     /// The number of the first morsel, if others come before these files.

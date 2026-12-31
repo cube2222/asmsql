@@ -73,8 +73,7 @@ pub fn split(stretches: Vec<Stretch>, count: usize, size: usize, filter: Option<
         }
     }
     let Some(key) = filter.and_then(PageFilter::only_key) else { return parts.into() };
-    let descending = key.text.is_some_and(|text| text.descending);
-    let least = |part: &Part| part.stretches.iter().filter_map(|stretch| stretch.least.first()).map(|least| (least.word, least.text_in_order(descending))).min();
+    let least = |part: &Part| part.stretches.iter().filter_map(|stretch| stretch.least.first()).map(|least| (least.word, least.text_in_order(key.descending))).min();
     if parts.iter().all(|part| least(part).is_none()) {
         return parts.into();
     }

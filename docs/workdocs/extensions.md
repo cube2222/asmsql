@@ -89,7 +89,7 @@ struct Wanted {
 | **`Reading`** also says how many parts there are, how much memory a thread takes, how far to read ahead, and whether one thread should read all parts in their order | All of them can have defaults. Without them, the engine reads ahead as far as there's room |
 | **`Reader::feeders` and `feed`** | Threads that make more parts, for large gzip and zstd files. That's gone once the engine decompresses files for all formats (step 4) |
 | **`Reader::finish`** | Notes for the record of a statement |
-| **`ReadWith`** | What becomes `Wanted` and `Services`. `scan` is only left for the best rows and for samples, and `failure`, `pool`, `io` and `limit` only for CSV and JSON |
+| **`ReadWith`** | What becomes `Wanted` and `Services`. `failure`, `pool`, `io` and `limit` are only there for CSV and JSON |
 
 **What it may do** saves work, and a format that ignores all of it still returns the right result:
 
@@ -117,8 +117,8 @@ struct Wanted {
   | `Fetch` | Moves together with `Fetched`, the budget for memory, and what says when to stop, from `schedule.rs` |
   | `Helping` | A trait with two functions: how many threads have nothing to do, and giving them some of a part |
   | `FromFile` | A trait with what a reader calls: passing on a batch, starting and ending a morsel or a file, and errors that only count if nobody has enough rows before them |
-  | `FileTable` | Only what formats ask it: which files and pieces are needed, and whether they're somewhere else |
-  | `ReadWith` | `Wanted`, and the services for memory, threads and fetching. It still has the scan and all options of the engine |
+  | `NeededFiles` | It can move as it is. It says which files and pieces are needed, instead of `FileTable` |
+  | `ReadWith` | `Wanted`, and the services for memory, threads and fetching |
 
   And the engine's own `Result`, in places where it only passes on errors of a query. For these, `extension::Error` has `Engine` already.
 
@@ -155,7 +155,7 @@ struct Wanted {
 - **For the numbers of rows, a reader says where they are in their file:** the number of the row, or where its line starts. Any number below 2^40 works, as long as no other row of the file has it. The engine adds the number of the file.
 - **A reader says which file it goes on with.** Usually that's the one of its part. But a thread that reads CSV or JSON can also take over a part of another file that had to wait for the ones before it.
 - **Estimates have a type of their own:** about how many rows, different values and nulls there are, and about what the smallest and largest value is. PostgreSQL only has these. If they came through `statistics`, somebody could leave out rows because of them by mistake. With another type, that can't even be compiled. For files, they're calculated from `statistics` by default.
-- **The order of the best rows isn't a hint,** as in `ORDER BY t DESC LIMIT 10`. It depends on how the engine packs rows for sorting. With pieces, the engine takes care of it. Parquet also leaves out single pages because of it, and still asks the engine's own types for that. Before it moves into a crate, either pages become pieces within pieces, or that needs a small trait.
+- **The order of the best rows is a hint,** as in `ORDER BY t DESC LIMIT 10` (`BestRows` in `extension/src/best.rs`). With pieces, the engine finds out which ones come first. Parquet also leaves out single pages: it asks the hint where the rows of a page can start in the order of the query, given their statistics. So a format doesn't have to know how the engine packs rows for sorting.
 - **The engine only asks for the next part if not too many are waiting.** How far that is depends on the query: with a `LIMIT`, it starts small.
 
 ### A source has tables

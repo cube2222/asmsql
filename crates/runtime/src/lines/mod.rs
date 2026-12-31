@@ -32,11 +32,10 @@ use crate::{
     Column, Error, Estimate, Facts, Result, Schema, Zone,
     broken::{broken, catch, fail},
     decompress::{self, Decompressor},
-    file_table::FileTable,
     formats::{Contents, NewTable, Sample, TableFormat, TableOpener},
     from_file::FromFile,
     limit::{QueryMemory, Counted, ReadMemory},
-    reader::{Failure, Helping, Own, Part, ReadWith, Reader, Reading},
+    reader::{Failure, Helping, NeededFiles, Own, Part, ReadWith, Reader, Reading},
     schedule::{Budget, BufferPool, Fetch, Fetched, Stop},
     storage::Storage,
 };
@@ -604,9 +603,10 @@ impl Contents for LineTable {
         Schema { read_as: self.read_as.clone(), ..Schema::new(self.names.iter(), self.facts.clone()) }
     }
 
-    fn read<'s>(self: Arc<Self>, files: &FileTable, with: ReadWith<'s>) -> Reading<'s> {
-        let ReadWith { scan, wanted, threads, most, first: number, is_alone, stop, .. } = with;
-        let (needed, (pieces, in_order)) = (&files.needed_files(scan), self.pieces(scan.enough, threads));
+    fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        let ReadWith { wanted, threads, most, first: number, is_alone, stop, .. } = with;
+        let (NeededFiles { files: needed, is_remote, .. }, hints) = (&needed, &wanted.hints);
+        let (pieces, in_order) = self.pieces(hints.enough, threads);
         if is_alone {
             stop.note(|| self.reading(needed));
         }
@@ -623,14 +623,14 @@ impl Contents for LineTable {
             // There's only room for one at a time.
             () if in_order => [first(1); 2],
             // If the lines are longer than in the sample, it goes on after these.
-            () if let Some(rows) = scan.enough => [self.usual_size(rows).saturating_add(first(1)), most],
-            () if scan.can_end_early => [first(threads), most],
-            () if files.is_remote() || !is_alone => [most; 2],
+            () if let Some(rows) = hints.enough => [self.usual_size(rows).saturating_add(first(1)), most],
+            () if hints.can_end_early => [first(threads), most],
+            () if *is_remote || !is_alone => [most; 2],
             () => [START_MEMORY.max(first(2 * threads)), most],
         };
         let parts = self.morsels(needed, pieces, number).map(|(morsel, fetch)| (morsel.into(), fetch));
         // If there are more files after these, they need room as well.
-        let pieces_ahead = if in_order { 0 } else if files.is_remote() && is_alone { 8 } else { 2 };
+        let pieces_ahead = if in_order { 0 } else if *is_remote && is_alone { 8 } else { 2 };
         let reader = Scan { streamed, ahead: pieces_ahead, ..Scan::new(self.clone(), needed, pieces, with) };
         let (numbers, count) = self.count_morsels(needed, pieces);
         Reading { parts: stream::iter(parts).boxed(), reader: Box::new(reader), count, may_share: false, numbers, each: self.usual_memory(wanted, pieces), ahead, in_order }

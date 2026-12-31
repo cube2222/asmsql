@@ -1,6 +1,6 @@
 //! What a query wants of a table. A format has to return the columns, and can ignore everything else.
 
-use crate::{ColumnType, Condition, KeyCondition, TextCondition, TextKeyCondition, Type};
+use crate::{BestRows, ColumnType, Condition, KeyCondition, TextCondition, TextKeyCondition, Type};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +31,8 @@ pub struct Hints {
     pub text_key_conditions: Vec<TextKeyCondition>,
     /// Only so many of the first rows matter.
     pub enough: Option<usize>,
+    /// Only the best rows matter.
+    pub best: Option<BestRows>,
     /// Whether the query probably doesn't need all of the table.
     pub can_end_early: bool,
 }

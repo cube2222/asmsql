@@ -10,7 +10,7 @@ use crate::{
     formats::{Contents, TableOpener},
     from_file::FromFile,
     limit::ReadMemory,
-    reader::{Helping, Part, ReadWith, Reader, Reading},
+    reader::{Helping, NeededFiles, Part, ReadWith, Reader, Reading},
     sink::Sink,
     skipping::Known,
     union::SideSink,
@@ -189,9 +189,21 @@ impl FileTable {
         self.columns.needed_files(scan)
     }
 
-    /// Starts to read the files.
-    pub(crate) fn start<'s>(&self, with: ReadWith<'s>) -> Reading<'s> {
-        self.contents.clone().read(self, with)
+    /// Starts to read what a scan needs of the files.
+    pub(crate) fn start<'s>(&self, scan: &Scan, with: ReadWith<'s>) -> Reading<'s> {
+        // Nobody knows where the first of the chosen rows are.
+        let enough = scan.enough.filter(|_| with.chosen.is_none());
+        let pieces: Vec<usize> = self.known().into_iter().flat_map(|known| known.needed(scan, enough)).collect();
+        let best_pieces = scan.best_first.as_ref().zip(self.known()).map(|(best, known)| known.best_first(&pieces, best));
+        if let Some(best) = &with.wanted.hints.best
+            && best.is_certain
+            && with.chosen.is_none()
+        {
+            let bounds = best_pieces.iter().flat_map(|(_, bounds)| bounds);
+            bounds.enumerate().for_each(|(key, bound)| with.stop.tighten(key, Some(bound.clone())));
+        }
+        let needed = NeededFiles { files: self.needed_files(scan), pieces, best: best_pieces.map(|(best, _)| best), is_remote: self.is_remote() };
+        self.contents.clone().read(needed, with)
     }
 
     /// Everything that's known about its pieces. `None` if nobody knows what they are.

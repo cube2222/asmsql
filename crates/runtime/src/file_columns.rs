@@ -19,6 +19,7 @@ use crate::{
     sink::BATCH,
 };
 use compiler::{Bounds, Bytes, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Type, UnsupportedColumn, Zone, parse_value, without_query};
+use extension::MOST_PLACES;
 use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
 
 const FILE_NAME: &str = "filename";
@@ -60,10 +61,7 @@ fn guess(value: &[u8]) -> Option<Type> {
 }
 
 /// How many bits are for the place of a row in its file.
-const BITS_IN_FILE: u32 = 40;
-
-/// How many places for rows a file can have.
-pub const MOST_PLACES: usize = 1 << BITS_IN_FILE;
+const BITS_IN_FILE: u32 = MOST_PLACES.ilog2();
 
 /// What the numbers of the rows in a file start with. What's added to it says where a row is in there. That can be anything that only this row has, for example where its
 /// line starts.

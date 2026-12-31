@@ -3,7 +3,7 @@
 
 use crate::{
     Error, Result,
-    batch::{Columns, TextKernel, TextKernels},
+    batch::{Columns, TextKernels},
     chosen::OfMorsel,
     file_columns::{FileColumns, OfFile},
     limit::ReadMemory,
@@ -12,8 +12,14 @@ use crate::{
     wanted::InFiles,
 };
 use compiler::ColumnBatch;
-use extension::{ListValues, ReadBatch, Values, WantedColumn};
-use std::ops::Range;
+use extension::{ListValues, PassOn, ReadBatch, Values};
+use std::{
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+/// If a query has started with only some of the files: how many rows were read so far, and for how many it was planned.
+pub type RowLimit<'a> = (&'a AtomicUsize, usize);
 
 /// What a reader passes its batches on to.
 pub struct FromFile<'a, 's> {
@@ -23,6 +29,8 @@ pub struct FromFile<'a, 's> {
     in_files: &'a InFiles,
     columns: Vec<StoredColumn<'a>>,
     memory: &'a ReadMemory<'a>,
+    /// See [`RowLimit`].
+    limit: Option<RowLimit<'a>>,
     sink: &'s mut dyn Sink,
 }
 
@@ -51,57 +59,51 @@ fn made<'o, 'a>(outputs: &'o mut Option<Outputs<'a>>, buffers: &mut Option<&'a m
 
 impl<'a, 's> FromFile<'a, 's> {
     /// For a single file, given which of its rows are chosen, unless that's all of them.
-    pub fn new((kernels, in_files): (&'a TextKernels<'a>, &'a InFiles), (columns, file): (&'a FileColumns, usize), chosen: Option<OfMorsel<'a>>, buffers: &'a mut Vec<OutputsBuffers>, memory: &'a ReadMemory<'a>, sink: &'s mut dyn Sink) -> Self {
+    pub fn new((kernels, in_files): (&'a TextKernels<'a>, &'a InFiles), (columns, file): (&'a FileColumns, usize), chosen: Option<OfMorsel<'a>>, buffers: &'a mut Vec<OutputsBuffers>, (memory, limit): (&'a ReadMemory<'a>, Option<RowLimit<'a>>), sink: &'s mut dyn Sink) -> Self {
         let count = in_files.outputs.len();
         buffers.resize_with(count.max(buffers.len()), Default::default);
         let stored = buffers.iter_mut().take(count).map(|buffers| StoredColumn { outputs: None, buffers: Some(buffers), loaded: None }).collect();
-        FromFile { of_file: OfFile::new(kernels, columns, file), chosen, kernels, in_files, columns: stored, memory, sink }
+        FromFile { of_file: OfFile::new(kernels, columns, file), chosen, kernels, in_files, columns: stored, memory, limit, sink }
     }
+}
 
-    /// What it wants of this file.
-    pub fn columns(&self) -> &'a [WantedColumn] {
-        &self.in_files.wanted.columns
-    }
-
-    /// Whether a value of a list is this text, for one of the [questions](extension::ListQuestion) about a column.
-    pub fn is_same(&self, column: usize, question: usize, text: &[u8]) -> TextKernel<'a> {
-        self.kernels.is_same(self.in_files.asks(self.kernels.columns, column).nth(question).expect("it asks that"), text)
-    }
-
-    /// If the next morsels are from this one. A thread can also go on with a morsel of another file that had to wait.
-    pub fn start_file(&mut self, file: usize) {
+impl PassOn for FromFile<'_, '_> {
+    fn start_file(&mut self, file: usize) {
         self.of_file.start(file);
     }
 
     /// See [`Sink::start_morsel`], and the same goes for the others.
-    pub fn start_morsel(&mut self, number: usize) {
+    fn start_morsel(&mut self, number: usize) {
         self.sink.start_morsel(number);
     }
 
-    pub fn end_morsel(&mut self) {
+    fn end_morsel(&mut self) {
         self.sink.end_morsel();
     }
 
-    pub fn ends_at_errors(&self) -> bool {
+    fn ends_at_errors(&self) -> bool {
         self.sink.ends_at_errors()
     }
 
-    pub fn fail(&mut self, error: Error) -> Result<()> {
-        self.sink.fail(error)
+    fn fail(&mut self, error: extension::Error) -> extension::Result<()> {
+        Ok(self.sink.fail(error.into())?)
     }
 
-    /// Passes the next rows on. The first ones that are chosen are those of the morsel, and `rows` says which of them these are.
-    ///
-    /// # Safety
-    /// Everything that the reader returns has to be readable as its types say.
-    pub unsafe fn batch(&mut self, columns: &mut dyn ReadBatch, rows: Range<usize>) -> Result<()> {
-        let FromFile { of_file, chosen, kernels, in_files, columns: stored, memory, sink } = self;
+    /// The first rows that are chosen are those of the morsel.
+    unsafe fn batch(&mut self, columns: &mut dyn ReadBatch, rows: Range<usize>) -> extension::Result<()> {
+        let FromFile { of_file, chosen, kernels, in_files, columns: stored, memory, limit, sink } = self;
+        if let Some((all, most)) = limit
+            && all.fetch_add(rows.len(), Relaxed) + rows.len() > *most
+        {
+            return Err(Error::NeedsAllFiles.into());
+        }
         stored.iter_mut().for_each(|column| column.loaded = None);
         let mut batch = FileBatch { columns, of_file, kernels, in_files, stored, memory, rows: rows.len() };
         match chosen {
-            Some(chosen) => unsafe { chosen.batch(rows, &mut batch, *sink) },
-            None => unsafe { sink.batch(&mut batch, rows.len()) },
+            Some(chosen) => unsafe { chosen.batch(rows, &mut batch, *sink)? },
+            None => unsafe { sink.batch(&mut batch, rows.len())? },
         }
+        Ok(())
     }
 }
 

@@ -17,11 +17,8 @@
 //! work in the same way, see `objects.rs`.
 
 use super::{Format, compressed::More, marks::Marks, objects::{self, Nesting, Seen}};
-use crate::{
-    Result,
-    limit::{QueryMemory, ReadMemory, Reservation},
-    schedule::{BufferPool, Fetched},
-};
+use crate::Result;
+use extension::{BufferPool, Fetched, Memory, ReadMemory, Taken};
 use compiler::LINES_SLACK;
 use std::{
     collections::BTreeMap,
@@ -97,7 +94,7 @@ impl Deref for Piece {
 pub struct Joined<'a> {
     /// It ends with a line break, even if the file doesn't. After that come [`LINES_SLACK`] more bytes.
     bytes: Vec<u8>,
-    _reservation: Reservation<'a>,
+    _taken: Taken<'a>,
     /// Where it starts in the file.
     pub start: u64,
     /// The number of the piece that it ends in, or how many there are if it ends with the file.
@@ -106,16 +103,16 @@ pub struct Joined<'a> {
 }
 
 impl<'a> Joined<'a> {
-    fn new(parts: Vec<Part<'a>>, ends_in: usize, is_first: bool, memory: &'a QueryMemory) -> Result<Self> {
+    fn new(parts: Vec<Part<'a>>, ends_in: usize, is_first: bool, memory: &'a dyn Memory) -> Result<Self> {
         let room = parts.iter().map(|part| part.bytes.len()).sum::<usize>() + 1 + LINES_SLACK;
-        let _reservation = memory.reserve(room)?;
+        let _taken = Taken::new(room, memory)?;
         let mut bytes = Vec::with_capacity(room);
         parts.iter().for_each(|part| bytes.extend(&part.bytes));
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
             bytes.push(b'\n');
         }
         bytes.resize(bytes.len() + LINES_SLACK, 0);
-        Ok(Joined { bytes, _reservation, start: parts[0].start, ends_in, is_first })
+        Ok(Joined { bytes, _taken, start: parts[0].start, ends_in, is_first })
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -126,7 +123,7 @@ impl<'a> Joined<'a> {
 /// The pieces of a file that aren't done yet. What's copied counts towards the memory of the query, because a line can be as long as the file.
 pub struct Split<'a> {
     progress: Mutex<Progress<'a>>,
-    memory: &'a QueryMemory,
+    memory: &'a dyn Memory,
 }
 
 struct Progress<'a> {
@@ -136,7 +133,7 @@ struct Progress<'a> {
     /// Whether somebody still has to go through the rest of the piece before that, so the state isn't known yet.
     is_open: bool,
     /// What there is of the first line of the file, until it's complete, and if the format needs it.
-    first_line: Option<(Vec<u8>, Reservation<'a>)>,
+    first_line: Option<(Vec<u8>, Taken<'a>)>,
     /// Pieces that wait for this.
     waiting: BTreeMap<usize, Piece>,
     is_abandoned: bool,
@@ -147,7 +144,7 @@ struct Progress<'a> {
 /// for what comes before the end of the first line, and the second one for what comes after the last one.
 pub struct Part<'a> {
     bytes: Vec<u8>,
-    reservation: Reservation<'a>,
+    taken: Taken<'a>,
     start: u64,
     /// Whether neither the start nor the end of the line is in it, but only the middle.
     is_middle: bool,
@@ -157,7 +154,7 @@ impl Part<'_> {
     /// Adds bytes that come right after it.
     pub fn add(&mut self, bytes: &[u8]) -> Result<()> {
         // It often grows by more than it has to.
-        self.reservation.grow_to(2 * (self.bytes.len() + bytes.len()))?;
+        self.taken.grow_to(2 * (self.bytes.len() + bytes.len()))?;
         self.bytes.extend_from_slice(bytes);
         Ok(())
     }
@@ -165,11 +162,11 @@ impl Part<'_> {
 
 impl<'a> Split<'a> {
     /// For a file with this many pieces.
-    pub fn new(pieces: usize, needs_first_line: bool, memory: &'a QueryMemory) -> Self {
-        let part = || Part { bytes: vec![], reservation: memory.nothing(), start: 0, is_middle: false };
+    pub fn new(pieces: usize, needs_first_line: bool, memory: &'a dyn Memory) -> Self {
+        let part = || Part { bytes: vec![], taken: Taken::nothing(memory), start: 0, is_middle: false };
         // The start and the end of the file are parts of the first and the last line.
         let parts = BTreeMap::from([(1, part()), (2 * (pieces + 1), part())]);
-        let first_line = needs_first_line.then(|| (vec![], memory.nothing()));
+        let first_line = needs_first_line.then(|| (vec![], Taken::nothing(memory)));
         let progress = Progress { next: 0, before: Before::default(), is_open: false, first_line, waiting: BTreeMap::new(), is_abandoned: false, parts };
         Split { progress: Mutex::new(progress), memory }
     }
@@ -219,7 +216,7 @@ impl<'a> Split<'a> {
 
     /// A part of a line that starts at this place of the file, without anything in it yet.
     pub fn part(&self, start: u64) -> Part<'a> {
-        Part { bytes: vec![], reservation: self.memory.nothing(), start, is_middle: false }
+        Part { bytes: vec![], taken: Taken::nothing(self.memory), start, is_middle: false }
     }
 
     /// A line that starts and ends in the same piece.
@@ -246,8 +243,8 @@ impl<'a> Split<'a> {
     pub fn join(&self, piece: &Piece, lines: &Option<Range<usize>>) -> Result<Vec<Joined<'a>>> {
         let number = 2 * (piece.number + 1);
         let part = |range: Range<usize>, is_middle| -> Result<Part> {
-            let reservation = self.memory.reserve(range.len())?;
-            Ok(Part { start: piece.start + piece.marks.place(range.start), bytes: piece[range].to_vec(), reservation, is_middle })
+            let taken = Taken::new(range.len(), self.memory)?;
+            Ok(Part { start: piece.start + piece.marks.place(range.start), bytes: piece[range].to_vec(), taken, is_middle })
         };
         let new = match lines {
             None => vec![(number, part(0..piece.len(), true)?)],
@@ -277,9 +274,9 @@ impl<'a> Progress<'a> {
     }
 
     fn add_to_first_line(&mut self, bytes: &[u8], is_over: bool, see_first_line: &impl Fn(&[u8])) -> Result<()> {
-        if let Some((line, reservation)) = &mut self.first_line {
+        if let Some((line, taken)) = &mut self.first_line {
             // It often grows by more than it has to.
-            reservation.grow_to(2 * (line.len() + bytes.len()))?;
+            taken.grow_to(2 * (line.len() + bytes.len()))?;
             line.extend(bytes);
             if is_over {
                 see_first_line(line);
@@ -290,7 +287,7 @@ impl<'a> Progress<'a> {
     }
 
     /// Adds a part, and returns its line if that's complete.
-    fn add(&mut self, number: usize, part: Part<'a>, memory: &'a QueryMemory) -> Result<Option<Joined<'a>>> {
+    fn add(&mut self, number: usize, part: Part<'a>, memory: &'a dyn Memory) -> Result<Option<Joined<'a>>> {
         self.parts.insert(number, part);
         let is_middle = |number: usize| self.parts.get(&number).is_some_and(|part| part.is_middle);
         // Odd numbers are starts of lines.

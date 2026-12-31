@@ -18,7 +18,8 @@
 //! Whatever is wrong between two objects stays there, or gets a special byte. So it's in a line that isn't an object, and whoever reads that one notices it, at the right time.
 
 use super::split::{After, Before, STATES, State};
-use crate::{kernels, schedule::{BufferPool, Fetched}, storage::FileBytes};
+use crate::kernels;
+use extension::{BufferPool, Fetched, FileBytes};
 use compiler::{LINES_SLACK, json::{BlockMarks, Brackets}};
 use std::sync::Arc;
 

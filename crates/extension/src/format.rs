@@ -1,7 +1,7 @@
 //! What a file format has to do.
 
-use crate::{BoxFuture, Storage};
-use std::{any::Any, sync::Arc};
+use crate::{BoxFuture, Storage, Table, Zone};
+use std::{any::Any, collections::BTreeSet, sync::Arc};
 
 /// A file format, which is the same for all queries.
 pub trait FileFormat: Send + Sync {
@@ -13,6 +13,21 @@ pub trait FileFormat: Send + Sync {
 
     /// Whether these options of a query make sense. All of them are among those in the [names](Names::options), and none is there twice.
     fn check(&self, options: &[GivenOption]) -> Result<(), WrongOption>;
+
+    /// What opens the files of a new table.
+    fn opener(&self, table: &NewTable) -> Arc<dyn Opener>;
+}
+
+/// What a query says about a table of files.
+pub struct NewTable<'a> {
+    /// The first path, which can have wildcards. It's in lowercase, and without what says how the file is compressed.
+    pub path: String,
+    /// Those of the format, which it has [checked](FileFormat::check).
+    pub options: &'a [GivenOption],
+    /// Whether all files say together what the columns are, and not the first ones.
+    pub by_name: bool,
+    /// Moments are shown in this one.
+    pub zone: Zone,
 }
 
 /// What a format and everything about it is called in a query, in lowercase.
@@ -68,10 +83,21 @@ pub struct WrongOption {
     pub why: String,
 }
 
-/// Opens the files of a table, one after the other or several at the same time.
+/// Opens the files of a table, one after the other or several at the same time, and makes the table.
 pub trait Opener: Send + Sync {
     /// Finds out what's in a file, best with a single request, such as for its [end](Storage::read_end). It shouldn't wait for anything but the file.
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<crate::Result<OpenFile>>;
+
+    /// Whether an open file says what its columns are, because opening it has read that. If not, opening it takes no time, but making a table needs a sample of some files.
+    fn knows_columns(&self) -> bool;
+
+    /// Of files with their rows in this order. There's at least one. `like` is what this format has made of some of them, and says what the columns are, if that matters.
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Arc<dyn Table>>) -> BoxFuture<crate::Result<Arc<dyn Table>>>;
+
+    /// A table of some more files, of which a scan only needs these columns. It has started already, with the columns of the first files. With `None`, a statement waits until all files are open.
+    fn more(&self, _files: Vec<OpenFile>, _first: &dyn Table, _reads: &BTreeSet<usize>) -> crate::Result<Option<Arc<dyn Table>>> {
+        Ok(None)
+    }
 }
 
 /// A file that was opened.

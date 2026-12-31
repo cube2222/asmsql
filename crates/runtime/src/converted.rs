@@ -10,10 +10,8 @@ use crate::{
     wanted::InFiles,
 };
 use compiler::{Column, Facts, Scan, Side, SideScan, Type};
+use extension::Other;
 use std::sync::{Arc, Mutex};
-
-/// The number of a column, with its types in the file, if it's there, and in the table.
-pub type Other = (usize, Option<Type>, Type);
 
 /// The casts that a scan needs.
 pub struct Casts<'a> {

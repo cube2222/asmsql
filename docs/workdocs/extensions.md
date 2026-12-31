@@ -54,42 +54,52 @@ trait Opener {
 
 ### A table says what it knows, and the engine does the skipping
 
-**What a format has to do** is two traits with three functions. (`Table` is `Contents` in `runtime/src/formats.rs` so far, and the others are in `runtime/src/reader.rs`. Parquet, CSV and JSON only use these. All of it moves to the crate `extension` once the types of the engine in it are gone.)
+**What a format has to do** is two traits with three functions. (All of this is in the crate `extension`: `table.rs`, `reader.rs`, `format.rs` and `fetch.rs`. Parquet, CSV and JSON use it, and don't know any other way to the engine for reading a table.)
 
 ```rust
 trait Table {
-    /// Names and types of the columns, and what's known about them. The engine asks once.
+    /// Names and types of the columns, and what's known about them.
     fn schema(&self) -> Schema;
-    fn read<'s>(&'s self, wanted: &'s Wanted, with: &'s Services) -> Result<Reading<'s>>;
-}
-struct Reading<'s> {
-    parts: BoxStream<'static, Result<Part>>,   // one task asks for the next one, as far ahead as there's room
-    reader: Box<dyn Reader + 's>,              // shared by all threads
+    /// `needed` has the files and pieces that a scan needs. No other piece may be read.
+    fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s>;
 }
 trait Reader {
     /// A thread goes through a part, and passes on its batches.
-    fn run(&self, part: Part, worker: &mut Worker, to: &mut dyn PassOn) -> Result<()>;
+    fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()>;
+}
+struct Reading<'s> {
+    parts: BoxStream<'static, (Part, Fetch)>,  // one task asks for the next one, as far ahead as there's room
+    reader: Box<dyn Reader + 's>,              // shared by all threads
+    ..                                         // `Reading::new` has something for all the rest
 }
 struct Part {
-    number: usize,               // its place in the order of the table
     file: usize,
-    fetch: Vec<Range<u64>>,      // what the engine reads for it. Can be empty
     own: Box<dyn Any + Send>,    // whatever the reader wants to remember
+    data: Option<Fetched>,       // what the engine has read for it
+    ..
 }
-struct Wanted {
-    columns: Vec<WantedColumn>,  // which ones, and with which types
-    hints: Hints,
+struct Fetch {
+    number: usize,               // the place of the part in the order of the table
+    file: Arc<dyn Storage>,
+    ranges: Vec<Range<u64>>,     // can be empty
+    ..
+}
+struct ReadWith<'s> {
+    wanted: &'s Wanted,          // columns with their types, and hints
+    progress: &'s Arc<dyn Progress>,  // whether anything else is needed
+    memory: &'s dyn Memory,
+    ..
 }
 ```
 
-**What the code has beyond this,** which only moves into the interface if a format there needs it:
+**What else is there,** which a format only has to know if it needs it:
 
 | | |
 |---|---|
 | **`Reading`** also says how many parts there are, how much memory a thread takes, how far to read ahead, and whether one thread should read all parts in their order | All of them can have defaults. Without them, the engine reads ahead as far as there's room |
 | **`Reader::feeders` and `feed`** | Threads that make more parts, for large gzip and zstd files. That's gone once the engine decompresses files for all formats (step 4) |
 | **`Reader::finish`** | Notes for the record of a statement |
-| **`ReadWith`** | What becomes `Wanted` and `Services`. `failure`, `pool`, `io` and `limit` are only there for CSV and JSON |
+| **`ReadWith`** | Whether it's a sample, which single rows are read again, how many threads there are, and how much can be fetched ahead |
 
 **What it may do** saves work, and a format that ignores all of it still returns the right result:
 
@@ -97,30 +107,26 @@ struct Wanted {
 |---|---|
 | **`Hints`**, and `Needs` of each column | Conditions, a limit, which columns filters need first, and questions about a column, such as `a[1]`. The engine checks every row again. (Both are there, in `extension/src/wanted.rs`.) |
 | **`Table::pieces` and `statistics`** | Then the engine skips row groups, answers from footers, and reads the best ones first. It gives the reader the pieces that are needed, in the order in which it wants them. That's the only thing that a format can't ignore, but only one that has pieces gets it |
-| **`Table::prepare`** | Reads what `statistics` needs, such as the zones of Vortex. It's asynchronous, and gets the columns with conditions or an order. The engine calls it before it asks for statistics, for all tables of a statement at the same time. What was read stays with the table, so the next call returns at once |
-| **`TableOpener::more`** | A table of later files, for a scan that has started with the first of many. Without it, a statement waits until all files are open |
+| **`Table::prepare`** (not built yet) | Reads what `statistics` needs, such as the zones of Vortex. It's asynchronous, and gets the columns with conditions or an order. The engine calls it before it asks for statistics, for all tables of a statement at the same time. What was read stays with the table, so the next call returns at once |
+| **`Opener::more`** | A table of later files, for a scan that has started with the first of many. Without it, a statement waits until all files are open |
 | **`Table::sample`** and `is_for_one_thread` | Only for tables without pieces: rows from many places, for estimates, and whether it's so small that one thread is enough |
-| **`Table::types_in`** | Which columns have another type in a file, or aren't there. The engine casts them |
-| **`Worker`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
+| **`Table::other_types`** | Which columns have another type in a file, or aren't there. The engine casts them |
+| **`Thread`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
 
 **The test for it is a tiny format** (`runtime/src/formats/tiny.rs`), which is also the example of how to write one: a line with names, and then rows of 64-bit numbers. It has these three functions, and ignores everything else. Its stream of parts is a plain list, with one for each file. Queries over it return the same as over CSV files: with filters, limits, joins, groups, folders and `filename`. Broken files are clear errors. What it has shown:
 
 - **It takes about 200 lines** with its comments, a third of them for opening files and checking what's in there.
 - **Whoever writes one doesn't have to know about pieces, statistics or hints.** Without pieces, the engine treats a table like CSV: it reads all files that the names don't rule out, and doesn't look up single rows later.
 - **The number of a part is there twice,** in what's fetched and in what the reader remembers. `Part` should have it, once `Fetch` is a part of the interface.
-- **It names 13 types that aren't in the crate `extension` yet,** next to 15 that are, and two constants. That's what's missing before Parquet, CSV and JSON can become crates:
+- **It only uses the crate `extension`,** so it could be a crate of its own.
 
-  | | What it takes |
-  |---|---|
-  | `TableFormat`, `TableOpener`, `Contents`, `NewTable`, `Reader`, `Part`, `Own` | They can move as they are, once the others below have |
-  | `Reading` | The same, but it has a `Fetch` for each part |
-  | `Fetch` | Moves together with `Fetched`, the budget for memory, and what says when to stop, from `schedule.rs` |
-  | `Helping` | A trait with two functions: how many threads have nothing to do, and giving them some of a part |
-  | `FromFile` | A trait with what a reader calls: passing on a batch, starting and ending a morsel or a file, and errors that only count if nobody has enough rows before them |
-  | `NeededFiles` | It can move as it is. It says which files and pieces are needed, instead of `FileTable` |
-  | `ReadWith` | `Wanted`, and the services for memory, threads and fetching |
+**What somebody has to do to connect a format:**
 
-  And the engine's own `Result`, in places where it only passes on errors of a query. For these, `extension::Error` has `Engine` already.
+1. Implement `FileFormat`, `Opener`, `Table` and `Reader`, in this order. The tiny format has all of them, with comments.
+2. Add it to the list in `all` in `runtime/src/formats.rs`. That's the only place in the engine that names it.
+3. Compare queries over it with the same rows in CSV, as in `runtime/src/formats/tests.rs`. After that, add what saves work, one function at a time: `Table::pieces` usually helps most.
+
+A source without files, such as PostgreSQL, can't be connected yet. It'll have the same `Table` and `Reader`, and only needs something else in place of `FileFormat` and `Opener`.
 
 **How others fit:**
 
@@ -133,16 +139,16 @@ struct Wanted {
 
 **If several parts need the same bytes,** that's up to the format. It can make a part as large as what's fetched together, and let threads give some of it away, as in Parquet. The engine reads each part's ranges, whatever others have.
 
-**Who counts memory:** the engine counts what it fetches. If a part brings its data along, whoever makes it counts that as soon as it's there, with the memory from `Services`, and the part has the reservation in `own`. So it's given back when the part is dropped.
+**Who counts memory:** the engine counts what it fetches. If a part brings its data along, whoever makes it counts that as soon as it's there, with `Taken::new(bytes, with.memory)`, and the part has that in `own`. So it's given back when the part is dropped.
 
 **What's dropped first,** after the last row as well as after a `LIMIT`, an error or Ctrl-C:
 
 1. **The stream of parts,** as soon as the task that asks it notices. Threads can still be busy with their last parts then.
-2. **All parts that nobody has taken,** with their data, and then the ones that threads have. A reader has to look at `with.is_stopped()` between two batches.
+2. **All parts that nobody has taken,** with their data, and then the ones that threads have. A reader has to look at `with.progress.is_stopped()` between two batches.
 3. **The `Reader`,** once all threads have returned and the stream is gone.
 4. **The `Table`,** once no later part of the statement needs it.
 
-**Nothing may wait while it's dropped.** A source that has to, such as for the end of a transaction, starts a task with `Services`. The engine waits for these at the end of the statement, for a few seconds at most, also if the statement failed or was cancelled.
+**Nothing may wait while it's dropped.** A source that has to, such as for the end of a transaction, starts a task that the engine knows. The engine waits for these at the end of the statement, for a few seconds at most, also if the statement failed or was cancelled. (Not built yet. It comes with the source for PostgreSQL.)
 
 **One file or thousands:** for the first of many files, each group of them is a table of its own with a reader of its own. Then `scan_one` in `lib.rs` is the same with a single group, and both become one function.
 

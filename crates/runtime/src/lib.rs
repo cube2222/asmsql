@@ -99,7 +99,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
 
-use extension::Detailed;
+use extension::{Budget, BufferPool, Detailed, FileFormat, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading};
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
@@ -109,19 +109,18 @@ use copy::{Copy, Remote, Target};
 use file_columns::Folders;
 use file_table::NewFiles;
 use find::{File, Opened};
-use formats::{NewTable, TableFormat, TableOpener};
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
-use lines::LineOpener;
+use lines::{Background, LineOpener};
 use opening::Opening;
 use parquet::{ParquetFormat, ParquetOptions};
 use program::{Execution, Notes};
 use progression::ProgressionTable;
-use reader::{Failure, Helping, Own, ReadWith, Reading, fitting, note_given};
+use reader::{Giving, ScanProgress, fitting, note_given};
 use record::Record;
 use s3::S3;
 use web::files::Web;
-use schedule::{Budget, BufferPool, Helpers, Stop};
+use schedule::{Helpers, Stop};
 use sink::Sink;
 use sort::on_disk::SortOnDisk;
 use spill::Spill;
@@ -349,7 +348,7 @@ enum Morsel {
     /// With their numbers, because they can have any size.
     Memory(usize, Range<usize>),
     Progression(usize, Range<usize>),
-    OfFile(reader::Part),
+    OfFile(PartOfTable),
 }
 
 /// Which rows of a table a scan reads.
@@ -438,7 +437,7 @@ pub(crate) const START_MEMORY: usize = 32 << 20;
 /// Runs queries over the tables that were added to it.
 pub struct Engine {
     options: Options,
-    formats: Vec<Arc<dyn TableFormat>>,
+    formats: Vec<Arc<dyn FileFormat>>,
     io: tokio::runtime::Runtime,
     s3: S3,
     web: Arc<Web>,
@@ -470,7 +469,9 @@ impl Engine {
         let io = io.build().expect("the operating system can start threads");
         let s3 = S3::new(options.s3.clone());
         let web = Web::new(options.s3.patience, options.query_memory);
-        Engine { formats: formats::all(&options), options, io, s3, web, tables: HashMap::new(), read_buffers: Default::default(), pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
+        let read_buffers = Arc::<BufferPool>::default();
+        let background = Background { io: io.handle().clone(), buffers: read_buffers.clone() };
+        Engine { formats: formats::all(&options, &background), options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
     /// As in other engines, it makes no difference how the letters of its name are written.
@@ -496,17 +497,21 @@ impl Engine {
         self.open_with(format.opener(&self.new_table()), files)
     }
 
+    fn background(&self) -> Background {
+        Background { io: self.io.handle().clone(), buffers: self.read_buffers.clone() }
+    }
+
     /// One that no query says anything about.
     fn new_table(&self) -> NewTable<'static> {
-        NewTable { path: "", options: &[], by_name: self.options.by_name, zone: self.options.time_zone }
+        NewTable { path: String::new(), options: &[], by_name: self.options.by_name, zone: self.options.time_zone }
     }
 
     /// Opens files with JSON or CSV as a single table.
     pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
-        self.open_with(Arc::new(LineOpener::new(format, &self.options.lines, &self.new_table())), files.into_iter().map(File::Remote).collect())
+        self.open_with(Arc::new(LineOpener::new(format, &self.options.lines, &self.new_table(), self.background())), files.into_iter().map(File::Remote).collect())
     }
 
-    fn open_with(&self, opener: Arc<dyn TableOpener>, files: Vec<File>) -> Result<Table> {
+    fn open_with(&self, opener: Arc<dyn Opener>, files: Vec<File>) -> Result<Table> {
         if files.is_empty() {
             return Err(Error::NoFiles);
         }
@@ -546,7 +551,7 @@ impl Engine {
 
     /// Runs a query that can be cancelled from another thread.
     pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
-        let commands = compiler::commands(sql, self.options.time_zone, &self.names_of_formats())?;
+        let commands = compiler::commands(sql, self.options.time_zone, &self.formats)?;
         if commands.iter().filter(|command| command.returns_rows()).count() != 1 {
             return Err(Error::NotASingleQuery);
         }
@@ -558,7 +563,7 @@ impl Engine {
     /// Runs any number of statements, one after the other, until one of them fails. Each result is passed on before the next statement starts. Mistakes in the syntax are
     /// found before the first one starts.
     pub fn run_all(&self, sql: &str, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        self.run_commands(compiler::commands(sql, self.options.time_zone, &self.names_of_formats())?, cancel, pass_on)
+        self.run_commands(compiler::commands(sql, self.options.time_zone, &self.formats)?, cancel, pass_on)
     }
 
     fn run_commands(&self, commands: Vec<Command>, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
@@ -769,7 +774,8 @@ impl Engine {
         let casts = &Casts::new(scan, &facts, memory);
         let in_files = if let Table::Files(files) = table { Some(files.wanted(scan)) } else { None };
         let of_files = || in_files.as_ref().expect("it's made of files");
-        let failure = Failure::default();
+        let own_progress = Arc::new(ScanProgress::new(stop));
+        let progress: Arc<dyn extension::Progress> = own_progress.clone();
         let (mut reader, mut threads) = (None, self.options.threads);
         // If there are only few parts, others can help with them later.
         let (mut most, given) = (0, AtomicUsize::new(0));
@@ -787,19 +793,15 @@ impl Engine {
             Table::Files(files) => {
                 let with = ReadWith {
                     wanted: &of_files().wanted,
-                    chosen,
+                    chosen: chosen.map(|chosen| chosen as _),
                     finds_places: scan.finds_places,
                     is_sample: part == Part::Sample,
                     is_alone: true,
                     threads,
                     most: self.options.memory - files.in_memory.min(self.options.memory / 2),
                     first: 0,
-                    limit: None,
-                    failure: &failure,
                     memory,
-                    pool: &self.read_buffers,
-                    io: &self.io,
-                    stop,
+                    progress: &progress,
                 };
                 let Reading { parts, reader: own, count, may_share, each, ahead: [first, all], in_order, .. } = files.start(scan, with);
                 most = if in_order { 1 } else { fitting(threads, each, memory, stop) };
@@ -808,7 +810,7 @@ impl Engine {
                 let budget = Budget::new(first, all);
                 for_feeders = (feeders > 0).then(|| (feeders.min(threads), sender.clone(), budget.clone()));
                 reader = Some((own, budget.clone()));
-                let fetch = schedule::fetch_all(parts, |part, data| Morsel::OfFile(reader::Part { data: Some(data), ..part }), sender, budget, self.read_buffers.clone(), stop.clone());
+                let fetch = schedule::fetch_all(parts, |part, data| Morsel::OfFile(PartOfTable { data: Some(data), ..part }), sender, budget, self.read_buffers.clone(), stop.clone());
                 fetching = Some(self.io.spawn(fetch));
             }
             Table::Progression(table) => {
@@ -829,7 +831,7 @@ impl Engine {
                     give(Morsel::OfFile(part));
                 };
                 let (reader, _) = reader.as_ref().expect("it was made for the scan");
-                files.run((&**reader, part), (kernels, of_files(), casts), chosen, (buffers, memory), sink, &Helping { helpers, give: &give })
+                files.run((&**reader, part), (kernels, of_files(), casts), chosen, (buffers, memory, None), sink, &Giving { helpers, give: &give })
             }
             _ => unreachable!("morsels belong to their table"),
         };
@@ -839,7 +841,7 @@ impl Engine {
                 let (reader, _) = reader.as_ref().expect("it was made for the scan");
                 for _ in 0..count {
                     let (sender, budget) = (sender.clone(), budget.clone());
-                    scope.spawn(move || reader.feed(&budget, threads, &|part| sender.send(part.map(Morsel::OfFile)).is_ok()));
+                    scope.spawn(move || reader.feed(&budget, threads, &|part| sender.send(part.map(Morsel::OfFile).map_err(Error::from)).is_ok()));
                 }
             }
             schedule::run_sharing(threads, most.max(threads), ready, stop, start, work)
@@ -854,7 +856,7 @@ impl Engine {
         note_given(&given, stop);
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);
-        failure.take().map_or(Ok(sinks), Err)
+        own_progress.take_failure().map_or(Ok(sinks), Err)
     }
 }
 

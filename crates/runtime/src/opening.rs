@@ -241,6 +241,7 @@ impl Storage for FirstRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use extension::Table;
 
     /// A file where every read takes a while. It remembers how much of its end was asked for.
     struct Remote {
@@ -290,6 +291,14 @@ mod tests {
                 }
                 Ok(OpenFile { file, size, content: Arc::new(()), again: self.again })
             })
+        }
+
+        fn knows_columns(&self) -> bool {
+            true
+        }
+
+        fn table(self: Arc<Self>, _: Vec<OpenFile>, _: Option<Arc<dyn Table>>) -> BoxFuture<extension::Result<Arc<dyn Table>>> {
+            unreachable!("nobody asks for it")
         }
     }
 

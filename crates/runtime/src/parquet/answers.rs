@@ -44,8 +44,8 @@ enum Question {
 /// What a query needs of the lists in a column.
 pub struct Questions<'a> {
     of: Type,
-    /// What values are compared with, each with a question that asks for it.
-    pub wanted: Vec<(usize, ListValue)>,
+    /// What values are compared with.
+    pub wanted: Vec<ListValue>,
     /// Where the values are that something needs, counted from 1, or from the end if that's negative.
     places: Vec<i64>,
     /// With the type of the answers.
@@ -177,8 +177,8 @@ impl Places<'_> {
 impl<'a> Questions<'a> {
     /// `None` if there are none, or if they have a faster way.
     pub fn new(of: Type, questions: &[ListQuestion], answers: &'a mut AnswerBuffers) -> Option<Questions<'a>> {
-        fn number_of<T: PartialEq>(all: &mut Vec<T>, one: T, is_same: impl Fn(&T, &T) -> bool) -> usize {
-            all.iter().position(|other| is_same(other, &one)).unwrap_or_else(|| {
+        fn number_of<T: PartialEq>(all: &mut Vec<T>, one: T) -> usize {
+            all.iter().position(|other| *other == one).unwrap_or_else(|| {
                 all.push(one);
                 all.len() - 1
             })
@@ -188,9 +188,9 @@ impl<'a> Questions<'a> {
             return None;
         }
         let (mut wanted, mut places) = (vec![], vec![]);
-        let question = |(number, question): (usize, &ListQuestion)| {
-            let mut wanted = |value: &ListValue| number_of(&mut wanted, (number, value.clone()), |a, b| a.1 == b.1);
-            let mut place = |place: i64| number_of(&mut places, place, |a, b| a == b);
+        let question = |question: &ListQuestion| {
+            let mut wanted = |value: &ListValue| number_of(&mut wanted, value.clone());
+            let mut place = |place: i64| number_of(&mut places, place);
             let ty = question.ty(of);
             let question = match question {
                 ListQuestion::Length => Question::Length,
@@ -202,7 +202,7 @@ impl<'a> Questions<'a> {
             };
             (question, ty)
         };
-        let outputs: Vec<(Question, ColumnType)> = questions.iter().enumerate().map(question).collect();
+        let outputs: Vec<(Question, ColumnType)> = questions.iter().map(question).collect();
         answers.found.resize_with(wanted.len(), Found::default);
         answers.items.resize_with(places.len(), Item::default);
         answers.outputs.resize_with(outputs.len(), OutputBuffers::default);
@@ -393,7 +393,7 @@ impl Copying<'_> {
 /// What to find out about the lists of some rows.
 pub struct Look<'b> {
     of: Type,
-    wanted: &'b [(usize, ListValue)],
+    wanted: &'b [ListValue],
     found: &'b mut [Found],
     lists: Option<&'b mut Lists>,
     has_nulls: bool,
@@ -450,7 +450,7 @@ impl<'b> Look<'b> {
             return Ok(());
         }
         for number in 0..self.found.len() {
-            let (output, wanted) = (number, &self.wanted[number].1);
+            let (output, wanted) = (number, &self.wanted[number]);
             self.found[number].look(nest, self.of, wanted, output)?;
         }
         let ListLevels { filled, present } = nest.levels;
@@ -544,7 +544,7 @@ impl<'b> Look<'b> {
             if has_values && !entries.is_empty() {
                 for number in 0..self.found.len() {
                     if self.found[number].places[row] == 0 {
-                        let (output, wanted) = (number, &self.wanted[number].1);
+                        let (output, wanted) = (number, &self.wanted[number]);
                         self.found[number].look(nest, self.of, wanted, output)?;
                         let entry = self.found[number].first(entries.clone());
                         self.found[number].places[row] = entry.map_or(0, |entry| (before + entry - entries.start + 1) as i64);

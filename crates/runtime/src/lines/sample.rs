@@ -6,9 +6,9 @@ use crate::{
     broken::{reading, require},
     decompress::{Decompressor, Kind},
     sample::{PLACES, pick},
-    schedule::Fetched,
     storage::{BoxFuture, End, FileBytes, InMemory, Storage},
 };
+use extension::Fetched;
 use futures_util::future::try_join_all;
 use compiler::LINES_SLACK;
 use std::{io, ops::Range, sync::Arc};

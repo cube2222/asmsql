@@ -1,23 +1,21 @@
 //! Tables that are made of files. Everything about the files as a whole is here, once for all formats: the [columns that come from their names](crate::file_columns), which files and pieces a
-//! scan needs, the numbers of the rows, and [casts](crate::converted) if a file has other types than the table. A format only knows [what's in them](Contents).
+//! scan needs, the numbers of the rows, and [casts](crate::converted) if a file has other types than the table. A format only knows [what's in them](Table).
 
 use crate::{
     ColumnBuffers, Error, Result, Storage,
     batch::TextKernels,
     chosen::ChosenRows,
-    converted::{Casts, Other},
+    converted::Casts,
     file_columns::{self, FileColumns, Folders},
-    formats::{Contents, TableOpener},
-    from_file::FromFile,
+    from_file::{FromFile, RowLimit},
     limit::ReadMemory,
-    reader::{Helping, NeededFiles, Part, ReadWith, Reader, Reading},
     sink::Sink,
     skipping::Known,
     union::SideSink,
     wanted::InFiles,
 };
 use compiler::{Facts, Scan, Schema, Type};
-use extension::OpenFile;
+use extension::{Helping, NeededFiles, OpenFile, Opener, Other, Part, ReadWith, Reader, Reading, Table, Thread};
 use std::{
     collections::{BTreeSet, HashSet},
     sync::{Arc, OnceLock},
@@ -26,7 +24,7 @@ use std::{
 /// One or more files with the same columns.
 #[derive(Clone)]
 pub struct FileTable {
-    contents: Arc<dyn Contents>,
+    contents: Arc<dyn Table>,
     /// The name of the one that says what the columns are.
     first: Arc<str>,
     files: Arc<[Arc<dyn Storage>]>,
@@ -56,7 +54,7 @@ fn columns_of(own: &Schema, folders: Option<Folders>, files: &[Arc<dyn Storage>]
 
 impl FileTable {
     /// Lets a format make a table. `like` is one of some of these files that says what the columns are.
-    pub async fn open(format: &Arc<dyn TableOpener>, NewFiles { files, in_memory, folders }: NewFiles, like: Option<&FileTable>) -> Result<FileTable> {
+    pub async fn open(format: &Arc<dyn Opener>, NewFiles { files, in_memory, folders }: NewFiles, like: Option<&FileTable>) -> Result<FileTable> {
         let storages: Arc<[Arc<dyn Storage>]> = files.iter().map(|file| file.file.clone()).collect();
         let first = like.map_or_else(|| storages[0].name().into(), |like| like.first.clone());
         let contents = format.clone().table(files, like.map(|like| like.contents.clone())).await?;
@@ -69,19 +67,19 @@ impl FileTable {
     }
 
     /// More files with the same columns, of which a scan only needs some.
-    pub fn more(&self, format: &Arc<dyn TableOpener>, files: Vec<OpenFile>, reads: &BTreeSet<usize>) -> Result<FileTable> {
+    pub fn more(&self, format: &Arc<dyn Opener>, files: Vec<OpenFile>, reads: &BTreeSet<usize>) -> Result<FileTable> {
         let storages = files.iter().map(|file| file.file.clone()).collect();
-        Ok(self.with_contents(format.more(files, &*self.contents, reads)?, storages))
+        Ok(self.with_contents(format.more(files, &*self.contents, reads)?.ok_or(Error::NeedsAllFiles)?, storages))
     }
 
     #[cfg(test)]
-    pub fn contents<T: Contents>(&self) -> Arc<T> {
+    pub fn contents<T: Table>(&self) -> Arc<T> {
         let contents: Arc<dyn std::any::Any + Send + Sync> = self.contents.clone();
         contents.downcast().expect("the format has made this")
     }
 
     /// The same with other files, of which a format has made this.
-    fn with_contents(&self, contents: Arc<dyn Contents>, files: Arc<[Arc<dyn Storage>]>) -> FileTable {
+    fn with_contents(&self, contents: Arc<dyn Table>, files: Arc<[Arc<dyn Storage>]>) -> FileTable {
         let names: Vec<String> = files.iter().map(|file| file.name()).collect();
         FileTable { contents, first: self.first.clone(), files, columns: self.columns.of_files(&names), in_memory: 0, left_out: Default::default(), schema: OnceLock::new() }
     }
@@ -200,7 +198,7 @@ impl FileTable {
             && with.chosen.is_none()
         {
             let bounds = best_pieces.iter().flat_map(|(_, bounds)| bounds);
-            bounds.enumerate().for_each(|(key, bound)| with.stop.tighten(key, Some(bound.clone())));
+            bounds.enumerate().for_each(|(key, bound)| with.progress.tighten(key, bound.clone()));
         }
         let needed = NeededFiles { files: self.needed_files(scan), pieces, best: best_pieces.map(|(best, _)| best), is_remote: self.is_remote() };
         self.contents.clone().read(needed, with)
@@ -243,14 +241,15 @@ impl FileTable {
         (reader, part): (&dyn Reader, Part),
         (kernels, in_files, casts): (&TextKernels, &InFiles, &Casts),
         chosen: Option<&ChosenRows>,
-        (ColumnBuffers { own, outputs }, memory): (&mut ColumnBuffers, &ReadMemory),
+        (ColumnBuffers { own, outputs }, memory, limit): (&mut ColumnBuffers, &ReadMemory, Option<RowLimit>),
         sink: &mut dyn Sink,
-        helping: &Helping,
+        helping: &dyn Helping,
     ) -> Result<()> {
         let (file, of_table) = (part.file, part.of_table.clone());
         let run = |kernels: &TextKernels, in_files: &InFiles, sink: &mut dyn Sink| {
             let chosen = chosen.map(|chosen| chosen.of_morsels(of_table, kernels.columns));
-            reader.run(part, own, memory, &mut FromFile::new((kernels, in_files), (&self.columns, file), chosen, outputs, memory, sink), helping)
+            let thread = Thread { columns: &in_files.wanted.columns, own, memory, helping };
+            Ok(reader.run(part, thread, &mut FromFile::new((kernels, in_files), (&self.columns, file), chosen, outputs, (memory, limit), sink))?)
         };
         let Some(cast) = casts.of_file(self, file) else { return run(kernels, in_files, sink) };
         let explain = |column: usize, error: Error| cast.explained(casts.scan, self, file, column, error);

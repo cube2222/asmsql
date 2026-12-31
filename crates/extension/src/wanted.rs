@@ -98,6 +98,11 @@ impl ListQuestion {
     pub fn ty(&self, of: Type) -> ColumnType {
         if let ListQuestion::At(_) = self { of.stored() } else { ColumnType::Int32 }
     }
+
+    /// The text that it compares all values with.
+    pub fn text(&self) -> Option<&Arc<[u8]>> {
+        if let ListQuestion::Has(ListValue::Text(text)) | ListQuestion::PlaceOf(ListValue::Text(text)) = self { Some(text) } else { None }
+    }
 }
 
 /// A value of a list. Numbers have the bits that they have there, and it's never a `NaN`.

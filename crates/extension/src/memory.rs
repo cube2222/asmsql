@@ -18,6 +18,39 @@ pub trait Memory: Sync {
     fn give_back(&self, bytes: usize);
 }
 
+/// Some of it, which is given back on drop.
+pub struct Taken<'a> {
+    memory: &'a dyn Memory,
+    bytes: usize,
+}
+
+impl<'a> Taken<'a> {
+    pub fn new(bytes: usize, memory: &'a dyn Memory) -> Result<Self> {
+        memory.take(bytes)?;
+        Ok(Taken { memory, bytes })
+    }
+
+    /// For something that isn't there yet.
+    pub fn nothing(memory: &'a dyn Memory) -> Self {
+        Taken { memory, bytes: 0 }
+    }
+
+    /// Takes more, if this is more than before.
+    pub fn grow_to(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.bytes {
+            self.memory.take(bytes - self.bytes)?;
+            self.bytes = bytes;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        self.memory.give_back(self.bytes);
+    }
+}
+
 /// What a thread needs for reading a table, apart from what's in the file. It's given back once the thread is done. If it's too much, the query fails, see
 /// [`fail`].
 pub struct ReadMemory<'a> {

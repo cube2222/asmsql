@@ -12,7 +12,6 @@ use crate::{
     file_columns::{self, Folders},
     growing::GrowingTable,
     file_table::{FileTable, NewFiles},
-    formats::TableOpener,
     lines::FIRST_FILES,
     s3::search::Search,
     web::files::is_url,
@@ -20,7 +19,7 @@ use crate::{
     storage::Storage,
 };
 use compiler::{Command, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, without_query};
-use extension::OpenFile;
+use extension::{OpenFile, Opener};
 use futures_util::future::try_join_all;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -82,7 +81,7 @@ impl File {
 /// The files of a table, as far as they were found.
 pub struct Files {
     source: FileSource,
-    pub(crate) format: Arc<dyn TableOpener>,
+    pub(crate) format: Arc<dyn Opener>,
     /// Whether folders such as `year=2024` are columns.
     has_folders: bool,
     by_name: bool,
@@ -609,7 +608,7 @@ impl Engine {
         if let Some(found) = opened.tables.get(name) {
             return Ok(found.clone());
         }
-        let (source, known) = match FileSource::of(name, &self.names_of_formats()) {
+        let (source, known) = match FileSource::of(name, &self.formats) {
             Some(source) => (source, None),
             None => {
                 let (file, format) = self.of_unknown_format(name, cancel)?.ok_or_else(|| Error::UnknownTable(name.into()))?;

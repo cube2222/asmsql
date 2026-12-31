@@ -11,15 +11,13 @@
 //!
 //! A few bytes can stand for very many. So what comes out of a piece is passed on in several **chunks** if it's a lot, and nobody has to have all of it at once.
 
-use super::{LineFile, Morsel, Scan, blocks::{Links, Part}};
+use super::{Background, LineFile, Morsel, Scan, blocks::{Links, Part}};
 use crate::{
     Error, Result,
     broken::reading,
     decompress::{Decompressor, Frames, Kind},
-    limit::{Counted, ReadMemory},
-    schedule::{Budget, BufferPool, Fetch, Fetched, Reservation},
-    storage::FileBytes,
 };
+use extension::{Budget, BufferPool, Counted, Fetch, Fetched, FileBytes, ReadMemory, Reservation, Taken};
 use compiler::LINES_SLACK;
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 use std::{
@@ -91,7 +89,7 @@ impl Decompressing {
         if let Some(part) = &part {
             part.links.count_decompressing(now.elapsed());
         }
-        let (chunk, has_more) = (chunk(output, scan.pool, reservation), output.len() >= most);
+        let (chunk, has_more) = (chunk(output, &scan.table.background.buffers, reservation), output.len() >= most);
         // Counting can wait for memory, so everything that others wait for comes first.
         if !has_more {
             self.decompressor = match part {
@@ -167,7 +165,7 @@ impl More {
 
 /// How far all threads together are with the large files.
 #[derive(Default)]
-pub struct Progress {
+pub struct StreamsDone {
     next: AtomicUsize,
     done: AtomicUsize,
 }
@@ -186,22 +184,18 @@ const LARGEST_FRAME: u64 = 8 << 20;
 /// Why a thread stops early. Without an error, nobody needs more of the file.
 pub type Ended<T> = std::result::Result<T, Option<Error>>;
 
-fn error(error: Error) -> Option<Error> {
-    Some(error)
-}
-
 impl Streams<'_, '_> {
     /// Decompresses files until there are none left. They have more than one piece. `ready` passes on the pieces, and returns false if nobody needs them anymore.
     pub fn run(&self, ready: &dyn Fn(Result<(Morsel, Fetched)>) -> bool) {
         let mut decompressor = Decompressor::default();
-        while let Some(file) = self.scan.streamed.get(self.scan.progress.next.fetch_add(1, Relaxed)) && !self.scan.stop.is_stopped() {
+        while let Some(file) = self.scan.streamed.get(self.scan.streams_done.next.fetch_add(1, Relaxed)) && !self.scan.progress.is_stopped() {
             // Each file counts its memory on its own, and the next one uses it again.
             let run = || self.file(*file, &mut decompressor, ready).err().flatten().map_or(Ok(()), Err);
             if let Err(error) = reading(|| self.scan.table.files[*file].storage.name(), run) {
                 ready(Err(error));
                 return;
             }
-            self.scan.progress.done.fetch_add(1, Relaxed);
+            self.scan.streams_done.done.fetch_add(1, Relaxed);
         }
     }
 
@@ -237,12 +231,12 @@ impl Streams<'_, '_> {
             let len = output.len();
             let (sender, chunks) = bounded(1);
             let more = if len >= most { More::Chunks(chunks) } else { More::Nothing };
-            let first = chunk(output, self.scan.pool, reservation.map(|reservation| reservation.shrunk_to(len + LINES_SLACK)));
+            let first = chunk(output, &self.scan.table.background.buffers, reservation.map(|reservation| reservation.shrunk_to(len + LINES_SLACK)));
             send(Morsel { file, piece, start, more }, first)?;
             start += len as u64;
             if len >= most {
                 // Whoever has the piece waits for these, so they can't wait for room in the budget.
-                let _reservation = self.scan.memory.reserve(3 * most).map_err(error)?;
+                let _taken = Taken::new(3 * most, self.scan.memory).map_err(|error| Some(error.into()))?;
                 self.rest(file, decompressor, &sender, &mut start)?;
             }
             decompressor.count(&memory);
@@ -256,7 +250,7 @@ impl Streams<'_, '_> {
         loop {
             match sender.send_timeout(chunk, PATIENCE) {
                 Ok(()) => return Ok(()),
-                Err(SendTimeoutError::Timeout(left)) if !self.scan.stop.is_stopped() => chunk = left,
+                Err(SendTimeoutError::Timeout(left)) if !self.scan.progress.is_stopped() => chunk = left,
                 Err(_) => return Err(None),
             }
         }
@@ -273,7 +267,7 @@ impl Streams<'_, '_> {
             let len = output.len();
             if len > 0 {
                 *start += len as u64;
-                self.pass_on(sender, Ok(chunk(output, self.scan.pool, None)))?;
+                self.pass_on(sender, Ok(chunk(output, &self.scan.table.background.buffers, None)))?;
             }
             if len < self.scan.pieces.chunk {
                 return Ok(());
@@ -304,7 +298,7 @@ impl Streams<'_, '_> {
             return Ok(false);
         }
         let mut reservations: VecDeque<Reservation> = held.drain(..).filter_map(|(_, reservation)| reservation).collect();
-        let mut in_memory = self.scan.memory.nothing();
+        let mut in_memory = Taken::nothing(self.scan.memory);
         // The first byte that wasn't passed on, and the end of a frame that was found already.
         let mut start = 0;
         for piece in 0..input.pieces {
@@ -324,14 +318,14 @@ impl Streams<'_, '_> {
                     }
                     let (data, more) = input.next(reservation.is_some() || !reservations.is_empty())?;
                     bytes.extend_from_slice(&data.ranges[0]);
-                    in_memory.grow_to(2 * bytes.len()).map_err(error)?;
+                    in_memory.grow_to(2 * bytes.len()).map_err(|error| Some(error.into()))?;
                     there += data.ranges[0].len() as u64;
                     if reservation.is_none() { reservation = more } else { reservations.extend(more) }
                 };
                 len = (end - start) as usize;
             }
             self.scan.files[file].starts.lock().unwrap().push(PieceStart::Frame(start));
-            let data = chunk(&bytes[..len], self.scan.pool, reservation);
+            let data = chunk(&bytes[..len], &self.scan.table.background.buffers, reservation);
             bytes.drain(..len);
             start += len as u64;
             // In CSV, others wait for the end of a piece if it has several chunks. So it's better to have only one.
@@ -354,7 +348,7 @@ impl Streams<'_, '_> {
     /// [frames](Self::frames).
     fn blocks(&self, file: usize, input: &mut Input, held: &mut VecDeque<(Fetched, Option<Reservation>)>, send: &dyn Fn(Morsel, Fetched) -> Ended<()>) -> Ended<bool> {
         // Each file has a thread that decompresses it from start to end. With enough of them, all threads have something to do, and that costs less.
-        let threads = self.threads as f64 / (self.scan.streamed.len() - self.scan.progress.done.load(Relaxed)) as f64;
+        let threads = self.threads as f64 / (self.scan.streamed.len() - self.scan.streams_done.done.load(Relaxed)) as f64;
         if input.pieces == 1 || threads <= 2.0 {
             return Ok(false);
         }
@@ -375,7 +369,7 @@ impl Streams<'_, '_> {
             let next = held.front().map(|(data, _)| data.clone());
             let more = More::Part(self.single_chunk(own.ranges[0].len()), Box::new(Part::new(links.clone(), piece, (piece * self.scan.pieces.size) as u64, own, next, piece + 2 == input.pieces)));
             // Where it starts in the output isn't known.
-            send(Morsel { file, piece, start: (piece as u64) << super::BITS_IN_PIECE, more }, Fetched::nothing(self.scan.pool.clone(), reservation))?;
+            send(Morsel { file, piece, start: (piece as u64) << super::BITS_IN_PIECE, more }, Fetched::nothing(self.scan.table.background.buffers.clone(), reservation))?;
         }
         Ok(true)
     }
@@ -390,16 +384,17 @@ struct Input<'a, 'q> {
     pieces: usize,
     /// The next one to read, after those that are being read.
     next: usize,
-    reads: VecDeque<(JoinHandle<Result<Fetched>>, Option<Reservation>)>,
+    reads: VecDeque<(JoinHandle<extension::Result<Fetched>>, Option<Reservation>)>,
 }
 
 impl Input<'_, '_> {
     /// The next piece, and room for what comes out of it. Whoever has other pieces that weren't passed on can't wait for room, because that may never come. So then, there may be none.
     fn next(&mut self, has_others: bool) -> Ended<(Fetched, Option<Reservation>)> {
         let Streams { scan, budget, .. } = self.streams;
-        let Scan { io, stop, pieces: Pieces { size, chunk, .. }, .. } = scan;
+        let Scan { table, progress, pieces: Pieces { size, chunk, .. }, .. } = scan;
+        let Background { io, buffers } = &table.background;
         while self.next < self.pieces && self.reads.len() <= self.streams.scan.ahead {
-            if !stop.needs(self.first + 2 * self.next) {
+            if !progress.needs(self.first + 2 * self.next) {
                 break;
             }
             let start = self.next as u64 * *size as u64;
@@ -412,19 +407,19 @@ impl Input<'_, '_> {
                 reservation => reservation,
             };
             let fetch = Fetch { number: 0, file: self.file.storage.clone(), ranges: vec![range], padding: 0, least: vec![] };
-            self.reads.push_back((io.spawn(fetch.run(scan.pool.clone(), None)), reservation));
+            self.reads.push_back((io.spawn(fetch.run(buffers.clone(), None)), reservation));
             self.next += 1;
         }
         let (read, reservation) = self.reads.pop_front().ok_or(None)?;
-        let data = self.wait_for(read)?.expect("reading doesn't panic").map_err(error)?;
+        let data = self.wait_for(read)?.expect("reading doesn't panic").map_err(|error| Some(error.into()))?;
         Ok((data, reservation))
     }
 
     fn wait_for<T>(&self, work: impl Future<Output = T>) -> Ended<T> {
-        self.streams.scan.io.block_on(async {
+        self.streams.scan.table.background.io.block_on(async {
             tokio::select! {
                 biased;
-                () = self.streams.scan.stop.stopped() => Err(None),
+                () = self.streams.scan.progress.stopped() => Err(None),
                 done = work => Ok(done),
             }
         })

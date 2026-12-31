@@ -12,6 +12,8 @@ use std::{
 pub struct QueryMemory {
     counter: Arc<Counter>,
     most: AtomicUsize,
+    /// How much of what's in use was [kept](Self::keep).
+    kept: AtomicUsize,
     limit: usize,
     /// How much of the limit is only for writing something to disk. Otherwise, there could be nothing left for that, although it gives back much more.
     for_writing: AtomicUsize,
@@ -43,7 +45,7 @@ struct AllLater {
 
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default(), must_fit: Mutex::default() }
+        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), kept: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default(), must_fit: Mutex::default() }
     }
 
     pub fn limit(&self) -> usize {
@@ -178,7 +180,19 @@ impl QueryMemory {
     pub fn keep(&self, bytes: usize) {
         if bytes > 0 {
             self.take(bytes, self.limit_without_writing()).unwrap_or_else(|error| fail(error));
+            self.kept.fetch_add(bytes, Relaxed);
         }
+    }
+
+    /// How much of that counts until the end of the query.
+    pub fn kept(&self) -> usize {
+        self.kept.load(Relaxed)
+    }
+
+    /// For whoever knows that some of it is gone earlier.
+    pub fn give_back_kept(&self, bytes: usize) {
+        self.kept.fetch_sub(bytes, Relaxed);
+        self.counter.used.fetch_sub(bytes, Relaxed);
     }
 }
 
@@ -270,11 +284,13 @@ impl Drop for Later {
 
 impl Memory for QueryMemory {
     fn take(&self, bytes: usize) -> extension::Result<()> {
-        Ok(QueryMemory::take(self, bytes, self.limit_without_writing())?)
+        QueryMemory::take(self, bytes, self.limit_without_writing())?;
+        self.kept.fetch_add(bytes, Relaxed);
+        Ok(())
     }
 
     fn give_back(&self, bytes: usize) {
-        self.counter.used.fetch_sub(bytes, Relaxed);
+        self.give_back_kept(bytes);
     }
 }
 

@@ -22,7 +22,17 @@ PARTS = {"job": 4, "tpcds": 4, "tpch": 1, "by_hand": 3, "storm-job": 32, "storm-
 SEEN = {
     "storm-tpcds/27587": "`row_number()` over customers with the same estimate",
     "storm-tpch/21070": "a subquery with `LIMIT 1` and no order",
+    "storm-tpch/22278": "a subquery with `LIMIT 1` and no order, which decides between no rows and far too many",
+    "storm-tpch/27276": "`string_agg(DISTINCT x)` of many groups, whose texts have to fit into memory",
+    "storm-tpch/30125": "`row_number()` by date, where a customer has two orders on the same day",
+    "storm-tpch/1014": "`row_number()` by a price, where a supplier has two parts with the same",
+    "storm-tpch/6582": "`row_number()` by something that's the same for all rows of an order",
+    "storm-tpch/9340": "a subquery with `LIMIT 1` and no order",
     "storm-tpch/33504": "a subquery with `LIMIT 1` and no order",
+    "storm-tpch/5436": "a subquery with `LIMIT 1` and no order",
+    "storm-tpch/21255": "a subquery with `ORDER BY` a date and `LIMIT 1`, where several orders have the same date",
+    "storm-tpch/4496": "a subquery with `LIMIT 1` and no order",
+    "storm-tpch/6980": "`LIMIT 10` within a `WITH`, where several parts have the same price",
     "storm-tpch/4363": "a subquery with `LIMIT 1` and no order",
 }
 
@@ -33,7 +43,8 @@ build = subprocess.run([heavy, "cargo", "test", "--workspace", "--test", "querie
 if build.returncode:
     sys.exit("it doesn't compile")
 messages = [json.loads(line) for line in build.stdout.splitlines() if line.startswith("{")]
-built = next(message["executable"] for message in messages if message.get("target", {}).get("name") == "queries" and message.get("executable"))
+# Other crates have tests with this name, too.
+built = next(message["executable"] for message in messages if message.get("executable") and message["target"]["src_path"].endswith("runtime/tests/queries/main.rs"))
 
 
 def run(job):

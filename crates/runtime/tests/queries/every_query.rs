@@ -106,7 +106,7 @@ fn every_query_on_disk() {
     // To find out whether a result is always the same.
     let rules = [with_last(0), with_last(1), with_last(2), random_rule(5), random_rule(6)];
     let others: Vec<Engine> = rules.into_iter().enumerate().map(|(number, rule)| with_tables(Options { threads: 1 + number, joins: JoinOptions { rule, ..Default::default() }, ..options() })).collect();
-    let (next, compared, waited, in_parts, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let [next, compared, waited, in_parts, skipped, large] = [(); 6].map(|()| AtomicUsize::new(0));
     let (other_ways, failed) = (Mutex::new(BTreeMap::<&str, Vec<String>>::new()), Mutex::new(vec![]));
     let message = |panic: Box<dyn std::any::Any + Send>| panic.downcast_ref::<String>().cloned().unwrap_or_default();
     let check = |(name, sql): &(String, String)| {
@@ -115,11 +115,14 @@ fn every_query_on_disk() {
             skipped.fetch_add(1, Relaxed);
             return;
         };
-        let is_large = expected.rows.len() > MOST_ROWS;
+        let (count, is_large) = (expected.rows.len(), expected.rows.len() > MOST_ROWS);
+        large.fetch_add(is_large as usize, Relaxed);
         let rows = if is_large { vec![] } else { cells(&expected) };
+        // It can have GBs of texts.
+        drop(expected);
         let same = |result: &QueryResult| {
             if is_large {
-                assert_eq!(result.rows.len(), expected.rows.len(), "the number of rows");
+                assert_eq!(result.rows.len(), count, "the number of rows");
             } else {
                 check_any_order("it", result, &rows);
             }
@@ -141,7 +144,10 @@ fn every_query_on_disk() {
             // Only one of the results is there at a time.
             let letters_of = |engine: &Engine, sql: &str| ask(engine, sql).filter(|result| result.rows.len() <= 3 * MOST_ROWS).map(|result| letters(&result));
             let same_letters = |sql: &str| letters_of(&in_memory, sql).is_some_and(|expected| letters_of(engine, sql) == Some(expected));
-            let is_stable = || others.iter().filter_map(|other| ask(other, sql)).all(|result| letters(&result) == letters(&expected));
+            let is_stable = || {
+                let expected = letters_of(&in_memory, sql);
+                others.iter().filter_map(|other| letters_of(other, sql)).all(|result| Some(result) == expected)
+            };
             let reason = match without_limit(sql) {
                 _ if error.starts_with("fails: ") || error.starts_with(TOO_LONG) => None,
                 _ if is_large => None,
@@ -150,8 +156,8 @@ fn every_query_on_disk() {
                 _ if !is_stable() => Some("other results in memory, too"),
                 _ => None,
             };
-            // Somebody has looked at these, and knows why they can return different rows.
-            let was_seen = !error.starts_with("fails: ") && !error.starts_with(TOO_LONG) && seen.split(',').any(|seen| seen == format!("{set}/{name}"));
+            // Somebody has looked at these, and knows why they can return different rows. That can also be far more of them, and then they need too much memory.
+            let was_seen = !error.starts_with(TOO_LONG) && seen.split(',').any(|seen| seen == format!("{set}/{name}"));
             let reason = reason.or(was_seen.then_some("a known reason"));
             match reason {
                 Some(reason) => other_ways.lock().unwrap().entry(reason).or_default().push(format!("{name} with {way}")),
@@ -169,8 +175,8 @@ fn every_query_on_disk() {
     let counts: Vec<String> = other_ways.iter().map(|(reason, all)| format!(", {} had {reason}", all.len())).collect();
     println!("not decided: {other_ways:#?}");
     println!(
-        "RESULT {set} {part}/{parts}: {} queries, {} without a result in memory, {} comparisons were the same, {} had rows that waited, {} loaded a table in several parts, {} failed{}",
-        queries.len(), skipped.into_inner(), compared.into_inner(), waited.into_inner(), in_parts.into_inner(), failed.len(), counts.concat(),
+        "RESULT {set} {part}/{parts}: {} queries, {} not compared because they have no result in memory within 10 s and 2 GB, {} only by their number of rows, {} comparisons were the same, {} had rows that waited, {} loaded a table in several parts, {} failed{}",
+        queries.len(), skipped.into_inner(), large.into_inner(), compared.into_inner(), waited.into_inner(), in_parts.into_inner(), failed.len(), counts.concat(),
     );
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

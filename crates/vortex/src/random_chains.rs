@@ -333,7 +333,24 @@ fn check(seed: u64) -> Vec<&'static str> {
             assert_eq!(found, *expected, "seed {seed}, row {} of {len} in a batch from {start}, {:?}", start + i, writer.names);
         }
     }
+    // A few rows on their own, if there's a way.
+    for _ in 0..3 {
+        let start = writer.below(len + 1);
+        let some: Vec<u32> = (0..BATCH.min(len - start) as u32).filter(|_| writer.one_in(40)).collect();
+        let found = if as_type.stored() == ColumnType::Int32 { read_some::<i32>(&column, &segment, start, &some) } else { read_some::<i64>(&column, &segment, start, &some) };
+        if let Some(found) = found {
+            writer.names.push("a few");
+            for (row, found) in some.iter().map(|row| start + *row as usize).zip(found).filter(|(row, _)| is_valid[*row]) {
+                assert_eq!(Some(found), expected[row], "seed {seed}, row {row} on its own, {:?}", writer.names);
+            }
+        }
+    }
     writer.names
+}
+
+fn read_some<T: crate::kernels::Stored>(column: &Column, segment: &[u8], start: usize, rows: &[u32]) -> Option<Vec<i64>> {
+    let mut space = Space::<T>::default();
+    column.write_some(segment, start, rows, &mut space).then(|| space.numbers()[..rows.len()].iter().map(|number| number.to_i64()).collect())
 }
 
 fn read<T: crate::kernels::Stored>(column: &Column, segment: &[u8], rows: Range<usize>, at: usize) -> Vec<Option<i64>> {
@@ -353,7 +370,7 @@ fn random_chains() {
     println!("{} have no fast way", count("no fast way"));
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names, ["added", "chunked", "constant", "dictionary", "no fast way", "packed", "runs", "sparse", "zigzag"]);
+    assert_eq!(names, ["a few", "added", "chunked", "constant", "dictionary", "no fast way", "packed", "runs", "sparse", "zigzag"]);
 }
 
 /// Each number of bits for each size, with and without values that don't fit.

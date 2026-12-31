@@ -142,7 +142,9 @@ fn some_rows() {
             let mut batches = scan.batches(&[(number, ty)], rows);
             while let Some(mut batch) = batches.next() {
                 let first = batch.rows().start;
-                let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % 7 == 0).collect();
+                // Very few of them can go another way.
+                let one_in = [7, 50][random::next(&mut state) as usize % 2];
+                let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % one_in == 0).collect();
                 let values = batch.some(0, &some).unwrap();
                 for (i, row) in some.iter().enumerate() {
                     assert_eq!(printed(values, i, ty), all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);

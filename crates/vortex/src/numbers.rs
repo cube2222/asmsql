@@ -11,12 +11,15 @@ use crate::{
     batch::in_batch,
     bits::Bits,
     kernels::{Chain, Dictionary, Kernel, MORE, Source, Step, Stored, Table, repeat_runs},
-    packed::{BLOCK, Packed, Patches},
+    packed::{BLOCK, Packed, Patches, pick},
     types::{DType, Kind, Meaning, Number, Unit},
     values::Room,
 };
 use extension::{BATCH, ColumnType, Type, broken, require};
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 /// A piece of a column, from a single segment.
 pub struct Column {
@@ -38,7 +41,7 @@ enum Numbers {
     /// The first one, and how much larger each one is than the one before.
     Sequence(i64, i64),
     /// `offset` numbers of the first block aren't part of it.
-    Packed { kernel: Kernel, place: Range<usize>, offset: usize },
+    Packed { kernel: Kernel, few: Few, place: Range<usize>, offset: usize },
     Plain { kernel: Kernel, place: Range<usize> },
     /// See [`Bits::Runs`].
     Runs { ends: Arc<Vec<i64>>, offset: usize, values: Vec<i64> },
@@ -48,6 +51,16 @@ enum Numbers {
     Codes { codes: Box<Column>, values: Arc<Entries> },
     /// Several ones, given where each of them starts, and where the last one ends.
     Pieces { starts: Vec<usize>, pieces: Vec<Column> },
+}
+
+/// For a few packed numbers that are unpacked on their own. What happens to them after that needs another kernel, but only if somebody wants this.
+struct Few {
+    word: usize,
+    width: usize,
+    steps: Vec<Step>,
+    arguments: Vec<u64>,
+    dictionary: Option<Dictionary>,
+    kernel: OnceLock<Kernel>,
 }
 
 struct Others {
@@ -69,6 +82,10 @@ pub struct Space<T> {
     numbers: Vec<T>,
     /// For pieces that start in the middle of a block, after the end of others.
     spare: Vec<T>,
+    /// For numbers between two kernels.
+    buffer: Vec<u64>,
+    /// For those that were unpacked on their own.
+    bytes: Vec<u8>,
 }
 
 /// How many numbers there's room for before the first one.
@@ -76,7 +93,7 @@ const BEFORE: usize = BLOCK;
 
 impl<T: Stored> Default for Space<T> {
     fn default() -> Self {
-        Space { numbers: vec![T::default(); BEFORE + BATCH.next_multiple_of(BLOCK) + BLOCK + MORE], spare: vec![] }
+        Space { numbers: vec![T::default(); BEFORE + BATCH.next_multiple_of(BLOCK) + BLOCK + MORE], spare: vec![], buffer: vec![], bytes: vec![] }
     }
 }
 
@@ -230,7 +247,13 @@ impl Column {
             let (steps, arguments, table) = match entries.small {
                 Some((entries_of_table, bytes, added)) if first == 0 => {
                     let widen = Step::Widen { to: entries.bits, signed: false };
-                    (vec![Step::LookUpBytes { entries: entries_of_table, bytes }, widen, Step::Add], vec![0, added as u64], entries.small_table(entries_of_table, bytes, added))
+                    let mut steps = vec![Step::LookUpBytes { entries: entries_of_table, bytes }, widen];
+                    let mut arguments = vec![0];
+                    if added != 0 {
+                        steps.push(Step::Add);
+                        arguments.push(added as u64);
+                    }
+                    (steps, arguments, entries.small_table(entries_of_table, bytes, added))
                 }
                 _ if needed > entries.padded() => {
                     // Usually, there's an entry for more than half of all codes.
@@ -245,9 +268,8 @@ impl Column {
                 Others { places: places.clone(), values: codes.iter().map(value).collect() }
             });
             let others = others.collect();
-            let dictionary = Dictionary { table, first };
-            let kernel = Kernel::new(Chain { source: building.source, steps }, arguments, Some(dictionary));
-            Some(Column { len, bits: entries.bits, numbers: building.numbers(kernel), others, times: 1, limits: None, valid: building.valid })
+            let numbers = building.numbers(steps, arguments, Some(Dictionary { table, first }));
+            Some(Column { len, bits: entries.bits, numbers, others, times: 1, limits: None, valid: building.valid })
         });
         let of_entries = |codes: Column| Bits::OfEntries { codes: Arc::new(codes), each: entries.valid.clone().expect("only if there are nulls") };
         Some(match fast {
@@ -300,9 +322,11 @@ impl Entries {
             0x1_0000..0x1_0000_0000 => 4,
             _ => 8,
         };
+        // Nothing has to be added if they are small enough without that.
+        let added = if least >= 0 && most >> (8 * bytes).min(63) == 0 { 0 } else { least };
         let small = match values.len() {
-            ..=16 if bytes < bits / 8 => Some((16, bytes, least)),
-            ..=64 if bytes <= 2 => Some((64, bytes, least)),
+            ..=16 if bytes < bits / 8 => Some((16, bytes, added)),
+            ..=64 if bytes <= 2 => Some((64, bytes, added)),
             _ => None,
         };
         let mut entries = Entries { values, valid, table: Arc::new(Table::Int32(vec![])), small, bits };
@@ -447,10 +471,12 @@ impl Building {
         }
     }
 
-    fn numbers(&self, kernel: Kernel) -> Numbers {
+    fn numbers(&self, steps: Vec<Step>, arguments: Vec<u64>, dictionary: Option<Dictionary>) -> Numbers {
+        let kernel = Kernel::new(Chain { source: self.source, steps: steps.clone() }, arguments.clone(), dictionary.clone());
+        let place = self.place.clone();
         match self.source {
-            Source::Packed { .. } => Numbers::Packed { kernel, place: self.place.clone(), offset: self.offset },
-            Source::Plain { .. } => Numbers::Plain { kernel, place: self.place.clone() },
+            Source::Packed { word, width } => Numbers::Packed { kernel, few: Few { word, width, steps, arguments, dictionary, kernel: OnceLock::new() }, place, offset: self.offset },
+            Source::Plain { .. } => Numbers::Plain { kernel, place },
         }
     }
 
@@ -474,8 +500,8 @@ impl Building {
         let [least, most] = if times == 1 { [least, most] } else { [least.max(i64::MIN + 1), most.min(i64::MAX - 1)] };
         let is_inside = low * times as i128 >= least as i128 && high * times as i128 <= most as i128;
         let limits = (!self.is_float && !is_inside).then_some([least, most]);
-        let kernel = Kernel::new(Chain { source: self.source, steps: std::mem::take(&mut self.steps) }, std::mem::take(&mut self.arguments), None);
-        Some(Column { len, bits, numbers: self.numbers(kernel), others, times, limits, valid })
+        let numbers = self.numbers(self.steps.clone(), self.arguments.clone(), None);
+        Some(Column { len, bits, numbers, others, times, limits, valid })
     }
 }
 
@@ -503,16 +529,16 @@ impl Column {
                 let first = first.wrapping_add(step.wrapping_mul(rows.start as i64));
                 space.numbers_mut()[at..at + rows.len()].iter_mut().enumerate().for_each(|(i, number)| *number = T::from_i64(first.wrapping_add(step.wrapping_mul(i as i64))));
             }
-            Numbers::Packed { kernel, place, offset } => {
+            Numbers::Packed { kernel, place, offset, .. } => {
                 let (start, end) = (rows.start + offset, rows.end + offset);
                 let (blocks, skipped) = (start / BLOCK..end.div_ceil(BLOCK), start % BLOCK);
                 let bytes = &segment[place.clone()];
                 if at == 0 || skipped == 0 {
-                    kernel.unpack(bytes, blocks, &mut space.numbers[BEFORE + at - skipped..]);
+                    kernel.unpack(bytes, blocks, &mut space.numbers[BEFORE + at - skipped..], &mut space.buffer);
                 } else {
                     // That would overwrite the numbers before it.
                     space.spare.resize(BATCH.next_multiple_of(BLOCK) + BLOCK, T::default());
-                    kernel.unpack(bytes, blocks, &mut space.spare);
+                    kernel.unpack(bytes, blocks, &mut space.spare, &mut space.buffer);
                     space.numbers[BEFORE + at..][..rows.len()].copy_from_slice(&space.spare[skipped..][..rows.len()]);
                 }
             }
@@ -554,24 +580,66 @@ impl Column {
             }
         }
         let out = &mut space.numbers_mut()[at..at + rows.len()];
-        if self.times != 1 {
-            out.iter_mut().for_each(|number| *number = T::from_i64(number.to_i64().saturating_mul(self.times)));
-        }
+        self.multiply(out);
         for Others { places, values } in &self.others {
             let start = places.partition_point(|place| *place < rows.start as i64);
             for (place, value) in places[start..].iter().zip(&values[start..]).take_while(|(place, _)| **place < rows.end as i64) {
                 out[*place as usize - rows.start] = T::from_i64(*value);
             }
         }
-        if let Some([least, most]) = self.limits {
-            let is_outside = |number: &T| !(least..=most).contains(&number.to_i64());
-            if out.iter().fold(false, |any, number| any | is_outside(number)) {
-                let mut words = [0; BATCH / 64 + 1];
-                self.valid.write(segment, rows, &mut words, 0);
-                for (i, number) in out.iter_mut().enumerate().filter(|(_, number)| is_outside(number)) {
-                    require(words[i / 64] >> (i % 64) & 1 == 0, "a value in it is outside of what its type allows");
-                    *number = T::default();
+        self.check(out, |i| {
+            let mut word = [0; 2];
+            self.valid.write(segment, rows.start + i..rows.start + i + 1, &mut word, 0);
+            word[0] & 1 == 1
+        });
+    }
+
+    /// Writes the numbers of a few rows that are in order, counted from this one, but only if that's faster than going through all of them. Returns whether it did that.
+    pub fn write_some<T: Stored>(&self, segment: &[u8], start: usize, rows: &[u32], space: &mut Space<T>) -> bool {
+        let Numbers::Packed { few, place, offset, .. } = &self.numbers else { return false };
+        if !rows.is_sorted() {
+            return false;
+        }
+        let mut bytes = std::mem::take(&mut space.bytes);
+        bytes.clear();
+        pick(&segment[place.clone()], few.word, few.width, rows.iter().map(|row| start + offset + *row as usize), &mut bytes);
+        let kernel = few.kernel.get_or_init(|| Kernel::new(Chain { source: Source::Plain { word: few.word }, steps: few.steps.clone() }, few.arguments.clone(), few.dictionary.clone()));
+        kernel.convert(&bytes, space.numbers_mut());
+        space.bytes = bytes;
+        let out = &mut space.numbers_mut()[..rows.len()];
+        self.multiply(out);
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return true };
+        let (first, last) = ((start + *first as usize) as i64, (start + *last as usize) as i64);
+        for Others { places, values } in &self.others {
+            let from = places.partition_point(|place| *place < first);
+            for (place, value) in places[from..].iter().zip(&values[from..]).take_while(|(place, _)| **place <= last) {
+                if let Ok(i) = rows.binary_search(&((*place - start as i64) as u32)) {
+                    out[i] = T::from_i64(*value);
                 }
+            }
+        }
+        self.check(out, |i| {
+            let mut word = [0; 2];
+            self.valid.write(segment, start + rows[i] as usize..start + rows[i] as usize + 1, &mut word, 0);
+            word[0] & 1 == 1
+        });
+        true
+    }
+
+    fn multiply<T: Stored>(&self, out: &mut [T]) {
+        if self.times != 1 {
+            out.iter_mut().for_each(|number| *number = T::from_i64(number.to_i64().saturating_mul(self.times)));
+        }
+    }
+
+    /// Whether all numbers that aren't null are inside of what their type allows.
+    fn check<T: Stored>(&self, out: &mut [T], is_valid: impl Fn(usize) -> bool) {
+        let Some([least, most]) = self.limits else { return };
+        let is_outside = |number: &T| !(least..=most).contains(&number.to_i64());
+        if out.iter().fold(false, |any, number| any | is_outside(number)) {
+            for (i, number) in out.iter_mut().enumerate().filter(|(_, number)| is_outside(number)) {
+                require(!is_valid(i), "a value in it is outside of what its type allows");
+                *number = T::default();
             }
         }
     }

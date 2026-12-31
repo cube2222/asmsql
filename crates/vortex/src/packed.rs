@@ -73,6 +73,36 @@ impl<'a> Packed<'a> {
     }
 }
 
+/// Appends the bytes of single numbers, given all bytes of the packed ones, and how many bits each of them has with and without packing. All of them count from the first one of the first block.
+pub fn pick(bytes: &[u8], word: usize, width: usize, numbers: impl Iterator<Item = usize>, out: &mut Vec<u8>) {
+    match word {
+        8 => pick_sized::<1>(bytes, width, numbers, out),
+        16 => pick_sized::<2>(bytes, width, numbers, out),
+        32 => pick_sized::<4>(bytes, width, numbers, out),
+        _ => pick_sized::<8>(bytes, width, numbers, out),
+    }
+}
+
+/// See [`Packed::value`]. The next word of a lane always comes 128 bytes later.
+fn pick_sized<const SIZE: usize>(bytes: &[u8], width: usize, numbers: impl Iterator<Item = usize>, out: &mut Vec<u8>) {
+    let (word, lanes) = (8 * SIZE, BLOCK / 8 / SIZE);
+    let mask = u64::MAX >> (64 - width);
+    let load = |at: usize| {
+        let mut all = [0; 8];
+        all[..SIZE].copy_from_slice(&bytes[at..at + SIZE]);
+        u64::from_le_bytes(all)
+    };
+    for number in numbers {
+        let (block, number) = (number / BLOCK, number % BLOCK);
+        let lane = number % lanes;
+        let first = (ORDER[number % 128 / 16 - lane % 128 / 16] * 8 + number / 128) * width;
+        let (at, shift) = (block * BLOCK / 8 * width + (first / word * lanes + lane) * SIZE, first % word);
+        let low = load(at) >> shift;
+        let bits = if shift + width > word { low | load(at + 128) << (word - shift) } else { low };
+        out.extend(&(bits & mask).to_le_bytes()[..SIZE]);
+    }
+}
+
 /// Values that take the place of others, because these don't fit into an encoding.
 pub struct Patches<'a> {
     /// Where they belong, in order, and how much these are too large by.

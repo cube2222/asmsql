@@ -104,9 +104,15 @@ impl<'b, 'a> Batch<'b, 'a> {
     fn numbers_in<T: AsNumber>(&self, column: usize, rows: Option<&[u32]>, spaces: &RefCell<Vec<Space<T>>>) -> Result<Option<(Space<T>, Option<Vec<u64>>)>> {
         let mut space = spaces.borrow_mut().pop().unwrap_or_default();
         let mut valid = None;
+        // Up to about a 20th of the rows, unpacking each of them on its own is faster than all of them together.
+        let few = rows.filter(|rows| rows.len() * 20 <= self.rows.len());
+        let mut only_these = false;
         let is_fast = self.from.pieces(column, self.rows.clone(), |piece, rows, at| {
             let (column, segment) = (&piece.column, self.from.segment(piece.segment));
-            column.write(segment, rows.clone(), &mut space, at);
+            only_these = few.is_some_and(|few| rows.len() == self.rows.len() && column.write_some(segment, rows.start, few, &mut space));
+            if !only_these {
+                column.write(segment, rows.clone(), &mut space, at);
+            }
             if valid.is_some() || !column.valid.is_all() {
                 let words = valid.get_or_insert_with(|| {
                     let mut words = self.from.spaces.words.borrow_mut().pop().unwrap_or_default();
@@ -118,10 +124,12 @@ impl<'b, 'a> Batch<'b, 'a> {
             }
         })?;
         if let (true, Some(rows)) = (is_fast, rows) {
-            let mut only = spaces.borrow_mut().pop().unwrap_or_default();
-            only.numbers_mut().iter_mut().zip(rows).for_each(|(number, row)| *number = space.numbers()[*row as usize]);
+            if !only_these {
+                let mut only = spaces.borrow_mut().pop().unwrap_or_default();
+                only.numbers_mut().iter_mut().zip(rows).for_each(|(number, row)| *number = space.numbers()[*row as usize]);
+                spaces.borrow_mut().push(std::mem::replace(&mut space, only));
+            }
             valid = valid.map(|valid| rows.chunks(64).map(|rows| rows.iter().rev().fold(0, |bits, row| bits << 1 | valid[*row as usize / 64] >> (row % 64) & 1)).collect());
-            spaces.borrow_mut().push(std::mem::replace(&mut space, only));
         }
         Ok(is_fast.then_some((space, valid)))
     }

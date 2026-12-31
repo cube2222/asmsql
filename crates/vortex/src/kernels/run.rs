@@ -325,6 +325,10 @@ impl Symbols {
         type Function = unsafe extern "C" fn(codes: *const u8, end: *const u8, symbols: *const u64, lengths: *const u8, out: *mut u8, limit: *mut u8) -> usize;
         static KERNELS: SharedKernels<()> = SharedKernels::new();
         let limit = out.len().checked_sub(texts::AFTER_LIMIT)?;
+        if codes.is_empty() {
+            // The kernel looks a few bytes before the end, and nothing can be before the address of a slice that never had any memory.
+            return Some(0);
+        }
         // No symbol is longer than 8 bytes, because they are copied into an array in `new`.
         unsafe {
             let kernel: Function = KERNELS.get((), |()| texts::codes());
@@ -375,6 +379,23 @@ mod tests {
         // The bits allow 32 codes, and there are only 16 entries.
         let too_many = Chain { source: Source::Packed { word: 8, width: 5 }, steps: vec![Step::LookUp { to: 64 }] };
         assert!(std::panic::catch_unwind(|| Kernel::new(too_many, vec![0], table())).is_err());
+    }
+
+    /// Texts from any codes, and from none at all, also if these never had any memory.
+    #[test]
+    fn symbols_with_any_codes() {
+        let symbols = Symbols::new([&b"ab"[..], b"12345678", b""].into_iter());
+        let mut out = vec![0; 100 + texts::AFTER_LIMIT];
+        assert_eq!(symbols.write(&[], &mut out), Some(0));
+        assert_eq!(symbols.write(&Vec::new(), &mut out), Some(0));
+        let mut text = |codes: &[u8]| symbols.write(codes, &mut out).map(|len| out[..len].to_vec());
+        assert_eq!(text(&[0, 1, 255, b'x', 0]).unwrap(), b"ab12345678xab");
+        assert_eq!(text(&[0; 9]).unwrap(), b"ab".repeat(9));
+        // An escape among the first eight, and codes without a symbol.
+        assert_eq!(text(&[0, 0, 255, 255, 0, 2, 77, 0, 0, 1]).unwrap(), b"abab\xffababab12345678");
+        // The last one isn't complete, or there's no room.
+        assert_eq!((text(&[0, 255]), text(&[255]), text(&[1; 30])), (None, None, None));
+        assert_eq!(symbols.write(&[0], &mut [0; 10]), None);
     }
 
     /// Nobody knows in which order these are in a broken file.

@@ -9,8 +9,8 @@ use crate::{
     scan::PART,
 };
 use extension::{
-    BoxFuture, Facts, Fetch, FileFormat, GivenOption, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, ReadBatch, ReadWith, Reader, Reading, Result, Schema, Statistics, Storage, Table, Thread, Type,
-    UnsupportedColumn, Values, WrongOption, Zone,
+    BoxFuture, Facts, Fetch, FileColumn, FileFormat, GivenOption, InFile, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, ReadBatch, ReadWith, Reader, Reading, Result, Schema, SeveralFiles, Statistics, Storage,
+    StoredColumn, Table, TableColumns, Thread, Type, Values, WrongOption, Zone,
 };
 use futures_util::{StreamExt, stream};
 use std::{any::Any, collections::BTreeSet, future::ready, ops::Range, sync::Arc};
@@ -67,120 +67,83 @@ impl Opener for VortexOpener {
     }
 }
 
-/// One or more files with the same columns, in any order.
+/// One or more files.
 struct VortexTable {
     files: Vec<OneFile>,
     schema: Schema,
-    /// Whether a file can lack some of the columns. They are null then.
+    /// See [`SeveralFiles`].
     by_name: bool,
 }
 
 struct OneFile {
     file: Arc<VortexFile>,
     storage: Arc<dyn Storage>,
-    /// The number that each column of the table has in it.
-    columns: Vec<Option<usize>>,
+    /// What each column of the table is in it.
+    columns: Arc<[InFile]>,
 }
 
 impl From<OpenFile> for OneFile {
     fn from(OpenFile { file, content, .. }: OpenFile) -> Self {
-        OneFile { file: content.downcast().expect("`VortexOpener` has opened it"), storage: file, columns: vec![] }
+        OneFile { file: content.downcast().expect("`VortexOpener` has opened it"), storage: file, columns: Arc::new([]) }
     }
 }
 
-const DIFFERENT: &str = "which isn't the same in all files";
-const ADVICE: &str = "The option `union_by_name` allows files without a column, and a filter about `filename` can leave out files like that";
+/// One file for each different list of columns, and which one of these each file has.
+fn different(files: &[OneFile]) -> (Vec<(String, &[FileColumn])>, Vec<usize>) {
+    let mut all: Vec<(String, &[FileColumn])> = vec![];
+    let of_file = files.iter().map(|OneFile { file, storage, .. }| {
+        all.iter().position(|(_, columns)| *columns == file.columns()).unwrap_or_else(|| {
+            all.push((storage.name(), file.columns()));
+            all.len() - 1
+        })
+    });
+    let of_file = of_file.collect();
+    (all, of_file)
+}
 
-/// The columns of a file that have a name, each with its type and the number of the first one that's [stored](Type::stored_types) for it.
-fn named(schema: &Schema) -> Vec<(&str, Type, usize)> {
-    let (mut all, mut first) = (vec![], 0);
-    for (number, name) in schema.names.iter().enumerate() {
-        let ty = schema.composite.get(&number).copied().unwrap_or_else(|| schema.facts.columns[first].ty);
-        all.push((&name[..], ty, first));
-        first += ty.stored_types().len();
-    }
-    all
+/// The same files, now that it's known what each of the stored columns is in them.
+fn with_columns(files: Vec<OneFile>, stored: &[StoredColumn], of_file: &[usize]) -> Vec<OneFile> {
+    let count = of_file.iter().max().map_or(0, |last| last + 1);
+    let kinds: Vec<Arc<[InFile]>> = (0..count).map(|kind| stored.iter().map(|column| column.files[kind]).collect()).collect();
+    files.into_iter().zip(of_file).map(|(file, kind)| OneFile { columns: kinds[*kind].clone(), ..file }).collect()
 }
 
 impl VortexTable {
     /// There's at least one file.
     fn new(files: Vec<OneFile>, by_name: bool) -> Self {
-        let mut table = VortexTable { schema: Schema::unknown([]), files, by_name };
-        let mut columns: Vec<(String, Type)> = vec![];
-        let mut unsupported: Vec<UnsupportedColumn> = vec![];
-        let mut of_files: Vec<Vec<Option<usize>>> = vec![vec![]; table.files.len()];
-        // The first file says what the columns are, or all of them together.
-        for file in &table.files[..if by_name { table.files.len() } else { 1 }] {
-            let schema = file.file.schema();
-            for (name, ty, _) in named(schema) {
-                if columns.iter().any(|(known, _)| known.eq_ignore_ascii_case(name)) || unsupported.iter().any(|known| known.name.eq_ignore_ascii_case(name)) {
-                    continue;
-                }
-                match table.numbers_of(name, ty) {
-                    Ok(numbers) => {
-                        of_files.iter_mut().zip(numbers).for_each(|(columns, number)| columns.extend((0..ty.stored_types().len()).map(|part| number.map(|number| number + part))));
-                        columns.push((name.into(), ty));
-                    }
-                    Err(reason) => unsupported.push(UnsupportedColumn { name: name.into(), reason }),
-                }
-            }
-            for column in &schema.unsupported {
-                if !unsupported.iter().any(|known| known.name.eq_ignore_ascii_case(&column.name)) {
-                    unsupported.push(column.clone());
-                }
-            }
-        }
-        table.files.iter_mut().zip(of_files).for_each(|(file, columns)| file.columns = columns);
-        let (names, types): (Vec<String>, Vec<Type>) = columns.into_iter().unzip();
-        let stored: Vec<Type> = types.iter().flat_map(|ty| ty.stored_types()).collect();
-        let pieces: Vec<Piece> = table.files.iter().enumerate().map(|(file, of)| Piece { rows: of.file.rows(), file }).collect();
-        let facts = Facts::of_pieces(&pieces, &stored, |file, column| table.files[file].known(column));
-        table.schema = Schema { unsupported, ..Schema::with_types(names, &types, facts) };
-        table
-    }
-
-    /// The number of a column in each file, or why it can't be used.
-    fn numbers_of(&self, name: &str, ty: Type) -> std::result::Result<Vec<Option<usize>>, String> {
-        let number = |file: &OneFile| match file.find(name) {
-            Some((number, of_file)) if of_file == ty => Ok(Some(number)),
-            None if self.by_name && !file.file.schema().unsupported.iter().any(|column| column.name.eq_ignore_ascii_case(name)) => Ok(None),
-            found => {
-                let what = found.map_or("isn't there".into(), |(_, ty)| format!("is {}", ty.name()));
-                Err(format!("{DIFFERENT}: it's {} in {}, and {what} in {}. {ADVICE}", ty.name(), self.files[0].storage.name(), file.storage.name()))
-            }
-        };
-        self.files.iter().map(number).collect()
+        let (all, of_file) = different(&files);
+        let TableColumns { names, types, unsupported, stored } = SeveralFiles { files: all, by_name }.table();
+        let files = with_columns(files, &stored, &of_file);
+        let pieces: Vec<Piece> = files.iter().enumerate().map(|(file, of)| Piece { rows: of.file.rows(), file }).collect();
+        let of_stored: Vec<Type> = stored.iter().map(|column| column.ty).collect();
+        let facts = Facts::of_pieces(&pieces, &of_stored, |file, column| files[file].known(column));
+        VortexTable { schema: Schema { unsupported, ..Schema::with_types(names, &types, facts) }, files, by_name }
     }
 
     /// A table with the same columns, of which a scan only reads some. `None` if other files can change what the columns are.
     fn with_files(&self, files: Vec<OneFile>, reads: &BTreeSet<usize>) -> Result<Option<Self>> {
-        let mut table = VortexTable { files, schema: self.schema.clone(), by_name: self.by_name };
-        let mut of_files: Vec<Vec<Option<usize>>> = vec![vec![]; table.files.len()];
-        for (name, ty, first) in named(&self.schema) {
-            let count = ty.stored_types().len();
-            let numbers = match table.numbers_of(name, ty) {
-                Ok(numbers) => numbers,
-                // Nobody looks at it, but the others keep their numbers.
-                Err(_) if reads.range(first..first + count).next().is_none() => vec![None; table.files.len()],
-                Err(_) if self.by_name => return Ok(None),
-                Err(reason) => return Err(extension::Error::Unsupported(format!("column `{name}`, {reason}"))),
-            };
-            of_files.iter_mut().zip(numbers).for_each(|(columns, number)| columns.extend((0..count).map(|part| number.map(|number| number + part))));
-        }
-        table.files.iter_mut().zip(of_files).for_each(|(file, columns)| file.columns = columns);
-        Ok(Some(table))
+        let ((first, _), (more, of_file)) = (different(&self.files), different(&files));
+        let stored = SeveralFiles { files: first, by_name: self.by_name }.in_more(SeveralFiles { files: more, by_name: self.by_name }, reads)?;
+        Ok(stored.map(|stored| VortexTable { files: with_columns(files, &stored, &of_file), schema: self.schema.clone(), by_name: self.by_name }))
     }
 }
 
 impl OneFile {
-    /// The number of the first column with this name, and its type.
-    fn find(&self, name: &str) -> Option<(usize, Type)> {
-        named(self.file.schema()).into_iter().find(|(other, ..)| other.eq_ignore_ascii_case(name)).map(|(_, ty, number)| (number, ty))
+    /// The number that a column of the table has in it.
+    fn number(&self, column: usize) -> Option<usize> {
+        match self.columns[column] {
+            InFile::Same(number) | InFile::Converted { number, .. } => Some(number),
+            InFile::Missing => None,
+        }
     }
 
     /// What it says about a column of the table.
     fn known(&self, column: usize) -> Statistics<'_> {
-        self.columns[column].map_or(Statistics::only_nulls(self.file.rows()), |number| self.file.known(number))
+        match self.columns[column] {
+            InFile::Same(number) => self.file.known(number),
+            InFile::Converted { number, from, to } => self.file.known(number).converted(from, to),
+            InFile::Missing => Statistics::only_nulls(self.file.rows()),
+        }
     }
 }
 
@@ -196,9 +159,10 @@ impl Table for VortexTable {
         let all = rows.into_iter().flat_map(|(number, rows)| (0..rows).step_by(PART).map(move |start| (number, start)));
         let columns: Vec<usize> = with.wanted.columns.iter().map(|column| column.number).collect();
         let part = move |(i, (number, start)): (usize, (usize, usize))| {
-            let OneFile { file, storage, columns: in_file } = &table.files[number];
+            let of = &table.files[number];
+            let OneFile { file, storage, .. } = of;
             let rows = start..file.rows().min(start + PART);
-            let columns: Vec<usize> = columns.iter().filter_map(|column| in_file[*column]).collect();
+            let columns: Vec<usize> = columns.iter().filter_map(|column| of.number(*column)).collect();
             let needed = file.needed(&columns, rows.clone());
             let ranges = needed.as_ref().map_or(vec![], |needed| needed.ranges.clone());
             let number_of_part = with.first + i;
@@ -210,10 +174,14 @@ impl Table for VortexTable {
     }
 
     fn other_types(&self, file: usize, columns: &mut dyn Iterator<Item = usize>) -> Vec<Other> {
-        let mut missing: Vec<usize> = columns.filter(|column| self.files[file].columns.get(*column) == Some(&None)).collect();
-        missing.sort_unstable();
-        missing.dedup();
-        missing.into_iter().map(|column| (column, None, self.schema.facts.columns[column].ty)).collect()
+        let of_table = &self.schema.facts.columns;
+        let columns: BTreeSet<usize> = columns.filter(|column| *column < of_table.len()).collect();
+        let other = |column: usize| match self.files[file].columns[column] {
+            InFile::Same(_) => None,
+            InFile::Converted { from, to, .. } => Some((column, Some(from), to)),
+            InFile::Missing => Some((column, None, of_table[column].ty)),
+        };
+        columns.into_iter().filter_map(other).collect()
     }
 
     fn has_large_decimals(&self) -> bool {
@@ -246,15 +214,15 @@ struct VortexReader<'s> {
 impl Reader for VortexReader<'_> {
     fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
         let OwnPart { number, rows, needed } = *part.own.downcast().expect("`read` has put it there");
-        let OneFile { file, columns, .. } = &self.table.files[part.file];
+        let of = &self.table.files[part.file];
         let is_done = || self.with.progress.is_stopped() || !self.with.progress.needs(number);
         if is_done() {
             return Ok(());
         }
         let data = part.data.expect("the engine has fetched it");
         let fetched = Fetched::new(needed?, &data.ranges);
-        let scan = file.scan(&fetched, self.with.memory);
-        let columns: Vec<(usize, Type)> = thread.columns.iter().map(|column| (columns[column.number].expect("the engine only asks for those that are there"), column.ty)).collect();
+        let scan = of.file.scan(&fetched, self.with.memory);
+        let columns: Vec<(usize, Type)> = thread.columns.iter().map(|column| (of.number(column.number).expect("the engine only asks for those that are there"), column.ty)).collect();
         let mut batches = scan.batches(&columns, rows.clone());
         to.start_morsel(number);
         while let Some(batch) = batches.next()
@@ -264,7 +232,7 @@ impl Reader for VortexReader<'_> {
             // SAFETY: a batch has everything that its types say, also for broken files. All tests with these look at it.
             #[allow(unsafe_code)]
             unsafe {
-                to.batch(&mut InFile(batch), of_part)?
+                to.batch(&mut OneBatch(batch), of_part)?
             };
         }
         to.end_morsel();
@@ -272,9 +240,9 @@ impl Reader for VortexReader<'_> {
     }
 }
 
-struct InFile<'b, 'a>(Batch<'b, 'a>);
+struct OneBatch<'b, 'a>(Batch<'b, 'a>);
 
-impl ReadBatch for InFile<'_, '_> {
+impl ReadBatch for OneBatch<'_, '_> {
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
         self.0.read(column, rows).map(Some)
     }

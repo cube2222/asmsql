@@ -36,16 +36,6 @@ pub fn cast(value: Expr, to: SmallInt, or_null: bool) -> Result<Expr> {
     if or_null { fitted(types::try_cast(value, to.stored())?, to, None) } else { fitted(types::cast(value, to.stored())?, to, Some(&format!("a number doesn't fit in {to}"))) }
 }
 
-/// The smallest type that has all values of both.
-pub fn common(left: SmallInt, right: SmallInt) -> Type {
-    let holds = |ty: &SmallInt| [left, right].iter().all(|side| side.limits().min >= ty.limits().min && side.limits().max <= ty.limits().max);
-    match [SmallInt::Int8, SmallInt::UInt8, SmallInt::Int16, SmallInt::UInt16, SmallInt::UInt32].into_iter().find(holds) {
-        Some(small) => Type::Small(small),
-        None if [left, right].contains(&SmallInt::UInt32) => Type::Int64,
-        None => Type::Int32,
-    }
-}
-
 /// Calculates something with small numbers. If all of them have a sign, the result is one as well, and it's an error if it doesn't fit. All three others do that for two
 /// `SMALLINT`. Next to anything else, and without a sign, a small number is a larger one.
 pub fn calculated<const N: usize>(sides: [Expr; N], calculate: impl FnOnce([Expr; N]) -> Result<Expr>) -> Result<Expr> {

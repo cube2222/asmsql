@@ -17,7 +17,7 @@ use crate::{
     types::{DType, Kind, Path, Step},
     values::Room,
 };
-use extension::{Error, Facts, FileBytes, Memory, Piece, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
+use extension::{Error, Facts, FileBytes, FileColumn, Memory, Piece, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
 use std::{
     collections::BTreeSet,
     io,
@@ -43,12 +43,14 @@ pub struct VortexFile {
     segments: Vec<(Range<u64>, bool)>,
     ty: DType,
     layout: Layout,
+    /// Everything that's [stored](Type::stored_types) for these.
+    stored: Vec<StoredColumn>,
+    /// All of them, also those that can't be used.
     columns: Vec<FileColumn>,
     schema: Schema,
 }
 
-/// A column that a query can use. Structs are [several of them](Type::stored_types).
-struct FileColumn {
+struct StoredColumn {
     name: String,
     /// Which part of the file's type it is.
     path: Path,
@@ -103,29 +105,28 @@ impl VortexFile {
             _ => vec![("value".into(), vec![], &ty)],
         };
         let of_file = &ty;
-        let (mut columns, mut names, mut types, mut unsupported) = (vec![], vec![], vec![], vec![]);
+        let (mut stored, mut columns) = (vec![], vec![]);
         for (name, path, field) in fields {
-            match field.ty(zone) {
-                Err(reason) => unsupported.push(UnsupportedColumn { name, reason }),
-                Ok(as_type) => {
-                    let parts = field.parts(zone).into_iter().zip(as_type.stored_names(&name));
-                    columns.extend(parts.map(|((part, ty), name)| {
-                        let path = [&path[..], &part].concat();
-                        // Those of a struct say whether it's there.
-                        let statistics = known.iter().find(|(of, _)| *of == path).map(|(_, known)| known.clone()).unwrap_or_default();
-                        FileColumn { name, can_be_null: can_be_null(of_file, &path), path, ty, statistics }
-                    }));
-                    names.push(name);
-                    types.push(as_type);
-                }
+            let as_type = field.ty(zone);
+            if let Ok(as_type) = as_type {
+                let parts = field.parts(zone).into_iter().zip(as_type.stored_names(&name));
+                stored.extend(parts.map(|((part, ty), name)| {
+                    let path = [&path[..], &part].concat();
+                    // Those of a struct say whether it's there.
+                    let statistics = known.iter().find(|(of, _)| *of == path).map(|(_, known)| known.clone()).unwrap_or_default();
+                    StoredColumn { name, can_be_null: can_be_null(of_file, &path), path, ty, statistics }
+                }));
             }
+            columns.push(FileColumn { name, ty: as_type });
         }
-        let columns: Vec<FileColumn> = columns;
-        let stored: Vec<Type> = columns.iter().map(|column| column.ty).collect();
-        let facts = Facts::of_pieces(&[Piece { rows: layout.rows, file: 0 }], &stored, |_, column| columns[column].known());
+        let stored: Vec<StoredColumn> = stored;
+        let of_stored: Vec<Type> = stored.iter().map(|column| column.ty).collect();
+        let facts = Facts::of_pieces(&[Piece { rows: layout.rows, file: 0 }], &of_stored, |_, column| stored[column].known());
+        let (names, types): (Vec<String>, Vec<Type>) = columns.iter().filter_map(|column| Some((column.name.clone(), *column.ty.as_ref().ok()?))).unzip();
+        let unsupported = columns.iter().filter_map(|column| Some(UnsupportedColumn { name: column.name.clone(), reason: column.ty.as_ref().err()?.clone() })).collect();
         let schema = Schema { unsupported, ..Schema::with_types(names, &types, facts) };
         let encodings = footer.vector(0).tables().map(|table| table.text(0).to_string()).collect();
-        Ok(VortexFile { storage, size, encodings, segments, ty, layout, columns, schema })
+        Ok(VortexFile { storage, size, encodings, segments, ty, layout, stored, columns, schema })
     }
 
     pub fn rows(&self) -> usize {
@@ -142,14 +143,19 @@ impl VortexFile {
         &self.schema
     }
 
+    /// All columns, as SQL sees them.
+    pub fn columns(&self) -> &[FileColumn] {
+        &self.columns
+    }
+
     /// What the file says about a whole column.
     pub fn statistics(&self, column: usize) -> &Statistics {
-        &self.columns[column].statistics
+        &self.stored[column].statistics
     }
 
     /// The same for the rules of the engine.
     pub fn known(&self, column: usize) -> extension::Statistics<'_> {
-        self.columns[column].known()
+        self.stored[column].known()
     }
 
     /// How many rows each zone of a column has, if it has any.
@@ -167,7 +173,7 @@ impl VortexFile {
     /// read at once for all columns with a condition.
     pub async fn needed_rows(&self, conditions: &Conditions<'_>, memory: &(dyn Memory + Send)) -> Result<Vec<Range<usize>>> {
         let (rows, columns) = (self.rows(), conditions.columns());
-        let can_match = |column: usize, rows: usize, known: &Statistics| conditions.can_match(column, rows, &known.known(self.columns[column].ty));
+        let can_match = |column: usize, rows: usize, known: &Statistics| conditions.can_match(column, rows, &known.known(self.stored[column].ty));
         if rows == 0 || !columns.iter().all(|column| can_match(*column, rows, self.statistics(*column))) {
             return Ok(vec![]);
         }
@@ -203,14 +209,14 @@ impl VortexFile {
                 zones.table.decode(&rows, &table, path, &segments)
             };
             let columns = zones.known().map(|(column, path)| (column, decode(&path))).collect();
-            Ok(statistics::of_zones(zones.table.rows, columns, ty, self.columns[column].ty))
+            Ok(statistics::of_zones(zones.table.rows, columns, ty, self.stored[column].ty))
         })
     }
 
     /// The zones of a column with their type, if they can be used.
     fn zones_of(&self, column: usize) -> Option<(&Zones, &DType)> {
         let (mut layout, mut ty, mut is_in_struct) = (&self.layout, &self.ty, false);
-        let mut path = &self.columns[column].path[..];
+        let mut path = &self.stored[column].path[..];
         loop {
             match (&layout.kind, path) {
                 (LayoutKind::Struct { fields, .. }, [Step::Field(number), rest @ ..]) => {
@@ -219,7 +225,7 @@ impl VortexFile {
                     (layout, ty, path) = (&fields[*number], &types[*number].1, rest);
                 }
                 // What it says about lists isn't about the values in them.
-                (LayoutKind::Zoned { zones: Some(zones), .. }, []) if !self.columns[column].ty.is_composite() => return (zones.are_logical || !is_in_struct).then_some((zones, ty)),
+                (LayoutKind::Zoned { zones: Some(zones), .. }, []) if !self.stored[column].ty.is_composite() => return (zones.are_logical || !is_in_struct).then_some((zones, ty)),
                 (LayoutKind::Zoned { data, .. }, _) => layout = data,
                 _ => return None,
             }
@@ -229,7 +235,7 @@ impl VortexFile {
     /// Which segments have some rows of these columns.
     fn segments_of(&self, columns: &[usize], rows: Range<usize>) -> BTreeSet<u32> {
         let mut segments = BTreeSet::new();
-        columns.iter().for_each(|column| self.layout.segments(rows.clone(), &self.columns[*column].path, &mut segments));
+        columns.iter().for_each(|column| self.layout.segments(rows.clone(), &self.stored[*column].path, &mut segments));
         segments
     }
 
@@ -283,12 +289,12 @@ impl VortexFile {
 
     /// The type of the whole file, and where in it a column is.
     pub(crate) fn ty_of(&self, column: usize) -> (&DType, &[Step]) {
-        (&self.ty, &self.columns[column].path)
+        (&self.ty, &self.stored[column].path)
     }
 
     /// As a query sees it.
     pub(crate) fn type_of(&self, column: usize) -> Type {
-        self.columns[column].ty
+        self.stored[column].ty
     }
 
     /// Those that the file has, by number.
@@ -309,7 +315,7 @@ impl VortexFile {
 
     /// For errors.
     pub(crate) fn place(&self, column: usize) -> String {
-        format!("{}, column `{}`", self.storage.name(), self.columns[column].name)
+        format!("{}, column `{}`", self.storage.name(), self.stored[column].name)
     }
 }
 
@@ -318,7 +324,7 @@ fn can_be_null(ty: &DType, path: &[Step]) -> bool {
     ty.nullable || matches!((&ty.kind, path), (Kind::Struct(fields), [Step::Field(number), rest @ ..]) if can_be_null(&fields[*number].1, rest))
 }
 
-impl FileColumn {
+impl StoredColumn {
     fn known(&self) -> extension::Statistics<'_> {
         let known = self.statistics.known(self.ty);
         if self.can_be_null { known } else { extension::Statistics { nulls: Some(0), ..known } }

@@ -63,16 +63,6 @@ impl FileSchema {
     pub fn is_same(&self, other: &FileSchema) -> bool {
         std::ptr::eq(self, other) || self.bytes == other.bytes
     }
-
-    /// The column with this name. Usually, all files of a table have it in the same place.
-    pub fn column(&self, place: usize, name: &str) -> Option<&FileColumn> {
-        self.columns.get(place).filter(|column| column.name == name).or_else(|| find_column(&self.columns, name))
-    }
-}
-
-/// The one with this name. Only capital letters can be different, if there's none that's exactly the same.
-pub fn find_column<'c>(columns: &'c [FileColumn], name: &str) -> Option<&'c FileColumn> {
-    columns.iter().find(|column| column.name == name).or_else(|| columns.iter().find(|column| column.name.eq_ignore_ascii_case(name)))
 }
 
 /// A column, or a field of a struct.

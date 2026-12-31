@@ -55,7 +55,6 @@ mod reduce;
 mod result;
 mod rows;
 mod s3;
-mod sample;
 mod schedule;
 mod seen;
 mod sink;
@@ -99,7 +98,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
 
-use extension::{Budget, BufferPool, Detailed, FileFormat, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading};
+use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading};
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
@@ -545,6 +544,16 @@ impl Engine {
         })
     }
 
+    /// Waits until a table has read what it needs to know more about itself. If nobody needs its rows anymore, the scan notices that itself.
+    fn prepare(&self, files: &FileTable, hints: &Hints, memory: &QueryMemory, stop: &Stop) -> Result<()> {
+        self.io.block_on(async {
+            tokio::select! {
+                done = files.prepare(hints, memory) => Ok(done?),
+                () = stop.stopped() => Ok(()),
+            }
+        })
+    }
+
     /// How much memory files may take that are read as a whole when they are opened.
     fn memory_for_files(&self) -> usize {
         self.options.memory / 8 * 7
@@ -785,6 +794,7 @@ impl Engine {
         let (mut reader, mut threads) = (None, self.options.threads);
         // If there are only few parts, others can help with them later.
         let (mut most, given) = (0, AtomicUsize::new(0));
+        let rows = AtomicUsize::new(0);
         // The reader can have threads of its own that make more parts.
         let mut for_feeders = None;
         match table {
@@ -809,6 +819,7 @@ impl Engine {
                     memory,
                     progress: &progress,
                 };
+                self.prepare(files, &of_files().wanted.hints, memory, stop)?;
                 let Reading { parts, reader: own, count, may_share, each, ahead: [first, all], in_order, .. } = files.start(scan, with);
                 most = if in_order { 1 } else { fitting(threads, each, memory, stop) };
                 let feeders = own.feeders();
@@ -837,7 +848,7 @@ impl Engine {
                     give(Morsel::OfFile(part));
                 };
                 let (reader, _) = reader.as_ref().expect("it was made for the scan");
-                files.run((&**reader, part), (kernels, of_files(), casts), chosen, (buffers, memory, None), sink, &Giving { helpers, give: &give })
+                files.run((&**reader, part), (kernels, of_files(), casts), chosen, (buffers, memory, files.row_limit(&rows)), sink, &Giving { helpers, give: &give })
             }
             _ => unreachable!("morsels belong to their table"),
         };

@@ -10,7 +10,7 @@ use crate::{
     wanted::InFiles,
 };
 use compiler::{Column, Facts, Scan, Side, SideScan, Type};
-use extension::Other;
+use extension::{ADVICE, Other};
 use std::sync::{Arc, Mutex};
 
 /// The casts that a scan needs.
@@ -82,6 +82,3 @@ impl Cast<'_> {
         }
     }
 }
-
-pub const ADVICE: &str = "The option `union_by_name` allows that, and a filter about `filename` can leave out files like that";
-pub const ADVICE_FOR_NAMES: &str = "A filter about `filename` can leave out files like that";

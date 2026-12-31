@@ -29,7 +29,8 @@ pub struct Hints {
     pub text_conditions: Vec<TextCondition>,
     pub key_conditions: Vec<KeyCondition>,
     pub text_key_conditions: Vec<TextKeyCondition>,
-    /// Only so many of the first rows matter.
+    /// Only so many of the first rows of the table matter. That's certain, and it counts rows before any condition, because it's only set if the query has none. So a source can pass it on as a
+    /// `LIMIT`.
     pub enough: Option<usize>,
     /// Only the best rows matter.
     pub best: Option<BestRows>,

@@ -39,6 +39,7 @@ impl InFiles {
         for (number, outputs) in all.iter().enumerate() {
             outputs.iter().enumerate().for_each(|(output, column)| places[*column] = Some((number, output)));
         }
+        assert!(scan.enough.is_none() || !scan.is_filtered, "nobody knows how many rows pass a filter");
         let hints = Hints {
             conditions: scan.conditions.clone(),
             text_conditions: scan.text_conditions.clone(),

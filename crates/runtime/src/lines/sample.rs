@@ -5,10 +5,9 @@ use crate::{
     Error, Result,
     broken::{reading, require},
     decompress::{Decompressor, Kind},
-    sample::{PLACES, pick},
     storage::{BoxFuture, End, FileBytes, InMemory, Storage},
 };
-use extension::Fetched;
+use extension::{Fetched, sample::{PLACES, pick}};
 use futures_util::future::try_join_all;
 use compiler::LINES_SLACK;
 use std::{io, ops::Range, sync::Arc};

@@ -1,7 +1,7 @@
 //! What the engine asks a table.
 
-use crate::{BoxFuture, NeededFiles, Piece, ReadWith, Reading, Result, Schema, Statistics, Storage, Type};
-use std::{any::Any, collections::BTreeSet, future::ready, sync::Arc};
+use crate::{BoxFuture, Hints, Memory, NeededFiles, Piece, ReadWith, Reading, Result, Schema, Statistics, Storage, Type};
+use std::{any::Any, collections::BTreeSet, future::ready, pin::Pin, sync::Arc};
 
 /// How many [places](crate::ReadBatch::places) for rows a file can have.
 pub const MOST_PLACES: usize = 1 << 40;
@@ -19,6 +19,20 @@ pub trait Table: Any + Send + Sync {
     /// Its pieces, such as row groups. Then the engine finds out which ones a scan needs, answers questions without reading anything, and can read single rows again.
     fn pieces(&self) -> Option<&dyn Pieces> {
         None
+    }
+
+    /// Reads what it still needs to know for a scan with these hints, such as the statistics of its pieces for columns with conditions. The engine waits for this right before each scan. By then,
+    /// everything is known, also the keys from other tables of a join. The pieces themselves have to be the same before and after it.
+    ///
+    /// What was read should stay with the table, because the next scan asks for it again. So it has to be [counted](crate::Taken::keep) before there's memory for it, and is a part of what the table
+    /// [holds](Self::held) from then on.
+    fn prepare<'s>(self: Arc<Self>, _hints: &'s Hints, _memory: &'s dyn Memory) -> Preparing<'s> {
+        Box::pin(ready(Ok(())))
+    }
+
+    /// How much memory it takes for as long as it's open, apart from its files. Each statement that uses it counts that when it starts.
+    fn held(&self) -> usize {
+        0
     }
 
     /// Which of these columns have another type in a file, or aren't there. The engine casts them, and the reader is asked for the type of the file.
@@ -51,6 +65,9 @@ pub trait Table: Any + Send + Sync {
         &[]
     }
 }
+
+/// See [`Table::prepare`].
+pub type Preparing<'s> = Pin<Box<dyn Future<Output = Result<()>> + Send + 's>>;
 
 pub type Sample = (Arc<dyn Table>, Arc<[Arc<dyn Storage>]>);
 

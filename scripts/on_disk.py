@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Runs every query that we have with joined tables, groups and sorted rows on disk, and compares the results with those from memory: `scripts/on_disk.py [set]...`
+"""Runs every query that we have with joined tables, stored results, groups and sorted rows on disk, and compares the results with those from memory: `scripts/on_disk.py [set]...`
 
 That's for after larger changes to what goes to disk. The sets are `job`, `tpcds`, `tpch`, `by_hand` and the open tenth of SQLStorm, which is `storm-job`, `storm-tpcds` and `storm-tpch`.
 Without any, it's all of them, but only an eighth of SQLStorm. `ALL=1` is for all of that as well.
 
-Each query runs three times: once with everything on disk that can be, and twice with only about half of the joined tables. Don't leave out the other two to save time: on 2026-12-31, left
-joins returned wrong values if a table on disk had found rows of another one in memory. That can't be tested with everything on disk. Which tables are on disk depends on
+Each query runs three times: once with everything on disk that can be, and twice with only about half of the joined tables and stored results. Don't leave out the other two to save time: on 2026-12-31, left
+joins returned wrong values if a table on disk had found rows of another one in memory. That can't be tested with everything on disk. Which of them are on disk depends on
 `ON_DISK=<number>`. If a query returns other rows, the test finds out whether that's from a `LIMIT` at the end, from the order of texts in `string_agg`, or also happens in memory. All others have
 to be looked at, and are in `SEEN` after that. Everything goes through `scripts/heavy.sh`, in jobs of up to 5 minutes.
 """
@@ -21,6 +21,24 @@ PARTS = {"job": 4, "tpcds": 4, "tpch": 1, "by_hand": 3, "storm-job": 32, "storm-
 # Queries that leave open which rows they return, in a way that the test doesn't find out itself. Only add one after looking at it: what differs has to be from there.
 SEEN = {
     "storm-tpcds/27587": "`row_number()` over customers with the same estimate",
+    "storm-tpcds/27062": "a subquery with `LIMIT 1` and no order",
+    "storm-job/5561": "`string_agg(DISTINCT x)` without an order",
+    "storm-job/1991": "`row_number()` by the place of an actor, which several have",
+    "storm-job/3806": "`row_number()` by what's the same in each partition",
+    "storm-job/20095": "`row_number()` by year, where an actor has several movies",
+    "storm-job/3269": "`row_number()` by a count that several movies have, and `LIMIT 1` without an order",
+    "storm-job/33888": "`row_number()` by a count that several movies have",
+    "storm-job/29986": "groups by what `string_agg(DISTINCT x)` returns without an order",
+    "storm-job/25386": "`row_number()` by a count that several movies have",
+    "storm-job/272": "`string_agg(DISTINCT x)` without an order",
+    "storm-job/31704": "`row_number()` by year, where an actor has several movies",
+    "storm-job/1311": "`row_number()` by title, which several movies have",
+    "storm-job/6996": "`row_number()` by title, which several movies have",
+    "storm-job/23972": "`row_number()` by year, where an actor has several movies",
+    "storm-job/25991": "`row_number()` by year, where a keyword has several movies",
+    "storm-job/23270": "a subquery with `LIMIT 1` and no order",
+    "storm-job/29246": "a subquery with `LIMIT 1` and no order",
+    "storm-job/27990": "`string_agg(DISTINCT x)` without an order",
     "storm-tpch/21070": "a subquery with `LIMIT 1` and no order",
     "storm-tpch/22278": "a subquery with `LIMIT 1` and no order, which decides between no rows and far too many",
     "storm-tpch/27276": "`string_agg(DISTINCT x)` of many groups, whose texts have to fit into memory",

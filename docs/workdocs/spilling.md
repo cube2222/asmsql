@@ -8,7 +8,7 @@ Designed on 2026-12-29.
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
 | 4. Joins | Inner, left and full joins, `EXISTS`, `NOT EXISTS` and `IN` are built, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
-| 5. Results between parts | Threads make the columns now, and nothing goes to disk yet, see [below](#results-between-parts) |
+| 5. Results between parts | Built, except that chunks stay until the part that reads them is over, see [below](#results-between-parts) |
 | 6. Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
 
 **To continue,** start with what's left open in [step 1](#what-step-1-leaves-open) and [step 3](#what-step-3-leaves-open). `runtime/src/spill/` knows nothing about groups or sorting, so joins can use it as it is: it writes rows with their texts, reads them again, waits for the disk, and chooses what goes there (`Chosen`).
@@ -280,7 +280,7 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
   - The texts of rows that went to disk were only gone together with those of the rows that stay. Now the latter get copies of theirs.
   - Threads only looked at the memory once a chunk was full, which was about the size of its rows without their texts. With short rows and long texts, each thread could have several MB by then.
 - **The most matches of a key** come from counters by hash, so they're an upper limit. If that's too coarse, sums have 128 bits.
-- **What's turned off once a table is on disk:** grouping by row numbers, grouping before the lookups, and stopping at too many pairs.
+- **What's turned off once a table is on disk:** grouping by row numbers, grouping before the lookups, and stopping at too many pairs. In memory, a query that stops starts again, and groups some tables before they're joined. One of the random queries has 1.6 trillion pairs, and takes 1.2 s in memory. With 30 MB and a disk, it didn't end within two minutes.
 
 ### What's planned for the rest
 
@@ -294,7 +294,7 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 **What can't go to disk:** other joins without an equality, totals over ranges without pairs, recursions, and queries where the order of the last table matters, such as `string_agg` without `ORDER BY`. The error says which table has to fit.
 
 <a id="results-between-parts"></a>
-## Step 5: results between parts (the first two of four steps are built)
+## Step 5: results between parts (three of four steps are built)
 
 A result that another part reads, such as a subquery with groups or a `WITH`, has to fit into memory today.
 
@@ -332,13 +332,29 @@ Before, each thread collected rows, with 8 bytes for each number. Once the part 
 
 **Only a few queries need much less memory:** Q14 took 470 MB instead of 703, and six others 7 to 14% less. In most, the grouping before that needs the most memory, and not its result.
 
-### Next: chunks on disk
+### Built: chunks on disk
 
-**If too much memory is in use, a full chunk goes to disk,** with a block for each column. So whoever reads the table only reads the columns that it needs. Blocks are the same as everywhere else, with their own texts. A chunk is also full by its bytes, because 128K rows with texts of 1 KB would be 128 MB for each thread.
+**If there's too little memory, a thread writes its full chunks to disk, the oldest ones first,** with a block for each column. ([`made.rs`](../../crates/runtime/src/made.rs), [`memory.rs`](../../crates/runtime/src/memory.rs)) Blocks are the same as everywhere else, with their own texts.
 
-**What the planner knows stays the same:** how many rows there are, the smallest and largest value of each column, and whether it has nulls. That's collected while the columns are made. Each chunk keeps its own values as well, so a filter can leave out whole chunks, like row groups in a file.
+- **When:** once 75% of the limit are in use, as for groups and joins. Or once the full chunks of all stored results together have more than a third of the limit.
+- **Why a third:** joined tables may have half of the limit, together with everything that's there already. When results had half of it as well, nothing was left for the tables, and all of them went to disk, although one of both would have been enough. With 60 MB, only 1 to 3 of 10 runs of an `INTERSECT` and an `EXCEPT` had enough memory. With a third, all 10 had.
+- **What that costs:** a result between a third and half of the limit goes to disk in part, although it might have fitted. TPC-DS Q14 at scale factor 5 with 400 MB takes 338 ms instead of 319. **An idea for that:** only write chunks right before a part that needs their memory. Then each chunk needs its own texts, and it has to be known how much memory the part needs.
+- **A chunk is also full by the bytes of its texts,** because 128K rows with texts of 1 KB would be 128 MB for each thread. With `--spill`, all threads together fill at most a 32nd of the limit at the same time. With a limit of a few GB, that's the usual 128K rows.
+- **Reading:** a chunk is loaded for the first morsel that needs it, and only the columns that the part needs. It's gone after the last morsel. Each scan loads its own, so several can read the same result, also at the same time. If a `LIMIT` has enough, the other chunks are never loaded.
+- **The order of rows** comes from the list of stretches, which is the same with and without a disk.
+- **What the planner knows stays the same:** how many rows there are, the smallest and largest value of each column, and whether it has nulls. That's collected while the columns are made.
+- **Texts are copied** if they are in a chunk that goes to disk. Otherwise, chunks have the addresses of texts that others have made, as before.
 
-**If a result is only read once more, its chunks can be gone as soon as they were read,** in memory and on disk. Today, that's only before the next part starts. (`Planner::is_needed`) It isn't possible if the part that reads them may run again in another way, for example because it needed too much memory.
+**What always stays in memory:** a single row, because it can become a constant, the places of rows that are read again, and everything that threads don't make themselves, such as the results of window functions.
+
+**Nothing got slower if everything fits,** without `--spill` and with it (8 threads, 2026-12-31, CPU time against the version before that without `--spill`, medians of 3 to 5 runs in turns, while other jobs ran):
+
+| | The same version, built again | Now | Before, with `--spill` | Now, with `--spill` |
+|---|---|---|---|---|
+| TPC-H | 0.0% | -0.1% | 0.0% | -0.6% |
+| TPC-DS | 0.0% | -0.8% | -0.2% | -0.8% |
+| 21 queries over 20M rows, most of them with a stored result | -0.6% | -0.5% | -0.6% | -0.4% |
+| Ten queries of TPC-DS with large results, scale factor 5 | 0.0% | -0.3% | +0.7% | +0.8% |
 
 ### Is that the same as passing results on without storing them?
 
@@ -353,8 +369,8 @@ No, but both start in the same place. [That plan](stored-results.md) would add a
 
 1. Chunks of different lengths in tables in memory: built.
 2. Threads make the columns: built.
-3. **Chunks on disk,** where only the columns that are needed are read.
-4. **Chunks are gone once they were read** for the last time.
+3. Chunks on disk, where only the columns that are needed are read: built.
+4. **Chunks are gone once they were read** for the last time. Today, a result is only gone before the next part starts. (`Planner::is_needed`) It isn't possible if the part that reads it may run again in another way, for example because it needed too much memory.
 
 **Tests:** `uneven_joins` gets a `WITH` that's used once or twice, `UNION ALL`, `INTERSECT` and `EXCEPT`, and groups whose result is joined. The end-to-end suite runs with everything on disk already.
 

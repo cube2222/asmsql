@@ -2,7 +2,7 @@
 //! subqueries, and of the end-to-end suite. This is about limits, and about disks with problems.
 
 use crate::common::*;
-use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, JoinOptions, MemoryColumn, MemoryTable, MergeEarly, Optimization, OptimizerOptions, Options, Place, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value};
+use runtime::{Cancel, Disk, Engine, Error, Folder, GroupOptions, JoinOptions, MemoryColumn, MemoryTable, MergeEarly, Optimization, OptimizerOptions, Options, Place, ResultOptions, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap, HashSet},
@@ -220,6 +220,36 @@ fn sorted_rows_that_do_not_fit() {
         let fake = run(&format!("SELECT v, k, t FROM t ORDER BY {order} LIMIT 10 OFFSET 1400000"), order, 1_400_000..1_400_010, false);
         let [written, read] = [&fake.written, &fake.read].map(|bytes| bytes.load(Relaxed));
         assert!(read > 0 && read < written / 4, "{read} of {written} bytes were read");
+    }
+}
+
+/// Results that other parts of the statement read, with too little memory for them. They have to be the same as with enough of it.
+#[test]
+fn stored_results_that_do_not_fit() {
+    let table = table();
+    let groups = "WITH g AS (SELECT v % 700000 AS x, count(*) AS n, max(t) AS t FROM t GROUP BY 1)";
+    // A chunk is full after some hundred of these texts.
+    let long = "WITH g AS (SELECT v, [v, v + 1] AS l, max(repeat(t, 15)) AS r FROM t WHERE v < 80000 GROUP BY 1, 2)";
+    let different = |operator: &str, other: &str| format!("WITH g AS (SELECT v, t FROM t WHERE v % 3 > 0 {operator} SELECT v, t FROM t WHERE v % 5 {other}) SELECT count(*), sum(g.v), max(h.t) FROM g JOIN g AS h ON h.v = g.v + 5");
+    for sql in [
+        // Read twice, with all columns, or only some of them.
+        format!("{groups} SELECT count(*), sum(g.n), max(h.t), min(g.t) FROM g JOIN g AS h ON h.x = g.x + 1"),
+        format!("{groups} SELECT (SELECT sum(n) FROM g), (SELECT max(t) FROM g), count(*) FROM g WHERE x % 7 = 0"),
+        // Whoever reads them stops early.
+        format!("{groups} SELECT count(*), (SELECT count(t) FROM g) FROM (SELECT t FROM g LIMIT 1000)"),
+        // Single rows are read again.
+        format!("{groups} SELECT count(*), sum(x), max(t), (SELECT count(*) FROM g) FROM (SELECT DISTINCT ON (x % 1000) * FROM g ORDER BY x % 1000, x DESC)"),
+        different("INTERSECT", "> 0"),
+        different("EXCEPT", "= 0"),
+        format!("{long} SELECT count(*), max(g.r), sum(length(h.r)), sum(h.l[1]) FROM g JOIN g AS h ON h.v = g.v + 1"),
+    ] {
+        let expected = engine_with(2000, SpillOptions::default(), &table).query(&sql).unwrap();
+        let fake = Arc::new(Fake::default());
+        let result = engine_with(80, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table).query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(sorted(&result), sorted(&expected), "{sql}");
+        assert!(result.record.iter().any(|note| note.text.contains("chunks of this result went to disk")), "{sql}: {}", note_of(&result));
+        drop(result);
+        fake.is_closed_soon(&sql);
     }
 }
 
@@ -821,6 +851,10 @@ fn uneven_joins() {
             enough.query(&format!("COPY t{table} TO '{}'", path.display())).unwrap();
             format!("'{}'", path.display())
         }).collect();
+        // For trying a query by hand.
+        if let Ok(to) = std::env::var("JOINS_KEEP") {
+            (0..count).for_each(|table| drop(enough.query(&format!("COPY t{table} TO '{to}/t{table}.parquet'")).unwrap()));
+        }
         for query in 0..8 {
             // Each table is joined to one of those before it, by one or two of the keys.
             let last = count - 1;
@@ -884,16 +918,33 @@ fn uneven_joins() {
                 }.replace("OTHER", &format!("t{}", random.below(count)));
             }
             let (a, b) = (random.below(count), random.below(count));
-            let what = match random.below(7) {
-                0 => "SELECT count(*)".to_string(),
-                1 => format!("SELECT count(*), sum(t{a}.id), min(t{b}.s), max(t{a}.t), sum(t{b}.id % 1000 * (t{a}.id % 1000))"),
-                2 => format!("SELECT t{a}.k % 50, count(*), sum(t{b}.id), max(t{b}.s)"),
-                3 => format!("SELECT t{a}.t, count(*), max(t{b}.id)"),
-                4 => format!("SELECT count(*), sum((t{a}.j->>'k')::BIGINT), min(t{b}.j->>'t'), max(t{a}.j->'list'), count(t{b}.j->'list'->>0)"),
-                5 => format!("SELECT (t{a}.j->>'k')::BIGINT % 50, count(*), max(t{b}.j->>'t'), min(lower(t{a}.s))"),
-                _ => format!("SELECT count(*), sum(x), max(y) FROM (SELECT t{a}.id AS x, t{b}.s AS y"),
+            // The last ones have results that another part of the statement reads, once or twice.
+            let (what, end) = match random.below(11) {
+                0 => ("SELECT count(*)".to_string(), String::new()),
+                1 => (format!("SELECT count(*), sum(t{a}.id), min(t{b}.s), max(t{a}.t), sum(t{b}.id % 1000 * (t{a}.id % 1000))"), String::new()),
+                2 => (format!("SELECT t{a}.k % 50, count(*), sum(t{b}.id), max(t{b}.s)"), " GROUP BY 1".into()),
+                3 => (format!("SELECT t{a}.t, count(*), max(t{b}.id)"), " GROUP BY 1".into()),
+                4 => (format!("SELECT count(*), sum((t{a}.j->>'k')::BIGINT), min(t{b}.j->>'t'), max(t{a}.j->'list'), count(t{b}.j->'list'->>0)"), String::new()),
+                5 => (format!("SELECT (t{a}.j->>'k')::BIGINT % 50, count(*), max(t{b}.j->>'t'), min(lower(t{a}.s))"), " GROUP BY 1".into()),
+                6 => (format!("SELECT count(*), sum(x), max(y) FROM (SELECT t{a}.id AS x, t{b}.s AS y"), ")".into()),
+                7 => {
+                    let of_groups = " GROUP BY 1) SELECT count(*), sum(g.n), max(h.y), min(h.z), sum(h.x) FROM g LEFT JOIN g AS h ON h.x = g.x + 1";
+                    (format!("WITH g AS (SELECT t{a}.id AS x, count(*) AS n, max(t{b}.s) AS y, min(t{a}.j->>'t') AS z"), of_groups.into())
+                }
+                8 => {
+                    let of_groups = ") GROUP BY 1) SELECT count(*), sum(n), max(y) FROM g WHERE n < (SELECT avg(n) + 1 FROM g)";
+                    (format!("WITH g AS (SELECT x % 5000 AS x, count(*) AS n, max(y) AS y FROM (SELECT DISTINCT t{a}.id AS x, t{b}.s AS y"), of_groups.into())
+                }
+                9 => {
+                    // Only the best row of each group is read again, by its place in the result.
+                    let of_rows = ") SELECT count(*), sum(b.x), max(b.y), sum(b.z), (SELECT count(*) FROM g) FROM (SELECT DISTINCT ON (x) * FROM g ORDER BY x, z) AS b";
+                    (format!("WITH g AS (SELECT t{a}.k AS x, t{b}.s AS y, t{b}.id AS z"), of_rows.into())
+                }
+                _ => {
+                    let operator = *random.pick(&["UNION ALL", "UNION", "INTERSECT", "EXCEPT"]);
+                    (format!("SELECT count(*), sum(x), max(y) FROM (SELECT t{a}.id AS x, t{b}.s AS y"), format!(" {operator} SELECT id, s FROM {} WHERE id % 3 > 0)", sources[random.below(count)]))
+                }
             };
-            let end = if what.contains("FROM (") { ")" } else if what.contains("% 50,") || what.starts_with(&format!("SELECT t{a}.t")) { " GROUP BY 1" } else { "" };
             let sql = format!("{what} FROM {from}{filter}{end}");
             // To find a query that crashes, or needs far too much.
             if std::env::var_os("JOINS_PRINT").is_some() {
@@ -938,12 +989,13 @@ fn uneven_joins() {
             let is_random = random.below(2) == 0;
             let rule = if is_random { crate::orders::random_rule(random.next()) } else { JoinOptions::default().rule };
             let joins = JoinOptions { rule, largest_round: *random.pick(&[usize::MAX, usize::MAX, 300_000, 20_000]), on_disk: (random.below(2) == 0).then(|| random.next()), hash_mask: *random.pick(&[u64::MAX, u64::MAX, 0xfff0_0000_0000_0fff, 0xc000_0000_0000_001f]), ..Default::default() };
+            let results = *random.pick(&[ResultOptions { chunk: 64, gathered: 0, ..Default::default() }, ResultOptions { chunk: 1 << 10, gathered: 100, ..Default::default() }, ResultOptions::default()]);
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 1000]));
             if std::env::var_os("JOINS_PRINT").is_some() {
                 println!("{} rows, {threads} threads, {megabytes} MB", expected.len());
             }
-            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}, tables {:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd, joins.on_disk);
-            let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins: joins.clone(), spill, record: true, ..options() });
+            let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}, tables {:?}, {results:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd, joins.on_disk);
+            let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins: joins.clone(), spill, results, record: true, ..options() });
             add(&mut engine);
             let engine: InTime = engine.into();
             let of_size = all.entry(megabytes).or_default();

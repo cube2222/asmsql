@@ -607,7 +607,7 @@ fn ways_to_run_rounds(query_memory: usize) -> Vec<Engine> {
     let ways = [(None, false), (Some(1), false), (Some(3), false), (None, true)];
     let engine = |(first_rounds, is_planned): (Option<usize>, bool)| {
         let without = is_planned.then_some(Optimization::RoundsAtOnce).into_iter().collect();
-        let results = ResultOptions { chunk: 64, gathered: 0 };
+        let results = ResultOptions { chunk: 64, gathered: 0, ..Default::default() };
         Engine::new(Options { threads: 2, query_memory, results, optimizer: OptimizerOptions { first_rounds, without, ..Default::default() }, ..Default::default() })
     };
     ways.into_iter().map(engine).collect()

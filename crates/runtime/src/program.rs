@@ -2,20 +2,24 @@
 //! others need are stored in columns, as tables in memory.
 
 use crate::{
-    Cancel, Engine, MemoryColumn, MemoryTable, Result, Rows, Table, Type,
+    Cancel, Engine, MemoryColumn, MemoryTable, Options, Result, Rows, Table, Type,
     broken::catch,
     chosen::ChosenTable,
     copy::{Copy, Target},
     limit::{QueryMemory, Reservation},
-    made::Making,
+    made::{Making, OnDisk},
     progression::ProgressionTable,
     record::in_ms,
     recursion::Queue,
+    spill::{Spill, SpillOptions, Store},
     union::UnionTable,
     unnest::UnnestTable,
 };
 use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, Known, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing, seed_for_file};
 use std::{any::Any, cell::Cell, collections::HashMap, sync::Arc, time::Instant};
+
+/// One in so many bytes of the memory limit is for the chunks of a stored result that all threads fill at the same time, if these can go to disk.
+const CHUNKS_SHARE: usize = 32;
 
 /// What's written down while a statement runs.
 #[derive(Clone, Copy, PartialEq)]
@@ -37,6 +41,8 @@ pub struct Execution<'a> {
     notes: Notes,
     /// The results that something still needs, by the numbers of their parts.
     stored: HashMap<usize, (Arc<Table>, Reservation<'a>)>,
+    /// Where results go that don't fit into memory.
+    on_disk: Option<Arc<Store>>,
     /// If the rows of the statement go to a file. Then its result says how many there are.
     copy: Option<&'a Copy<'a>>,
     /// For the [hashes](Hashing::of_part).
@@ -45,7 +51,7 @@ pub struct Execution<'a> {
 
 impl<'a> Execution<'a> {
     pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, notes: Notes) -> Self {
-        Execution { engine, tables, names: &[], memory, notes, stored: HashMap::new(), copy: None, seed: 0 }
+        Execution { engine, tables, names: &[], memory, notes, stored: HashMap::new(), on_disk: None, copy: None, seed: 0 }
     }
 
     pub fn copying(self, copy: Option<&'a Copy<'a>>) -> Self {
@@ -124,7 +130,7 @@ impl<'a> Execution<'a> {
         // Threads make the table right away if nothing else happens with all of its rows before.
         let making = match &part.then {
             // What a recursion adds rows to has even chunks, and so it's made once all rows are there.
-            Then::Store { types, columns, unless: None, adds_to: None, grows: false } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() && part.large.is_none() => Some(Making::new(columns.clone(), types.clone(), self.memory, &self.engine.options.results)),
+            Then::Store { types, columns, unless: None, adds_to: None, grows: false } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() && part.large.is_none() => Some(Making::new(columns.clone(), types.clone(), self.memory, self.engine.options.results, self.results_on_disk(&part, &own_cancel))),
             _ => None,
         };
         let making_rows = || self.rows_of(&part, &is_large, making.as_ref().map(|making| making as &dyn Target), &own_cancel);
@@ -164,7 +170,7 @@ impl<'a> Execution<'a> {
                 Err(error) => return planner.failed(part.number, error).map(|()| None).map_err(Into::into),
             },
             _ if has_too_many => Outcome::TooMany,
-            Then::Store { .. } if let Some(making) = making => Outcome::Stored(self.stored(part.number, making.table()?, part.numbered)),
+            Then::Store { .. } if let Some(making) = making => Outcome::Stored(self.stored(part.number, making.table(cancel)?, part.numbered)),
             Then::Store { types, columns, adds_to, .. } => match self.store(part.number, rows, &columns, &types, adds_to, part.numbered) {
                 Err(crate::Error::QueryMemory(_)) if is_attempt => Outcome::TooMany,
                 stored => Outcome::Stored(stored?),
@@ -173,6 +179,20 @@ impl<'a> Execution<'a> {
         };
         planner.finished(part.number, outcome);
         Ok(None)
+    }
+
+    /// When the result of a part goes to disk, if it can.
+    fn results_on_disk(&mut self, part: &Part, cancel: &Cancel) -> Option<OnDisk<'a>> {
+        let Options { spill: SpillOptions { to, from, zstd, .. }, joins, results, threads, .. } = &self.engine.options;
+        // Whoever looks for rows by their places needs all of these at once.
+        let has_places = part.plan.exprs().iter().any(|expr| !expr.find(|expr| expr.kind == ExprKind::Place).is_empty());
+        let is_chosen = *from > 0 || joins.on_disk.is_none_or(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(part.number as u32 + 32) >> 63 == 0);
+        let to = to.as_ref().filter(|_| !has_places && is_chosen)?;
+        let store = self.on_disk.get_or_insert_with(|| Store::new(to.clone(), *zstd, self.engine.io.handle()));
+        let limit = self.memory.limit();
+        let stored: usize = self.stored.values().map(|(_, reservation)| reservation.bytes()).sum();
+        let most = (limit / 100 * results.most_stored).saturating_sub(stored);
+        Some(OnDisk { spill: Spill::of(store, self.memory, cancel), from: *from, most, largest: limit / CHUNKS_SHARE / threads })
     }
 
     /// Runs all rounds that are left of a recursion, see [`Queue`].

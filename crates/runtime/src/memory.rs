@@ -4,11 +4,14 @@ use crate::{
     Bounds, Column, Facts, Result, Rows, Schema, Type,
     batch::{Columns, Results, TextKernels},
     chosen::ChosenRows,
+    limit::QueryMemory,
     schedule::Stop,
     sink::{BATCH, Sink},
+    spill::{Block, Rows as BlockRows, Spill, Store, TextsAt},
 };
 use extension::sample;
 use compiler::{Bytes, ColumnBatch, ColumnType, Expr, OutputColumn, PipelineColumn, ROWS_PER_STEP, TEXT_SLACK, float_order};
+use extension::Chosen;
 use std::{any::Any, collections::BTreeMap, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 /// How many rows a thread takes at once. Columns have chunks of this size, so all values of a morsel are next to each other.
@@ -43,6 +46,8 @@ pub struct Chunk {
     pub values: Vec<u8>,
     /// A bit for each row, set if it isn't null, or `None` if none are. Has whole groups of 64.
     valid: Option<Vec<u8>>,
+    /// If the values are on disk instead. The bits never are.
+    on_disk: Option<Block>,
 }
 
 /// Some rows that are next to each other, both in the table and in a chunk.
@@ -111,7 +116,7 @@ impl Chunk {
 impl Chunk {
     /// With room for as many rows as it can have. For tables with many rows, growing it step by step would copy each value once more.
     pub fn with_room(rows: usize, ty: Type) -> Chunk {
-        Chunk { values: Vec::with_capacity(bytes_for(rows, ty)), valid: None }
+        Chunk { values: Vec::with_capacity(bytes_for(rows, ty)), ..Chunk::default() }
     }
 
     /// These rows of several chunks, next to each other.
@@ -129,7 +134,72 @@ impl Chunk {
             }
             bits
         });
-        Chunk { values, valid }
+        Chunk { values, valid, on_disk: None }
+    }
+
+    pub fn is_on_disk(&self) -> bool {
+        self.on_disk.is_some()
+    }
+
+    /// Writes the values. Nobody needs their strings after that.
+    ///
+    /// # Safety
+    /// The strings have to be there.
+    pub unsafe fn write(&mut self, ty: Type, spill: &Spill) -> Result<()> {
+        // With what comes after the last row, so that it can be read in whole steps again.
+        let bytes = self.values.len() - TEXT_SLACK;
+        let reservation = spill.memory().reserve_for_writing(bytes)?;
+        let mut memory: Vec<u64> = Vec::with_capacity(bytes.div_ceil(8));
+        unsafe { memory.as_mut_ptr().cast::<u8>().copy_from_nonoverlapping(self.values.as_ptr(), bytes) };
+        self.on_disk = Some(unsafe { spill.write(vec![BlockRows { memory, bytes, reservation }], texts_at(ty))? });
+        self.values = vec![];
+        Ok(())
+    }
+}
+
+/// How the values of a column are written. Numbers with 32 bits come in pairs.
+fn texts_at(ty: Type) -> TextsAt<'static> {
+    if ty.is_text() { TextsAt { size: size_of::<Bytes>(), at: &[0] } } else { TextsAt { size: 8, at: &[] } }
+}
+
+/// The columns that a scan needs of chunks on disk. Each chunk is only there for as long as some of its morsels are left.
+pub struct FromDisk<'a> {
+    table: &'a MemoryTable,
+    spill: Spill<'a>,
+    columns: Vec<usize>,
+    /// For each chunk, how many morsels are left, and what's there of it.
+    chunks: Vec<Mutex<(usize, Option<Arc<Loaded<'a>>>)>>,
+}
+
+/// Some columns of a chunk, with their numbers.
+type Loaded<'a> = Vec<(usize, BlockRows<'a>)>;
+
+impl<'a> FromDisk<'a> {
+    /// Reads a chunk, unless somebody has done that already. `None` if it's in memory.
+    fn chunk(&self, number: usize) -> Result<Option<Arc<Loaded<'a>>>> {
+        // If others need the same one, they wait here.
+        let (_, loaded) = &mut *self.chunks[number].lock().unwrap();
+        if loaded.is_none() {
+            let of_column = |column: &usize| {
+                let MemoryColumn { ty, chunks, .. } = self.table.columns[*column].as_ref()?;
+                Some(self.spill.read_again(chunks[number].on_disk.as_ref()?, texts_at(*ty)).map(|rows| (*column, rows)))
+            };
+            let columns = self.columns.iter().filter_map(of_column).collect::<Result<Loaded>>()?;
+            if columns.is_empty() {
+                return Ok(None);
+            }
+            *loaded = Some(Arc::new(columns));
+        }
+        Ok(loaded.clone())
+    }
+
+    /// One of its morsels is done.
+    fn done(&self, number: usize) {
+        let (left, loaded) = &mut *self.chunks[number].lock().unwrap();
+        *left -= 1;
+        if *left == 0 {
+            *loaded = None;
+        }
     }
 }
 
@@ -139,7 +209,7 @@ impl MemoryColumn {
             let mut values = Vec::with_capacity(bytes_for(rows.len(), ty));
             values.extend(bytes.by_ref().take(rows.len() * ty.stored().width()));
             values.resize(bytes_for(rows.len(), ty), 0);
-            Chunk { values, valid: None }
+            Chunk { values, ..Chunk::default() }
         };
         let chunks = morsels(rows).map(&mut chunk).collect();
         let range = |(min, max): (i64, i64), v: i64| (min.min(v), max.max(v));
@@ -219,7 +289,7 @@ impl MemoryColumn {
 
     /// The value of a row of a chunk.
     fn value(&self, chunk: usize, row: usize) -> Value {
-        let Chunk { values, valid } = &self.chunks[chunk];
+        let Chunk { values, valid, .. } = &self.chunks[chunk];
         if valid.as_ref().is_some_and(|valid| valid[row / 8] >> (row % 8) & 1 == 0) {
             return None;
         }
@@ -244,7 +314,7 @@ impl MemoryColumn {
     }
 
     fn stored(&self, chunk: usize) -> StoredValues {
-        let Chunk { values, valid } = &self.chunks[chunk];
+        let Chunk { values, valid, .. } = &self.chunks[chunk];
         let values = ColumnBatch { values: values.as_ptr(), valid: valid.as_ref().map_or(null(), |valid| valid.as_ptr()) };
         StoredValues { values, width: self.ty.stored().width() }
     }
@@ -336,6 +406,10 @@ pub struct MemoryTable {
     rows: usize,
     /// If chunks have different lengths, because each thread has its own: where all rows are, in their order.
     stretches: Option<Vec<Stretch>>,
+    /// If some of the chunks are on disk.
+    on_disk: Option<Arc<Store>>,
+    /// If a column with the number of each row isn't stored, which one that is.
+    numbers: Option<usize>,
     /// How much memory the columns take, including the room for more rows, and their strings.
     bytes: usize,
     /// Whether there's one more column with the number of each row, which isn't stored. Results of queries don't have that.
@@ -367,12 +441,12 @@ impl MemoryTable {
     pub(crate) fn without_rows(outputs: &[usize], all: &[Type]) -> Self {
         let mut columns = vec![None; all.len()];
         outputs.iter().for_each(|number| columns[*number] = Some(MemoryColumn::new(all[*number], 0, std::iter::empty(), std::iter::empty())));
-        MemoryTable { names: vec![], composite: BTreeMap::new(), columns, types: all.to_vec(), rows: 0, stretches: None, bytes: 0, numbers_rows: false }
+        MemoryTable { names: vec![], composite: BTreeMap::new(), columns, types: all.to_vec(), rows: 0, stretches: None, on_disk: None, numbers: None, bytes: 0, numbers_rows: false }
     }
 
     /// Made by several threads, each with chunks of its own. It has the columns with these numbers, and `columns` are their chunks and the bounds of their values. Each stretch comes with a number that
-    /// says in which order they are. Up to `gathered` rows, everything is copied into a single chunk.
-    pub(crate) fn of_threads(outputs: &[usize], all: &[Type], columns: Vec<(Vec<Chunk>, Bounded)>, mut stretches: Vec<(usize, Stretch)>, gathered: usize) -> Self {
+    /// says in which order they are. Up to `gathered` rows, everything is copied into a single chunk. With `on_disk`, some of the chunks are there.
+    pub(crate) fn of_threads(outputs: &[usize], all: &[Type], columns: Vec<(Vec<Chunk>, Bounded)>, mut stretches: Vec<(usize, Stretch)>, gathered: usize, on_disk: Option<Arc<Store>>) -> Self {
         // Those with the same number are from the same thread, in their order.
         stretches.sort_by_key(|(number, _)| *number);
         let mut rows = 0;
@@ -383,7 +457,7 @@ impl MemoryTable {
         };
         let stretches: Vec<Stretch> = stretches.into_iter().map(with_first).collect();
         // Then nobody has to go through many short stretches again and again.
-        let is_small = rows <= gathered;
+        let is_small = rows <= gathered && on_disk.is_none();
         let mut table = MemoryTable::without_rows(outputs, all);
         for (number, (mut chunks, bounds)) in outputs.iter().zip(columns) {
             let column = table.columns[*number].as_mut().expect("it's one of these");
@@ -397,7 +471,7 @@ impl MemoryTable {
             (column.rows, column.chunks) = (rows, chunks);
             bounds.into_iter().for_each(|bounds| column.include(bounds));
         }
-        MemoryTable { rows, stretches: (!is_small).then_some(stretches), ..table }
+        MemoryTable { rows, stretches: (!is_small).then_some(stretches), on_disk, ..table }
     }
 
     /// Keeps the strings of rows for as long as the table. They take this many bytes, if they aren't counted elsewhere.
@@ -499,15 +573,20 @@ impl MemoryTable {
     }
 
     /// Replaces the values of a column by the number of each row, which starts at 0.
-    pub(crate) fn set_numbers(&mut self, column: usize) {
+    pub(crate) fn set_numbers(&mut self, number: usize) {
         let stretches: Vec<Stretch> = self.all_stretches().collect();
-        let Some(column) = &mut self.columns[column] else { return };
+        let Some(column) = &mut self.columns[number] else { return };
         assert_eq!(column.ty.stored(), ColumnType::Int64, "that's how numbers of rows are stored");
+        (column.min, column.max) = (0, (self.rows as i64 - 1).max(0));
+        if self.on_disk.is_some() {
+            // They are made whenever somebody reads them.
+            self.numbers = Some(number);
+            return;
+        }
         for Stretch { first, chunk, start, rows } in stretches {
             let values = &mut column.chunks[chunk].values.as_chunks_mut().0[start..start + rows];
             (first as i64..).zip(values).for_each(|(number, value)| *value = number.to_le_bytes());
         }
-        (column.min, column.max) = (0, (self.rows as i64 - 1).max(0));
     }
 
     /// How many bytes a row takes in the result of a query with some of these columns. Never none, so that there's always an end to how many rows can be stored.
@@ -580,14 +659,14 @@ impl MemoryTable {
         let types = columns.iter().map(|(_, column)| column.ty).collect();
         let (names, columns): (Vec<String>, Vec<Option<MemoryColumn>>) = columns.into_iter().map(|(name, column)| (name, Some(column))).unzip();
         let bytes = columns.iter().flatten().flat_map(|column| &column.chunks).map(Chunk::bytes).sum();
-        MemoryTable { names, composite: BTreeMap::new(), columns, types, rows, stretches: None, bytes, numbers_rows: true }
+        MemoryTable { names, composite: BTreeMap::new(), columns, types, rows, stretches: None, on_disk: None, numbers: None, bytes, numbers_rows: true }
     }
 
     /// The values as constants, if there's just one row. Not if one is NaN, because comparing a column with that constant could skip a part of a
     /// file that doesn't say that it has some.
     pub(crate) fn only_row(&self) -> Option<Vec<Expr>> {
         let is_nan = |column: &MemoryColumn| column.ty.is_float() && column.max > column.ty.stored().infinity();
-        if self.rows != 1 || self.columns.iter().flatten().any(is_nan) {
+        if self.rows != 1 || self.on_disk.is_some() || self.columns.iter().flatten().any(is_nan) {
             return None;
         }
         let value = |(column, ty): (&Option<MemoryColumn>, &Type)| column.as_ref().map_or(Expr::null(*ty), MemoryColumn::first);
@@ -609,6 +688,7 @@ impl MemoryTable {
 
     /// The bytes of all values of a column with 64-bit numbers that are never null, in several pieces.
     pub(crate) fn whole_numbers(&self, column: usize) -> Vec<&[[u8; 8]]> {
+        assert!(self.on_disk.is_none(), "places stay in memory");
         let Some(column) = &self.columns[column] else { return vec![] };
         self.all_stretches().map(|Stretch { chunk, start, rows, .. }| &column.chunks[chunk].values.as_chunks().0[start..start + rows]).collect()
     }
@@ -641,23 +721,57 @@ impl MemoryTable {
         places.into_iter()
     }
 
+    /// For reading these morsels, if some of the chunks are on disk.
+    pub(crate) fn from_disk<'a>(&'a self, columns: impl Iterator<Item = usize>, morsels: &[(usize, Range<usize>)], memory: &'a QueryMemory, stop: &Stop) -> Option<FromDisk<'a>> {
+        let spill = Spill::of(self.on_disk.as_ref()?, memory, stop.cancel());
+        let mut columns: Vec<usize> = columns.filter(|column| Some(*column) != self.numbers && *column < self.columns.len()).collect();
+        columns.sort_unstable();
+        columns.dedup();
+        let mut left = vec![0; self.columns.iter().flatten().map(|column| column.chunks.len()).max().unwrap_or(0)];
+        morsels.iter().for_each(|(_, rows)| left[self.stretch_of(rows.start).chunk] += 1);
+        Some(FromDisk { table: self, spill, columns, chunks: left.into_iter().map(|left| Mutex::new((left, None))).collect() })
+    }
+
     /// Passes on the rows of a morsel, or of a part of one.
-    pub(crate) fn run(&self, (number, morsel): (usize, Range<usize>), chosen: Option<&ChosenRows>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(&self, (number, morsel): (usize, Range<usize>), chosen: Option<&ChosenRows>, from_disk: Option<&FromDisk>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
         // Results of queries only have the columns that something needs. Reading another one would be about memory that isn't there.
         let read = || columns.columns.iter().filter(|column| !column.is_calculated(columns.columns));
         let is_number = |column: &PipelineColumn| self.numbers_rows && column.number == self.columns.len();
         let missing = read().find(|column| !is_number(column) && self.columns[column.number].is_none());
         assert!(missing.is_none(), "{missing:?} isn't in this result");
         let Stretch { first, chunk, start, rows } = self.stretch_of(morsel.start);
-        let of_column = |column: &Option<MemoryColumn>| column.as_ref().map_or(StoredValues::NONE, |column| column.stored(chunk).after(start));
-        let mut stored: Vec<StoredValues> = self.columns.iter().map(of_column).collect();
+        // Whoever stops early doesn't need the rest of the chunks.
+        let is_needed = !stop.is_stopped() && stop.needs(number) && chosen.is_none_or(|chosen| chosen.has_any(number..number + 1));
+        let loaded = from_disk.filter(|_| is_needed).map(|from_disk| from_disk.chunk(chunk)).transpose()?.flatten();
+        let of_column = |(number, column): (usize, &Option<MemoryColumn>)| {
+            let Some(column) = column else { return StoredValues::NONE };
+            let mut stored = column.stored(chunk);
+            if let Some((_, rows)) = loaded.iter().flat_map(|loaded| loaded.iter()).find(|(other, _)| *other == number) {
+                stored.values.values = rows.memory.as_ptr().cast();
+            }
+            stored.after(start)
+        };
+        let mut stored: Vec<StoredValues> = self.columns.iter().enumerate().map(of_column).collect();
         let mut numbers: Vec<i64> = vec![];
-        if read().any(is_number) {
+        if read().any(|column| is_number(column) || Some(column.number) == self.numbers) {
             numbers.reserve(rows + ROWS_PER_STEP);
             numbers.extend((first..first + rows).map(|row| row as i64));
-            stored.push(StoredValues { values: ColumnBatch { values: numbers.as_ptr().cast(), valid: null() }, width: size_of::<i64>() });
+            let numbers = StoredValues { values: ColumnBatch { values: numbers.as_ptr().cast(), valid: null() }, width: size_of::<i64>() };
+            match self.numbers {
+                Some(column) => stored[column] = numbers,
+                None => stored.push(numbers),
+            }
         }
-        run_some(&stored, number, morsel.start - first..morsel.end - first, chosen, columns, sink, stop)
+        if is_needed {
+            run_some(&stored, number, morsel.start - first..morsel.end - first, chosen, columns, sink, stop)?;
+        } else {
+            sink.start_morsel(number);
+            sink.end_morsel();
+        }
+        drop(loaded);
+        from_disk.into_iter().for_each(|from_disk| from_disk.done(chunk));
+        Ok(())
     }
 }
 
@@ -810,7 +924,7 @@ mod tests {
                     }
                 }
             }
-            let mut table = MemoryTable::of_threads(&[0, 1, 2], &ty, columns, stretches, MORSEL);
+            let mut table = MemoryTable::of_threads(&[0, 1, 2], &ty, columns, stretches, MORSEL, None);
             assert_eq!((table.len(), table.stretches.is_none()), (next, next <= MORSEL), "sizes {sizes:?}");
             let expected = |row: usize| [value(row).map(|value| [value, 0]), Some([row as i64 * 5, 0]), Some([text(row).first as i64, text(row).rest as i64])];
             assert_eq!((0..next).find(|row| !table.row(*row).eq(expected(*row))), None, "sizes {sizes:?}");

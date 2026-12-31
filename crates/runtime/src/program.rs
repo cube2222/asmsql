@@ -130,7 +130,7 @@ impl<'a> Execution<'a> {
         // Threads make the table right away if nothing else happens with all of its rows before.
         let making = match &part.then {
             // What a recursion adds rows to has even chunks, and so it's made once all rows are there.
-            Then::Store { types, columns, unless: None, adds_to: None, grows: false } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() && part.large.is_none() => Some(Making::new(columns.clone(), types.clone(), self.memory, self.engine.options.results, self.results_on_disk(&part, &own_cancel))),
+            Then::Store { types, columns, unless: None, adds_to: None, grows: false } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() => Some(Making::new(columns.clone(), (types.clone(), part.large.as_ref().map(|large| large.types.clone())), self.memory, self.engine.options.results, self.results_on_disk(&part, &own_cancel))),
             _ => None,
         };
         let making_rows = || self.rows_of(&part, &is_large, making.as_ref().map(|making| making as &dyn Target), &own_cancel);
@@ -344,6 +344,7 @@ impl<'a> Execution<'a> {
                 let Some(large) = large.as_ref().filter(|large| large.is_needed(plan, rows)) else { return Ok(None) };
                 cancel.note(|| format!("  up to {} rows are possible, so decimals have 128 bits", grouped(rows)));
                 is_large.set(true);
+                to.inspect(|to| to.set_large(true));
                 let mut known = large.plan.clone();
                 self.tables_of(&mut known);
                 Ok(Some(joins(&known, joined.filters_early)?))
@@ -359,6 +360,7 @@ impl<'a> Execution<'a> {
             Err(crate::Error::Compiler(error)) if error.is_about_row() => {
                 to.map_or(Ok(()), |to| to.start_again())?;
                 is_large.set(false);
+                to.inspect(|to| to.set_large(false));
                 run(&joins(&known, false)?, cancel)
             }
             rows => rows,

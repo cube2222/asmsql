@@ -253,6 +253,30 @@ fn stored_results_that_do_not_fit() {
     }
 }
 
+/// Only once all tables of a join are stored, it's known that sums need 128 bits. That's right before threads make the columns of the result.
+#[test]
+fn stored_results_with_large_sums() {
+    let table = table();
+    let sums = "WITH g AS (SELECT v % 100000 AS x, sum(v::DECIMAL(18, 0) + 900000000000000000) AS s, max(t) AS t FROM t JOIN (SELECT DISTINCT k AS j FROM t) ON j = k GROUP BY 1)";
+    let sql = format!("{sums} SELECT g.x, g.s, h.s - g.s, h.t FROM g JOIN g AS h ON h.x = g.x + 1");
+    // Each group has 15 rows, which are 100,000 apart.
+    let sum = |x: i128| 15 * (900_000_000_000_000_000 + x) + 100_000 * (0..15).sum::<i128>();
+    for (from, results) in [(75, ResultOptions::default()), (75, ResultOptions { chunk: 64, gathered: 0, ..Default::default() }), (0, ResultOptions::default())] {
+        let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from, ..Default::default() };
+        let mut engine = Engine::new(Options { query_memory: 1 << 30, spill, results, record: true, ..options() });
+        engine.add("t", MemoryTable::new(table.clone()));
+        let result = InTime::from(engine).query(&sql).unwrap();
+        assert!(result.record.iter().any(|note| note.text.contains("decimals have 128 bits")), "{}", note_of(&result));
+        assert_eq!(result.record.iter().any(|note| note.text.contains("chunks of this result went to disk")), from == 0, "{}", note_of(&result));
+        let mut rows: Vec<Vec<String>> = result.rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
+        rows.sort_by_key(|row| row[0].parse::<i64>().unwrap());
+        assert_eq!(rows.len(), 99_999);
+        for (x, row) in rows.iter().enumerate() {
+            assert_eq!(row[..3], [x.to_string(), sum(x as i128).to_string(), "15".into()], "from {from}");
+        }
+    }
+}
+
 /// Once a `LIMIT` has enough, threads leave their parts alone. Others that wait for these have to stop as well.
 #[test]
 fn enough_groups() {

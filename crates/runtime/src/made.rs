@@ -40,6 +40,9 @@ pub struct Making<'a> {
     /// Which columns it has, and the types of these and all others.
     columns: Vec<usize>,
     types: Vec<Type>,
+    /// The types if its rows are from a [large plan](compiler::Part::large), and whether they are.
+    large_types: Option<Vec<Type>>,
+    is_large: AtomicBool,
     memory: &'a QueryMemory,
     options: ResultOptions,
     on_disk: Option<OnDisk<'a>>,
@@ -87,8 +90,12 @@ struct Made<'a> {
 }
 
 impl<'a> Making<'a> {
-    pub fn new(columns: Vec<usize>, types: Vec<Type>, memory: &'a QueryMemory, options: ResultOptions, on_disk: Option<OnDisk<'a>>) -> Self {
-        Making { columns, types, memory, options, on_disk, in_memory: AtomicUsize::new(0), has_written: AtomicBool::new(false), rows: AtomicUsize::new(0), made: Mutex::default(), kept: Mutex::default() }
+    pub fn new(columns: Vec<usize>, (types, large_types): (Vec<Type>, Option<Vec<Type>>), memory: &'a QueryMemory, options: ResultOptions, on_disk: Option<OnDisk<'a>>) -> Self {
+        Making { columns, types, large_types, is_large: AtomicBool::new(false), memory, options, on_disk, in_memory: AtomicUsize::new(0), has_written: AtomicBool::new(false), rows: AtomicUsize::new(0), made: Mutex::default(), kept: Mutex::default() }
+    }
+
+    fn types(&self) -> &[Type] {
+        self.large_types.as_ref().filter(|_| self.is_large.load(Relaxed)).unwrap_or(&self.types)
     }
 
     /// How many rows there are, once all threads are done.
@@ -98,7 +105,7 @@ impl<'a> Making<'a> {
 
     /// How many rows a chunk has at most.
     fn most_rows(&self) -> usize {
-        let width: usize = self.columns.iter().map(|column| self.types[*column].stored().width()).sum();
+        let width: usize = self.columns.iter().map(|column| self.types()[*column].stored().width()).sum();
         self.on_disk.as_ref().map_or(MORSEL, |on_disk| (on_disk.largest / width.max(1) / 64 * 64).clamp(FEWEST_ROWS, MORSEL)).min(self.options.chunk)
     }
 
@@ -107,7 +114,7 @@ impl<'a> Making<'a> {
         let mut bytes = 0;
         for (column, chunks) in self.columns.iter().zip(chunks).filter(|(_, chunks)| !chunks[number].is_on_disk()) {
             let before = chunks[number].bytes();
-            unsafe { chunks[number].write(self.types[*column], spill)? };
+            unsafe { chunks[number].write(self.types()[*column], spill)? };
             bytes += before - chunks[number].bytes();
         }
         Ok(bytes)
@@ -142,7 +149,7 @@ impl<'a> Making<'a> {
             let [bytes, before] = store.written().map(|bytes| bytes.div_ceil(1 << 20));
             cancel.note(|| format!("  {written} of {count} chunks of this result went to disk. All results have written {before} MB there so far, which are {bytes} after compressing them"));
         }
-        let mut table = MemoryTable::of_threads(&self.columns, &self.types, columns, stretches, self.options.gathered, store);
+        let mut table = MemoryTable::of_threads(&self.columns, self.types(), columns, stretches, self.options.gathered, store);
         let mut reservation = self.memory.nothing();
         reservations.into_iter().for_each(|other| reservation.join(other));
         reservation.shrink_to(table.bytes());
@@ -169,6 +176,10 @@ impl Target for Making<'_> {
         false
     }
 
+    fn set_large(&self, is_large: bool) {
+        self.is_large.store(is_large, Relaxed);
+    }
+
     fn only(&self, needed: Range<usize>) {
         assert_eq!(needed, 0..usize::MAX, "it can't leave out any");
     }
@@ -185,7 +196,7 @@ impl Target for Making<'_> {
             return Ok(());
         }
         for Made { chunks, stretches, texts: own, .. } in self.made.lock().unwrap().iter_mut() {
-            for (_, chunks) in self.columns.iter().zip(chunks).filter(|(column, _)| self.types[**column].is_text()) {
+            for (_, chunks) in self.columns.iter().zip(chunks).filter(|(column, _)| self.types()[**column].is_text()) {
                 for (_, Stretch { chunk, start, rows, .. }) in stretches.iter() {
                     if chunks[*chunk].is_on_disk() {
                         continue;
@@ -229,7 +240,7 @@ struct Writer<'t, 'a> {
 
 impl<'a> Writer<'_, 'a> {
     fn start_chunk(&mut self) {
-        let Making { columns, types, memory, on_disk, .. } = self.of;
+        let (Making { columns, memory, on_disk, .. }, types) = (self.of, self.of.types());
         let made = self.made.as_mut().expect("it's only taken at the end");
         for (column, chunks) in columns.iter().zip(&mut made.chunks) {
             chunks.push(if chunks.is_empty() { Chunk::default() } else { Chunk::with_room(self.most_rows, types[*column]) });
@@ -394,7 +405,7 @@ mod tests {
             let starts: Vec<usize> = (0..morsels).scan(0, |next, morsel| Some(std::mem::replace(next, *next + size(morsel)))).collect();
             let count: usize = (0..morsels).map(size).sum();
             let spill = Spill::new(Arc::new(Folder(std::env::temp_dir())), UseZstd::IfBusy, io.handle(), &memory, &cancel);
-            let making = Making::new(vec![0, 1, 3], TYPES.to_vec(), &memory, ResultOptions::default(), Some(OnDisk { spill, from, most, largest }));
+            let making = Making::new(vec![0, 1, 3], (TYPES.to_vec(), None), &memory, ResultOptions::default(), Some(OnDisk { spill, from, most, largest }));
             let next = AtomicUsize::new(0);
             let places = [(TYPES[0], 0, Some(1)), (TYPES[1], 2, None), (TYPES[3], 3, None)].map(|(ty, value, present)| OutputColumn { ty, value, present });
             std::thread::scope(|scope| (0..4).for_each(|_| drop(scope.spawn(|| {

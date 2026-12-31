@@ -63,6 +63,9 @@ pub trait Target: Sync {
     /// Leaves out all other rows. That's before the first ones come, and the writers have to know that they are `some`.
     fn only(&self, needed: Range<usize>);
 
+    /// Whether the rows are from a [large plan](compiler::Part::large). That's before the first ones come, and again if it starts again.
+    fn set_large(&self, _is_large: bool) {}
+
     /// A thread's end of it.
     fn writer(&self, stop: Stop, are_some: bool) -> Box<dyn RowWriter + Send + '_>;
 

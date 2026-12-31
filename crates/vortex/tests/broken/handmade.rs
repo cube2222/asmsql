@@ -44,6 +44,7 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
         let value = [&[0x42, 9][..], &(10i128.pow(20)).to_le_bytes()[..9]].concat();
         single_of(ty.write(), &[(CONSTANT, vec![], vec![], value)], 1, &[])
     }),
+    ("an empty dictionary, and only nulls", true, || single(&[("vortex.dict", vec![(1, 0), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x08, 0]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
     ("a code that isn't in its dictionary", false, || single(&[("vortex.dict", vec![(1, 5), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
 ];
 

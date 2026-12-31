@@ -210,13 +210,17 @@ pub fn number(value: i128, ty: &DType, as_type: Type) -> Option<i128> {
 
 /// The same for a batch, where everything else relies on the limits of its type.
 pub fn in_batch(value: i128, ty: &DType, as_type: Type) -> i64 {
-    const OUTSIDE: &str = "a value in it is outside of what its type allows";
-    let value = number(value, ty, as_type).and_then(|value| i64::try_from(value).ok()).unwrap_or_else(|| broken(OUTSIDE));
+    fitting(value, ty, as_type).unwrap_or_else(|| broken(OUTSIDE))
+}
+
+pub const OUTSIDE: &str = "a value in it is outside of what its type allows";
+
+/// `None` if a value of the file is outside of what our type allows.
+pub fn fitting(value: i128, ty: &DType, as_type: Type) -> Option<i64> {
+    let value = number(value, ty, as_type).and_then(|value| i64::try_from(value).ok())?;
     let limits = as_type.limits();
-    if matches!(as_type, Type::Boolean | Type::Time | Type::TimeNs | Type::Decimal { .. }) {
-        require((limits.min..=limits.max).contains(&value), OUTSIDE);
-    }
-    value
+    let is_limited = matches!(as_type, Type::Boolean | Type::Time | Type::TimeNs | Type::Decimal { .. });
+    (!is_limited || (limits.min..=limits.max).contains(&value)).then_some(value)
 }
 
 /// A float with 16 bits.

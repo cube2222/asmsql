@@ -9,7 +9,7 @@ use crate::{
     types::{DType, Extension, Kind, Meaning, Number, Unit},
     values::{Content, Room, Values},
 };
-use extension::{BATCH, Bounds, ColumnType, Memory, Type, Zone};
+use extension::{BATCH, Bounds, ColumnType, Memory, Type, Zone, reading};
 use std::{ops::Range, sync::Arc};
 
 struct Unlimited;
@@ -67,7 +67,8 @@ impl<'a> Writer<'a> {
         }
         let (least, most) = (*values.iter().min().unwrap(), *values.iter().max().unwrap());
         loop {
-            return match self.below(12) {
+            // Only the last few levels can be anything, because some have several children.
+            return match if depth > 4 { 4 } else { self.below(13) } {
                 0..=3 => {
                     self.names.push("packed");
                     self.packed(number, values, depth)
@@ -147,9 +148,104 @@ impl<'a> Writer<'a> {
                     let chunks = starts.windows(2).map(|ends| self.numbers(number, &values[ends[0]..ends[1]], depth - 1)).collect();
                     self.array(len, &ty, Encoding::Chunked { starts, chunks })
                 }
+                12 => {
+                    self.names.push("block codes");
+                    let offset = if self.one_in(3) { self.below(BLOCK) } else { 0 };
+                    let mut all = vec![values[0]; offset];
+                    all.extend(values);
+                    // Something else can come before the values of the first block.
+                    let first = self.below(9);
+                    let (mut starts, mut each, mut codes) = (vec![], vec![], vec![]);
+                    for block in all.chunks(BLOCK) {
+                        starts.push(first + each.len());
+                        let mut different = block.to_vec();
+                        different.dedup();
+                        codes.extend(block.iter().map(|value| different.iter().position(|other| other == value).unwrap() as i128));
+                        each.extend(different);
+                    }
+                    let indices = Box::new(self.numbers(Number::U16, &codes, depth - 1));
+                    let values = Box::new(self.numbers(number, &each, depth - 1));
+                    self.array(len, &ty, Encoding::BlockRuns { starts, offset, indices, values })
+                }
                 _ => continue,
             };
         }
+    }
+
+    /// Floats, and their bits.
+    fn floats(&mut self, number: Number, len: usize, depth: usize) -> (Array<'a>, Vec<i128>) {
+        let is_short = number == Number::F32;
+        let (whole, unsigned, bits) = if is_short { (Number::I32, Number::U32, 32) } else { (Number::I64, Number::U64, 64) };
+        let any = |writer: &mut Self| (random::next(&mut writer.random) & (u64::MAX >> (64 - bits))) as i128;
+        match self.below(4) {
+            0 => {
+                self.names.push("scaled");
+                let (up, down) = (10f64.powi(self.below(6) as i32), [1.0, 1e-1, 1e-2, 1e-5][self.below(4)]);
+                let numbers = values(self, len, Bounds::new(-(1 << 30), 1 << 30));
+                let bits = |value: i128| if is_short { (value as f32 * up as f32 * down as f32).to_bits() as i128 } else { (value as f64 * up * down).to_bits() as i128 };
+                let mut all: Vec<i128> = numbers.iter().map(|value| bits(*value)).collect();
+                let is_other: Vec<bool> = (0..len).map(|_| self.one_in(30)).collect();
+                let numbers = Box::new(self.numbers(whole, &numbers, depth));
+                (0..len).filter(|i| is_other[*i]).for_each(|i| all[i] = any(self));
+                let patches = Some(self.others_at(number, &all, &is_other, depth));
+                (self.array(len, &number.ty(), Encoding::Scaled { by: [up, down], numbers, patches }), all)
+            }
+            1 => {
+                self.names.push("halves");
+                let rest_bits = bits - 1 - self.below(16);
+                let high = |writer: &mut Self| any(writer) >> rest_bits;
+                let first: Vec<i128> = (0..1 + self.below(8)).map(|_| high(self)).collect();
+                let codes: Vec<i128> = (0..len).map(|_| self.below(first.len()) as i128).collect();
+                let rest: Vec<i128> = (0..len).map(|_| any(self) & ((1 << rest_bits) - 1)).collect();
+                let is_other: Vec<bool> = (0..len).map(|_| self.one_in(30)).collect();
+                let highs: Vec<i128> = (0..len).map(|i| if is_other[i] { high(self) } else { first[codes[i] as usize] }).collect();
+                let all = (0..len).map(|i| highs[i] << rest_bits | rest[i]).collect();
+                let patches = Some(self.others_at(Number::U16, &highs, &is_other, depth));
+                let codes = Box::new(self.numbers(Number::U16, &codes, depth));
+                let rest = Box::new(self.numbers(unsigned, &rest, depth));
+                (self.array(len, &number.ty(), Encoding::Halves { first, codes, rest, rest_bits, patches }), all)
+            }
+            2 => {
+                self.names.push("entries that are floats");
+                let entries: Vec<i128> = (0..1 + self.below(300)).map(|_| any(self)).collect();
+                let codes: Vec<i128> = (0..len).map(|_| self.below(entries.len()) as i128).collect();
+                let all = codes.iter().map(|code| entries[*code as usize]).collect();
+                let codes = Box::new(self.numbers(Number::U16, &codes, depth));
+                let values = Box::new(self.plain(number, &entries));
+                (self.array(len, &number.ty(), Encoding::Dictionary { codes, values }), all)
+            }
+            _ => {
+                let all: Vec<i128> = (0..len).map(|_| any(self)).collect();
+                (self.plain(number, &all), all)
+            }
+        }
+    }
+
+    /// Moments in three parts, and what they are in this unit.
+    fn moments(&mut self, unit: Unit, len: usize, depth: usize) -> (Array<'a>, Vec<i128>) {
+        self.names.push("moments");
+        let in_a_second = unit.in_a_second();
+        let whole = |writer: &mut Self| [Number::I32, Number::I64][writer.below(2)];
+        let part = |writer: &mut Self, limits: Bounds| {
+            let (numbers, number) = (values(writer, len, limits), whole(writer));
+            (writer.numbers(number, &numbers, depth), numbers)
+        };
+        // The official writer cuts towards 0. So before 1970, all of them are negative.
+        let most = [40_000, 86_399, in_a_second as i64 - 1];
+        let [days, seconds, rest] = if self.one_in(3) { most.map(|most| Bounds::new(-most, 0)) } else { most.map(|most| Bounds::new(0, most)) };
+        let (days, all_days) = part(self, days);
+        let (seconds, all_seconds) = part(self, seconds);
+        let (rest, all_rest) = part(self, rest);
+        let all = (0..len).map(|i| (all_days[i] * 86_400 + all_seconds[i]) * in_a_second + all_rest[i]).collect();
+        let ty = moment(Meaning::Timestamp { unit, has_zone: false }, Number::I64);
+        (self.array(len, &ty, Encoding::Moments { in_a_second, parts: Box::new([days, seconds, rest]) }), all)
+    }
+
+    /// Values that belong to these places.
+    fn others_at(&mut self, number: Number, values: &[i128], is_other: &[bool], depth: usize) -> Patches<'a> {
+        let places: Vec<i128> = (0..values.len()).filter(|i| is_other[*i]).map(|i| i as i128).collect();
+        let others: Vec<i128> = places.iter().map(|place| values[*place as usize]).collect();
+        Patches { positions: self.places(&places, depth, 0), offset: 0, values: Box::new(self.plain(number, &others)) }
     }
 
     fn places(&mut self, places: &[i128], depth: usize, least_end: usize) -> Ascending<'a> {
@@ -249,10 +345,14 @@ impl Number {
     }
 }
 
+fn moment(meaning: Meaning, storage: Number) -> DType {
+    DType::new(Kind::Extension(Arc::new(Extension { name: String::new(), meaning, storage: storage.ty() })))
+}
+
 /// What a column could be in a file, and what it is for us.
 fn types() -> Vec<(DType, Number, Type)> {
     let number = |number: Number, ty: Type| (number.ty(), number, ty);
-    let with_unit = |meaning: Meaning, storage: Number| DType::new(Kind::Extension(Arc::new(Extension { name: String::new(), meaning, storage: storage.ty() })));
+    let with_unit = moment;
     let ty = |ty: &DType| ty.ty(Zone::utc()).unwrap();
     let mut all: Vec<_> = [Number::I8, Number::I16, Number::I32, Number::I64, Number::U8, Number::U16, Number::U32, Number::U64].map(|of| number(of, ty(&of.ty()))).into();
     let date = with_unit(Meaning::Date(Unit::Days), Number::I32);
@@ -293,11 +393,30 @@ fn check(seed: u64) -> Vec<&'static str> {
         let limits = if number == Number::U64 { Bounds::new(0, i64::MAX) } else { limits };
         // As in the facts of a file.
         let as_type = as_type.without_small();
-        let numbers = values(&mut writer, len, limits);
-        let depth = writer.below(5);
-        let mut array = writer.numbers(number, &numbers, depth);
+        let mut numbers = values(&mut writer, len, limits);
+        // Sometimes far more than any writer would need, and then a chain has too many steps for a kernel.
+        let depth = if writer.one_in(20) { 12 } else { writer.below(5) };
+        let (mut ty, mut number, mut as_type) = (ty, number, as_type);
+        let mut array;
+        match writer.below(6) {
+            0 => {
+                number = [Number::F32, Number::F64][writer.below(2)];
+                (ty, as_type) = (number.ty(), number.ty().ty(Zone::utc()).unwrap());
+                (array, numbers) = writer.floats(number, len, depth.min(4));
+            }
+            1 => {
+                let unit = [Unit::Nanoseconds, Unit::Microseconds, Unit::Milliseconds, Unit::Seconds][writer.below(4)];
+                ty = moment(Meaning::Timestamp { unit, has_zone: false }, Number::I64);
+                as_type = ty.ty(Zone::utc()).unwrap();
+                (array, numbers) = writer.moments(unit, len, depth.min(4));
+                // It has its meaning already.
+                number = Number::I64;
+            }
+            _ => array = writer.numbers(number, &numbers, depth),
+        }
+        let is_done = array.ty == ty;
         let (valid, is_valid) = writer.valid(len);
-        if ty != number.ty() {
+        if !is_done && ty != number.ty() {
             array = Array::new(len, ty.clone(), Encoding::Same(Box::new(array)));
         }
         if valid.is_some() {
@@ -365,12 +484,15 @@ fn read<T: crate::kernels::Stored>(column: &Column, segment: &[u8], rows: Range<
 
 #[test]
 fn random_chains() {
+    // An error about a file doesn't print anything on its own.
+    let check = |seed| reading(|| format!("seed {seed}"), || Ok(check(seed))).unwrap_or_else(|error| panic!("{error}"));
     let mut names: Vec<&str> = random::seeds("CHAIN_SEED", "CHAINS", 3000).flat_map(check).collect();
     let count = |name: &str| names.iter().filter(|other| **other == name).count();
     println!("{} have no fast way", count("no fast way"));
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names, ["a few", "added", "chunked", "constant", "dictionary", "no fast way", "packed", "runs", "sparse", "zigzag"]);
+    let expected = ["a few", "added", "block codes", "chunked", "constant", "dictionary", "entries that are floats", "halves", "moments", "no fast way", "packed", "runs", "scaled", "sparse", "zigzag"];
+    assert_eq!(names, expected);
 }
 
 /// Each number of bits for each size, with and without values that don't fit.
@@ -398,6 +520,26 @@ fn all_widths() {
             }
         }
     }
+}
+
+/// What most rows have can be outside of what the type allows, as long as no row really has it.
+#[test]
+fn a_number_that_no_row_has() {
+    let (ty, as_type) = (DType::new(Kind::Decimal { digits: 3, scale: 0 }), Type::Decimal { digits: 3, scale: 0 });
+    let read_with = |others: usize| {
+        let make = |segment| {
+            let mut writer = Writer { random: 1, segment, bytes: vec![], names: vec![] };
+            let places: Vec<i128> = (0..others as i128).collect();
+            let patches = Patches { positions: writer.places(&places, 0, 0), offset: 0, values: Box::new(writer.plain(Number::I32, &places)) };
+            let sparse = Array::new(3, Number::I32.ty(), Encoding::Sparse { fill: Values::numbers(vec![5000]), patches });
+            (writer.bytes, Array::new(3, ty.clone(), Encoding::Same(Box::new(sparse))))
+        };
+        let segment = make(&[]).0;
+        let array = make(&segment).1;
+        reading(String::new, || Ok(read::<i32>(&Column::of(&array, Target::Batch(&ty, as_type), &segment, &Room::new(&Unlimited)).unwrap(), &segment, 0..3, 0)))
+    };
+    assert_eq!(read_with(3).unwrap(), [Some(0), Some(1), Some(2)]);
+    assert!(read_with(2).is_err());
 }
 
 /// Bits from the middle of a byte to the middle of a word.

@@ -226,8 +226,11 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
                 let count = batch.rows().len();
                 let all = batch.all(0)?;
                 look_at(all, count, ty, &mut hash);
-                let some: Vec<u32> = (0..count as u32).filter(|row| row % 5 == 1).collect();
-                look_at(batch.some(0, &some)?, some.len(), ty, &mut hash);
+                // Very few rows can go another way.
+                for step in [5, 50] {
+                    let some: Vec<u32> = (0..count as u32).filter(|row| row % step == 1).collect();
+                    look_at(batch.some(0, &some)?, some.len(), ty, &mut hash);
+                }
             }
             Ok(hash.finish())
         };

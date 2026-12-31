@@ -1,6 +1,6 @@
 # Reading Vortex files
 
-The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md) before a query can use it. Until then, `crates/vortex` has functions of its own. **Steps 1 and 2 are [built](#what-steps-1-and-2-showed).** What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md). The test programs, with a small reader and the kernels, are in `local/experiments/vortex/`.
+The second extension, for step 14 of the [action plan](../current_status.md). It needs [the interface](extensions.md) before a query can use it. Until then, `crates/vortex` has functions of its own. **Steps 1 to 3 are built:** [the first two](#what-steps-1-and-2-showed), and [kernels for numbers](#what-step-3-showed). What's in these files, what we measured, and where all numbers come from, is in the [notes](../research/20261230-vortex.md). The test programs, with a small reader and the kernels, are in `local/experiments/vortex/`.
 
 **Goal:** `FROM 'orders.vortex'` works like a Parquet file, also with many files, folders and S3. It's faster than the library that everybody else uses, and a broken file never makes us use memory that isn't ours.
 
@@ -14,7 +14,8 @@ The second extension, for step 14 of the [action plan](../current_status.md). It
 
 ## Where we go further than others
 
-- **One kernel for a whole chain,** together with what the query does with it: a sum, a comparison, or a lookup. The library has such loops for two steps, and goes through memory for all others.
+- **Small batches that stay in the cache,** with kernels for exactly these numbers of bits and steps. The library decodes whole pieces into new memory.
+- **Steps are merged into unpacking where that's faster,** which is adding a number and doubling its size. We expected that of whole chains, but [measured](../research/20261230-vortex.md#one-kernel-for-a-chain-or-one-for-each-level) that it differs.
 - **Conditions on the packed numbers.** The constant is moved into the encoding once for each piece, so `l_shipdate < '1995-01-01'` compares 12 bits.
 - **Patterns on codes,** without any promise from the writer about how it split the texts.
 - **Any thread can take any 8,192 rows** of a file. So a query over a single file uses all cores from the start, and threads can help each other nearly for free.
@@ -57,10 +58,11 @@ dict(codes: bitpacked, values: i64)          →  Packed 14 of 16 bits, look up,
 runend(ends: bitpacked, values: bitpacked)   →  Runs of two chains
 ```
 
-- **The key of a kernel** is the size and number of bits, the steps, and the result. Numbers such as the reference are arguments. So all pieces and files share the kernels.
-- **Whatever isn't a known chain runs step by step,** with a kernel or simple function for each step, over 2,048 rows. So every combination works from the first day, and only common ones have a loop of their own.
-- **Patches come after it,** in a small loop. If there are many, they're moved in with a bitmap, as nulls are today.
-- **Small arrays** are decoded by plain Rust: zones, dictionaries of a few values, and offsets within dictionaries. It's also what the tests compare kernels with.
+- **One or two kernels for each chain:** unpacking also adds a number and can double the size, and a second kernel does the rest. `Chain::split` has the rule for that, and the reasons.
+- **The key of a kernel** is the size and number of bits, the steps, and the result. Numbers such as the reference are arguments. So all pieces and files share the kernels. A second kernel doesn't depend on the number of bits.
+- **Whatever isn't a known chain** is decoded by plain Rust. That's also what the tests compare kernels with.
+- **Patches come after it,** in a small loop.
+- **What isn't about single rows is decoded once for each piece:** dictionaries, the ends and values of runs, and patches with their places. All threads share that.
 - **Batches fit:** 2,048 rows are two blocks, and pieces from the official writer start at multiples of 8,192. If another writer doesn't do that, a batch is put together from two pieces.
 
 **In which order values are written doesn't matter for speed,** so we always write rows in order. For several columns in one loop, eight steps of 128 rows cover a block with all sizes.
@@ -182,6 +184,24 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **It found one bad mistake:** a text in a column of lists was passed on as it was, so generated code would have trusted its bytes as counts and places. The same went for decimals with more than 18 digits. Only the test that looks at everything in a list noticed it.
 - **60,000 files with random changes** and 25 that are made by hand are fine as well. Some of these say that they have 2^47 rows, or runs in runs in runs.
 - **A wrong file is an error, and never a panic** that gets out of the crate.
+
+## What step 3 showed
+
+**Built:** all chains of numbers that writers make, with nulls, patches, runs and dictionaries, for all rows and only some. `Scan` belongs to all threads that read a file, and each of them gets `Batches` for its rows. The code is in `scan.rs`, `numbers.rs`, `bits.rs` and `kernels/` of `crates/vortex/src/`.
+
+- **All 99 columns with numbers in five tables of TPC-H and in one file of ClickBench have a fast way,** and take 0.07 to 1.8 ns for each value.
+- **Timestamps and floats aren't in there,** so we measured them in a file of our own, with 2M rows. Moments in three parts take 0.75 ns, or 0.92 if they're in milliseconds, and those that are only packed 0.28. Prices as doubles take 0.36 ns, and doubles with random digits 0.98.
+- **There are few kernels:** at most 31 for our 23 queries, which take 2.1 ms to compile altogether, and 7 for TPC-H Q6. More is in the [notes](../research/20261230-vortex.md#what-our-kernels-reach).
+- **Reading in parts of 65,536 rows** takes about 0.005 ns more than all rows at once, because pieces are only opened once.
+- **A single row takes 5 to 7 ns** if it's unpacked on its own. That's done for up to a 20th of the rows of a batch. Runs, and dictionaries with other codes, always go through the whole batch.
+- **0.03 to 0.05 ns for each value are lost around the kernels,** or about 80 ns for each batch and column. It's spread over many small functions, so we left it.
+- **Kernels only get checked numbers:** `kernels/run.rs` is the only module with unsafe code. The largest code that the bits allow has an entry in each dictionary, and other codes are checked. The kernel for runs is safe for any ends.
+- **A chain has at most 6 steps,** because kernels are never dropped, and a file could otherwise need any number of them.
+- **Broken files with kernels are fine:** all 441,550 files with a wrong number, 20,000 with random changes, and those that are made by hand. The first run found that a dictionary with four billion equal entries needed too much memory.
+- **100,000 random chains found another mistake:** a number that no row has could be outside of its type, and a valid file was an error then. A quick test has that case now.
+- **Three attempts to make timestamps faster didn't help,** because we only guessed where the time went: other loops for putting the parts together, and fewer rows at a time. What helped was looking at how a writer stores them: the days are a dictionary over runs, so they're multiplied once for each entry.
+
+**What still goes through the simple decoder:** `f16`, booleans with a byte each, decimals that are stored with 128 bits, dictionaries with nulls among the entries of a block, and more steps over a dictionary or runs if the numbers have less than 64 bits. The official writer had none of these in the files that we measured. Texts, lists and structs with nulls come in the next steps.
 
 ## Choices
 

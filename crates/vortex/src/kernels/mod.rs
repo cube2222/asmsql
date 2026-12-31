@@ -4,10 +4,11 @@
 //! not all steps are [faster](Chain::split) in the same loop.
 
 mod generate;
+mod moments;
 mod run;
 mod runs;
 
-pub use run::{Dictionary, Kernel, MORE, Stored, Table, repeat_runs};
+pub use run::{Dictionary, Kernel, MORE, Stored, Table, put_moments_together, repeat_runs};
 
 /// Where numbers come from, and what happens to them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -83,6 +84,7 @@ impl Chain {
     /// - **Adding a number, and twice as many bits,** take 12 to 21% less time in the same loop.
     /// - **Four or eight times as many bits** take up to 25% more. A block isn't in the order of its rows, so the results are written here and there, which matters if they are much larger.
     /// - **Looking up, and floats,** make 0 to 7% of a difference. On their own, they don't depend on how many bits were packed, so there are fewer kernels.
+    /// - **Zigzag** would take 17% less, but it's rare.
     ///
     /// All numbers are in our [notes](../../../../docs/research/20261230-vortex.md#one-kernel-for-a-chain-or-one-for-each-level).
     fn split(mut self) -> (Chain, Option<Chain>) {

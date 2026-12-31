@@ -19,6 +19,10 @@ pub enum Bits {
     Runs { ends: Arc<Vec<i64>>, offset: usize, each: Vec<bool> },
     /// Others at these places.
     Except { of: Box<Bits>, places: Arc<Vec<i64>>, each: Vec<bool> },
+    /// Without some at the start.
+    After { of: Box<Bits>, skipped: usize },
+    /// Several ones, given where each of them starts, and where the last one ends.
+    Pieces { starts: Vec<usize>, pieces: Vec<Bits> },
     /// The ones that belong to an entry of a dictionary.
     OfEntries { codes: Arc<Column>, each: Arc<Vec<bool>> },
 }
@@ -101,6 +105,15 @@ impl Bits {
                 for (place, is_set) in places[start..].iter().zip(&each[start..]).take_while(|(place, _)| **place < rows.end as i64) {
                     let i = at + *place as usize - rows.start;
                     words[i / 64] = words[i / 64] & !(1 << (i % 64)) | (*is_set as u64) << (i % 64);
+                }
+            }
+            Bits::After { of, skipped } => of.write(segment, rows.start + skipped..rows.end + skipped, words, at),
+            Bits::Pieces { starts, pieces } => {
+                let (mut row, mut number) = (rows.start, starts.partition_point(|start| *start <= rows.start) - 1);
+                while row < rows.end {
+                    let end = starts[number + 1].min(rows.end);
+                    pieces[number].write(segment, row - starts[number]..end - starts[number], words, at + row - rows.start);
+                    (row, number) = (end, number + 1);
                 }
             }
             Bits::OfEntries { codes, each } => {

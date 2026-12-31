@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{Chain, Source, Step, generate::generate, runs};
+use super::{Chain, Source, Step, generate::generate, moments, runs};
 use crate::packed::BLOCK;
 use extension::{SharedKernels, require};
 use std::{ops::Range, sync::Arc};
@@ -54,12 +54,19 @@ pub trait Stored: Whole + Copy + Default + 'static {
     /// It has to fit.
     fn from_i64(number: i64) -> Self;
 
+    /// The same numbers if they have 64 bits.
+    fn as_i64(numbers: &mut [Self]) -> Option<&mut [i64]>;
+
     fn to_i64(self) -> i64;
 }
 
 impl Stored for i32 {
     fn from_i64(number: i64) -> Self {
         number as i32
+    }
+
+    fn as_i64(_: &mut [Self]) -> Option<&mut [i64]> {
+        None
     }
 
     fn to_i64(self) -> i64 {
@@ -70,6 +77,10 @@ impl Stored for i32 {
 impl Stored for i64 {
     fn from_i64(number: i64) -> Self {
         number
+    }
+
+    fn as_i64(numbers: &mut [Self]) -> Option<&mut [i64]> {
+        Some(numbers)
     }
 
     fn to_i64(self) -> i64 {
@@ -120,6 +131,14 @@ impl Kernel {
         let between = &mut as_bytes(buffer)[..len];
         self.first.run(bytes, blocks.len(), between);
         second.convert(between, out);
+    }
+
+    /// The same for numbers that something else has written.
+    pub fn convert_numbers<T: Stored>(&self, numbers: &[i64], out: &mut [T]) {
+        // All of these have 8 bytes without gaps.
+        let bytes = unsafe { std::slice::from_raw_parts(numbers.as_ptr().cast(), size_of_val(numbers)) };
+        assert_eq!(self.word(), 64, "it's for other numbers");
+        self.convert(bytes, out);
     }
 
     /// Writes as many numbers as there are bytes for. Up to [`MORE`] more can follow, with anything in them.
@@ -219,5 +238,42 @@ pub fn repeat_runs<T: Stored>(ends: &[i64], values: &[i64], rows: Range<usize>, 
     }
 }
 
+/// Makes a moment of each day in the unit of the result, second and rest of a second, given how many of these units the last two have. Up to [`moments::AT_ONCE`] of all of them are read and written after the last one.
+pub fn put_moments_together(parts: [&[i64]; 3], units: [i64; 2], count: usize, out: &mut [i64]) {
+    type Function = unsafe extern "C" fn(days: *const i64, seconds: *const i64, rest: *const i64, units: *const i64, times: usize, out: *mut i64) -> u64;
+    static KERNELS: SharedKernels<bool> = SharedKernels::new();
+    let times = count.div_ceil(moments::AT_ONCE);
+    let all = times * moments::AT_ONCE;
+    assert!(times > 0 && parts.iter().all(|part| part.len() >= all) && out.len() >= all, "a kernel needs room for everything");
+    unsafe {
+        let kernel: Function = KERNELS.get(units[1] == 1, moments::generate);
+        kernel(parts[0].as_ptr(), parts[1].as_ptr(), parts[2].as_ptr(), units.as_ptr(), times, out.as_mut_ptr());
+    }
+}
+
 /// How many numbers can come after the last one of [`Kernel::convert`].
 pub const MORE: usize = 128;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody knows in which order these are in a broken file.
+    #[test]
+    fn runs_in_any_order() {
+        let mut state = 1;
+        let mut below = |n: u64| (random::next(&mut state) % n) as i64;
+        for _ in 0..2000 {
+            let (first, count) = (below(3000) as usize, 1 + below(300) as usize);
+            let stop = (first + count) as i64;
+            let mut ends: Vec<i64> = (0..1 + below(50)).map(|_| [below(5000), stop - below(20), i64::MIN, i64::MAX, -below(100)][below(5) as usize]).collect();
+            ends.push(stop + below(3));
+            let values: Vec<i64> = (0..ends.len() as i64).collect();
+            let mut out = vec![-1i32; count + runs::AT_ONCE + 100];
+            // A search in numbers without an order can end anywhere, so this can be an error as well.
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repeat_runs(&ends, &values, first..first + count, &mut out[..count + runs::AT_ONCE])));
+            assert!(out[count + runs::AT_ONCE..].iter().all(|number| *number == -1), "nothing is written after its room");
+            assert!(ok.is_err() || out[..count].iter().all(|number| *number >= 0), "every row has a value");
+        }
+    }
+}

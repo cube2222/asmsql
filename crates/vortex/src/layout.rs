@@ -222,7 +222,7 @@ impl Layout {
                 chunks[number].search(before + starts[number], ty, path, wanted, scan)
             }
             LayoutKind::Dictionary { codes_type, codes, values } => {
-                wanted.entries.is_none().then_some(())?;
+                (wanted.entries.is_none() && Entries::are_worth_it(values.rows, self.rows)).then_some(())?;
                 let entries = scan.entries(wanted.column, values, |room| {
                     // These are only opened for this, so nobody else needs them.
                     let (_, piece) = values.search(0, ty, path, Search { row: 0, entries: None, ..wanted }, scan)?;

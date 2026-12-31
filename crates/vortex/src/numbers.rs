@@ -8,9 +8,9 @@
 
 use crate::{
     array::{Array, Ascending, Encoding},
-    batch::in_batch,
+    batch::{OUTSIDE, fitting},
     bits::Bits,
-    kernels::{Chain, Dictionary, Kernel, MORE, Source, Step, Stored, Table, repeat_runs},
+    kernels::{Chain, Dictionary, Kernel, MORE, Source, Step, Stored, Table, put_moments_together, repeat_runs},
     packed::{BLOCK, Packed, Patches, pick},
     types::{DType, Kind, Meaning, Number, Unit},
     values::Room,
@@ -43,14 +43,23 @@ enum Numbers {
     /// `offset` numbers of the first block aren't part of it.
     Packed { kernel: Kernel, few: Few, place: Range<usize>, offset: usize },
     Plain { kernel: Kernel, place: Range<usize> },
+    /// What another column has, taken through more steps.
+    Through { kernel: Kernel, of: Box<Column> },
     /// See [`Bits::Runs`].
     Runs { ends: Arc<Vec<i64>>, offset: usize, values: Vec<i64> },
     /// As 0 and 1.
     Booleans(Bits),
-    /// Codes that don't fit to a kernel for looking them up.
-    Codes { codes: Box<Column>, values: Arc<Entries> },
+    /// Codes that aren't just packed, and a kernel for looking up those that another column has.
+    Codes { codes: Box<Column>, values: Arc<Entries>, kernel: Kernel },
     /// Several ones, given where each of them starts, and where the last one ends.
     Pieces { starts: Vec<usize>, pieces: Vec<Column> },
+    /// Days in our unit, seconds, and the rest of a second, and how many of our units the last two have.
+    Moments { parts: Box<[Column; 3]>, units: [i64; 2] },
+    /// The first bits of floats and the others. There are only a few different first ones, which are in the right place here. Codes without one have a 0, up to a power of two. Then come those that
+    /// don't have a code.
+    Halves { codes: Box<Column>, first: Vec<i64>, others: Others, rest: Box<Column> },
+    /// Codes for values that each block of 1,024 numbers has for itself, given where they start for each block, and where the last ones end. `offset` codes come before the first row.
+    BlockCodes { codes: Box<Column>, starts: Vec<usize>, offset: usize, values: Vec<i64> },
 }
 
 /// For a few packed numbers that are unpacked on their own. What happens to them after that needs another kernel, but only if somebody wants this.
@@ -75,6 +84,10 @@ pub enum Target<'t> {
     Batch(&'t DType, Type),
     /// Codes or places, which are never negative.
     Places,
+    /// The 64 bits of any whole number, for something else that's made of it.
+    Whole,
+    /// Numbers that are multiplied with another one, such as days that become microseconds.
+    Times(i64),
 }
 
 /// Room for the numbers of a batch, and for a block before them.
@@ -86,6 +99,8 @@ pub struct Space<T> {
     buffer: Vec<u64>,
     /// For those that were unpacked on their own.
     bytes: Vec<u8>,
+    /// For numbers that others are made of.
+    parts: Vec<Space<i64>>,
 }
 
 /// How many numbers there's room for before the first one.
@@ -93,11 +108,30 @@ const BEFORE: usize = BLOCK;
 
 impl<T: Stored> Default for Space<T> {
     fn default() -> Self {
-        Space { numbers: vec![T::default(); BEFORE + BATCH.next_multiple_of(BLOCK) + BLOCK + MORE], spare: vec![], buffer: vec![], bytes: vec![] }
+        Space { numbers: vec![T::default(); BEFORE + BATCH.next_multiple_of(BLOCK) + BLOCK + MORE], spare: vec![], buffer: vec![], bytes: vec![], parts: vec![] }
+    }
+}
+
+impl Others {
+    /// Writes those of some rows, given the first of these.
+    fn write<T: Stored>(&self, out: &mut [T], first: usize) {
+        let (first, end) = (first as i64, (first + out.len()) as i64);
+        let start = self.places.partition_point(|place| *place < first);
+        for (place, value) in self.places[start..].iter().zip(&self.values[start..]).take_while(|(place, _)| **place < end) {
+            out[(*place - first) as usize] = T::from_i64(*value);
+        }
     }
 }
 
 impl<T: Stored> Space<T> {
+    /// The same rows of several columns. Whoever gets these puts them back, so that they can be used again.
+    fn parts<const N: usize>(&mut self, segment: &[u8], columns: [&Column; N], rows: Range<usize>) -> Vec<Space<i64>> {
+        let mut parts = std::mem::take(&mut self.parts);
+        parts.resize_with(parts.len().max(N), Space::default);
+        columns.iter().zip(&mut parts).for_each(|(column, space)| column.write(segment, rows.clone(), space, 0));
+        parts
+    }
+
     /// From the first number on.
     pub fn numbers(&self) -> &[T] {
         &self.numbers[BEFORE..]
@@ -136,15 +170,35 @@ impl Target<'_> {
     }
 
     fn of(self, value: i128) -> i64 {
+        self.fitting(value).unwrap_or_else(|| broken(OUTSIDE))
+    }
+
+    fn fitting(self, value: i128) -> Option<i64> {
         match self {
-            Target::Batch(ty, as_type) => in_batch(value, ty, as_type),
-            Target::Places => i64::try_from(value).ok().filter(|value| *value >= 0).unwrap_or_else(|| broken("a size in it is negative")),
+            Target::Batch(ty, as_type) => fitting(value, ty, as_type),
+            Target::Places => i64::try_from(value).ok().filter(|value| *value >= 0),
+            Target::Whole => Some(value as i64),
+            Target::Times(by) => i64::try_from(value * by as i128).ok(),
         }
+    }
+
+    /// The number of all rows that don't have another one. If it doesn't fit, that's only an error if there are any, so then it's one that's outside of these limits, which have to be checked later.
+    fn of_most(self, value: i128) -> (i64, Option<[i64; 2]>) {
+        if let Some(value) = self.fitting(value) {
+            return (value, None);
+        }
+        let [least, most] = if self.change().is_some_and(|(_, times)| times != 1) { self.limits_of_product() } else { self.limits() };
+        let is_below_all = most == i64::MAX || self.bits() == 32 && most == i32::MAX as i64;
+        (if is_below_all { least - 1 } else { most + 1 }, Some([least, most]))
     }
 
     /// What has to be added to the numbers of a file, and what they are multiplied with after that. `None` if it's something else that has to happen to them.
     fn change(self) -> Option<(i128, i64)> {
-        let Target::Batch(ty, _) = self else { return Some((0, 1)) };
+        let ty = match self {
+            Target::Batch(ty, _) => ty,
+            Target::Times(by) => return Some((0, by)),
+            Target::Places | Target::Whole => return Some((0, 1)),
+        };
         Some(match &ty.kind {
             Kind::Number(Number::F16) => return None,
             Kind::Number(Number::U64) => (i64::MIN as i128, 1),
@@ -169,7 +223,14 @@ impl Target<'_> {
                 [limits.min, limits.max]
             }
             Target::Places => [0, i64::MAX],
+            Target::Whole | Target::Times(_) => [i64::MIN, i64::MAX],
         }
+    }
+
+    /// What's too large after multiplying becomes the largest number, and then it's outside.
+    fn limits_of_product(self) -> [i64; 2] {
+        let [least, most] = self.limits();
+        [least.max(i64::MIN + 1), most.min(i64::MAX - 1)]
     }
 
     fn is_float(self) -> bool {
@@ -202,7 +263,8 @@ impl Column {
             }
             Encoding::Sparse { fill, patches } => {
                 let has_fill = fill.valid.is_none();
-                let mut column = simple(Numbers::Same(if has_fill { target.of(fill.as_numbers()[0]) } else { 0 }), Bits::All(has_fill));
+                let (most, limits) = if has_fill { target.of_most(fill.as_numbers()[0]) } else { (0, None) };
+                let mut column = Column { limits, ..simple(Numbers::Same(most), Bits::All(has_fill)) };
                 let values = Column::of(&patches.values, target, segment, room)?;
                 let places = Arc::new(Column::places(patches, segment, room)?);
                 if !has_fill || !values.valid.is_all() {
@@ -219,14 +281,47 @@ impl Column {
                 simple(Numbers::Runs { ends, offset: *offset, values: values.all(segment, room) }, valid)
             }
             Encoding::Dictionary { codes, values } => {
+                Entries::are_worth_it(values.len, codes.len).then_some(())?;
                 let values = Column::of(values, target, segment, room)?;
                 Column::of_codes(codes, Arc::new(Entries::new(&values, target, segment, room)), segment, room)?
             }
             Encoding::Chunked { starts, chunks } => {
                 let pieces: Vec<Column> = chunks.iter().map(|chunk| Column::of(chunk, target, segment, room)).collect::<Option<_>>()?;
-                // Only the rare case with nulls would need more here.
-                pieces.iter().all(|piece| piece.valid.is_all()).then_some(())?;
-                simple(Numbers::Pieces { starts: starts.clone(), pieces }, Bits::All(true))
+                let valid = if pieces.iter().all(|piece| piece.valid.is_all()) { Bits::All(true) } else { Bits::Pieces { starts: starts.clone(), pieces: pieces.iter().map(|piece| piece.valid.clone()).collect() } };
+                simple(Numbers::Pieces { starts: starts.clone(), pieces }, valid)
+            }
+            Encoding::Moments { in_a_second, parts } => {
+                let (_, times) = target.change()?;
+                let second = *in_a_second as i64 * times;
+                // The other two only have a day together. If a writer has more in them, that's cut off.
+                let days = Column::of(&parts[0], Target::Times(86_400 * second), segment, room)?;
+                let [seconds, rest] = [1, 2].map(|part| Column::of(&parts[part], Target::Whole, segment, room));
+                let valid = days.valid.clone();
+                simple(Numbers::Moments { parts: Box::new([days, seconds?, rest?]), units: [second, times] }, valid)
+            }
+            Encoding::Halves { first, codes, rest, rest_bits, patches } => {
+                let codes = Column::of(codes, Target::Places, segment, room)?;
+                let rest = Column::of(rest, Target::Places, segment, room)?;
+                let shifted = |first: i64| first << rest_bits;
+                let others = match patches {
+                    Some(patches) => {
+                        let values = Column::of(&patches.values, Target::Places, segment, room)?.all(segment, room);
+                        Others { places: Arc::new(Column::places(patches, segment, room)?), values: values.into_iter().map(shifted).collect() }
+                    }
+                    None => Others { places: Arc::default(), values: vec![] },
+                };
+                let valid = codes.valid.clone();
+                let first = first.iter().map(|first| shifted(*first as i64)).chain(std::iter::repeat(0)).take(first.len().next_power_of_two()).collect();
+                simple(Numbers::Halves { codes: Box::new(codes), first, others, rest: Box::new(rest) }, valid)
+            }
+            Encoding::BlockRuns { starts, offset, indices, values } => {
+                let values = Column::of(values, target, segment, room)?;
+                values.valid.is_all().then_some(())?;
+                let codes = Column::of(indices, Target::Places, segment, room)?;
+                let valid = if codes.valid.is_all() { Bits::All(true) } else { Bits::After { of: Box::new(codes.valid.clone()), skipped: *offset } };
+                let count = values.len;
+                let starts = starts.iter().map(|start| start - starts[0]).chain([count]).map(|start| start.min(count)).collect();
+                simple(Numbers::BlockCodes { codes: Box::new(codes), starts, offset: *offset, values: values.all(segment, room) }, valid)
             }
             _ => Building::of(array, segment, room)?.finish(target, array.len)?,
         })
@@ -237,7 +332,7 @@ impl Column {
         let (len, count) = (codes.len, entries.values.len());
         let building = Building::of(codes, segment, room);
         // Codes that aren't the same everywhere, and that nothing but a number was added to.
-        let fast = building.filter(|building| building.steps.is_empty() && building.same.is_none()).and_then(|building| {
+        let fast = building.filter(|building| building.steps.is_empty() && building.same.is_none() && building.from.is_none()).and_then(|mut building| {
             let first = usize::try_from(building.pending).ok()?;
             // How many entries there have to be at least, so that no code needs a check.
             let needed = match building.source {
@@ -282,7 +377,17 @@ impl Column {
                 if entries.valid.is_some() {
                     valid = valid.and(of_entries(codes_of()?));
                 }
-                Column { len, bits: entries.bits, numbers: Numbers::Codes { codes: Box::new(codes), values: entries }, others: vec![], times: 1, limits: None, valid }
+                // Every run has a single value.
+                let of_runs = if let Column { numbers: Numbers::Runs { values, .. }, others, .. } = &codes && others.is_empty() { values.iter().map(|code| entries.values.get(*code as usize).copied()).collect() } else { None };
+                let numbers = match (of_runs, codes) {
+                    (Some(values), Column { numbers: Numbers::Runs { ends, offset, .. }, .. }) => Numbers::Runs { ends, offset, values },
+                    (_, codes) => {
+                        let chain = Chain { source: Source::Plain { word: 64 }, steps: vec![Step::LookUp { to: entries.bits }] };
+                        let kernel = Kernel::new(chain, vec![0], Some(Dictionary { table: entries.table.clone(), first: 0 }));
+                        Numbers::Codes { codes: Box::new(codes), values: entries.clone(), kernel }
+                    }
+                };
+                Column { len, bits: entries.bits, numbers, others: vec![], times: 1, limits: None, valid }
             }
         })
     }
@@ -310,6 +415,11 @@ impl Column {
 }
 
 impl Entries {
+    /// Whether to decode all entries of a dictionary at once. If there are far more than rows, most of them aren't needed, and there may not even be enough memory.
+    pub fn are_worth_it(entries: usize, rows: usize) -> bool {
+        entries / 4 <= rows.max(BATCH)
+    }
+
     pub fn new(values: &Column, target: Target, segment: &[u8], room: &Room) -> Self {
         let bits = target.bits();
         let valid = (!values.valid.is_all()).then(|| Arc::new(values.all_valid(segment, room)));
@@ -354,11 +464,16 @@ impl Entries {
     }
 }
 
+/// The most steps of a chain. Kernels stay in memory, so nobody should be able to make a file that needs any number of different ones. No writer needs more than these.
+const MOST_STEPS: usize = 6;
+
 /// A chain that isn't finished yet.
 struct Building {
     source: Source,
     place: Range<usize>,
     offset: usize,
+    /// Where the numbers come from if they aren't in the file like that.
+    from: Option<Box<Column>>,
     steps: Vec<Step>,
     arguments: Vec<u64>,
     /// What isn't added yet, but certainly fits.
@@ -378,7 +493,7 @@ impl Building {
         let number = array.ty.number_or_none();
         let source = |source: Source, bytes: &[u8], offset: usize, range: [i128; 2], is_float: bool, valid: &Option<Box<Array>>| {
             let valid = Bits::of_valid(valid, segment, room)?;
-            Some(Building { source, place: place(bytes, segment), offset, steps: vec![], arguments: vec![], pending: 0, range, same: None, is_float, others: vec![], valid })
+            Some(Building { source, place: place(bytes, segment), offset, from: None, steps: vec![], arguments: vec![], pending: 0, range, same: None, is_float, others: vec![], valid })
         };
         Some(match &array.encoding {
             Encoding::Plain { number, bytes, valid } => {
@@ -429,6 +544,13 @@ impl Building {
                 building.change(|value| if is_short { (value as f32 * *up as f32 * *down as f32).to_bits() as i128 } else { (value as f64 * up * down).to_bits() as i128 });
                 building.with_others(patches, segment, room)?
             }
+            Encoding::Dictionary { .. } | Encoding::Runs { .. } | Encoding::Sparse { .. } | Encoding::Chunked { .. } | Encoding::BlockRuns { .. } | Encoding::Sequence { .. } if matches!(number, Some(Number::I64 | Number::U64)) => {
+                let column = Column::of(array, Target::Whole, segment, room)?;
+                let mut building = source(Source::Plain { word: 64 }, &[], 0, full(number?), false, &None)?;
+                building.valid = column.valid.clone();
+                building.from = Some(Box::new(column));
+                building
+            }
             _ => return None,
         })
     }
@@ -471,9 +593,12 @@ impl Building {
         }
     }
 
-    fn numbers(&self, steps: Vec<Step>, arguments: Vec<u64>, dictionary: Option<Dictionary>) -> Numbers {
+    fn numbers(&mut self, steps: Vec<Step>, arguments: Vec<u64>, dictionary: Option<Dictionary>) -> Numbers {
         let kernel = Kernel::new(Chain { source: self.source, steps: steps.clone() }, arguments.clone(), dictionary.clone());
         let place = self.place.clone();
+        if let Some(of) = self.from.take() {
+            return Numbers::Through { kernel, of };
+        }
         match self.source {
             Source::Packed { word, width } => Numbers::Packed { kernel, few: Few { word, width, steps, arguments, dictionary, kernel: OnceLock::new() }, place, offset: self.offset },
             Source::Plain { .. } => Numbers::Plain { kernel, place },
@@ -487,7 +612,8 @@ impl Building {
         let others = others.into_iter().map(|(places, values)| Others { places, values: values.into_iter().map(|value| target.of(value)).collect() }).collect();
         let valid = std::mem::replace(&mut self.valid, Bits::All(true));
         if let Some(value) = self.same {
-            return Some(Column { len, bits, numbers: Numbers::Same(target.of(value)), others, times: 1, limits: None, valid });
+            let (value, limits) = target.of_most(value);
+            return Some(Column { len, bits, numbers: Numbers::Same(value), others, times: 1, limits, valid });
         }
         let [low, high] = self.range;
         self.pending += added;
@@ -496,10 +622,10 @@ impl Building {
         }
         self.add_pending();
         let ([low, high], [least, most]) = (self.range, target.limits());
-        // What's too large after multiplying becomes the largest number, and then it's outside.
-        let [least, most] = if times == 1 { [least, most] } else { [least.max(i64::MIN + 1), most.min(i64::MAX - 1)] };
+        let [least, most] = if times == 1 { [least, most] } else { target.limits_of_product() };
         let is_inside = low * times as i128 >= least as i128 && high * times as i128 <= most as i128;
-        let limits = (!self.is_float && !is_inside).then_some([least, most]);
+        let limits = (!self.is_float && !is_inside && !matches!(target, Target::Whole)).then_some([least, most]);
+        (self.steps.len() <= MOST_STEPS).then_some(())?;
         let numbers = self.numbers(self.steps.clone(), self.arguments.clone(), None);
         Some(Column { len, bits, numbers, others, times, limits, valid })
     }
@@ -546,6 +672,11 @@ impl Column {
                 let size = kernel.word() / 8;
                 kernel.convert(&segment[place.clone()][rows.start * size..rows.end * size], &mut space.numbers_mut()[at..]);
             }
+            Numbers::Through { kernel, of } => {
+                let parts = space.parts(segment, [&**of], rows.clone());
+                kernel.convert_numbers(&parts[0].numbers()[..rows.len()], &mut space.numbers_mut()[at..]);
+                space.parts = parts;
+            }
             Numbers::Runs { ends, offset, values } => {
                 let run = ends.partition_point(|end| *end as usize <= rows.start + offset);
                 repeat_runs(&ends[run..], &values[run..], rows.start + offset..rows.end + offset, &mut space.numbers_mut()[at..]);
@@ -555,19 +686,49 @@ impl Column {
                 bits.write(segment, rows.clone(), &mut words, 0);
                 space.numbers_mut()[at..at + rows.len()].iter_mut().enumerate().for_each(|(i, number)| *number = T::from_i64((words[i / 64] >> (i % 64) & 1) as i64));
             }
-            Numbers::Codes { codes, values } => {
-                let codes: Vec<i64> = codes.some(segment, rows.clone());
-                let mut words = [0; BATCH / 64 + 1];
-                // There can be any code in place of nulls.
-                self.valid.write(segment, rows.clone(), &mut words, 0);
-                let value = |(i, code): (usize, i64)| match values.values.get(code as usize) {
-                    Some(value) => *value,
-                    None => {
-                        require(words[i / 64] >> (i % 64) & 1 == 0, "a code in it isn't in its dictionary");
-                        0
+            Numbers::Codes { codes, values, kernel } => {
+                let mut parts = space.parts(segment, [&**codes], rows.clone());
+                let codes = &mut parts[0].numbers_mut()[..rows.len()];
+                let known = values.values.len() as i64;
+                if codes.iter().fold(false, |any, code| any | (*code >= known)) {
+                    // There can be any code in place of nulls. Tables always have an entry for 0, also if the dictionary is empty.
+                    for (i, code) in codes.iter_mut().enumerate().filter(|(_, code)| **code >= known) {
+                        require(!self.is_valid(segment, rows.start + i), "a code in it isn't in its dictionary");
+                        *code = 0;
                     }
+                }
+                kernel.convert_numbers(codes, &mut space.numbers_mut()[at..]);
+                space.parts = parts;
+            }
+            Numbers::BlockCodes { codes, starts, offset, values } => {
+                let parts = space.parts(segment, [&**codes], rows.start + offset..rows.end + offset);
+                let codes = &parts[0].numbers()[..rows.len()];
+                let value = |(i, code): (usize, &i64)| {
+                    let block = (rows.start + i + offset) / BLOCK;
+                    let values = &values[starts[block]..starts[block + 1]];
+                    values.get(*code as usize).copied().unwrap_or_else(|| {
+                        require(!self.is_valid(segment, rows.start + i), "a code in it isn't in its dictionary");
+                        0
+                    })
                 };
-                space.numbers_mut()[at..].iter_mut().zip(codes.into_iter().enumerate()).for_each(|(number, code)| *number = T::from_i64(value(code)));
+                space.numbers_mut()[at..].iter_mut().zip(codes.iter().enumerate()).for_each(|(number, code)| *number = T::from_i64(value(code)));
+                space.parts = parts;
+            }
+            Numbers::Moments { parts: of, units } => {
+                let [days, seconds, rest] = &**of;
+                let parts = space.parts(segment, [days, seconds, rest], rows.clone());
+                let out = T::as_i64(&mut space.numbers_mut()[at..]).expect("a moment has 64 bits");
+                put_moments_together([0, 1, 2].map(|part| parts[part].numbers()), *units, rows.len(), out);
+                space.parts = parts;
+            }
+            Numbers::Halves { codes, first, others, rest } => {
+                let mut parts = space.parts(segment, [&**codes, rest], rows.clone());
+                let [codes, rest] = &mut parts[..2] else { unreachable!("there are two") };
+                let codes = &mut codes.numbers_mut()[..rows.len()];
+                codes.iter_mut().for_each(|code| *code = first[*code as usize & (first.len() - 1)]);
+                others.write(codes, rows.start);
+                space.numbers_mut()[at..].iter_mut().zip(codes.iter().zip(rest.numbers())).for_each(|(number, (first, rest))| *number = T::from_i64(first | rest));
+                space.parts = parts;
             }
             Numbers::Pieces { starts, pieces } => {
                 let mut number = starts.partition_point(|start| *start <= rows.start) - 1;
@@ -581,17 +742,14 @@ impl Column {
         }
         let out = &mut space.numbers_mut()[at..at + rows.len()];
         self.multiply(out);
-        for Others { places, values } in &self.others {
-            let start = places.partition_point(|place| *place < rows.start as i64);
-            for (place, value) in places[start..].iter().zip(&values[start..]).take_while(|(place, _)| **place < rows.end as i64) {
-                out[*place as usize - rows.start] = T::from_i64(*value);
-            }
-        }
-        self.check(out, |i| {
-            let mut word = [0; 2];
-            self.valid.write(segment, rows.start + i..rows.start + i + 1, &mut word, 0);
-            word[0] & 1 == 1
-        });
+        self.others.iter().for_each(|others| others.write(out, rows.start));
+        self.check(out, |i| self.is_valid(segment, rows.start + i));
+    }
+
+    fn is_valid(&self, segment: &[u8], row: usize) -> bool {
+        let mut words = [0; 2];
+        self.valid.write(segment, row..row + 1, &mut words, 0);
+        words[0] & 1 == 1
     }
 
     /// Writes the numbers of a few rows that are in order, counted from this one, but only if that's faster than going through all of them. Returns whether it did that.
@@ -618,16 +776,18 @@ impl Column {
                 }
             }
         }
-        self.check(out, |i| {
-            let mut word = [0; 2];
-            self.valid.write(segment, start + rows[i] as usize..start + rows[i] as usize + 1, &mut word, 0);
-            word[0] & 1 == 1
-        });
+        self.check(out, |i| self.is_valid(segment, start + rows[i] as usize));
         true
     }
 
     fn multiply<T: Stored>(&self, out: &mut [T]) {
-        if self.times != 1 {
+        if self.times == 1 {
+            return;
+        }
+        let most = (i64::MAX / self.times) as u64;
+        if out.iter().fold(true, |all, number| all & (number.to_i64().unsigned_abs() <= most)) {
+            out.iter_mut().for_each(|number| *number = T::from_i64(number.to_i64().wrapping_mul(self.times)));
+        } else {
             out.iter_mut().for_each(|number| *number = T::from_i64(number.to_i64().saturating_mul(self.times)));
         }
     }
@@ -638,7 +798,7 @@ impl Column {
         let is_outside = |number: &T| !(least..=most).contains(&number.to_i64());
         if out.iter().fold(false, |any, number| any | is_outside(number)) {
             for (i, number) in out.iter_mut().enumerate().filter(|(_, number)| is_outside(number)) {
-                require(!is_valid(i), "a value in it is outside of what its type allows");
+                require(!is_valid(i), OUTSIDE);
                 *number = T::default();
             }
         }

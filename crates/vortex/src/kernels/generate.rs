@@ -53,7 +53,7 @@ pub fn generate(chain: Chain) -> Function {
     builder.finish()
 }
 
-fn repeat(f: &mut Builder, times: Var<X>, body: impl FnOnce(&mut Builder)) {
+pub fn repeat(f: &mut Builder, times: Var<X>, body: impl FnOnce(&mut Builder)) {
     let start = f.place_here();
     body(f);
     let left = f.sub_x_imm(times, 1);

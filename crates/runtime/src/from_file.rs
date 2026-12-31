@@ -11,15 +11,36 @@ use crate::{
     sink::Sink,
     wanted::InFiles,
 };
-use compiler::ColumnBatch;
+use compiler::{ColumnBatch, grouped};
 use extension::{ListValues, PassOn, ReadBatch, Values};
 use std::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-/// If a query has started with only some of the files: how many rows were read so far, and for how many it was planned.
-pub type RowLimit<'a> = (&'a AtomicUsize, usize);
+/// How many rows a table may have. Generated code relies on it, for example when a sum only gets 64 bits. But a table can be wrong about itself, or not know how many there are, and then
+/// [`Facts::unknown`](compiler::Facts::unknown) still says that there's a limit.
+#[derive(Clone, Copy)]
+pub struct RowLimit<'a> {
+    pub most: usize,
+    /// How many all threads have passed on so far.
+    pub rows: &'a AtomicUsize,
+    /// Whether the table has pieces that say how many rows they have. Then nothing can be wrong unless the reader is, so it's enough to look after each part. Otherwise, each batch is counted before
+    /// anybody gets it.
+    pub is_known: bool,
+    /// The table for errors. `None` if these are only some of its files: then the statement starts again with all of them.
+    pub name: Option<&'a str>,
+}
+
+impl RowLimit<'_> {
+    fn count(&self, rows: usize) -> Result<()> {
+        if self.rows.fetch_add(rows, Relaxed) + rows <= self.most {
+            return Ok(());
+        }
+        let Some(name) = self.name else { return Err(Error::NeedsAllFiles) };
+        Err(Error::File(format!("{name}: the table has more rows than the {} that it can have, going by what's known about it", grouped(self.most))))
+    }
+}
 
 /// What a reader passes its batches on to.
 pub struct FromFile<'a, 's> {
@@ -29,8 +50,9 @@ pub struct FromFile<'a, 's> {
     in_files: &'a InFiles,
     columns: Vec<StoredColumn<'a>>,
     memory: &'a ReadMemory<'a>,
-    /// See [`RowLimit`].
-    limit: Option<RowLimit<'a>>,
+    limit: RowLimit<'a>,
+    /// How many rows of the part were passed on, if they aren't counted yet.
+    passed: usize,
     sink: &'s mut dyn Sink,
 }
 
@@ -59,11 +81,16 @@ fn made<'o, 'a>(outputs: &'o mut Option<Outputs<'a>>, buffers: &mut Option<&'a m
 
 impl<'a, 's> FromFile<'a, 's> {
     /// For a single file, given which of its rows are chosen, unless that's all of them.
-    pub fn new((kernels, in_files): (&'a TextKernels<'a>, &'a InFiles), (columns, file): (&'a FileColumns, usize), chosen: Option<OfMorsel<'a>>, buffers: &'a mut Vec<OutputsBuffers>, (memory, limit): (&'a ReadMemory<'a>, Option<RowLimit<'a>>), sink: &'s mut dyn Sink) -> Self {
+    pub fn new((kernels, in_files): (&'a TextKernels<'a>, &'a InFiles), (columns, file): (&'a FileColumns, usize), chosen: Option<OfMorsel<'a>>, buffers: &'a mut Vec<OutputsBuffers>, (memory, limit): (&'a ReadMemory<'a>, RowLimit<'a>), sink: &'s mut dyn Sink) -> Self {
         let count = in_files.outputs.len();
         buffers.resize_with(count.max(buffers.len()), Default::default);
         let stored = buffers.iter_mut().take(count).map(|buffers| StoredColumn { outputs: None, buffers: Some(buffers), loaded: None }).collect();
-        FromFile { of_file: OfFile::new(kernels, columns, file), chosen, kernels, in_files, columns: stored, memory, limit, sink }
+        FromFile { of_file: OfFile::new(kernels, columns, file), chosen, kernels, in_files, columns: stored, memory, limit, passed: 0, sink }
+    }
+
+    /// Has to be called after the part.
+    pub fn finish(self) -> Result<()> {
+        self.limit.count(self.passed)
     }
 }
 
@@ -91,18 +118,20 @@ impl PassOn for FromFile<'_, '_> {
 
     /// The first rows that are chosen are those of the morsel.
     unsafe fn batch(&mut self, columns: &mut dyn ReadBatch, rows: Range<usize>) -> extension::Result<()> {
-        let FromFile { of_file, chosen, kernels, in_files, columns: stored, memory, limit, sink } = self;
-        if let Some((all, most)) = limit
-            && all.fetch_add(rows.len(), Relaxed) + rows.len() > *most
-        {
-            return Err(Error::NeedsAllFiles.into());
-        }
+        let FromFile { of_file, chosen, kernels, in_files, columns: stored, memory, limit, passed, sink } = self;
+        let count = rows.len();
+        if limit.is_known { *passed += count } else { limit.count(count)? }
         stored.iter_mut().for_each(|column| column.loaded = None);
-        let mut batch = FileBatch { columns, of_file, kernels, in_files, stored, memory, rows: rows.len() };
-        match chosen {
-            Some(chosen) => unsafe { chosen.batch(rows, &mut batch, *sink)? },
-            None => unsafe { sink.batch(&mut batch, rows.len())? },
+        let mut batch = FileBatch { columns, of_file, kernels, in_files, stored, memory, rows: count };
+        let done = match chosen {
+            Some(chosen) => unsafe { chosen.batch(rows, &mut batch, *sink) },
+            None => unsafe { sink.batch(&mut batch, count) },
+        };
+        if done.is_err() && !limit.is_known {
+            // A reader can pass the same rows on again, one after the other.
+            limit.rows.fetch_sub(count, Relaxed);
         }
+        done?;
         Ok(())
     }
 }

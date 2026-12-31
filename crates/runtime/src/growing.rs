@@ -21,6 +21,7 @@ use crate::{
     converted::{ADVICE, Casts},
     file_columns::Folders,
     file_table::FileTable,
+    from_file::RowLimit,
     find::{File, Files, Wanted},
     limit::{QueryMemory, ReadMemory},
     opening::Opening,
@@ -297,6 +298,9 @@ struct Running<'a> {
     _memory: Vec<OwnedSemaphorePermit>,
     /// How many parts aren't done yet.
     left: AtomicUsize,
+    /// If it has pieces: how many rows these have, and how many were read.
+    known_rows: Option<usize>,
+    rows: AtomicUsize,
 }
 
 /// A part of the chunk with this number.
@@ -353,8 +357,11 @@ impl Engine {
                 give(OfChunk(number, part));
             };
             let helping = Giving { helpers, give: &give };
-            // For the others, that's known before anything is read.
-            let limit = chunk.table.known().is_none().then_some((rows, MOST_ROWS));
+            let limit = match chunk.known_rows {
+                // All of them have been counted together already.
+                Some(most) => RowLimit { most, rows: &chunk.rows, is_known: true, name: Some(chunk.table.first()) },
+                None => RowLimit { most: MOST_ROWS, rows, is_known: false, name: None },
+            };
             chunk.table.run((&*chunk.reader, part), (kernels, in_files, casts), None, (buffers, memory, limit), sink, &helping)?;
             // Then its files don't take memory anymore.
             if chunk.left.fetch_sub(1, Relaxed) == 1 {
@@ -406,14 +413,15 @@ impl Engine {
                     let prepared = Taken::kept(table.held() - held_before, memory);
                     files += table.files().len();
                     let Reading { parts, reader, count: left, numbers, .. } = table.start(scan, with(morsels));
-                    if table.known().is_some_and(|known| rows.fetch_add(known.table.pieces().iter().map(|piece| piece.rows).sum(), Relaxed) > MOST_ROWS) {
+                    let known_rows = table.known().map(|known| known.table.pieces().iter().map(|piece| piece.rows).sum());
+                    if known_rows.is_some_and(|known| rows.fetch_add(known, Relaxed) > MOST_ROWS) {
                         return Err(Error::NeedsAllFiles);
                     }
                     morsels += numbers;
                     let mut to_read = parts.map(move |(part, fetch)| ((number, part), fetch));
                     if left > 0 {
                         let feeders = reader.feeders();
-                        let chunk = Arc::new(Running { reader, table, _prepared: prepared, _memory: held, left: AtomicUsize::new(left) });
+                        let chunk = Arc::new(Running { reader, table, _prepared: prepared, _memory: held, left: AtomicUsize::new(left), known_rows, rows: AtomicUsize::new(0) });
                         chunks.lock().unwrap().insert(number, chunk.clone());
                         if feeders > 0 {
                             // These threads are busy enough with one chunk.

@@ -3,7 +3,7 @@
 use super::tiny::Tiny;
 use crate::{Cancel, Engine, Options};
 use extension::{
-    BoxFuture, FileFormat, GivenOption, Hints, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Piece, Pieces, Preparing, ReadWith, Reader, Reading, Result, Schema, Statistics, Storage, Table, Taken, Thread, Type, WrongOption,
+    BoxFuture, Facts, FileFormat, GivenOption, Hints, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Piece, Pieces, Preparing, ReadWith, Reader, Reading, Result, Schema, Statistics, Storage, Table, Taken, Thread, Type, WrongOption,
 };
 use futures_util::{FutureExt, StreamExt};
 use std::{
@@ -369,5 +369,101 @@ fn memory_of_what_was_prepared() {
     let (rows, tables) = several(20 << 20);
     assert_eq!(rows, 190);
     assert!(tables * 20 > 64, "{tables} tables would have fit into the limit");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// Says something wrong about how many rows the tables of another format have.
+struct Wrong<F>(F, isize);
+
+/// Also about the pieces, if it has any.
+struct WrongTable(Arc<dyn Table>, Vec<Piece>, isize);
+
+impl<F: FileFormat> FileFormat for Wrong<F> {
+    fn names(&self) -> &'static Names {
+        self.0.names()
+    }
+
+    fn recognizes(&self, start: &[u8]) -> bool {
+        self.0.recognizes(start)
+    }
+
+    fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
+        self.0.check(options)
+    }
+
+    fn opener(&self, table: &NewTable) -> Arc<dyn Opener> {
+        Arc::new(Wrong(self.0.opener(table), self.1))
+    }
+}
+
+impl Opener for Wrong<Arc<dyn Opener>> {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>> {
+        self.0.clone().open(file)
+    }
+
+    fn knows_columns(&self) -> bool {
+        self.0.knows_columns()
+    }
+
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, _: Option<Arc<dyn Table>>) -> BoxFuture<Result<Arc<dyn Table>>> {
+        Box::pin(async move {
+            let table = self.0.clone().table(files, None).await?;
+            let mut pieces = table.pieces().map_or(vec![], |known| known.pieces().to_vec());
+            pieces.iter_mut().for_each(|piece| piece.rows = piece.rows.saturating_add_signed(self.1));
+            Ok(Arc::new(WrongTable(table, pieces, self.1)) as _)
+        })
+    }
+}
+
+impl Table for WrongTable {
+    fn schema(&self) -> Schema {
+        let schema = self.0.schema();
+        Schema { facts: Facts { most_rows: 5_usize.saturating_add_signed(self.2), ..schema.facts }, ..schema }
+    }
+
+    fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        self.0.clone().read(needed, with)
+    }
+
+    fn pieces(&self) -> Option<&dyn Pieces> {
+        if self.1.is_empty() { None } else { Some(self) }
+    }
+}
+
+impl Pieces for WrongTable {
+    fn pieces(&self) -> &[Piece] {
+        &self.1
+    }
+
+    fn statistics(&self, _: usize, _: usize) -> Statistics<'_> {
+        Statistics::default()
+    }
+
+    fn type_of(&self, _: usize) -> Type {
+        Type::Int64
+    }
+}
+
+/// Generated code relies on how many rows there are at most, so it's an error if a table has more of them than it says.
+#[test]
+fn more_rows_than_a_table_says() {
+    let folder = folder("rows");
+    let path = folder.join("five.tiny").display().to_string();
+    let rows = (0..5_i64).flat_map(|i| [i, 10 * i]).flat_map(i64::to_le_bytes);
+    fs::write(&path, b"a b\n".iter().copied().chain(rows).collect::<Vec<_>>()).unwrap();
+    for (sql, expected) in [("SELECT sum(a) FROM t", "10"), ("SELECT count(b) FROM t WHERE a > 0", "4"), ("SELECT max(x.a + y.b) FROM t AS x JOIN t AS y ON x.a = y.a", "44")] {
+        let sql = sql.replace("FROM t", &format!("FROM '{path}'")).replace("JOIN t", &format!("JOIN '{path}'"));
+        for difference in [1, 0, -1, -5] {
+            for engine in [Engine::new(Options::default()).with_format(Wrong(Tiny, difference)), Engine::new(Options::default()).with_format(Wrong(WithPieces::default(), difference))] {
+                let result = engine.query(&sql).map(|result| result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<String>>()).collect::<Vec<_>>());
+                // If it says that there are none, nobody reads it.
+                match result {
+                    Ok(rows) if difference >= 0 => assert_eq!(rows, [[expected]], "{sql}"),
+                    Ok(_) => assert_eq!(difference, -5, "{sql}"),
+                    Err(error) => assert_eq!(error.to_string(), format!("{path}: the table has more rows than the {} that it can have, going by what's known about it", 5 + difference), "{sql}"),
+                }
+            }
+        }
+    }
     fs::remove_dir_all(folder).unwrap();
 }

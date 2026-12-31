@@ -30,7 +30,7 @@ mod split;
 use crate::{
     START_MEMORY,
     Column, Error, Estimate, Facts, Result, Schema, Zone,
-    broken::{broken, catch},
+    broken::catch,
     decompress::{self, Decompressor},
 };
 use extension::{
@@ -55,7 +55,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     ops::Range,
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 use tokio::runtime::Handle;
@@ -595,7 +595,7 @@ fn facts_of(files: &[LineFile], columns: Vec<Column>, density: Density, ratio: O
     let most_rows = files.iter().fold(0usize, |rows, file| rows.saturating_add(most_bytes(file, ratio.is_some()).saturating_add(1) / shortest));
     let size = files.iter().map(|file| file.size as usize).sum::<usize>() as f64 * ratio.unwrap_or(1.0);
     let estimated_rows = Estimate(density.rows(size as usize).min(most_rows));
-    // Hardly any file comes close to that. With so many rows, some plans wouldn't be possible, so there's another limit, see [`Scan::count_rows`].
+    // Hardly any file comes close to that. With so many rows, some plans wouldn't be possible, so there's another limit. The engine counts whether it's enough.
     let most_rows = if ratio.is_some() { most_rows.min(estimated_rows.0.saturating_mul(1000).max(u32::MAX as usize)) } else { most_rows };
     Facts { most_rows, estimated_rows, columns }
 }
@@ -796,8 +796,6 @@ pub struct Scan<'a> {
     pieces: Pieces,
     plan: batch::ScanPlan,
     files: Vec<FileScan<'a>>,
-    /// See [`Self::count_rows`].
-    rows: AtomicUsize,
     /// Large compressed files, which get threads of their own, and how far these are.
     streamed: Vec<usize>,
     streams_done: StreamsDone,
@@ -850,7 +848,7 @@ impl<'a> Scan<'a> {
         let first = first_morsels(&table.files, needed, pieces, first).into_iter();
         let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), memory), first, starts: Mutex::default(), finders: OnceLock::new() };
         let files = table.files.iter().zip(first).map(file).collect();
-        Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, rows: AtomicUsize::new(0), streamed: vec![], streams_done: StreamsDone::default(), ahead: 0, memory, progress, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
+        Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, streamed: vec![], streams_done: StreamsDone::default(), ahead: 0, memory, progress, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
@@ -1084,7 +1082,6 @@ impl<'a> Scan<'a> {
                 if rows == 0 {
                     continue;
                 }
-                self.count_rows(rows);
                 match unsafe { to.batch(&mut batch, 0..rows) } {
                     Err(extension::Error::Detailed(_)) if rows > 1 && to.ends_at_errors() => batch.repeat_carefully(),
                     result => result?,
@@ -1100,13 +1097,6 @@ impl<'a> Scan<'a> {
                 Ok(false)
             }
             result => result.map(|()| true),
-        }
-    }
-
-    /// If the files are compressed, nobody knows how many rows they have at most. But everything else relies on that, so it's an error if there are far more than expected.
-    fn count_rows(&self, rows: usize) {
-        if self.table.ratio.is_some() && self.rows.fetch_add(rows, Relaxed) + rows > self.table.facts.most_rows {
-            broken("the compressed files have over a thousand times as many rows as their start suggests");
         }
     }
 

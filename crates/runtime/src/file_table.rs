@@ -18,7 +18,7 @@ use compiler::{Facts, Scan, Schema, Type};
 use extension::{Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
 use std::{
     collections::{BTreeSet, HashSet},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::AtomicUsize},
 };
 
 /// One or more files with the same columns.
@@ -109,6 +109,11 @@ impl FileTable {
 
     pub fn facts(&self) -> Facts {
         self.known_schema().facts.clone()
+    }
+
+    /// The name of the file that says what the columns are.
+    pub fn first(&self) -> &str {
+        &self.first
     }
 
     /// How many columns the files have themselves. The others come after them.
@@ -239,6 +244,11 @@ impl FileTable {
         Ok(self.contents.clone().sample().await?.map(|(contents, files)| self.with_contents(contents, files)))
     }
 
+    /// See [`RowLimit`].
+    pub(crate) fn row_limit<'a>(&'a self, rows: &'a AtomicUsize) -> RowLimit<'a> {
+        RowLimit { most: self.known_schema().facts.most_rows, rows, is_known: self.known().is_some(), name: Some(&self.first) }
+    }
+
     /// Lets a reader go through a part for a sink that wants the columns of the table. The reader is only asked for those that are in the file, with the types that they have there. `chosen` are
     /// the rows that are needed, if that's known.
     pub(crate) fn run(
@@ -246,7 +256,7 @@ impl FileTable {
         (reader, part): (&dyn Reader, Part),
         (kernels, in_files, casts): (&TextKernels, &InFiles, &Casts),
         chosen: Option<&ChosenRows>,
-        (ColumnBuffers { own, outputs }, memory, limit): (&mut ColumnBuffers, &ReadMemory, Option<RowLimit>),
+        (ColumnBuffers { own, outputs }, memory, limit): (&mut ColumnBuffers, &ReadMemory, RowLimit),
         sink: &mut dyn Sink,
         helping: &dyn Helping,
     ) -> Result<()> {
@@ -254,7 +264,9 @@ impl FileTable {
         let run = |kernels: &TextKernels, in_files: &InFiles, sink: &mut dyn Sink| {
             let chosen = chosen.map(|chosen| chosen.of_morsels(of_table, kernels.columns));
             let thread = Thread { columns: &in_files.wanted.columns, own, memory, helping };
-            Ok(reader.run(part, thread, &mut FromFile::new((kernels, in_files), (&self.columns, file), chosen, outputs, (memory, limit), sink))?)
+            let mut to = FromFile::new((kernels, in_files), (&self.columns, file), chosen, outputs, (memory, limit), sink);
+            reader.run(part, thread, &mut to)?;
+            to.finish()
         };
         let Some(cast) = casts.of_file(self, file) else { return run(kernels, in_files, sink) };
         let explain = |column: usize, error: Error| cast.explained(casts.scan, self, file, column, error);

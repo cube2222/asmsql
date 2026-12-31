@@ -795,6 +795,7 @@ impl Engine {
         let (mut reader, mut threads) = (None, self.options.threads);
         // If there are only few parts, others can help with them later.
         let (mut most, given) = (0, AtomicUsize::new(0));
+        let rows = AtomicUsize::new(0);
         // The reader can have threads of its own that make more parts.
         let mut for_feeders = None;
         match table {
@@ -848,7 +849,7 @@ impl Engine {
                     give(Morsel::OfFile(part));
                 };
                 let (reader, _) = reader.as_ref().expect("it was made for the scan");
-                files.run((&**reader, part), (kernels, of_files(), casts), chosen, (buffers, memory, None), sink, &Giving { helpers, give: &give })
+                files.run((&**reader, part), (kernels, of_files(), casts), chosen, (buffers, memory, files.row_limit(&rows)), sink, &Giving { helpers, give: &give })
             }
             _ => unreachable!("morsels belong to their table"),
         };

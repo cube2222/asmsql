@@ -62,3 +62,7 @@ SELECT UserID, EventTime, WatchID, URL, Title, Referer, SearchPhrase, MobilePhon
 SELECT CounterID, first(URL ORDER BY length(URL) DESC, WatchID), arg_min(SearchPhrase, WatchID) FILTER (WHERE SearchPhrase <> ''), count(*) FROM hits GROUP BY CounterID
 ;
 SELECT DISTINCT ON (RegionID, OS) RegionID, OS, UserID, Title FROM hits WHERE Title <> '' ORDER BY RegionID, OS, length(Title) DESC, WatchID
+;
+SELECT UserID, URL, Title, lower(SearchPhrase) AS phrase FROM (SELECT * FROM hits QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC, WatchID) = 1) AS latest WHERE length(URL) > 100 AND SearchPhrase <> ''
+;
+SELECT split_part(URL, '/', 3) AS domain, count(*), max(length(URL)), min(URL) FROM (SELECT DISTINCT ON (UserID) * FROM hits ORDER BY UserID, EventTime, WatchID) AS first WHERE lower(URL) LIKE '%.ru/%' AND Title <> '' GROUP BY domain HAVING count(*) > 20

@@ -149,7 +149,7 @@ struct ChosenBatch<'a> {
 
 impl Columns for ChosenBatch<'_> {
     fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        // No other column needs any of the other rows.
+        // No other column needs any of the other rows. But some of these can be ruled out later, or something has already asked for fewer.
         if let Some(some) = self.columns.some(column, self.rows, true)? {
             return Ok(some);
         }

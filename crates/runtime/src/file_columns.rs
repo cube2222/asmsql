@@ -446,7 +446,7 @@ impl<'a> OfFile<'a> {
                     self.texts.push([&text[..], &[0; TEXT_SLACK]].concat());
                     let text = Bytes::new(&self.texts[self.texts.len() - 1][..text.len()]);
                     let texts = [text; 1 + TEXT_SLACK / size_of::<Bytes>()];
-                    let value = self.kernels.calculate(&mut self.results, column, texts.as_ptr(), 1)?;
+                    let value = self.kernels.calculate(&mut self.results, column, texts.as_ptr(), 1, None)?;
                     unsafe { from_raw_parts(value, width) }.repeat(ROWS)
                 }
             };

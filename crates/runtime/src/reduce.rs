@@ -334,7 +334,7 @@ impl Columns for Step<'_, '_> {
             Some(values) => *values,
             None => self.others.column(number - self.known.len(), &self.of.others, self.rows, self.of.width, self.left),
         };
-        Ok(ColumnBatch { values: self.functions.calculate(self.results, column, values.values.cast(), self.left.len())?, ..values })
+        Ok(ColumnBatch { values: self.functions.calculate(self.results, column, values.values.cast(), self.left.len(), None)?, ..values })
     }
 
     fn some(&mut self, _: usize, _: &[u32], _: bool) -> Result<Option<ColumnBatch>> {

@@ -127,10 +127,10 @@ Within a join, small tables that don't need each other are [stored at the same t
 
 ## What we suggest
 
-In the order of how much it would help, compared with the work:
+In the order of how much it would help, compared with the work. The first two are done since 2026-12-31, and all numbers above are from before that:
 
-1. **Give pages back in all threads,** and let go of the files in the background. 4 to 12% of the time on the clock, also with more data, and most for joins of large tables. If another part reads the same file again, its pages should stay.
-2. **Only parse the other name that a statement uses.** 1.6 ms for each new process, which is 6 to 10% with little data. It's a few lines.
+1. **Give pages back in all threads.** Done, which made whole benchmarks [1 to 8% faster](20261228-reading-files.md#who-unmaps-a-file), and queries that read much of large files up to 15%.
+2. **Only parse the other name that a statement uses.** Done, and it's 9% in TPC-H and 8% in TPC-DS. There were more lists like that: the first `lower` or `upper` in a process took 9 ms, to find out which characters have another case.
 3. **Independent parts at the same time.** 12% in TPC-DS. It's the largest piece of work here, because memory, errors and cancelling have to work for several parts. It would also help for statements with many small subqueries, as people write them for dashboards.
 4. **Samples with several threads, or while the first tables are stored.** 1 to 6%.
 5. **Larger tables of a join at the same time.** 1 to 6%, and up to a third. The same scheduler as for parts could do both.

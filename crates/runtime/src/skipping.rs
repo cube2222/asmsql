@@ -94,7 +94,8 @@ impl<'t> Known<'t> {
                 match *column {
                     ExtremeColumn::Rows => Some(count(piece.rows)),
                     ExtremeColumn::Present(of) | ExtremeColumn::Values(of) if of_file(of) => self.of_files.extremes(piece.file, column, piece.rows),
-                    ExtremeColumn::Present(of) => self.statistics(number, of).nulls.map(|nulls| count(piece.rows - nulls)),
+                    // If a format says that there are more nulls than rows, it knows nothing.
+                    ExtremeColumn::Present(of) => self.statistics(number, of).nulls.and_then(|nulls| piece.rows.checked_sub(nulls)).map(count),
                     ExtremeColumn::Values(of) => {
                         let known = self.statistics(number, of);
                         if known.nulls == Some(piece.rows) { Some([None; 2]) } else { extremes_of(&known) }
@@ -160,4 +161,40 @@ pub fn ends_by(key: &FirstKey, known: &Statistics, rows: usize, ty: Type) -> [St
     }
     let (least, most) = key.first_words(known.bounds(rows, ty), known.can_have_nulls()).unwrap_or((u64::MAX, u64::MAX));
     [least, most].map(|word| Start { word, text: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table with a single column of whole numbers, in one piece.
+    struct OnePiece(Piece, Statistics<'static>);
+
+    impl Pieces for OnePiece {
+        fn pieces(&self) -> &[Piece] {
+            std::slice::from_ref(&self.0)
+        }
+
+        fn statistics(&self, _: usize, _: usize) -> Statistics<'_> {
+            self.1
+        }
+
+        fn type_of(&self, _: usize) -> Type {
+            Type::Int64
+        }
+    }
+
+    /// Files can come from anybody.
+    #[test]
+    fn more_nulls_than_rows() {
+        let of_files = FileColumns::new(1, ["x"].into_iter(), &[], None, &["t".into()]);
+        for (nulls, present) in [(Some(1), Some(2)), (Some(3), Some(0)), (Some(4), None), (None, None)] {
+            let table = OnePiece(Piece { rows: 3, file: 0 }, Statistics { nulls, ..Default::default() });
+            let known = Known { table: &table, of_files: &of_files, left_out: &HashSet::new() };
+            let expected: Vec<Extremes> = present.map(|present| vec![[Some(present), Some(0)]]).into_iter().collect();
+            let left = if present.is_some() { [3, 0] } else { [0, 3] };
+            let (found, rows, _) = known.extremes(&[ExtremeColumn::Present(0)], &[]);
+            assert_eq!((found, rows), (expected, left), "{nulls:?}");
+        }
+    }
 }

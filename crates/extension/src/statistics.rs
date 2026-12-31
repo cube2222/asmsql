@@ -18,6 +18,7 @@ pub struct Statistics<'a> {
     pub max: Option<i64>,
     /// The same for a column that's stored as texts. Decimals with more than 18 digits have both, because a query can also store them like that, see [`Type::LargeDecimal`].
     pub texts: [Option<&'a [u8]>; 2],
+    /// At most as many as the piece has rows.
     pub nulls: Option<usize>,
     /// Whether the column really has the smallest and the largest value. If not, they are only limits, for example because a text was cut off.
     pub are_exact: bool,
@@ -60,10 +61,10 @@ impl Statistics<'_> {
         self.nulls != Some(rows) && condition.can_hold(self.texts[0], self.texts[1])
     }
 
-    /// Whether a condition is true for all of so many rows.
+    /// Whether a condition is certainly true for all rows. A NaN is on the other side of most conditions than the values that are known.
     #[inline]
     pub fn always_holds(&self, condition: &Condition) -> bool {
-        self.nulls == Some(0) && self.min.zip(self.max).is_some_and(|(min, max)| condition.always_holds(min, max))
+        self.nulls == Some(0) && !self.can_have_nan && self.min.zip(self.max).is_some_and(|(min, max)| condition.always_holds(min, max))
     }
 
     /// Bounds for all numbers that the column has in so many rows, also if it's NaN. `None` if there are only nulls.
@@ -139,6 +140,16 @@ mod tests {
         let is_text = |negated| TextCondition { column: 0, range: TextRange { from: Some(TextEnd::new(b"a", true)), to: None }, negated };
         assert!([false, true].iter().all(|negated| unknown.can_hold_text(3, &is_text(*negated)) && !Statistics::only_nulls(3).can_hold_text(3, &is_text(*negated))));
         assert_eq!((unknown.bounds(3, Type::Int32), unknown.can_have_nulls()), (Some((i32::MIN as i64, i32::MAX as i64)), true));
+    }
+
+    #[test]
+    fn true_for_all_rows() {
+        let below_ten = Condition { column: 0, op: Comparison::Lt, constant: 10 };
+        let known = Statistics { nulls: Some(0), ..LONG };
+        assert!(known.always_holds(&below_ten));
+        for other in [LONG, Statistics { nulls: None, ..known }, Statistics { max: None, ..known }, Statistics { can_have_nan: true, ..known }] {
+            assert!(!other.always_holds(&below_ten), "{other:?}");
+        }
     }
 
     #[test]

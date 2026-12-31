@@ -130,7 +130,8 @@ impl RemoteTable {
     fn has_index_for(&self, hints: &Hints) -> bool {
         let numbers = hints.conditions.iter().map(|condition| condition.column).chain(hints.key_conditions.iter().map(|condition| condition.column));
         let texts = hints.text_conditions.iter().map(|condition| condition.column).chain(hints.text_key_conditions.iter().map(|condition| condition.column));
-        let columns: BTreeSet<usize> = numbers.chain(texts).map(|column| self.columns[column].0).collect();
+        let nulls = hints.null_conditions.iter().map(|condition| condition.column);
+        let columns: BTreeSet<usize> = numbers.chain(texts).chain(nulls).map(|column| self.columns[column].0).collect();
         // Partitions can have indexes of their own.
         self.relation.kind == RelationKind::Partitioned || self.relation.indexes.iter().any(|index| index.columns.iter().flatten().any(|column| columns.contains(column)))
     }

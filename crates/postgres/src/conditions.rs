@@ -13,7 +13,7 @@ use crate::{
     kernels::{DAYS, Kind, MICROSECONDS},
     types::{Reading, Sent, quoted},
 };
-use extension::{ColumnType, Comparison, Condition, Hints, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, calendar, from_float_order};
+use extension::{ColumnType, Comparison, Condition, Hints, KeyCondition, NullCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, calendar, from_float_order};
 use std::sync::Arc;
 
 /// With more keys than this, the server needs more time for them than it takes to send the rows of a range. Their smallest and largest one still count.
@@ -97,6 +97,15 @@ impl Filter {
                 continue;
             }
             filter.add_range(&of, range, *negated);
+        }
+        for NullCondition { column: number, is_null } in &hints.null_conditions {
+            // That's the same for all types, also for those where nothing else is passed on.
+            let (remote, _) = column(*number);
+            match is_null {
+                true if remote.is_never_null => filter.is_never = true,
+                true => filter.conditions.push(format!("{} IS NULL", quoted(&remote.name))),
+                false => filter.add_not_null(&quoted(&remote.name), !remote.is_never_null),
+            }
         }
         filter
     }

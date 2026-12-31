@@ -123,8 +123,8 @@ impl Joins {
         let most_groups = values.fold(1, usize::saturating_mul);
         let EarlyGroups { ways, grouping, rows: of_rows, columns, width } = groups::early(&mut rows, &facts, &keys, &states, &own, columns, self.hashing.of_groups_before()).ok()?;
         // Rows without a match can be skipped in both ways.
-        let Scan { conditions, text_conditions, about_texts, key_conditions, text_key_conditions, .. } = &direct.scan;
-        let scan = Scan { conditions: conditions.clone(), text_conditions: text_conditions.clone(), about_texts: about_texts.clone(), key_conditions: key_conditions.clone(), text_key_conditions: text_key_conditions.clone(), ..rows.scan() };
+        let Scan { conditions, text_conditions, about_texts, key_conditions, text_key_conditions, null_conditions, .. } = &direct.scan;
+        let scan = Scan { conditions: conditions.clone(), text_conditions: text_conditions.clone(), about_texts: about_texts.clone(), key_conditions: key_conditions.clone(), null_conditions: null_conditions.clone(), text_key_conditions: text_key_conditions.clone(), ..rows.scan() };
         let mut plain = Table::new(&all, None);
         plain.columns.clone_from(&last.scan.columns);
         Some(EarlyStage { scan, most_groups, ways, grouping, rows: of_rows, table: GroupTable { scan: plain.scan(), columns, width, then: () }, last })

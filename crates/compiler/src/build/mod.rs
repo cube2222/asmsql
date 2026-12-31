@@ -22,7 +22,7 @@ mod totals;
 mod unnest;
 mod windows;
 
-use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextKeyCondition, TextFunction, Ties, Value, json_values::MOST_TOGETHER, Hashing};
+use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, NullCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextKeyCondition, TextFunction, Ties, Value, json_values::MOST_TOGETHER, Hashing};
 pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub(crate) use links::{End, without_offset};
@@ -243,6 +243,7 @@ struct Table<'a> {
     about_texts: Vec<(usize, Expr)>,
     key_conditions: Vec<KeyCondition>,
     text_key_conditions: Vec<TextKeyCondition>,
+    null_conditions: Vec<NullCondition>,
     /// What's known about each column in the rows that pass the filter.
     bounds: Vec<Bounds>,
     /// The ones that were needed so far.
@@ -275,7 +276,7 @@ impl Table<'_> {
         let filter = [&safe[..], &others].concat();
         let (conditions, text_conditions) = (filter::conditions(&filter, &before), filter::text_conditions(&filter, &before));
         let (key_conditions, about_texts) = (filter::key_conditions(&filter, &before), filter::about_texts(&filter, facts));
-        let text_key_conditions = filter::text_key_conditions(&filter, &before);
+        let (text_key_conditions, null_conditions) = (filter::text_key_conditions(&filter, &before), filter::null_conditions(&filter, &before));
         let bounds = filter::narrow(&filter, facts.all_bounds());
         let table = Table {
             all: facts,
@@ -285,6 +286,7 @@ impl Table<'_> {
             about_texts,
             key_conditions,
             text_key_conditions,
+            null_conditions,
             bounds,
             columns: vec![],
             filters: vec![],
@@ -359,12 +361,12 @@ impl Table<'_> {
 
     /// What has to be read, once all pipelines are there.
     fn scan(self) -> Scan {
-        let Table { columns, conditions, text_conditions, about_texts, key_conditions, text_key_conditions, filters, any_order, with_bound, lookups, joined, .. } = self;
+        let Table { columns, conditions, text_conditions, about_texts, key_conditions, text_key_conditions, null_conditions, filters, any_order, with_bound, lookups, joined, .. } = self;
         // The pipelines can also have one that only keeps the best rows.
         let is_filtered = !self.filter.is_empty() || !lookups.is_empty();
         // Filters over several tables rely on the number of columns.
         let columns = if joined.is_empty() { share_json(columns, filters.iter().chain(lookups.iter().map(|lookup| &lookup.key.pipeline))) } else { columns };
-        Scan { columns, conditions, text_conditions, about_texts, key_conditions, text_key_conditions, is_filtered, filters, any_order, with_bound, lookups, joined, enough: None, can_end_early: false, per_row: 1, best_first: None, only_if_few: false, finds_places: false }
+        Scan { columns, conditions, text_conditions, about_texts, key_conditions, text_key_conditions, null_conditions, is_filtered, filters, any_order, with_bound, lookups, joined, enough: None, can_end_early: false, per_row: 1, best_first: None, only_if_few: false, finds_places: false }
     }
 
     /// Whether making a column can fail, which happens before any pipeline that needs it.

@@ -82,6 +82,13 @@ impl Condition {
     }
 }
 
+/// Whether there has to be no value in a column, or any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NullCondition {
+    pub column: usize,
+    pub is_null: bool,
+}
+
 /// Whether the value of a column is one of these numbers, which are sorted. They are the keys of a table that was stored.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyCondition {

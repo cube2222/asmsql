@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Postgres, ask, open, settings};
-use extension::{Comparison, Condition, Hints, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Zone, float_order};
+use extension::{Comparison, Condition, Hints, KeyCondition, NullCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Zone, float_order};
 use postgres::{
     Server,
     catalog::{Name, Order, Relation},
@@ -79,7 +79,11 @@ async fn read(snapshot: &Arc<Snapshot>, relation: &Relation, filter: Filter, eno
 
 /// Whether a row matches, going by our own rules.
 fn matches(hints: &Hints, value: &Option<Known>) -> bool {
+    if hints.null_conditions.iter().any(|condition| condition.is_null != value.is_none()) {
+        return false;
+    }
     match value {
+        None if hints.conditions.is_empty() && hints.key_conditions.is_empty() && hints.text_conditions.is_empty() && hints.text_key_conditions.is_empty() => true,
         None => false,
         Some(Known::Number(number)) => hints.conditions.iter().all(|condition| condition.op.holds(*number, condition.constant)) && hints.key_conditions.iter().all(|condition| condition.numbers.contains(number)),
         Some(Known::Bytes(bytes)) => {
@@ -91,6 +95,12 @@ fn matches(hints: &Hints, value: &Option<Known>) -> bool {
 /// Mostly values that are there, or close to them.
 fn hints(random: &mut Random, known: &[Known]) -> Hints {
     let mut hints = Hints::default();
+    if random.below(8) == 0 {
+        hints.null_conditions.push(NullCondition { column: 1, is_null: random.below(2) == 0 });
+        if random.below(3) > 0 {
+            return hints;
+        }
+    }
     match &known[0] {
         Known::Number(_) => {
             let number = |random: &mut Random| {
@@ -230,7 +240,8 @@ async fn all_types() {
         let (came, needed, exact) = compare(&url, &format!("t{number}"), &mut random, 150).await;
         println!("{ty}: {came} rows came, and {needed} of them were needed. {:.0}% of the filters were exact", 100.0 * exact);
         assert!(came < 4 * needed || *ty == "interval", "{ty}: {came}, {needed}");
-        assert!(exact >= *least && (*ty != "interval" || exact == 0.0), "{ty}: only {exact} of the filters were exact");
+        // Of an interval, the server only gets whether it's null.
+        assert!(exact >= *least && (*ty != "interval" || exact < 0.3), "{ty}: {exact} of the filters were exact");
         assert!(needed > 0, "{ty}");
     }
 }

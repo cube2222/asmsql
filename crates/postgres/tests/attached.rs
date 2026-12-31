@@ -419,6 +419,12 @@ fn asks_for_little() {
     let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE b = 3");
     assert_eq!(rows.len(), 1);
     assert!(sql.iter().all(|sql| sql.starts_with("SELECT \"b\" FROM") && sql.contains("ctid")), "{sql:?}");
+    // Nulls are a condition like any other, and here, the server knows that there are none.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE b IS NULL");
+    assert_eq!(rows, one(0));
+    assert!(!sql.is_empty() && sql.iter().all(|sql| sql.contains("\"b\" IS NULL")), "{sql:?}");
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE id IS NULL");
+    assert_eq!((rows, sql), (one(0), vec![]));
     // Only the first rows, from a single connection.
     let (rows, sql) = asked("SELECT c FROM pg.t LIMIT 10");
     assert_eq!(rows.len(), 10);

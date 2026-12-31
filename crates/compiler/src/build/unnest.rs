@@ -124,6 +124,7 @@ impl UnnestScan {
         below.text_conditions.extend(scan.text_conditions.iter().filter(|condition| is_about_rows(condition.column)).cloned());
         below.about_texts.extend(scan.about_texts.iter().filter(|(column, _)| is_about_rows(*column)).cloned());
         below.key_conditions.extend(scan.key_conditions.iter().filter(|condition| is_about_rows(condition.column)).cloned());
+        below.null_conditions.extend(scan.null_conditions.iter().filter(|condition| is_about_rows(condition.column)));
         below.text_key_conditions.extend(scan.text_key_conditions.iter().filter(|condition| is_about_rows(condition.column)).cloned());
         UnnestScan { scan: below, columns, lists, json }
     }

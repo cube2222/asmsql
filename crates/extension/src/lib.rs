@@ -31,7 +31,7 @@ pub use best::{BestKey, BestRows, Bound, KeyOrder, Start, TextBound};
 pub use bounds::{Bounds, Exact};
 pub use broken::{broken, catch, fail, reading, require};
 pub use columns::{ADVICE, DIFFERENT, FileColumn, InFile, SeveralFiles, StoredColumn, TableColumns};
-pub use conditions::{Comparison, Condition, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange};
+pub use conditions::{Comparison, Condition, KeyCondition, NullCondition, TextCondition, TextEnd, TextKeyCondition, TextRange};
 pub use error::{Detailed, Error, Result};
 pub use facts::{Column, Estimate, Facts, MomentPattern, ReadAs, Schema, UnsupportedColumn};
 pub use fetch::{Budget, BufferPool, Fetch, Fetched, Reservation};

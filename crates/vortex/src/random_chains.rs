@@ -12,7 +12,7 @@ use crate::{
 use extension::{BATCH, Bounds, ColumnType, Memory, Type, Zone, reading};
 use std::{ops::Range, sync::Arc};
 
-struct Unlimited;
+pub struct Unlimited;
 
 impl Memory for Unlimited {
     fn take(&self, _: usize) -> extension::Result<()> {
@@ -23,24 +23,28 @@ impl Memory for Unlimited {
 }
 
 /// Makes arrays whose bytes are in a segment. For that, everything is made twice, with the same random numbers: the first time, the segment is empty, and `bytes` becomes what has to be in there.
-struct Writer<'a> {
+pub struct Writer<'a> {
     random: u64,
     segment: &'a [u8],
-    bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
     /// Which encodings there are, for a test that all of them were tried.
-    names: Vec<&'static str>,
+    pub names: Vec<&'static str>,
 }
 
 impl<'a> Writer<'a> {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn new(random: u64, segment: &'a [u8]) -> Self {
+        Writer { random, segment, bytes: vec![], names: vec![] }
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
         random::next(&mut self.random) as usize % n
     }
 
-    fn one_in(&mut self, n: usize) -> bool {
+    pub fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0
     }
 
-    fn buffer(&mut self, bytes: &[u8]) -> &'a [u8] {
+    pub fn buffer(&mut self, bytes: &[u8]) -> &'a [u8] {
         // Something else can be before it, and nothing is aligned.
         let gap = self.below(5);
         self.bytes.resize(self.bytes.len() + gap, 0xaa);
@@ -60,7 +64,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Whole numbers, in up to `depth` encodings.
-    fn numbers(&mut self, number: Number, values: &[i128], depth: usize) -> Array<'a> {
+    pub fn numbers(&mut self, number: Number, values: &[i128], depth: usize) -> Array<'a> {
         let (len, ty) = (values.len(), number.ty());
         if depth == 0 || len == 0 {
             return self.plain(number, values);
@@ -248,7 +252,7 @@ impl<'a> Writer<'a> {
         Patches { positions: self.places(&places, depth, 0), offset: 0, values: Box::new(self.plain(number, &others)) }
     }
 
-    fn places(&mut self, places: &[i128], depth: usize, least_end: usize) -> Ascending<'a> {
+    pub fn places(&mut self, places: &[i128], depth: usize, least_end: usize) -> Ascending<'a> {
         let most = places.last().copied().unwrap_or(0);
         let number = [Number::U16, Number::U32, Number::U64][self.below(3)];
         let number = if most > u16::MAX as i128 && number == Number::U16 { Number::U32 } else { number };
@@ -384,7 +388,7 @@ fn values(writer: &mut Writer, len: usize, limits: Bounds) -> Vec<i128> {
 
 fn check(seed: u64) -> Vec<&'static str> {
     let make = |segment| {
-        let mut writer = Writer { random: seed, segment, bytes: vec![], names: vec![] };
+        let mut writer = Writer::new(seed, segment);
         let all = types();
         let (ty, number, as_type) = all[writer.below(all.len())].clone();
         let len = [writer.below(100), 1 + writer.below(9000)][writer.below(2)];
@@ -501,7 +505,7 @@ fn all_widths() {
     for number in [Number::U8, Number::U16, Number::U32, Number::U64, Number::I8, Number::I16, Number::I32, Number::I64] {
         for width in 0..=number.bits() {
             let make = |segment| {
-                let mut writer = Writer { random: width as u64 + 1, segment, bytes: vec![], names: vec![] };
+                let mut writer = Writer::new(width as u64 + 1, segment);
                 let numbers: Vec<u64> = (0..2500).map(|_| random::next(&mut writer.random) & (u64::MAX.checked_shr(64 - width as u32).unwrap_or(0))).collect();
                 let bytes = pack(&numbers, number.bits(), width);
                 let packed = Packed { bytes: writer.buffer(&bytes), width, word: number.bits(), offset: 0 };
@@ -528,7 +532,7 @@ fn a_number_that_no_row_has() {
     let (ty, as_type) = (DType::new(Kind::Decimal { digits: 3, scale: 0 }), Type::Decimal { digits: 3, scale: 0 });
     let read_with = |others: usize| {
         let make = |segment| {
-            let mut writer = Writer { random: 1, segment, bytes: vec![], names: vec![] };
+            let mut writer = Writer::new(1, segment);
             let places: Vec<i128> = (0..others as i128).collect();
             let patches = Patches { positions: writer.places(&places, 0, 0), offset: 0, values: Box::new(writer.plain(Number::I32, &places)) };
             let sparse = Array::new(3, Number::I32.ty(), Encoding::Sparse { fill: Values::numbers(vec![5000]), patches });

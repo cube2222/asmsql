@@ -1,6 +1,6 @@
 //! What several tests need: files in memory, and counting how much of it is used.
 
-use extension::{BoxFuture, ColumnBatch, End, Error, Memory, Result, Storage, Type, Zone};
+use extension::{BoxFuture, Bytes, ColumnBatch, Dictionary, End, Error, Memory, ROWS_PER_STEP, Result, Storage, TextValues, Texts, Type, Values, Zone};
 use std::{
     io,
     ops::Range,
@@ -78,9 +78,35 @@ impl Memory for Limited {
     }
 }
 
+/// A value for each row.
+pub struct InRows {
+    pub batch: ColumnBatch,
+    _texts: Vec<Bytes>,
+}
+
+/// The same values, also if they are codes, which are looked up here. Everything about these is checked that generated code relies on.
+pub fn in_rows(values: Values, count: usize) -> InRows {
+    let Texts { values: TextValues::Codes(codes, Dictionary { entries, count: entry_count, .. }), count: found, rows, valid } = (match values {
+        Values::Rows(batch) => return InRows { batch, _texts: vec![] },
+        Values::Texts(texts) => texts,
+    }) else {
+        panic!("only codes come without a value for each row")
+    };
+    unsafe {
+        let is_valid = |row: usize| valid.is_null() || *valid.add(row / 8) >> (row % 8) & 1 == 1;
+        assert_eq!((found, rows), ((0..count).filter(|row| is_valid(*row)).count(), count), "there's a code for each row that isn't null");
+        assert!((0..ROWS_PER_STEP - 1).all(|i| *codes.add(found + i) == 0), "zeros come after the codes");
+        assert!((0..found).all(|i| (*codes.add(i) as usize) < entry_count) && entry_count > 0, "each code has an entry");
+        let mut codes = (0..found).map(|i| *codes.add(i));
+        let mut texts: Vec<Bytes> = (0..count).map(|row| if is_valid(row) { *entries.add(codes.next().unwrap() as usize) } else { Bytes::default() }).collect();
+        texts.resize(count.next_multiple_of(ROWS_PER_STEP), Bytes::default());
+        InRows { batch: ColumnBatch { values: texts.as_ptr().cast(), valid }, _texts: texts }
+    }
+}
+
 /// The value of a row, as our engine would print it.
 pub fn printed(batch: ColumnBatch, row: usize, ty: Type) -> String {
-    use extension::{Bytes, ColumnType};
+    use extension::ColumnType;
     use runtime::Value;
     // The batch says that all of this can be read.
     unsafe {

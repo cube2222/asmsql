@@ -1,10 +1,12 @@
 //! Calls kernels. This is the only place of the crate with unsafe code, so everything that kernels rely on is checked here: where they read and write, and that each code is in its dictionary.
+//!
+//! The addresses of texts are only checked for as long as this reads them. Whoever passes them on has to make sure that the bytes stay there.
 
 #![allow(unsafe_code)]
 
-use super::{Chain, Source, Step, generate::generate, moments, runs};
+use super::{Chain, Source, Step, generate::generate, moments, runs, texts};
 use crate::packed::BLOCK;
-use extension::{SharedKernels, require};
+use extension::{Bytes, SharedKernels, require};
 use std::{ops::Range, sync::Arc};
 
 type Function = unsafe extern "C" fn(input: *const u8, times: usize, arguments: *const u64, out: *mut u8) -> u64;
@@ -252,6 +254,104 @@ pub fn put_moments_together(parts: [&[i64]; 3], units: [i64; 2], count: usize, o
     unsafe {
         let kernel: Function = KERNELS.get(units[1] == 1, moments::generate);
         kernel(parts[0].as_ptr(), parts[1].as_ptr(), parts[2].as_ptr(), units.as_ptr(), times, out.as_mut_ptr());
+    }
+}
+
+/// The tokens of a dictionary for OnPair.
+pub struct Tokens {
+    /// See [`texts::pairs`]. There's one for each code with this many bits, which is empty if there's no such token. After it, there can be anything.
+    tokens: Vec<[u8; texts::LONGEST_TOKEN]>,
+    lengths: Vec<u8>,
+    bits: usize,
+}
+
+impl Tokens {
+    /// Given where each one starts, and where the last one ends. None has more than [`texts::LONGEST_TOKEN`] bytes, and there are at most 65,536.
+    pub fn new(bytes: &[u8], starts: &[usize]) -> Self {
+        let count = starts.len().saturating_sub(1);
+        // Most dictionaries have up to 4,096, so all of these share a kernel.
+        let bits = count.next_power_of_two().ilog2().max(12) as usize;
+        let (mut tokens, mut lengths) = (vec![[0; texts::LONGEST_TOKEN]; 1 << bits], vec![0; 1 << bits]);
+        // Copying 16 bytes is far faster than any other number of them.
+        let bytes = [bytes, &[0; texts::LONGEST_TOKEN]].concat();
+        for (number, token) in starts.windows(2).enumerate() {
+            tokens[number].copy_from_slice(&bytes[token[0]..token[0] + texts::LONGEST_TOKEN]);
+            lengths[number] = u8::try_from(token[1] - token[0]).expect("tokens are short");
+        }
+        assert!(lengths.iter().all(|len| *len as usize <= texts::LONGEST_TOKEN), "a kernel doesn't look how long tokens are");
+        Tokens { tokens, lengths, bits }
+    }
+
+    /// How many bytes so many of them take.
+    pub fn size(count: usize) -> usize {
+        count.next_power_of_two().max(1 << 12) * (texts::LONGEST_TOKEN + 1)
+    }
+
+    /// Writes the text of some codes, and returns how many bytes it has. For each code, there has to be room for [`texts::LONGEST_TOKEN`] of them.
+    pub fn write(&self, codes: &[i32], out: &mut [u8]) -> usize {
+        type Function = unsafe extern "C" fn(codes: *const i32, count: usize, tokens: *const u8, lengths: *const u8, out: *mut u8) -> usize;
+        static KERNELS: SharedKernels<usize> = SharedKernels::new();
+        assert!([self.tokens.len(), self.lengths.len()] == [1 << self.bits; 2] && out.len() / texts::LONGEST_TOKEN >= codes.len(), "a kernel needs room for everything");
+        let start = out.as_mut_ptr();
+        // Codes can be anything, because it only looks at as many bits as the table has entries for.
+        unsafe {
+            let kernel: Function = KERNELS.get(self.bits, texts::pairs);
+            kernel(codes.as_ptr(), codes.len(), self.tokens.as_ptr().cast(), self.lengths.as_ptr(), start) - start as usize
+        }
+    }
+}
+
+/// The symbols of a dictionary for FSST.
+pub struct Symbols {
+    /// One for each code, which is empty if there's no such symbol.
+    symbols: [u64; 256],
+    lengths: [u8; 256],
+}
+
+impl Symbols {
+    /// Up to 255 of them.
+    pub fn new<'a>(symbols: impl Iterator<Item = &'a [u8]>) -> Self {
+        let mut all = Symbols { symbols: [0; 256], lengths: [0; 256] };
+        for (number, symbol) in symbols.enumerate() {
+            let mut bytes = [0; texts::LONGEST_SYMBOL];
+            bytes[..symbol.len()].copy_from_slice(symbol);
+            (all.symbols[number], all.lengths[number]) = (u64::from_le_bytes(bytes), symbol.len() as u8);
+        }
+        all
+    }
+
+    /// Writes the text of some codes, and returns how many bytes it has. [`texts::AFTER_LIMIT`] more are needed after them. `None` if there's too little room, or if the last code isn't complete.
+    pub fn write(&self, codes: &[u8], out: &mut [u8]) -> Option<usize> {
+        type Function = unsafe extern "C" fn(codes: *const u8, end: *const u8, symbols: *const u64, lengths: *const u8, out: *mut u8, limit: *mut u8) -> usize;
+        static KERNELS: SharedKernels<()> = SharedKernels::new();
+        let limit = out.len().checked_sub(texts::AFTER_LIMIT)?;
+        // No symbol is longer than 8 bytes, because they are copied into an array in `new`.
+        unsafe {
+            let kernel: Function = KERNELS.get((), |()| texts::codes());
+            let (codes, start) = (codes.as_ptr_range(), out.as_mut_ptr());
+            kernel(codes.start, codes.end, self.symbols.as_ptr(), self.lengths.as_ptr(), start, start.add(limit)).checked_sub(start as usize)
+        }
+    }
+}
+
+/// Finds texts that come right after each other, given how long each of them is. The bytes have to stay where they are for as long as somebody uses the results.
+pub fn find_texts(lengths: &[i32], bytes: &[u8], out: &mut [Bytes]) {
+    type Function = unsafe extern "C" fn(lengths: *const i32, count: usize, start: *const u8, out: *mut Bytes) -> u64;
+    static KERNELS: SharedKernels<()> = SharedKernels::new();
+    let all = lengths.iter().map(|len| *len as u32 as usize).sum::<usize>();
+    assert!(all <= bytes.len() && out.len() >= lengths.len(), "a kernel needs room for everything");
+    // It reads 16 bytes from the start of each text, so the last ones may be too close to the end.
+    let (mut count, mut start) = (lengths.len(), all);
+    while count > 0 && start - lengths[count - 1] as u32 as usize + 16 > bytes.len() {
+        count -= 1;
+        start -= lengths[count] as u32 as usize;
+        out[count] = Bytes::new(&bytes[start..][..lengths[count] as u32 as usize]);
+    }
+    if count > 0 {
+        unsafe {
+            let kernel: Function = KERNELS.get((), |()| texts::find());
+            kernel(lengths.as_ptr(), count, bytes.as_ptr(), out.as_mut_ptr());
+        }
     }
 }
 

@@ -1,13 +1,15 @@
 //! Turns decoded values into [batches](extension::ColumnBatch), the way that generated code reads them.
 
 use crate::{
+    bits::Bits,
     kernels::Stored as AsNumber,
     numbers::Space,
     scan::Batches,
+    text_columns::{Rows, TextSpace, short_enough},
     types::{DType, Kind, Meaning, Number, Shape, Step, Unit},
     values::{Content, Decoded, Elements, Room, Values},
 };
-use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Result, TEXT_SLACK, Type, broken, require};
+use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, broken, require};
 use std::{cell::RefCell, collections::HashMap, ops::Range, ptr::null, sync::Arc};
 
 /// Some rows that follow each other, of which any column can be read. What was read is valid as long as this exists.
@@ -25,6 +27,7 @@ pub struct Spaces<'a> {
     int32: RefCell<Vec<Space<i32>>>,
     int64: RefCell<Vec<Space<i64>>>,
     words: RefCell<Vec<Vec<u64>>>,
+    texts: RefCell<Vec<TextSpace>>,
 }
 
 impl Drop for Batch<'_, '_> {
@@ -34,7 +37,8 @@ impl Drop for Batch<'_, '_> {
             match values {
                 Numbers::Int32(space) => spaces.int32.borrow_mut().push(space),
                 Numbers::Int64(space) => spaces.int64.borrow_mut().push(space),
-                Numbers::Text(_) => {}
+                Numbers::Texts(space) => spaces.texts.borrow_mut().push(space),
+                Numbers::Decoded(_) => {}
             }
             spaces.words.borrow_mut().extend(valid);
         }
@@ -53,7 +57,9 @@ struct Stored<'a> {
 enum Numbers {
     Int32(Space<i32>),
     Int64(Space<i64>),
-    Text(Vec<Bytes>),
+    Texts(TextSpace),
+    /// Texts that had no fast way, or something else that's stored like them.
+    Decoded(Vec<Bytes>),
 }
 
 impl<'b, 'a> Batch<'b, 'a> {
@@ -66,33 +72,27 @@ impl<'b, 'a> Batch<'b, 'a> {
         self.rows.clone()
     }
 
-    /// A column in all of these rows, by its place among those that were asked for.
-    pub fn all(&mut self, column: usize) -> Result<ColumnBatch> {
-        if let Some(batch) = self.numbers(column, None)? {
-            return Ok(batch);
-        }
-        let rows: Vec<usize> = self.rows.clone().collect();
-        self.read(column, &rows)
-    }
-
-    /// Only in some of them, counted from the first one.
-    pub fn some(&mut self, column: usize, rows: &[u32]) -> Result<ColumnBatch> {
-        assert!(rows.iter().all(|row| (*row as usize) < self.rows.len()), "a batch only has its own rows");
-        if let Some(batch) = self.numbers(column, Some(rows))? {
-            return Ok(batch);
-        }
-        let rows: Vec<usize> = rows.iter().map(|row| self.rows.start + *row as usize).collect();
-        self.read(column, &rows)
-    }
-
-    /// Numbers that have a fast way.
-    fn numbers(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
-        let stored = match self.from.stored(column) {
+    /// A column in all of these rows, by its place among those that were asked for, or only in some of them. These have to be in order, and are counted from the first one.
+    pub fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<extension::Values> {
+        assert!(rows.is_none_or(|rows| rows.is_sorted() && rows.last().is_none_or(|row| (*row as usize) < self.rows.len())), "a batch only has its own rows");
+        let fast = match self.from.stored(column) {
             ColumnType::Int32 => self.numbers_in(column, rows, &self.from.spaces.int32)?.map(|(space, valid)| (Numbers::Int32(space), valid)),
             ColumnType::Int64 => self.numbers_in(column, rows, &self.from.spaces.int64)?.map(|(space, valid)| (Numbers::Int64(space), valid)),
-            ColumnType::Text => None,
+            ColumnType::Text => match self.texts_in(column, rows)? {
+                Some(Read::Rows(space, valid)) => Some((Numbers::Texts(space), valid)),
+                Some(Read::Codes(values)) => return Ok(extension::Values::Texts(values)),
+                None => None,
+            },
         };
-        Ok(stored.map(|(values, valid)| self.keep(Stored { values, valid, _bytes: vec![] })))
+        let stored = match fast {
+            Some((values, valid)) => Stored { values, valid, _bytes: vec![] },
+            None => {
+                let memory = self.from.memory();
+                let rows: Vec<usize> = rows.map_or(self.rows.clone().collect(), |rows| rows.iter().map(|row| self.rows.start + *row as usize).collect());
+                self.from.decode(column, &rows, |values, ty, path, as_type| Stored::new(values, ty, path, as_type, &Room::new(memory)))?
+            }
+        };
+        Ok(extension::Values::Rows(self.keep(stored)))
     }
 
     fn keep(&self, stored: Stored<'a>) -> ColumnBatch {
@@ -108,20 +108,12 @@ impl<'b, 'a> Batch<'b, 'a> {
         let few = rows.filter(|rows| rows.len() * 20 <= self.rows.len());
         let mut only_these = false;
         let is_fast = self.from.pieces(column, self.rows.clone(), |piece, rows, at| {
-            let (column, segment) = (&piece.column, self.from.segment(piece.segment));
+            let (column, segment) = (piece.numbers(), self.from.segment(piece.segment));
             only_these = few.is_some_and(|few| rows.len() == self.rows.len() && column.write_some(segment, rows.start, few, &mut space));
             if !only_these {
                 column.write(segment, rows.clone(), &mut space, at);
             }
-            if valid.is_some() || !column.valid.is_all() {
-                let words = valid.get_or_insert_with(|| {
-                    let mut words = self.from.spaces.words.borrow_mut().pop().unwrap_or_default();
-                    words.clear();
-                    words.resize(BATCH / 64 + 1, u64::MAX);
-                    words
-                });
-                column.valid.write(segment, rows, words, at);
-            }
+            self.add_valid(&column.valid, segment, rows, at, &mut valid);
         })?;
         if let (true, Some(rows)) = (is_fast, rows) {
             if !only_these {
@@ -129,16 +121,94 @@ impl<'b, 'a> Batch<'b, 'a> {
                 only.numbers_mut().iter_mut().zip(rows).for_each(|(number, row)| *number = space.numbers()[*row as usize]);
                 spaces.borrow_mut().push(std::mem::replace(&mut space, only));
             }
-            valid = valid.map(|valid| rows.chunks(64).map(|rows| rows.iter().rev().fold(0, |bits, row| bits << 1 | valid[*row as usize / 64] >> (row % 64) & 1)).collect());
+            valid = only_some(valid, rows);
         }
         Ok(is_fast.then_some((space, valid)))
     }
 
-    fn read(&mut self, column: usize, rows: &[usize]) -> Result<ColumnBatch> {
-        let memory = self.from.memory();
-        let stored = self.from.decode(column, rows, |values, ty, path, as_type| Stored::new(values, ty, path, as_type, &Room::new(memory)))?;
-        Ok(self.keep(stored))
+    fn texts_in(&self, column: usize, rows: Option<&[u32]>) -> Result<Option<Read>> {
+        let spaces = &self.from.spaces;
+        let mut space = spaces.texts.borrow_mut().pop().unwrap_or_default();
+        space.clear();
+        let (mut valid, mut codes) = (None, None);
+        let is_fast = self.from.pieces(column, self.rows.clone(), |piece, of_piece, at| {
+            let (texts, segment) = (piece.texts(), self.from.segment(piece.segment));
+            self.add_valid(&texts.valid, segment, of_piece.clone(), at, &mut valid);
+            let is_whole = of_piece.len() == self.rows.len();
+            // Those of this piece.
+            let some = rows.map(|rows| {
+                let [first, end] = [at, at + of_piece.len()].map(|row| rows.partition_point(|of| (*of as usize) < row));
+                rows[first..end].iter().map(|row| row - at as u32).collect::<Vec<_>>()
+            });
+            let wanted = Rows { all: of_piece, some: some.as_deref() };
+            // Codes of several dictionaries can't be in the same batch.
+            if is_whole {
+                let mut space = spaces.int32.borrow_mut().pop().unwrap_or_default();
+                if let Some(entries) = texts.codes(segment, &wanted, &mut space) {
+                    codes = Some((space, entries.dictionary()));
+                    return;
+                }
+                spaces.int32.borrow_mut().push(space);
+            }
+            texts.write(segment, &wanted, &mut space, &self.from.room);
+        })?;
+        if !is_fast {
+            spaces.texts.borrow_mut().push(space);
+            return Ok(None);
+        }
+        if let Some(rows) = rows {
+            valid = only_some(valid, rows);
+        }
+        let count = rows.map_or(self.rows.len(), |rows| rows.len());
+        let is_valid = |valid: &[u64], row: usize| valid[row / 64] >> (row % 64) & 1;
+        let Some((mut codes, dictionary)) = codes else {
+            if let Some(valid) = &valid {
+                (0..count).filter(|row| is_valid(valid, *row) == 0).for_each(|row| space.texts[row] = Bytes::default());
+            }
+            space.texts.resize(count.next_multiple_of(ROWS_PER_STEP), Bytes::default());
+            return Ok(Some(Read::Rows(space, valid)));
+        };
+        spaces.texts.borrow_mut().push(space);
+        let numbers = codes.numbers_mut();
+        let mut found = count;
+        if let Some(valid) = &valid {
+            // Nulls leave no gaps.
+            found = 0;
+            for row in 0..count {
+                numbers[found] = numbers[row];
+                found += is_valid(valid, row) as usize;
+            }
+        }
+        numbers[found..found + ROWS_PER_STEP - 1].fill(0);
+        let ColumnBatch { values, valid } = self.keep(Stored { values: Numbers::Int32(codes), valid, _bytes: vec![] });
+        Ok(Some(Read::Codes(Texts { values: TextValues::Codes(values.cast(), dictionary), count: found, rows: count, valid })))
     }
+
+    /// Adds which rows of a piece aren't null, if any of the batch are.
+    fn add_valid(&self, bits: &Bits, segment: &[u8], rows: Range<usize>, at: usize, valid: &mut Option<Vec<u64>>) {
+        if valid.is_none() && bits.is_all() {
+            return;
+        }
+        let words = valid.get_or_insert_with(|| {
+            let mut words = self.from.spaces.words.borrow_mut().pop().unwrap_or_default();
+            words.clear();
+            words.resize(BATCH / 64 + 1, u64::MAX);
+            words
+        });
+        bits.write(segment, rows, words, at);
+    }
+}
+
+/// Texts of a batch.
+enum Read {
+    /// One for each row, and a bit for those that aren't null.
+    Rows(TextSpace, Option<Vec<u64>>),
+    Codes(Texts),
+}
+
+/// The bits of some rows, given those of all.
+fn only_some(valid: Option<Vec<u64>>, rows: &[u32]) -> Option<Vec<u64>> {
+    valid.map(|valid| rows.chunks(64).map(|rows| rows.iter().rev().fold(0, |bits, row| bits << 1 | valid[*row as usize / 64] >> (row % 64) & 1)).collect())
 }
 
 impl<'a> Stored<'a> {
@@ -153,7 +223,7 @@ impl<'a> Stored<'a> {
             ColumnType::Text => {
                 let mut texts = to_texts(values, ty, path, as_type, room, &mut bytes);
                 texts.resize(padded, Bytes::default());
-                Numbers::Text(texts)
+                Numbers::Decoded(texts)
             }
             stored => {
                 let is_there = matches!(ty.shape(path), Shape::There);
@@ -170,7 +240,8 @@ impl<'a> Stored<'a> {
         let values = match &self.values {
             Numbers::Int32(space) => space.numbers().as_ptr().cast(),
             Numbers::Int64(space) => space.numbers().as_ptr().cast(),
-            Numbers::Text(texts) => texts.as_ptr().cast(),
+            Numbers::Texts(space) => space.texts.as_ptr().cast(),
+            Numbers::Decoded(texts) => texts.as_ptr().cast(),
         };
         ColumnBatch { values, valid: self.valid.as_ref().map_or(null(), |valid| valid.as_ptr().cast()) }
     }
@@ -281,11 +352,6 @@ fn to_texts<'a>(values: Values<'a>, ty: &DType, path: &[Step], as_type: Type, ro
 
 fn is_text(shape: &Shape) -> bool {
     matches!(shape, Shape::Single(DType { kind: Kind::Text | Kind::Binary, .. }))
-}
-
-fn short_enough(text: &[u8]) -> &[u8] {
-    require(text.len() <= i32::MAX as usize, "a text or a list in it has more than 2 GB");
-    text
 }
 
 /// See [`Type::LargeDecimal`].

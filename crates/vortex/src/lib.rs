@@ -26,8 +26,11 @@ mod packed;
 mod proto;
 #[cfg(test)]
 mod random_chains;
+#[cfg(test)]
+mod random_texts;
 mod scan;
 mod statistics;
+mod text_columns;
 mod texts;
 mod types;
 mod values;

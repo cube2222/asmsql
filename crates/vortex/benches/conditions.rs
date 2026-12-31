@@ -12,7 +12,7 @@
 mod common;
 
 use common::{Limited, block_on};
-use extension::{BoxFuture, ColumnType, Comparison, Condition, End, FileBytes, Storage, Zone};
+use extension::{BoxFuture, ColumnType, Comparison, Condition, End, FileBytes, Storage, Values, Zone};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options};
 use std::{hint::black_box, io, ops::Range, sync::Arc, time::Instant};
 use vortex::{Conditions, VortexFile};
@@ -70,7 +70,7 @@ fn main() {
                 let mut batches = scan.batches(&[(column, ty)], rows.clone());
                 while let Some(mut batch) = batches.next() {
                     let count = batch.rows().len();
-                    let values = black_box(batch.all(0).unwrap());
+                    let Values::Rows(values) = black_box(batch.read(0, None).unwrap()) else { panic!("only numbers can have conditions here") };
                     if ty.stored() == ColumnType::Int64 { then(unsafe { std::slice::from_raw_parts(values.values.cast(), count) }) }
                 }
             }

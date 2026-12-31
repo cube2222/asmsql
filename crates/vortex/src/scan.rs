@@ -10,10 +10,10 @@ use crate::{
     batch::{Batch, Spaces},
     conditions::Conditions,
     file::{Fetched, VortexFile},
-    layout::{FewTexts, Layout, Piece, Segments},
-    numbers::{Column, Entries, Target},
-    types::{DType, Shape, Step},
-    values::{Content, Room, Values},
+    layout::{For, Layout, Piece, Segments, SharedEntries},
+    numbers::{Column, Target},
+    types::{DType, Kind, Shape, Step},
+    values::{Room, Values},
 };
 use extension::{BATCH, ColumnType, Memory, Result, Statistics, Type, float_order, reading};
 use std::{
@@ -30,8 +30,7 @@ pub struct Scan<'a> {
     pub(crate) memory: &'a dyn Memory,
     /// What was opened of each column.
     pieces: Once<Piece>,
-    entries: Once<Entries>,
-    few_texts: Once<FewTexts>,
+    entries: Once<SharedEntries>,
     /// Only for leaving out rows that can't match.
     conditions: Conditions<'a>,
     /// How much memory these take.
@@ -49,7 +48,7 @@ pub const PART: usize = 65_536;
 
 impl<'a> Scan<'a> {
     pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched, memory: &'a dyn Memory) -> Self {
-        Scan { file, fetched, memory, pieces: Once::default(), entries: Once::default(), few_texts: Once::default(), conditions: Conditions::default(), room: Mutex::default() }
+        Scan { file, fetched, memory, pieces: Once::default(), entries: Once::default(), conditions: Conditions::default(), room: Mutex::default() }
     }
 
     /// Leaves out batches where no row can match, because all values of a piece are known without unpacking them. All others come, whether their rows match or not.
@@ -61,8 +60,8 @@ impl<'a> Scan<'a> {
     /// Goes through some rows of these columns. Each one comes with its type from the schema. Only a decimal that [can be large](Type::can_be_large) can have a [`Type::LargeDecimal`] instead.
     /// Otherwise, it's an error if one of its values needs more than 64 bits.
     pub fn batches<'s>(&'s self, columns: &[(usize, Type)], rows: Range<usize>) -> Batches<'s> {
-        let columns = columns.iter().map(|(number, ty)| Wanted { number: *number, ty: *ty, segments: Segments::new(self.fetched, self.file.encodings(), self.memory), has_condition: self.conditions.columns().contains(number), piece: RefCell::default(), few_texts: RefCell::default() }).collect();
-        Batches { scan: self, columns, left: rows.start..rows.end.min(self.file.rows()), spaces: Spaces::default() }
+        let columns = columns.iter().map(|(number, ty)| Wanted { number: *number, ty: *ty, segments: Segments::new(self.fetched, self.file.encodings(), self.memory), has_condition: self.conditions.columns().contains(number), piece: RefCell::default() }).collect();
+        Batches { scan: self, columns, left: rows.start..rows.end.min(self.file.rows()), spaces: Spaces::default(), room: Room::new(self.memory) }
     }
 
     /// The names of all encodings.
@@ -76,13 +75,8 @@ impl<'a> Scan<'a> {
     }
 
     /// The same for a dictionary that several pieces share.
-    pub(crate) fn entries(&self, column: usize, layout: &Layout, open: impl FnOnce(&Room) -> Option<Entries>) -> Option<Arc<Entries>> {
-        self.entries.get((column, layout as *const Layout as usize), || self.keep(open))
-    }
-
-    /// The same for what's known about texts.
-    pub(crate) fn few_texts(&self, column: usize, layout: &Layout, open: impl FnOnce(&Room) -> Option<FewTexts>) -> Option<Arc<FewTexts>> {
-        self.few_texts.get((column, layout as *const Layout as usize), || open(&Room::new(self.memory)))
+    pub(crate) fn entries(&self, column: usize, layout: &Layout, open: impl FnOnce(&Room) -> Option<SharedEntries>) -> Option<SharedEntries> {
+        self.entries.get((column, layout as *const Layout as usize), || self.keep(open)).map(|entries| (*entries).clone())
     }
 
     /// Whether any number of a piece can match.
@@ -97,10 +91,8 @@ impl<'a> Scan<'a> {
         column.can_match(&|least, most| between(order(least), order(most)), &|values| self.conditions.any_matches(number, values.iter().map(|value| order(*value))))
     }
 
-    pub(crate) fn can_match_text(&self, number: usize, texts: &Values) -> bool {
-        let Content::Texts(all) = &texts.content else { return true };
-        let can_match = |text: &[u8]| self.conditions.can_match(number, 1, &Statistics { texts: [Some(text); 2], nulls: Some(0), ..Statistics::default() });
-        all.iter().enumerate().any(|(i, text)| texts.is_valid(i) && can_match(text.bytes()))
+    pub(crate) fn can_match_text(&self, number: usize, text: &[u8]) -> bool {
+        self.conditions.can_match(number, 1, &Statistics { texts: [Some(text); 2], nulls: Some(0), ..Statistics::default() })
     }
 
     fn keep<T>(&self, open: impl FnOnce(&Room) -> Option<T>) -> Option<T> {
@@ -140,6 +132,8 @@ pub struct Batches<'s> {
     left: Range<usize>,
     /// Room for the next batches.
     pub(crate) spaces: Spaces<'s>,
+    /// How much memory these take.
+    pub(crate) room: Room<'s>,
 }
 
 /// A column that somebody reads.
@@ -151,8 +145,6 @@ struct Wanted<'s> {
     segments: Segments<'s>,
     /// The last piece of it, and the row that it starts with. Usually, the next batch belongs to it as well.
     piece: RefCell<Option<(usize, Arc<Piece>)>>,
-    /// The same for a column with texts, if they have a condition.
-    few_texts: RefCell<Option<(usize, Arc<FewTexts>)>>,
 }
 
 impl<'s> Batches<'s> {
@@ -175,30 +167,24 @@ impl<'s> Batches<'s> {
     fn without_match(&self, column: &Wanted<'s>, rows: Range<usize>) -> Result<Option<usize>> {
         let file = self.scan.file;
         reading(|| file.place(column.number), || {
-            let (end, can_match) = if column.ty.stored() == ColumnType::Text {
-                let mut last = column.few_texts.borrow_mut();
-                if !last.as_ref().is_some_and(|(start, few)| (*start..start + few.rows).contains(&rows.start)) {
-                    let (ty, path) = file.ty_of(column.number);
-                    let Some(few) = file.layout().few_texts(rows.start, 0, ty, path, column.number, self.scan) else { return Ok(None) };
-                    *last = Some(few);
-                }
-                let (start, few) = last.as_ref().expect("it was just found");
-                (start + few.rows, few.can_match)
-            } else {
-                let Some((start, piece)) = self.piece_at(column, rows.start) else { return Ok(None) };
-                (start + piece.column.len, piece.can_match)
-            };
-            Ok((!can_match && rows.end <= end).then_some(end))
+            let Some((start, piece)) = self.piece_at(column, rows.start) else { return Ok(None) };
+            let end = start + piece.len();
+            Ok((!piece.can_match && rows.end <= end).then_some(end))
         })
     }
 
     /// The piece of a column with a certain row, and the first row of that. `None` if there's no fast way.
     fn piece_at(&self, column: &Wanted<'s>, row: usize) -> Option<(usize, Arc<Piece>)> {
         let mut last = column.piece.borrow_mut();
-        if !last.as_ref().is_some_and(|(start, piece)| (*start..start + piece.column.len).contains(&row)) {
+        if !last.as_ref().is_some_and(|(start, piece)| (*start..start + piece.len()).contains(&row)) {
             let (ty, path) = self.scan.file.ty_of(column.number);
             let Shape::Single(of) = ty.shape(path) else { return None };
-            *last = Some(self.scan.file.layout().piece(row, ty, path, Target::Batch(of, column.ty), column.number, self.scan)?);
+            let target = match column.ty.stored() {
+                ColumnType::Text if !matches!(of.kind, Kind::Text | Kind::Binary) => return None,
+                ColumnType::Text => For::Texts,
+                _ => For::Numbers(Target::Batch(of, column.ty)),
+            };
+            *last = Some(self.scan.file.layout().piece(row, ty, path, target, column.number, self.scan)?);
         }
         last.clone()
     }
@@ -215,7 +201,7 @@ impl<'s> Batches<'s> {
         self.scan.fetched.get(segment)
     }
 
-    /// Goes through all pieces of a column with numbers that have some of the rows. Each one comes with its rows, counted from its first one, and how many rows there were before. Returns whether all
+    /// Goes through all pieces of a column that have some of the rows. Each one comes with its rows, counted from its first one, and how many rows there were before. Returns whether all
     /// of them have a fast way.
     pub(crate) fn pieces(&self, column: usize, rows: Range<usize>, mut then: impl FnMut(&Piece, Range<usize>, usize)) -> Result<bool> {
         let column = &self.columns[column];
@@ -223,7 +209,7 @@ impl<'s> Batches<'s> {
             let mut row = rows.start;
             while row < rows.end {
                 let Some((start, piece)) = self.piece_at(column, row) else { return Ok(false) };
-                let end = (start + piece.column.len).min(rows.end);
+                let end = (start + piece.len()).min(rows.end);
                 then(&piece, row - start..end - start, row - rows.start);
                 row = end;
             }

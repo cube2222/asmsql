@@ -94,6 +94,10 @@ pub enum Target<'t> {
     Batch(&'t DType, Type),
     /// Codes or places, which are never negative.
     Places,
+    /// How long texts are. These have 32 bits.
+    Lengths,
+    /// Codes for so many entries, with 32 bits.
+    Codes(usize),
     /// The 64 bits of any whole number, for something else that's made of it.
     Whole,
     /// Numbers that are multiplied with another one, such as days that become microseconds.
@@ -175,6 +179,7 @@ impl Target<'_> {
     fn bits(self) -> usize {
         match self {
             Target::Batch(_, as_type) if as_type.stored() == ColumnType::Int32 => 32,
+            Target::Lengths | Target::Codes(_) => 32,
             _ => 64,
         }
     }
@@ -186,7 +191,7 @@ impl Target<'_> {
     fn fitting(self, value: i128) -> Option<i64> {
         match self {
             Target::Batch(ty, as_type) => fitting(value, ty, as_type),
-            Target::Places => i64::try_from(value).ok().filter(|value| *value >= 0),
+            Target::Places | Target::Lengths | Target::Codes(_) => i64::try_from(value).ok().filter(|value| (0..=self.limits()[1]).contains(value)),
             Target::Whole => Some(value as i64),
             Target::Times(by) => i64::try_from(value * by as i128).ok(),
         }
@@ -207,7 +212,7 @@ impl Target<'_> {
         let ty = match self {
             Target::Batch(ty, _) => ty,
             Target::Times(by) => return Some((0, by)),
-            Target::Places | Target::Whole => return Some((0, 1)),
+            Target::Places | Target::Lengths | Target::Codes(_) | Target::Whole => return Some((0, 1)),
         };
         Some(match &ty.kind {
             Kind::Number(Number::F16) => return None,
@@ -233,6 +238,8 @@ impl Target<'_> {
                 [limits.min, limits.max]
             }
             Target::Places => [0, i64::MAX],
+            Target::Lengths => [0, i32::MAX as i64],
+            Target::Codes(entries) => [0, entries as i64 - 1],
             Target::Whole | Target::Times(_) => [i64::MIN, i64::MAX],
         }
     }
@@ -404,6 +411,22 @@ impl Column {
 
     fn and_valid(self, valid: Bits) -> Self {
         Column { valid: self.valid.and(valid), ..self }
+    }
+
+    /// Which run each row belongs to, as a code.
+    pub fn numbers_of_runs(ends: Arc<Vec<i64>>, offset: usize, len: usize) -> Self {
+        let values = (0..ends.len() as i64).collect();
+        Column::codes(Numbers::Runs { ends, offset, values }, vec![], len)
+    }
+
+    /// The codes 1, 2, 3 and so on for the rows at these places, and 0 for all others.
+    pub fn numbers_of_places(places: Arc<Vec<i64>>, len: usize) -> Self {
+        let values = (1..=places.len() as i64).collect();
+        Column::codes(Numbers::Same(0), vec![Others { places, values }], len)
+    }
+
+    fn codes(numbers: Numbers, others: Vec<Others>, len: usize) -> Self {
+        Column { len, bits: 32, numbers, others, times: 1, limits: None, valid: Bits::All(true), known: Known::Nothing }
     }
 
     /// Where runs end, all of them at once.
@@ -678,9 +701,10 @@ impl Column {
         can_match_mostly || self.others.iter().any(|others| any(&others.values))
     }
 
-    /// Writes the numbers of some rows from this place on. Those before it stay as they are, and there can be anything after them. At most [`BATCH`] can be there after that.
+    /// Writes the numbers of some rows from this place on. Those before it stay as they are, and there can be anything after them. At most [`BATCH`] can be there after that, and one more, for where
+    /// the last text ends.
     pub fn write<T: Stored>(&self, segment: &[u8], rows: Range<usize>, space: &mut Space<T>, at: usize) {
-        assert!(rows.end <= self.len && at + rows.len() <= BATCH && 8 * size_of::<T>() == self.bits, "a piece only has its own rows");
+        assert!(rows.end <= self.len && at + rows.len() <= BATCH + 1 && 8 * size_of::<T>() == self.bits, "a piece only has its own rows");
         if rows.is_empty() {
             return;
         }
@@ -728,7 +752,7 @@ impl Column {
                 if codes.iter().fold(false, |any, code| any | (*code >= known)) {
                     // There can be any code in place of nulls. Tables always have an entry for 0, also if the dictionary is empty.
                     for (i, code) in codes.iter_mut().enumerate().filter(|(_, code)| **code >= known) {
-                        require(!self.is_valid(segment, rows.start + i), "a code in it isn't in its dictionary");
+                        require(!self.valid.is_set(segment, rows.start + i), "a code in it isn't in its dictionary");
                         *code = 0;
                     }
                 }
@@ -742,7 +766,7 @@ impl Column {
                     let block = (rows.start + i + offset) / BLOCK;
                     let values = &values[starts[block]..starts[block + 1]];
                     values.get(*code as usize).copied().unwrap_or_else(|| {
-                        require(!self.is_valid(segment, rows.start + i), "a code in it isn't in its dictionary");
+                        require(!self.valid.is_set(segment, rows.start + i), "a code in it isn't in its dictionary");
                         0
                     })
                 };
@@ -778,13 +802,16 @@ impl Column {
         let out = &mut space.numbers_mut()[at..at + rows.len()];
         self.multiply(out);
         self.others.iter().for_each(|others| others.write(out, rows.start));
-        self.check(out, |i| self.is_valid(segment, rows.start + i));
+        self.check(out, |i| self.valid.is_set(segment, rows.start + i));
     }
 
-    fn is_valid(&self, segment: &[u8], row: usize) -> bool {
-        let mut words = [0; 2];
-        self.valid.write(segment, row..row + 1, &mut words, 0);
-        words[0] & 1 == 1
+    /// A single number.
+    pub fn one<T: Stored>(&self, segment: &[u8], row: usize, space: &mut Space<T>) -> i64 {
+        require(row < self.len, "it refers to something that isn't there");
+        if !self.write_some(segment, row, &[0], space) {
+            self.write(segment, row..row + 1, space, 0);
+        }
+        space.numbers()[0].to_i64()
     }
 
     /// Writes the numbers of a few rows that are in order, counted from this one, but only if that's faster than going through all of them. Returns whether it did that.
@@ -811,7 +838,7 @@ impl Column {
                 }
             }
         }
-        self.check(out, |i| self.is_valid(segment, start + rows[i] as usize));
+        self.check(out, |i| self.valid.is_set(segment, start + rows[i] as usize));
         true
     }
 

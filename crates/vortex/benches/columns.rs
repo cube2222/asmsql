@@ -1,14 +1,17 @@
-//! How long decoding a value takes, for each column with numbers, on one core and without any IO:
+//! How long decoding a value takes, for each column, on one core and without any IO:
 //!
 //! ```sh
 //! ALONE=1 scripts/heavy.sh cargo bench -p vortex -- lineitem.vortex [lineitem.parquet] [columns...]
 //! ```
 //!
-//! With a Parquet file that has the same values, it's compared with our engine: the time for `sum(x)`, without what the same takes over a table in memory.
+//! Texts with a dictionary are codes, so there's also how long it takes if each row gets its text. For all texts, it says how many bytes they have on average.
+//!
+//! With a Parquet file that has the same values, it's compared with our engine: the time for `sum(x)`, without what the same takes over a table in memory. For texts, it's the sum of their lengths.
 
-use extension::{BATCH, BoxFuture, ColumnType, Compiled, End, FileBytes, Memory, Storage, Type, Zone};
+use extension::{BATCH, BoxFuture, Bytes, ColumnType, Compiled, Dictionary, End, FileBytes, Memory, Storage, TextValues, Texts, Type, Values, Zone};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options};
 use std::{
+    cell::Cell,
     hint::black_box,
     io,
     ops::Range,
@@ -88,12 +91,12 @@ fn main() {
         let table = engine.open(&[path]).unwrap();
         engine.add("t", table);
     }
-    println!("{} MB, {} rows\n\n{:28} {:>10} {:>10} {:>10} {:>10} {:>10} {:>12}", size / 1_000_000, file.rows(), "column", "ns/value", "in parts", "one in 50", "Parquet", "kernels", "compiled, µs");
+    println!("{} MB, {} rows\n\n{:28} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>12}", size / 1_000_000, file.rows(), "column", "bytes", "ns/value", "in parts", "one in 50", "in rows", "Parquet", "kernels", "compiled, µs");
     let mut all_compiled = Compiled::default();
     let columns = &file.schema().facts.columns;
     for (number, column) in columns.iter().enumerate() {
         let name = &file.schema().names[number];
-        if column.ty.stored() == ColumnType::Text || !wanted.is_empty() && !wanted.contains(&name) {
+        if !wanted.is_empty() && !wanted.contains(&name) {
             continue;
         }
         let fetched = block_on(file.read(&[number], 0..file.rows())).unwrap();
@@ -104,7 +107,7 @@ fn main() {
             for start in (0..file.rows()).step_by(part) {
                 let mut batches = scan.batches(&[(number, column.ty)], start..start + part);
                 while let Some(mut batch) = batches.next() {
-                    black_box(batch.all(0).unwrap());
+                    black_box(batch.read(0, None).unwrap());
                 }
             }
         };
@@ -117,34 +120,66 @@ fn main() {
             let scan = file.scan(&fetched, &Unlimited);
             let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows() / BATCH * BATCH);
             while let Some(mut batch) = batches.next() {
-                black_box(batch.some(0, &some).unwrap());
+                black_box(batch.read(0, Some(&some)).unwrap());
             }
         }) / (file.rows() / BATCH * some.len()).max(1) as f64;
         all_compiled = Compiled { kernels: all_compiled.kernels + compiled.kernels, time: all_compiled.time + compiled.time };
+        let (mut texts, has_codes) = (vec![], Cell::new(false));
+        let mut each_text = |then: &mut dyn FnMut(&[Bytes])| {
+            let scan = file.scan(&fetched, &Unlimited);
+            let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows());
+            while let Some(mut batch) = batches.next() {
+                let count = batch.rows().len();
+                match batch.read(0, None).unwrap() {
+                    Values::Rows(batch) => then(unsafe { std::slice::from_raw_parts(batch.values.cast(), count) }),
+                    Values::Texts(Texts { values: TextValues::Codes(codes, Dictionary { entries, .. }), count, .. }) => {
+                        has_codes.set(true);
+                        texts.clear();
+                        texts.extend((0..count).map(|i| unsafe { *entries.add(*codes.add(i) as usize) }));
+                        then(&texts);
+                    }
+                    Values::Texts(_) => unreachable!("texts without codes come with a value for each row"),
+                }
+            }
+        };
+        let is_text = column.ty.stored() == ColumnType::Text;
+        let mut bytes = 0;
+        if is_text {
+            each_text(&mut |texts| bytes += texts.iter().map(|text| text.len()).sum::<usize>());
+        }
+        let in_rows = is_text.then(|| best(|| each_text(&mut |texts| _ = black_box(texts))) / file.rows() as f64).filter(|_| has_codes.get());
         let has_parquet = files.iter().any(|path| path.ends_with(".parquet"));
         let parquet = (has_parquet && !column.bounds.nullable && !column.ty.is_time_of_day()).then(|| {
+            if is_text {
+                let mut all = vec![];
+                each_text(&mut |texts| all.extend(texts.iter().map(|text| Some(unsafe { text.bytes() }.to_vec()))));
+                engine.add("m", MemoryTable::new(vec![(name.clone(), MemoryColumn::text(&all))]));
+                return parquet(&engine, &format!("octet_length(\"{name}\")"), file.rows());
+            }
+            if !matches!(column.ty, Type::Int32 | Type::Int64 | Type::Float32 | Type::Float64 | Type::Decimal { .. } | Type::Small(_)) {
+                return None;
+            }
             let mut values = vec![];
             let scan = file.scan(&fetched, &Unlimited);
             let mut batches = scan.batches(&[(number, column.ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
-                let (count, batch) = (batch.rows().len(), batch.all(0).unwrap());
+                let (count, Values::Rows(batch)) = (batch.rows().len(), batch.read(0, None).unwrap()) else { unreachable!("it has numbers") };
                 values.extend((0..count).map(|row| unsafe { if column.ty.stored() == ColumnType::Int32 { batch.values.cast::<i32>().add(row).read_unaligned() as i64 } else { batch.values.cast::<i64>().add(row).read_unaligned() } }));
             }
             engine.add("m", MemoryTable::new(vec![(name.clone(), MemoryColumn::typed(column.ty, &values))]));
-            parquet(&engine, name, column.ty, file.rows())
+            parquet(&engine, &format!("\"{name}\""), file.rows())
         }).flatten();
-        println!("{name:28} {time:10.3} {in_parts:10.3} {few:10.3} {:>10} {:10} {:12}", parquet.map_or("-".into(), |time| format!("{time:.3}")), compiled.kernels, compiled.time.as_micros());
+        let maybe = |time: Option<f64>| time.map_or("-".into(), |time| format!("{time:.3}"));
+        let bytes = maybe(is_text.then(|| bytes as f64 / file.rows() as f64));
+        println!("{name:28} {bytes:>10} {time:10.3} {in_parts:10.3} {few:10.3} {:>10} {:>10} {:10} {:12}", maybe(in_rows), maybe(parquet), compiled.kernels, compiled.time.as_micros());
     }
-    println!("{:72} {:10} {:12}", "together", all_compiled.kernels, all_compiled.time.as_micros());
+    println!("{:94} {:10} {:12}", "together", all_compiled.kernels, all_compiled.time.as_micros());
 }
 
 /// The same for our engine over Parquet.
-fn parquet(engine: &Engine, name: &str, ty: Type, rows: usize) -> Option<f64> {
-    if !matches!(ty, Type::Int32 | Type::Int64 | Type::Float32 | Type::Float64 | Type::Decimal { .. } | Type::Small(_)) {
-        return None;
-    }
+fn parquet(engine: &Engine, value: &str, rows: usize) -> Option<f64> {
     let sum = |table: &str| {
-        let query = format!("SELECT sum(\"{name}\") FROM {table}");
+        let query = format!("SELECT sum({value}) FROM {table}");
         engine.query(&query).unwrap();
         best(|| _ = black_box(engine.query(&query).unwrap())) / rows as f64
     };

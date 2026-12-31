@@ -295,7 +295,7 @@ async fn indexes_and_limits() {
     let mut plans: Vec<Plan> = filters.iter().map(|filter| Plan::new(relation, &columns, filter.clone(), None)).collect();
     let expected = snapshot.explain(&plans.iter().collect::<Vec<_>>()).await.unwrap();
     for (((hints, is_for_index, rows), expected), plan) in cases.iter().zip(expected).zip(&mut plans) {
-        assert_eq!(expected.is_for_index(relation), *is_for_index, "{hints:?}, {expected:?}");
+        assert_eq!(expected.is_for_index(relation, 1), *is_for_index, "{hints:?}, {expected:?}");
         // It's only an estimate, from a random sample.
         assert!(expected.rows >= 1.0 && (expected.rows < 20_000.0) == (*rows < 10_000), "{hints:?}, {expected:?}");
         for _ in 0..2 {

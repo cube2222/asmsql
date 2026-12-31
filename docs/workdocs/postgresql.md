@@ -103,7 +103,7 @@ They come from the [hints](extensions.md) of a scan, and the engine looks at eve
 
 1. **Small tables,** up to 1,000 pages: one query with all conditions.
 2. **Without a condition that's passed on:** ranges of pages.
-3. **Otherwise, ask `EXPLAIN`.** If PostgreSQL would use an index and expects at most 5% of the rows, it's one query, and otherwise ranges with the conditions.
+3. **Otherwise, ask `EXPLAIN`.** If PostgreSQL would use an index and has to look at no more than 5% of the rows for that, it's one query, and otherwise ranges with the conditions. That's the largest number of rows in its plan, and not what's left after all conditions.
 
 In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server. (`RemoteTable::prepare`)
 
@@ -117,8 +117,8 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 | | What we do |
 |---|---|
-| There's an index, and at most 5% of the rows are expected | 1,000 keys for each query, on all connections |
-| At most 10,000 keys, and at most a quarter of the rows | Ranges of pages, with the keys as a condition |
+| There's an index, and at most 5% of the rows are expected | 1,000 keys for each query, on all connections (done) |
+| At most 10,000 keys, and at most a quarter of the rows | Ranges of pages, with the keys as a condition (done, without looking at the part of the rows) |
 | Everything else | Ranges of pages, and our own lookup |
 
 - **If the rows of a key are next to each other,** an index is worth it for up to a quarter of the rows. `pg_stats.correlation` says how much that's the case, as an estimate.
@@ -251,7 +251,9 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
    - Left: the planner.
 5. **Keys from joins.**
-6. **Cancelling, replicas, PgBouncer and `postgres_query`.**
+   - Done: 1,000 at a time over an index, or as a condition for each range.
+   - Left: more than 10,000. The engine doesn't list them, because of `FEW_KEYS` in `runtime/src/joins/table.rs`. For PostgreSQL, 100,000 would be [worth it](../research/20261230-postgresql.md#whole-queries-of-ours). Correcting itself is also left.
+6. **Replicas, PgBouncer and `postgres_query`.** Cancelling is done.
 7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 
 ## Choices

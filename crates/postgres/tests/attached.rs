@@ -7,7 +7,7 @@ use random::number;
 use extension::{Facts, SourceKind, Zone};
 use postgres::Postgres as Source;
 use runtime::{Cancel, Engine, Options};
-use std::{fs, sync::{LazyLock, Mutex, MutexGuard}, thread::available_parallelism};
+use std::{fs, sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc::channel}, thread::{self, available_parallelism}, time::Duration};
 use tokio::runtime::Runtime;
 
 type Rows = Vec<Vec<Option<String>>>;
@@ -73,8 +73,8 @@ impl Data {
         self.turn.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn engine(&self, threads: usize) -> Engine {
-        Engine::new(Options { threads, ..Options::default() }).with_source(Source)
+    fn engine(&self, threads: usize) -> Arc<Engine> {
+        Arc::new(Engine::new(Options { threads, ..Options::default() }).with_source(Source))
     }
 
     /// Replaces names such as `{orders}`, and attaches the server.
@@ -90,12 +90,12 @@ impl Data {
     }
 
     /// The rows of a query, in any order.
-    fn compare(&self, engine: &Engine, sql: &str) -> Rows {
+    fn compare(&self, engine: &Arc<Engine>, sql: &str) -> Rows {
         self.compare_mixed(engine, sql, &[])
     }
 
     /// The same, but only those of its tables are on the server for which it says so.
-    fn compare_mixed(&self, engine: &Engine, sql: &str, places: &[bool]) -> Rows {
+    fn compare_mixed(&self, engine: &Arc<Engine>, sql: &str, places: &[bool]) -> Rows {
         let mut mixed = sql.to_string();
         // From the last one on, so that the others stay where they are.
         for (at, _) in sql.match_indices('{').zip(places).filter(|(_, on_server)| !**on_server).map(|(found, _)| found).collect::<Vec<_>>().into_iter().rev() {
@@ -132,9 +132,14 @@ impl Data {
     }
 }
 
-fn rows(engine: &Engine, sql: &str) -> Result<Rows, String> {
-    let result = engine.query(sql).map_err(|error| error.to_string())?;
-    Ok(result.rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect()).collect())
+/// On a thread that nobody waits for, so a query that never ends is a test that fails.
+fn rows(engine: &Arc<Engine>, sql: &str) -> Result<Rows, String> {
+    let (engine, whole, (sender, result)) = (engine.clone(), sql.to_string(), channel());
+    thread::spawn(move || {
+        let result = engine.query(&whole).map_err(|error| error.to_string());
+        _ = sender.send(result.map(|result| result.rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect()).collect()));
+    });
+    result.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("it goes on: {}", sql.split_once("; ").map_or(sql, |(_, query)| query)))
 }
 
 #[test]
@@ -168,6 +173,8 @@ fn errors() {
         let error = rows(&engine, &format!("ATTACH '{}' AS pg ({options}); SELECT 5", data.server.url("trusted"))).unwrap_err();
         assert!(error.contains(why), "{error}");
     }
+    // Also after an error, nobody just leaves.
+    assert_eq!(data.server.log().lines().filter(|line| line.contains("unexpected EOF")).collect::<Vec<_>>(), [""; 0]);
     let one = format!("ATTACH '{}' AS pg (CONNECTIONS 1); SELECT count(*) FROM pg.orders", data.server.url("trusted"));
     assert_eq!(rows(&engine, &one).unwrap(), [[Some(ORDERS.to_string())]]);
     // Nothing is wrong as long as nobody needs it.
@@ -423,6 +430,14 @@ fn asks_for_little() {
     let (rows, sql) = asked("SELECT sum(t.a) FROM (VALUES (5), (50), (500)) AS k(id) JOIN pg.t AS t ON t.id = k.id");
     assert_eq!(rows, one(555));
     assert!(sql.last().unwrap().contains("\"id\" = ANY ($1)") && !sql.last().unwrap().contains("ctid"), "{sql:?}");
+    // Many of them, some at a time. The server says first whether it uses the index for that.
+    let (rows, sql) = asked("SELECT count(*), count(DISTINCT t.id) FROM generate_series(1, 5000) AS k(id) JOIN pg.t AS t ON t.id = 2 * k.id");
+    assert_eq!(rows, [[Some("5000".to_string()), Some("5000".to_string())]]);
+    assert!(sql.len() == 6 && sql[0].starts_with("EXPLAIN") && sql.iter().all(|sql| sql.contains("\"id\" = ANY ($1)") && !sql.contains("ctid")), "{sql:?}");
+    // An index would find 10% of the rows here, of which other conditions leave few. Going through all pages with several connections is faster.
+    let (rows, sql) = asked("SELECT count(*) FROM pg.t WHERE a < 100 AND b = 3");
+    assert_eq!(rows.len(), 1);
+    assert!(sql[0].starts_with("EXPLAIN") && sql.len() > 3 && sql[1..].iter().all(|sql| sql.contains("ctid")), "{sql:?}");
     // A view.
     let (rows, sql) = asked("SELECT count(*) FROM pg.v WHERE id <= 70");
     assert_eq!(rows, one(50));

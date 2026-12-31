@@ -4,7 +4,7 @@
 //! can share a table without agreeing on anything before.
 
 use crate::{
-    Canceller, Column, Connection, Error, Event, Query, Result, Rows, Server,
+    Canceller, Column, Connection, Error, Event, Query, Result, Rows, Server, Table,
     catalog::{Name, Pages, Questions, Relation, relations},
     conditions::Filter,
     kernels::{Field, Shape},
@@ -115,13 +115,24 @@ impl Snapshot {
         let counted = Counted::new(&count);
         let mut connection = server.connect(&[&first[..], &questions.queries(&parameters)].concat()).await?;
         // Thousands of columns with their statistics have a few MB.
-        let results = connection.tables(256 << 20).await?;
-        let [_, _, exported, _, about @ ..] = &results[..] else { return Err(Error::Broken("some answers are missing".into())) };
-        let name = exported.rows.first().and_then(|row| row.first()?.clone()).and_then(|name| String::from_utf8(name).ok()).ok_or(Error::Broken("the snapshot has no name".into()))?;
-        let relations = relations(names, about)?;
+        let results = connection.tables(256 << 20).await;
+        let (name, relations) = match results.and_then(|results| Snapshot::known(names, &results)) {
+            Ok(known) => known,
+            Err(error) => {
+                server.start(&Handle::current(), connection.close());
+                return Err(error);
+            }
+        };
         let is_utf8 = connection.session().parameters.get("server_encoding").is_some_and(|encoding| encoding == "UTF8");
         let idle = Mutex::new(vec![Open { connection, is_first: true, _counted: counted }]);
         Ok((Arc::new(Snapshot { server, name, idle, count, most: most_connections.max(1), is_utf8, runtime: Handle::current() }), relations))
+    }
+
+    /// Its name, and the tables, from the answers to the first queries.
+    fn known(names: &[Name], results: &[Table]) -> Result<(String, Vec<Relation>)> {
+        let [_, _, exported, _, about @ ..] = results else { return Err(Error::Broken("some answers are missing".into())) };
+        let name = exported.rows.first().and_then(|row| row.first()?.clone()).and_then(|name| String::from_utf8(name).ok()).ok_or(Error::Broken("the snapshot has no name".into()))?;
+        Ok((name, relations(names, about)?))
     }
 
     /// Whether the server has its texts in UTF-8.
@@ -192,6 +203,8 @@ impl Drop for Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Expected {
     pub rows: f64,
+    /// How many it has to look at for that. An index can find far more than what other conditions leave.
+    pub found: f64,
     /// Whether it finds them with an index, and never goes through a whole table.
     pub uses_index: bool,
 }
@@ -199,14 +212,18 @@ pub struct Expected {
 impl Expected {
     /// Such as `Index Scan using t_pkey on t  (cost=0.29..8.31 rows=1 width=10)`, with more lines for what's below that.
     fn new(lines: &[String]) -> Option<Expected> {
-        let rows = lines.first()?.split_once(" rows=")?.1.split(' ').next()?.parse().ok()?;
+        let rows_of = |line: &String| line.split_once(" rows=")?.1.split(' ').next()?.parse::<f64>().ok();
+        let rows = rows_of(lines.first()?)?;
+        let found = lines.iter().filter_map(rows_of).fold(rows, f64::max);
         let has = |text: &str| lines.iter().any(|line| line.contains(text));
-        Some(Expected { rows, uses_index: (has("Index Scan") || has("Index Only Scan")) && !has("Seq Scan") })
+        Some(Expected { rows, found, uses_index: (has("Index Scan") || has("Index Only Scan")) && !has("Seq Scan") })
     }
 
     /// Whether a [single query](Plan::use_index) with an index is better than going through all pages. With more rows, both take about as long, and several connections can only share the second way.
-    pub fn is_for_index(&self, relation: &Relation) -> bool {
-        self.uses_index && relation.estimated_rows.is_none_or(|all| self.rows <= all * MOST_BY_INDEX)
+    ///
+    /// It can also be one of `parts` that find about as many rows each.
+    pub fn is_for_index(&self, relation: &Relation, parts: usize) -> bool {
+        self.uses_index && relation.estimated_rows.is_none_or(|all| self.found * parts as f64 <= all * MOST_BY_INDEX)
     }
 }
 
@@ -219,6 +236,8 @@ pub struct Plan {
     /// If it's about [groups](crate::groups::Grouped).
     groups: Option<Groups>,
     pub filter: Filter,
+    /// If each query gets another filter, with some of the keys that are needed. Then there are no ranges of pages.
+    parts: Vec<Filter>,
     /// If any rows do, how many are enough. Each range returns at most as many.
     enough: Option<usize>,
     /// Only the rows of so many percent of the pages, from everywhere in the table.
@@ -303,7 +322,7 @@ impl Plan {
         let pages = relation.pages.filter(|pages| !is_short && (filter.is_empty() || pages.all > PAGES_PER_CONNECTION));
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
         let table = format!("{}.{}", quoted(&relation.schema), quoted(&relation.name));
-        Plan { list, table, groups, filter, enough, sample: None, shape, columns: columns.collect(), pages, rows_per_page }
+        Plan { list, table, groups, filter, parts: vec![], enough, sample: None, shape, columns: columns.collect(), pages, rows_per_page }
     }
 
     fn sql(&self, range: Range) -> String {
@@ -313,7 +332,7 @@ impl Plan {
             Range { first, end: None, .. } => vec![format!("ctid >= '({first},0)'")],
             Range { first, end: Some(end), .. } => vec![format!("ctid >= '({first},0)'"), format!("ctid < '({end},0)'")],
         };
-        conditions.extend_from_slice(self.filter.conditions());
+        conditions.extend_from_slice(self.filter_of(range).conditions());
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
         let limit = self.enough.map_or(String::new(), |enough| format!(" LIMIT {enough}"));
         let (list, groups) = match &self.groups {
@@ -372,12 +391,27 @@ impl Plan {
 
     /// Asks a connection for a range.
     fn ask(&self, connection: &mut Connection, range: Range) -> Result<()> {
-        connection.send(&[Query { parameters: &self.filter.parameters(), ..Query::new(&self.sql(range)) }])
+        connection.send(&[Query { parameters: &self.filter_of(range).parameters(), ..Query::new(&self.sql(range)) }])
     }
 
     /// With an index, and few rows, everything is a single query. The server has said that it would do that.
     pub fn use_index(&mut self) {
         self.pages = None;
+    }
+
+    /// The same for a lot of keys, where each query gets some of them. All of these filters together are the one of the plan.
+    pub fn use_index_for_parts(&mut self, parts: Vec<Filter>) {
+        (self.pages, self.rows_per_page, self.parts) = (None, 1, parts);
+    }
+
+    fn filter_of(&self, range: Range) -> &Filter {
+        self.parts.get(range.part).unwrap_or(&self.filter)
+    }
+
+    /// How many connections it's worth.
+    fn connections(&self) -> usize {
+        let of_pages = self.pages.map_or(0, |pages| pages.all / PAGES_PER_CONNECTION) as usize;
+        of_pages.max(self.parts.len()).max(1)
     }
 
     /// Whether the server really sends what was planned. Somebody could have changed the table since then.
@@ -415,15 +449,24 @@ struct Range {
     is_all: bool,
     /// Whether each row should come as a group of its own.
     as_rows: bool,
+    /// Which [part](Plan::use_index_for_parts) of the keys it's about.
+    part: usize,
 }
 
 impl Range {
-    const ALL: Range = Range { first: 0, end: None, is_all: true, as_rows: false };
+    const ALL: Range = Range { first: 0, end: None, is_all: true, as_rows: false, part: 0 };
+
+    /// Rows of different parts have different numbers, as long as none of them has a billion.
+    fn of_part(part: usize) -> Range {
+        Range { first: (part as u64) << 30, part, ..Range::ALL }
+    }
 }
 
 /// Decides which range comes next.
 struct Ranges {
     pages: Option<Pages>,
+    /// If it's about parts of the keys instead, how many these are.
+    parts: usize,
     next: u64,
     /// How many pages it gets.
     size: u64,
@@ -436,8 +479,8 @@ struct Ranges {
 }
 
 impl Ranges {
-    fn new(pages: Option<Pages>, connections: u64) -> Ranges {
-        Ranges { pages, next: 0, size: FIRST_PAGES, is_done: false, connections, returned: vec![], as_rows: false }
+    fn new(pages: Option<Pages>, parts: usize, connections: u64) -> Ranges {
+        Ranges { pages, parts, next: 0, size: FIRST_PAGES, is_done: false, connections, returned: vec![], as_rows: false }
     }
 
     /// Takes the next one.
@@ -446,15 +489,20 @@ impl Ranges {
             return self.returned.pop();
         }
         let first = self.next;
+        if self.parts > 0 {
+            self.next += 1;
+            self.is_done = self.next == self.parts as u64;
+            return Some(Range::of_part(first as usize));
+        }
         let Some(Pages { most, .. }) = self.pages else {
             self.is_done = true;
-            return Some(Range { first, end: None, is_all: true, as_rows: self.as_rows });
+            return Some(Range { as_rows: self.as_rows, ..Range::ALL });
         };
         // At the end, all connections should be busy for about as long.
         let size = self.size.min((most.saturating_sub(first) / (2 * self.connections)).max(FIRST_PAGES));
         self.next = first + size;
         self.is_done = self.next >= most;
-        Some(Range { first, end: (!self.is_done).then_some(self.next), is_all: first == 0 && self.is_done, as_rows: self.as_rows })
+        Some(Range { first, end: (!self.is_done).then_some(self.next), is_all: first == 0 && self.is_done, as_rows: self.as_rows, part: 0 })
     }
 
     /// A range is finished, and took this long. The next ones should take about [`TIME`].
@@ -517,11 +565,10 @@ struct Busy {
 
 impl Scan {
     pub fn new(snapshot: Arc<Snapshot>, plan: Arc<Plan>) -> Scan {
-        let pages = plan.pages.map_or(0, |pages| pages.all);
         // There's nothing to ask if no row matches.
         let stage = if plan.filter.is_never { Stage::All } else { Stage::New };
-        let most = (pages / PAGES_PER_CONNECTION).clamp(1, snapshot.most as u64) as usize;
-        let mut ranges = Ranges::new(plan.pages, most as u64);
+        let most = plan.connections().min(snapshot.most);
+        let mut ranges = Ranges::new(plan.pages, plan.parts.len(), most as u64);
         ranges.as_rows = plan.has_too_many_groups();
         Scan { ranges, snapshot, plan, running: vec![], most, stage }
     }
@@ -559,7 +606,10 @@ impl Scan {
                     self.give_back(busy);
                     Ok(None)
                 }
-                Happened::Event(_, Err(error)) => Err(error),
+                Happened::Event(busy, Err(error)) => {
+                    self.recover(busy.open);
+                    Err(error)
+                }
                 Happened::Opened(range, Ok(open)) => {
                     self.wait_for(Busy { open, ranges: [range].into(), rows: 0, started: Instant::now() });
                     Ok(None)
@@ -581,7 +631,7 @@ impl Scan {
                     return Ok(part);
                 }
                 Err(error) => {
-                    self.running.clear();
+                    self.start_to_stop();
                     self.stage = Stage::All;
                     return Err(error);
                 }
@@ -621,15 +671,20 @@ impl Scan {
     /// Leaves the ranges of a connection to others. If there are none, it's tried again, best with the first one.
     fn give_back(&mut self, Busy { open, ranges, .. }: Busy) {
         self.ranges.returned.extend(ranges);
+        self.recover(open);
+        if self.running.is_empty() {
+            self.add_connections(1);
+        }
+    }
+
+    /// Makes a connection usable again on which a query has failed, if that's possible.
+    fn recover(&self, open: Open) {
         let snapshot = self.snapshot.clone();
         self.snapshot.server.start(&self.snapshot.runtime, async move {
             if let Ok(Some(open)) = timeout(PATIENCE, open.go_back()).await {
                 snapshot.idle.lock().unwrap().push(open);
             }
         });
-        if self.running.is_empty() {
-            self.add_connections(1);
-        }
     }
 
     fn wait_for(&mut self, mut busy: Busy) {

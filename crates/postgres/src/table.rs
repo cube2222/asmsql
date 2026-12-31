@@ -25,6 +25,9 @@ const SAMPLED_PAGES: u64 = 100;
 /// If a unique index has a condition with no more keys than this, the server certainly uses it.
 const FEW_KEYS: usize = 100;
 
+/// How many keys an index gets at a time. With 10,000 at once, the server goes through the whole table instead, and that takes far longer than ten times as long as this.
+const KEYS_AT_ONCE: usize = 1000;
+
 /// How many bytes can wait for our threads. The server and the network are slower than these, so there's rarely more than a few buffers.
 const AHEAD: usize = 64 << 20;
 
@@ -35,8 +38,19 @@ pub struct RemoteTable {
     /// The columns that can be read, as they are numbered in the schema.
     columns: Vec<(usize, ReadingColumn)>,
     schema: Schema,
-    /// Conditions about which the server was asked, and whether an index is best for them.
-    asked: Mutex<Vec<(Filter, bool)>>,
+    /// The best way for some conditions, if the server was asked about that or if it's clear.
+    known: Mutex<Vec<(Filter, Way)>>,
+}
+
+/// How a table is read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// In ranges of pages.
+    Pages,
+    /// With a single query, which uses an index.
+    Index,
+    /// The same with [some of the keys](RemoteTable::parts) for each query.
+    Parts,
 }
 
 impl RemoteTable {
@@ -48,7 +62,7 @@ impl RemoteTable {
         if let Some(estimated) = relation.estimated_rows.or(relation.pages.map(|pages| pages.all as f64 * USUAL_ROWS)) {
             schema.facts.estimated_rows = Estimate((estimated as usize).min(most));
         }
-        RemoteTable { columns: readable(&relation.columns, zone), snapshot, relation, schema, asked: Mutex::default() }
+        RemoteTable { columns: readable(&relation.columns, zone), snapshot, relation, schema, known: Mutex::default() }
     }
 
     /// Whether nobody knows how many rows there are, as for a view.
@@ -97,6 +111,31 @@ impl RemoteTable {
         keys.any(|column| self.relation.indexes.iter().any(|index| index.is_unique && index.method == "btree" && index.columns == [Some(column)]))
     }
 
+    /// If there are many keys for an index: the filters that together are the one for these hints, each with some of the keys.
+    fn parts(&self, hints: &Hints) -> Vec<Filter> {
+        let has_index = |column: usize| self.relation.indexes.iter().any(|index| index.method == "btree" && index.columns.first() == Some(&Some(self.columns[column].0)));
+        let mut parts = vec![];
+        if let Some(number) = hints.key_conditions.iter().position(|condition| condition.numbers.len() > KEYS_AT_ONCE && has_index(condition.column)) {
+            for some in hints.key_conditions[number].numbers.chunks(KEYS_AT_ONCE) {
+                let mut hints = hints.clone();
+                hints.key_conditions[number].numbers = some.into();
+                parts.push(self.filter(&hints));
+            }
+        } else if let Some(number) = hints.text_key_conditions.iter().position(|condition| condition.texts.len() > KEYS_AT_ONCE && has_index(condition.column)) {
+            for some in hints.text_key_conditions[number].texts.chunks(KEYS_AT_ONCE) {
+                let mut hints = hints.clone();
+                hints.text_key_conditions[number].texts = some.into();
+                parts.push(self.filter(&hints));
+            }
+        }
+        parts.retain(|part| !part.is_never);
+        parts
+    }
+
+    fn known_way(&self, filter: &Filter) -> Option<Way> {
+        self.known.lock().unwrap().iter().find(|(known, _)| known == filter).map(|(_, way)| *way)
+    }
+
     /// With the name of the table, because the engine only knows the one of the query.
     fn error(&self, error: Error) -> extension::Error {
         let Relation { schema, name, .. } = &self.relation;
@@ -115,17 +154,23 @@ impl Table for RemoteTable {
             let filter = self.filter(hints);
             let plan = Plan::new(&self.relation, &self.columns, filter.clone(), None);
             // Small tables and views are a single query anyway.
-            if filter.is_empty() || filter.is_never || !plan.has_ranges() || !self.has_index_for(hints) || self.asked.lock().unwrap().iter().any(|(asked, _)| *asked == filter) {
+            if filter.is_empty() || filter.is_never || !plan.has_ranges() || !self.has_index_for(hints) || self.known_way(&filter).is_some() {
                 return Ok(());
             }
-            if self.is_by_unique_key(hints) {
-                self.asked.lock().unwrap().push((filter, true));
-                return Ok(());
-            }
-            let expected = self.snapshot.explain(&[&plan]).await.map_err(|error| self.error(error))?;
-            if let Some(expected) = expected.first() {
-                self.asked.lock().unwrap().push((filter, expected.is_for_index(&self.relation)));
-            }
+            let parts = self.parts(hints);
+            let way = if self.is_by_unique_key(hints) {
+                Way::Index
+            } else {
+                // One of the parts says enough about the others.
+                let (plan, of_parts) = match parts.first() {
+                    Some(part) if parts.len() > 1 => (Plan::new(&self.relation, &self.columns, part.clone(), None), Way::Parts),
+                    _ => (plan, Way::Index),
+                };
+                let expected = self.snapshot.explain(&[&plan]).await.map_err(|error| self.error(error))?;
+                let Some(expected) = expected.first() else { return Ok(()) };
+                if expected.is_for_index(&self.relation, if of_parts == Way::Parts { parts.len() } else { 1 }) { of_parts } else { Way::Pages }
+            };
+            self.known.lock().unwrap().push((filter, way));
             Ok(())
         })
     }
@@ -146,10 +191,19 @@ impl Table for RemoteTable {
             plan
         } else {
             let mut plan = Plan::new(&self.relation, &columns, self.filter(hints), hints.enough);
-            if self.asked.lock().unwrap().iter().any(|(asked, uses_index)| *uses_index && *asked == plan.filter) {
-                plan.use_index();
-            }
-            with.progress.note(&|| format!("PostgreSQL is asked for `{}`{}", plan.description(), if plan.has_ranges() { ", some pages at a time" } else { "" }));
+            let how = match self.known_way(&plan.filter) {
+                Some(Way::Index) => {
+                    plan.use_index();
+                    ""
+                }
+                Some(Way::Parts) => {
+                    plan.use_index_for_parts(self.parts(hints));
+                    ", some keys at a time"
+                }
+                _ if plan.has_ranges() => ", some pages at a time",
+                _ => "",
+            };
+            with.progress.note(&|| format!("PostgreSQL is asked for `{}`{how}", plan.description()));
             plan
         };
         let plan = Arc::new(plan);

@@ -94,6 +94,65 @@ CPU seconds of our own process for 6M rows, without the kernel:
 - **DuckDB also calculated a sum or a maximum of each column,** and we didn't. What that takes over a table of its own is subtracted (2 to 54 ns), and so are the 0.21 s that it takes to start.
 
 <a id="whole-queries-within-postgresql"></a>
+## Whole queries of ours
+
+TPC-H at scale factor 1 on the same machine, over a socket, with an index for each key, `l_shipdate` and `o_orderdate`. Alone on 2026-12-31, the middle of three runs, in ms. DuckDB is 2.0.1 with 8 threads. Ours connects for each statement, which is about 8 ms of each time. DuckDB was connected already.
+
+| | Ours | DuckDB, which hands over the query | DuckDB without that |
+|---|---|---|---|
+| Q1 | 464 | 845 | 434 |
+| Q3 | 300 | 239 | 267 |
+| Q5 | 244 | 334 | 345 |
+| Q6 | 129 | 184 | 89 |
+| Q12 | 219 | 211 | 174 |
+| Q14 | 118 | 146 | 99 |
+| Q18 | 227 | 1,813 | 313 |
+| Q3, only `lineitem` there and the others in Parquet | 254 | 214 | 214 |
+| Q12, only `orders` there | 83 | 70 | 71 |
+| Q14, only `part` there | 33 | 35 | 35 |
+| `lineitem` joined with 100 keys from a file | 13 | 221 | 222 |
+| With 1,000 keys | 17 | 222 | 219 |
+| With 10,000 keys | 49 | 221 | 230 |
+| With 100,000 keys | 256 | 227 | 226 |
+| One day of `lineitem`, with an index | 12 | 2 | 73 |
+| One order, all columns | 9 | 2 | 2 |
+| `LIMIT 10` | 9 | 1 | 1 |
+| `count(*)` | 107 | 73 | 140 |
+
+- **Keys from a join are where we gain most,** because DuckDB doesn't pass them on. Beyond 10,000 rows, our joins don't list the keys anymore, so only the smallest and largest one count.
+- **If most of a table is read, the number of connections decides.** DuckDB had 8, and we have at most 4. With the same number, in ms:
+
+  | | Ours: 4 | DuckDB: 4 threads | Ours: 8 | DuckDB: 8 threads |
+  |---|---|---|---|---|
+  | Q1 | 463 | 515 | 353 | 433 |
+  | Q3 | 299 | 312 | 224 | 252 |
+  | Q6 | 128 | 117 | 100 | 92 |
+  | Q12 | 218 | 214 | 162 | 168 |
+  | Q14 | 119 | 123 | 120 | 101 |
+  | Q3, only `lineitem` there | 252 | 259 | 187 | 210 |
+  | With 100,000 keys | 254 | 269 | 191 | 228 |
+
+- **A whole call with a small query,** with starting the program, takes about 10 ms, and 60 with DuckDB, which first has to load its extension and look at all tables. The second statement of a call takes 7 to 8 ms for us, and 1 to 2 for DuckDB, because we connect again.
+
+**What keys cost the server,** for 5,500 of the 110,608 pages of `lineitem` and four columns, on one connection. Without any keys, that's 65 ms:
+
+| Keys, as `l_orderkey = ANY (...)` | 1,000 | 10,000 | 50,000 | 150,000 | 400,000 |
+|---|---|---|---|---|---|
+| ms | 13 | 16 | 27 | 50 | 113 |
+
+So up to about 100,000 keys are worth it as a condition, if few rows match. And with an index, in groups and one after the other:
+
+| Keys in each query | 100 | 300 | 1,000 | 3,000 | 10,000 |
+|---|---|---|---|---|---|
+| 10,000 keys | 85 | 77 | 79 | 82 | 446 |
+| 50,000 keys | 282 | 264 | 265 | 255 | 1,637 |
+
+With 10,000 at once, PostgreSQL goes through the whole table.
+
+**An index isn't better just because few rows come back.** For Q6, `l_shipdate` finds 15% of the rows, of which other conditions leave 2%. That took 290 ms on one connection, and 241 with ranges of pages on four (both next to other jobs). So it counts what the index has to find, which is in the plan as well.
+
+**A query can wait for itself.** If somebody wants to change a table that one of our connections is reading, they wait for us, and everybody who comes later waits for them, also our other connections. PostgreSQL doesn't see a deadlock, because the first connection only waits for its client. `pg_dump` has the same problem with several jobs, and [ends with an error](https://www.postgresql.org/docs/18/app-pgdump.html) then (see `--jobs`). Our other connections give up after a second, and the first one reads the rest.
+
 ## Whole queries within PostgreSQL
 
 **DuckDB 2.0.1 hands over whole queries** if its extension can translate everything in them: joins, groups, conditions and functions. Only the result comes back then, with a single `COPY`. The setting is `pg_enable_remote_pushdown`, and it's on by default. `pg_debug_show_queries` shows what it sends. If anything can't be translated, such as `approx_count_distinct`, it reads all pages in ranges, as before. A small table that's in DuckDB doesn't change that: its keys aren't passed on.

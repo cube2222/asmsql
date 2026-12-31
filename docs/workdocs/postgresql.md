@@ -198,7 +198,16 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **With as many groups as rows, it costs six times as much,** and everything still has to be sent. With 90,000 groups for 6M rows, it was twice as much, and 2% of the bytes.
 - **The number of different values from `pg_stats` says before** which case it is, and the first ranges say it for sure. If a range with at least 100,000 rows returns more than a tenth of them as groups, the others are sent as rows. These limits are guesses.
 
-**What the planner would have to ask,** as a part of `takes`: can you do these groups and these aggregates, after these conditions? Groups and arguments are columns at first, and later expressions of the small type for conditions. The source answers for each aggregate: yes, or in which other form, such as sum and count. And for all of it: about how many rows come back. The result is a table again, with the groups and the partial aggregates as columns, where the same group can come several times. So the planner puts a normal grouping on top, which merges with `sum`, `min` and `max`. If the rows themselves come for some ranges, each is a group of its own, with 1 as its count and its value as the sum. So nobody has to know which ones these are.
+**What we'd want of the planner.** The source has everything for it in `groups.rs`:
+
+- **A single question,** `Table::grouped(conditions, keys, aggregates)`, which returns another table or nothing. Its columns are the keys and then the partial results, and for each aggregate, the source says how to merge them: add them up, take the smallest or largest, or divide a sum by a count.
+- **A normal grouping on top,** because the same group comes once for each range. Everything after it stays as it is, such as `HAVING` and `ORDER BY ... LIMIT`. If the rows come for some ranges after all, each is a group of its own, with 1 as its count and its value as the sum. So nobody has to know which ones these are.
+- **All conditions of the query have to be a part of the question,** and that's the largest difference to today. For rows, a hint may let too many of them through, because we look at each again. For groups, nobody can do that anymore. So the source has to say no unless each condition means exactly the same there. `Filter` doesn't know that yet: `x = 'a'` isn't exact if the collation ignores capital letters, and a constant that was moved to the next possible value is.
+- **Sums of whole numbers and decimals come with up to 38 digits,** and only the total has to fit. So the grouping on top adds up large decimals, and casts at the end.
+- **The source decides whether it's worth it,** because it has the statistics, and changes its mind after the first ranges.
+- **Before a join as well:** if the planner groups by the key of a join first, as it does for files, that's the same question.
+- **Only columns at first.** `date_trunc('month', placed)` and `price * amount` are common enough to be next, and need a small type for expressions.
+- **`count(DISTINCT x)`** needs nothing new, if the planner groups by `x` first and then counts.
 
 ## What runs there later
 

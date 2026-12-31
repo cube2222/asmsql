@@ -28,6 +28,10 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 const SETTINGS: &str = "SELECT set_config(name, CASE name WHEN 'TimeZone' THEN 'UTC' WHEN 'DateStyle' THEN 'ISO' WHEN 'client_connection_check_interval' THEN '10s' ELSE 'postgres' END, true)
 FROM pg_catalog.pg_settings WHERE name IN ('TimeZone', 'DateStyle', 'IntervalStyle', 'client_connection_check_interval')";
 
+/// For all connections but the first one. If somebody wants to change a table that we're reading, they wait for us, and everybody who comes later waits for them. So another connection of ours would wait for
+/// itself, and the server can't know that. The first one never has to wait for a table that it's reading already.
+const DONT_WAIT: &str = "SET LOCAL lock_timeout = '1s'";
+
 const EXPORT: &str = "SELECT pg_catalog.pg_export_snapshot()";
 
 /// Stopping a query is an error for the server, and after one, a transaction can only end. But others need the snapshot for as long as the transaction is there. So everything happens after this, and
@@ -57,6 +61,9 @@ const MOST_BY_INDEX: f64 = 0.05;
 /// If no more than this is enough, a single query is faster than several connections.
 const FEW_ROWS: usize = 100_000;
 
+/// What the server says after [`DONT_WAIT`].
+const LOCKED: &str = "55P03";
+
 /// How long to wait for a server that has to stop. What's on its way still has to be read. This only happens next to something else, and whoever waits for it at the end can have a limit of their own.
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -78,6 +85,8 @@ pub struct Snapshot {
 /// A connection that sees the snapshot. It counts until it's gone.
 struct Open {
     connection: Connection,
+    /// Whether it's the one that others have the snapshot from.
+    is_first: bool,
     _counted: Counted,
 }
 
@@ -111,7 +120,7 @@ impl Snapshot {
         let name = exported.rows.first().and_then(|row| row.first()?.clone()).and_then(|name| String::from_utf8(name).ok()).ok_or(Error::Broken("the snapshot has no name".into()))?;
         let relations = relations(names, about)?;
         let is_utf8 = connection.session().parameters.get("server_encoding").is_some_and(|encoding| encoding == "UTF8");
-        let idle = Mutex::new(vec![Open { connection, _counted: counted }]);
+        let idle = Mutex::new(vec![Open { connection, is_first: true, _counted: counted }]);
         Ok((Arc::new(Snapshot { server, name, idle, count, most: most_connections.max(1), is_utf8, runtime: Handle::current() }), relations))
     }
 
@@ -124,7 +133,7 @@ impl Snapshot {
     ///
     /// Whoever drops this doesn't stop it, because others need the connection.
     pub async fn explain(self: &Arc<Self>, plans: &[&Plan]) -> Result<Vec<Expected>> {
-        let Some(mut open) = self.idle.lock().unwrap().pop() else { return Ok(vec![]) };
+        let Some(mut open) = self.idle() else { return Ok(vec![]) };
         let sql: Vec<String> = plans.iter().map(|plan| format!("EXPLAIN {}", plan.sql(Range::ALL))).collect();
         let parameters: Vec<_> = plans.iter().map(|plan| plan.filter.parameters()).collect();
         let queries: Vec<Query> = sql.iter().zip(&parameters).map(|(sql, parameters)| Query { parameters, ..Query::new(sql).as_text() }).collect();
@@ -156,10 +165,17 @@ impl Snapshot {
     async fn open_another(&self, plan: &Plan, range: Range, counted: Counted) -> Result<Open> {
         // It's only made of letters and digits, but who knows what a server sends.
         let import = format!("SET TRANSACTION SNAPSHOT '{}'", self.name.replace('\'', "''"));
-        let mut connection = self.server.connect(&[BEGIN, &import, SETTINGS, REMEMBER].map(|sql| Query::new(sql).as_text())).await?;
+        let mut connection = self.server.connect(&[BEGIN, &import, SETTINGS, DONT_WAIT, REMEMBER].map(|sql| Query::new(sql).as_text())).await?;
         plan.ask(&mut connection, range)?;
         connection.tables(1 << 20).await?;
-        Ok(Open { connection, _counted: counted })
+        Ok(Open { connection, is_first: false, _counted: counted })
+    }
+
+    /// One that nobody uses. If the first one is free, it's that, so that it's usually the one that has a table open.
+    fn idle(&self) -> Option<Open> {
+        let mut idle = self.idle.lock().unwrap();
+        let first = idle.iter().position(|open| open.is_first);
+        first.map(|first| idle.swap_remove(first)).or_else(|| idle.pop())
     }
 }
 
@@ -538,6 +554,11 @@ impl Scan {
             }).await;
             let part = match happened {
                 Happened::Event(busy, Ok(event)) => self.handle(busy, event),
+                // Somebody wants to change the table, and waits for another connection of ours.
+                Happened::Event(busy, Err(Error::Server(error))) if error.code == LOCKED && !busy.open.is_first && busy.rows == 0 => {
+                    self.give_back(busy);
+                    Ok(None)
+                }
                 Happened::Event(_, Err(error)) => Err(error),
                 Happened::Opened(range, Ok(open)) => {
                     self.wait_for(Busy { open, ranges: [range].into(), rows: 0, started: Instant::now() });
@@ -578,7 +599,7 @@ impl Scan {
     /// Up to so many. If others use them, there can be fewer, but the first one is always there. Otherwise, this could wait for another scan that waits for this one.
     fn add_connections(&mut self, count: usize) {
         while self.running.len() < count {
-            let idle = self.snapshot.idle.lock().unwrap().pop();
+            let idle = self.snapshot.idle();
             if idle.is_none() && !self.running.is_empty() && self.snapshot.connections() >= self.snapshot.most {
                 return;
             }
@@ -594,6 +615,20 @@ impl Scan {
             let (snapshot, plan, counted) = (self.snapshot.clone(), self.plan.clone(), Counted::new(&self.snapshot.count));
             let next = Box::pin(async move { Happened::Opened(range, snapshot.open_another(&plan, range, counted).await) });
             self.running.push(Running { canceller: None, next });
+        }
+    }
+
+    /// Leaves the ranges of a connection to others. If there are none, it's tried again, best with the first one.
+    fn give_back(&mut self, Busy { open, ranges, .. }: Busy) {
+        self.ranges.returned.extend(ranges);
+        let snapshot = self.snapshot.clone();
+        self.snapshot.server.start(&self.snapshot.runtime, async move {
+            if let Ok(Some(open)) = timeout(PATIENCE, open.go_back()).await {
+                snapshot.idle.lock().unwrap().push(open);
+            }
+        });
+        if self.running.is_empty() {
+            self.add_connections(1);
         }
     }
 
@@ -676,21 +711,10 @@ impl Drop for Scan {
     }
 }
 
-impl Running {
-    /// Returns the connection if it can be used again.
-    async fn stop(self) -> Option<Open> {
-        if let Some(canceller) = self.canceller {
-            canceller.cancel().await.ok()?;
-        }
-        let Open { mut connection, _counted } = match self.next.await {
-            Happened::Event(Busy { open, .. }, _) => open,
-            // It was just being opened, and has asked for its first range already.
-            Happened::Opened(_, open) => {
-                let open = open.ok()?;
-                open.connection.canceller().cancel().await.ok()?;
-                open
-            }
-        };
+impl Open {
+    /// After an error, it can be used again once the server has forgotten that.
+    async fn go_back(mut self) -> Option<Open> {
+        let connection = &mut self.connection;
         connection.send(&[Query::new(GO_BACK)]).ok()?;
         while !connection.is_idle() {
             // The first error says that it was stopped, and the next one that a query after that can't run.
@@ -699,6 +723,25 @@ impl Running {
                 return None;
             }
         }
-        Some(Open { connection, _counted })
+        Some(self)
+    }
+}
+
+impl Running {
+    /// Returns the connection if it can be used again.
+    async fn stop(self) -> Option<Open> {
+        if let Some(canceller) = self.canceller {
+            canceller.cancel().await.ok()?;
+        }
+        let open = match self.next.await {
+            Happened::Event(Busy { open, .. }, _) => open,
+            // It was just being opened, and has asked for its first range already.
+            Happened::Opened(_, open) => {
+                let open = open.ok()?;
+                open.connection.canceller().cancel().await.ok()?;
+                open
+            }
+        };
+        open.go_back().await
     }
 }

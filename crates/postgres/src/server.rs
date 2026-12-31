@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
     time::Duration,
 };
-use tokio::{net::lookup_host, time::{Instant, timeout}};
+use tokio::{net::lookup_host, runtime::Handle, task::JoinHandle, time::{Instant, timeout}};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 
 /// A server that we connect to, usually several times.
@@ -29,6 +29,8 @@ pub struct Server {
     known: Mutex<Option<Arc<Known>>>,
     /// Being quick has failed. Some programs between us and the server only expect one message at a time.
     is_careful: Arc<AtomicBool>,
+    /// What still has to be done, such as cancelling.
+    tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 /// What we know about a server that has let us in.
@@ -65,7 +67,22 @@ impl Server {
     pub fn new(settings: Settings) -> Result<Server> {
         let has_network = settings.hosts.iter().any(|host| matches!(host.place, Place::Network { .. }));
         let tls = if has_network && settings.encryption.mode != Mode::Disable { Some(tls::Config::new(&settings.encryption)?) } else { None };
-        Ok(Server { settings, tls, known: Mutex::default(), is_careful: Arc::default() })
+        Ok(Server { settings, tls, known: Mutex::default(), is_careful: Arc::default(), tasks: Mutex::default() })
+    }
+
+    /// Starts something that nobody waits for right now.
+    pub(crate) fn start(&self, runtime: &Handle, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(runtime.spawn(task));
+    }
+
+    /// Waits for everything that still has to be done on the server after a query, such as cancelling. All of it has a limit of its own. If the process ended before that, the server would only notice it later.
+    pub async fn finish(&self) {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for task in tasks {
+            _ = task.await;
+        }
     }
 
     /// Connects to the first of the servers that answers, and logs in. The queries are sent as soon as that's possible, as if they were the first ones for [`Connection::send`]. Their results still

@@ -136,12 +136,13 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 <a id="reading-from-postgresql"></a>
 ## Reading from PostgreSQL
 
-These are from the [design](postgresql.md). Connecting, our types for theirs, and reading whole tables are built, but no query can use them yet.
+These are from the [design](postgresql.md). Connecting, our types for theirs, reading tables, and passing on conditions, limits and groups are built, but no query can use them yet.
 
 - **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise.
 - **Four connections** at most, unless the query says otherwise. DuckDB takes 1.5 for each core, between 4 and 32.
 - **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.
 - **Enums are ordered by their text,** not in the order in which they were made.
+- **Two texts are only equal if their bytes are,** also in a column whose collation ignores capital letters, for conditions and for groups. PostgreSQL would find `Anna` for `name = 'anna'` there. Such columns are rare, and the same goes for `<` and `ORDER BY`, which always go by the bytes with us.
 - **No order is promised for rows from PostgreSQL** without an `ORDER BY`, also with a `LIMIT`. PostgreSQL doesn't promise one either, and an index returns them in another order than ranges of pages. For files, it stays as it is.
 - **A password is never sent as it is over a network without encryption,** and that's an error which says so. `psql` does it. It only matters for servers that ask for that, which is rare. With MD5 and SCRAM, nothing changes.
 - **Connecting takes 30 seconds at most,** unless `connect_timeout` says otherwise. `psql` waits as long as the system does, which can be minutes.

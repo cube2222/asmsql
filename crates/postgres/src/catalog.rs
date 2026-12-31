@@ -52,10 +52,20 @@ pub struct Pages {
 pub struct RemoteColumn {
     pub name: String,
     pub ty: RemoteType,
+    /// In which order texts are.
+    pub order: Order,
     /// Whether it's certain that there are no nulls.
     pub is_never_null: bool,
     pub can_read: bool,
     pub estimates: Option<Estimates>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// That of their bytes, as in our engine.
+    Bytes,
+    /// Another one, or nobody knows. It usually depends on a language.
+    Other,
 }
 
 /// A type as the server knows it. If it's a domain, it's the one below that.
@@ -134,6 +144,14 @@ SELECT f.number, a.attnum, a.attname,
     a.attnotnull AND f.relkind IN ('r', 'p', 'm') AND NOT (f.relkind = 'r' AND f.relhassubclass)
         AND NOT EXISTS (SELECT FROM pg_catalog.pg_constraint x WHERE x.conrelid = a.attrelid AND x.contype = 'n' AND NOT x.convalidated AND a.attnum = ANY (x.conkey)),
     has_column_privilege(a.attrelid, a.attnum, 'SELECT'),
+    EXISTS (
+        -- Versions have different columns here, and as JSON, one that's missing is null. The provider is `b` for those that PostgreSQL brings itself, which all go by the numbers of the characters.
+        SELECT FROM pg_catalog.pg_collation o, pg_catalog.pg_database d, LATERAL (SELECT to_jsonb(d) ->> 'datlocprovider') p(of_database)
+        WHERE o.oid = a.attcollation AND d.datname = current_database() AND CASE o.collprovider
+            WHEN 'd' THEN p.of_database = 'b' OR coalesce(p.of_database, 'c') = 'c' AND d.datcollate IN ('C', 'POSIX')
+            ELSE o.collprovider = 'b' OR o.collname IN ('C', 'POSIX')
+        END
+    ),
     t.oid, base.modifier, t.typtype, format_type(t.oid, base.modifier),
     v.oid, v.typtype, format_type(v.oid, base.modifier),
     CASE WHEN t.oid = 1700 AND base.modifier < 0 THEN s.histogram_bounds::text END,
@@ -277,6 +295,7 @@ fn relation(row: &mut Row, columns: Vec<Row>, indexes: Vec<Row>) -> Result<Relat
 
 fn column(row: &mut Row) -> Result<RemoteColumn> {
     let (name, is_never_null, can_read) = (row.text()?.to_string(), row.is_true()?, row.is_true()?);
+    let text_order = if row.is_true()? { Order::Bytes } else { Order::Other };
     let (number, modifier, kind, shown) = (row.number()?, row.number()?, row.text()?, row.text()?.to_string());
     let (of, of_kind, of_shown) = (row.optional_number()?, row.optional()?, row.optional()?);
     let values = of.map(|number| Box::new(RemoteType { number, modifier, is_enum: of_kind == Some("e"), values: None, name: of_shown.unwrap_or_default().into(), seen_scale: None }));
@@ -289,7 +308,7 @@ fn column(row: &mut Row) -> Result<RemoteColumn> {
     let seen_scale = if is_open { seen.iter().chain(&common).map(|value| digits_after_point(value)).max() } else { None };
     let ty = RemoteType { number, modifier, is_enum: kind == "e", values, name: shown, seen_scale };
     let estimates = nulls.map(|nulls| Estimates { nulls, different: different.unwrap_or(0.0), width: width.unwrap_or(0.0), order, ends, common });
-    Ok(RemoteColumn { name, ty, is_never_null, can_read, estimates })
+    Ok(RemoteColumn { name, ty, order: text_order, is_never_null, can_read, estimates })
 }
 
 /// How many there are without zeros at the end. The server may show some of them, but doesn't send them.

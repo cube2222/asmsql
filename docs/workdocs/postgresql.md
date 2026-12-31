@@ -81,17 +81,23 @@ How many round trips it takes until the first row is there, without the one for 
 
 ### Which conditions are passed on
 
-Each condition is asked for on its own. PostgreSQL gets those that mean exactly the same there, and we check the rest.
+They come from the [hints](extensions.md) of a scan, and the engine looks at every row again. So the server may return more rows than needed, but never fewer. (`conditions.rs`)
 
-| Type | Passed on | Not passed on |
+| Type | What the server gets | What's special |
 |---|---|---|
-| Whole numbers, decimals, floats, booleans, dates, times, timestamps | `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, `IS NULL`, and `AND`, `OR` and `NOT` of these | Calculations at first, because they can fail for rows that another condition removes |
-| Text | `=`, `<>`, `IN`, and `LIKE`. `<` and `>` with `COLLATE "C"` | Regular expressions, `ILIKE`, `lower(x)`, and everything for a collation that isn't deterministic |
-| `char(n)` | The same as text, if the constant has no spaces at the end | |
-| `uuid`, enums | `=` and `IN`. If a constant isn't one of the values, the condition is false, and isn't passed on | `<`, because the order is another one |
-| `jsonb`, arrays and everything that we read as text | `IS NULL` | Everything else, for now |
+| Numbers, decimals, dates, times, timestamps, booleans | `x >= $1`, `x = ANY ($1)` | A constant that the type doesn't have becomes the next one that it has: `x < 3000000000` for an `integer` is always true, and a date before 4714 BC would be an error there. Infinite dates and `NaN` come in the same order in both |
+| `text`, `varchar` | `x = $1`, and `x COLLATE "C" >= $1` for everything about an order | `=` can use any index, and is true for at least the same bytes in every collation. Without `COLLATE`, the order would depend on a language. If the column goes by bytes anyway, it's left out, and then an index works as well |
+| `char(n)` | `x = $1`, and `x::text COLLATE "C"` for the rest | Spaces at the end don't count for `=`. For the rest, the constant is a `text`, because it would lose its own spaces as a `char(n)` |
+| `uuid`, `bytea` | `x >= $1` | The order of a `uuid` is the one of its text |
+| Enums, JSON, and everything that we read as text | `x::text COLLATE "C" = $1` | No index, but the rows don't have to be sent |
+| Intervals and arrays | Nothing | |
 
-Constants are parameters of the query, never a part of its text. So nothing has to be escaped.
+- **`LIKE 'abc%'`** comes as a range of texts, whose end isn't always a text: after `abc\xff`, there's no character. Then the server gets the next text that there is.
+- **Up to 10,000 keys** come as one list. With more, only the smallest and largest one count.
+- **If the server has another encoding than UTF-8,** it only gets `=` for ASCII, because it may not have the characters, and nobody knows its order.
+- **If a condition is true for all values,** what's left of it is `x IS NOT NULL`.
+- **Constants are parameters,** never a part of the text. So nothing has to be escaped.
+- **A `LIMIT`** is passed on if there's no condition, for each range.
 
 ### An index, or all pages
 
@@ -99,7 +105,7 @@ Constants are parameters of the query, never a part of its text. So nothing has 
 2. **Without a condition that's passed on:** ranges of pages.
 3. **Otherwise, ask `EXPLAIN`.** That takes one round trip, for all tables together. If PostgreSQL would use an index and expects at most 5% of the rows, it's one query, and otherwise ranges with the conditions.
 
-In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server.
+In our measurements, both took equally long at 4% of the rows, but the index needed a quarter of the CPU time. So the limit can be 5%, also to spare the server. (`Snapshot::explain` and `Expected` in `scan.rs`. The engine doesn't call it yet.)
 
 **Views, foreign tables and servers before version 14** have no ranges of pages, so it's always one query. Partitioned tables are read partition by partition.
 
@@ -129,9 +135,9 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 **If somebody changes a table** between our first look and reading it, the types that come back are others than expected. That's an error.
 
-**A `LIMIT`** is passed on if all conditions are. Otherwise, the query asks for some rows at a time, which PostgreSQL's protocol can do for normal queries, but not for `COPY`.
+**A `LIMIT`** is passed on if there are no conditions. With some, the engine stops the scan once it has enough rows.
 
-**`count(*)`** runs in PostgreSQL, also with conditions that are all passed on.
+**`count(*)`** runs in PostgreSQL, as [a group without a key](#groups-and-totals).
 
 ### Types
 
@@ -177,7 +183,7 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 | `min` and `max` of numbers, dates and timestamps, `bool_and` and `bool_or` | Passed on |
 | `avg` of whole numbers and `numeric` | As sum and count, since ours is a float |
 | `min` and `max` of texts | With `COLLATE "C"`. With another collation, that can't use an index |
-| Groups by texts | Passed on, unless the collation isn't deterministic |
+| Groups by texts | With `COLLATE "C"`, so only the same bytes are the same group, as with us |
 | `count(DISTINCT x)` | As groups by `x`, if there are few |
 | `sum` and `avg` of floats | Not passed on at first. The last digits depend on the order, but that's the case for ours as well, so they could be |
 | `min` and `max` of floats, groups by floats | Not passed on, because of `NaN` and `-0` |
@@ -188,9 +194,9 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 - **With few groups, there's nothing to decide.** It costs the server between 20% less and 10% more CPU time.
 - **With as many groups as rows, it costs six times as much,** and everything still has to be sent. With 90,000 groups for 6M rows, it was twice as much, and 2% of the bytes.
-- **The number of different values from `pg_stats` says before** which case it is, and the first ranges say it for sure. If a range returns more than a tenth of its rows as groups, the others are sent as rows. That limit is a guess.
+- **The number of different values from `pg_stats` says before** which case it is, and the first ranges say it for sure. If a range with at least 100,000 rows returns more than a tenth of them as groups, the others are sent as rows. These limits are guesses.
 
-**What the planner would have to ask,** as a part of `takes`: can you do these groups and these aggregates, after these conditions? Groups and arguments are columns at first, and later expressions of the small type for conditions. The source answers for each aggregate: yes, or in which other form, such as sum and count. And for all of it: about how many rows come back. The result is a table again, with the groups and the partial aggregates as columns, where the same group can come several times. So the planner puts a normal grouping on top, which merges with `sum`, `min` and `max`. And the source has to be able to return the rows themselves for some ranges, as groups with one row each.
+**What the planner would have to ask,** as a part of `takes`: can you do these groups and these aggregates, after these conditions? Groups and arguments are columns at first, and later expressions of the small type for conditions. The source answers for each aggregate: yes, or in which other form, such as sum and count. And for all of it: about how many rows come back. The result is a table again, with the groups and the partial aggregates as columns, where the same group can come several times. So the planner puts a normal grouping on top, which merges with `sum`, `min` and `max`. If the rows themselves come for some ranges, each is a group of its own, with 1 as its count and its value as the sum. So nobody has to know which ones these are.
 
 ## What runs there later
 
@@ -226,8 +232,12 @@ For groups and joins, a source would have to take over a part of a plan, and ret
 2. **`ATTACH`, types, and reading whole tables** in ranges of pages.
    - Done, also in `crates/postgres`: everything about the tables of a statement in one round trip (`catalog.rs`), our types for theirs (`types.rs`), the kernel for rows (`kernels/`), and reading in ranges over several connections with the same snapshot (`scan.rs` and `read.rs`).
    - Left: `ATTACH`, and fitting it onto `Table` and `Reader`, once these are there.
-3. **Conditions and `LIMIT`,** with `EXPLAIN`. The random queries run over tables in PostgreSQL as well, and have to return the same as over files.
+3. **Conditions and `LIMIT`,** with `EXPLAIN`.
+   - Done: SQL out of the hints, and the server's own estimates. For each type, random conditions return at least what ours do.
+   - Left: `prepare` in the interface has to call it. Then the random queries run over tables in PostgreSQL as well, and have to return the same as over files.
 4. **[Groups and totals](#groups-and-totals)** for each range of pages, which includes `count(*)`.
+   - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
+   - Left: the planner.
 5. **Keys from joins.**
 6. **Cancelling, replicas, PgBouncer and `postgres_query`.**
 7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.

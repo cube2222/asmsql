@@ -48,6 +48,17 @@ Each connection reads ranges of 1,000 pages, as in `WHERE ctid >= '(5000,0)' AND
 
 PostgreSQL and we share the 8 cores, so more than 4 can't help much here. ConnectorX measured 156 s for one connection, 49 for 4 and 30 for 8, between two machines with 16 virtual cores each and ten times the data. (Table 2 there)
 
+**The finished scan against DuckDB,** alone on the same machine on 2026-12-31. It's the middle of three runs, over 6M rows of `lineitem` and a socket. DuckDB 2.0.1 had as many threads as there are connections, and [handing over whole queries](#whole-queries-within-postgresql) was turned off:
+
+| Connections | 5 columns: ours | DuckDB | All 16: ours | DuckDB |
+|---|---|---|---|---|
+| 1 | 1,256 ms | 1,487 | 3,288 ms | 3,637 |
+| 2 | 640 | 757 | 1,633 | 1,818 |
+| 4 | 343 | 411 | 826 | 959 |
+
+- **It isn't quite the same:** DuckDB also calculates a sum or a maximum of each column, which takes 13 ms for five columns and 330 for all 16 with one thread. On the other hand, our times include connecting and asking about the table, about 10 ms, and DuckDB's don't.
+- **We need 15 to 17% less time with 5 columns.** With 16, it's 10 to 14% less, but only 1 to 6% if DuckDB's sums are left out. Nearly all of the time is in PostgreSQL, so a faster client can't change much.
+
 **Ranges of `ctid` need PostgreSQL 14,** a normal table and no view. In a partitioned table, the condition goes to each partition.
 
 ## How we read the values
@@ -91,6 +102,16 @@ CPU seconds of our own process for 6M rows, without the kernel:
 |---|---|---|
 | `GROUP BY kind` with 5 groups, over 6M rows | 0.65 s instead of 0.90 | 0.5 s instead of 0.6 |
 | A table with 200 parts, joined to the 6M rows of `lineitem` with an index, and grouped | 0.03 s instead of 1.17 | 0.15 s instead of 0.75 |
+
+**The same made by each connection for its ranges,** alone on 2026-12-31, in ms. PostgreSQL has three processes for DuckDB's query, which is its default for parallel plans:
+
+| | Ours: 1 connection | 2 | 4 | DuckDB, handing over |
+|---|---|---|---|---|
+| Sums and a maximum of 5 columns of `lineitem` | 692 | 363 | 195 | 231 |
+| `sum(id), sum(amount) GROUP BY kind`, 5 groups | 688 | 356 | 188 | 212 |
+| The same by `person`, 90,001 groups | 960 | | 319 | 535 |
+
+Ours don't include putting the groups of all ranges together, which nothing does yet. For 90,001 groups, these are up to 90,001 rows for each range.
 
 **It changes results.** With another order of texts than that of their bytes, such as `COLLATE "en-US-x-icu"`, `max(w)` over apple, Banana, cherry and Zebra is `Zebra` if it's handed over, and otherwise `cherry`. `w < 'a'` finds nothing or two rows. DuckDB hands over all of this without looking at the collation.
 

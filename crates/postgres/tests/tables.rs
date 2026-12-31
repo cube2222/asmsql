@@ -7,9 +7,10 @@ use extension::{ReadBatch, SmallInt, Type, Zone};
 use postgres::{
     Connection, Error, Result, Server,
     catalog::{Name, Relation, RelationKind},
+    conditions::Filter,
     read::{PartReader, Value},
     scan::{CONNECTIONS, Plan, Scan, Snapshot},
-    types::{Reading, schema},
+    types::{readable, schema},
 };
 use std::{collections::BTreeSet, sync::{Arc, LazyLock}, time::Duration};
 
@@ -49,8 +50,7 @@ async fn snapshot(url: &str, table: &str) -> (Arc<Snapshot>, Relation) {
 
 /// All columns that can be read.
 fn everything(relation: &Relation) -> Arc<Plan> {
-    let wanted: Vec<_> = relation.columns.iter().enumerate().filter_map(|(number, column)| Some((number, Reading::new(column, zone()).ok()?))).collect();
-    Arc::new(Plan::new(relation, &wanted))
+    Arc::new(Plan::new(relation, &readable(&relation.columns, zone()), Filter::default(), None))
 }
 
 /// All rows as they are stored, with their places. A list or a text is shown as it is.
@@ -240,7 +240,7 @@ async fn types() {
         // The same as a large decimal, whose bytes are in the order of the numbers.
         if let Type::Decimal { digits: 19.., .. } = expected {
             let wanted = vec![(0, plan.columns[0].reading.clone().into_large())];
-            let plan = Arc::new(Plan::new(relation, &wanted));
+            let plan = Arc::new(Plan::new(relation, &wanted, Filter::default(), None));
             let mut scan = Scan::new(snapshot.clone(), plan.clone());
             let mut reader = PartReader::new(plan);
             reader.start(scan.next().await.unwrap().unwrap());
@@ -388,23 +388,25 @@ async fn ranges() {
 async fn stopping_early() {
     let Some(server) = &*SERVER else { return };
     let (url, mut connection) = database(server, "stopping", &["CREATE TABLE large AS SELECT n AS id, repeat('x', 100) AS filler FROM generate_series(1, 1000000) AS s(n)", "CREATE VIEW slow AS SELECT id, pg_sleep(id / 1000)::text || filler AS nothing FROM large"]).await;
-    let (snapshot, relation) = snapshot(&url, "large").await;
+    let knows = Arc::new(Server::new(settings(&url)).unwrap());
+    let (snapshot, mut relations) = Snapshot::open(knows.clone(), &[name("large")], CONNECTIONS).await.unwrap();
+    let relation = relations.remove(0);
     let plan = everything(&relation);
     let mut scan = Scan::new(snapshot.clone(), plan.clone());
     let part = scan.next().await.unwrap().unwrap();
     assert!(part.rows.len() > 100 && snapshot.connections() == 1);
     scan.stop().await;
-    assert!(scan.next().await.unwrap().is_none());
     // Others can still be read, and see the same.
     assert_eq!(snapshot.connections(), 1);
     ask(&mut connection, "INSERT INTO large VALUES (0, 'new')").await.unwrap();
     assert_eq!(rows(&snapshot, &plan).await.unwrap().len(), 1_000_000);
-    // Also if all of them have to stop.
+    // Also if all of them have to stop, and nobody says so, on any thread.
     let mut scan = Scan::new(snapshot.clone(), plan.clone());
     for _ in 0..10 {
         scan.next().await.unwrap().unwrap();
     }
-    scan.stop().await;
+    std::thread::spawn(move || drop(scan)).join().unwrap();
+    knows.finish().await;
     assert_eq!((snapshot.connections(), rows(&snapshot, &plan).await.unwrap().len()), (CONNECTIONS, 1_000_000));
 
     let (snapshot, relation) = self::snapshot(&url, "slow").await;
@@ -429,7 +431,8 @@ async fn unwilling_servers() {
     let limited = format!("postgres://two@/unwilling?host={}&port={}&password=x", server.folder.display(), server.port);
     let (snapshot, relation) = snapshot(&limited, "large").await;
     assert_eq!(rows(&snapshot, &everything(&relation)).await.unwrap().len(), 500_000);
-    assert_eq!(snapshot.connections(), 2);
+    // The server counts each new connection before it looks at the limit. So if three come at the same moment, it can refuse all of them, and the scan goes on with the first one.
+    assert!((1..=2).contains(&snapshot.connections()), "{}", snapshot.connections());
     // Until the transactions are over, nobody can change the table.
     drop(snapshot);
 

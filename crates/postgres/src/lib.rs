@@ -10,6 +10,8 @@
 //! **Tables** are made of that:
 //!
 //! - [`catalog`] is what the server knows about them, and [`types`] says which of our types a column gets.
+//! - [`conditions`] makes SQL of what a query knows about the rows that it needs.
+//! - [`groups`] lets the server make groups and totals for each range of pages.
 //! - [`scan`] reads a table in ranges of pages, over several connections that all see the same data. What comes back are parts.
 //! - [`read`] goes through a part, and makes columns of it with [`kernels`] that are generated for exactly these.
 //!
@@ -18,10 +20,12 @@
 
 mod cancel;
 pub mod catalog;
+pub mod conditions;
 mod connection;
 mod convert;
 mod environment;
 mod error;
+pub mod groups;
 pub mod kernels;
 mod login;
 mod messages;

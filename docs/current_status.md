@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 The machine has 8 cores and 32 GB since 2026-12-28.
 
-**Running now:** the interface of extensions, now for [sources](workdocs/extensions.md) such as PostgreSQL (step 14), [Vortex](workdocs/vortex.md) as a format from outside, and for [PostgreSQL](workdocs/postgresql.md) conditions, limits and groups. Next to it: comparing all queries with [everything on disk](workdocs/spilling.md), and then results between the parts of a statement.
+**Running now:** `ATTACH` and the interface for [sources](workdocs/extensions.md) (step 14), queries over [PostgreSQL](workdocs/postgresql.md) through it, and leaving out rows in [Vortex](workdocs/vortex.md) files. Next to it: queries that need more memory with [everything on disk](workdocs/spilling.md) than without, and then results between the parts of a statement.
 
 **Features come first again.** (Kuba, 2026-12-29) What failed or was far too slow in Kuba's benchmark on 32 cores, with TPC-H and TPC-DS at scale factor 100, is done. What's left of it is only about speed, and waits for step 13. The run with `41163dcf` was on 2026-12-29, and nothing fails anymore.
 
@@ -48,7 +48,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
 
 **Next, in this order:**
 
-1. **The whole suite** passed on 2026-12-31, with 1,374 tests, after everything that a format needs is in the crate `extension`. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
+1. **The whole suite** passed on 2026-12-31, with 1,404 tests, after full joins on disk, the common rules for several files, and tables without files. It runs again every few merges, with `ALONE=1 scripts/heavy.sh scripts/test.sh`.
 2. **The three open pieces** are done: subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s.
 3. **[Small fixes](workdocs/small-fixes.md):** the twelve confirmed ones are done. What's left is rare, or needs a design first.
 4. **One more long run of all random tests** is done, on `6adebb18`. It found two valid queries that failed, which are fixed, and no wrong results. What the tests never try is in the [small fixes](workdocs/small-fixes.md).
@@ -97,7 +97,7 @@ The machine has 8 cores and 32 GB since 2026-12-28.
       2. Only otherwise, write a few loops by hand, for the packed columns of TPC-H Q1 and Q6. The numbers go into the [notes](research/20261228-generating-code.md) either way.
     - Arrays with a fixed length, such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
     - Try to merge all filters into one kernel.
-    - [Spill to disk](workdocs/spilling.md) with `--spill <folder>`: groups, sorted rows, inner and left joins, `EXISTS` and `IN` are done. 30M groups take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Sorting 30M rows into a file takes 1.7 s with 250 MB, and 3.5 in DuckDB. 30M items with their orders take 363 ms with 250 MB, and 1,197 in DuckDB. Next are full joins, [results between the parts of a statement](workdocs/spilling.md#results-between-parts), and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
+    - [Spill to disk](workdocs/spilling.md) with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS` and `IN` are done. `scripts/on_disk.py` compares all queries with some of their tables on disk to those in memory, and none of the 234 in the Join Order Benchmark, TPC-DS and TPC-H differs. 30M groups take 1.2 s with 125 MB of memory, where DuckDB fails and DataFusion takes 4.2. Sorting 30M rows into a file takes 1.7 s with 250 MB, and 3.5 in DuckDB. 30M items with their orders take 363 ms with 250 MB, and 1,197 in DuckDB. Next are [results between the parts of a statement](workdocs/spilling.md#results-between-parts), and window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 
 <a id="extensions"></a>
 14. **Extensions,** which are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).

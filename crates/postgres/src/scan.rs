@@ -6,6 +6,7 @@
 use crate::{
     Canceller, Column, Connection, Error, Event, Query, Result, Rows, Server,
     catalog::{Name, Pages, Questions, Relation, relations},
+    conditions::Filter,
     kernels::{Field, Shape},
     types::{Reading, quoted},
 };
@@ -17,7 +18,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::time::timeout;
+use tokio::{runtime::Handle, time::timeout};
 
 /// Only reading, and always the same data.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
@@ -46,8 +47,15 @@ const FIRST_PAGES: u64 = 100;
 /// How long the server should work on a range. The time for understanding the query makes no difference then, and new conditions are still used soon.
 const TIME: Duration = Duration::from_millis(100);
 
-/// How long to wait for a server that has to stop. What's on its way still has to be read.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// If there are more groups than this part of the rows, it's better to send the rows. And how many rows it takes to see that.
+const MOST_GROUPS: f64 = 0.1;
+const ROWS_FOR_JUDGING: f64 = 100_000.0;
+
+/// The largest part of the rows for which an index is used.
+const MOST_BY_INDEX: f64 = 0.05;
+
+/// How long to wait for a server that has to stop. What's on its way still has to be read. This only happens next to something else, and whoever waits for it at the end can have a limit of their own.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// What a server knew at one moment. As long as this is there, all of its tables can be read as they were then, any number of times.
 pub struct Snapshot {
@@ -59,6 +67,9 @@ pub struct Snapshot {
     /// How many there are, with those that are used.
     count: Arc<AtomicUsize>,
     most: usize,
+    is_utf8: bool,
+    /// What everything runs on, for starting something from anywhere.
+    runtime: Handle,
 }
 
 /// A connection that sees the snapshot. It counts until it's gone.
@@ -96,8 +107,31 @@ impl Snapshot {
         let [_, _, exported, _, about @ ..] = &results[..] else { return Err(Error::Broken("some answers are missing".into())) };
         let name = exported.rows.first().and_then(|row| row.first()?.clone()).and_then(|name| String::from_utf8(name).ok()).ok_or(Error::Broken("the snapshot has no name".into()))?;
         let relations = relations(names, about)?;
+        let is_utf8 = connection.session().parameters.get("server_encoding").is_some_and(|encoding| encoding == "UTF8");
         let idle = Mutex::new(vec![Open { connection, _counted: counted }]);
-        Ok((Arc::new(Snapshot { server, name, idle, count, most: most_connections.max(1) }), relations))
+        Ok((Arc::new(Snapshot { server, name, idle, count, most: most_connections.max(1), is_utf8, runtime: Handle::current() }), relations))
+    }
+
+    /// Whether the server has its texts in UTF-8.
+    pub fn is_utf8(&self) -> bool {
+        self.is_utf8
+    }
+
+    /// What the server expects of some plans that have a filter. For all of them, that's one round trip.
+    pub async fn explain(&self, plans: &[&Plan]) -> Result<Vec<Expected>> {
+        let idle = self.idle.lock().unwrap().pop();
+        let mut open = idle.ok_or(Error::Table("all connections are busy, so the server can't be asked".into()))?;
+        let everything = Range { first: 0, end: None, is_all: true, as_rows: false };
+        let sql: Vec<String> = plans.iter().map(|plan| format!("EXPLAIN {}", plan.sql(everything))).collect();
+        let parameters: Vec<_> = plans.iter().map(|plan| plan.filter.parameters()).collect();
+        let queries: Vec<Query> = sql.iter().zip(&parameters).map(|(sql, parameters)| Query { parameters, ..Query::new(sql).as_text() }).collect();
+        open.connection.send(&queries)?;
+        let results = open.connection.tables(16 << 20).await?;
+        self.idle.lock().unwrap().push(open);
+        results.iter().map(|result| {
+            let lines: Vec<String> = result.rows.iter().filter_map(|row| Some(String::from_utf8_lossy(row.first()?.as_ref()?).into_owned())).collect();
+            Expected::new(&lines).ok_or(Error::Broken("its plan for a query has another form".into()))
+        }).collect()
     }
 
     /// How many connections there are.
@@ -106,21 +140,49 @@ impl Snapshot {
     }
 
     /// Opens a connection that sees the same data, and already asks for something.
-    async fn open_another(&self, sql: &str, counted: Counted) -> Result<Open> {
+    async fn open_another(&self, plan: &Plan, range: Range, counted: Counted) -> Result<Open> {
         // It's only made of letters and digits, but who knows what a server sends.
         let import = format!("SET TRANSACTION SNAPSHOT '{}'", self.name.replace('\'', "''"));
         let mut connection = self.server.connect(&[BEGIN, &import, SETTINGS, REMEMBER].map(|sql| Query::new(sql).as_text())).await?;
-        connection.send(&[Query::new(sql)])?;
+        plan.ask(&mut connection, range)?;
         connection.tables(1 << 20).await?;
         Ok(Open { connection, _counted: counted })
+    }
+}
+
+/// How a server would run a query, by its own estimate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Expected {
+    pub rows: f64,
+    /// Whether it finds them with an index, and never goes through a whole table.
+    pub uses_index: bool,
+}
+
+impl Expected {
+    /// Such as `Index Scan using t_pkey on t  (cost=0.29..8.31 rows=1 width=10)`, with more lines for what's below that.
+    fn new(lines: &[String]) -> Option<Expected> {
+        let rows = lines.first()?.split_once(" rows=")?.1.split(' ').next()?.parse().ok()?;
+        let has = |text: &str| lines.iter().any(|line| line.contains(text));
+        Some(Expected { rows, uses_index: (has("Index Scan") || has("Index Only Scan")) && !has("Seq Scan") })
+    }
+
+    /// Whether a [single query](Plan::use_index) with an index is better than going through all pages. With more rows, both take about as long, and several connections can only share the second way.
+    pub fn is_for_index(&self, relation: &Relation) -> bool {
+        self.uses_index && relation.estimated_rows.is_none_or(|all| self.rows <= all * MOST_BY_INDEX)
     }
 }
 
 /// Which columns of a table are read, and how.
 #[derive(Clone, Debug)]
 pub struct Plan {
-    /// Everything of the query before the condition about pages.
-    sql: String,
+    /// What's asked for, and from which table.
+    list: String,
+    table: String,
+    /// If it's about [groups](crate::groups::Grouped).
+    groups: Option<Groups>,
+    pub filter: Filter,
+    /// If any rows do, how many are enough. Each range returns at most as many.
+    enough: Option<usize>,
     /// What comes back, in that order.
     pub shape: Shape,
     /// For each column that somebody wants: its place in there, and what else has to be known.
@@ -128,6 +190,28 @@ pub struct Plan {
     pages: Option<Pages>,
     /// How many rows there can be for each page number, in all partitions together.
     rows_per_page: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Groups {
+    /// What they go by, with commas in between.
+    keys: String,
+    /// What's asked for if each row should come as a group of its own.
+    rows: String,
+    /// About how many rows a page has, and how many groups there are in all, if that's known.
+    rows_per_page: f64,
+    expected: Option<f64>,
+}
+
+/// Something that the server is asked for.
+pub(crate) struct Output {
+    /// For errors.
+    pub name: String,
+    pub sql: String,
+    /// The same as if a row was a group of its own.
+    pub row: String,
+    pub reading: Reading,
+    pub is_nullable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -141,40 +225,124 @@ impl Plan {
     /// For some columns of a table, by their numbers, each with how it's read.
     ///
     /// The server sends them in another order: first those that always have the same size, and can't be null. For these, the kernel knows before where they are in each row.
-    pub fn new(relation: &Relation, wanted: &[(usize, Reading)]) -> Plan {
-        let mut order: Vec<usize> = (0..wanted.len()).collect();
-        let is_nullable = |number: usize| !relation.columns[wanted[number].0].is_never_null;
-        order.sort_by_key(|number| (wanted[*number].1.sent.kind().sent().is_none(), is_nullable(*number)));
-        let name = |number: usize| &relation.columns[wanted[number].0].name;
-        let list: Vec<String> = order.iter().map(|number| quoted(name(*number)) + wanted[*number].1.cast).collect();
-        let shape = Shape { fields: order.iter().map(|number| wanted[*number].1.field(is_nullable(*number))).collect::<Vec<Field>>() };
-        let columns = (0..wanted.len()).map(|number| {
-            let place = order.iter().position(|other| *other == number).expect("all of them are in there");
-            PlannedColumn { name: name(number).clone(), place, reading: wanted[number].1.clone() }
+    ///
+    /// Only rows that match the filter are needed. Without one, any `enough` of them can be.
+    pub fn new(relation: &Relation, wanted: &[(usize, Reading)], filter: Filter, enough: Option<usize>) -> Plan {
+        let outputs = wanted.iter().map(|(number, reading)| {
+            let column = &relation.columns[*number];
+            let sql = quoted(&column.name) + reading.cast;
+            Output { name: column.name.clone(), row: sql.clone(), sql, reading: reading.clone(), is_nullable: !column.is_never_null }
         });
-        let pages = relation.pages;
+        let enough = enough.filter(|_| filter.is_empty());
+        Plan::of(relation, outputs.collect(), None, filter, enough)
+    }
+
+    /// For groups. The keys are written like the outputs with the same ones.
+    pub(crate) fn of_groups(relation: &Relation, outputs: Vec<Output>, keys: Vec<String>, filter: Filter) -> Plan {
+        Plan::of(relation, outputs, Some(keys), filter, None)
+    }
+
+    fn of(relation: &Relation, outputs: Vec<Output>, keys: Option<Vec<String>>, filter: Filter, enough: Option<usize>) -> Plan {
+        let mut order: Vec<usize> = (0..outputs.len()).collect();
+        order.sort_by_key(|number| (outputs[*number].reading.sent.kind().sent().is_none(), outputs[*number].is_nullable));
+        let list = |of: fn(&Output) -> &String| order.iter().map(|number| of(&outputs[*number]).clone()).collect::<Vec<_>>().join(", ");
+        let (list, rows) = (list(|output| &output.sql), list(|output| &output.row));
+        let shape = Shape { fields: order.iter().map(|number| outputs[*number].reading.field(outputs[*number].is_nullable)).collect::<Vec<Field>>() };
+        let columns = outputs.iter().enumerate().map(|(number, Output { name, reading, .. })| {
+            let place = order.iter().position(|other| *other == number).expect("all of them are in there");
+            PlannedColumn { name: name.clone(), place, reading: reading.clone() }
+        });
+        let groups = keys.map(|keys| Groups {
+            rows,
+            rows_per_page: relation.estimated_rows.zip(relation.pages).map_or(0.0, |(rows, pages)| rows / pages.all.max(1) as f64),
+            expected: expected_groups(relation, &keys, &outputs),
+            keys: keys.join(", "),
+        });
+        // The server chooses between an index and all pages, and in a small table, neither takes long.
+        let pages = relation.pages.filter(|pages| filter.is_empty() || pages.all > PAGES_PER_CONNECTION);
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
-        Plan { sql: format!("SELECT {} FROM {}.{}", list.join(", "), quoted(&relation.schema), quoted(&relation.name)), shape, columns: columns.collect(), pages, rows_per_page }
+        let table = format!("{}.{}", quoted(&relation.schema), quoted(&relation.name));
+        Plan { list, table, groups, filter, enough, shape, columns: columns.collect(), pages, rows_per_page }
     }
 
     fn sql(&self, range: Range) -> String {
-        match range {
-            Range { is_all: true, .. } => self.sql.clone(),
+        let mut conditions = match range {
+            Range { is_all: true, .. } => vec![],
             // Whatever comes after the last page that we know about isn't left out, although nobody should see anything there.
-            Range { first, end: None, .. } => format!("{} WHERE ctid >= '({first},0)'", self.sql),
-            Range { first, end: Some(end), .. } => format!("{} WHERE ctid >= '({first},0)' AND ctid < '({end},0)'", self.sql),
+            Range { first, end: None, .. } => vec![format!("ctid >= '({first},0)'")],
+            Range { first, end: Some(end), .. } => vec![format!("ctid >= '({first},0)'"), format!("ctid < '({end},0)'")],
+        };
+        conditions.extend_from_slice(self.filter.conditions());
+        let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
+        let limit = self.enough.map_or(String::new(), |enough| format!(" LIMIT {enough}"));
+        let (list, groups) = match &self.groups {
+            Some(Groups { rows, .. }) if range.as_rows => (rows, String::new()),
+            Some(Groups { keys, .. }) if !keys.is_empty() => (&self.list, format!(" GROUP BY {keys}")),
+            _ => (&self.list, String::new()),
+        };
+        format!("SELECT {list} FROM {}{filter}{groups}{limit}", self.table)
+    }
+
+    /// Reads a column with decimals [as large ones](Reading::into_large). For sums, that's the only way in which all of them fit.
+    pub fn make_large(&mut self, column: usize) {
+        let PlannedColumn { place, reading, .. } = &mut self.columns[column];
+        *reading = reading.clone().into_large();
+        self.shape.fields[*place].kind = reading.sent.kind();
+    }
+
+    /// Every row comes as a group of its own.
+    pub fn without_groups(&mut self) {
+        if let Some(groups) = &mut self.groups {
+            groups.expected = Some(f64::INFINITY);
         }
+    }
+
+    /// Whether groups hardly save anything, going by the estimates. It costs the server several times as much then to make them, and they still have to be sent.
+    fn has_too_many_groups(&self) -> bool {
+        let (Some(groups), Some(pages)) = (&self.groups, self.pages) else { return false };
+        groups.expected.is_some_and(|expected| expected > pages.all as f64 * groups.rows_per_page * MOST_GROUPS)
+    }
+
+    /// The same once a range with groups is finished. In a small one, there can be many although all of the table doesn't have more.
+    fn returned_too_many_groups(&self, range: Range, groups: u64) -> bool {
+        let (Some(Groups { rows_per_page, .. }), Some(end), false) = (&self.groups, range.end, range.as_rows) else { return false };
+        let rows = (end - range.first) as f64 * rows_per_page;
+        rows > ROWS_FOR_JUDGING && groups as f64 > rows * MOST_GROUPS
+    }
+
+    /// Asks a connection for a range.
+    fn ask(&self, connection: &mut Connection, range: Range) -> Result<()> {
+        connection.send(&[Query { parameters: &self.filter.parameters(), ..Query::new(&self.sql(range)) }])
+    }
+
+    /// With an index, and few rows, everything is a single query. The server has said that it would do that.
+    pub fn use_index(&mut self) {
+        self.pages = None;
     }
 
     /// Whether the server really sends what was planned. Somebody could have changed the table since then.
     fn check(&self, columns: &[Column]) -> Result<()> {
         let mut from = vec![(0, 0); self.columns.len()];
         self.columns.iter().for_each(|column| from[column.place] = column.reading.from);
-        if columns.iter().map(|column| (column.ty, column.modifier)).ne(from) {
+        // For all other types, it makes no difference for reading them.
+        let digits = |(ty, modifier): (u32, i32)| if matches!(ty, 1700 | 1231) { modifier } else { -1 };
+        if columns.iter().map(|column| (column.ty, digits((column.ty, column.modifier)))).ne(from.into_iter().map(|from| (from.0, digits(from)))) {
             return Err(Error::Table("somebody has changed the columns of a table in PostgreSQL while we read it".into()));
         }
         Ok(())
     }
+}
+
+/// About how many groups there are, if the statistics know that for all keys. Without any keys, it's one.
+fn expected_groups(relation: &Relation, keys: &[String], outputs: &[Output]) -> Option<f64> {
+    let rows = relation.estimated_rows?;
+    // The same key twice makes no more groups.
+    let keys = &outputs[..keys.len()];
+    let different = keys.iter().enumerate().filter(|(number, key)| keys[..*number].iter().all(|other| other.name != key.name)).map(|(_, key)| {
+        let different = relation.columns.iter().find(|column| column.name == key.name)?.estimates.as_ref()?.different;
+        Some(if different < 0.0 { -different * rows } else { different })
+    });
+    Some(different.product::<Option<f64>>()?.min(rows))
 }
 
 /// Some pages of a table.
@@ -185,6 +353,8 @@ struct Range {
     end: Option<u64>,
     /// It's the only one, and has no condition at all.
     is_all: bool,
+    /// Whether each row should come as a group of its own.
+    as_rows: bool,
 }
 
 /// Decides which range comes next.
@@ -197,11 +367,13 @@ struct Ranges {
     connections: u64,
     /// Some that nobody could read so far.
     returned: Vec<Range>,
+    /// From now on, rows should come instead of groups.
+    as_rows: bool,
 }
 
 impl Ranges {
     fn new(pages: Option<Pages>, connections: u64) -> Ranges {
-        Ranges { pages, next: 0, size: FIRST_PAGES, is_done: false, connections, returned: vec![] }
+        Ranges { pages, next: 0, size: FIRST_PAGES, is_done: false, connections, returned: vec![], as_rows: false }
     }
 
     /// Takes the next one.
@@ -212,13 +384,13 @@ impl Ranges {
         let first = self.next;
         let Some(Pages { most, .. }) = self.pages else {
             self.is_done = true;
-            return Some(Range { first, end: None, is_all: true });
+            return Some(Range { first, end: None, is_all: true, as_rows: self.as_rows });
         };
         // At the end, all connections should be busy for about as long.
         let size = self.size.min((most.saturating_sub(first) / (2 * self.connections)).max(FIRST_PAGES));
         self.next = first + size;
         self.is_done = self.next >= most;
-        Some(Range { first, end: (!self.is_done).then_some(self.next), is_all: first == 0 && self.is_done })
+        Some(Range { first, end: (!self.is_done).then_some(self.next), is_all: first == 0 && self.is_done, as_rows: self.as_rows })
     }
 
     /// A range is finished, and took this long. The next ones should take about [`TIME`].
@@ -282,8 +454,12 @@ struct Busy {
 impl Scan {
     pub fn new(snapshot: Arc<Snapshot>, plan: Arc<Plan>) -> Scan {
         let pages = plan.pages.map_or(0, |pages| pages.all);
+        // There's nothing to ask if no row matches.
+        let stage = if plan.filter.is_never { Stage::All } else { Stage::New };
         let most = (pages / PAGES_PER_CONNECTION).clamp(1, snapshot.most as u64) as usize;
-        Scan { ranges: Ranges::new(plan.pages, most as u64), snapshot, plan, running: vec![], most, stage: Stage::New }
+        let mut ranges = Ranges::new(plan.pages, most as u64);
+        ranges.as_rows = plan.has_too_many_groups();
+        Scan { ranges, snapshot, plan, running: vec![], most, stage }
     }
 
     /// The next rows, from any of the connections. `None` once there are no more. After an error, there are none either.
@@ -362,14 +538,13 @@ impl Scan {
                 self.snapshot.idle.lock().unwrap().extend(idle);
                 return;
             };
-            let sql = self.plan.sql(range);
             if let Some(mut open) = idle {
-                open.connection.send(&[Query::new(&sql)]).expect("there are no parameters, and names have no zero in them");
+                self.plan.ask(&mut open.connection, range).expect("there are few parameters, and names have no zero in them");
                 self.wait_for(Busy { open, ranges: [range].into(), rows: 0, started: Instant::now() });
                 continue;
             }
-            let (snapshot, counted) = (self.snapshot.clone(), Counted::new(&self.snapshot.count));
-            let next = Box::pin(async move { Happened::Opened(range, snapshot.open_another(&sql, counted).await) });
+            let (snapshot, plan, counted) = (self.snapshot.clone(), self.plan.clone(), Counted::new(&self.snapshot.count));
+            let next = Box::pin(async move { Happened::Opened(range, snapshot.open_another(&plan, range, counted).await) });
             self.running.push(Running { canceller: None, next });
         }
     }
@@ -400,6 +575,7 @@ impl Scan {
             }
             Event::Done(_) => {
                 self.ranges.finished(busy.ranges[0], busy.started.elapsed());
+                self.ranges.as_rows |= self.plan.returned_too_many_groups(busy.ranges[0], busy.rows);
                 // It may not have had any rows.
                 self.others_may_help();
             }
@@ -421,23 +597,34 @@ impl Scan {
 
     fn ask_for_more(&mut self, busy: &mut Busy) -> Result<()> {
         if let Some(range) = self.ranges.next() {
-            busy.open.connection.send(&[Query::new(&self.plan.sql(range))])?;
+            self.plan.ask(&mut busy.open.connection, range)?;
             busy.ranges.push_back(range);
         }
         Ok(())
     }
 
-    /// Tells the server that nobody needs the rest, and waits until it has stopped. This can take a while, so it's best done next to something else. Without this, the connections are just closed. Then the server only
-    /// notices that once it wants to send something, and other tables of the snapshot can't be read anymore if the first connection was one of them.
-    pub async fn stop(&mut self) {
-        self.ranges.is_done = true;
-        self.ranges.returned.clear();
-        let stopping: Vec<_> = std::mem::take(&mut self.running).into_iter().map(|running| tokio::spawn(timeout(PATIENCE, running.stop()))).collect();
-        for stopped in stopping {
-            if let Ok(Ok(Some(open))) = stopped.await {
-                self.snapshot.idle.lock().unwrap().push(open);
-            }
+    /// Tells the server that nobody needs the rest, and waits until it has stopped. Whoever can't wait just drops the scan, and then it's the same, but next to everything else.
+    pub async fn stop(mut self) {
+        self.start_to_stop();
+        self.snapshot.server.finish().await;
+    }
+
+    /// The connections can be used again after that. That matters most for the first one, because others need it to see the same data.
+    fn start_to_stop(&mut self) {
+        for running in std::mem::take(&mut self.running) {
+            let snapshot = self.snapshot.clone();
+            self.snapshot.server.start(&self.snapshot.runtime, async move {
+                if let Ok(Some(open)) = timeout(PATIENCE, running.stop()).await {
+                    snapshot.idle.lock().unwrap().push(open);
+                }
+            });
         }
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.start_to_stop();
     }
 }
 

@@ -517,9 +517,9 @@ fn in_order(start: Expr, end: Expr) -> Result<(Expr, [Expr; 2])> {
     Ok((is_forward, both))
 }
 
-/// The number, or its negative if the condition is false.
+/// The number, or its negative if the condition is false. The number is only in there once, because it can be a lot to plan.
 fn signed(is_positive: Expr, number: Expr, ty: Type) -> Expr {
-    types::either(is_positive, number.clone(), with_constant(Arithmetic::Multiply, number, -1, ty))
+    calculation(Arithmetic::Multiply, number, types::either(is_positive, long(1), long(-1)), ty)
 }
 
 fn with_same_unit(start: Expr, end: Expr) -> [Expr; 2] {
@@ -611,8 +611,8 @@ pub fn age(end: Expr, start: Expr) -> Interval {
     let one = types::cast(is_missing, Type::Int64).expect("it's a boolean");
     let months = calculation(Arithmetic::Subtract, difference(DateFunction::Months), one, Type::Int64);
     let micros = signed(is_forward.clone(), sum(micros, more, Type::Int64), Type::Int64);
-    let [days, micros] = [Arithmetic::Divide, Arithmetic::Remainder].map(|op| with_constant(op, micros.clone(), DAY, Type::Int64));
-    Interval::of_same_values(signed(is_forward, months, Type::Int64), days, micros)
+    let [days, rest] = [Arithmetic::Divide, Arithmetic::Remainder].map(|op| with_constant(op, micros.clone(), DAY, Type::Int64));
+    Interval::of_same_values(signed(is_forward, months, Type::Int64), days, rest).with_days_and_time(micros)
 }
 
 // ---- From parts ----
@@ -712,4 +712,20 @@ fn bucket(expr: &ast::Expr, width: dates::Interval, value: Expr, origin: Option<
         return Ok(rounded_down(value, length / DAY, date(origin), Type::Date));
     }
     Ok(rounded_down(timestamp(value), length, timestamp(origin), Type::Timestamp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each of its parts is calculated from the others, so it's easy to have everything in there many times. Planning takes longer with every copy.
+    #[test]
+    fn age_has_few_copies() {
+        fn size(expr: &Expr) -> usize {
+            1 + expr.parts().into_iter().map(size).sum::<usize>()
+        }
+        let [end, start] = [0, 1].map(|number| Expr::column(number, Type::Timestamp));
+        let size = size(&age(end, start).value().unwrap());
+        assert!(size < 500, "it has {size} parts");
+    }
 }

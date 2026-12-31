@@ -700,7 +700,7 @@ impl Ways {
             // Some of them put everything on disk that they can.
             let spill = if i > 0 && random.below(3) == 0 { all_on_disk(*random.pick(&[1, 4 << 20])) } else { SpillOptions::default() };
             // Most of them store results in chunks of a few rows, which aren't full if a thread goes on somewhere else.
-            let results = if i == 0 { ResultOptions::default() } else { *random.pick(&[ResultOptions { chunk: 64, gathered: 0 }, ResultOptions { chunk: 1 << 10, gathered: 100 }, ResultOptions::default()]) };
+            let results = if i == 0 { ResultOptions::default() } else { *random.pick(&[ResultOptions { chunk: 64, gathered: 0, ..Default::default() }, ResultOptions { chunk: 1 << 10, gathered: 100, ..Default::default() }, ResultOptions::default()]) };
             (name, Engine::new(Options { threads: 1 + i % 3, query_memory, optimizer, joins, rounds, results, groups, sort, filtering, spill, ..Default::default() }))
         };
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();

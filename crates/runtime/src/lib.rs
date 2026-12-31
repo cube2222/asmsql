@@ -755,7 +755,7 @@ impl Engine {
     /// For what doesn't fit into memory, if there's a place for it.
     fn spill<'a>(&'a self, memory: &'a QueryMemory, cancel: &'a Cancel) -> Option<Spill<'a>> {
         let SpillOptions { to, zstd, .. } = &self.options.spill;
-        to.as_ref().map(|place| Spill::new(&**place, *zstd, self.io.handle(), memory, cancel))
+        to.as_ref().map(|place| Spill::new(place.clone(), *zstd, self.io.handle(), memory, cancel))
     }
 
     /// The same for the rows of a result that's sorted.
@@ -845,11 +845,14 @@ impl Engine {
         let rows = AtomicUsize::new(0);
         // The reader can have threads of its own that make more parts.
         let mut for_feeders = None;
+        // For stored results, some of which may be on disk.
+        let mut from_disk = None;
         match table {
             Table::Memory(table) => {
-                let mut add = |(number, rows)| sender.send(Ok(Morsel::Memory(number, rows))).expect("the queue is open");
                 // With chosen rows, nobody knows where the first ones are.
-                if part == Part::Sample { table.sample().for_each(&mut add) } else { table.morsels(enough.filter(|_| chosen.is_none()), scan.per_row).for_each(&mut add) }
+                let morsels: Vec<_> = if part == Part::Sample { table.sample().collect() } else { table.morsels(enough.filter(|_| chosen.is_none()), scan.per_row).collect() };
+                from_disk = table.from_disk(columns.iter().filter(|column| !column.is_calculated(columns)).map(|column| column.number), &morsels, memory, stop);
+                morsels.into_iter().for_each(|(number, rows)| sender.send(Ok(Morsel::Memory(number, rows))).expect("the queue is open"));
                 // A sample is done sooner than other threads could start.
                 threads = if part == Part::Sample { 1 } else { threads.min(sender.len().max(1)) };
                 drop(sender);
@@ -888,7 +891,7 @@ impl Engine {
         }
         let start = || Ok((start()?, self.column_buffers.lock().unwrap().pop().unwrap_or_default(), ReadMemory::new(memory)));
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), morsel, helpers: &Helpers, give: &dyn Fn(Morsel)| match (table, morsel) {
-            (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, kernels, sink, stop),
+            (Table::Memory(table), Morsel::Memory(number, rows)) => table.run((number, rows), chosen, from_disk.as_ref(), kernels, sink, stop),
             (Table::Progression(table), Morsel::Progression(number, rows)) => table.run((number, rows), kernels, sink, stop),
             (Table::Files(files), Morsel::OfFile(part)) => {
                 let give = |part| {

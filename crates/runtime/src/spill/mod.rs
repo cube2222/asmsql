@@ -33,7 +33,7 @@ use space::Space;
 use std::{
     collections::HashSet,
     io,
-    ops::RangeInclusive,
+    ops::{Deref, RangeInclusive},
     panic::{AssertUnwindSafe, catch_unwind},
     slice::{from_raw_parts, from_raw_parts_mut},
     sync::{Arc, Condvar, Mutex, MutexGuard, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}},
@@ -83,14 +83,21 @@ const COPIES_SHARE: usize = 16;
 /// Partitions take at least several times as long.
 const MOMENT: Duration = Duration::from_micros(100);
 
-/// What a part of a query has on disk. All of its threads share it, and once it's gone, so is everything that was written.
+/// What a part of a query has on disk. All of its threads share it.
 pub struct Spill<'a> {
-    place: &'a dyn Place,
+    store: Arc<Store>,
+    memory: &'a QueryMemory,
+    cancel: Cancel,
+    /// Whether the query keeps some memory for writing because of this one.
+    is_first: bool,
+}
+
+/// Everything that was written, for a part of a query or for its stored results. Once it's gone, so is the file.
+pub struct Store {
+    place: Arc<dyn Place>,
     /// Opened for the first block, because most queries never write any.
     disk: Mutex<Option<Arc<dyn Disk>>>,
-    io: &'a Handle,
-    memory: &'a QueryMemory,
-    cancel: &'a Cancel,
+    io: Handle,
     zstd: UseZstd,
     space: Arc<Mutex<Space>>,
     /// How many bytes all blocks had in memory, and how many were written.
@@ -172,7 +179,7 @@ impl Form {
 }
 
 /// Some rows on disk.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
     start: u64,
     form: Form,
@@ -240,16 +247,12 @@ impl TextsAt<'_> {
     }
 }
 
-impl<'a> Spill<'a> {
-    pub fn new(place: &'a dyn Place, zstd: UseZstd, io: &'a Handle, memory: &'a QueryMemory, cancel: &'a Cancel) -> Self {
-        memory.cancel_waiting(Some(cancel));
-        memory.keep_for_writing(memory.limit() / COPIES_SHARE);
-        Spill {
+impl Store {
+    pub fn new(place: Arc<dyn Place>, zstd: UseZstd, io: &Handle) -> Arc<Self> {
+        Arc::new(Store {
             place,
             disk: Mutex::new(None),
-            io,
-            memory,
-            cancel,
+            io: io.clone(),
             zstd,
             space: Arc::default(),
             before: AtomicU64::new(0),
@@ -257,12 +260,47 @@ impl<'a> Spill<'a> {
             waiting: Arc::default(),
             compressed: [ZSTD_SPEED / 100, 10_000_000].map(AtomicU64::new),
             without: AtomicUsize::new(0),
-        }
+        })
     }
 
     /// How many bytes were written so far, and how many these had in memory.
     pub fn written(&self) -> [u64; 2] {
         [&self.written, &self.before].map(|bytes| bytes.load(Relaxed))
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.waiting.state.lock().unwrap().is_over = true;
+    }
+}
+
+impl Deref for Spill<'_> {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl<'a> Spill<'a> {
+    pub fn new(place: Arc<dyn Place>, zstd: UseZstd, io: &Handle, memory: &'a QueryMemory, cancel: &Cancel) -> Self {
+        memory.cancel_waiting(Some(cancel));
+        memory.keep_for_writing(memory.limit() / COPIES_SHARE);
+        Spill { store: Store::new(place, zstd, io), memory, cancel: cancel.clone(), is_first: true }
+    }
+
+    /// For what's there for longer than a part of the query.
+    pub fn of(store: &Arc<Store>, memory: &'a QueryMemory, cancel: &Cancel) -> Self {
+        Spill { store: store.clone(), memory, cancel: cancel.clone(), is_first: false }
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    pub fn memory(&self) -> &'a QueryMemory {
+        self.memory
     }
 
     /// Whether a block with this many bytes can be compressed before the disk is done with what it has to do already. If the disk is that slow, reading fewer bytes later helps as well.
@@ -509,14 +547,13 @@ impl<'a> Spill<'a> {
 
 impl Drop for Spill<'_> {
     fn drop(&mut self) {
-        let mut state = self.waiting.state.lock().unwrap();
-        state.is_over = true;
-        if let Some((kind, message)) = &state.error {
+        if let Some((kind, message)) = &self.waiting.state.lock().unwrap().error {
             self.memory.set_disk_error(self.error(io::Error::new(*kind, message.clone())));
         }
-        drop(state);
-        self.memory.cancel_waiting(None);
-        self.memory.keep_for_writing(0);
+        if self.is_first {
+            self.memory.cancel_waiting(None);
+            self.memory.keep_for_writing(0);
+        }
     }
 }
 

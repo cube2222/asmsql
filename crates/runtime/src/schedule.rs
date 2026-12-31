@@ -123,6 +123,10 @@ impl Stop {
         Stop { cancel: cancel.clone(), enough: Cancel::new(), bounds, end, first: Arc::default(), started: Arc::default(), wanted: Arc::default() }
     }
 
+    pub fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+
     /// See [`Cancel::note`].
     pub(crate) fn note(&self, text: impl FnOnce() -> String) {
         self.cancel.note(text);

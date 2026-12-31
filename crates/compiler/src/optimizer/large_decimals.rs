@@ -74,8 +74,9 @@ struct Enlarged {
 #[derive(Clone, Debug)]
 pub struct LargePlan {
     pub plan: Plan,
-    /// The names and types of its columns, see [`Then::Return`].
+    /// The names and types of its columns, see [`Then::Return`], and the types in [`Then::Store`].
     pub result: Vec<(String, Type)>,
+    pub types: Vec<Type>,
 }
 
 /// The same together with the others that read its result, for its new types.
@@ -122,15 +123,19 @@ impl Planner<'_> {
     /// If it can run in either way.
     fn large_plan(&self, number: usize, Enlarged { plan, types, .. }: &Enlarged) -> Option<Large> {
         let readers = self.readers_with_types(number, types.clone())?;
-        let result = || Query { plan: plan.clone(), ..self.program.queries[number].clone() }.result();
-        (plan.rows_of_window().is_none() && self.are_possible(&readers)).then(|| Large { query: LargePlan { result: result(), plan: plan.clone() }, readers })
+        if plan.rows_of_window().is_some() || !self.are_possible(&readers) {
+            return None;
+        }
+        let query = Query { plan: plan.clone(), ..self.program.queries[number].clone() };
+        let types = query.all_columns().iter().map(|column| column.ty).collect();
+        Some(Large { query: LargePlan { result: query.result(), types, plan: query.plan }, readers })
     }
 
     /// Has to be told if a part has run with its [large plan](Part::large), before anything else about it. Returns what happens with its rows then.
     pub fn has_large_decimals(&mut self, part: usize, then: &Then) -> Then {
         let of = &self.running[&part].of;
         let query = self.query_of(of).expect("the program hasn't changed");
-        let Large { query: LargePlan { plan, result }, readers } = self.states[query].large.take().expect("it had one");
+        let Large { query: LargePlan { plan, result, .. }, readers } = self.states[query].large.take().expect("it had one");
         self.set_plan(query, plan);
         assert!(self.set_plans(readers), "it was possible before");
         match then {

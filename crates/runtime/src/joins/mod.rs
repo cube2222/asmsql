@@ -128,7 +128,7 @@ pub struct JoinOptions {
     pub most_stored: usize,
     /// The most bytes of a stored table that are loaded from disk at once. It's always less if there's too little memory.
     pub largest_round: usize,
-    /// For tests, where everything goes to disk that can: only about half of the tables do, depending on this number. Rows on disk can have found others in memory, or the other way around.
+    /// For tests, where everything goes to disk that can: only about half of the tables and of the stored results do, depending on this number. Rows on disk can have found others in memory, or the other way around.
     pub on_disk: Option<u64>,
     /// Which bits of the hashes to use.
     pub hash_mask: u64,

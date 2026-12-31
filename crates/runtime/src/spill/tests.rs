@@ -61,6 +61,7 @@ impl Disk for Fake {
     }
 }
 
+#[derive(Clone)]
 struct In(Arc<Fake>);
 
 impl Place for In {
@@ -119,9 +120,9 @@ fn io() -> tokio::runtime::Runtime {
 /// From several threads, in any order, on a real file and a slow one.
 #[test]
 fn rows_come_back() {
-    let (io, folder) = (io(), Folder(std::env::temp_dir()));
+    let io = io();
     let slow = fake(Problem::Slow(Duration::from_micros(300)));
-    for (place, zstd) in [(&folder as &dyn Place, UseZstd::IfBusy), (&slow, UseZstd::IfBusy), (&folder, UseZstd::Always), (&fake(Problem::None), UseZstd::Never)] {
+    for (place, zstd) in [(Arc::new(Folder(std::env::temp_dir())) as Arc<dyn Place>, UseZstd::IfBusy), (Arc::new(slow), UseZstd::IfBusy), (Arc::new(Folder(std::env::temp_dir())), UseZstd::Always), (Arc::new(fake(Problem::None)), UseZstd::Never)] {
         let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
         let spill = Spill::new(place, zstd, io.handle(), &memory, &cancel);
         std::thread::scope(|scope| {
@@ -151,7 +152,7 @@ fn rows_come_back() {
 fn threads_wait_for_a_slow_disk() {
     let (io, slow) = (io(), fake(Problem::Slow(Duration::from_millis(1))));
     let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
-    let spill = Spill::new(&slow, UseZstd::Never, io.handle(), &memory, &cancel);
+    let spill = Spill::new(Arc::new(slow.clone()), UseZstd::Never, io.handle(), &memory, &cancel);
     std::thread::scope(|scope| {
         for thread in 0..4 {
             let (spill, memory) = (&spill, &memory);
@@ -168,7 +169,7 @@ fn many_blocks_wait() {
     // Until the first ones are written, all others wait.
     let (io, slow) = (io(), fake(Problem::Slow(Duration::from_secs(3))));
     let (memory, cancel, start) = (QueryMemory::new(1 << 30), Cancel::new(), Instant::now());
-    let spill = Spill::new(&slow, UseZstd::Never, io.handle(), &memory, &cancel);
+    let spill = Spill::new(Arc::new(slow.clone()), UseZstd::Never, io.handle(), &memory, &cancel);
     let blocks: Vec<Block> = (0..60_000).map(|i| write(&spill, &memory, i, 1).unwrap()).collect();
     let (waited, time) = (memory.later() / (ROW * 8), start.elapsed());
     drop((blocks, spill));
@@ -192,7 +193,7 @@ fn with_disk(time: Duration, block: impl Fn(&Spill, &QueryMemory, usize)) -> (u6
     let (io, slow) = (io(), fake(Problem::Slow(time)));
     // Only a few blocks can wait at the same time, so the first ones are done before most of the others.
     let (memory, cancel) = (QueryMemory::new(4 << 20), Cancel::new());
-    let spill = Spill::new(&slow, UseZstd::IfBusy, io.handle(), &memory, &cancel);
+    let spill = Spill::new(Arc::new(slow.clone()), UseZstd::IfBusy, io.handle(), &memory, &cancel);
     (0..200).for_each(|number| block(&spill, &memory, number));
     let [written, before] = spill.written();
     let tried = spill.compressed[0].load(Relaxed) - ZSTD_SPEED / 100;
@@ -221,7 +222,7 @@ fn errors() {
     let io = io();
     let message = |problem: Problem| {
         let (place, memory, cancel) = (fake(problem), QueryMemory::new(4 << 20), Cancel::new());
-        let spill = Spill::new(&place, UseZstd::Always, io.handle(), &memory, &cancel);
+        let spill = Spill::new(Arc::new(place.clone()), UseZstd::Always, io.handle(), &memory, &cancel);
         // It can take some more blocks until somebody knows about a failed write.
         let blocks: Result<Vec<Block>> = (0..200).map(|i| write(&spill, &memory, i * 100, 100)).collect();
         let message = blocks.and_then(|blocks| blocks.into_iter().try_for_each(|block| spill.read(block, TEXTS).map(drop))).unwrap_err().to_string();
@@ -234,7 +235,7 @@ fn errors() {
     assert_eq!(message(Problem::Unreadable), "spilling to a fake: Input/output error (os error 5)");
     assert_eq!(message(Problem::Broken), "spilling to a fake: the disk returned something else than what was written");
     let (nowhere, memory, cancel) = (Folder("/nothing/like/that".into()), QueryMemory::new(4 << 20), Cancel::new());
-    let error = write(&Spill::new(&nowhere, UseZstd::IfBusy, io.handle(), &memory, &cancel), &memory, 0, 10).unwrap_err();
+    let error = write(&Spill::new(Arc::new(nowhere), UseZstd::IfBusy, io.handle(), &memory, &cancel), &memory, 0, 10).unwrap_err();
     assert_eq!(error.to_string(), "spilling to /nothing/like/that: No such file or directory (os error 2)");
 }
 
@@ -243,7 +244,7 @@ fn errors() {
 fn cancelled_while_waiting() {
     let (io, stuck) = (io(), fake(Problem::Slow(Duration::from_secs(2))));
     let (memory, cancel) = (QueryMemory::new(1 << 20), Cancel::new());
-    let spill = Spill::new(&stuck, UseZstd::Never, io.handle(), &memory, &cancel);
+    let spill = Spill::new(Arc::new(stuck.clone()), UseZstd::Never, io.handle(), &memory, &cancel);
     let start = Instant::now();
     let error = std::thread::scope(|scope| {
         let writes = scope.spawn(|| (0..10).try_for_each(|i| write(&spill, &memory, i * 1000, 1000).map(drop)).unwrap_err());

@@ -190,6 +190,7 @@ name = "extension"
 version = "0.1.0"
 dependencies = [
  "backend",
+ "libc",
  "thiserror",
 ]
 

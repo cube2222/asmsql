@@ -39,6 +39,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 - Two builds of the same code can differ by up to 12% in CPU time for queries that spend their time on the footers of Parquet files, and they do so in every run. So compare with a second build before looking for a reason in the change.
 - Short queries need a warm-up of about 0.1 s, and the first run of a query can take several times as long.
 - On Linux, how a file got into the page cache [matters a lot](research/20261228-reading-files.md#how-a-file-got-into-the-page-cache). `cargo bench` takes care of that, other scripts don't.
+- **That also goes for the programs themselves.** A program that was built an hour ago can take 0.7 ms longer to start than a fresh copy of the same file, which is 3 to 5% of a short query. So copy all versions right before you compare them.
 - The MacBook Air gets up to 40% slower under sustained load. `cargo bench` waits until macOS doesn't slow down the CPU anymore, and says which queries got too hot anyway. Measure all engines in the same run there.
 - **A new process shouldn't make anything that few statements need,** such as a list of all characters with another case. `cargo bench` hides that, because it runs each query many times. `scripts/new_process.py` finds it: each function should take at most about 0.5 ms longer than `SELECT 1`.
 - Rust 1.95.0 crashes when it compiles `runtime` on the Mac. 1.101.0 works, such as with `cargo +1.101.0 bench`.

@@ -6,7 +6,7 @@ use std::{
     cell::Cell,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        LazyLock, OnceLock,
+        OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -35,14 +35,14 @@ impl Compiled {
 
 /// Compiles a function. If its code would get too large, the query [fails](fail).
 pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
-    let start = Instant::now();
+    let (start, start_of_thread) = (Instant::now(), time_of_thread());
     let kernel = generate().try_allocate(Pool::ALL).and_then(|function| Kernel::try_new(&function));
     // Nothing else can tell before that how much code there will be. It takes thousands of columns or conditions.
     let kernel = kernel.unwrap_or_else(|| fail(Error::Unsupported("so many columns, conditions or calculations at once. The code for them would get too large".into())));
     let time = start.elapsed();
     KERNELS.fetch_add(1, Relaxed);
     NANOSECONDS.fetch_add(time.as_nanos() as u64, Relaxed);
-    COMPILED_HERE.set(COMPILED_HERE.get() + time);
+    COMPILED_HERE.set(COMPILED_HERE.get() + time_of_thread() - start_of_thread);
     kernel
 }
 
@@ -50,10 +50,17 @@ thread_local! {
     static COMPILED_HERE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
-/// A clock that stands still while this thread generates code. For measuring how long something takes that happens many times.
+/// How long this thread has been running so far. That doesn't include the time when it was interrupted, because there are more threads or other programs than cores. Asking for it takes
+/// 0.2 µs, ten times as long as asking a clock.
+pub fn time_of_thread() -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// The same without generating code. For measuring how long something takes that happens many times.
 pub fn working_time() -> Duration {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().saturating_sub(COMPILED_HERE.get())
+    time_of_thread() - COMPILED_HERE.get()
 }
 
 /// Kernels that all threads and queries share, by what they are for. They are never dropped, so there shouldn't be too many different ones.

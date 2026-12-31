@@ -55,6 +55,8 @@ pub type Take<'t> = &'t mut dyn FnMut(&mut dyn Columns, usize) -> Result<()>;
 pub struct EarlyWorker<'a> {
     shared: &'a EarlyGroups<'a>,
     collector: Collector<'a>,
+    /// All groups from before, while a trial has its own.
+    before_trial: Option<Collector<'a>>,
     batch: Batch<'a>,
     /// For passing rows from one loop to the next.
     hashes: Vec<u32>,
@@ -89,7 +91,7 @@ impl<'a> EarlyWorker<'a> {
     pub fn new(shared: &'a EarlyGroups<'a>, filters: &'a Filters<'a>) -> Result<Self> {
         let buffer = || vec![0; BATCH + 8];
         let batch = Batch::new(filters, &shared.stage.scan.columns);
-        Ok(EarlyWorker { shared, collector: Collector::new(&shared.groups, 0, START_SLOTS)?, batch, hashes: buffer(), numbers: buffer(), passing: Passing::default() })
+        Ok(EarlyWorker { shared, collector: Collector::new(&shared.groups, 0, START_SLOTS)?, before_trial: None, batch, hashes: buffer(), numbers: buffer(), passing: Passing::default() })
     }
 
     /// Adds the rows of a batch. `take` gets groups if they should go on right away.
@@ -102,7 +104,7 @@ impl<'a> EarlyWorker<'a> {
             self.batch.end(0);
             return Ok(());
         }
-        let EarlyWorker { shared, collector, batch, hashes, numbers, passing } = self;
+        let EarlyWorker { shared, collector, batch, hashes, numbers, passing, .. } = self;
         if collector.direct == 0 && !collector.table.has_room(left) && !collector.can_grow(left) && !collector.few_share() {
             passing.pass_on(shared, &collector.table, take)?;
             collector.table.clear();
@@ -134,21 +136,19 @@ impl<'a> EarlyWorker<'a> {
         self.collector.shared.options.groups.table_size / self.collector.shared.layout().size / 2
     }
 
-    /// Lets the table grow until it has all groups of a trial.
-    pub fn start_trial(&mut self) {
-        self.collector.table_size = usize::MAX;
+    /// Sets all groups aside, so that a trial with at most this many rows only measures what it takes for its own. All of them fit into its table right away. Growing one would take
+    /// longer than the rows do later.
+    pub fn start_trial(&mut self, rows: usize) -> Result<()> {
+        let mut own = Collector::new(&self.shared.groups, 0, START_SLOTS.max((2 * rows).next_power_of_two()))?;
+        own.table_size = usize::MAX;
+        self.before_trial = Some(std::mem::replace(&mut self.collector, own));
+        Ok(())
     }
 
-    /// Goes back to the usual size. All groups have to be [passed on](Self::pass_on) already.
-    pub fn end_trial(&mut self) -> Result<()> {
-        let EarlyWorker { collector, .. } = self;
-        assert!(collector.table.used == 0 && collector.partitions.is_none(), "a trial passes on all of its groups");
-        let of = collector.shared;
-        collector.table_size = of.options.groups.table_size;
-        if collector.table.bytes() > collector.table_size {
-            collector.table = of.table(START_SLOTS)?;
-        }
-        Ok(())
+    /// Goes back to the groups from before. Those of the trial have to be [passed on](Self::pass_on) already.
+    pub fn end_trial(&mut self) {
+        assert!(self.collector.table.used == 0 && self.collector.partitions.is_none(), "a trial passes on all of its groups");
+        self.collector = self.before_trial.take().expect("a trial has started");
     }
 
     /// Passes on everything that this thread has so far.

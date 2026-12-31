@@ -24,7 +24,7 @@ pub use conditions::{Comparison, Condition, KeyCondition, TextCondition, TextEnd
 pub use error::{Detailed, Error, Result};
 pub use facts::{Column, Estimate, Facts, MomentPattern, ReadAs, Schema, UnsupportedColumn};
 pub use format::{FileFormat, GivenOption, Names, OpenFile, Opener, Setting, WrongOption};
-pub use kernels::{Compiled, SharedKernels, compile, working_time};
+pub use kernels::{Compiled, SharedKernels, compile, time_of_thread, working_time};
 pub use memory::{Buffer, Counted, Memory, ReadMemory};
 pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, Storage};

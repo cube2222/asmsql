@@ -46,7 +46,7 @@ Unmapping takes about 20 µs for each MB that was read. When a single thread did
 | TPC-DS, scale factor 10, without Q22 | -5.2% | -31% |
 | `count(*)` over a CSV file with 0.8 GB | -33% | 66 MB instead of 800 |
 
-The CPU time stays within 1%. Q22 of TPC-DS is left out, because it takes 85 to 240 ms from one run to the next, with and without this.
+The CPU time stays within 1%. Q22 of TPC-DS is left out, because it took 85 to 240 ms from one run to the next at that time, with and without this. That was [something else](20261228-planning.md#when-it-pays-off).
 
 - **Only from 128 KB on.** With 64 KB, the clock was at most 0.4% faster, and with 256 KB, 1% slower. In a small C program, giving back 16 KB at a time took twice as long as unmapping everything at the end.
 - **If another part of the statement reads the same table, its pages stay.** Without that, queries that read a table many times, such as Q9 and Q28 of TPC-DS, took 4 to 5% longer.

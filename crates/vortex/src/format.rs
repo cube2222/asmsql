@@ -3,13 +3,13 @@
 //! One or more files are a table, and each file has its own numbers for its columns. A table has pieces of 65,536 rows, about which it knows something: at first what a file says about whole columns,
 //! and more once the engine has asked it to [prepare](Table::prepare) a scan, because then it reads the zones of the columns with conditions.
 //!
-//! Each piece that a scan needs is a part for a thread. Zones that can't match are left out within it. The engine fetches the segments that the others need, and all threads share the dictionaries.
+//! Each piece that a scan needs is a part for a thread. Zones that can't match are left out within it. The engine fetches the segments that the others need, and all threads share dictionaries and whatever else goes beyond a single part.
 
 use crate::{
-    batch::Batch,
+    batch::{Batch, Spaces},
     conditions::Conditions,
     file::{Fetched, Needed, PADDING, VortexFile},
-    scan::{Dictionaries, PART},
+    scan::{PART, SharedPieces},
 };
 use extension::{
     BestPieces, BoxFuture, ColumnType, Condition, Facts, Fetch, FileColumn, FileFormat, GivenOption, Hints, InFile, KeyCondition, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, Pieces, Preparing, ReadBatch,
@@ -261,11 +261,11 @@ impl Table for VortexTable {
         let part = move |planned: Planned| table.part(planned, &columns, &of_files);
         let parts = stream::iter(planned.into_iter().map(part)).boxed();
         let start = if wanted.hints.can_end_early { most.min(threads << 20) } else { most };
-        let dictionaries = self.files.iter().map(|_| Dictionaries::default()).collect();
+        let shared = self.files.iter().map(|_| SharedPieces::default()).collect();
         let each = wanted.columns.iter().map(|column| if column.ty.stored() == ColumnType::Text { TEXTS } else { NUMBERS }).sum();
         // Every read takes a while there, so the network should be busy right away.
         let start = if is_remote { start.max(most / 4) } else { start };
-        Reading { parts, reader: Box::new(VortexReader { table: self, with, conditions, dictionaries }), count: Some(count), may_share: false, numbers: Some(numbers), each, ahead: [start, most], in_order: false }
+        Reading { parts, reader: Box::new(VortexReader { table: self, with, conditions, shared }), count: Some(count), may_share: false, numbers: Some(numbers), each, ahead: [start, most], in_order: false }
     }
 
     fn other_types(&self, file: usize, columns: &mut dyn Iterator<Item = usize>) -> Vec<Other> {
@@ -366,13 +366,13 @@ struct VortexReader<'s> {
     with: ReadWith<'s>,
     /// Those of each file, unless they don't matter.
     conditions: Arc<Vec<Hints>>,
-    /// For each file, because they are needed by several parts.
-    dictionaries: Vec<Dictionaries>,
+    /// What several parts of each file need.
+    shared: Vec<SharedPieces>,
 }
 
 impl Drop for VortexReader<'_> {
     fn drop(&mut self) {
-        self.with.memory.give_back(self.dictionaries.iter().map(|dictionaries| dictionaries.held()).sum());
+        self.with.memory.give_back(self.shared.iter().map(|shared| shared.held()).sum());
     }
 }
 
@@ -388,9 +388,10 @@ impl Reader for VortexReader<'_> {
         let data = part.data.expect("the engine has fetched it");
         let fetched = Fetched::new(needed, &data.ranges);
         let conditions = self.conditions.get(part.file).map_or(Conditions::default(), |conditions| conditions.into());
-        let scan = of.file.scan(&fetched, self.with.memory).only(conditions).sharing(&self.dictionaries[part.file]);
+        let scan = of.file.scan(&fetched, self.with.memory).only(conditions).sharing(&self.shared[part.file], self.table.rows_of(part.of_table.start));
         let columns: Vec<(usize, Type)> = thread.columns.iter().map(|column| (of.number(column.number).expect("the engine only asks for those that are there"), column.ty)).collect();
-        let mut batches = scan.batches_in(&columns, rows);
+        let spaces: &mut Spaces = thread.own.get();
+        let mut batches = scan.batches_in(&columns, rows).with(std::mem::take(spaces));
         // Others may wait for its number, also if nothing comes.
         to.start_morsel(number);
         while !is_done()
@@ -404,6 +405,7 @@ impl Reader for VortexReader<'_> {
             };
         }
         to.end_morsel();
+        *spaces = batches.into_spaces();
         Ok(())
     }
 }
@@ -412,7 +414,7 @@ struct OneBatch<'b, 'a>(Batch<'b, 'a>);
 
 impl ReadBatch for OneBatch<'_, '_> {
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
-        self.0.read(column, rows).map(Some)
+        self.0.read(column, rows)
     }
 
     /// The numbers of the rows.

@@ -7,7 +7,7 @@
 //! ```
 
 use crate::{
-    batch::{Batch, Spaces},
+    batch::{Batch, Spaces, Stored},
     conditions::Conditions,
     file::{Fetched, VortexFile},
     layout::{For, Layout, Piece, Segments, SharedEntries},
@@ -34,18 +34,19 @@ pub struct Scan<'a> {
     /// What was opened of each column.
     pieces: Once<Piece>,
     /// Unless others use the same ones.
-    own: Dictionaries,
-    shared: Option<&'a Dictionaries>,
+    own: SharedPieces,
+    /// With the rows that this scan is for.
+    shared: Option<(&'a SharedPieces, Range<usize>)>,
     /// Only for leaving out rows that can't match.
     conditions: Conditions<'a>,
     /// How much memory these take.
     room: Mutex<usize>,
 }
 
-/// Dictionaries that several pieces of a column share, and maybe several scans of the same file, each with other rows. The last few of each column are kept, also if nobody uses them at the moment,
-/// because whoever comes next probably needs one of these. Whoever has made this gives back [their memory](Self::held).
+/// What several scans of the same file need, each of them for other rows: dictionaries, and pieces of a column that go beyond the rows of one scan. The last few of each column are kept, also if nobody
+/// uses them at the moment, because whoever comes next probably needs one of these. Whoever has made this gives back [their memory](Self::held).
 #[derive(Default)]
-pub struct Dictionaries {
+pub struct SharedPieces {
     /// The oldest ones come first.
     all: Mutex<Vec<(Place, Arc<OnceLock<Option<Kept>>>)>>,
     /// How much memory all of them take.
@@ -53,26 +54,42 @@ pub struct Dictionaries {
 }
 
 struct Kept {
-    entries: SharedEntries,
+    what: Opened,
     bytes: usize,
+}
+
+#[derive(Clone)]
+enum Opened {
+    Piece(Arc<Piece>),
+    Entries(SharedEntries),
+}
+
+impl Opened {
+    /// Whether nobody else has it.
+    fn is_idle(&self) -> bool {
+        match self {
+            Opened::Piece(piece) => Arc::strong_count(piece) == 1,
+            Opened::Entries(entries) => entries.is_idle(),
+        }
+    }
 }
 
 /// How many that nobody uses are kept for each column.
 const IDLE: usize = 4;
 
-impl Dictionaries {
+impl SharedPieces {
     pub fn held(&self) -> usize {
         self.held.load(Relaxed)
     }
 
-    /// The first thread that needs a dictionary makes it, and others can look for something else meanwhile. `None` if there's no fast way.
-    fn get(&self, place: Place, memory: &dyn Memory, make: impl FnOnce(&Room) -> Option<SharedEntries>) -> Option<SharedEntries> {
+    /// The first thread that needs something makes it, and others can look for something else meanwhile. `None` if there's no fast way.
+    fn get(&self, place: Place, memory: &dyn Memory, make: impl FnOnce(&Room) -> Option<Opened>) -> Option<Opened> {
         let once = {
             let mut all = self.all.lock().expect("nothing fails while it's locked");
             if let Some((_, once)) = all.iter().find(|(other, _)| *other == place) {
                 once.clone()
             } else {
-                let is_idle = |(of, once): &(Place, Arc<OnceLock<Option<Kept>>>)| of.0 == place.0 && Arc::strong_count(once) == 1 && once.get().is_some_and(|kept| kept.as_ref().is_none_or(|kept| kept.entries.is_idle()));
+                let is_idle = |(of, once): &(Place, Arc<OnceLock<Option<Kept>>>)| of.0 == place.0 && Arc::strong_count(once) == 1 && once.get().is_some_and(|kept| kept.as_ref().is_none_or(|kept| kept.what.is_idle()));
                 let mut too_many = (all.iter().filter(|kept| is_idle(kept)).count() + 1).saturating_sub(IDLE);
                 all.retain(|kept| {
                     let is_removed = too_many > 0 && is_idle(kept);
@@ -90,13 +107,13 @@ impl Dictionaries {
         };
         let make = || {
             let room = Room::new(memory);
-            make(&room).map(|entries| {
+            make(&room).map(|what| {
                 let bytes = room.keep();
                 self.held.fetch_add(bytes, Relaxed);
-                Kept { entries, bytes }
+                Kept { what, bytes }
             })
         };
-        once.get_or_init(make).as_ref().map(|kept| kept.entries.clone())
+        once.get_or_init(make).as_ref().map(|kept| kept.what.clone())
     }
 }
 
@@ -111,12 +128,12 @@ pub const PART: usize = 65_536;
 
 impl<'a> Scan<'a> {
     pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched<'a>, memory: &'a dyn Memory) -> Self {
-        Scan { file, fetched, memory, pieces: Once::default(), own: Dictionaries::default(), shared: None, conditions: Conditions::default(), room: Mutex::default() }
+        Scan { file, fetched, memory, pieces: Once::default(), own: SharedPieces::default(), shared: None, conditions: Conditions::default(), room: Mutex::default() }
     }
 
-    /// Uses dictionaries together with other scans of the same file, which have the same [conditions](Self::only).
-    pub fn sharing(mut self, dictionaries: &'a Dictionaries) -> Self {
-        self.shared = Some(dictionaries);
+    /// Only for these rows. What others need as well is used together with other scans of the same file, which have the same [conditions](Self::only).
+    pub fn sharing(mut self, pieces: &'a SharedPieces, rows: Range<usize>) -> Self {
+        self.shared = Some((pieces, rows));
         self
     }
 
@@ -135,7 +152,7 @@ impl<'a> Scan<'a> {
     /// The same for several ranges of rows, one after the other.
     pub fn batches_in<'s>(&'s self, columns: &[(usize, Type)], rows: Vec<Range<usize>>) -> Batches<'s> {
         let columns = columns.iter().map(|(number, ty)| Wanted { number: *number, ty: *ty, segments: Segments::new(self.fetched, self.file.encodings(), self.memory), has_condition: self.conditions.columns().contains(number), piece: RefCell::default() }).collect();
-        Batches { scan: self, columns, left: 0..0, later: rows.into_iter(), spaces: Spaces::default(), room: Room::new(self.memory) }
+        Batches { scan: self, columns, left: 0..0, later: rows.into_iter(), stored: RefCell::default(), spaces: Spaces::default(), room: Room::new(self.memory) }
     }
 
     /// The names of all encodings.
@@ -143,14 +160,24 @@ impl<'a> Scan<'a> {
         self.file.encodings()
     }
 
-    /// Opens a piece of a column, if nobody has done that yet.
-    pub(crate) fn piece(&self, column: usize, layout: &Layout, open: impl FnOnce(&Room) -> Option<Piece>) -> Option<Arc<Piece>> {
-        self.pieces.get((column, layout as *const Layout as usize), || self.keep(open))
+    /// Whether other scans need a piece with these rows as well.
+    pub(crate) fn is_shared(&self, rows: &Range<usize>) -> bool {
+        self.shared.as_ref().is_some_and(|(_, own)| rows.start < own.start || rows.end > own.end)
     }
 
-    /// The same for a dictionary that several pieces share.
+    /// Opens a piece of a column, if nobody has done that yet.
+    pub(crate) fn piece(&self, column: usize, layout: &Layout, is_shared: bool, open: impl FnOnce(&Room) -> Option<Piece>) -> Option<Arc<Piece>> {
+        let place = (column, layout as *const Layout as usize);
+        let Some((shared, _)) = self.shared.as_ref().filter(|_| is_shared) else { return self.pieces.get(place, || self.keep(open)) };
+        let opened = shared.get(place, self.memory, |room| open(room).map(|piece| Opened::Piece(Arc::new(piece))));
+        opened.map(|opened| if let Opened::Piece(piece) = opened { piece } else { unreachable!("a layout is either a piece or a dictionary") })
+    }
+
+    /// The same for a dictionary that several pieces share, given the layout around it.
     pub(crate) fn entries(&self, column: usize, layout: &Layout, open: impl FnOnce(&Room) -> Option<SharedEntries>) -> Option<SharedEntries> {
-        self.shared.unwrap_or(&self.own).get((column, layout as *const Layout as usize), self.memory, open)
+        let shared = self.shared.as_ref().map_or(&self.own, |(shared, _)| *shared);
+        let opened = shared.get((column, layout as *const Layout as usize), self.memory, |room| open(room).map(Opened::Entries));
+        opened.map(|opened| if let Opened::Entries(entries) = opened { entries } else { unreachable!("a layout is either a piece or a dictionary") })
     }
 
     /// Whether any number of a piece can match.
@@ -205,8 +232,10 @@ pub struct Batches<'s> {
     columns: Vec<Wanted<'s>>,
     left: Range<usize>,
     later: std::vec::IntoIter<Range<usize>>,
+    /// The columns of the current batch.
+    pub(crate) stored: RefCell<Vec<Stored<'s>>>,
     /// Room for the next batches.
-    pub(crate) spaces: Spaces<'s>,
+    pub(crate) spaces: Spaces,
     /// How much memory these take.
     pub(crate) room: Room<'s>,
 }
@@ -223,6 +252,18 @@ struct Wanted<'s> {
 }
 
 impl<'s> Batches<'s> {
+    /// Takes the room that others had before.
+    pub fn with(mut self, spaces: Spaces) -> Self {
+        self.spaces = spaces;
+        self
+    }
+
+    /// Gives it back for the next ones.
+    pub fn into_spaces(mut self) -> Spaces {
+        self.spaces.pass_on();
+        self.spaces
+    }
+
     /// The next rows, of which the last ones can be fewer. Some rows before them can be missing, because they can't match the conditions of the query.
     pub fn next(&mut self) -> Option<Batch<'_, 's>> {
         let rows = loop {
@@ -269,7 +310,7 @@ impl<'s> Batches<'s> {
         last.clone()
     }
 
-    pub(crate) fn stored(&self, column: usize) -> ColumnType {
+    pub(crate) fn stored_as(&self, column: usize) -> ColumnType {
         self.columns[column].ty.stored()
     }
 

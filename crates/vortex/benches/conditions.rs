@@ -77,7 +77,7 @@ fn main() {
                 let mut batches = scan.batches(&[(column, ty)], rows.clone());
                 while let Some(mut batch) = batches.next() {
                     let count = batch.rows().len();
-                    let Values::Rows(values) = black_box(batch.read(0, None).unwrap()) else { panic!("only numbers can have conditions here") };
+                    let Values::Rows(values) = black_box(batch.read(0, None).unwrap().unwrap()) else { panic!("only numbers can have conditions here") };
                     if ty.stored() == ColumnType::Int64 { then(unsafe { std::slice::from_raw_parts(values.values.cast(), count) }) }
                 }
             }

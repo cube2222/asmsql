@@ -114,9 +114,9 @@ fn several_files() {
             "SELECT x.id, y.price FROM t AS x LEFT JOIN t AS y ON x.id = y.id + 1 AND x.filename = y.filename WHERE x.id < 50 ORDER BY ALL",
             "SELECT text, count(*), sum(price) FROM t WHERE zone % 3 = 1 GROUP BY text ORDER BY text LIMIT 100",
             "SELECT filename LIKE '%/0.%' AS first, id FROM t WHERE id % 1000 = 7 ORDER BY id DESC, first LIMIT 30",
-            // The best rows are found by one column, and then the others are read of only these.
-            "SELECT * FROM (SELECT * FROM t WHERE filename LIKE '%/1.%') ORDER BY id DESC LIMIT 5",
-            "SELECT text, price, id FROM t WHERE filename LIKE '%/1.%' AND zone = 1 ORDER BY id LIMIT 5 OFFSET 700",
+            // The best rows are found by a few columns, and then the others are read of only these. The same `id` can come several times.
+            "SELECT * FROM (SELECT * FROM t WHERE filename LIKE '%/1.%') ORDER BY id DESC, price, text LIMIT 5",
+            "SELECT zone, part, text, price, id FROM t WHERE filename LIKE '%/1.%' AND zone = 1 ORDER BY id, price, text LIMIT 5 OFFSET 700",
             "SELECT count(*), min(id), max(id), sum(price) FROM t WHERE zone = 1",
             "SELECT count(*), min(text), max(price) FROM t WHERE id BETWEEN 9000 AND 9100",
             "SELECT x.id, x.text FROM t AS x JOIN (SELECT 16000 + i AS id FROM generate_series(1, 5) AS s(i)) AS y ON x.id = y.id ORDER BY ALL",

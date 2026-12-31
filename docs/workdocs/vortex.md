@@ -222,7 +222,30 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **Every column of all test files returns the same as over Parquet,** in more than 1,000 queries: as it is, sorted, grouped, filtered, cast to text, and with a `LIMIT`. If a query is an error, it has to be the same one.
 - **Folders, `filename`, row numbers and joins over several files** worked at the first attempt, because all of that is in the engine.
 - **Broken files go through the engine as well.** That found that a list of parts, made in advance, is dangerous: a file with a few hundred bytes can say that it has 2^47 rows. Now each part is made when it's needed. And a file with 2^40 rows or more is an error, because the engine can't number them.
-- **Missing in the interface:** a common way to match the columns of several files, how to choose rows for a sample, memory for `prepare`, and parts that fail.
+- **What was missing in the interface is there now:** a common way to match the columns of several files, how to choose rows for a sample, memory for `prepare`, and parts that fail.
+
+**What saves work:**
+
+- **A piece of a table has 65,536 rows,** or more if a file has over 4 billion. What's known about one comes from its zones, usually eight of them. They are read by `prepare`, for the columns with conditions and those that decide which rows are the best ones. Until then, a piece only knows what the file says about whole columns.
+- **The engine leaves out pieces, and the format zones within them.** For that, it only has to skip ranges of rows.
+- **If zones can't be read, or if there's no memory for them,** all rows are read. A query never fails because of them. A file with more zones than it could reasonably have loses them as well.
+- **Nothing is opened twice.** Dictionaries, and pieces of a column that go beyond a part, belong to all threads. Of each column, the last four are kept, also if nobody uses them at the moment. Without that, sparse values and runs were decoded again for every part, and `sum(AdvEngineID)` took twice as long.
+- **If a filter keeps more than a 20th of the rows,** the format says that reading all of them is as fast. Together with a faster check of codes, that took 15% off TPC-H Q1, where nearly all rows pass.
+- **Conditions can be about columns that aren't in the file,** such as `filename`. These have numbers after all others, so a format has to look whether it knows a column.
+- **Tests:** what's known about any rows of all test files is compared with their values. Queries run with pieces of 960 rows, which is neither a multiple of a batch nor of a zone. And a test plays the engine, and looks at which rows come and what stays in memory.
+
+## What step 5 showed
+
+**Built so far:** kernels for OnPair and FSST, and for finding each text among those that were decoded. The code is in `text_columns.rs` and `kernels/texts.rs`. All other encodings of texts that writers use have a fast way as well: plain ones, views, dictionaries, runs, and a few values that take the place of others. The numbers are in the [notes](../research/20261230-vortex.md#texts).
+
+- **Whatever has few different texts becomes codes with entries,** also runs and sparse columns. So the engine calculates a function such as `LIKE` only once for each of them.
+- **Lengths, starts and codes are columns of numbers,** and use the kernels that were there already.
+- **Only some rows** are the same as all of them, with more ranges of codes. Blocks of 1,024 codes without any wanted row aren't unpacked.
+- **Entries have to own what they refer to.** Twice, they pointed to memory that was gone: a constant text that belonged to a column, and texts that weren't compressed, in the bytes of a part that was done. The first one was found by a check, and the second one was only noticed while writing it. A test for that now looks at every address.
+- **Codes aren't compared one by one:** a kernel for OnPair only looks at as many bits as its dictionary has entries for, so any code is fine.
+- **A thousand random texts** with random encodings are compared with the simple decoder. Mistakes on purpose, such as leaving out the copies, are all noticed.
+
+**Not decided yet:** patterns on codes. That depends on how queries over Vortex compare with those over Parquet.
 
 ## Choices
 

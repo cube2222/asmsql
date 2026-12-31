@@ -112,7 +112,12 @@ struct Buffers {
     all: Vec<Vec<u8>>,
     /// Only the first ones are in use.
     used: usize,
+    /// How many bytes of each one count. That can be fewer than it has, if it's left from a query that needed more.
+    counted: Vec<usize>,
 }
+
+/// Larger buffers aren't kept for the next query.
+const MOST_KEPT: usize = 4 << 20;
 
 /// How many codes of OnPair are decoded at once. With more, there would have to be more room after the last text, because each of them can have 16 bytes.
 const AT_ONCE: usize = 256;
@@ -325,6 +330,13 @@ impl TextSpace {
         self.buffers.used = 0;
         self.loaded = 0..0;
     }
+
+    /// For whoever needs it next, who has to count the memory again.
+    pub fn pass_on(&mut self) {
+        self.clear();
+        self.buffers.all.retain(|buffer| buffer.len() <= MOST_KEPT);
+        self.buffers.counted = vec![0; self.buffers.all.len()];
+    }
 }
 
 impl Buffers {
@@ -332,20 +344,29 @@ impl Buffers {
     fn next(&mut self, len: usize, room: &Room) -> usize {
         if self.used == self.all.len() {
             self.all.push(vec![]);
+            self.counted.push(0);
         }
-        let buffer = &mut self.all[self.used];
+        let (buffer, counted) = (&mut self.all[self.used], &mut self.counted[self.used]);
         self.used += 1;
+        // The next batches need about as much.
+        let more = len + len / 4;
+        if len > *counted {
+            room.take(more - *counted, 1);
+            *counted = more;
+        }
         if buffer.len() < len {
-            // The next batches need about as much.
-            let len = len + len / 4;
-            room.take(len - buffer.len(), 1);
-            *buffer = vec![0; len];
+            *buffer = vec![0; more];
         }
         self.used - 1
     }
 }
 
 impl TextColumn {
+    /// Whether rows have codes for entries.
+    pub fn has_codes(&self) -> bool {
+        matches!(self.texts, Texts::OfEntries { .. })
+    }
+
     /// The codes of some rows, and what they stand for, if that's how they are stored. Nulls have any code.
     pub fn codes(&self, segment: &[u8], rows: &Rows, out: &mut Space<i32>) -> Option<&TextEntries> {
         let Texts::OfEntries { codes, entries } = &self.texts else { return None };

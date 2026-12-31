@@ -4,7 +4,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed};
+use common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed, some_rows};
 use extension::{Column, Type, Zone, float_order};
 use runtime::{Engine, Options, Value};
 use std::{
@@ -62,7 +62,7 @@ fn read(file: &VortexFile, column: usize, ty: Type) -> Vec<String> {
     let mut values = vec![];
     while let Some(mut batch) = batches.next() {
         let count = batch.rows().len();
-        let all = in_rows(batch.read(0, None).unwrap(), count);
+        let all = in_rows(batch.read(0, None).unwrap().unwrap(), count);
         values.extend((0..count).map(|row| printed(all.batch, row, ty)));
     }
     drop(batches);
@@ -132,7 +132,7 @@ fn all_encodings() {
 
 /// Some rows are the same as in all of them, also from the middle of a file.
 #[test]
-fn some_rows() {
+fn only_some_rows() {
     let mut state = 1;
     for name in ["encodings", "numbers", "texts", "nested", "many_rows", "small_texts.0_36"] {
         let file = InMemory::open(file(name)).unwrap();
@@ -149,9 +149,9 @@ fn some_rows() {
                 // Very few of them can go another way.
                 let one_in = [7, 50][random::next(&mut state) as usize % 2];
                 let some: Vec<u32> = (0..batch.rows().len() as u32).filter(|_| random::next(&mut state) % one_in == 0).collect();
-                let values = in_rows(batch.read(0, Some(&some)).unwrap(), some.len());
+                let values = some_rows(&mut batch, 0, &some, ty).unwrap();
                 for (i, row) in some.iter().enumerate() {
-                    assert_eq!(printed(values.batch, i, ty), all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
+                    assert_eq!(values[i], all[first + *row as usize], "{name}, {sql}, row {}", first + *row as usize);
                 }
             }
         }
@@ -183,7 +183,7 @@ fn several_threads() {
                         while let Some(mut batch) = batches.next() {
                             let rows = batch.rows();
                             for (number, (_, ty)) in columns.iter().enumerate() {
-                                let all = in_rows(batch.read(number, None).unwrap(), rows.len());
+                                let all = in_rows(batch.read(number, None).unwrap().unwrap(), rows.len());
                                 rows.clone().enumerate().for_each(|(i, row)| assert_eq!(printed(all.batch, i, *ty), expected[number][row], "{name}, column {number}, row {row}"));
                             }
                         }
@@ -211,7 +211,7 @@ fn statistics_are_right() {
             let mut batches = scan.batches(&[(number, ty)], 0..file.rows());
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
-                let all = in_rows(batch.read(0, None).unwrap(), count);
+                let all = in_rows(batch.read(0, None).unwrap().unwrap(), count);
                 let all = all.batch;
                 for row in 0..count {
                     let is_null = printed(all, row, ty) == "NULL" && !all.valid.is_null() && unsafe { *all.valid.add(row / 8) } >> (row % 8) & 1 == 0;

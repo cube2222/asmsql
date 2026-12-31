@@ -18,22 +18,25 @@ pub struct Batch<'b, 'a> {
     rows: Range<usize>,
 }
 
-/// What batches need, so that nothing is allocated for each of them.
+/// Room for columns that no batch needs at the moment, so that nothing is allocated for each of them. It can be passed on to later [batches](Batches).
 #[derive(Default)]
-pub struct Spaces<'a> {
-    /// The columns of the current batch.
-    stored: RefCell<Vec<Stored<'a>>>,
-    /// Room that no column needs at the moment.
+pub struct Spaces {
     int32: RefCell<Vec<Space<i32>>>,
     int64: RefCell<Vec<Space<i64>>>,
     words: RefCell<Vec<Vec<u64>>>,
     texts: RefCell<Vec<TextSpace>>,
 }
 
+impl Spaces {
+    pub(crate) fn pass_on(&mut self) {
+        self.texts.get_mut().iter_mut().for_each(TextSpace::pass_on);
+    }
+}
+
 impl Drop for Batch<'_, '_> {
     fn drop(&mut self) {
         let spaces = &self.from.spaces;
-        for Stored { values, valid, .. } in spaces.stored.borrow_mut().drain(..) {
+        for Stored { values, valid, .. } in self.from.stored.borrow_mut().drain(..) {
             match values {
                 Numbers::Int32(space) => spaces.int32.borrow_mut().push(space),
                 Numbers::Int64(space) => spaces.int64.borrow_mut().push(space),
@@ -46,7 +49,7 @@ impl Drop for Batch<'_, '_> {
 }
 
 /// Values the way generated code wants them, with everything that they refer to.
-struct Stored<'a> {
+pub(crate) struct Stored<'a> {
     values: Numbers,
     /// A bit for each value, in whole words.
     valid: Option<Vec<u64>>,
@@ -72,67 +75,74 @@ impl<'b, 'a> Batch<'b, 'a> {
         self.rows.clone()
     }
 
-    /// A column in all of these rows, by its place among those that were asked for, or only in some of them. These have to be in order, and are counted from the first one.
-    pub fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<extension::Values> {
+    /// A column in all of these rows, by its place among those that were asked for, or only in some of them. These have to be in order, and are counted from the first one. `None` if reading all of them
+    /// is as fast as only these.
+    pub fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<extension::Values>> {
         assert!(rows.is_none_or(|rows| rows.is_sorted() && rows.last().is_none_or(|row| (*row as usize) < self.rows.len())), "a batch only has its own rows");
-        let fast = match self.from.stored(column) {
-            ColumnType::Int32 => self.numbers_in(column, rows, &self.from.spaces.int32)?.map(|(space, valid)| (Numbers::Int32(space), valid)),
-            ColumnType::Int64 => self.numbers_in(column, rows, &self.from.spaces.int64)?.map(|(space, valid)| (Numbers::Int64(space), valid)),
-            ColumnType::Text => match self.texts_in(column, rows)? {
-                Some(Read::Rows(space, valid)) => Some((Numbers::Texts(space), valid)),
-                Some(Read::Codes(values)) => return Ok(extension::Values::Texts(values)),
-                None => None,
-            },
+        let found = match self.from.stored_as(column) {
+            ColumnType::Int32 => self.numbers_in(column, rows, &self.from.spaces.int32, Numbers::Int32)?,
+            ColumnType::Int64 => self.numbers_in(column, rows, &self.from.spaces.int64, Numbers::Int64)?,
+            ColumnType::Text => self.texts_in(column, rows)?,
         };
-        let stored = match fast {
-            Some((values, valid)) => Stored { values, valid, _bytes: vec![] },
-            None => {
+        let stored = match found {
+            Found::Rows(values, valid) => Stored { values, valid, _bytes: vec![] },
+            Found::Codes(texts) => return Ok(Some(extension::Values::Texts(texts))),
+            Found::BetterAll => return Ok(None),
+            Found::NoFastWay => {
                 let memory = self.from.memory();
                 let rows: Vec<usize> = rows.map_or(self.rows.clone().collect(), |rows| rows.iter().map(|row| self.rows.start + *row as usize).collect());
                 self.from.decode(column, &rows, |values, ty, path, as_type| Stored::new(values, ty, path, as_type, &Room::new(memory)))?
             }
         };
-        Ok(extension::Values::Rows(self.keep(stored)))
+        Ok(Some(extension::Values::Rows(self.keep(stored))))
     }
 
     fn keep(&self, stored: Stored<'a>) -> ColumnBatch {
         let batch = stored.batch();
-        self.from.spaces.stored.borrow_mut().push(stored);
+        self.from.stored.borrow_mut().push(stored);
         batch
     }
 
-    fn numbers_in<T: AsNumber>(&self, column: usize, rows: Option<&[u32]>, spaces: &RefCell<Vec<Space<T>>>) -> Result<Option<(Space<T>, Option<Vec<u64>>)>> {
+    fn numbers_in<T: AsNumber>(&self, column: usize, rows: Option<&[u32]>, spaces: &RefCell<Vec<Space<T>>>, of: impl Fn(Space<T>) -> Numbers) -> Result<Found> {
         let mut space = spaces.borrow_mut().pop().unwrap_or_default();
-        let mut valid = None;
-        // Up to about a 20th of the rows, unpacking each of them on its own is faster than all of them together.
-        let few = rows.filter(|rows| rows.len() * 20 <= self.rows.len());
-        let mut only_these = false;
-        let is_fast = self.from.pieces(column, self.rows.clone(), |piece, rows, at| {
+        let (mut valid, mut is_done) = (None, rows.is_none());
+        let is_fast = self.from.pieces(column, self.rows.clone(), |piece, of_piece, at| {
             let (column, segment) = (piece.numbers(), self.from.segment(piece.segment));
-            only_these = few.is_some_and(|few| rows.len() == self.rows.len() && column.write_some(segment, rows.start, few, &mut space));
-            if !only_these {
-                column.write(segment, rows.clone(), &mut space, at);
+            match rows {
+                None => column.write(segment, of_piece.clone(), &mut space, at),
+                Some(rows) => {
+                    is_done = self.are_few(rows) && of_piece.len() == self.rows.len() && column.write_some(segment, of_piece.start, rows, &mut space);
+                    if !is_done {
+                        return;
+                    }
+                }
             }
-            self.add_valid(&column.valid, segment, rows, at, &mut valid);
+            self.add_valid(&column.valid, segment, of_piece, at, &mut valid);
         })?;
-        if let (true, Some(rows)) = (is_fast, rows) {
-            if !only_these {
-                let mut only = spaces.borrow_mut().pop().unwrap_or_default();
-                only.numbers_mut().iter_mut().zip(rows).for_each(|(number, row)| *number = space.numbers()[*row as usize]);
-                spaces.borrow_mut().push(std::mem::replace(&mut space, only));
-            }
-            valid = only_some(valid, rows);
+        if is_fast && is_done {
+            return Ok(Found::Rows(of(space), if let Some(rows) = rows { only_some(valid, rows) } else { valid }));
         }
-        Ok(is_fast.then_some((space, valid)))
+        spaces.borrow_mut().push(space);
+        Ok(if is_fast { Found::BetterAll } else { Found::NoFastWay })
     }
 
-    fn texts_in(&self, column: usize, rows: Option<&[u32]>) -> Result<Option<Read>> {
+    /// Up to about a 20th of the rows, unpacking each of them on its own is faster than all of them together.
+    fn are_few(&self, rows: &[u32]) -> bool {
+        rows.len() * 20 <= self.rows.len()
+    }
+
+    fn texts_in(&self, column: usize, rows: Option<&[u32]>) -> Result<Found> {
         let spaces = &self.from.spaces;
         let mut space = spaces.texts.borrow_mut().pop().unwrap_or_default();
         space.clear();
-        let (mut valid, mut codes) = (None, None);
+        let (mut valid, mut codes, mut is_better_all) = (None, None, false);
         let is_fast = self.from.pieces(column, self.rows.clone(), |piece, of_piece, at| {
             let (texts, segment) = (piece.texts(), self.from.segment(piece.segment));
+            // Whatever is compressed is worth leaving out, unless it's only a few rows.
+            is_better_all |= rows.is_some_and(|rows| if texts.has_codes() { !self.are_few(rows) } else { rows.len() * 2 > self.rows.len() });
+            if is_better_all {
+                return;
+            }
             self.add_valid(&texts.valid, segment, of_piece.clone(), at, &mut valid);
             let is_whole = of_piece.len() == self.rows.len();
             // Those of this piece.
@@ -152,9 +162,9 @@ impl<'b, 'a> Batch<'b, 'a> {
             }
             texts.write(segment, &wanted, &mut space, &self.from.room);
         })?;
-        if !is_fast {
+        if !is_fast || is_better_all {
             spaces.texts.borrow_mut().push(space);
-            return Ok(None);
+            return Ok(if is_fast { Found::BetterAll } else { Found::NoFastWay });
         }
         if let Some(rows) = rows {
             valid = only_some(valid, rows);
@@ -166,7 +176,7 @@ impl<'b, 'a> Batch<'b, 'a> {
                 (0..count).filter(|row| is_valid(valid, *row) == 0).for_each(|row| space.texts[row] = Bytes::default());
             }
             space.texts.resize(count.next_multiple_of(ROWS_PER_STEP), Bytes::default());
-            return Ok(Some(Read::Rows(space, valid)));
+            return Ok(Found::Rows(Numbers::Texts(space), valid));
         };
         spaces.texts.borrow_mut().push(space);
         let numbers = codes.numbers_mut();
@@ -181,7 +191,7 @@ impl<'b, 'a> Batch<'b, 'a> {
         }
         numbers[found..found + ROWS_PER_STEP - 1].fill(0);
         let ColumnBatch { values, valid } = self.keep(Stored { values: Numbers::Int32(codes), valid, _bytes: vec![] });
-        Ok(Some(Read::Codes(Texts { values: TextValues::Codes(values.cast(), dictionary), count: found, rows: count, valid })))
+        Ok(Found::Codes(Texts { values: TextValues::Codes(values.cast(), dictionary), count: found, rows: count, valid }))
     }
 
     /// Adds which rows of a piece aren't null, if any of the batch are.
@@ -199,11 +209,15 @@ impl<'b, 'a> Batch<'b, 'a> {
     }
 }
 
-/// Texts of a batch.
-enum Read {
-    /// One for each row, and a bit for those that aren't null.
-    Rows(TextSpace, Option<Vec<u64>>),
+/// What was found of a column.
+enum Found {
+    /// A value for each row, and a bit for those that aren't null.
+    Rows(Numbers, Option<Vec<u64>>),
     Codes(Texts),
+    /// Only some rows were asked for, but it's as fast to read all of them.
+    BetterAll,
+    /// Only the simple decoder can read it.
+    NoFastWay,
 }
 
 /// The bits of some rows, given those of all.

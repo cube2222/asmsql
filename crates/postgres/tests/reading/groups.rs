@@ -114,7 +114,10 @@ fn merged(rows: &[Vec<Known>], keys: usize, wanted: &[Partial]) -> BTreeMap<Vec<
 /// All columns of the groups.
 fn plan(relation: &Relation, columns: &[(usize, Reading)], keys: &[usize], wanted: &[Partial], filter: Filter) -> Option<Plan> {
     let groups = Grouped::new(relation, columns, &keys.iter().copied().map(Key::from).collect::<Vec<_>>(), wanted)?;
-    Some(groups.plan(relation, &(0..keys.len() + wanted.len()).collect::<Vec<_>>(), filter))
+    let mut plan = groups.plan(relation, &(0..keys.len() + wanted.len()).collect::<Vec<_>>(), filter);
+    // Otherwise, some pages come as rows to see what's faster.
+    plan.least_for_trial = u64::MAX;
+    Some(plan)
 }
 
 async fn database(server: &Postgres, name: &str, sql: &[&str]) -> String {
@@ -171,6 +174,10 @@ async fn random_groups() {
             let hints = Hints { conditions: if random.below(3) == 0 { vec![Condition { column: 0, op: Comparison::Le, constant: 40_000 }] } else { vec![] }, ..Hints::default() };
             let filter = Filter::new(&hints, true, |number| (&relation.columns[columns[number].0], &columns[number].1));
             let Some(mut plan) = plan(&relation, &columns, &keys, &wanted, filter) else { continue };
+            let tries_both = possible % 2 == 0;
+            if tries_both {
+                plan.least_for_trial = 0;
+            }
             possible += 1;
             let needed: Vec<Vec<Known>> = all.iter().filter(|row| hints.conditions.is_empty() || matches!(row[0], Known::Number(..=40_000))).cloned().collect();
             let expected = grouped(&needed, &keys, |rows| totals(rows, &wanted));
@@ -180,7 +187,7 @@ async fn random_groups() {
             }
             let names: Vec<String> = plan.columns.iter().map(|column| column.name.clone()).collect();
             let found = rows(&snapshot, plan).await;
-            if !as_rows {
+            if !as_rows && !tries_both {
                 fewest = fewest.min(found.len());
                 assert!(found.len() <= 50 * expected.len(), "{keys:?}, {wanted:?}: {} rows for {} groups", found.len(), expected.len());
             }

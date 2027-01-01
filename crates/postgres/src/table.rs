@@ -287,17 +287,21 @@ impl RemoteTable {
         let hints = &with.wanted.hints;
         let plan = Arc::new(plan);
         let (scan, table) = (Scan::new(self.snapshot.clone(), plan.clone()), self.clone());
-        let in_use = Arc::new(InUse::default());
+        let (in_use, progress) = (Arc::new(InUse::default()), with.progress.clone());
         // Whoever drops the stream also stops the scan.
         let parts = stream::unfold((Some(scan), with.first), move |(scan, number)| {
-            let (table, in_use) = (table.clone(), in_use.clone());
+            let (table, in_use, progress) = (table.clone(), in_use.clone(), progress.clone());
             async move {
                 let mut scan = scan?;
                 // The engine asks for the next part before it knows whether the rows of this one are enough.
                 while scan.is_careful() && in_use.count.load(Relaxed) > 0 {
                     in_use.less.notified().await;
                 }
-                match scan.next().await {
+                let next = scan.next().await;
+                if let Some(note) = scan.take_note() {
+                    progress.note(&|| note.clone());
+                }
+                match next {
                     Ok(Some(rows)) => {
                         let fetch = Fetch::brought(number, rows.rows.memory());
                         in_use.count.fetch_add(1, Relaxed);

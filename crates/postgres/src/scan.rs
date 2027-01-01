@@ -56,6 +56,12 @@ const MANY_PAGES: u64 = 10 * FIRST_PAGES;
 /// How long the server should work on a range. The time for understanding the query makes no difference then, and new conditions are still used soon.
 const TIME: Duration = Duration::from_millis(100);
 
+/// If a few rows take this many times as long as groups, nobody has to look at more of them.
+const FAR_SLOWER: f64 = 2.0;
+/// Rows only come from now on if a page takes less than this part of the time that it takes as groups. They're more work for everybody else, and measurements of a few ranges
+/// can be off by 10 to 20%.
+const CLEARLY_FASTER: f64 = 0.85;
+
 /// How many rows a range needs to have before anybody says that it had too many groups.
 const ROWS_FOR_JUDGING: f64 = 10_000.0;
 
@@ -302,6 +308,8 @@ pub struct Plan {
     rows_per_page: u64,
     /// It's an error if there are more groups than this, because the engine can't add up more numbers with 128 bits. It's an option for tests.
     pub most_groups: u64,
+    /// How many pages a table needs to have before both groups and rows are tried. An option as well.
+    pub least_for_trial: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -384,7 +392,7 @@ impl Plan {
         let pages = relation.pages.filter(|pages| !is_short && (filter.is_empty() || pages.all > PAGES_PER_CONNECTION));
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
         let table = relation.from.clone().unwrap_or_else(|| format!("{}.{}", quoted(&relation.schema), quoted(&relation.name)));
-        Plan { list, table, groups, filter, parts: vec![], enough, first: None, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page, most_groups: MOST_NUMBERS }
+        Plan { list, table, groups, filter, parts: vec![], enough, first: None, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page, most_groups: MOST_NUMBERS, least_for_trial: 10 * MANY_PAGES }
     }
 
     fn sql(&self, range: Range) -> String {
@@ -450,6 +458,11 @@ impl Plan {
     fn has_too_many_groups(&self) -> bool {
         let (Some(Groups { can_be_rows: true, expected, only_rows, .. }), Some(_)) = (&self.groups, self.pages) else { return false };
         *only_rows || expected.is_some_and(|expected| expected.are_too_many())
+    }
+
+    /// Whether it's worth it to find out if rows come faster than groups.
+    fn could_be_faster_as_rows(&self) -> bool {
+        matches!((&self.groups, self.pages), (Some(Groups { can_be_rows: true, .. }), Some(pages)) if pages.all >= self.least_for_trial)
     }
 
     /// The same once a range with groups is finished. In a small one, there can be many although larger ones don't have more.
@@ -532,6 +545,61 @@ impl Range {
     }
 }
 
+/// Finds out whether a range takes less time if its rows come, or if the server makes groups of them. The server hardly saves any work with groups, so it depends on the network: with a slow one, rows can take
+/// nine times as long, and on the same machine, they're often faster. An address doesn't say that, because there can be a tunnel behind it.
+///
+/// So while the first groups are made, a few pages come as rows. If these don't take far longer, all connections get some more at about the same time, because they also share the network. Then it's decided.
+#[derive(Clone, Copy, Debug)]
+struct Trial {
+    /// How many ranges of rows come after the first one: one for each connection.
+    more: usize,
+    /// How many ranges of rows were asked for, and how many have come.
+    asked: usize,
+    finished: usize,
+    /// How long a page took in the first one, and in all others together, in seconds.
+    first: Option<f64>,
+    others: f64,
+    /// The same for the fastest one with groups. Later ones take longer, because they run next to the first rows.
+    groups: Option<f64>,
+}
+
+impl Trial {
+    fn new(connections: u64) -> Trial {
+        Trial { more: connections as usize, asked: 0, finished: 0, first: None, others: 0.0, groups: None }
+    }
+
+    /// How many pages should come as rows next, if any.
+    fn next_rows(&mut self) -> Option<u64> {
+        let pages = match (self.asked, self.first, self.groups) {
+            (0, ..) => FIRST_PAGES,
+            (asked, Some(_), Some(_)) if asked <= self.more => 5 * FIRST_PAGES,
+            _ => return None,
+        };
+        self.asked += 1;
+        Some(pages)
+    }
+
+    /// A range is finished. Returns whether rows should come from now on, once that's known.
+    fn finished(&mut self, as_rows: bool, time_per_page: f64) -> Option<bool> {
+        match (as_rows, self.first) {
+            (false, _) => self.groups = Some(self.groups.map_or(time_per_page, |fastest| fastest.min(time_per_page))),
+            (true, None) => self.first = Some(time_per_page),
+            (true, Some(_)) => (self.others, self.finished) = (self.others + time_per_page, self.finished + 1),
+        }
+        let (first, groups) = (self.first?, self.groups?);
+        if self.finished == self.more {
+            return Some(self.others / (self.more as f64) < CLEARLY_FASTER * groups);
+        }
+        (first > FAR_SLOWER * groups).then_some(false)
+    }
+
+    /// For the record: how long a page takes in both ways, in microseconds.
+    fn times(&self) -> [f64; 2] {
+        let rows = if self.finished == self.more { self.others / self.more as f64 } else { self.first.unwrap_or(0.0) };
+        [self.groups.unwrap_or(0.0), rows].map(|time| 1e6 * time)
+    }
+}
+
 /// Decides which range comes next.
 struct Ranges {
     pages: Option<Pages>,
@@ -546,11 +614,15 @@ struct Ranges {
     returned: Vec<Range>,
     /// From now on, rows should come instead of groups.
     as_rows: bool,
+    /// As long as it isn't known what's faster.
+    trial: Option<Trial>,
+    /// What came out of it, for the record.
+    note: Option<String>,
 }
 
 impl Ranges {
     fn new(pages: Option<Pages>, parts: usize, connections: u64, size: u64) -> Ranges {
-        Ranges { pages, parts, next: 0, size, is_done: false, connections, returned: vec![], as_rows: false }
+        Ranges { pages, parts, next: 0, size, is_done: false, connections, returned: vec![], as_rows: false, trial: None, note: None }
     }
 
     /// Takes the next one.
@@ -568,16 +640,23 @@ impl Ranges {
             self.is_done = true;
             return Some(Range { as_rows: self.as_rows, ..Range::ALL });
         };
+        let pages_of_rows = self.trial.as_mut().and_then(Trial::next_rows);
         // At the end, all connections should be busy for about as long.
-        let size = self.size.min((most.saturating_sub(first) / (2 * self.connections)).max(FIRST_PAGES));
+        let size = pages_of_rows.unwrap_or(self.size).min((most.saturating_sub(first) / (2 * self.connections)).max(FIRST_PAGES));
         self.next = first + size;
         self.is_done = self.next >= most;
-        Some(Range { first, end: (!self.is_done).then_some(self.next), is_all: first == 0 && self.is_done, as_rows: self.as_rows, part: 0 })
+        Some(Range { first, end: (!self.is_done).then_some(self.next), is_all: first == 0 && self.is_done, as_rows: self.as_rows || pages_of_rows.is_some(), part: 0 })
     }
 
     /// A range is finished, and took this long. The next ones should take about [`TIME`].
     fn finished(&mut self, range: Range, time: Duration) {
         let Some(end) = range.end else { return };
+        if let Some(trial) = &mut self.trial {
+            let Some(as_rows) = trial.finished(range.as_rows, time.as_secs_f64() / (end - range.first) as f64) else { return };
+            let [groups, rows] = trial.times();
+            self.note = Some(format!("a page takes {groups:.1} µs as groups and {rows:.1} µs as rows, so {} come from now on", if as_rows { "rows" } else { "groups" }));
+            (self.as_rows, self.trial) = (self.as_rows || as_rows, None);
+        }
         let size = ((end - range.first) as f64 * TIME.as_secs_f64() / time.as_secs_f64().max(1e-4)) as u64;
         self.size = size.clamp(FIRST_PAGES.max(self.size / 2), 4 * self.size);
     }
@@ -642,6 +721,7 @@ impl Scan {
         let most = plan.connections().min(snapshot.most);
         let mut ranges = Ranges::new(plan.pages, plan.parts.len(), most as u64, if plan.can_end_early { FIRST_PAGES } else { MANY_PAGES });
         ranges.as_rows = plan.has_too_many_groups();
+        ranges.trial = plan.could_be_faster_as_rows().then(|| Trial::new(most as u64)).filter(|_| !ranges.as_rows);
         Scan { ranges, snapshot, plan, running: vec![], most, stage, rows: 0 }
     }
 
@@ -774,14 +854,19 @@ impl Scan {
         self.running.push(Running { canceller, next });
     }
 
+    /// Something that it has just decided, for the record.
+    pub fn take_note(&mut self) -> Option<String> {
+        self.ranges.note.take()
+    }
+
     /// Goes on with a connection that something has come from.
     fn handle(&mut self, mut busy: Busy, event: Event) -> Result<Option<Part>> {
         let mut part = None;
         match event {
             Event::Columns(columns) => {
                 self.plan.check(&columns)?;
-                (busy.rows, busy.started) = (0, Instant::now());
-                // The server starts with this one right after the current one, without waiting for us.
+                busy.rows = 0;
+                // The server starts with the next one right after this one, without waiting for us.
                 if !self.is_careful() {
                     self.ask_for_more(&mut busy)?;
                 }
@@ -797,6 +882,8 @@ impl Scan {
             }
             Event::Done(_) => {
                 self.ranges.finished(busy.ranges[0], busy.started.elapsed());
+                // The server has gone on with the next one. If that has groups, we only hear of it once they're all there.
+                busy.started = Instant::now();
                 let has_enough = self.plan.first.as_ref().is_some_and(|(_, rows)| !self.plan.parts.is_empty() && busy.rows >= *rows as u64);
                 self.ranges.is_done |= has_enough;
                 self.ranges.as_rows |= self.plan.returned_too_many_groups(busy.ranges[0], busy.rows);
@@ -916,5 +1003,53 @@ impl Running {
             open.connection.canceller().cancel().await.ok()?;
         }
         open.go_back(server).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads a table with four connections, where a page takes this long in each way. Returns how many pages came as rows, and how many until that was decided.
+    fn trial(rows: f64, groups: f64) -> (u64, u64) {
+        const PAGES: u64 = 100_000;
+        let mut ranges = Ranges::new(Some(Pages { all: PAGES, most: PAGES, rows: 100 }), 0, 4, MANY_PAGES);
+        ranges.trial = Some(Trial::new(4));
+        let time = |range: Range| if range.as_rows { rows } else { groups } * (range.end.unwrap_or(PAGES) - range.first) as f64;
+        // When each connection is done, with what it reads and what it has asked for after that.
+        let mut busy: Vec<(f64, Range, Option<Range>)> = vec![];
+        for _ in 0..4 {
+            let range = ranges.next().unwrap();
+            let next = ranges.next();
+            busy.push((time(range), range, next));
+        }
+        let (mut pages_of_rows, mut until_known) = (0, None);
+        while !busy.is_empty() {
+            let first = (0..busy.len()).min_by(|a, b| busy[*a].0.total_cmp(&busy[*b].0)).unwrap();
+            let (now, range, next) = busy.remove(first);
+            pages_of_rows += if range.as_rows { range.end.unwrap_or(PAGES) - range.first } else { 0 };
+            ranges.finished(range, Duration::from_secs_f64(time(range)));
+            if ranges.trial.is_none() && until_known.is_none() {
+                until_known = Some(ranges.next);
+            }
+            if let Some(next) = next {
+                let after = ranges.next();
+                busy.push((now + time(next), next, after));
+            }
+        }
+        (pages_of_rows, until_known.unwrap())
+    }
+
+    #[test]
+    fn groups_or_rows() {
+        // Over a slow network, only very few pages come as rows.
+        let (pages, _) = trial(500e-6, 30e-6);
+        assert_eq!(pages, FIRST_PAGES);
+        // If it's close, a few more do on each connection.
+        let (pages, _) = trial(35e-6, 30e-6);
+        assert_eq!(pages, 21 * FIRST_PAGES);
+        // If rows are faster, nearly all of them come like that.
+        let (pages, known) = trial(20e-6, 30e-6);
+        assert!(pages > 80_000 && known < 20 * MANY_PAGES, "{pages}, {known}");
     }
 }

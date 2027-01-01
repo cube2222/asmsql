@@ -214,6 +214,16 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **If the table is stored in the order of a key,** which is common for the number of an order or a session, a range only has its part of the values. The `correlation` in `pg_stats` says so.
 - **The statistics say before** which case it is, and each range with at least 10,000 rows corrects them. If more than a tenth of the rows would come back as groups, they're sent as rows. That limit is a guess.
 
+<a id="groups-or-rows"></a>
+**Whether groups or rows are faster is measured while the query runs,** because it depends on the network, and an address doesn't say which one that is: behind `localhost`, there can be a tunnel. Only the time for a page counts:
+
+1. All connections start with groups, for 1,000 pages each. So nobody loses anything where groups are faster, which is the case for nearly everybody.
+2. Then one of them gets 100 pages as rows. If a page takes more than twice as long like that, groups it is. Over 1 Gbit/s, that's always the end of it.
+3. Otherwise, each connection gets 1,000 pages as rows, at about the same time, because they share the network and the server.
+4. If a page takes less than 85% of the time as rows, all others come as rows. We group them, as if the server had too many groups.
+
+It only happens for tables with at least 10,000 pages, 80 MB, and never if only the server can calculate something. The record of the query says what came out of it. [Measurements](../research/20261230-postgresql.md#groups-or-rows)
+
 ### The planner's side of groups
 
 **It's built.** The planner's side is in `group_there.rs` in the optimizer, and the source's in `groups.rs`. An example:
@@ -379,7 +389,8 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
    - Done: [the planner](#the-planners-side-of-groups), and [calculations](#calculations) with more keys.
    - Done: [groups before a join](#groups-before-a-join).
-   - Left: `ORDER BY` with a `LIMIT` over groups, if there's an index for that order. And groups are [slower than rows](../research/20261230-postgresql.md#calculations-of-groups) if the server is on the same machine, above all with timestamps (307 ms instead of 188). An address doesn't say that, because a tunnel looks the same. So it would have to be measured, going by how fast the first ranges come.
+   - Left: `ORDER BY` with a `LIMIT` over groups, if there's an index for that order. For `GROUP BY day ORDER BY day LIMIT 10`, only ten days would have to be read.
+   - Done: [groups or rows](#groups-or-rows), whatever is faster.
 5. **Keys from joins.**
    - Done: 1,000 at a time over an index, or as a condition for each range.
    - Done: [more than 10,000 of them](../research/20261230-postgresql.md#many-keys), depending on how large the table is.

@@ -68,14 +68,13 @@ impl Grouped {
         };
         let mut outputs = vec![];
         for Key { column, rounding } in keys {
-            let Of { name, mut sql, reading, is_never_null } = of(*column)?;
+            let Of { name, sql: row, reading, is_never_null } = of(*column)?;
             if !can_be_key(&reading) {
                 return None;
             }
-            if let Some(rounding) = rounding {
-                sql = rounded(&sql, &reading, *rounding)?;
-            }
-            outputs.push(Output { name: name.into(), row: sql.clone(), sql, reading, is_nullable: !is_never_null, of_values: None });
+            // If rows come instead, nobody has to round anything. Whatever is calculated from it is the same.
+            let sql = rounding.map_or(Some(row.clone()), |rounding| rounded(&row, &reading, rounding))?;
+            outputs.push(Output { name: name.into(), row, sql, reading, is_nullable: !is_never_null, of_values: None });
         }
         let has_keys = !keys.is_empty();
         for partial in partial {

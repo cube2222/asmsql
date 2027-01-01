@@ -267,6 +267,22 @@ Ours don't include putting the groups of all ranges together. For 90,001 groups,
 - **By part and by order, our scan sends rows after all.** At first, we compared the number of groups with the rows of the whole table, and these two took 469 and 353 ms. Now it's about [a single range](../workdocs/postgresql.md#groups-and-totals).
 - **`GROUP BY l_shipdate` takes DuckDB 1 ms,** because PostgreSQL uses the index on that column for `ORDER BY l_shipdate LIMIT 10`, and stops after 10 days. We make all groups. Handing over the order and the limit together with the groups would do the same for us.
 
+<a id="groups-or-rows"></a>
+**Groups or rows, decided while the query runs.** How long a page takes is measured in both ways, as the [design](../workdocs/postgresql.md#groups-or-rows) says. Four connections, three runs each, in ms, alone on 2027-01-01. "Rows" is the same program with `--without "grouping on a server"`. The two networks are [simulated](#groups-over-a-network):
+
+| | Same machine | Rows | 5 Gbit/s | Rows | 1 Gbit/s | Rows |
+|---|---|---|---|---|---|---|
+| `lineitem` by supplier, 10,000 groups | 245, 258, 297 | 219 | 300 to 302 | 377 | 330 to 337 | 1,800 |
+| By `l_returnflag`, 3 groups | 227 to 232 | 223 | 261 to 262 | 274 | 259 to 264 | 1,300 |
+| 6M events by month, in Warsaw's time | 255, 257, 314 | 195 | 318 to 322 | 341 | 343 to 346 | 1,600 |
+| `orders` by year | 74 to 78 | 72 | 94 to 96 | 101 | 99 to 100 | 413 |
+
+- **Over both networks, it always stayed with groups.** They're faster there.
+- **On the same machine, it changed to rows in two of three runs** of the first and the third query, which then took 15 to 19% less time. In the other run, it was just above the limit, and as slow as without the whole thing. In another 12 runs with timestamps, by month, day and hour, it changed in 10. While other programs kept the machine busy, it never did.
+- **The results were the same** in all 24 runs in which we compared them, before and after changing to rows.
+- **Rows from the beginning would still be faster there,** because about a third of the time is over until it's decided.
+- **Three things made it decide wrongly at first.** The clock started with the first bytes, and for groups, these only come once a range is over. Only one connection sent rows, so their way to us was the bottleneck, and not the server. And the last ranges with groups looked slow, because they ran next to the first rows. So now the fastest one counts.
+
 <a id="calculations-of-groups"></a>
 **Calculations** work with more keys: the server groups by everything that a calculation is about, such as the discount, and we calculate it for each group. On the same machine, without a network, the best of three runs in ms:
 
@@ -288,7 +304,7 @@ Ours don't include putting the groups of all ranges together. For 90,001 groups,
 | By month, so 8,785 hours for the server | 307 | 188 | 1,019 | 287 |
 | By minute, where we choose rows | 187 | 187 | 481 | 347 |
 
-These rows have about 30 bytes each, so nearly 200 MB in all. Over a network with 1 Gbit/s, it's the other way around.
+These rows have about 30 bytes each, so nearly 200 MB in all. Over a network with 1 Gbit/s, it's the other way around. Since the day after, we [find out which one it is](#groups-or-rows).
 
 **It changes results.** With another order of texts than that of their bytes, such as `COLLATE "en-US-x-icu"`, `max(w)` over apple, Banana, cherry and Zebra is `Zebra` if it's handed over, and otherwise `cherry`. `w < 'a'` finds nothing or two rows. DuckDB hands over all of this without looking at the collation.
 

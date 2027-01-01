@@ -45,7 +45,7 @@ On the new machine, DuckDB and DataFusion have to be measured again first, which
 - Does counting the reader's memory cost speed? Compare with `427fb42f`, mainly for texts, many columns, very short queries, zstd and lists.
 - Did joins or `CASE` get slower because of subqueries over long lists, `LEFT JOIN`s with a condition about one side, and `CASE` with many `WHEN`s?
 - Should every `CASE` between texts that are put together become a single text? In [eight queries](research/20261228-generating-code.md#other-functions), that took 4 to 72% less time. Today it's only done if something in the text can fail. It's one condition in `Expr::choice` in `plan/choice.rs`.
-- On 32 cores: [what got slower](benchmarks-large.md#what-has-changed-since) and isn't explained yet, and opening many files.
+- On 32 cores: [what got slower](benchmarks-large.md#what-has-changed-since) and isn't explained yet, which are mainly Q21, Q62 and Q72 of TPC-DS, and opening many files.
 
 ### Step 8: Two experiments with stored results
 

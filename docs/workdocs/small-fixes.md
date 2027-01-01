@@ -38,6 +38,17 @@
 
 **The first few rows with all columns take three times as much CPU time on 8 cores as on one** (2026-12-31). That's ClickBench Q24, `SELECT * FROM hits WHERE "URL" LIKE '%google%' ORDER BY "EventTime" LIMIT 10`: 129 ms on one core, always within a few ms, and usually 340 to 450 on 8, with anything from 220 to 460. People write such queries often. On 8 cores, 16 to 23 of the 28 row groups are read, but that doesn't explain it: with exactly 19, it's still 220 to 460 ms. First, compare how many row groups, rows and pages are read on one core. Threads probably read many columns of rows that turn out not to be needed, because the bound for the best rows isn't known yet. Another guess is memory: 1.3 GB at its peak on 8 cores, which the system has to hand out first.
 
+**[Tables of PostgreSQL](../architecture/postgresql.md),** most useful first (2027-01-01):
+
+- **The first groups,** such as `GROUP BY day ORDER BY day LIMIT 10` with an index on `day`. Only ten days would have to be read, and we ask for all.
+- **The first rows of the left side of a `LEFT JOIN`,** with `ORDER BY ... LIMIT`. Today, that only works for a single table.
+- **Conditions for `jsonb`,** such as `@>`, which can have an index. With `postgres_query`, they already work.
+- **Joins between two of its tables,** if few rows come out. Keys from a join get close to that if one of them is small.
+- **If keys from a join take longer than expected,** the rest could be read in ranges, without the keys that are done.
+- **`sum(price * amount)` with many different values in both** sends all rows. The server would have to multiply, which is slow there.
+- **Numbers as text over slow networks,** because they have a third fewer bytes than in binary.
+- To measure: a real network with TLS, and a table that's larger than the memory of the server. All limits come from a table in memory.
+
 **To measure when nothing else runs:**
 
 - The slowest open queries of SQLStorm on their own: `tpch/27776`, `tpcds/8075`, `tpcds/26325`, `tpcds/12579`, `job/3865`, `tpcds/10855`, `tpcds/26643` and `job/27379`.

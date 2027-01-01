@@ -20,7 +20,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::oneshot, time::timeout};
+use tokio::{runtime::Handle, sync::oneshot, time::{timeout, timeout_at}};
 
 /// Only reading, and always the same data.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
@@ -80,6 +80,9 @@ const LOCKED: &str = "55P03";
 /// How long to wait for a server that has to stop. What's on its way still has to be read. This only happens next to something else, and whoever waits for it at the end can have a limit of their own.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// How often to look whether another scan has left a connection, while one that's being opened takes too long.
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
+
 /// What a server knew at one moment. As long as this is there, all of its tables can be read as they were then, any number of times.
 pub struct Snapshot {
     server: Arc<Server>,
@@ -89,7 +92,8 @@ pub struct Snapshot {
     idle: Mutex<Vec<Open>>,
     /// How many there are, with those that are used.
     count: Arc<AtomicUsize>,
-    most: usize,
+    /// How many there can be. That's fewer than somebody wants if the server doesn't have so many for us.
+    most: AtomicUsize,
     is_utf8: bool,
     /// What everything runs on, for starting something from anywhere.
     runtime: Handle,
@@ -145,7 +149,7 @@ impl Snapshot {
         };
         let is_utf8 = connection.session().parameters.get("server_encoding").is_some_and(|encoding| encoding == "UTF8");
         let idle = Mutex::new(vec![Open { connection, is_first: true, _counted: counted }]);
-        Ok((Arc::new(Snapshot { server, name, idle, count, most: most_connections.max(1), is_utf8, runtime: Handle::current() }), relations))
+        Ok((Arc::new(Snapshot { server, name, idle, count, most: AtomicUsize::new(most_connections.max(1)), is_utf8, runtime: Handle::current() }), relations))
     }
 
     /// Its name, and the tables, from the answers to the first queries.
@@ -694,9 +698,14 @@ enum Stage {
 
 /// A connection that somebody waits for.
 struct Running {
-    /// `None` while it's opened.
-    canceller: Option<Canceller>,
+    state: State,
     next: Pin<Box<dyn Future<Output = Happened> + Send>>,
+}
+
+enum State {
+    /// It's being opened, and has asked for this range already. By then, it should be there.
+    Opening(Range, Instant),
+    Reading(Canceller),
 }
 
 enum Happened {
@@ -718,7 +727,7 @@ impl Scan {
     pub fn new(snapshot: Arc<Snapshot>, plan: Arc<Plan>) -> Scan {
         // There's nothing to ask if no row matches.
         let stage = if plan.filter.is_never { Stage::All } else { Stage::New };
-        let most = plan.connections().min(snapshot.most);
+        let most = plan.connections().min(snapshot.most.load(Relaxed));
         let mut ranges = Ranges::new(plan.pages, plan.parts.len(), most as u64, if plan.can_end_early { FIRST_PAGES } else { MANY_PAGES });
         ranges.as_rows = plan.has_too_many_groups();
         ranges.trial = plan.could_be_faster_as_rows().then(|| Trial::new(most as u64)).filter(|_| !ranges.as_rows);
@@ -739,9 +748,11 @@ impl Scan {
                 self.stage = Stage::All;
                 self.add_connections(self.most);
             }
+            self.go_on_without_late_ones();
             if self.running.is_empty() {
                 return Ok(None);
             }
+            let look_again = self.running.iter().filter_map(|running| if let State::Opening(_, until) = running.state { Some(until) } else { None }).min();
             let happened = poll_fn(|cx| {
                 for number in 0..self.running.len() {
                     if let Poll::Ready(happened) = self.running[number].next.as_mut().poll(cx) {
@@ -751,7 +762,14 @@ impl Scan {
                     }
                 }
                 Poll::Pending
-            }).await;
+            });
+            let happened = match look_again {
+                None => happened.await,
+                Some(until) => match timeout_at(until.max(Instant::now() + LOOK_AGAIN).into(), happened).await {
+                    Ok(happened) => happened,
+                    Err(_) => continue,
+                },
+            };
             let part = match happened {
                 Happened::Event(busy, Ok(event)) => self.handle(busy, event),
                 // Somebody wants to change the table, and waits for another connection of ours.
@@ -804,26 +822,43 @@ impl Scan {
         }
     }
 
+    /// Programs such as PgBouncer have only so many connections to the server. They let everybody in, but then the others wait until one is free, for minutes, and it's us who have them. So if one should be there by now,
+    /// and another one has nothing to do, that one reads its range.
+    fn go_on_without_late_ones(&mut self) {
+        let is_late = |running: &Running| matches!(running.state, State::Opening(_, until) if until <= Instant::now());
+        while let Some(late) = self.running.iter().position(is_late) && let Some(open) = self.snapshot.idle() {
+            // This closes it, so nobody has to answer it anymore.
+            let State::Opening(range, _) = self.running.swap_remove(late).state else { unreachable!("only these can be late") };
+            self.snapshot.most.store(self.snapshot.connections().max(1), Relaxed);
+            self.read(open, range);
+        }
+    }
+
     /// Up to so many. If others use them, there can be fewer, but the first one is always there. Otherwise, this could wait for another scan that waits for this one.
     fn add_connections(&mut self, count: usize) {
         while self.running.len() < count {
             let idle = self.snapshot.idle();
-            if idle.is_none() && !self.running.is_empty() && self.snapshot.connections() >= self.snapshot.most {
+            if idle.is_none() && !self.running.is_empty() && self.snapshot.connections() >= self.snapshot.most.load(Relaxed) {
                 return;
             }
             let Some(range) = self.ranges.next() else {
                 self.snapshot.idle.lock().unwrap().extend(idle);
                 return;
             };
-            if let Some(mut open) = idle {
-                self.plan.ask(&mut open.connection, range).expect("there are few parameters, and names have no zero in them");
-                self.wait_for(Busy { open, ranges: [range].into(), rows: 0, started: Instant::now() });
+            if let Some(open) = idle {
+                self.read(open, range);
                 continue;
             }
             let (snapshot, plan, counted) = (self.snapshot.clone(), self.plan.clone(), Counted::new(&self.snapshot.count));
             let next = Box::pin(async move { Happened::Opened(range, snapshot.open_another(&plan, range, counted).await) });
-            self.running.push(Running { canceller: None, next });
+            self.running.push(Running { state: State::Opening(range, Instant::now() + self.snapshot.server.time_for_opening()), next });
         }
+    }
+
+    /// Asks for a range over a connection that has nothing to do.
+    fn read(&mut self, mut open: Open, range: Range) {
+        self.plan.ask(&mut open.connection, range).expect("there are few parameters, and names have no zero in them");
+        self.wait_for(Busy { open, ranges: [range].into(), rows: 0, started: Instant::now() });
     }
 
     /// Leaves the ranges of a connection to others. If there are none, it's tried again, best with the first one.
@@ -846,12 +881,12 @@ impl Scan {
     }
 
     fn wait_for(&mut self, mut busy: Busy) {
-        let canceller = Some(busy.open.connection.canceller());
+        let state = State::Reading(busy.open.connection.canceller());
         let next = Box::pin(async move {
             let event = busy.open.connection.next().await;
             Happened::Event(busy, event)
         });
-        self.running.push(Running { canceller, next });
+        self.running.push(Running { state, next });
     }
 
     /// Something that it has just decided, for the record.
@@ -924,8 +959,9 @@ impl Scan {
     fn start_to_stop(&mut self) {
         for running in std::mem::take(&mut self.running) {
             let snapshot = self.snapshot.clone();
+            let until = if let State::Opening(_, until) = running.state { until } else { Instant::now() + PATIENCE };
             self.snapshot.server.start(&self.snapshot.runtime, async move {
-                if let Ok(Some(open)) = timeout(PATIENCE, running.stop(&snapshot.server)).await {
+                if let Ok(Some(open)) = timeout_at(until.into(), running.stop(&snapshot.server)).await {
                     snapshot.idle.lock().unwrap().push(open);
                 }
             });
@@ -979,8 +1015,9 @@ impl Running {
             }
             Some(Happened::Opened(_, open)) => open.ok()?,
             None => {
-                if let Some(canceller) = &self.canceller {
-                    canceller.cancel().await.ok()?;
+                // If nobody can be asked to stop, such as a pool that's full, the rest comes. Without this connection, others couldn't see the snapshot anymore.
+                if let State::Reading(canceller) = &self.state && canceller.cancel().await.is_err() && server.is_over() {
+                    return None;
                 }
                 match self.next.await {
                     Happened::Event(Busy { open, .. }, _) => return open.go_back(server).await,
@@ -999,8 +1036,8 @@ impl Running {
         if open.connection.is_idle() && !has_failed {
             return Some(open);
         }
-        if !open.connection.is_idle() {
-            open.connection.canceller().cancel().await.ok()?;
+        if !open.connection.is_idle() && open.connection.canceller().cancel().await.is_err() && server.is_over() {
+            return None;
         }
         open.go_back(server).await
     }

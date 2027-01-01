@@ -109,6 +109,11 @@ impl Server {
         if is_nearby { LAST_ANSWER } else { Duration::ZERO }
     }
 
+    /// Another connection should be there after this, with its snapshot. It takes about as long as the last one, or less.
+    pub(crate) fn time_for_opening(&self) -> Duration {
+        3 * self.known.lock().unwrap().as_ref().map_or(Duration::ZERO, |known| known.time) + Duration::from_millis(50)
+    }
+
     /// The same, but others can still come after that.
     pub async fn settle(&self) {
         while let Some(task) = { self.tasks.lock().unwrap().pop() } {

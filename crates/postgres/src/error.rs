@@ -62,6 +62,19 @@ impl ServerError {
         matches!(&self.severity[..], "FATAL" | "PANIC")
     }
 
+    /// What to do about it, if the message alone doesn't say that.
+    fn explanation(&self) -> Option<&'static str> {
+        match &self.message[..] {
+            message if message.ends_with("due to conflict with recovery") => Some(
+                "This server is a standby. It had to take over a change of the main server, and couldn't wait until the query is over. Trying again can help, and so does `hot_standby_feedback = on` or a longer \
+                `max_standby_streaming_delay` there",
+            ),
+            "transaction blocks not allowed in statement pooling mode" => Some("That's PgBouncer, with `pool_mode = statement`. We need a transaction to see the same data in all tables, so it has to be `transaction` or `session`"),
+            "query_wait_timeout" => Some("That's PgBouncer, where all connections to this database were in use for too long. Each attached database needs one of its own, even if several are the same"),
+            _ => None,
+        }
+    }
+
     /// Somebody has cancelled the query, or it has reached a limit for its time.
     pub fn is_cancelled(&self) -> bool {
         self.code == "57014"
@@ -71,9 +84,8 @@ impl ServerError {
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "PostgreSQL says: {} ({})", self.message, self.code)?;
-        if self.message.ends_with("due to conflict with recovery") {
-            write!(f, "\nThis server is a standby. It had to take over a change of the main server, and couldn't wait until the query is over. Trying again can help, and so does `hot_standby_feedback = on` or a longer \
-                `max_standby_streaming_delay` there")?;
+        if let Some(explanation) = self.explanation() {
+            write!(f, "\n{explanation}")?;
         }
         for (name, text) in [("Detail", &self.detail), ("Hint", &self.hint), ("Context", &self.context)] {
             if let Some(text) = text {
@@ -93,6 +105,7 @@ mod tests {
         let error = |message: &str| ServerError { code: "40001".into(), message: message.into(), detail: Some("User query might have needed to see row versions that must be removed.".into()), ..Default::default() }.to_string();
         let text = error("canceling statement due to conflict with recovery");
         assert!(text.contains("This server is a standby") && text.contains("`max_standby_streaming_delay` there\nDetail: User query"), "{text}");
+        assert!(error("query_wait_timeout").contains("That's PgBouncer"));
         assert!(!error("could not serialize access due to concurrent update").contains("standby"));
     }
 }

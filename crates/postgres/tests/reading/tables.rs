@@ -1,6 +1,6 @@
 //! What we find out about tables, and reading them, with a real server.
 
-use crate::common::{Postgres, Proxy, ask, open, settings, until, value};
+use crate::common::{Postgres, Proxy, ask, open, settings, small_pool, until, value};
 use extension::{ReadBatch, SmallInt, Type, Zone};
 use postgres::{
     Connection, Error, Result, Server,
@@ -10,7 +10,7 @@ use postgres::{
     scan::{CONNECTIONS, Plan, Scan, Snapshot},
     types::{readable, schema},
 };
-use std::{collections::BTreeSet, sync::{Arc, LazyLock}, time::Duration};
+use std::{collections::BTreeSet, sync::{Arc, LazyLock, atomic::Ordering::SeqCst}, time::Duration};
 use tokio::time::timeout;
 
 static SERVER: LazyLock<Option<Postgres>> = LazyLock::new(|| Postgres::start("ssl = off", |_| {}));
@@ -384,6 +384,41 @@ async fn ranges() {
     ask(&mut connection, "DELETE FROM large WHERE id % 10 = 5").await.unwrap();
     let rows = rows(&before, &everything(&relation)).await.unwrap();
     assert!(rows.len() == 600_000 && !rows.iter().any(|(_, values)| values[1].as_deref() == Some("other")));
+}
+
+/// Some programs in between have fewer connections to the server than we'd like, and let all others wait, for minutes. So we'd wait for ourselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_pools() {
+    let Some(server) = &*SERVER else { return };
+    let (url, mut connection) = database(server, "pools", &["CREATE TABLE large AS SELECT n AS id, repeat('x', 100) AS filler FROM generate_series(1, 600000) AS s(n)", "ANALYZE large"]).await;
+    for most in 1..=3 {
+        let pool = small_pool(server.port, most).await;
+        let url = url.replace(&server.port.to_string(), &pool.port.to_string()) + "?sslmode=disable";
+        let all = async {
+            // Another statement tries it again.
+            for _ in 0..2 {
+                let (snapshot, relation) = snapshot(&url, "large").await;
+                let plan = everything(&relation);
+                assert_eq!(rows(&snapshot, &plan).await.unwrap().len(), 600_000);
+                assert_eq!(snapshot.connections(), most, "the next one doesn't ask for more");
+                // Two at the same time, of which one may have to wait for the other.
+                let (one, other) = tokio::join!(rows(&snapshot, &plan), rows(&snapshot, &plan));
+                assert_eq!((one.unwrap().len(), other.unwrap().len()), (600_000, 600_000));
+            }
+            // Nobody waits for one that isn't there yet. And the snapshot is still there, also if nobody can be asked to stop.
+            let (snapshot, relation) = snapshot(&url, "large").await;
+            for _ in 0..2 {
+                let mut scan = Scan::new(snapshot.clone(), everything(&relation));
+                scan.next().await.unwrap().unwrap();
+                scan.stop().await;
+                assert_eq!(rows(&snapshot, &everything(&relation)).await.unwrap().len(), 600_000);
+                pool.listens.abort();
+            }
+        };
+        timeout(Duration::from_secs(20), all).await.unwrap_or_else(|_| panic!("it waits for itself with {most} connections"));
+        until("nobody should wait anymore", async || pool.waiting.load(SeqCst) == 0).await;
+    }
+    until("all connections should be closed", async || value(&mut connection, "SELECT count(*) FROM pg_stat_activity WHERE datname = 'pools' AND pid <> pg_backend_pid()").await == "0").await;
 }
 
 /// If only a few rows are needed, there's a single connection, and it stops.

@@ -6,9 +6,9 @@ pub fn with_lines(options: Options) -> Engine {
 }
 
 use super::tiny::Tiny;
-use crate::{Cancel, Engine, Options};
+use crate::{Cancel, Engine, Filtering, MemoryColumn, MemoryTable, Options};
 use extension::{
-    BATCH, BoxFuture, ColumnBatch, Facts, Fetch, FileFormat, GivenOption, Hints, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Piece, Pieces, Preparing, ReadBatch, ReadWith, Reader, Reading, Result, Schema,
+    BATCH, BoxFuture, ColumnBatch, Facts, Fetch, FileFormat, GivenOption, Hints, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Piece, Pieces, Preparing, ROWS_PER_STEP, ReadBatch, ReadWith, Reader, Reading, Result, Schema,
     Statistics, Storage, Table, Taken, Thread, Type, Values, WrongOption,
 };
 use futures_util::{FutureExt, StreamExt, stream};
@@ -590,6 +590,87 @@ fn parts_that_bring_their_data_along() {
         assert_eq!(run("SELECT count(*) FROM (SELECT a FROM t LIMIT 5)", Some(400)), one(5));
         // That's a column of files.
         assert!(run("SELECT filename FROM t", None).is_err());
+    }
+}
+
+/// Two columns, `a` with the numbers of the rows, and `b` with the same numbers in another order. It counts how many of them were read in all rows of the same batch, and remembers the most.
+struct TwoColumns {
+    parts: usize,
+    whole: Arc<AtomicUsize>,
+}
+
+impl Table for TwoColumns {
+    fn schema(&self) -> Schema {
+        Schema::unknown(["a", "b"].map(|name| (name.to_string(), Type::Int64)))
+    }
+
+    fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        let parts = stream::iter(0..self.parts).map(|number| Ok((Part::new(number, 0, ()), Fetch::brought(0)))).boxed();
+        Reading { numbers: None, ..Reading::new(None, parts, TwoColumnsReader(self), &with) }
+    }
+}
+
+struct TwoColumnsReader(Arc<TwoColumns>);
+
+impl Reader for TwoColumnsReader {
+    fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
+        let rows = (part.number * BATCH) as i64..((part.number + 1) * BATCH) as i64;
+        // With a prime number, each of them comes once.
+        let value = |column: usize, row: i64| if column == 0 { row } else { row * 7919 % (self.0.parts * BATCH) as i64 };
+        let columns = thread.columns.iter().map(|wanted| rows.clone().map(|row| value(wanted.number, row)).collect()).collect();
+        let mut batch = TwoColumnsBatch { columns, picked: vec![], whole: 0 };
+        to.start_morsel(part.number);
+        unsafe { to.batch(&mut batch, 0..BATCH)? };
+        to.end_morsel();
+        self.0.whole.fetch_max(batch.whole, Relaxed);
+        Ok(())
+    }
+}
+
+struct TwoColumnsBatch {
+    /// Those that the query needs.
+    columns: Vec<Vec<i64>>,
+    picked: Vec<Vec<i64>>,
+    /// How many were read in all rows.
+    whole: usize,
+}
+
+impl ReadBatch for TwoColumnsBatch {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
+        self.whole += rows.is_none() as usize;
+        let rows: Vec<u32> = rows.map_or((0..BATCH as u32).collect(), |rows| rows.to_vec());
+        self.picked.push(rows.iter().map(|row| self.columns[column][*row as usize]).chain([0; ROWS_PER_STEP]).collect());
+        Ok(Some(Values::Rows(ColumnBatch { values: self.picked[self.picked.len() - 1].as_ptr().cast(), valid: null() })))
+    }
+
+    fn places(&mut self, _: Option<&[u32]>, _: &mut Vec<i64>) {
+        unreachable!("no query here needs them")
+    }
+}
+
+/// Only the column of the first filter is read in all rows, and others in those that are left. That also goes for one that another filter needs, and then something after that, such as the key of an
+/// `ORDER BY` with a `LIMIT`, or of a join.
+#[test]
+fn columns_are_read_in_the_rows_that_are_left() {
+    let queries = [
+        "SELECT sum(b) FROM t WHERE a::VARCHAR LIKE '%77'",
+        "SELECT b FROM t WHERE a::VARCHAR LIKE '%77' ORDER BY b LIMIT 10",
+        "SELECT a, b FROM t WHERE a::VARCHAR LIKE '%77' ORDER BY b DESC LIMIT 10",
+        "SELECT sum(t.b + few.k) FROM t JOIN few ON t.b = few.k WHERE t.a::VARCHAR LIKE '%77'",
+        "SELECT sum(b), count(*) FROM t WHERE a::VARCHAR LIKE '%7' AND b::VARCHAR LIKE '%3'",
+    ];
+    for sql in queries {
+        let run = |filtering: Filtering| {
+            let whole = Arc::<AtomicUsize>::default();
+            let mut engine = with_lines(Options { threads: 1, filtering, ..Options::default() });
+            engine.add_from("t", Arc::new(TwoColumns { parts: 100, whole: whole.clone() }));
+            engine.add("few", MemoryTable::new(vec![("k".into(), MemoryColumn::typed(Type::Int64, &(0..1000).map(|i| i * 101).collect::<Vec<_>>()))]));
+            (rows_of(&engine, sql), whole.load(Relaxed))
+        };
+        let (expected, _) = run(Filtering::Together);
+        for filtering in [Filtering::First, Filtering::AnyOrder] {
+            assert_eq!(run(filtering), (expected.clone(), 1), "{sql}");
+        }
     }
 }
 

@@ -1260,12 +1260,14 @@ impl<'a> Batch<'a> {
             self.columns[column] = match &self.left {
                 None => whole(&mut self.whole[column], source, column)?,
                 Some(rows) => {
-                    // If a later filter leaves even fewer, these are picked from all values again.
-                    let is_last = self.last[column] <= position;
                     let are_last = position == self.order.len() || self.filters.others_once[column];
-                    let some = if is_last && self.whole[column].is_none() { source.some(column, rows, are_last)? } else { None };
-                    self.is_partial[column] = some.is_some();
+                    let some = if self.whole[column].is_none() { source.some(column, rows, are_last)? } else { None };
                     self.has_read_some |= some.is_some();
+                    match some {
+                        // If a later filter leaves even fewer, these are picked from all values again. The others can have anything then.
+                        Some(some) if self.last[column] > position => self.whole[column] = Some(self.put_back[column].put_back(some, self.types[column], rows)),
+                        some => self.is_partial[column] = some.is_some(),
+                    }
                     match some {
                         Some(some) => some,
                         None => {

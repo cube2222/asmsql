@@ -275,7 +275,7 @@ async fn round_trips() {
         proxy.seen.take();
     }
     // Together with a query, and then again when the server is known already. If we don't know yet who it is, it doesn't get the query before it has proven that.
-    // These numbers are in `docs/workdocs/postgresql.md`.
+    // These numbers are in `docs/research/20261230-postgresql.md`.
     let root = format!("sslmode=verify-ca&sslrootcert={}/root.crt", server.folder.display());
     for (user, settings, first, later) in [
         ("trusted", "sslmode=require", 4, 2),

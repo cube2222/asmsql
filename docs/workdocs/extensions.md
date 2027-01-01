@@ -340,7 +340,7 @@ Generated code relies on it, so each of these is also written next to the functi
 4. **Parts:** ranges of pages, one connection for each, all in the same snapshot. With a condition that finds few rows, it's a single query instead, so that PostgreSQL can use an index. DuckDB [gets that wrong](https://github.com/duckdb/duckdb-postgres/issues/369).
 5. **Reading:** a normal query with binary results, with a kernel for exactly these columns. That's [cheaper for the server](../research/20261230-postgresql.md) than `COPY`, which others use. They also go through each value by its type.
 
-The whole design is in [reading from PostgreSQL](postgresql.md).
+How it works now is in [tables of PostgreSQL](../architecture/postgresql.md).
 
 **Vortex**
 
@@ -352,7 +352,7 @@ How it works now is in [Vortex files](../architecture/vortex.md).
 
 **What this has shown:** both fit into `Table` and `Reader`. PostgreSQL needs `takes` most, and Vortex kernels, dictionaries and reading only some rows.
 
-**The two designs have added 13 things.** The reasons for the first seven are in [PostgreSQL](postgresql.md#does-it-fit-into-the-interface). What only one of them needs comes with it:
+**The two designs have added 13 things.** What only one of them needs comes with it:
 
 | | Where it goes | When |
 |---|---|---|

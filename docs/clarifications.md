@@ -226,7 +226,21 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 
 **PostgreSQL**
 
-- A `numeric` without a scale is a `DECIMAL(38, s)`, with the most digits after the point that PostgreSQL's statistics show. A value with more of them is an error that says how to cast it.
+- A `numeric` without a scale is a `DECIMAL(38, s)`, with the most digits after the point that PostgreSQL's statistics show, or 10 without statistics, and 20 in views and in `postgres_query`. A value with more of them is an error that says how to cast it.
+- `NaN` in a `numeric` is an error, and so are infinite intervals, and timestamps after the year 294246.
+- There are at most four connections, unless `ATTACH` says otherwise with `CONNECTIONS`. They stay open between the statements of a call, for ten seconds without any use. Connecting takes at most 30 seconds.
+- `sslmode` works as in `psql`, so a server without encryption works. But a password is never sent as it is over such a network. Settings that we don't have are an error if they're in the URL.
+- Texts are compared and sorted by their bytes, whatever the collation of a column says, and enums by their text.
+- Rows from a server have no order without `ORDER BY`, also with a `LIMIT`.
+- `postgres_query` only takes what could also be a subquery.
+- Arrays that are declared with several dimensions are text.
+- `pg.public.Orders` finds the table `orders`, if there's none with a capital letter.
+
+**Vortex**
+
+- We have a reader of our own, and only read frozen editions. Each new one is work.
+- Statistics in files are trusted, as in Parquet, also for sums of whole numbers.
+- `pco` is left out until somebody has such files, and so is writing Vortex files.
 
 **Memory and speed**
 

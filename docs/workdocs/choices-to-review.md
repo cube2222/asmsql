@@ -143,39 +143,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **A date plus a long interval is an error from the year 294247 on,** because there are no timestamps after that. In the others, it always is one, so they have the same limit. For intervals of up to 1,000 years, nothing checks it.
 - **A query with an interval above 292,000 years runs a second time from the start,** if that's only found out while it runs. Constants say it before. So it's only about intervals that are calculated, or come from a file or a text.
 
-<a id="reading-from-postgresql"></a>
-## Reading from PostgreSQL
-
-How it works is in [tables of PostgreSQL](../architecture/postgresql.md). Queries can read tables and views with `ATTACH`, and pass on conditions, limits and groups.
-
-- **`NaN` in a `numeric`** is an error. DuckDB returns null unless told otherwise. If PostgreSQL makes the groups, it's only an error if a `NaN` comes back, as with `sum` and `max`, but not with `count(*)`, which counts these rows. The same goes for dates that we can't show.
-- **Four connections** at most, unless `ATTACH ... (CONNECTIONS 8)` says otherwise. DuckDB takes 1.5 for each core, between 4 and 32. That costs speed if most of a table is read: with 8 instead of 4, seven queries took up to 26% less time on a machine with 8 cores. With 4, we're up to 45% slower than DuckDB there, and with as many as it has, usually faster. But everybody else on the server gets less of it.
-- **`sslmode` as in `psql`,** so a server without TLS works, but nobody is told that the connection isn't encrypted. Requiring it for all servers that aren't local would be safer, and break some URLs that work in `psql`.
-- **Enums are ordered by their text,** not in the order in which they were made.
-- **Two texts are only equal if their bytes are,** also in a column whose collation ignores capital letters, for conditions and for groups. PostgreSQL would find `Anna` for `name = 'anna'` there. Such columns are rare, and the same goes for `<` and `ORDER BY`, which always go by the bytes with us.
-- **No order is promised for rows from PostgreSQL** without an `ORDER BY`, also with a `LIMIT`. PostgreSQL doesn't promise one either, and an index returns them in another order than ranges of pages. For files, it stays as it is.
-- **A password is never sent as it is over a network without encryption,** and that's an error which says so. `psql` does it. It only matters for servers that ask for that, which is rare. With MD5 and SCRAM, nothing changes.
-- **Connections stay open between the statements of a call,** without a transaction, and for at most ten seconds without any use. DuckDB keeps them for a minute.
-- **Connecting takes 30 seconds at most,** unless `connect_timeout` says otherwise. `psql` waits as long as the system does, which can be minutes.
-- **Settings that we don't have** are an error if they're in the URL or a service, such as certificates of the client. In a variable, they're ignored, unless the connection would be less safe without them, such as `PGSSLCRL`.
-- **A `numeric` without a scale has 10 digits after the point if there are no statistics,** so before the first `ANALYZE`. With them, it's as you've seen: the most digits that they show. DuckDB makes it a float, where the last digits get lost silently.
-- **In views and in `postgres_query`, it has 20,** because averages and divisions need up to that many there. So an average of 5.5 is shown as `5.50000000000000000000`. Casting it in the query, such as to `numeric(12, 2)`, avoids that.
-- **`postgres_query` only takes what could also be a subquery.** So `SHOW` and `EXPLAIN` are errors. DuckDB has the same limit.
-- **Arrays that are declared with several dimensions** are text, as PostgreSQL prints them, such as `{{1,2},{3,4}}`. DuckDB makes nested lists of them. Without such a declaration, PostgreSQL allows them as well, and then it's an error that says how to read them, as in DuckDB.
-- **Infinite intervals, and timestamps after the year 294246,** are errors, because we can't store them. PostgreSQL only has the first ones since version 17.
-- **Table names with capital letters** are looked for as they're written, and then with small letters, because that's what PostgreSQL makes of names without quotes. So `pg.public.Orders` finds `orders`.
-
-<a id="reading-vortex-files"></a>
-## Reading Vortex files
-
-All of them are built. How it works is in [Vortex files](../architecture/vortex.md).
-
-- **Our own reader without the official library.** I'd do that, because our kernels need the encoded values, and because nobody can check 221 crates for broken files. The price: whenever an edition is frozen, somebody has to add what's new.
-- **Only frozen editions.** I'd refuse everything else, also `preview`, because an encoding could still change under the same name, and then we'd return wrong results without noticing. The error says so.
-- **Statistics are trusted as in Parquet.** So `min`, `max` and `count` can come from the footer, and a file with wrong ones gives wrong results. I'd do the same with sums of whole numbers, which Parquet doesn't have. Sums of floats are left out, because ours would differ in the last digits.
-- **Compact files come second.** I'd do zstd in step 6, and `pco` only if somebody has such files. It's a format of its own, and a lot of work.
-- **No writing at first.** Later, `COPY TO 'x.vortex'` could be worth it, because the files are smaller and faster to read than Parquet. Then we'd also decide how they look.
-
 <a id="arrays-with-a-fixed-length"></a>
 ## Arrays with a fixed length
 

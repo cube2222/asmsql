@@ -31,8 +31,18 @@ Source: [Gienieczko et al. 2025](https://www.vldb.org/pvldb/vol18/p4017-gieniecz
 ## What follows for us
 
 - **A kernel is just a function that takes an address.** So whoever can use our `backend` can make kernels, no matter how it's linked. Only inlining into a pipeline needs more: the extension has to write its instructions into our builder while the pipeline is generated. That's what Umbra does with LLVM code, but ours takes microseconds.
-- **Our sources aren't separate today.** `Table` in `runtime/src/lib.rs` is an enum, with matches in 20 files. Reading a batch already goes through a trait, `Columns`: one column at a time, for some rows only.
 - **PostgreSQL and file formats need different things.** A database can filter, sort and look up keys by itself, and its server and the network probably limit the speed. A format such as Vortex or Lance needs kernels. An interface should be tried with one of each.
 - **DuckDB reads PostgreSQL** with `COPY ... (FORMAT binary)`, over several connections with 1,000 pages each. In [our measurements](20261230-postgresql.md), a normal query with binary results was cheaper for the server. ([Overview](https://duckdb.org/docs/2.0/core_extensions/postgres/overview.html), from a search) If an index could find the rows, that's a mistake: somebody measured 10 s instead of 0.25. ([Issue](https://github.com/duckdb/duckdb-postgres/issues/369), from a search)
 - **Vortex is a stable format with encodings that suit generated code,** such as numbers that are packed for vectors. Files from version 0.36 of its library on can always be read by newer ones, as long as they only use frozen encodings, which is the default. Older readers can't read all newer files. ([Our notes](20261230-vortex.md))
 - **In DuckDB, Vortex is 18% faster than Parquet v2 and 35% faster than v1,** with TPC-H at scale factor 100 on an M1. It's one of DuckDB's core extensions. ([DuckDB 2026](https://duckdb.org/2026/01/23/duckdb-vortex-extension)) For single columns, the difference was [much larger](20261230-vortex.md#how-fast-others-read-them) in our measurements.
+
+## What our own interface has shown
+
+How it works is on its [page](../architecture/extensions.md). Measured from 2026-12-30 to 2027-01-01, as CPU time on one core of a Graviton5, over all queries of ClickBench, TPC-H, TPC-DS and the Join Order Benchmark:
+
+- **It costs nothing that we can measure.** After the larger steps, each of the four benchmarks took between 1.2% less and 0.5% more time, except for ClickBench once, with 2.2% more. That was the time of the operating system in a single query, which also varies between two runs of the same program.
+- **Passing on codes instead of finished results was the largest risk,** and made no difference: between -2.3% and -0.5% for queries with functions of texts. Parquet's reader ran functions such as `LIKE` on its dictionaries itself before, and now the engine does that for all formats.
+- **Asking for the statistics of each piece and column with a call of its own** is fine. Asking for many at once was at most a sixth faster, and planning a scan over 10,000 row groups with three conditions takes 0.2 ms longer than without the interface.
+- **A whole format takes 200 lines,** of which a third opens files and checks what's in them. It doesn't have to know about statistics, filters or dictionaries.
+- **PostgreSQL and Vortex needed 13 things that weren't in the first design,** such as parts that bring their data along, and something that all tables of a statement share. So trying it with one of each kind was worth it.
+- **Leaving out a format is leaving out a line in `main`,** and then the engine says that it has no format for such a file.

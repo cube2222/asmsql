@@ -3,8 +3,8 @@
 # of the machine's memory, whichever copy of the repository it's in. All others wait, and whoever came first is next.
 #
 # - `FIRST=1 scripts/heavy.sh ...` goes to the front of the queue. That's for the main agent, because others wait for its merges.
-# - `ALONE=1 scripts/heavy.sh ...` waits until nothing else runs, and nothing starts next to it. That's for benchmarks, so they should be short. While a job with `LONG=1` runs, all others go
-#   first, because they would have to wait for that one as well otherwise.
+# - `ALONE=1 scripts/heavy.sh ...` runs without anything next to it. That's for benchmarks, so they should be short. It waits for its turn like all others, and then until nothing else runs, and
+#   nobody starts meanwhile. So several of them in a row don't keep others waiting. While a job with `LONG=1` runs, all others go first, because they would have to wait for that one as well.
 # - After 30 minutes, a command is stopped if others are waiting, and this returns 124. So several things should be a job each, not one with `&&`. `LONG=1` is for what really takes longer, such
 #   as a whole benchmark.
 #
@@ -23,7 +23,7 @@ build_jobs=$((($(nproc) + places - 1) / places))
 limit=7000 needed=5000 lowest=$((total / 7)) order=2 longest=1800
 [ -n "$FIRST" ] && order=1
 # Other engines can take much memory, and nobody else needs it then.
-[ -n "$ALONE" ] && limit=$((total - 4500)) lowest=$((total / 10)) order=0 build_jobs=$(nproc)
+[ -n "$ALONE" ] && limit=$((total - 4500)) lowest=$((total / 10)) build_jobs=$(nproc)
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$build_jobs}
 
 # Everybody has a file that's locked as long as they wait or run. So one of a process that was stopped doesn't count.
@@ -46,18 +46,21 @@ trap 'exit 130' INT TERM
 starts() {
   local running=$(alive running)
   if [ -n "$ALONE" ]; then
-    # In front of all others, or behind them for as long as a long one runs.
-    local place=0.${name#*.}
+    # Behind all others for as long as a long one runs.
+    local place=$order.${name#*.}
     [[ $running = *.long* ]] && place=3.${name#*.}
     [ $place = $name ] || mv "$folder/queue/$name" "$folder/queue/$place"
     name=$place
   fi
   [ "$(alive queue | head -1)" = "$name" ] || return 1
   if [ -n "$running" ]; then
-    # One that's alone starts with a 0.
+    # The name of one that runs alone starts with a 0.
     [ -n "$ALONE" ] || [[ $running = 0.* ]] || [ "$(wc -l <<< "$running")" -ge $places ] && return 1
   fi
-  mv "$folder/queue/$name" "$folder/running/$name"
+  local own=$name
+  [ -n "$ALONE" ] && own=0.${name#*.}
+  mv "$folder/queue/$name" "$folder/running/$own"
+  name=$own
 }
 until flock 8; starts; do flock -u 8; sleep 1 8>&- 9>&-; done
 exec 8>&-

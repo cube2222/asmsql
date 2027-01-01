@@ -26,8 +26,9 @@ fn same_as_files() {
     }
     assert!(empty < 6, "{empty} results have no rows, so they say little");
     assert_eq!(data.connections(), 0, "all of them are closed");
-    // The server writes that down if somebody just leaves.
-    assert_eq!(data.server.log().lines().filter(|line| line.contains("unexpected EOF")).collect::<Vec<_>>(), [""; 0]);
+    // The server writes that down if somebody just leaves. It does the same for the parallel workers of a query that's stopped, whoever does that.
+    let is_normal = |line: &str| line.contains("starting up") || line.contains("parallel worker");
+    assert_eq!(data.server.log().lines().filter(|line| line.contains("unexpected EOF") || line.contains("FATAL") && !is_normal(line)).collect::<Vec<_>>(), [""; 0]);
 }
 
 #[test]

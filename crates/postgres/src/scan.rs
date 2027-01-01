@@ -836,7 +836,7 @@ impl Open {
     /// After an error, it can be used again once the server has forgotten that. If nobody will, it's just closed.
     async fn go_back(mut self, server: &Server) -> Option<Open> {
         if server.is_over() {
-            self.connection.close().await;
+            self.connection.close_after(server.last_answer()).await;
             return None;
         }
         let connection = &mut self.connection;

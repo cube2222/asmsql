@@ -262,6 +262,11 @@ impl Connection {
         self.wire.flush().await;
     }
 
+    /// Waits until something comes that [`next`](Self::next) would return, or at least a part of it.
+    pub(crate) async fn arrival(&mut self) -> Result<()> {
+        self.wire.arrival().await
+    }
+
     /// Whether everything that was sent is answered.
     pub fn is_idle(&self) -> bool {
         self.expected.iter().all(|expected| matches!(expected, Expected::Closed | Expected::Unnoticed)) && self.early.as_ref().is_none_or(|early| early.held_expected.is_empty())
@@ -414,6 +419,17 @@ impl Connection {
     /// For cancelling what runs, also while somebody else waits for it.
     pub fn canceller(&self) -> Canceller {
         Canceller::new(self.route.clone(), self.session.process, self.session.key.clone())
+    }
+
+    /// Closes it once the server has answered everything, but waits at most so long for that.
+    pub async fn close_after(mut self, most: Duration) {
+        // After a query that was stopped, the first answer is an error, and others can follow.
+        _ = timeout(most, async {
+            while !self.is_idle() && !self.is_over {
+                _ = self.next().await;
+            }
+        }).await;
+        self.close().await;
     }
 
     /// Tells the server that we're done. Without this, it only notices that the connection is gone.

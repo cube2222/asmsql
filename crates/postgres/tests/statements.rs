@@ -52,7 +52,8 @@ fn connected(server: &Postgres) -> usize {
 /// What the server writes down if somebody just leaves, or stops something.
 fn complaints(server: &Postgres) -> Vec<String> {
     let log = server.log();
-    log.lines().filter(|line| ["unexpected EOF", "could not", "canceling"].iter().any(|text| line.contains(text))).map(String::from).collect()
+    // At the start, somebody asks whether it's there already.
+    log.lines().filter(|line| !line.contains("starting up") && ["FATAL", "unexpected EOF", "could not", "canceling"].iter().any(|text| line.contains(text))).map(String::from).collect()
 }
 
 /// After a call, the server has nothing of ours anymore. It can take a moment until it has read that.
@@ -90,13 +91,33 @@ fn newest_data_over_one_connection() {
 }
 
 /// Whoever only wants the first rows usually has nothing to stop, and the next statement can use the connection.
+/// Whoever runs a server gets to know about everything that it calls fatal. So nothing of that may be left after a call.
+#[test]
+fn goodbye() {
+    let Some((server, on_server)) = start() else { return };
+    on_server("CREATE TABLE numbers AS SELECT n FROM generate_series(1, 10000) AS s(n)");
+    let socket = format!("postgres://trusted@/postgres?host={}&port={}", server.folder.display(), server.port);
+    for url in [socket, server.url("trusted")] {
+        for _ in 0..30 {
+            assert_eq!(run(format!("ATTACH '{url}' AS pg; SELECT count(*) FROM pg.numbers"), |_| {}), Ok(vec![one(10000)]), "{url}");
+            // The server has far more rows for this one, and has to be stopped.
+            let few = run(format!("ATTACH '{url}' AS pg; SELECT count(*) FROM (SELECT id FROM pg.t WHERE id % 3 = 1 LIMIT 5)"), |_| {});
+            assert_eq!(few, Ok(vec![one(5)]), "{url}");
+        }
+    }
+    thread::sleep(Duration::from_millis(200));
+    // That it was stopped is normal.
+    assert_eq!(complaints(&server).into_iter().filter(|line| !line.contains("canceling")).collect::<Vec<_>>(), [""; 0]);
+}
+
 #[test]
 fn after_the_first_rows() {
     let Some((server, on_server)) = start() else { return };
     let url = server.url("trusted");
     let few = "SELECT count(*) FROM (SELECT id FROM pg.t WHERE part = 5 LIMIT 2) AS s";
     assert_eq!(run(format!("ATTACH '{url}' AS pg; {few}; {few}; {few}"), |_| {}).unwrap(), [one(2), one(2), one(2)]);
-    assert_eq!((connected(&server), complaints(&server)), (1, vec![]));
+    // Giving a connection back takes a moment, and a statement doesn't wait for that.
+    assert!(connected(&server) <= 2 && complaints(&server).is_empty(), "{}, {:?}", connected(&server), complaints(&server));
     // Here, it takes more than a few ranges, so there can be something to cancel. That's fine, and everything still works after it.
     let many = "SELECT count(*) FROM (SELECT id FROM pg.t WHERE part = 5 LIMIT 150) AS s";
     assert_eq!(run(format!("ATTACH '{url}' AS pg; {many}; SELECT count(*) FROM pg.t; {many}; SELECT count(*) FROM pg.few"), |_| {}).unwrap(), [one(150), one(300_000), one(150), one(100)]);
@@ -118,8 +139,18 @@ fn broken_in_between() {
     let runtime = Runtime::new().unwrap();
     let (port, broken) = runtime.block_on(fragile(server.port));
     let (url, start) = (url.replace(&server.port.to_string(), &port.to_string()), Instant::now());
-    let found = run(format!("ATTACH '{url}' AS pg (CONNECTIONS 1); {count}; {count}"), move |number| broken.store(number, SeqCst));
-    assert_eq!(found.unwrap(), [one(300_000), one(300_000)]);
+    // Also if the end of the last transaction was answered before that.
+    for answered in [false, true] {
+        let broken = broken.clone();
+        let (url, before) = (url.clone(), broken.load(SeqCst));
+        let found = run(format!("ATTACH '{url}' AS pg (CONNECTIONS 1); {count}; {count}"), move |number| {
+            if answered {
+                thread::sleep(Duration::from_millis(100));
+            }
+            broken.store(before + number, SeqCst);
+        });
+        assert_eq!(found.unwrap(), [one(300_000), one(300_000)]);
+    }
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
 }
 

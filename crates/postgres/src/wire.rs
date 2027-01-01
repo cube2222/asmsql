@@ -177,6 +177,15 @@ impl Wire {
         }
     }
 
+    /// Waits until the server has sent anything that nobody has read yet, and leaves it there.
+    pub async fn arrival(&mut self) -> Result<()> {
+        if self.unread.is_empty() {
+            self.make_room(HEADER);
+            self.receive().await?;
+        }
+        Ok(())
+    }
+
     /// Waits for more bytes.
     async fn receive(&mut self) -> Result<()> {
         poll_fn(|cx| {

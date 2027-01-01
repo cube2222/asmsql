@@ -42,6 +42,11 @@ pub struct Server {
 /// How long a connection stays open without any use. A statement can take long for other reasons, and a server only has so many of them.
 const KEPT: Duration = Duration::from_secs(10);
 
+/// A server is nearby if a round trip doesn't take longer than this, and it has let us in within the other time. With a tunnel in between, only the second one says something. How long to wait for its last
+/// answers then, which usually takes less than a millisecond.
+const NEARBY: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(150)];
+const LAST_ANSWER: Duration = Duration::from_millis(100);
+
 /// What we know about a server that has let us in.
 struct Known {
     /// Which of the [hosts](Settings::hosts) it is.
@@ -49,8 +54,9 @@ struct Known {
     route: Route,
     login: Login,
     certificate: Option<CertificateDer<'static>>,
-    /// How long it took until it had let us in.
+    /// How long it took until it had let us in, and how long a round trip takes.
     time: Duration,
+    trip: Duration,
 }
 
 /// Queries that are sent as soon as possible.
@@ -91,9 +97,16 @@ impl Server {
     pub async fn finish(&self) {
         self.is_over.store(true, Relaxed);
         let spare = std::mem::take(&mut *self.spare.lock().unwrap());
-        join_all(spare.into_iter().map(|(_, connection)| connection.close())).await;
+        join_all(spare.into_iter().map(|(_, connection)| connection.close_after(self.last_answer()))).await;
         // The last one of a snapshot closes its connections, which is one more.
         self.settle().await;
+    }
+
+    /// How long to wait for the end of a transaction, or of a query that was stopped, before we leave. If a server can't send that, it writes it down as something fatal, and somebody may get an alert. That only happens with one nearby. Further
+    /// away, it gets our goodbye together with everything before, and has sent its answer before it knows that we're gone.
+    pub(crate) fn last_answer(&self) -> Duration {
+        let is_nearby = self.known.lock().unwrap().as_ref().is_some_and(|known| known.trip < NEARBY[0] && known.time < NEARBY[1]);
+        if is_nearby { LAST_ANSWER } else { Duration::ZERO }
     }
 
     /// The same, but others can still come after that.
@@ -118,7 +131,7 @@ impl Server {
             return;
         }
         if self.is_over() || !connection.is_idle() || connection.send(&[Query::new("ROLLBACK")]).is_err() {
-            return self.start(runtime, connection.close());
+            return self.start(runtime, connection.close_after(self.last_answer()));
         }
         // That's so little that the system takes it right away. If it doesn't, it's sent with whatever comes next.
         _ = connection.flush().now_or_never();
@@ -129,7 +142,7 @@ impl Server {
             sleep(time).await;
             let Some(server) = server.upgrade() else { return };
             let old: Vec<_> = server.spare.lock().unwrap().extract_if(.., |(since, _)| since.elapsed() >= time).collect();
-            join_all(old.into_iter().map(|(_, connection)| connection.close())).await;
+            join_all(old.into_iter().map(|(_, connection)| connection.close_after(server.last_answer()))).await;
         });
     }
 
@@ -138,9 +151,13 @@ impl Server {
         while let Some((_, mut connection)) = { self.spare.lock().unwrap().pop() } {
             connection.send(first)?;
             let time = self.known.lock().unwrap().as_ref().map_or(Duration::ZERO, |known| known.time);
-            // The end of its last transaction comes first, and takes the server no time. So without an answer, the connection is gone, and nobody has told us. All of these queries only read, so they
-            // can be sent again.
-            if let Ok(Ok(_)) = timeout(self.patience(time), connection.tables(1 << 20)).await {
+            // The end of its last transaction comes first, but that can be there for a while already. So if there's nothing after that, the connection is gone, and nobody has told us. All of these queries
+            // only read, so they can be sent again. At worst, the server just took long, and then it's only slower.
+            let is_alive = async {
+                connection.tables(1 << 20).await?;
+                if first.is_empty() { Ok(()) } else { connection.arrival().await }
+            };
+            if let Ok(Ok(())) = timeout(self.patience(time), is_alive).await {
                 return Ok(Some(connection));
             }
         }
@@ -307,7 +324,7 @@ impl Server {
             }
             connection.send_encoded(&first.messages, &first.expected);
         }
-        *self.known.lock().unwrap() = Some(Arc::new(Known { host, route, login, certificate: safety.peer.map(|peer| peer.certificate), time }));
+        *self.known.lock().unwrap() = Some(Arc::new(Known { host, route, login, trip: safety.trip, certificate: safety.peer.map(|peer| peer.certificate), time }));
         Ok(connection)
     }
 }

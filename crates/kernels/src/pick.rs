@@ -52,22 +52,52 @@ pub unsafe fn pick_bits(from: *const u8, positions: &[u32], to: &mut Vec<u8>) {
 /// Finds out which rows have a value, given the bits of all rows, and where these values are among those that come after the
 /// row `first`. The rows are in order. Sets their bits by their places in `rows`, but only looks at those in the range.
 pub fn find_present(valid: &[u8], first: usize, rows: &[u32], range: Range<usize>, positions: &mut Vec<u32>, bits: &mut [u8]) {
-    positions.clear();
-    let before = |row: usize| (valid[row / 8] & ((1 << (row % 8)) - 1)).count_ones();
-    // How many values there are before the current byte.
-    let (mut byte, mut count) = (first / 8, before(first).wrapping_neg());
-    for i in range {
-        let row = rows[i] as usize;
-        while byte < row / 8 {
-            count = count.wrapping_add(valid[byte].count_ones());
-            byte += 1;
+    /// That's a whole batch. Only the entries of lists can be more.
+    const WORDS: usize = BATCH / 64;
+    let (mut next, end) = (range.start, range.end);
+    // Nobody can predict whether a row has a value, so its position is always written.
+    positions.resize(end - next, 0);
+    let out = positions.as_mut_ptr();
+    let (mut found, mut start) = (0, first / 64);
+    let mut count = 0u32.wrapping_sub((valid[start * 8..].iter().take(8).rev().fold(0u64, |word, byte| word << 8 | *byte as u64) & ((1 << (first % 64)) - 1)).count_ones());
+    while next < end {
+        // The bitmap can end within a word.
+        let mut words = [[0; 8]; WORDS];
+        let bytes = &valid[start * 8..];
+        let bytes = &bytes[..bytes.len().min(WORDS * 8)];
+        words.as_flattened_mut()[..bytes.len()].copy_from_slice(bytes);
+        let words = words.map(u64::from_le_bytes);
+        // How many values come before each word, without those before `first`. One less, because a row is counted together with its own value.
+        let before = words.map(|word| {
+            count = count.wrapping_add(word.count_ones());
+            count.wrapping_sub(word.count_ones()).wrapping_sub(1)
+        });
+        let is_here = |row: u32| row as usize / 64 < start + WORDS;
+        let until = if is_here(rows[end - 1]) { end } else { next + rows[next..end].partition_point(|row| is_here(*row)) };
+        while next < until {
+            // The bits for up to 64 rows are collected in a register. Otherwise, each row would have to wait for the one before.
+            let now = until.min((next / 64 + 1) * 64);
+            let mut set = 0u64;
+            for (i, row) in (next..now).zip(&rows[next..now]) {
+                let row = *row as usize;
+                // It's in this window, so this changes nothing. But then, nobody has to check it.
+                let word = row.wrapping_sub(start * 64) / 64 % WORDS;
+                // The bit of this row is the highest one.
+                let up_to_row = words[word] << (!row % 64);
+                // There's room for all of them, and `found` is never ahead of `i`.
+                unsafe { out.add(found).write(before[word].wrapping_add(up_to_row.count_ones())) };
+                let is_there = up_to_row >> 63;
+                found += is_there as usize;
+                set |= is_there << (i % 64);
+            }
+            for (bits, set) in bits[next / 64 * 8..now.div_ceil(8)].iter_mut().zip(set.to_le_bytes()) {
+                *bits |= set;
+            }
+            next = now;
         }
-        let bit = valid[byte] >> (row % 8) & 1;
-        if bit == 1 {
-            positions.push(count.wrapping_add(before(row)));
-        }
-        bits[i / 8] |= bit << (i % 8);
+        start += WORDS;
     }
+    positions.truncate(found);
 }
 
 /// Copies the values at some positions to the start of a buffer, which needs room for 7 more.
@@ -148,4 +178,31 @@ pub fn bits_at(data: &[u8], bit: usize) -> u64 {
         word
     });
     u64::from_le_bytes(word) >> (bit % 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compared with looking at each bit, for some of the rows of a batch whose first ones come from another page.
+    #[test]
+    fn rows_with_a_value() {
+        for seed in random::seeds("PRESENT_SEED", "PRESENT", 300) {
+            let mut state = seed;
+            let mut below = |end: usize| (random::next(&mut state) % end as u64) as usize;
+            let most = if below(4) == 0 { 5 * BATCH } else { BATCH };
+            let (nulls, share, rows) = (below(101), below(101), 1 + below(most));
+            let valid: Vec<bool> = (0..rows).map(|_| below(100) >= nulls).collect();
+            let mut bitmap = vec![0u8; rows.div_ceil(8)];
+            valid.iter().enumerate().for_each(|(row, valid)| bitmap[row / 8] |= (*valid as u8) << (row % 8));
+            let wanted: Vec<u32> = (0..rows as u32).filter(|_| below(100) < share).collect();
+            let first = below(rows);
+            let from = wanted.partition_point(|row| (*row as usize) < first);
+            let expected: Vec<u32> = wanted[from..].iter().filter(|row| valid[**row as usize]).map(|row| valid[first..*row as usize].iter().filter(|valid| **valid).count() as u32).collect();
+            let (mut positions, mut bits) = (vec![7; 3], vec![0u8; wanted.len().div_ceil(64) * 8]);
+            find_present(&bitmap, first, &wanted, from..wanted.len(), &mut positions, &mut bits);
+            assert_eq!(positions, expected, "PRESENT_SEED={seed}");
+            assert!((0..wanted.len()).all(|i| bits[i / 8] >> (i % 8) & 1 == (i >= from && valid[wanted[i] as usize]) as u8), "PRESENT_SEED={seed}");
+        }
+    }
 }

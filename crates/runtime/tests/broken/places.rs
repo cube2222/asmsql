@@ -125,6 +125,31 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         };
         after_secret(with(vec![SECRET; 100], &[1; 8], 7), with(vec![3; 33], &(0..64).collect::<Vec<_>>(), 6))
     }),
+    // Short runs have a loop of their own, and picking a few rows has another one.
+    ("short runs just beyond a dictionary with numbers", Safe, || {
+        let with = |entries: Vec<i64>, runs: Vec<(u64, u64)>, width| {
+            let rows = runs.iter().map(|(_, count)| *count as i64).sum();
+            let pages = vec![dictionary(entries.len() as i64, numbers(entries)).in_snappy(), data_page(rows, RLE_DICTIONARY, short_runs(runs, width)).in_snappy()];
+            file(vec![(rows, vec![Chunk { codec: SNAPPY, ..chunk(INT64, pages) }, chunk(INT64, vec![data_page(rows, PLAIN, numbers(0..rows))])])])
+        };
+        let all = (0..192).map(|run| (run % 64, 12)).collect();
+        Place { queries: strings(&["SELECT a FROM t1", "SELECT a FROM t1 WHERE b % 10 = 3", "SELECT a FROM t1 WHERE b BETWEEN 400 AND 450"]), ..after_secret(with(vec![SECRET; 100], vec![(1, 8)], 7), with(vec![3; 33], all, 6)) }
+    }),
+    ("short runs far beyond a dictionary with numbers", Error, || {
+        let runs = (0..170).map(|run| (if run == 100 { 50_000_000 } else { run % 3 }, 12));
+        let pages = vec![dictionary(3, numbers(0..3)), data_page(2040, RLE_DICTIONARY, short_runs(runs, 32))];
+        of(vec![chunk(INT64, pages)], 2040)
+    }),
+    ("fewer short runs than rows", Error, || {
+        let pages = vec![dictionary(4, numbers(0..4)), data_page(2048, RLE_DICTIONARY, short_runs((0..50).map(|run| (run % 4, 12)), 2))];
+        of(vec![chunk(INT64, pages)], 2048)
+    }),
+    ("a short packed run that goes beyond the page", Error, || {
+        // 100 single groups with 3 bits for each code, and then one that says it has four, of which there's a single byte.
+        let runs = [vec![3], (0..100).flat_map(|i| [1 << 1 | 1, i, 7, 200]).collect(), vec![4 << 1 | 1, 77]].concat();
+        let pages = vec![dictionary(8, numbers(0..8)), data_page(832, RLE_DICTIONARY, runs)];
+        of(vec![chunk(INT64, pages)], 832)
+    }),
     ("codes without a dictionary", Safe, || {
         // Those of the table before are still in a buffer.
         let secret = numbers([SECRET; 4]);

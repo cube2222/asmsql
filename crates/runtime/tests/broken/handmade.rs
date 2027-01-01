@@ -183,6 +183,11 @@ pub fn repeated(code: u64, count: u64, width: usize) -> Vec<u8> {
     [vec![width as u8], varint(count << 1), code.to_le_bytes()[..width.div_ceil(8).min(8)].to_vec()].concat()
 }
 
+/// Many repeated codes, each after how often it comes, after their width.
+pub fn short_runs(runs: impl IntoIterator<Item = (u64, u64)>, width: usize) -> Vec<u8> {
+    [vec![width as u8]].into_iter().chain(runs.into_iter().map(|(code, count)| repeated(code, count, width)[1..].to_vec())).flatten().collect()
+}
+
 /// Delta-packed numbers in blocks of 128 with a single width. The smallest difference is 0, and the others wrap around.
 pub fn delta(numbers: &[i64]) -> Vec<u8> {
     let mut bytes = [varint(128), varint(1), varint(numbers.len() as u64), zigzag(numbers.first().copied().unwrap_or(0))].concat();

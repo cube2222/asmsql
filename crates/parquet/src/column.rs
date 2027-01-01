@@ -12,10 +12,12 @@ use kernels::{
     cached::decode,
     generate::{decode::{Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit}, levels::PACKED_SLACK},
     pick::{bits_at, find_present, pick_at},
+    unpack::Unpacker,
 };
 use extension::{BATCH, Buffer, Bytes, ColumnBatch, ColumnType, NumberDictionary, ROWS_PER_STEP, ReadMemory, require};
 use std::{
     array::from_fn,
+    mem::transmute,
     ptr::{null, null_mut},
     slice::from_raw_parts,
 };
@@ -630,9 +632,19 @@ pub struct Codes {
     /// Whether they stand for the entries of a dictionary, also if there's something else in place of these now.
     are_of_entries: bool,
     run: Run,
+    /// For short packed runs, unless a code has too many bits.
+    unpacker: Option<Unpacker>,
     /// The last group that was unpacked, if not all of it was needed.
     last: [u32; 8],
+    /// Whether most runs had only a few values, the last time that somebody picked some.
+    are_short: bool,
 }
+
+/// The longest packed run that's unpacked without a kernel, in groups of 8.
+const FEW_GROUPS: usize = 4;
+
+/// For a run that repeats a value, 16 are always written. Nobody can predict how long it is, and a wrong guess takes longer than writing too much. In TPC-DS, for example, 80% of all runs have 9 to 16 values.
+const USUAL_GROUPS: usize = 2;
 
 /// If at most one in this many values is needed, the others aren't decoded.
 const FEW: usize = 4;
@@ -650,7 +662,7 @@ enum Run {
 
 impl Codes {
     pub fn new(width: usize, dictionary: Option<*const u8>) -> Self {
-        Codes { width, dictionary, are_of_entries: dictionary.is_some(), run: Run::Packed { count: 0 }, last: [0; 8] }
+        Codes { width, dictionary, are_of_entries: dictionary.is_some(), run: Run::Packed { count: 0 }, unpacker: (width <= Unpacker::MOST_BITS).then(|| Unpacker::new(width)), last: [0; 8], are_short: false }
     }
 
     /// For values with one bit each, up to the end of the page. That's the same as a single packed run.
@@ -668,58 +680,153 @@ impl Codes {
     }
 
     /// Moves on by up to `count` values, as many as there are in this piece, and stops before the last group if not all of it
-    /// is included. Writes only the codes at some positions, which are in order and count from `start`. Returns how many
-    /// values and how many positions that was.
-    fn pick(&mut self, reader: &mut Reader, start: usize, count: usize, positions: &[u32], out: *mut u32) -> (usize, usize) {
-        let last = reader.data.len().saturating_sub(MOST);
-        let mask = (1u64 << self.width) - 1;
-        let (mut at, mut picked) = (start, 0);
-        let end = start + count;
+    /// is included. Writes only those at some positions, which are in order and count from `start`. Returns how many values
+    /// and how many positions that was.
+    fn pick<T: Copy>(&mut self, reader: &mut Reader, start: usize, count: usize, positions: &[u32], out: *mut T) -> (usize, usize) {
+        let (data, width) = (reader.data, self.width);
+        let last = data.len().saturating_sub(MOST);
+        let (mask, size) = ((1u64 << width) - 1, 1 + width.div_ceil(8));
         // Where the next one is.
         let position = |picked: usize| positions.get(picked).map_or(usize::MAX, |position| *position as usize);
+        let (mut at, mut picked, mut pos, mut run, mut runs) = (start, 0, reader.pos, self.run, 0);
+        let end = start + count;
         let mut next = position(0);
-        while at < end {
-            match &mut self.run {
-                Run::Repeated { count: 0, .. } | Run::Packed { count: 0 } => self.run = Run::read(reader, self.width),
+        'runs: while at < end {
+            match &mut run {
+                Run::Repeated { count: 0, .. } | Run::Packed { count: 0 } => {
+                    let until = next.min(end);
+                    // This far, there are enough bytes for a header and its value.
+                    while pos <= last && data.len() >= MOST {
+                        let word = unsafe { data.as_ptr().add(pos).cast::<u64>().read_unaligned() };
+                        if word & 0x81 == 0 {
+                            // Most runs have nothing that's needed, and repeat a value. Where the next one starts doesn't depend on how long this one is. So the CPU can go on before it knows that.
+                            let values = (word as usize & 0x7f) >> 1;
+                            runs += 1;
+                            pos = pos.wrapping_add(size);
+                            if at.wrapping_add(values) > until {
+                                // The bytes can have more bits than a code.
+                                run = Run::Repeated { value: (word >> 8 & mask) as usize, count: values };
+                                continue 'runs;
+                            }
+                            at = at.wrapping_add(values);
+                        } else if word & 0x80 == 0 {
+                            let values = (word as usize & 0x7f) >> 1 << 3;
+                            let bytes = values / 8 * width;
+                            runs += 1;
+                            pos += 1;
+                            // It can also go on in the next piece.
+                            if at + values > until || pos + bytes > data.len() {
+                                run = Run::Packed { count: values };
+                                continue 'runs;
+                            }
+                            at += values;
+                            pos += bytes;
+                        } else {
+                            break;
+                        }
+                        if at == end {
+                            break 'runs;
+                        }
+                    }
+                    if pos > last {
+                        break;
+                    }
+                    let mut long = Reader { data, pos };
+                    run = Run::read(&mut long, width);
+                    pos = long.pos;
+                }
                 Run::Repeated { value, count: left } => {
                     let n = (end - at).min(*left);
                     *left -= n;
                     at += n;
-                    // Many columns have short runs, and nobody can predict whether one of them is needed. So the first one is always written.
-                    unsafe { out.add(picked).write_unaligned(*value as u32) };
-                    picked += (next < at) as usize;
-                    next = position(picked);
+                    let value = self.entry::<T>(*value);
                     while next < at {
-                        unsafe { out.add(picked).write_unaligned(*value as u32) };
+                        unsafe { out.add(picked).write_unaligned(value) };
                         picked += 1;
                         next = position(picked);
                     }
                 }
                 Run::Packed { count: left } => {
                     // The last group of the data can be cut short.
-                    let groups = whole_groups(reader.data.len() - reader.pos, self.width, ((end - at) / 8).min(*left / 8));
+                    let groups = whole_groups(data.len() - pos, width, ((end - at) / 8).min(*left / 8));
                     if groups == 0 {
                         break;
                     }
-                    let (packed, first) = (reader.data[reader.pos..].as_ptr(), at);
-                    reader.pos += groups * self.width;
+                    let (packed, first) = (data[pos..].as_ptr(), at);
+                    pos += groups * width;
                     *left -= groups * 8;
                     at += groups * 8;
                     while next < at {
-                        let bit = (next - first) * self.width;
+                        let bit = (next - first) * width;
                         // There's always something after the last group.
                         let word = unsafe { packed.add(bit / 8).cast::<u64>().read_unaligned() };
-                        unsafe { out.add(picked).write_unaligned((word >> (bit % 8) & mask) as u32) };
+                        unsafe { out.add(picked).write_unaligned(self.entry((word >> (bit % 8) & mask) as usize)) };
                         picked += 1;
                         next = position(picked);
                     }
                 }
             }
-            if reader.pos > last {
+            if pos > last {
                 break;
             }
         }
+        (self.run, reader.pos, self.are_short) = (run, pos, runs * 32 > at - start);
         (at - start, picked)
+    }
+
+    /// Goes through short runs, from the end of one to the end of another one, with a single step for each. Writes values from `start` on, and returns how many there are then. It stops before a long run, and before `count` or the
+    /// end of the data come close. So it can write more than there is in a run, and read whole groups.
+    // On its own, everything that it needs stays in registers.
+    #[inline(never)]
+    fn read_short<T: Copy>(&self, reader: &mut Reader, start: usize, count: usize, out: *mut T) -> usize {
+        let (data, mut pos, mut done) = (reader.data, reader.pos, start);
+        let (mask, size, width) = ((1u64 << self.width) - 1, 1 + self.width.div_ceil(8), self.width);
+        // A header, and then groups, of which more are read than there are.
+        let most_bytes = 8.max(1 + self.unpacker.as_ref().map_or(0, |unpacker| unpacker.bytes(FEW_GROUPS)));
+        let (Some(last), Some(end)) = (data.len().checked_sub(most_bytes), count.checked_sub(FEW_GROUPS * 8)) else { return start };
+        'runs: while done <= end && pos <= last {
+            let mut word = unsafe { data.as_ptr().add(pos).cast::<u64>().read_unaligned() };
+            while word & 0x81 == 0 {
+                let n = (word as usize & 0x7f) >> 1;
+                let values = [self.entry::<T>((word >> 8 & mask) as usize); 8];
+                let to = unsafe { out.add(done).cast::<[T; 8]>() };
+                for group in 0..USUAL_GROUPS {
+                    unsafe { to.add(group).write_unaligned(values) };
+                }
+                if n > USUAL_GROUPS * 8 {
+                    if n > count - done {
+                        break 'runs;
+                    }
+                    for group in USUAL_GROUPS..n.div_ceil(8) {
+                        unsafe { to.add(group).write_unaligned(values) };
+                    }
+                }
+                // Where the next one starts doesn't depend on how long this one is. So the CPU can go on before it knows that.
+                pos = pos.wrapping_add(size);
+                done = done.wrapping_add(n);
+                if done > end || pos > last {
+                    break 'runs;
+                }
+                word = unsafe { data.as_ptr().add(pos).cast::<u64>().read_unaligned() };
+            }
+            let groups = (word as usize & 0x7f) >> 1;
+            let Some(unpacker) = self.unpacker.as_ref().filter(|_| word & 0x80 == 0 && groups <= FEW_GROUPS) else { break };
+            for group in 0..if groups <= 2 { 2 } else { FEW_GROUPS } {
+                let codes = unsafe { unpacker.group(data.as_ptr().add(pos + 1 + group * width)) };
+                let to = unsafe { out.add(done).cast::<[T; 8]>().add(group) };
+                if self.dictionary.is_none() {
+                    unsafe { to.cast::<[u32; 8]>().write_unaligned(transmute(codes)) };
+                    continue;
+                }
+                // Two codes at once, because getting each one out of a vector takes longer.
+                let pairs: [u64; 4] = unsafe { transmute(codes) };
+                unsafe { to.write_unaligned(from_fn(|i| self.entry((pairs[i / 2] >> (i % 2 * 32)) as u32 as usize))) };
+            }
+            pos += 1 + groups * width;
+            done += groups * 8;
+        }
+        reader.pos = pos;
+        done
     }
 
     /// Writes up to `count` values, as many as there are in this piece, and returns how many it was. `out`
@@ -727,7 +834,7 @@ impl Codes {
     fn read<T: Copy>(&mut self, ty: ColumnType, reader: &mut Reader, count: usize, out: *mut T) -> usize {
         let kernel = decode(if self.dictionary.is_some() { Decoder::Dictionary { ty, width: self.width } } else { Decoder::Codes { width: self.width } });
         let dictionary = self.dictionary.map_or(null_mut(), |dictionary| dictionary.cast_mut());
-        // Many columns have very short runs, so everything that changes stays in local variables.
+        // Everything that changes stays in local variables, because runs can be short.
         let mut codes = Reader { data: reader.data, pos: reader.pos };
         let last = codes.data.len().saturating_sub(MOST);
         let (mut run, mut done, mut last_group) = (self.run, 0, 0);
@@ -735,7 +842,12 @@ impl Codes {
             let to = unsafe { out.add(done) };
             match &mut run {
                 Run::Repeated { count: 0, .. } | Run::Packed { count: 0 } => {
-                    run = Run::read(&mut codes, self.width);
+                    if codes.data.get(codes.pos).is_some_and(|first| is_short(*first)) {
+                        done = self.read_short(&mut codes, done, count, out);
+                    }
+                    if done < count && codes.pos <= last {
+                        run = Run::read(&mut codes, self.width);
+                    }
                 }
                 Run::Repeated { value, count: left } => {
                     let n = (count - done).min(*left);
@@ -811,6 +923,11 @@ impl Run {
         // The bytes can have more bits than a code.
         Run::Repeated { value: value & ((1 << width) - 1), count: header >> 1 }
     }
+}
+
+/// Whether a run is [short](Codes::read_short), given its first byte. Otherwise, it isn't worth it to start with these.
+fn is_short(first: u8) -> bool {
+    first & 0x80 == 0 && (first & 1 == 0 || first as usize >> 1 <= FEW_GROUPS)
 }
 
 /// How many of these groups of 8 values are in so many bytes. A division would take longer than all the rest of a short run, and nearly always, there are enough.
@@ -962,10 +1079,11 @@ impl<'a> Values<'a> {
     /// 7 zeros, and `out` needs room for 7 more values. The last two are only buffers, and the first one needs room for a
     /// batch.
     pub fn pick(&mut self, count: usize, positions: &[u32], out: &mut [u8], values: &mut [u8], stored: &mut Vec<u8>) {
-        if let Encoded::Dictionary(_) = self.encoded
+        if let Encoded::Dictionary(codes) = &self.encoded
             && positions.len() * FEW <= count
+            && !(codes.are_short && are_scattered(positions, count))
         {
-            return self.pick_codes(count, positions, out, values, stored);
+            return self.pick_codes(count, positions, out, stored);
         }
         if let Encoded::Checked { codes, buffer, values: entries, count: known } = &mut self.encoded {
             buffer.resize((BATCH + 2 * ROWS_PER_STEP) * 4, 0);
@@ -981,7 +1099,7 @@ impl<'a> Values<'a> {
     }
 
     /// The same for codes, without unpacking the others.
-    fn pick_codes(&mut self, count: usize, positions: &[u32], out: &mut [u8], codes: &mut [u8], stored: &mut Vec<u8>) {
+    fn pick_codes(&mut self, count: usize, positions: &[u32], out: &mut [u8], stored: &mut Vec<u8>) {
         let width = self.ty.width();
         let (mut done, mut found) = (0, 0);
         while done < count {
@@ -991,13 +1109,13 @@ impl<'a> Values<'a> {
                 && n == 0
             {
                 let left = &positions[found..];
-                let (moved, picked) = self.content.read(|reader| encoded.pick(reader, done, count - done, left, codes.as_mut_ptr().cast()));
-                codes[picked * 4..][..32].fill(0);
                 let out = &mut out[found * width..];
-                match encoded.dictionary {
-                    Some(dictionary) => unsafe { pick_at(self.ty, dictionary, codes.as_ptr().cast(), picked, out.as_mut_ptr()) },
-                    None => out[..picked * 4].copy_from_slice(&codes[..picked * 4]),
-                }
+                assert!(out.len() >= left.len() * width);
+                let (moved, picked) = self.content.read(|reader| match self.ty {
+                    ColumnType::Int32 => encoded.pick::<u32>(reader, done, count - done, left, out.as_mut_ptr().cast()),
+                    ColumnType::Int64 => encoded.pick::<u64>(reader, done, count - done, left, out.as_mut_ptr().cast()),
+                    ColumnType::Text => unreachable!("text has its own reader"),
+                });
                 (done, found) = (done + moved, found + picked);
                 // A group that's cut short, in two pieces, or needed again for the next values.
                 n = 8;
@@ -1023,7 +1141,7 @@ impl<'a> Values<'a> {
             Encoded::Split { ref mut at, .. } => return *at += count,
             Encoded::Checked { ref mut codes, .. } => return codes.skip(count, values, stored),
             Encoded::Plain | Encoded::Converted(Physical::Int32 | Physical::Int64 | Physical::Int96 | Physical::FixedBytes(_)) => self.encoded.least_size(self.ty),
-            Encoded::Dictionary(_) => return self.pick_codes(count, &[], &mut [], values, stored),
+            Encoded::Dictionary(_) => return self.pick_codes(count, &[], &mut [], stored),
             _ => return self.read(count, values, stored),
         };
         self.content.skip_far(count * size);
@@ -1079,6 +1197,19 @@ impl<'a> Values<'a> {
         self.extra[..extra.len()].copy_from_slice(extra);
         (self.extra_start, self.extra_end) = (0, extra.len());
     }
+}
+
+/// Whether the positions are many single ones, going by a few of them. If runs are short, reading everything is faster then than going from one to the next. With whole stretches, as if all rows with the same
+/// customer are wanted, it's the other way around.
+fn are_scattered(positions: &[u32], count: usize) -> bool {
+    const SAMPLES: usize = 16;
+    if positions.len() < (count / 64).max(SAMPLES + 1) {
+        return false;
+    }
+    let step = (positions.len() - 1) / SAMPLES;
+    let starts = (0..SAMPLES).filter(|i| positions[i * step + 1] != positions[i * step] + 1).count();
+    // So many stretches for each 64 values.
+    positions.len() * starts * 64 > count * SAMPLES
 }
 
 /// Writes the values of some codes, of which there have to be enough. After the codes, there's room for 7 more, and `out` needs that as well.
@@ -1260,7 +1391,7 @@ impl Delta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::unlimited;
+    use crate::{metadata::Codec, unlimited};
 
     /// Packs numbers into as few bytes as possible, without completing the last group of 8.
     fn pack(values: &[u32], width: usize) -> Vec<u8> {
@@ -1347,6 +1478,88 @@ mod tests {
             expected.push(Some(expected.last().unwrap().unwrap() + difference as i32 - 1));
         }
         check(&pages, &expected);
+    }
+
+    /// Reads, picks and skips values of random runs, mostly short ones, also if they come in pieces. Compares all of it with the codes that they were made of, and looks at what comes after each buffer.
+    #[test]
+    fn random_runs() {
+        const SEEDS: u64 = 400;
+        const END: u8 = 0xa5;
+        for seed in random::seeds("RUNS_SEED", "RUNS", SEEDS) {
+            let mut state = seed;
+            let mut below = |end: usize| (random::next(&mut state) % end as u64) as usize;
+            let width = if below(4) == 0 { below(18) } else { 1 + below(9) };
+            // How long runs are at most, in the way that's usual in this page.
+            let (longest, share_of_packed) = ([8, 16, 16, 30, 62, 300][below(6)], [0, 1, 1, 5, 9][below(5)]);
+            let (mut codes, mut data) = (vec![], vec![]);
+            while codes.len() < 12_000 {
+                let is_packed = below(10) < share_of_packed;
+                let longest = if below(30) == 0 { 3_000 } else { longest };
+                // Empty ones are allowed as well.
+                let count = if is_packed { below(longest / 8 + 2) } else { below(longest + 1) };
+                let mut header = count << 1 | is_packed as usize;
+                while header >= 128 {
+                    data.push(header as u8 | 128);
+                    header >>= 7;
+                }
+                data.push(header as u8);
+                if is_packed {
+                    let packed: Vec<u32> = (0..count * 8).map(|_| below(1 << width) as u32).collect();
+                    data.extend(pack(&packed, width));
+                    codes.extend(packed);
+                } else {
+                    let code = below(1 << width) as u32;
+                    // Bits that the code doesn't have can be anything.
+                    let stored = code | (!0u32).checked_shl(width as u32).unwrap_or(0) & below(1 << 31) as u32;
+                    data.extend(&stored.to_le_bytes()[..width.div_ceil(8)]);
+                    codes.extend(vec![code; count]);
+                }
+            }
+            let (ty, has_entries) = [(ColumnType::Int32, true), (ColumnType::Int64, true), (ColumnType::Int32, false)][below(3)];
+            let value = |code: u32| if has_entries { (code as u64 + 3).wrapping_mul(0x9e37_79b9_7f4a_7c15) } else { code as u64 };
+            let size = ty.width();
+            let entries: Vec<u8> = (0..1 << width).flat_map(|code| value(code).to_le_bytes()[..size].to_vec()).collect();
+            let in_pieces = below(2) == 0;
+            let len = data.len();
+            let data = if in_pieces { random::snappy::compress(&data, &mut below) } else { data };
+            let padded = [&data[..], &[0xff; PADDING]].concat();
+            let page = Page { kind: PageKind::V1(Encoding::Dictionary), repetition: &[], values: codes.len(), data: &padded[..data.len()], before: 0, after: 0, uncompressed_len: len, codec: in_pieces.then_some(Codec::Snappy), is_sampled: true };
+            let mut buffer = PageBuffer::default();
+            let content = unsafe { Content::in_steps(&page, 1 + below(3_000), &mut buffer, unlimited()) };
+            let mut values = Values::new(ty, Encoded::Dictionary(Codes::new(width, has_entries.then_some(entries.as_ptr()))), content);
+
+            let (mut at, mut stored) = (0, vec![]);
+            while at < codes.len() {
+                let most = [9, 100, 700, BATCH][below(4)];
+                let count = (1 + below(most)).min(codes.len() - at);
+                let (mut out, mut all) = (vec![END; (BATCH + 64) * size], vec![END; (BATCH + 64) * size]);
+                let room = (count + 7) * size;
+                let expected: Vec<u8> = codes[at..][..count].iter().flat_map(|code| value(*code).to_le_bytes()[..size].to_vec()).collect();
+                match below(5) {
+                    0 => values.skip(count, &mut all[..(BATCH + 7) * size], &mut stored),
+                    1 | 2 => {
+                        values.read(count, &mut out[..room], &mut stored);
+                        assert!(out[..expected.len()] == expected, "{count} values from {at} on are wrong. Repeat it with RUNS_SEED={seed} RUNS=1");
+                        assert!(out[room..].iter().all(|byte| *byte == END), "it has written too much, with RUNS_SEED={seed}");
+                    }
+                    _ => {
+                        // Single ones, or several in a row.
+                        let (stretch, share) = ([1, 1, 12, 40][below(4)], [0, 1, 3, 10, 20, 50, 100][below(7)]);
+                        let start = below(50);
+                        let mut positions: Vec<u32> = (0..count).filter(|i| ((i + start) / stretch).wrapping_mul(0x9e37_79b9) >> 7 & 127 < share * 127 / 100 || share == 100).map(|i| i as u32).collect();
+                        let wanted = positions.len();
+                        positions.resize(wanted + ROWS_PER_STEP, 0);
+                        let room = (wanted + 7) * size;
+                        values.pick(count, &positions[..wanted], &mut out[..room.next_multiple_of(8 * size)], &mut all[..(BATCH + 7) * size], &mut stored);
+                        let expected: Vec<u8> = positions[..wanted].iter().flat_map(|i| expected[*i as usize * size..][..size].to_vec()).collect();
+                        assert!(out[..expected.len()] == expected, "{wanted} of {count} values from {at} on are wrong. Repeat it with RUNS_SEED={seed} RUNS=1");
+                        assert!(out[room.next_multiple_of(8 * size)..].iter().all(|byte| *byte == END), "it has written too much, with RUNS_SEED={seed}");
+                    }
+                }
+                assert!(all[(BATCH + 7) * size..].iter().all(|byte| *byte == END), "it has written too much, with RUNS_SEED={seed}");
+                at += count;
+            }
+        }
     }
 
     /// Codes can take up to 32 bits, however small the dictionary is. The ones that fill up the last group

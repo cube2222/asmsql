@@ -87,8 +87,8 @@ fn random_table(rows: usize, keys: usize, random: &mut Random) -> Vec<TestColumn
     columns
 }
 
-/// A join of `a` and `b`, and now and then `c`.
-fn random_query(random: &mut Random) -> String {
+/// A join of `a` and `b`, and now and then `c`. With large tables, those without a key only return totals, because nearly all pairs can match.
+fn random_query(is_large: bool, random: &mut Random) -> String {
     let times = random.pick(&TIMES);
     let is_period = times.iter().any(|column| column.ends_with("to"));
     let has_offset = |column: &str| !matches!(column, "day_from" | "text_from" | "text_to" | "time_from" | "time_to" | "f_from" | "f_to" | "extreme" | "least");
@@ -131,7 +131,7 @@ fn random_query(random: &mut Random) -> String {
     let above = random.pick(&["", "", "", " WHERE a.u > 5", " WHERE a.k = 1", " WHERE a.id % 4 = 1"]);
     // Something that's joined with either of them.
     let third = random.pick(&["", "", "", " JOIN c ON c.k = a.k AND c.id % 2 = 0", " LEFT JOIN c ON c.k = a.k AND c.t_from < a.t_to AND c.t_to > a.t_from", " SEMI JOIN c ON c.id = a.id"]);
-    let both = random.pick(&["count(*), sum(a.id), sum(b.id), max(b.s)", "a.id, b.id, a.s, b.f_from", "a.id, b.id", "a.k, count(*), sum(b.u)"]);
+    let both = random.pick(&["count(*), sum(a.id), sum(b.id), max(b.s)", "a.k, count(*), sum(b.u)", "a.id, b.id, a.s, b.f_from", "a.id, b.id"][..if is_large && keys.is_empty() { 2 } else { 4 }]);
     let group = if both.starts_with("a.k, count") { " GROUP BY a.k" } else { "" };
     match random.below(14) {
         0..4 => format!("SELECT {both} FROM a JOIN b ON {on}{third}{above}{group}"),
@@ -160,7 +160,8 @@ fn random_periods() {
         let directory = Directory::new(&format!("periods-{seed}"));
         let tables = [("a", a), ("b", b), ("c", c)];
         let setup: String = tables.iter().map(|(name, columns)| create_named_table(name, columns, &directory.0)).collect();
-        let queries: Vec<String> = (0..50).map(|_| random_query(&mut random)).collect();
+        let is_large = tables[0].1[0].values.len() * tables[1].1[0].values.len() > 1_000_000;
+        let queries: Vec<String> = (0..50).map(|_| random_query(is_large, &mut random)).collect();
         let expected = expected(&setup, &queries);
         for (name, mut engine) in engines(seed) {
             tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));

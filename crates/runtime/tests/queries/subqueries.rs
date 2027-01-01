@@ -724,7 +724,7 @@ impl Ways {
                 (groups, sort, *random.pick(&[Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder]))
             };
             // Each partition reserves room for many groups, most of which it never uses.
-            let query_memory = if i == 0 { 1 << 30 } else { 4 << 30 };
+            let query_memory = if i == 0 { 1 << 30 } else { 2 << 30 };
             // Some of them put everything on disk that they can.
             let spill = if i > 0 && random.below(3) == 0 { all_on_disk(*random.pick(&[1, 4 << 20])) } else { SpillOptions::default() };
             // Most of them store results in chunks of a few rows, which aren't full if a thread goes on somewhere else.

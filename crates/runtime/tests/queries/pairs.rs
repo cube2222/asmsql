@@ -110,20 +110,20 @@ fn within_others() {
     let same = |query: &'static str| (query, query);
     compare_rewritten("pairs", &[
         same("SELECT id, (SELECT bit_or(b.id) FROM b WHERE b.k = a.k), (SELECT regr_count(b.x, b.id) FROM b WHERE b.k < a.k) FROM a"),
-        ("SELECT id, (SELECT round(corr(b.x, b.id), 8) FROM b WHERE b.k = a.k) FROM a", "SELECT id, (SELECT CASE WHEN NOT isnan(corr(b.x, b.id)) THEN round(corr(b.x, b.id), 8) END FROM b WHERE b.k = a.k) FROM a"),
+        ("SELECT id, (SELECT corr(b.x, b.id) FROM b WHERE b.k = a.k) AS about1 FROM a", "SELECT id, (SELECT CASE WHEN NOT isnan(corr(b.x, b.id)) THEN corr(b.x, b.id) END FROM b WHERE b.k = a.k) FROM a"),
         // Counts are 0 without any rows, also in different forms.
         ("SELECT id, (SELECT count_if(b.x > 5) FROM b WHERE b.k = a.k), (SELECT approx_count_distinct(b.x) FROM b WHERE b.k = a.k) FROM a", "SELECT id, (SELECT count(CASE WHEN b.x > 5 THEN 1 END) FROM b WHERE b.k = a.k), (SELECT count(DISTINCT b.x) FROM b WHERE b.k = a.k) FROM a"),
         ("SELECT id, (SELECT count_if(b.x > 5) + regr_count(b.x, b.id) FROM b WHERE b.k < a.k HAVING count(*) < 9) FROM a", "SELECT id, (SELECT count(CASE WHEN b.x > 5 THEN 1 END) + regr_count(b.x, b.id) FROM b WHERE b.k < a.k HAVING count(*) < 9) FROM a"),
         // Over ranges that grow from one row to the next, so that groups are added up.
-        same("SELECT id, (SELECT bit_xor(b.id) FROM b WHERE b.id <= a.id), (SELECT round(covar_pop(b.id, b.id * b.id), 4) FROM b WHERE b.id < a.id), (SELECT product(CASE WHEN b.id % 2 = 0 THEN 2 ELSE -0.5 END) FROM b WHERE b.id > a.id) FROM a"),
-        same("SELECT a.id, bit_or(b.id), round(regr_sxy(b.id, b.id * 2), 2), product(CASE WHEN b.x > 5 THEN -1 END), count(b.x) FROM a JOIN b ON b.id >= a.id GROUP BY a.id"),
+        same("SELECT id, (SELECT bit_xor(b.id) FROM b WHERE b.id <= a.id), (SELECT covar_pop(b.id, b.id * b.id) FROM b WHERE b.id < a.id) AS about1, (SELECT product(CASE WHEN b.id % 2 = 0 THEN 2 ELSE -0.5 END) FROM b WHERE b.id > a.id) FROM a"),
+        same("SELECT a.id, bit_or(b.id), regr_sxy(b.id, b.id * 2) AS about1, product(CASE WHEN b.x > 5 THEN -1 END), count(b.x) FROM a JOIN b ON b.id >= a.id GROUP BY a.id"),
         ("SELECT a.id, mode(b.m), quantile_disc(b.id, 0.3) FROM a JOIN b ON b.id >= a.id GROUP BY a.id", "SELECT a.id, list_sort(list_transform(map_entries(histogram(b.m)), lambda e: {'n': -(e.value::BIGINT), 'v': e.key}))[1].v, quantile_disc(b.id, 0.3) FROM a JOIN b ON b.id >= a.id GROUP BY a.id"),
         // One side is a subquery, and other windows have stored the rows already.
         ("SELECT id, count(DISTINCT x) OVER (PARTITION BY k), arg_max(id, (SELECT max(b.id) FROM b WHERE b.k = a.k) * 1000 + id) OVER (PARTITION BY m), regr_count(id, (SELECT max(b.x) FROM b WHERE b.k = a.k)) OVER (PARTITION BY m) FROM a",
             "SELECT id, count(DISTINCT x) OVER (PARTITION BY k), arg_max(id, one * 1000 + id) OVER (PARTITION BY m), regr_count(id, two) OVER (PARTITION BY m) FROM (SELECT *, (SELECT max(b.id) FROM b WHERE b.k = a.k) AS one, (SELECT max(b.x) FROM b WHERE b.k = a.k) AS two FROM a) AS a"),
-        same("SELECT a.k, round(covar_pop(b.id, a.id), 6), bit_xor(b.id + a.id), regr_count(b.x, a.x) FROM a JOIN b ON a.k = b.k GROUP BY a.k"),
-        same("SELECT a.k, bit_and(b.id), round(regr_sxy(b.id, b.id), 6) FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k"),
-        same("SELECT k, m, bit_xor(id), round(covar_samp(id, id * 2), 6), bit_and(id) FROM a GROUP BY CUBE (k, m)"),
+        same("SELECT a.k, covar_pop(b.id, a.id) AS about1, bit_xor(b.id + a.id), regr_count(b.x, a.x) FROM a JOIN b ON a.k = b.k GROUP BY a.k"),
+        same("SELECT a.k, bit_and(b.id), regr_sxy(b.id, b.id) AS about1 FROM a LEFT JOIN b ON a.k = b.k GROUP BY a.k"),
+        same("SELECT k, m, bit_xor(id), covar_samp(id, id * 2) AS about1, bit_and(id) FROM a GROUP BY CUBE (k, m)"),
         same("SELECT k FROM a GROUP BY k HAVING bit_or(id) > 20 AND regr_sxx(id, id) > 5"),
         ("SELECT approx_count_distinct(k), approx_count_distinct(s), approx_count_distinct(m) FILTER (WHERE id > 5) FROM a", "SELECT count(DISTINCT k), count(DISTINCT s), count(DISTINCT m) FILTER (WHERE id > 5) FROM a"),
         ("SELECT m, approx_count_distinct(s), approx_count_distinct(k) FROM a GROUP BY m", "SELECT m, count(DISTINCT s), count(DISTINCT k) FROM a GROUP BY m"),

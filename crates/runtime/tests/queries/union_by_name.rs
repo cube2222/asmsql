@@ -200,7 +200,7 @@ fn random_files() {
             queries.extend(["SELECT count(n), min(n), max(n) FROM t", "SELECT id, n FROM t WHERE n > 20", "SELECT id FROM t WHERE n IS NULL", "SELECT n, count(*) FROM t GROUP BY n", "SELECT id, n FROM t ORDER BY n DESC NULLS LAST, id LIMIT 9", "SELECT id FROM t WHERE coalesce(n, 5) = 5"].map(Into::into));
         }
         if has("n") && has("m") {
-            queries.extend(["SELECT id, n + m FROM t", "SELECT id FROM t WHERE n < m OR m IS NULL", "SELECT round(sum(n), 3) FROM t WHERE m > 10"].map(Into::into));
+            queries.extend(["SELECT id, n + m FROM t", "SELECT id FROM t WHERE n < m OR m IS NULL", "SELECT sum(n) AS about1 FROM t WHERE m > 10"].map(Into::into));
         }
         if has("s") {
             queries.extend(["SELECT s, count(*), max(id) FROM t GROUP BY s", "SELECT id FROM t WHERE s = 't3'", "SELECT id, length(s) FROM t WHERE s LIKE 't%' OR s IS NULL", "SELECT min(s), max(s) FROM t"].map(Into::into));

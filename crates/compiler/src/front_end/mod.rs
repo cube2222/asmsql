@@ -125,7 +125,7 @@ struct Columns {
 }
 
 impl<'a> Clauses<'a> {
-    /// Checks that the query has no other parts. `named` are the subqueries from `WITH` around it.
+    /// Checks that the query has no other parts. `named` are the subqueries from `WITH` that it can use, as they're called in there. For a query within another one, that's up to [`Body::new`].
     fn new(query: &'a ast::Query, named: &[Named<'a>]) -> Result<Clauses<'a>> {
         let text = query.to_string();
         let ast::Query { with, body, order_by, limit_clause, fetch, .. } = query;

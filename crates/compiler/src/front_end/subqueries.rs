@@ -165,7 +165,7 @@ fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
     }
     // Whatever it uses is used by a subquery of this query, and not by the query itself.
     outer.inspect(|outer| outer.nest(true));
-    let body = Body::new(query, &recursion::from_inside(scope.around().named))?;
+    let body = Body::new(query, scope.around().named)?;
     if let Some(round) = body.last_rounds().first() {
         return round.unsupported("a subquery in an expression that reads");
     }
@@ -1100,7 +1100,7 @@ impl<'a> Context<'a> {
         }
         // It's really going to run, also if nothing else here does.
         let was_looking = std::mem::replace(&mut self.state.borrow_mut().is_looking, false);
-        let resolved = Clauses::new(query, named).and_then(|clauses| clauses.resolve(self, None, &Carried::default()));
+        let resolved = Body::new(query, named).and_then(|body| body.resolve(self, None));
         self.state.borrow_mut().is_looking = was_looking;
         let root = self.add(resolved?);
         let state = &mut *self.state.borrow_mut();
@@ -1438,7 +1438,7 @@ impl<'a> Context<'a> {
         let id = id(query);
         let is_new = !self.is_looking() && self.state.borrow().first.iter().all(|first| first.subquery != id);
         if is_new {
-            let resolved = Clauses::new(query, &recursion::from_inside(scope.around().named))?.resolve(self, None, &Carried::default())?;
+            let resolved = Body::new(query, scope.around().named)?.resolve(self, None)?;
             let query = match wanted {
                 Wanted::Value => Query { plan: resolved.plan.with_at_most(2), ..resolved },
                 // Its columns don't matter.

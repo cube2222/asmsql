@@ -272,7 +272,8 @@ fn from_texts() {
         "CASE WHEN n > 0 THEN (n || CASE WHEN n > 0 THEN ' month' ELSE ' things' END)::INTERVAL END", "coalesce(TRY_CAST(n::VARCHAR || ' x' AS INTERVAL), i)",
     ];
     let mut queries: Vec<String> = exprs.iter().map(|expr| format!("SELECT {expr} FROM {{}}")).collect();
-    queries.extend(["SELECT max(i::VARCHAR::INTERVAL), min((n || ' days')::INTERVAL) FROM {}", "SELECT n, count(*) FROM {} WHERE (n || ' days')::INTERVAL > INTERVAL '25 hours' GROUP BY n"].map(Into::into));
+    // If several equal ones are the largest, any of them can come out. So that's compared by its hours.
+    queries.extend(["SELECT (extract(year FROM x) * 12 + extract(month FROM x)) * 720 + extract(day FROM x) * 24 + extract(hour FROM x), y FROM (SELECT max(i::VARCHAR::INTERVAL) AS x, min((n || ' days')::INTERVAL) AS y FROM {}) AS a", "SELECT n, count(*) FROM {} WHERE (n || ' days')::INTERVAL > INTERVAL '25 hours' GROUP BY n"].map(Into::into));
     check_queries(&queries, &[], 7, "UTC", false);
 
     let mut engine = engine();

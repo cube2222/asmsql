@@ -42,7 +42,7 @@ fn split(text: &[u8], entries: &HashMap<&[u8], usize>, longest: usize) -> Vec<Re
 
 impl<'a> Writer<'a> {
     /// Texts of all lengths that matter somewhere. Many of them have the same parts.
-    fn some_texts(&mut self, count: usize, with_nulls: bool) -> Texts {
+    pub fn some_texts(&mut self, count: usize, with_nulls: bool) -> Texts {
         let letters = [3, 26, 256][self.below(3)];
         let longest = [6, 14, 40, 300][self.below(4)];
         let parts: Vec<Vec<u8>> = (0..1 + self.below(40)).map(|_| (0..1 + self.below(12)).map(|_| if letters == 256 { self.below(256) as u8 } else { b'a' + self.below(letters) as u8 }).collect()).collect();
@@ -63,7 +63,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Numbers that nothing has to be known about, in any encoding.
-    fn sizes(&mut self, sizes: impl Iterator<Item = usize>) -> Box<Array<'a>> {
+    pub fn sizes(&mut self, sizes: impl Iterator<Item = usize>) -> Box<Array<'a>> {
         let sizes: Vec<i128> = sizes.map(|size| size as i128).collect();
         let (number, depth) = ([Number::I32, Number::U32][self.below(2)], self.below(3));
         Box::new(self.numbers(number, &sizes, depth))
@@ -93,7 +93,7 @@ impl<'a> Writer<'a> {
         parts
     }
 
-    fn texts(&mut self, texts: &Texts, depth: usize) -> Array<'a> {
+    pub fn texts(&mut self, texts: &Texts, depth: usize) -> Array<'a> {
         let (len, ty) = (texts.len(), ty());
         let has_nulls = texts.contains(&None);
         let plain: Vec<Vec<u8>> = texts.iter().map(|text| text.clone().unwrap_or_default()).collect();
@@ -205,7 +205,7 @@ impl<'a> Writer<'a> {
 
 /// The address has to be one within what was decoded, or within the file, and nothing here can check that. The tests with broken files do.
 #[allow(unsafe_code)]
-fn bytes_of(text: &Bytes) -> Vec<u8> {
+pub fn bytes_of(text: &Bytes) -> Vec<u8> {
     unsafe { text.bytes() }.to_vec()
 }
 

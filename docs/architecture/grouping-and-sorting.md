@@ -41,7 +41,7 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 
 - **The code is the place of a group in an array,** which only has what groups keep, and nothing about their keys. Nothing is hashed or compared. Several keys share one array, with a place for each combination of codes.
 - **At the end of the dictionaries,** which is usually the end of a row group, each place with rows becomes a single row, with its entries as the key. It goes to the table of the thread or its partitions, like any other row. So keys can also be calculated from such columns, and that only happens once for each place.
-- **It's used if there are about twice as many rows as combinations of entries.** The first time, a thread waits until it has seen as many rows as combinations. After that, it goes by how many rows the dictionaries before had. An array has at most 1 MB.
+- **It's used if at least 1.25 rows come for each combination of entries.** The first time, a thread waits until it has seen as many rows as combinations. After that, it goes by how many rows the dictionaries before had. An array has at most 1 MB.
 - **It isn't used** for numbers that a filter or an aggregate needs as well, because they can only be read once, as values or as codes. The same goes for the largest text, `string_agg`, the best row of each group, and rows of a join.
 
 **Some queries need more:**

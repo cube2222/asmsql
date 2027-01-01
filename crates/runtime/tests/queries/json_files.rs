@@ -2,7 +2,8 @@
 //! objects is up to those tests.
 
 use crate::{common::*, conveniences::check_errors_of, json::select, lines};
-use runtime::{Error, LineFormat, LineOptions, Options};
+use runtime::{Error, Options};
+use ::lines::LineOptions;
 use std::{fs, process::Command};
 
 #[test]
@@ -57,7 +58,7 @@ fn what_is_wrong() {
         let (rest, message) = wrong.split_at(wrong.rfind(": t").unwrap());
         let at = if rest.is_empty() { file.len() } else { file.rfind(rest).unwrap() };
         for piece in [1, 5, 1 << 20] {
-            let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..options() });
+            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 1, piece, remote_piece: piece });
             let result = lines::open_as_they_are(&engine, LineFormat::Json, vec![file.clone().into_bytes()], piece == 5).map(|table| engine.add("t", table)).and_then(|()| engine.query("SELECT sum(a) FROM t"));
             let message = format!("file 000, line {line} (byte {at}){message}");
             assert!(lines::error_of(result.map(|result| cells(&result))).starts_with(&message), "{file:?} in pieces of {piece} bytes should be: {message}");
@@ -66,7 +67,7 @@ fn what_is_wrong() {
     // Whatever comes later doesn't matter.
     for file in [array(",\n,{\"a\": 3}]"), array("\n"), array("]]"), array(",\n{\"a\": \n")] {
         for piece in [1, 1 << 20] {
-            let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..options() });
+            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 1, piece, remote_piece: piece });
             engine.add("t", lines::open_as_they_are(&engine, LineFormat::Json, vec![file.clone().into_bytes()], false).unwrap());
             assert_eq!(rows(&engine.query("SELECT a FROM t LIMIT 1").unwrap()), [[Some(1)]], "{file:?}");
             assert!(matches!(engine.query("SELECT count(*) FROM t"), Err(Error::File(_))), "{file:?}");
@@ -98,7 +99,7 @@ fn files_of_other_tools() {
 
     let files = ["json_agg", "glued", "duckdb", "one_line", "indent", "tabs", "compact", "objects"];
     for (threads, piece) in [(1, 1 << 20), (4, 30_000), (3, 1000)] {
-        let engine = make_engine(Options { threads, lines: LineOptions { piece, ..Default::default() }, ..options() });
+        let engine = with_lines(Options { threads, ..options() }, LineOptions { piece, ..Default::default() });
         for sql in [
             "SELECT id, s, x, nested->'list'->0 AS first FROM t",
             "SELECT count(*), sum(id), max(s), sum(x) FROM t WHERE x < 500",
@@ -129,7 +130,7 @@ fn files_of_other_tools() {
 fn several_files() {
     let array = "[{\"a\": 1},\n {\"a\": 2}]";
     let query = |files: &[&str], sample: usize| {
-        let mut engine = make_engine(Options { threads: 2, lines: LineOptions { sample, ..Default::default() }, ..options() });
+        let mut engine = with_lines(Options { threads: 2, ..options() }, LineOptions { sample, ..Default::default() });
         engine.add("t", lines::open(&engine, LineFormat::Json, files, false)?);
         engine.query("SELECT a FROM t").map(|result| rows(&result))
     };

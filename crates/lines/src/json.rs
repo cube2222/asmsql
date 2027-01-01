@@ -12,7 +12,7 @@ use super::{
     search::{count, find, find_far},
     split::{After, Before, STATES, State},
 };
-use ::kernels::{cached, generate::{self, lines::{Converter, Fields, Guess, NullsFn, ends, json::{EscapedTexts, JsonLines, JsonSearch, Key}}}};
+use kernels::{cached, generate::{self, lines::{Converter, Fields, Guess, NullsFn, ends, json::{EscapedTexts, JsonLines, JsonSearch, Key}}}};
 use extension::{BufferPool, Bytes, Fetched, ReadAs, Result, Type, Unread, Zone};
 use std::{
     collections::HashMap,

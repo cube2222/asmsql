@@ -1560,7 +1560,7 @@ fn main() {
     if let (Some(Query { name, sql, source }), None) = (queries.first(), &group) {
         queries.push(Query { name: format!("{name}, again"), sql: sql.clone(), source: source.clone() });
     }
-    let mut engine = Engine::new(Options::default()).with_format(parquet::ParquetFormat::default());
+    let mut engine = Engine::new(Options::default()).with_format(lines::CsvFormat::default()).with_format(lines::JsonFormat::default()).with_format(parquet::ParquetFormat::default());
     let named: BTreeSet<PathBuf> = queries.iter().filter_map(|q| if let Source::Named(folder) = &q.source { Some(folder.clone()) } else { None }).collect();
     for (name, file) in named.iter().flat_map(|folder| tables_in(folder)) {
         let table = engine.open(&[&file]).unwrap();

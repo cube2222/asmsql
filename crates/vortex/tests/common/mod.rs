@@ -122,6 +122,8 @@ pub fn printed(batch: ColumnBatch, row: usize, ty: Type) -> String {
     // The batch says that all of this can be read.
     unsafe {
         if !batch.valid.is_null() && *batch.valid.add(row / 8) >> (row % 8) & 1 == 0 {
+            let is_empty = ty.stored() != ColumnType::Text || batch.values.cast::<Bytes>().add(row).read_unaligned() == Bytes::default();
+            assert!(is_empty, "there has to be an empty text or list in place of a null");
             return "NULL".into();
         }
         match ty.stored() {

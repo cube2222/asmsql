@@ -2,7 +2,8 @@
 //! some of theirs.
 
 use crate::{common::*, conveniences::check_errors_of, lines};
-use runtime::{LineFormat, LineOptions, Options};
+use runtime::Options;
+use ::lines::LineOptions;
 use std::{fmt::Write, fs, path::Path, process::Command, sync::mpsc::{RecvTimeoutError, channel}, time::Duration};
 
 /// Rows with a number, some text, sometimes with a line break, and a float.
@@ -42,7 +43,7 @@ fn files_of_other_tools() {
             fs::write(&path, rows_of(format, 0..rows)).unwrap();
             let compressed = compress(&path, tool);
             for (threads, piece) in [(1, 1 << 20), (4, 1 << 20), (3, 50_000 + number * 1000), (2, 1 << 30)] {
-                let engine = make_engine(Options { threads, lines: LineOptions { piece, ..Default::default() }, ..options() });
+                let engine = with_lines(Options { threads, ..options() }, LineOptions { piece, ..Default::default() });
                 let same = |sql: &str| {
                     let [ours, theirs] = [&compressed, &path.display().to_string()].map(|file| engine.query(&sql.replace("t.file", &format!("'{file}'"))).map(|result| cells(&result)));
                     match (ours, theirs) {
@@ -139,7 +140,7 @@ fn errors() {
     let whole = lines::compressed(good.as_bytes(), false, 1);
     write("short.csv.zst", &whole[..whole.len() * 2 / 3]);
     write("text.csv.gz", good.as_bytes());
-    for engine in [engine(), make_engine(Options { threads: 2, lines: LineOptions { piece: 30_000, ..Default::default() }, ..options() })] {
+    for engine in [engine(), with_lines(Options { threads: 2, ..options() }, LineOptions { piece: 30_000, ..Default::default() })] {
         for name in ["bad.csv.gz", "files.csv.gz", "bad.csv.zst", "frames.csv.zst"] {
             check_errors_of(&engine, &[(&format!("SELECT sum(x) FROM '{folder}/{name}'"), &format!("{name}, {place}"))]);
         }
@@ -194,7 +195,7 @@ fn a_limit_within_a_piece() {
     let file = lines::compressed(rows.as_bytes(), true, 1);
     let (sender, done) = channel();
     std::thread::spawn(move || {
-        let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000 }, ..options() });
+        let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000 });
         engine.add("t", lines::open_as_they_are(&engine, LineFormat::Csv { delimiter: Some(b',') }, vec![file], false).unwrap());
         // With fewer rows, there's only one piece at a time.
         for limit in (100_000..190_000).step_by(263) {

@@ -1,7 +1,7 @@
 //! The type for JSON, and getting values out of it. The same values come from JSON files, Parquet files, memory, and casts of text.
 
 use crate::{common::*, lines};
-use runtime::{Engine, Error, Filtering, LineFormat, MemoryColumn, MemoryTable, QueryResult, Result, Table, Type};
+use runtime::{Engine, Error, Filtering, MemoryColumn, MemoryTable, QueryResult, Result, Table, Type};
 use std::fmt::Write;
 
 pub const KEYS: [&str; 6] = ["a", "b", "c d", "list", "é", "a_long_key_with_many_letters"];

@@ -13,7 +13,7 @@
 
 use super::{LineFile, Morsel, Scan, blocks::{Links, Part}};
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
-use ::kernels::{decompress::{Decompressor, Frames, Kind}, generate::lines::LINES_SLACK};
+use kernels::{decompress::{Decompressor, Frames, Kind}, generate::lines::LINES_SLACK};
 use extension::{Budget, BufferPool, Counted, Error, Fetch, Fetched, FileBytes, ReadMemory, Reservation, Result, Taken, reading};
 use std::{
     collections::VecDeque,

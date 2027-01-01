@@ -177,7 +177,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Floats, and their bits.
-    fn floats(&mut self, number: Number, len: usize, depth: usize) -> (Array<'a>, Vec<i128>) {
+    pub fn floats(&mut self, number: Number, len: usize, depth: usize) -> (Array<'a>, Vec<i128>) {
         let is_short = number == Number::F32;
         let (whole, unsigned, bits) = if is_short { (Number::I32, Number::U32, 32) } else { (Number::I64, Number::U64, 64) };
         let any = |writer: &mut Self| (random::next(&mut writer.random) & (u64::MAX >> (64 - bits))) as i128;
@@ -297,7 +297,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Which rows aren't null.
-    fn valid(&mut self, len: usize) -> (Option<Box<Array<'a>>>, Vec<bool>) {
+    pub fn valid(&mut self, len: usize) -> (Option<Box<Array<'a>>>, Vec<bool>) {
         let ty = DType::new(Kind::Boolean);
         match self.below(6) {
             0 => {
@@ -369,7 +369,7 @@ fn types() -> Vec<(DType, Number, Type)> {
 }
 
 /// Numbers as they could be in a column: from a small range, only a few different ones, in runs, or with some that are far away.
-fn values(writer: &mut Writer, len: usize, limits: Bounds) -> Vec<i128> {
+pub fn values(writer: &mut Writer, len: usize, limits: Bounds) -> Vec<i128> {
     let clamp = |value: i128| value.clamp(limits.min as i128, limits.max as i128);
     let bits = writer.below(65);
     let start = random::next(&mut writer.random) as i64 as i128 >> writer.below(64);

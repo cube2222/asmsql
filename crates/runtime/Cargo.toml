@@ -27,6 +27,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 webpki-roots = "1.0.7"
 
 [dev-dependencies]
+lines = { path = "../lines" }
 parquet = { path = "../parquet" }
 random = { path = "../random" }
 snap = "1.1.2"

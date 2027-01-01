@@ -29,6 +29,9 @@ const DISTANCE: usize = 29 * WORD;
 /// Batches have to start at whole words of a bitmap.
 pub const WORD: usize = 64;
 
+/// How many files are open when a table is made, if only its rows say what the columns are. If the first one is too short, a format can look at the others as well.
+pub const FIRST_FILES: usize = 32;
+
 /// Picks this many things of `count`, evenly from all of them.
 pub fn pick(count: usize, wanted: usize) -> impl Iterator<Item = usize> {
     let wanted = wanted.min(count);

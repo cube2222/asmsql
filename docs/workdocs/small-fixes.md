@@ -31,6 +31,14 @@
 
 **The first few rows with all columns take three times as much CPU time on 8 cores as on one** (2026-12-31). That's ClickBench Q24, `SELECT * FROM hits WHERE "URL" LIKE '%google%' ORDER BY "EventTime" LIMIT 10`: 129 ms on one core, always within a few ms, and usually 340 to 450 on 8, with anything from 220 to 460. People write such queries often. On 8 cores, 16 to 23 of the 28 row groups are read, but that doesn't explain it: with exactly 19, it's still 220 to 460 ms. First, compare how many row groups, rows and pages are read on one core. Threads probably read many columns of rows that turn out not to be needed, because the bound for the best rows isn't known yet. Another guess is memory: 1.3 GB at its peak on 8 cores, which the system has to hand out first.
 
+**Left over from the [interface for extensions](../architecture/extensions.md)** (2027-01-01). Nobody has needed any of these yet:
+
+- **Writing files through formats.** `COPY` still has Parquet, CSV and JSON built in.
+- **Files that are compressed as a whole** are unpacked by CSV and JSON themselves. If the engine did that for all formats, `Reader::feeders` and `feed` could go.
+- **Many small files in the same way for all formats.** Each one still decides how many of them become a part.
+- **A build of one's own in one line,** such as `asmsql::cli().with(MyFormat)`. Today, somebody has to copy `crates/cli`.
+- **Functions for single values,** which write their instructions right into the loop of a query. (Kuba agreed that they come later.)
+
 **To measure when nothing else runs:**
 
 - The slowest open queries of SQLStorm on their own: `tpch/27776`, `tpcds/8075`, `tpcds/26325`, `tpcds/12579`, `job/3865`, `tpcds/10855`, `tpcds/26643` and `job/27379`.

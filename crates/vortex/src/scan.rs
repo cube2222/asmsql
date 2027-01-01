@@ -17,7 +17,7 @@ use crate::{
     types::{DType, Kind, Shape, Step},
     values::{Room, Values},
 };
-use extension::{BATCH, ColumnType, Memory, Result, Statistics, Type, float_order, reading};
+use extension::{BATCH, ColumnType, ListPart, Memory, Result, Statistics, Type, float_order, reading};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -45,6 +45,7 @@ pub struct Scan<'a> {
     lengths: Vec<(usize, Lengths)>,
     /// What the query compares the texts of some columns with.
     patterns: Vec<(usize, &'a [Pattern])>,
+    parts: Vec<(usize, ListPart)>,
     /// How much memory these take.
     room: Mutex<usize>,
 }
@@ -134,7 +135,7 @@ pub const PART: usize = 65_536;
 
 impl<'a> Scan<'a> {
     pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched<'a>, memory: &'a dyn Memory) -> Self {
-        Scan { file, fetched, memory, pieces: Once::default(), own: SharedPieces::default(), shared: None, conditions: Conditions::default(), lengths: vec![], patterns: vec![], room: Mutex::default() }
+        Scan { file, fetched, memory, pieces: Once::default(), own: SharedPieces::default(), shared: None, conditions: Conditions::default(), lengths: vec![], patterns: vec![], parts: vec![], room: Mutex::default() }
     }
 
     /// Only for these rows. What others need as well is used together with other scans of the same file, which have the same [conditions](Self::only).
@@ -153,6 +154,12 @@ impl<'a> Scan<'a> {
     /// With the patterns that [batches](Batch::matching) are asked about, for some columns.
     pub fn with_patterns(mut self, patterns: Vec<(usize, &'a [Pattern])>) -> Self {
         self.patterns = patterns;
+        self
+    }
+
+    /// With how much of the lists is needed, for some columns.
+    pub fn with_parts(mut self, parts: Vec<(usize, ListPart)>) -> Self {
+        self.parts = parts;
         self
     }
 
@@ -338,11 +345,11 @@ impl<'s> Batches<'s> {
         let mut last = column.piece.borrow_mut();
         if !last.as_ref().is_some_and(|(start, piece)| (*start..start + piece.len()).contains(&row)) {
             let (ty, path) = self.scan.file.ty_of(column.number);
-            let Shape::Single(of) = ty.shape(path) else { return None };
-            let target = match column.ty.stored() {
-                ColumnType::Text if !matches!(of.kind, Kind::Text | Kind::Binary) => return None,
-                ColumnType::Text => For::Texts,
-                _ => For::Numbers(Target::Batch(of, column.ty)),
+            let target = match (ty.shape(path), column.ty) {
+                (Shape::List(of, path), Type::List(as_type)) => For::Lists(of, path, *as_type),
+                (Shape::Single(DType { kind: Kind::Text | Kind::Binary, .. }), _) if column.ty.stored() == ColumnType::Text => For::Texts,
+                (Shape::Single(of), _) if column.ty.stored() != ColumnType::Text => For::Numbers(Target::Batch(of, column.ty)),
+                _ => return None,
             };
             *last = Some(self.scan.file.layout().piece(row, ty, path, target, column.number, self.scan)?);
         }
@@ -351,6 +358,12 @@ impl<'s> Batches<'s> {
 
     pub(crate) fn pattern(&self, column: usize, number: usize) -> &'s Pattern {
         &self.scan.patterns_of(self.columns[column].number)[number]
+    }
+
+    /// How much of its lists is needed, if it's a column with lists.
+    pub(crate) fn part_of_lists(&self, column: usize) -> Option<ListPart> {
+        let Wanted { number, ty: Type::List(_), .. } = &self.columns[column] else { return None };
+        Some(self.scan.parts.iter().find(|(of, _)| of == number).map_or(ListPart::All, |(_, part)| *part))
     }
 
     pub(crate) fn stored_as(&self, column: usize) -> ColumnType {

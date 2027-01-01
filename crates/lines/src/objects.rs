@@ -19,7 +19,7 @@
 
 use super::split::{After, Before, STATES, State};
 use extension::{BufferPool, Fetched, FileBytes};
-use ::kernels::{cached, generate::lines::{LINES_SLACK, json::{BlockMarks, Brackets}}};
+use kernels::{cached, generate::lines::{LINES_SLACK, json::{BlockMarks, Brackets}}};
 use std::sync::Arc;
 
 /// Takes the place of an object's first bracket if there's no comma before it.

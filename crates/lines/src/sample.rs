@@ -2,8 +2,8 @@
 
 use super::{Format, LineFile, Marks, in_line, marks, objects::{self, Objects, are_apart}, search::count, split::Before};
 use futures_util::future::try_join_all;
-use ::kernels::{decompress::{Decompressor, Kind}, generate::lines::LINES_SLACK};
-use extension::{BoxFuture, End, Error, Fetched, FileBytes, InMemory, Result, Storage, reading, require, sample::{PLACES, pick}};
+use kernels::{decompress::{Decompressor, Kind}, generate::lines::LINES_SLACK};
+use extension::{BoxFuture, End, Error, Fetched, FileBytes, InMemory, Result, Storage, reading, require, sample::{FIRST_FILES, PLACES, pick}};
 use std::{io, ops::Range, sync::Arc};
 use tokio::task::JoinSet;
 
@@ -100,9 +100,6 @@ const REMOTE_START: u64 = 1 << 20;
 
 /// If there's at least one line in this much, that has to be enough.
 const MOST: usize = 32 << 20;
-
-/// If the first file is too short, this many of them are used in total.
-pub const MOST_FILES: usize = 32;
 
 /// If all files say together what the columns are, about how many rows to look at in total, and how many at least in each of them.
 const ROWS_OF_ALL: usize = 100_000;
@@ -208,7 +205,7 @@ pub async fn read(files: &mut [LineFile], lines: usize, of_all: bool, are_compre
     let with_header = lines.saturating_add(1);
     let read_others = |are_compressed: bool| {
         let mut reading = JoinSet::new();
-        for (i, file) in files.iter().enumerate().take(if of_all { usize::MAX } else { MOST_FILES }).skip(1) {
+        for (i, file) in files.iter().enumerate().take(if of_all { usize::MAX } else { FIRST_FILES }).skip(1) {
             let file = file.clone();
             let start = of_all.then(|| start_for(with_header));
             reading.spawn(async move { read_file(&file, with_header, start, are_compressed, is_json).await.map(|sample| (i, sample)) });

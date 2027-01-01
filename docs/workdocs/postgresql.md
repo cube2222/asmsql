@@ -1,6 +1,6 @@
 # Reading from PostgreSQL
 
-The first extension, for step 14 of the [action plan](../current_status.md). Except for [the protocol](#steps), it needs [the interface](extensions.md). What we measured, and where all numbers come from, is in the [notes](../research/20261230-postgresql.md).
+The first extension, for step 14 of the [action plan](../current_status.md). Except for [the protocol](#steps), it uses [the interface for extensions](../architecture/extensions.md). What we measured, and where all numbers come from, is in the [notes](../research/20261230-postgresql.md).
 
 **Goal:** `FROM shop.public.orders` works like a file. It's as fast as the server allows, asks it for as little as possible, and always returns what the same query would return over a copy of the table.
 
@@ -93,7 +93,7 @@ How many round trips it takes until the first row is there, without the one for 
 
 ### Which conditions are passed on
 
-They come from the [hints](extensions.md) of a scan, and the engine looks at every row again. So the server may return more rows than needed, but never fewer. (`conditions.rs`)
+They come from the [hints](../architecture/extensions.md) of a scan, and the engine looks at every row again. So the server may return more rows than needed, but never fewer. (`conditions.rs`)
 
 | Type | What the server gets | What's special |
 |---|---|---|
@@ -358,7 +358,7 @@ In this order, each only if everything about it means the same:
 
 ## Does it fit into the interface?
 
-Yes, with a few additions. All of them are agreed on, and most are in the [table](extensions.md) of what comes when:
+Yes, with a few additions. All of them are agreed on, and most are [there](../architecture/extensions.md) by now:
 
 1. **All tables of a query are opened at once,** with one round trip for everything about them.
 2. **Estimates are a type of their own.** What `pg_stats` knows is neither exact nor a limit, so it may only decide about the order of joins and such, and never about what's skipped.

@@ -33,13 +33,12 @@ use options::Given;
 pub use compressed::Pieces;
 use compressed::{More, PieceStart, Streams, StreamsDone};
 use marks::Marks;
-pub use sample::MOST_FILES as FIRST_FILES;
 use reading::{Check, Types};
 use sample::Density;
 use search::count;
 use split::{After, Before, Joined, Piece, STATES, Split, State};
 use futures_util::{StreamExt, stream};
-use ::kernels::{decompress::{self, Decompressor}, generate::lines::{Converter, LINES_SLACK, NullsFn}};
+use kernels::{decompress::{self, Decompressor}, generate::lines::{Converter, LINES_SLACK, NullsFn}};
 use extension::{
     BoxFuture, Budget, BufferPool, Bytes, Column, Counted, Detailed, Error, Estimate, Facts, Fetch, Fetched, FileFormat, GivenOption, Memory, Names, NeededFiles,
     NewTable, OpenFile, Opener, Part, PassOn, Progress, ReadAs, ReadMemory, ReadWith, Reader, Reading, Result, START_MEMORY, Sample, Schema, Storage, Table, Thread,
@@ -118,7 +117,7 @@ pub struct Found {
     pub ends: Vec<u32>,
     /// For each field that the query needs, where its value starts in each line. They have room for a whole batch.
     pub places: Vec<Vec<u32>>,
-    /// The same for [`Fields::string_ends`](::kernels::generate::lines::Fields::string_ends), if the format finds out about them.
+    /// The same for [`Fields::string_ends`](kernels::generate::lines::Fields::string_ends), if the format finds out about them.
     pub string_ends: Vec<Vec<u32>>,
 }
 
@@ -317,7 +316,7 @@ pub trait Format: Send + Sync {
     /// Finds some fields in every line. Each one is given by its number in [`Found::places`], and by that of its column.
     fn finder(&self, fields: &[(usize, usize)]) -> Box<dyn Finder>;
 
-    /// The kernel for a column, and what can come after its values, see [`Fields::ends`](::kernels::generate::lines::Fields::ends). Without a
+    /// The kernel for a column, and what can come after its values, see [`Fields::ends`](kernels::generate::lines::Fields::ends). Without a
     /// kernel, [`Format::value`] gets all of them.
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]);
 
@@ -417,6 +416,7 @@ impl LineFile {
     }
 }
 
+#[derive(Default)]
 pub struct CsvFormat {
     pub options: LineOptions,
 }
@@ -442,6 +442,7 @@ impl FileFormat for CsvFormat {
     }
 }
 
+#[derive(Default)]
 pub struct JsonFormat {
     pub options: LineOptions,
 }
@@ -697,28 +698,28 @@ impl LineTable {
     }
 
     /// A table with other files that are probably like these.
-    pub(crate) fn with_files(&self, files: Vec<LineFile>) -> LineTable {
+    fn with_files(&self, files: Vec<LineFile>) -> LineTable {
         LineTable { facts: facts_of(&files, self.facts.columns.clone(), self.density, self.ratio, self.shortest), files: files.into(), ..self.clone() }
     }
 
     /// How many numbers the morsels of a scan have, and how many of these are read from the files. As everywhere here, `needed` says for each file whether a scan can need any of it.
-    pub(crate) fn count_morsels(&self, needed: &[bool], pieces: Pieces) -> (usize, usize) {
+    fn count_morsels(&self, needed: &[bool], pieces: Pieces) -> (usize, usize) {
         let counts = self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| pieces.count(file.size));
         counts.fold((0, 0), |(numbers, read), count| (numbers + 2 * count + 1, read + count))
     }
 
     /// How much room one of these pieces takes in memory at most.
-    pub(crate) fn usual_bytes(&self, pieces: Pieces) -> usize {
+    fn usual_bytes(&self, pieces: Pieces) -> usize {
         pieces.size.max(if self.ratio.is_some() { pieces.whole } else { 0 }) + LINES_SLACK + if self.ratio.is_some() { pieces.size + 2 * pieces.chunk } else { 0 }
     }
 
     /// About how much of the files a query needs, given how many rows are enough.
-    pub(crate) fn usual_size(&self, rows: usize) -> usize {
+    fn usual_size(&self, rows: usize) -> usize {
         self.density.bytes(rows)
     }
 
     /// The pieces for a query with this many threads, and whether to read one after the other.
-    pub(crate) fn pieces(&self, enough: Option<usize>, threads: usize) -> (Pieces, bool) {
+    fn pieces(&self, enough: Option<usize>, threads: usize) -> (Pieces, bool) {
         let few = enough.map(|rows| self.usual_size(rows)).filter(|bytes| *bytes <= FEW);
         let (size, in_order) = few.map_or((self.piece, false), |bytes| (bytes.max(SMALLEST_PIECE).min(self.piece), true));
         let Some(ratio) = self.ratio else { return (Pieces { size, whole: 0, chunk: size }, in_order) };
@@ -734,7 +735,7 @@ impl LineTable {
     }
 
     /// About how much memory a thread needs for these columns, apart from the piece itself.
-    pub(crate) fn usual_memory(&self, wanted: &Wanted, pieces: Pieces) -> usize {
+    fn usual_memory(&self, wanted: &Wanted, pieces: Pieces) -> usize {
         let for_decompressing = if self.ratio.is_some() { 3 * pieces.chunk } else { 0 };
         // They're copied, with some marks for each block.
         let for_objects = if self.are_apart { 2 * pieces.size } else { 0 };
@@ -742,7 +743,7 @@ impl LineTable {
     }
 
     /// The files that need a thread of their own for decompressing them.
-    pub(crate) fn streams(&self, needed: &[bool], pieces: Pieces) -> Vec<usize> {
+    fn streams(&self, needed: &[bool], pieces: Pieces) -> Vec<usize> {
         if self.ratio.is_none() {
             return vec![];
         }
@@ -751,7 +752,7 @@ impl LineTable {
     }
 
     /// For the record of a statement: how much of it a scan reads, unless it ends early.
-    pub(crate) fn reading(&self, needed: &[bool]) -> String {
+    fn reading(&self, needed: &[bool]) -> String {
         let bytes: u64 = self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| file.size).sum();
         let count = needed.iter().filter(|needed| **needed).count();
         format!("  reading {}{}: {} of {} files, {:.1} MB", self.files[0].storage.name(), if self.files.len() > 1 { " and others" } else { "" }, grouped(count), grouped(self.files.len()), bytes as f64 / 1e6)
@@ -759,7 +760,7 @@ impl LineTable {
 
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough. Those of [streams](Self::streams) aren't there.
     /// `first` is the number of the first one.
-    pub(crate) fn morsels(&self, needed: &[bool], pieces: Pieces, first: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
+    fn morsels(&self, needed: &[bool], pieces: Pieces, first: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
         let (files, needed) = (self.files.to_vec(), needed.to_vec());
         let first = first_morsels(&files, &needed, pieces, first);
         let is_compressed = self.ratio.is_some();

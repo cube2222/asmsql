@@ -7,7 +7,7 @@
 //! value. From the next delimiter on, everything is right. So the start of a piece is marked for every state, and the rest once.
 
 use super::{objects::Objects, split::{STATES, State}};
-use ::kernels::{cached::{marker, unquote}, generate::lines::csv::{Before, MARKED_AT_ONCE, Marked, Marker, Unquoted}};
+use kernels::{cached::{marker, unquote}, generate::lines::csv::{Before, MARKED_AT_ONCE, Marked, Marker, Unquoted}};
 use std::ops::Range;
 
 /// At the start of a file, if there was nothing before except for empty lines. These don't count.
@@ -55,7 +55,7 @@ impl Marks {
         (at - self.objects.added().partition_point(|added| (*added as usize) < at)) as u64
     }
 
-    /// Marks some bytes. [`LINES_SLACK`](::kernels::generate::lines::LINES_SLACK) more bytes must be readable. Returns the state after
+    /// Marks some bytes. [`LINES_SLACK`](kernels::generate::lines::LINES_SLACK) more bytes must be readable. Returns the state after
     /// them for each one in which they could start. The marks can only be used after [`Marks::start_in`].
     pub fn mark(&mut self, bytes: &[u8], kind: Marker) -> [State; STATES] {
         if bytes.is_empty() {
@@ -196,7 +196,7 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::kernels::generate::lines::LINES_SLACK;
+    use kernels::generate::lines::LINES_SLACK;
 
     /// The state after a byte.
     fn next(state: State, byte: u8) -> State {

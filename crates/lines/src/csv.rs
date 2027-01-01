@@ -19,7 +19,7 @@ use super::{
 };
 use backend::Kernel;
 use extension::{ADVICE, Result, Type, Zone, compile};
-use ::kernels::{
+use kernels::{
     cached::{lines, nulls},
     generate::lines::{Converter, Guess, NullsFn, csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker}, ends, parse as parse_value},
 };

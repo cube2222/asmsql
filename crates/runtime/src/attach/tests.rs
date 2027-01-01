@@ -3,7 +3,7 @@
 
 use crate::{
     Cancel, Engine, Init, Options, Zone,
-    formats::tests::{FromServer, NUMBERS, rows_of},
+    formats::tests::{FromServer, NUMBERS, rows_of, with_lines},
 };
 use extension::{Asked, BoxFuture, Error, GivenOption, NeededFiles, ReadWith, Reading, Result, Schema, Setting, Source, SourceKind, SourceNames, Table, Type, WrongOption};
 use std::{
@@ -67,7 +67,7 @@ impl Server {
 
     fn engine_with(&self, init: Option<&str>) -> Engine {
         let init = init.map(|sql| Init { name: "init.sql".into(), sql: sql.into() });
-        Engine::new(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), init, ..Options::default() }).with_source(self.clone())
+        with_lines(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), init, ..Options::default() }).with_source(self.clone())
     }
 }
 

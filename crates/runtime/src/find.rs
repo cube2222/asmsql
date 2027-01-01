@@ -13,7 +13,6 @@ use crate::{
     file_columns::{self, Folders},
     growing::GrowingTable,
     file_table::{FileTable, NewFiles},
-    lines::FIRST_FILES,
     s3::search::Search,
     web::files::is_url,
     opening::Opening,
@@ -21,7 +20,7 @@ use crate::{
 };
 use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, InSource, filters_of_files, without_query};
 use futures_util::future::try_join_all;
-use extension::{OpenFile, Opener, grouped};
+use extension::{OpenFile, Opener, grouped, sample::FIRST_FILES};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
@@ -701,6 +700,9 @@ impl Engine {
             return Error::UnknownTable(name.into());
         }
         let endings: Vec<String> = self.formats.iter().flat_map(|format| format.names().endings).map(|ending| format!(".{ending}")).collect();
+        if endings.is_empty() {
+            return Error::File(format!("`{name}` is a file, but this engine has no file formats"));
+        }
         Error::File(format!("`{name}` is a file, but there's no format for its ending. There are some for {}", endings.join(", ")))
     }
 

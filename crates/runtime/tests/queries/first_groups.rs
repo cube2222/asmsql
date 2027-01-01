@@ -98,7 +98,7 @@ fn random_groups() {
             if is_in_memory {
                 engine.add("t", table(&columns));
             } else {
-                let files = engine.open_storage("parquet", files.iter().map(|file| Arc::new(InMemory(file.clone())) as Arc<dyn Storage>).collect()).unwrap();
+                let files = engine.open_storage("parquet", &[], files.iter().map(|file| Arc::new(InMemory(file.clone())) as Arc<dyn Storage>).collect()).unwrap();
                 engine.add("t", files);
             }
             engine.add("u", other());

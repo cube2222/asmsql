@@ -1,8 +1,8 @@
 //! What a query says about its decisions, and that these are the right ones for data that leaves no doubt.
 
-use crate::{common::make_engine, lines::open_as_they_are};
+use crate::{common::{LineFormat, make_engine}, lines::open_as_they_are};
 use compiler::{Optimization, SubqueryFilters, Type};
-use runtime::{AddedFilters, Engine, GroupsFirst, LineFormat, MemoryColumn, MemoryTable, Options};
+use runtime::{AddedFilters, Engine, GroupsFirst, MemoryColumn, MemoryTable, Options};
 
 /// `few` has 100 rows with the numbers up to 100 as its keys, `more` has 1,000, and `many` has 4 million with those up to 2 million. `x` is never 7.
 fn engine(change: impl Fn(&mut Options)) -> Engine {

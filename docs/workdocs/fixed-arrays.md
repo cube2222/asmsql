@@ -1,6 +1,6 @@
 # Arrays with a fixed length
 
-For step 13 of the [action plan](../current_status.md). Kuba asked for it. Designed on 2027-01-01, and nothing is built yet. Where all numbers come from, and what others do, is in the [notes](../research/20270101-vectors.md).
+For step 13 of the [action plan](../current_status.md). Kuba asked for it. Designed and approved on 2027-01-01. Where all numbers come from, and what others do, is in the [notes](../research/20270101-vectors.md).
 
 **Goal:** the nearest rows by their embeddings, over files as they are, without an index:
 
@@ -28,7 +28,7 @@ CPU time on one core for 50,000 vectors with 768 floats, in ms. The last column 
 | Snappy | 408 | 34 | 4, and copying | 12 to 16 |
 | zstd | 519 | 123 | Decompressing | 95 to 105 |
 | OpenAI's doubles, Snappy | 990 | 323 | Decompressing | 280 to 300 |
-| Vortex | | 2,458 | | 20 to 40, in step 2 |
+| Vortex | | 2,458 | | 31, done |
 
 So files without compression gain a lot, those with Snappy on floats less, and the others hardly anything, because decompressing them takes most of the time. All four real datasets that we looked at use Snappy. For half of them, that's the good case, and for OpenAI's doubles the bad one.
 
@@ -84,8 +84,8 @@ vector                   [0.1] [0.2] [0.3]      right in the page
 
 ## Steps
 
-1. **Distances without copying,** for lists in Parquet as people have them today. And numbers of a constant list become `FLOAT` next to a `FLOAT[]`. **The bar:** the query over the plain file takes at most a third of today's time, and no query over lists gets slower.
-2. **Lists in Vortex,** with and without a fixed length, through the kernels for numbers. Today, they take about 75 times as long as over plain Parquet, and even `len(vector)` takes 3 seconds for 50,000 rows. That's a gap in the reader, and not only about vectors.
+1. **Distances without copying,** for lists in Parquet as people have them today. And numbers of a constant list become `FLOAT` next to a `FLOAT[]`. The constants are done. **The bar:** the query over the plain file takes at most a third of today's time, over the file with Snappy at most half, and no query over lists gets slower. This one comes after step 2, because Parquet has just moved to a crate of its own.
+2. **Lists in Vortex,** with and without a fixed length, through the kernels for numbers. **Done:** the product takes 31 ms instead of 2,458, and `len(vector)` 3.
 3. **The type and the operators.** Mostly the front end.
 4. **Other numbers in files:** `FLOAT16` in Parquet, which is [planned anyway](small-fixes.md), and `halfvec`. Then `TINYINT[768]` with `sdot`, if somebody has such files. 50 GB/s with a byte for each number would be five times as fast as floats.
 5. **Later, without an order:** `avg(embedding)`, pgvector's columns over PostgreSQL, and the nearest rows for each row of another table. For the last one, vectors are used again and again, so there a first pass with 8 bits pays off: 15 ns instead of 80.

@@ -18,7 +18,7 @@
 //! thrown away, and the piece starts again, now with all it needs.
 
 use super::compressed::PieceStart;
-use ::kernels::{compress::deflate::Checksum, decompress::{Checks, Decompressor, LastBytes, Start, WRONG_CHECKSUM, find_start}};
+use kernels::{compress::deflate::Checksum, decompress::{Checks, Decompressor, LastBytes, Start, WRONG_CHECKSUM, find_start}};
 use extension::{Fetched, require};
 use std::{
     collections::{BTreeMap, HashMap},

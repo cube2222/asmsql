@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** CSV and JSON as a [crate of their own](workdocs/extensions.md), and [PostgreSQL](workdocs/postgresql.md) behind PgBouncer (both step 14). What's still missing [on disk](workdocs/spilling.md): a gap with `string_agg`, temporary tables, and windows without `PARTITION BY`. Distances between vectors without copying them, as the second step of [arrays with a fixed length](workdocs/fixed-arrays.md). Measuring how much time unpacking takes, and how much could be saved by reading a table only once for several subqueries (step 13).
+**Running now:** [PostgreSQL](workdocs/postgresql.md) behind PgBouncer (step 14). What's still missing [on disk](workdocs/spilling.md): a gap with `string_agg`, temporary tables, and windows without `PARTITION BY`. Distances between vectors without copying them, as the second step of [arrays with a fixed length](workdocs/fixed-arrays.md). Designs for several threads for a single `.zst` file, and for reading a table only once for several subqueries. And measuring how much time unpacking takes (all step 13).
 
 **The whole suite** passed on 2027-01-01, with 1,500 tests, after Parquet became a crate of its own.
 
@@ -47,7 +47,7 @@ They're [described here](workdocs/stored-results.md): passing them on without st
 Where our lead comes from, and what's left, is [measured](research/20261230-where-the-time-goes.md). Done are queries that find few rows, opening many files, gzip, reading arrays in JSON only once, and grouping before joins. Running independent parts of a statement at the same time was [tried and left out](workdocs/independent-parts.md#what-the-trial-has-shown): it saved 7.8% in TPC-DS, and 2.4% with ten times as much data. Left are:
 
 - **[Spill to disk](workdocs/spilling.md)** with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS`, `IN`, window functions with `PARTITION BY`, medians, `string_agg` and `array_agg` are done. So are [results between the parts of a statement](workdocs/spilling.md#results-between-parts). With 100 MB at scale factor 5, two of 99 queries of TPC-DS fail, and 31 in DuckDB. Joins on disk also stop at far too many pairs. Next are texts of groups that other groups need, temporary tables, and windows without `PARTITION BY`. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
-- **[Working with dictionary codes instead of values](workdocs/dictionary-codes.md)** is done for Parquet: joins look up each entry only once (3 to 3.5% less CPU time for TPC-DS), and groups by code take up to 43% less in ClickBench, and 34% in TPC-H Q1. It's also done for Vortex. Conditions by code would hardly bring anything, and counting codes for a sum isn't faster.
+- **[Working with dictionary codes instead of values](research/20261231-dictionary-codes.md)** is done for Parquet: joins look up each entry only once (3 to 3.5% less CPU time for TPC-DS), and groups by code take up to 43% less in ClickBench, and 34% in TPC-H Q1. It's also done for Vortex. Conditions by code would hardly bring anything, and counting codes for a sum isn't faster.
 - **Grouping many different values on many cores:** from 16 to 32, it hardly gets faster, because [each access to memory takes three times as long](workdocs/many-cores-profile.md#counters-on-32-cores-2026-12-29). So less data has to be moved: smaller rows in partitions, whole cache lines that are written without reading them, and fewer passes.
 - **Read a table only once** for several subqueries.
 - **Subqueries over `unnest(a)` as functions of the list,** such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
@@ -62,7 +62,7 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 
 They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
 
-1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Parquet is a crate of its own, and the engine still works if the line for it in `main` is left out. CSV and JSON follow.
+1. **[The interface](architecture/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Parquet, CSV and JSON are crates of their own, and the engine doesn't know any format until `main` adds it.
 2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and queries only ask for the rows and columns that they need. Connections are kept between statements, and joins can ask for up to a million keys. The server also makes groups, also for tables of a join, and we find out while a query runs whether groups or rows come faster. It never has to calculate anything, because we do that over its groups, such as by month. For `ORDER BY ... LIMIT`, it only sends the first rows, with an index if there's one. `postgres_query('pg', 'SELECT ...')` sends a whole query. What's left is trying PgBouncer. [Measurements](research/20261230-postgresql.md)
 3. **[Vortex](architecture/vortex.md):** queries only read what can match, with kernels for numbers and texts, and `LIKE '%x%'` searches compressed texts without decoding them. On 8 cores, we're the fastest in all of TPC-H and in 39 of 41 queries of ClickBench, compared with DuckDB and DataFusion over the same files. Joins and groups look up each entry of a dictionary only once, and with that, TPC-DS takes 11% less CPU time than before. [Measurements](research/20261230-vortex.md)
 
@@ -111,13 +111,13 @@ crates/kernels/        generated code that several crates need, and what's aroun
 crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
 crates/postgres/       tables of PostgreSQL: the protocol, rows, conditions and groups
 crates/parquet/        Parquet files
+crates/lines/          CSV and JSON files
 crates/vortex/         Vortex files, which only `crates/cli/src/main.rs` names, as for Parquet
 
 crates/runtime/        everything around generated code: files, threads, memory
   src/lib.rs             `Engine`: tables, options, and running a query
   src/program.rs         runs the parts of a statement that the planner asks for
   src/schedule.rs        IO tasks, worker threads, cancelling
-  src/lines/             reading JSON and CSV files
   src/s3/                files on S3
   src/groups.rs, joins/, sort/, recursion.rs, rows.rs, totals.rs   running each kind of query
   src/reader.rs          how files of all formats are read. `formats/tiny.rs` is an example, and `from_file.rs` is between readers and queries

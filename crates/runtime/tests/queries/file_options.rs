@@ -1,7 +1,8 @@
 //! Files with options, such as `read_csv('x.txt', delim = ';')`. All results are compared with DuckDB, unless we differ on purpose.
 
 use crate::{common::*, s3_server::Server};
-use runtime::{LineOptions, Options, QueryResult, S3Options};
+use runtime::{Options, QueryResult, S3Options};
+use ::lines::LineOptions;
 
 /// The names and types of the columns, and all rows, as text.
 fn shown(result: &QueryResult) -> Vec<Vec<String>> {
@@ -25,7 +26,7 @@ fn same_as_duckdb(name: &str, files: &[(&str, &str)], queries: &[&str]) {
     for (query, (rows, columns)) in queries.iter().zip(expected) {
         // Pieces of any size have to give the same.
         for piece in [7, 1 << 20] {
-            let engine = make_engine(Options { lines: LineOptions { piece, ..Default::default() }, ..options() });
+            let engine = with_lines(Options { ..options() }, LineOptions { piece, ..Default::default() });
             let result = engine.query(query).unwrap_or_else(|error| panic!("{query}: {error}"));
             check_any_order(query, &result, &rows);
             let types = engine.query(&format!("DESCRIBE {query}")).unwrap();

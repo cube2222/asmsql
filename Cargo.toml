@@ -22,6 +22,9 @@ overflow-checks = true
 [profile.release.package.kernels]
 overflow-checks = true
 
+[profile.release.package.lines]
+overflow-checks = true
+
 [profile.release.package.parquet]
 overflow-checks = true
 

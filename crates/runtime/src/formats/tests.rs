@@ -1,5 +1,10 @@
 //! Queries over the [tiny format](super::tiny), and over one that also has pieces.
 
+/// An engine with CSV and JSON.
+pub fn with_lines(options: Options) -> Engine {
+    Engine::new(options).with_format(CsvFormat::default()).with_format(JsonFormat::default())
+}
+
 use super::tiny::Tiny;
 use crate::{Cancel, Engine, Options};
 use extension::{
@@ -7,6 +12,7 @@ use extension::{
     Statistics, Storage, Table, Taken, Thread, Type, Values, WrongOption,
 };
 use futures_util::{FutureExt, StreamExt, stream};
+use lines::{CsvFormat, JsonFormat};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -20,7 +26,7 @@ use std::{
 use tokio::time::sleep;
 
 fn engine(threads: usize) -> Engine {
-    Engine::new(Options { threads, ..Options::default() }).with_format(Tiny)
+    with_lines(Options { threads, ..Options::default() }).with_format(Tiny)
 }
 
 fn folder(name: &str) -> PathBuf {
@@ -164,7 +170,7 @@ fn which_format_a_file_gets() {
         format!("SELECT * FROM '{}'", folder.join(name).display())
     };
     let tiny = [b"a\n", &5_i64.to_le_bytes()[..]].concat();
-    let new = || Engine::new(Options::default()).with_format(parquet::ParquetFormat::default());
+    let new = || with_lines(Options::default()).with_format(parquet::ParquetFormat::default());
     let five = [[Some("5".to_string())]];
     let (csv, by_ending) = (write("x.csv", b"b\n7\n"), write("x.greedy", &tiny));
     write("x.other", &tiny);
@@ -175,7 +181,7 @@ fn which_format_a_file_gets() {
     // Pipes and files from the web can come without an ending.
     assert_eq!((engine.recognize(b"PAR1"), new().recognize(b"PAR1"), new().recognize(b"a,b\n")), (Some("greedy"), Some("parquet"), Some("csv")));
     // Nobody should get an answer from a file whose format isn't there.
-    assert_eq!(Engine::new(Options::default()).recognize(b"PAR1\x15\x04\x15\x00"), None);
+    assert_eq!(with_lines(Options::default()).recognize(b"PAR1\x15\x04\x15\x00"), None);
     // The last one with a name counts, also if it's one of ours.
     let names = Box::leak(Box::new(Names { name: "csv", endings: &["csv"], functions: &["read_csv"], ..NAMES }));
     assert_eq!(rows_of(&new().with_format(Greedy(names)), &write("y.csv", &tiny)), five);
@@ -338,7 +344,7 @@ fn statistics_that_have_to_be_read() {
     ];
     for (sql, expected, prepared, read) in cases {
         let format = WithPieces::default();
-        let engine = Engine::new(Options { threads: 2, ..Options::default() }).with_format(format.again());
+        let engine = with_lines(Options { threads: 2, ..Options::default() }).with_format(format.again());
         assert_eq!(rows_of(&engine, &sql.replace("FROM t", &format!("FROM {table} AS t"))), [[Some(expected.to_string())]], "{sql}");
         assert_eq!(*format.prepared.lock().unwrap(), prepared.iter().copied().collect(), "{sql}");
         assert_eq!(format.read.lock().unwrap().last().map_or(&[][..], |read| read), read, "{sql}");
@@ -354,7 +360,7 @@ fn memory_of_what_was_prepared() {
     fs::write(&path, [b"a b\n", &[1_i64, 2].map(i64::to_le_bytes).concat()[..]].concat()).unwrap();
     let query = format!("SELECT b FROM '{path}' WHERE a > 0");
     let run = |needs: usize| {
-        let engine = Engine::new(Options { query_memory: 64 << 20, ..Options::default() }).with_format(WithPieces { needs, ..WithPieces::default() });
+        let engine = with_lines(Options { query_memory: 64 << 20, ..Options::default() }).with_format(WithPieces { needs, ..WithPieces::default() });
         let mut count = 0;
         engine.run_all(&format!("{query}; {query}; {query}"), &Cancel::new(), |result| count += result.rows.len()).map(|()| count).map_err(|error| error.to_string())
     };
@@ -368,7 +374,7 @@ fn memory_of_what_was_prepared() {
     }
     let several = |needs: usize| {
         let format = WithPieces { needs, ..WithPieces::default() };
-        let engine = Engine::new(Options { query_memory: 64 << 20, ..Options::default() }).with_format(format.again());
+        let engine = with_lines(Options { query_memory: 64 << 20, ..Options::default() }).with_format(format.again());
         let rows = rows_of(&engine, &format!("SELECT b FROM '{}/y*.tiny' WHERE a > 0 LIMIT 190", folder.display()));
         (rows.len(), format.tables.load(Relaxed))
     };
@@ -460,7 +466,7 @@ fn more_rows_than_a_table_says() {
     for (sql, expected) in [("SELECT sum(a) FROM t", "10"), ("SELECT count(b) FROM t WHERE a > 0", "4"), ("SELECT max(x.a + y.b) FROM t AS x JOIN t AS y ON x.a = y.a", "44")] {
         let sql = sql.replace("FROM t", &format!("FROM '{path}'")).replace("JOIN t", &format!("JOIN '{path}'"));
         for difference in [1, 0, -1, -5] {
-            for engine in [Engine::new(Options::default()).with_format(Wrong(Tiny, difference)), Engine::new(Options::default()).with_format(Wrong(WithPieces::default(), difference))] {
+            for engine in [with_lines(Options::default()).with_format(Wrong(Tiny, difference)), with_lines(Options::default()).with_format(Wrong(WithPieces::default(), difference))] {
                 let result = engine.query(&sql).map(|result| result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<String>>()).collect::<Vec<_>>());
                 // If it says that there are none, nobody reads it.
                 match result {
@@ -563,7 +569,7 @@ impl ReadBatch for OneColumn<'_> {
 /// The rows of a query over such a table, or its error. Also checks that there are never too many parts at the same time, and that none is left afterwards.
 fn from_server(sql: &str, threads: usize, table: FromServer, cancel: &Cancel) -> std::result::Result<Vec<Vec<Option<String>>>, String> {
     let held = table.held.clone();
-    let mut engine = Engine::new(Options { threads, ..Options::default() });
+    let mut engine = with_lines(Options { threads, ..Options::default() });
     engine.add_from("t", Arc::new(table));
     let result = engine.query_with(sql, cancel).map(|result| result.rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect()).collect());
     let [left, most] = [0, 1].map(|number| held[number].load(Relaxed));
@@ -622,7 +628,7 @@ impl Table for Curious {
 fn as_many_keys_as_a_table_wants() {
     const USUAL: usize = extension::FEW_KEYS;
     for (most, keys, expected) in [(USUAL, USUAL, Some(USUAL)), (USUAL, USUAL + 1, None), (50_000, USUAL + 1, Some(USUAL + 1)), (50_000, 50_000, Some(50_000)), (50_000, 50_001, None), (5, 10, None)] {
-        let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+        let mut engine = with_lines(Options { threads: 2, ..Options::default() });
         let got = Arc::<Mutex<Vec<Option<usize>>>>::default();
         engine.add_from("t", Arc::new(Curious { of: Arc::new(FromServer { parts: 50, ..FromServer::default() }), most, got: got.clone() }));
         let sql = format!("SELECT count(*), count(DISTINCT t.a) FROM t JOIN (SELECT 2 * i AS k FROM generate_series(1, {keys}) AS s(i)) AS u ON t.a = u.k");

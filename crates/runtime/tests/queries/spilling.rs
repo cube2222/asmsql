@@ -239,6 +239,9 @@ fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usi
         (24, "SELECT count(*), sum(m)::BIGINT FROM (SELECT k, median(v) AS m FROM t GROUP BY k)".into()),
         (60, "SELECT count(*), max(l) FROM (SELECT lag(t) OVER (PARTITION BY k ORDER BY v) AS l FROM t)".into()),
         (80, format!("SELECT b.k, count(*) AS n, max(a.t) AS m {joined} GROUP BY b.k ORDER BY n, b.k DESC LIMIT 1 OFFSET 400000")),
+        // What's left of each group goes to another grouping while the sorted rows are still there.
+        (50, "SELECT count(*), sum(length(s)) FROM (SELECT k, string_agg(t, ',') AS s FROM t GROUP BY k)".into()),
+        (50, "SELECT count(*), sum(length(s)), sum(n) FROM (SELECT k, string_agg(t, ',') AS s, count(*) AS n FROM t GROUP BY k)".into()),
     ] {
         let expected = sorted(&engine_with(2000, SpillOptions::default(), &table).query(&sql).unwrap());
         let (mut on_disk, mut failed) = (vec![], vec![]);
@@ -264,30 +267,6 @@ fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usi
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// Texts of many groups still need too much memory now and then, and not only with little of it. Then that has to be the error, and otherwise, all of them have to be right. How
-/// often that happens is in the workdoc about spilling.
-#[test]
-fn texts_of_many_groups() {
-    let table = table();
-    for sql in ["SELECT count(*), sum(length(s)) FROM (SELECT k, string_agg(t, ',') AS s FROM t GROUP BY k)", "SELECT count(*), sum(length(s)), sum(n) FROM (SELECT k, string_agg(t, ',') AS s, count(*) AS n FROM t GROUP BY k)"] {
-        let expected = sorted(&engine_with(2000, SpillOptions::default(), &table).query(sql).unwrap());
-        let (mut works, mut fails) = (vec![], vec![]);
-        for megabytes in [40, 50, 60, 70, 80, 100, 130, 170, 200, 250] {
-            let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
-            match query_in_time(&engine_with(megabytes, spill, &table), sql, 60) {
-                Err(Error::QueryMemory(_)) => fails.push(megabytes),
-                Err(error) => panic!("{sql} with {megabytes} MB: {error}"),
-                Ok(result) => {
-                    assert_eq!(sorted(&result), expected, "{sql} with {megabytes} MB");
-                    works.push(megabytes);
-                }
-            }
-        }
-        println!("{sql}: works with {works:?} MB, and fails with {fails:?}");
-        assert!(works.len() > 1, "{sql}: works with {works:?} MB, and fails with {fails:?}");
-    }
 }
 
 #[test]
@@ -339,11 +318,7 @@ fn texts_of_joined_rows_that_do_not_fit() {
     let expected = engine_with(2000, SpillOptions::default(), &table).query(sql).unwrap();
     assert!(matches!(engine_with(130, SpillOptions::default(), &table).query(sql), Err(Error::QueryMemory(_))));
     let fake = Arc::new(Fake::default());
-    let result = match query_in_time(&engine_with(130, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60) {
-        // That happens now and then, as for other [texts of many groups](texts_of_many_groups).
-        Err(Error::QueryMemory(_)) => return,
-        result => result.unwrap(),
-    };
+    let result = query_in_time(&engine_with(130, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap();
     assert_eq!(sorted(&result), sorted(&expected));
     let notes = note_of(&result);
     assert!(notes.contains("sorts the rows for the texts of each group") && notes.contains("rows that are sorted for groups went to disk"), "{notes}");
@@ -355,10 +330,12 @@ fn texts_of_joined_rows_that_do_not_fit() {
 fn texts_of_groups_in_groups() {
     let table = table();
     let all = ROWS as i64;
+    // Of all keys with the same last three digits, the one whose text comes last.
+    let last: i64 = (0..1000).map(|end| (end..KEYS).step_by(1000).map(|key| key.to_string()).max().unwrap().parse::<i64>().unwrap()).sum();
     for (megabytes, sql, expected) in [
-        // The key of all of them, and one that gets better all the time.
-        (60, "SELECT count(*), sum(n), sum(length(t)) FROM (SELECT t, count(DISTINCT v) AS n FROM t GROUP BY t)", vec![KEYS as i64, all, (0..KEYS).map(|key| format!("the text of key number {key}").len() as i64).sum()]),
-        (60, "SELECT count(*), max(length(s)), sum(n) FROM (SELECT k % 1000 AS k, max(t) AS s, count(*) AS n FROM (SELECT k, v, max(t) AS t FROM t GROUP BY k, v) GROUP BY 1)", vec![1000, 28, all]),
+        // The key of all of them, and one that gets better all the time. Lengths would still be right if the bytes of a text were gone.
+        (60, "SELECT count(*), sum(n), sum((t = 'the text of key number ' || k)::INTEGER) FROM (SELECT t, min(k) AS k, count(DISTINCT v) AS n FROM t GROUP BY t)", vec![KEYS as i64, all, KEYS as i64]),
+        (60, "SELECT count(*), sum(split_part(s, 'the text of key number ', 2)::BIGINT), sum(n) FROM (SELECT k % 1000 AS k, max(t) AS s, count(*) AS n FROM (SELECT k, v, max(t) AS t FROM t GROUP BY k, v) GROUP BY 1)", vec![1000, last, all]),
         (60, "SELECT (max(t) = 'the text of key number 99999')::INTEGER, (min(t) = 'the text of key number 0')::INTEGER, count(*) FROM (SELECT k, v, max(t) AS t FROM t GROUP BY k, v)", vec![1, 1, all]),
         (130, "SELECT max(length(s)), (max(s) > 'the text of key number 99999')::INTEGER, count(*) FROM (SELECT k, string_agg(t, ',') AS s FROM t GROUP BY k)", vec![89, 1, KEYS as i64]),
     ] {

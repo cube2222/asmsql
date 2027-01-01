@@ -33,7 +33,7 @@ impl<'a> EarlyGroups<'a> {
             memory,
             tables: &[],
             sorted: vec![],
-            groupings: vec![Shared::new(&stage.grouping, options, memory, None, left)],
+            groupings: vec![Shared::new(&stage.grouping, options, memory, None, 100, left)],
             enough: None,
             first: None,
             stop,

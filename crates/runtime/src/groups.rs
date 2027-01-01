@@ -95,6 +95,9 @@ impl Default for GroupOptions {
     }
 }
 
+/// How many percent of the limit may be in use before groups go to disk that are made from sorted rows. Each thread only notices that once its table is full, and until then, it also has parts of these rows.
+const MOST_AFTER_SORTING: usize = 50;
+
 /// How many bits of the hash choose the partition in the first phase.
 const PARTITION_BITS: usize = 8;
 /// The usual value of [`GroupOptions::few_shared`]. Even fewer would be better if all groups are about equally large, but worse if a few of
@@ -185,7 +188,9 @@ impl<'a> Groups<'a> {
         (spill, sorted_on_disk): (Option<&'a Spill<'a>>, &'a [Option<SortOnDisk<'a>>]),
         left: &'a LeftTexts<'a>,
     ) -> Self {
-        let shared = |grouping: &'a Grouping| Shared { most_groups: if grouping.running.is_some() { numbered } else { 0 }, ..Shared::new(grouping, options, memory, spill, left) };
+        // What's sorted for its groups is there at the same time.
+        let most = |number: usize| if query.sorted.iter().any(|sorted| sorted.to == number) { MOST_AFTER_SORTING } else { 100 };
+        let shared = |(number, grouping): (usize, &'a Grouping)| Shared { most_groups: if grouping.running.is_some() { numbered } else { 0 }, ..Shared::new(grouping, options, memory, spill, most(number), left) };
         let sorted = |(plan, on_disk): (&'a compiler::SortedGroups, &'a Option<SortOnDisk<'a>>)| SortedGroups {
             plan,
             results: match &plan.rows {
@@ -202,7 +207,7 @@ impl<'a> Groups<'a> {
             options,
             memory,
             tables,
-            groupings: query.groupings.iter().map(shared).collect(),
+            groupings: query.groupings.iter().enumerate().map(shared).collect(),
             enough: query.enough,
             first: query.first.as_ref().map(|first| SharedFirst::new(first, options.groups.look_at_slots, stop)),
             stop,
@@ -264,7 +269,8 @@ enum NextKernel<'a> {
 }
 
 impl<'a> Shared<'a> {
-    fn new(grouping: &'a Grouping, options: &'a Options, memory: &'a QueryMemory, spill: Option<&'a Spill<'a>>, left: &'a LeftTexts<'a>) -> Self {
+    /// See [`OnDisk::new`] for `most`.
+    fn new(grouping: &'a Grouping, options: &'a Options, memory: &'a QueryMemory, spill: Option<&'a Spill<'a>>, most: usize, left: &'a LeftTexts<'a>) -> Self {
         let next = |next: &'a Next| match next {
             Next::Rows(ways) => NextKernel::Rows(ways.each(GroupKernel::new)),
             Next::Table(rows, table) => {
@@ -275,7 +281,7 @@ impl<'a> Shared<'a> {
         };
         // Pieces of texts are only put together at the end. Until then, groups have addresses of all of them. And all of a running total have to be there at once anyway.
         let can_spill = grouping.merge.layout.keys > 0 && grouping.texts.is_empty() && grouping.running.is_none();
-        let on_disk = spill.filter(|_| can_spill).map(|spill| OnDisk::new(spill, &grouping.merge.layout, options, memory));
+        let on_disk = spill.filter(|_| can_spill).map(|spill| OnDisk::new(spill, &grouping.merge.layout, most, options, memory));
         Shared {
             grouping,
             options,
@@ -842,9 +848,14 @@ impl<'a> Collector<'a> {
             let Some(partition) = take_full(&mut state) else { break rows };
             self.merge_if_needed()?;
             self.write_if_needed(Some(partition))?;
-            let partitions = self.partitions.as_mut().expect("rows were just added to them");
-            if partitions.is_full(partition) {
-                partitions.make_room(partition, self.shared.layout().size, self.shared.memory)?;
+            let (shared, partitions) = (self.shared, self.partitions.as_mut().expect("rows were just added to them"));
+            if partitions.is_full(partition) && let Err(error) = partitions.make_room(partition, shared.layout().size, shared.memory) {
+                if shared.on_disk.is_none() {
+                    return Err(error);
+                }
+                // Others have taken what was left. But whatever this thread has can go to disk.
+                self.write_all()?;
+                self.partitions.as_mut().expect("they're still there").make_room(partition, shared.layout().size, shared.memory)?;
             }
         };
         self.added += rows;
@@ -1567,8 +1578,8 @@ impl<'s, 'a> Calculate<'a> for AddingLeft<'s, 'a> {
     const ROWS: &str = "rows that are sorted for groups";
 
     fn needs(&self, rows: usize, all: usize) -> usize {
-        // A copy of the rows while they are sorted, and one of the texts if they're put together.
-        all + if let LeftOfGroup::Text { .. } = self.sorted.plan.left { all } else { rows }
+        // A copy of the rows while they are sorted. If their texts are put together, there's also one of these, and a row for each group.
+        all + rows + if let LeftOfGroup::Text { .. } = self.sorted.plan.left { all } else { 0 }
     }
 
     fn thread(&self) -> Result<Self::Thread> {

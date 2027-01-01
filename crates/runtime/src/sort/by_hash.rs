@@ -19,6 +19,10 @@ use std::sync::Mutex;
 /// How often the same rows are written, before a part that's still too large just has to fit.
 const MOST_ROUNDS: u32 = 3;
 
+/// What becomes of the parts goes on to groups, a stored result or a file, which take up to three quarters of the memory before they write something. So no more than this part of the limit is certain to be
+/// left for the parts themselves, however much there is at the start.
+const SHARE: usize = 4;
+
 /// What's done with the rows of each part.
 pub trait Calculate<'a>: Sync {
     /// What a thread needs for passing on what was calculated. There's never more than one for each of them, because what it collects can stay in memory until it's enough.
@@ -122,9 +126,9 @@ impl<'a, C: Calculate<'a>> Parts<'_, 'a, C> {
             if of_rows == 0 {
                 continue;
             }
-            let (needed, left) = (self.calculate.needs(of_rows, bytes), rows.memory.left() / 4 * 3);
-            let is_too_large = needed > left.min(rows.options.sort.largest_range) && !part.blocks.is_empty() && round <= MOST_ROUNDS;
-            if !is_too_large && needed * rows.options.threads <= left {
+            let (needed, most) = (self.calculate.needs(of_rows, bytes), self.most());
+            let is_too_large = needed > most.min(rows.options.sort.largest_range) && !part.blocks.is_empty() && round <= MOST_ROUNDS;
+            if !is_too_large && needed * rows.options.threads <= most {
                 small.push(part);
                 continue;
             }
@@ -132,6 +136,12 @@ impl<'a, C: Calculate<'a>> Parts<'_, 'a, C> {
             if is_too_large { self.split_again(part, round)? } else { self.together(part)? }
         }
         self.each(small)
+    }
+
+    /// How much memory all threads together may take for parts.
+    fn most(&self) -> usize {
+        let memory = self.on_disk.rows.memory;
+        (memory.left() / 4 * 3).min(memory.limit() / SHARE)
     }
 
     fn thread(&self) -> Result<C::Thread> {
@@ -176,7 +186,7 @@ impl<'a, C: Calculate<'a>> Parts<'_, 'a, C> {
         let rows = &self.on_disk.rows;
         let (of_rows, bytes) = part.bytes();
         // They should be small enough even if they aren't equally large.
-        let count = (self.calculate.needs(of_rows, bytes) * 4).div_ceil(rows.memory.left().min(rows.options.sort.largest_range).max(1)).clamp(4, MOST_PARTS);
+        let count = (self.calculate.needs(of_rows, bytes) * 2).div_ceil(self.most().min(rows.options.sort.largest_range).max(1)).clamp(4, MOST_PARTS);
         let split = rows.split(count, 0, usize::MAX);
         let all = split_all(rows, &split, part.pieces(), self.cancel, |rows, parts| move_to_parts(numbers_of(rows), self.group, round, &split, parts))?;
         let largest = all.iter().map(|part| part.bytes().0).max().unwrap_or(0);

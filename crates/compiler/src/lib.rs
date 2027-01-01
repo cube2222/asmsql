@@ -66,7 +66,7 @@ pub use plan::{
 };
 pub use print::{NumberForm, grouped, parts_of_interval, printed, unsigned, write_interval, write_value};
 pub use zones::{Stretches, ZoneFunction, ZoneKind, memory_of, offsets_of, printed_offset};
-pub use optimizer::{ComparingPairs, FrontEnd, GroupingTables, GroupsOfTable, KeyCount, LargePlan, Linking, MakesGroups, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
+pub use optimizer::{ComparingPairs, FrontEnd, GroupingTables, MadeTable, KeyCount, LargePlan, Linking, CanHelp, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
 pub use snappy::{

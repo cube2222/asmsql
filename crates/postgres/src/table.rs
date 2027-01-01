@@ -2,21 +2,24 @@
 
 use crate::{
     Error,
-    catalog::{Relation, RelationKind},
+    catalog::{Relation, RelationKind, RemoteColumn},
     conditions::{Filter, MOST_KEYS, only},
-    groups::Grouped,
+    groups::{Grouped, can_be_sorted, compared},
     read::PartReader,
     rows::SIZE,
-    scan::{MOST_BY_INDEX, Part as Rows, Plan, Scan, Snapshot},
+    scan::{CONNECTIONS, MOST_BY_INDEX, Part as Rows, Plan, Scan, Snapshot},
     types::{Reading as ReadingColumn, readable, schema},
 };
-use extension::{Comparison, Counted, Estimate, FEW_KEYS, Fetch, Grouping, Hints, Memory, NeededFiles, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Taken, Thread, Zone};
+use extension::{Comparison, Counted, Estimate, FEW_KEYS, Fetch, FirstRows, Grouping, Hints, Memory, NeededFiles, NullCondition, OrderedBy, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Taken, Thread, Zone};
 use futures_util::{StreamExt, stream};
-use std::{collections::BTreeSet, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::BTreeSet, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use tokio::sync::Notify;
 
 /// About how many rows a page has, if nobody has counted them. That's the case until the first `ANALYZE`.
 const USUAL_ROWS: f64 = 80.0;
+
+/// If more than this part of the rows are needed of each range, they can all come.
+const MOST_FIRST: f64 = 0.01;
 
 /// With fewer pages, one thread is done before others could start.
 const FEW_PAGES: u64 = 64;
@@ -260,6 +263,14 @@ impl RemoteTable {
         plan
     }
 
+    /// The columns that are needed.
+    fn reading(&self, with: &ReadWith) -> Vec<(usize, ReadingColumn)> {
+        with.wanted.columns.iter().map(|wanted| {
+            let (number, reading) = self.columns[wanted.number].clone();
+            (number, if wanted.ty.is_large() { reading.into_large() } else { reading })
+        }).collect()
+    }
+
     /// Starts to read what the server is asked for.
     fn start<'s>(self: Arc<Self>, plan: Plan, with: ReadWith<'s>) -> Reading<'s> {
         let hints = &with.wanted.hints;
@@ -309,10 +320,7 @@ impl Table for RemoteTable {
     }
 
     fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
-        let columns: Vec<_> = with.wanted.columns.iter().map(|wanted| {
-            let (number, reading) = self.columns[wanted.number].clone();
-            (number, if wanted.ty.is_large() { reading.into_large() } else { reading })
-        }).collect();
+        let columns = self.reading(&with);
         let hints = &with.wanted.hints;
         let plan = if with.is_sample {
             let Some(plan) = Plan::sample(&self.relation, &columns, SAMPLED_PAGES) else {
@@ -338,6 +346,19 @@ impl Table for RemoteTable {
 
     fn is_exact(&self, conditions: &Hints) -> bool {
         self.filter(conditions).is_exact()
+    }
+
+    fn first_rows(self: Arc<Self>, wanted: &FirstRows) -> Option<Arc<dyn Table>> {
+        debug_assert!(self.is_exact(&wanted.conditions), "{:?}", wanted.conditions);
+        let has_order = |by: &OrderedBy| self.columns.get(by.column).is_some_and(|(_, reading)| can_be_sorted(reading) && (self.snapshot.is_utf8() || !reading.ty.is_text()));
+        // Each range returns so many.
+        let are_few = self.relation.pages.is_none() || self.relation.estimated_rows.is_none_or(|all| wanted.rows as f64 <= all * MOST_FIRST);
+        if !are_few || !wanted.order.iter().all(has_order) {
+            return None;
+        }
+        let mut schema = self.schema.clone();
+        schema.facts.estimated_rows = Estimate(wanted.rows.min(schema.facts.estimated_rows.0));
+        Some(Arc::new(FirstRowsTable { of: self, wanted: wanted.clone(), schema, has_index: OnceLock::new() }))
     }
 
     fn grouped(self: Arc<Self>, wanted: &Grouping) -> Option<Arc<dyn Table>> {
@@ -422,6 +443,95 @@ impl Table for GroupedTable {
 
     fn is_for_one_thread(&self, needed: &[bool]) -> bool {
         self.of.is_for_one_thread(needed)
+    }
+}
+
+/// The first rows of a table in some order, or of each range of its pages.
+struct FirstRowsTable {
+    of: Arc<RemoteTable>,
+    wanted: FirstRows,
+    schema: Schema,
+    /// Whether the server finds them with an index, once it was asked.
+    has_index: OnceLock<bool>,
+}
+
+impl FirstRowsTable {
+    /// Without any index, so for each range.
+    fn plan(&self, columns: &[(usize, ReadingColumn)]) -> Plan {
+        let mut plan = Plan::new(&self.of.relation, columns, self.of.filter(&self.wanted.conditions), None);
+        plan.only_first(self.order(false), self.wanted.rows);
+        plan
+    }
+
+    /// The same with an index. Going backwards, it has nulls first, and we usually want them last. So these get a query of their own.
+    fn plan_with_index(&self, columns: &[(usize, ReadingColumn)]) -> Plan {
+        let mut plan = self.plan(columns);
+        let OrderedBy { column, descending, nulls_first } = self.wanted.order[0];
+        if self.of.relation.columns[self.of.columns[column].0].is_never_null || descending == nulls_first {
+            plan.use_index();
+            return plan;
+        }
+        let with = |is_null: bool| {
+            let mut conditions = self.wanted.conditions.clone();
+            conditions.null_conditions.push(NullCondition { column, is_null });
+            self.of.filter(&conditions)
+        };
+        plan.only_first(self.order(true), self.wanted.rows);
+        plan.one_after_the_other([with(nulls_first), with(!nulls_first)]);
+        plan
+    }
+
+    fn order(&self, first_is_not_null: bool) -> String {
+        let keys = self.wanted.order.iter().enumerate().map(|(number, OrderedBy { column, descending, nulls_first })| {
+            let (place, reading) = &self.of.columns[*column];
+            let RemoteColumn { name, is_never_null, .. } = &self.of.relation.columns[*place];
+            // If nothing else is said, the server has nulls first if it's descending.
+            let nulls = match (is_never_null | (number == 0 && first_is_not_null), nulls_first) {
+                (false, first) if first != descending => if *first { " NULLS FIRST" } else { " NULLS LAST" },
+                _ => "",
+            };
+            format!("{}{}{nulls}", compared(name, reading), if *descending { " DESC" } else { "" })
+        });
+        format!("ORDER BY {}", keys.collect::<Vec<_>>().join(", "))
+    }
+
+    /// Whether there's an index that could have this order. The server still has to say whether it would use it.
+    fn could_have_index(&self) -> bool {
+        let first = self.of.columns[self.wanted.order[0].column].0;
+        let Relation { kind, indexes, .. } = &self.of.relation;
+        *kind == RelationKind::Partitioned || self.of.has_index_for(&self.wanted.conditions) || indexes.iter().any(|index| index.method == "btree" && index.columns.first() == Some(&Some(first)))
+    }
+}
+
+impl Table for FirstRowsTable {
+    fn schema(&self) -> Schema {
+        self.schema.clone()
+    }
+
+    fn prepare<'s>(self: Arc<Self>, _: &'s Hints, _: &'s dyn Memory) -> Preparing<'s> {
+        Box::pin(async move {
+            let plan = self.plan_with_index(&self.of.columns);
+            let Some(pages) = self.of.relation.pages.filter(|_| self.plan(&self.of.columns).has_ranges() && self.could_have_index() && self.has_index.get().is_none()) else { return Ok(()) };
+            let Some(expected) = self.of.snapshot.explain(&[&plan]).await.map_err(|error| self.of.error(error))?.first().copied() else { return Ok(()) };
+            // Several connections share the other way.
+            self.has_index.get_or_init(|| expected.uses_index && expected.cost <= pages.all as f64 / CONNECTIONS as f64);
+            Ok(())
+        })
+    }
+
+    fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        let columns = self.of.reading(&with);
+        let plan = if self.has_index.get() == Some(&true) { self.plan_with_index(&columns) } else { self.plan(&columns) };
+        with.progress.note(&|| format!("PostgreSQL is asked for `{}`{}", plan.description(), if plan.has_ranges() { ", some pages at a time" } else { "" }));
+        self.of.clone().start(plan, with)
+    }
+
+    fn has_large_decimals(&self) -> bool {
+        true
+    }
+
+    fn is_for_one_thread(&self, _: &[bool]) -> bool {
+        true
     }
 }
 

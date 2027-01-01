@@ -27,11 +27,11 @@ mod formats;
 mod from_file;
 mod group_table;
 mod groups;
-mod groups_there;
 #[cfg(test)]
 #[path = "../tests/broken/guard.rs"]
 #[allow(dead_code)]
 mod guard;
+mod helping;
 mod growing;
 mod joins;
 mod kernels;

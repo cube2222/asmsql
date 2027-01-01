@@ -1,6 +1,6 @@
 //! What the engine asks a table.
 
-use crate::{BoxFuture, Grouping, Hints, Memory, NeededFiles, Piece, ReadWith, Reading, Result, Schema, Statistics, Storage, Type};
+use crate::{BoxFuture, FirstRows, Grouping, Hints, Memory, NeededFiles, Piece, ReadWith, Reading, Result, Schema, Statistics, Storage, Type};
 use std::{any::Any, collections::BTreeSet, future::ready, pin::Pin, sync::Arc};
 
 /// How many keys of a join a table wants to know, unless it says [something else](Table::most_keys).
@@ -76,6 +76,12 @@ pub trait Table: Any + Send + Sync {
     /// The same group can come any number of times, and the engine puts them together. The columns are the keys, with the types that they have here, and then one for each partial result: counts are a
     /// [`Type::Int64`] and never null, a sum is a decimal with up to 38 digits for that type and for decimals, and a [`Type::Int64`] for smaller ones, and everything else has the type of its column.
     fn grouped(self: Arc<Self>, _wanted: &Grouping) -> Option<Arc<dyn Table>> {
+        None
+    }
+
+    /// The same table with only the first rows in some order, if it can find them faster than by returning all of them, such as with an index. It can also have others, in any order, because the engine still
+    /// sorts them.
+    fn first_rows(self: Arc<Self>, _wanted: &FirstRows) -> Option<Arc<dyn Table>> {
         None
     }
 

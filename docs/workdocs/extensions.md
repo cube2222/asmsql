@@ -113,6 +113,8 @@ struct ReadWith<'s> {
 | **`Table::sample`** and `is_for_one_thread` | Only for tables without pieces: rows from many places, for estimates, and whether it's so small that one thread is enough |
 | **`Table::most_keys`** | With how many keys of a join it gets a list of them. For files, 10,000 are enough to skip row groups. A server can want far more, because it can look them up |
 | **`Table::grouped`** | A table of groups of its rows, which are made where the rows are. The same group can come several times, and the engine groups them once more. It's the only one where the engine can't check anything again, so the table has to say no unless it does exactly the same. An answer is needed right away |
+| **`Table::first_rows`** | The same table with only the first rows in some order, for `ORDER BY ... LIMIT`. More rows don't matter, because the engine still sorts them |
+| **`Table::different`, `is_exact`** | What the two before need: about how many different values a column has, and whether the table checks some conditions exactly as the engine does |
 | **`Table::other_types`** | Which columns have another type in a file, or aren't there. The engine casts them |
 | **`Thread`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
 

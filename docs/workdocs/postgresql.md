@@ -308,14 +308,27 @@ SELECT c.country, sum(o.price * c.rate) FROM pg.orders AS o JOIN pg.customers AS
 - **Left out:** the right side of `EXISTS` and `IN`, where only one match counts, and as-of joins. And joins without any condition.
 - **`group_first` still comes before that.** It groups tables whose rows would come several times, and what it makes of a single table can run on the server.
 
+### The first rows in some order
+
+`SELECT * FROM orders ORDER BY placed DESC LIMIT 100` only needs 100 rows of the server. A rule of its own, `sort_there`, asks the table for one that only has the first rows, and everything else about the query stays as it is, also our own sort and limit. So the rows can come in any order, and a few more of them don't matter. But if we had to leave out some of them, others would be missing. So the server has to check all conditions exactly.
+
+| | What the server is asked for |
+|---|---|
+| **With an index** for that order, or for a condition | A single query with `ORDER BY placed DESC LIMIT 100`. An `EXPLAIN` says whether it would use the index, and its cost has to be lower than that of reading all pages on four connections |
+| **Without one** | The first 100 of each range of pages. Four connections share that, and it's still far less to send. First only their places, with `ctid = ANY (ARRAY(SELECT ctid ... ORDER BY ... LIMIT 100))`. Otherwise, the server puts all columns together for each row before it sorts them, and takes nearly twice as long |
+| **If the column can be null** and nulls are needed at the other end than the index has them, which is the usual case for `DESC` | First only rows where it isn't null. Those with a null only follow if there weren't enough |
+
+- **Only if the order is the same there:** numbers, dates, timestamps, booleans, and texts by their bytes, with `COLLATE "C"`. An index in the order of another language can't be used for that, as with conditions. Enums, `char(n)`, UUIDs and expressions aren't passed on.
+- **Up to 1% of the rows.** With more, all of them come as before, because each range would return as many.
+- **Not yet:** for groups, such as the first 10 days, and for the left side of a `LEFT JOIN`.
+
 ## What runs there later
 
 In this order, each only if everything about it means the same:
 
-1. **`ORDER BY` with a `LIMIT`:** with an index, that's 10 rows instead of all. `NULLS LAST` is only written if the column can have nulls, because PostgreSQL doesn't use the index otherwise.
-2. **Joins between two of its tables,** if few rows come out. DuckDB does it, and for 200 parts and an index it saves the server 97% of the time. For such a small table, [keys from the join](#keys-from-a-join) should get close to that.
-3. **Conditions for `jsonb`,** which can have an index.
-4. **Text in place of binary numbers** over slow networks, because `COPY` as text has a third fewer bytes.
+1. **Joins between two of its tables,** if few rows come out. DuckDB does it, and for 200 parts and an index it saves the server 97% of the time. For such a small table, [keys from the join](#keys-from-a-join) should get close to that.
+2. **Conditions for `jsonb`,** which can have an index.
+3. **Text in place of binary numbers** over slow networks, because `COPY` as text has a third fewer bytes.
 
 ## Does it fit into the interface?
 

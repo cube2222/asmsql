@@ -184,7 +184,7 @@ fn possible_for(rows: f64, groups: f64) -> f64 {
 }
 
 /// A column as it has to be compared. Texts go by their bytes, whatever the server thinks about their order, or about which ones are the same.
-fn compared(name: &str, reading: &Reading) -> String {
+pub(crate) fn compared(name: &str, reading: &Reading) -> String {
     let sql = quoted(name) + reading.cast;
     // Only these have a collation. Enums and `name` don't, or always the right one.
     let is_text = matches!(reading.from.0, 25 | 1043);
@@ -226,6 +226,16 @@ fn moment(text: &str) -> Option<i64> {
 /// Whether two values are the same for the server if they are for us, and the other way around.
 fn can_be_key(reading: &Reading) -> bool {
     !reading.ty.is_float() && !matches!(reading.sent, Sent::Other(Conversion::List(_))) && !is_open(reading)
+}
+
+/// Whether the server has the same order as we do. Enums have one of their own, and for a `char(n)`, spaces at the end don't count.
+pub(crate) fn can_be_sorted(reading: &Reading) -> bool {
+    match &reading.sent {
+        _ if !reading.cast.is_empty() || is_open(reading) => false,
+        Sent::Value(Kind::Bytes) => matches!(reading.from.0, 25 | 1043),
+        Sent::Value(Kind::Uuid) | Sent::Other(_) => false,
+        Sent::Value(_) => true,
+    }
 }
 
 /// A `numeric` that doesn't say how many digits it has.

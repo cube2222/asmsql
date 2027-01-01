@@ -262,6 +262,11 @@ impl Connection {
         self.wire.flush().await;
     }
 
+    /// Waits until something comes that [`next`](Self::next) would return, or at least a part of it.
+    pub(crate) async fn arrival(&mut self) -> Result<()> {
+        self.wire.arrival().await
+    }
+
     /// Whether everything that was sent is answered.
     pub fn is_idle(&self) -> bool {
         self.expected.iter().all(|expected| matches!(expected, Expected::Closed | Expected::Unnoticed)) && self.early.as_ref().is_none_or(|early| early.held_expected.is_empty())

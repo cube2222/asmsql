@@ -151,9 +151,13 @@ impl Server {
         while let Some((_, mut connection)) = { self.spare.lock().unwrap().pop() } {
             connection.send(first)?;
             let time = self.known.lock().unwrap().as_ref().map_or(Duration::ZERO, |known| known.time);
-            // The end of its last transaction comes first, and takes the server no time. So without an answer, the connection is gone, and nobody has told us. All of these queries only read, so they
-            // can be sent again.
-            if let Ok(Ok(_)) = timeout(self.patience(time), connection.tables(1 << 20)).await {
+            // The end of its last transaction comes first, but that can be there for a while already. So if there's nothing after that, the connection is gone, and nobody has told us. All of these queries
+            // only read, so they can be sent again. At worst, the server just took long, and then it's only slower.
+            let is_alive = async {
+                connection.tables(1 << 20).await?;
+                if first.is_empty() { Ok(()) } else { connection.arrival().await }
+            };
+            if let Ok(Ok(())) = timeout(self.patience(time), is_alive).await {
                 return Ok(Some(connection));
             }
         }

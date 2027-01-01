@@ -116,7 +116,8 @@ fn after_the_first_rows() {
     let url = server.url("trusted");
     let few = "SELECT count(*) FROM (SELECT id FROM pg.t WHERE part = 5 LIMIT 2) AS s";
     assert_eq!(run(format!("ATTACH '{url}' AS pg; {few}; {few}; {few}"), |_| {}).unwrap(), [one(2), one(2), one(2)]);
-    assert_eq!((connected(&server), complaints(&server)), (1, vec![]));
+    // Giving a connection back takes a moment, and a statement doesn't wait for that.
+    assert!(connected(&server) <= 2 && complaints(&server).is_empty(), "{}, {:?}", connected(&server), complaints(&server));
     // Here, it takes more than a few ranges, so there can be something to cancel. That's fine, and everything still works after it.
     let many = "SELECT count(*) FROM (SELECT id FROM pg.t WHERE part = 5 LIMIT 150) AS s";
     assert_eq!(run(format!("ATTACH '{url}' AS pg; {many}; SELECT count(*) FROM pg.t; {many}; SELECT count(*) FROM pg.few"), |_| {}).unwrap(), [one(150), one(300_000), one(150), one(100)]);
@@ -138,8 +139,18 @@ fn broken_in_between() {
     let runtime = Runtime::new().unwrap();
     let (port, broken) = runtime.block_on(fragile(server.port));
     let (url, start) = (url.replace(&server.port.to_string(), &port.to_string()), Instant::now());
-    let found = run(format!("ATTACH '{url}' AS pg (CONNECTIONS 1); {count}; {count}"), move |number| broken.store(number, SeqCst));
-    assert_eq!(found.unwrap(), [one(300_000), one(300_000)]);
+    // Also if the end of the last transaction was answered before that.
+    for answered in [false, true] {
+        let broken = broken.clone();
+        let (url, before) = (url.clone(), broken.load(SeqCst));
+        let found = run(format!("ATTACH '{url}' AS pg (CONNECTIONS 1); {count}; {count}"), move |number| {
+            if answered {
+                thread::sleep(Duration::from_millis(100));
+            }
+            broken.store(before + number, SeqCst);
+        });
+        assert_eq!(found.unwrap(), [one(300_000), one(300_000)]);
+    }
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
 }
 

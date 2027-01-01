@@ -170,10 +170,7 @@ fn vectors_in_any_order() {
             for _ in 0..10 {
                 let mut batches = scan.batches(&[(number, ty)], 0..file.rows());
                 while let Some(mut batch) = batches.next() {
-                    // The numbers of one of these columns have a dictionary, which has no fast way for 32 bits.
-                    if !batch.has_vectors(0).unwrap() {
-                        continue;
-                    }
+                    assert!(batch.has_vectors(0).unwrap());
                     let rows = batch.rows();
                     for _ in 0..4 {
                         let one_in = 1 + below(4);

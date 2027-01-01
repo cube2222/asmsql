@@ -109,6 +109,8 @@ pub enum Target<'t> {
     Whole,
     /// Numbers that are multiplied with another one, such as days that become microseconds.
     Times(i64),
+    /// Whole numbers that are multiplied with both of these to get a float, which has 32 bits if it's short.
+    Scaled { by: [f64; 2], is_short: bool },
 }
 
 /// Room for the numbers of a batch, and for a block before them.
@@ -202,7 +204,7 @@ impl Target<'_> {
     fn bits(self) -> usize {
         match self {
             Target::Batch(_, as_type) if as_type.stored() == ColumnType::Int32 => 32,
-            Target::Lengths | Target::Codes(_) => 32,
+            Target::Lengths | Target::Codes(_) | Target::Scaled { is_short: true, .. } => 32,
             _ => 64,
         }
     }
@@ -217,6 +219,8 @@ impl Target<'_> {
             Target::Places | Target::Lengths | Target::Codes(_) => i64::try_from(value).ok().filter(|value| (0..=self.limits()[1]).contains(value)),
             Target::Whole => Some(value as i64),
             Target::Times(by) => i64::try_from(value * by as i128).ok(),
+            Target::Scaled { by: [up, down], is_short: true } => Some((value as f32 * up as f32 * down as f32).to_bits() as i32 as i64),
+            Target::Scaled { by: [up, down], is_short: false } => Some((value as f64 * up * down).to_bits() as i64),
         }
     }
 
@@ -235,7 +239,7 @@ impl Target<'_> {
         let ty = match self {
             Target::Batch(ty, _) => ty,
             Target::Times(by) => return Some((0, by)),
-            Target::Places | Target::Lengths | Target::Codes(_) | Target::Whole => return Some((0, 1)),
+            Target::Places | Target::Lengths | Target::Codes(_) | Target::Whole | Target::Scaled { .. } => return Some((0, 1)),
         };
         Some(match &ty.kind {
             Kind::Number(Number::F16) => return None,
@@ -263,7 +267,7 @@ impl Target<'_> {
             Target::Places => [0, i64::MAX],
             Target::Lengths => [0, i32::MAX as i64],
             Target::Codes(entries) => [0, entries as i64 - 1],
-            Target::Whole | Target::Times(_) => [i64::MIN, i64::MAX],
+            Target::Whole | Target::Times(_) | Target::Scaled { .. } => [i64::MIN, i64::MAX],
         }
     }
 
@@ -300,7 +304,8 @@ impl Column {
             Encoding::Masked { values, valid: of_all } => Column::of(values, target, segment, room)?.and_valid(valid(of_all)?),
             Encoding::Struct { field: Some(field), valid: of_all } => Column::of(field, target, segment, room)?.and_valid(valid(of_all)?),
             Encoding::Bits { bytes, offset, valid: of_all } => simple(Numbers::Booleans(Bits::InFile { place: place(bytes, segment), offset: *offset }), valid(of_all)?),
-            Encoding::Sequence { first, step } => {
+            // As floats, they aren't at the same distance anymore.
+            Encoding::Sequence { first, step } if !matches!(target, Target::Scaled { .. }) => {
                 let last = first + step * array.len.saturating_sub(1) as i128;
                 array.ty.number().checked(last);
                 let (first, last) = (target.of(*first), target.of(last));
@@ -372,6 +377,18 @@ impl Column {
                 let count = values.len;
                 let starts = starts.iter().map(|start| start - starts[0]).chain([count]).map(|start| start.min(count)).collect();
                 simple(Numbers::BlockCodes { codes: Box::new(codes), starts, offset: *offset, values: values.all(segment, room) }, valid)
+            }
+            // Whatever stores the same number only once also does this once for it, such as a dictionary.
+            Encoding::Scaled { by, numbers, patches } if target.is_float() => {
+                let mut column = Column::of(numbers, Target::Scaled { by: *by, is_short: array.ty.number() == Number::F32 }, segment, room)?;
+                if let Some(patches) = patches {
+                    let values = Column::of(&patches.values, target, segment, room)?;
+                    values.valid.is_all().then_some(())?;
+                    column.others.push(Others { places: Arc::new(Column::places(patches, segment, room)?), values: values.all(segment, room) });
+                    // They don't have a code.
+                    column.dictionary = None;
+                }
+                column
             }
             _ => Building::of(array, segment, room)?.finish(target, array.len)?,
         })
@@ -655,16 +672,6 @@ impl Building {
                 building
             }
             Encoding::Same(of) => Building::of(of, segment, room)?,
-            Encoding::Scaled { by: [up, down], numbers, patches } => {
-                let mut building = Building::of(numbers, segment, room)?;
-                building.add_pending();
-                let is_short = number? == Number::F32;
-                let bits = |float: f64| if is_short { (float as f32).to_bits() as u64 } else { float.to_bits() };
-                building.push(Step::Scale, &[bits(*up), bits(*down)], [0, 0]);
-                building.is_float = true;
-                building.change(|value| if is_short { (value as f32 * *up as f32 * *down as f32).to_bits() as i128 } else { (value as f64 * up * down).to_bits() as i128 });
-                building.with_others(patches, segment, room)?
-            }
             Encoding::Dictionary { .. } | Encoding::Runs { .. } | Encoding::Sparse { .. } | Encoding::Chunked { .. } | Encoding::BlockRuns { .. } | Encoding::Sequence { .. } if matches!(number, Some(Number::I64 | Number::U64)) => {
                 let column = Column::of(array, Target::Whole, segment, room)?;
                 let mut building = source(Source::Plain { word: 64 }, &[], 0, full(number?), false, &None)?;
@@ -742,6 +749,11 @@ impl Building {
             self.push(Step::Widen { to: bits, signed: low < 0 }, &[], [low, high]);
         }
         self.add_pending();
+        if let Target::Scaled { by, is_short } = target {
+            let by = by.map(|by| if is_short { (by as f32).to_bits() as u64 } else { by.to_bits() });
+            self.push(Step::Scale, &by, [0, 0]);
+            self.is_float = true;
+        }
         let ([low, high], [least, most]) = (self.range, target.limits());
         let [least, most] = if times == 1 { [least, most] } else { target.limits_of_product() };
         let is_inside = low * times as i128 >= least as i128 && high * times as i128 <= most as i128;

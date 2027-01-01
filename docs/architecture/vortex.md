@@ -24,7 +24,7 @@ batch    2,048 rows. A column is only read once something asks for it
 1. **Opening** (`file.rs`, `layout.rs`, `statistics.rs`). The facts of the footer can answer `min`, `max` and `count(*)`.
 2. **Zones** are only read for columns with a condition, and for those that decide which rows are the best ones, in `prepare`. Then the engine leaves out pieces, and the format zones within them (`conditions.rs`). If they can't be read, or if there's no memory, all rows come.
 3. **Parts** (`format.rs`) are made one after the other, because a small file can say that it has billions of rows. All columns have segments of other sizes, so several parts can need the same one.
-4. **Opening a piece of a column** (`layout.rs`): the tree of a segment (`array.rs`) becomes a `Column` of numbers (`numbers.rs`), a `TextColumn` (`text_columns.rs`), or a `ListColumn` with one of these for its values (`list_columns.rs`). That's where dictionaries, ends of runs and tokens are decoded, once. Lengths, starts and codes of texts are `Column`s again.
+4. **Opening a piece of a column** (`layout.rs`): the tree of a segment (`array.rs`) becomes a `Column` of numbers (`numbers.rs`), a `TextColumn` (`text_columns.rs`), or a `ListColumn` with one of these for its values (`list_columns.rs`). That's where dictionaries, ends of runs and tokens are decoded, once. Floats that are stored as whole numbers (`alp`) are scaled there as well, if these have a dictionary or runs. Lengths, starts and codes of texts are `Column`s again.
 5. **Leaving out batches** (`scan.rs`): none of the entries of a dictionary can match, or no text has the right length. A batch can have rows of several pieces, and then that has to be true for all of them.
 6. **Reading** (`batch.rs`): a kernel writes the values of a batch. Then come the few that are stored apart, the patches, and a bit for each row that isn't null.
 
@@ -80,4 +80,4 @@ Only a query that needs such a column fails, with an error that says what's in i
 
 - **Encodings that aren't frozen,** because they could still change under the same name.
 - **`pco` and `zstd`,** which only files have that are made to be compact, `variant`, tensors, geographic types and unions.
-- **Without a fast way,** so through the simple decoder: structs with nulls, `f16`, UUIDs, decimals that are stored with 128 bits, `FLOAT`s whose numbers have a dictionary (`alp` over `dict`), and lists of any of these. That's far slower: before lists had a fast way, a query over them took about 75 times as long as over Parquet.
+- **Without a fast way,** so through the simple decoder: structs with nulls, `f16`, UUIDs, decimals that are stored with 128 bits, `FLOAT`s whose numbers are a sequence, and lists of any of these. That's far slower: before lists had a fast way, a query over them took about 75 times as long as over Parquet.

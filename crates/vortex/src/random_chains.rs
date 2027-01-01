@@ -185,11 +185,21 @@ impl<'a> Writer<'a> {
             0 => {
                 self.names.push("scaled");
                 let (up, down) = (10f64.powi(self.below(6) as i32), [1.0, 1e-1, 1e-2, 1e-5][self.below(4)]);
-                let numbers = values(self, len, Bounds::new(-(1 << 30), 1 << 30));
+                let sequence = self.one_in(6).then(|| [self.below(1000) as i128 - 500, self.below(5) as i128]);
+                let numbers = match sequence {
+                    Some([first, step]) => (0..len as i128).map(|i| first + step * i).collect(),
+                    None => values(self, len, Bounds::new(-(1 << 30), 1 << 30)),
+                };
                 let bits = |value: i128| if is_short { (value as f32 * up as f32 * down as f32).to_bits() as i128 } else { (value as f64 * up * down).to_bits() as i128 };
                 let mut all: Vec<i128> = numbers.iter().map(|value| bits(*value)).collect();
                 let is_other: Vec<bool> = (0..len).map(|_| self.one_in(30)).collect();
-                let numbers = Box::new(self.numbers(whole, &numbers, depth));
+                let numbers = Box::new(match sequence {
+                    Some([first, step]) => {
+                        self.names.push("sequence");
+                        self.array(len, &whole.ty(), Encoding::Sequence { first, step })
+                    }
+                    None => self.numbers(whole, &numbers, depth),
+                });
                 (0..len).filter(|i| is_other[*i]).for_each(|i| all[i] = any(self));
                 let patches = Some(self.others_at(number, &all, &is_other, depth));
                 (self.array(len, &number.ty(), Encoding::Scaled { by: [up, down], numbers, patches }), all)
@@ -516,7 +526,7 @@ fn random_chains() {
     println!("{} have no fast way", count("no fast way"));
     names.sort_unstable();
     names.dedup();
-    let expected = ["a few", "added", "block codes", "chunked", "codes", "constant", "dictionary", "entries that are floats", "halves", "moments", "no fast way", "packed", "runs", "scaled", "sparse", "zigzag"];
+    let expected = ["a few", "added", "block codes", "chunked", "codes", "constant", "dictionary", "entries that are floats", "halves", "moments", "no fast way", "packed", "runs", "scaled", "sequence", "sparse", "zigzag"];
     assert_eq!(names, expected);
 }
 

@@ -186,6 +186,24 @@ So `EXISTS` and `IN` number the rows if they only look into a list, and all othe
 
 (Graviton5 with 8 cores, 2026-12-28. The column for DuckDB with `EXISTS` is for a similar condition)
 
+**No join is faster still.** Since 2027-01-01, most of these subqueries become functions of the list. CPU time in ms, for 15M values:
+
+| | 1 value in each list | 5 | 1,000 | DuckDB with 5 |
+|---|---|---|---|---|
+| `ARRAY(SELECT x + 1 ...)` | 567 → 301 | 883 → 142 | 182 → 99 | 7,898 |
+| `ARRAY(SELECT x ... ORDER BY x)` | 548 → 270 | 1,560 → 133 | 897 → 238 | 15,368 |
+| `SELECT sum(x) ...` | 547 → 156 | 659 → 62 | 115 → 34 | 5,701 |
+| `SELECT sum(x) ... WHERE x > 3` | 548 → 304 | 661 → 140 | 115 → 93 | 7,193 |
+| `SELECT count(*) ...` | 544 → 49 | 642 → 22 | 111 → 13 | 5,993 |
+| `SELECT string_agg(x, ',') ...` | 586 → 252 | 960 → 94 | 319 → 171 | 7,788 |
+| `EXISTS (... WHERE x = 'w7')` | 347 → 89 | 147 → 34 | 191 → 82 | 4,187 |
+| `z IN (SELECT x ...)` | 567 → 190 | 203 → 69 | 90 → 35 | 55,207 |
+
+- **Keys with values,** as Google Analytics stores them in BigQuery: with 2M events of 3 to 5 parameters, `(SELECT p.value FROM unnest(params) AS u(p) WHERE p.key = 'page')` takes 147 ms, and took 761. DuckDB takes 6,867.
+- **With numbers, each row was stored together with its list.** For 1M rows that share 10 lists with 1,000 values after a join, that needed more than 7 GB. Now it's 49 MB, and 0.5 s of CPU time with a regular expression.
+- **If lists repeat, numbers had one advantage:** each different list was only calculated once. With 70 different ones in 500,000 rows, `ARRAY(SELECT upper(x) ...)` took 92 ms with the join, and 192 as a function. So a batch calculates equal lists only once now, if the first 128 rows show that it pays off. That's 67 ms, and it also helps `list_transform`, `list_filter` and `list_sort`.
+- **What's still slower:** if there are thousands of different lists, and each comes many times, a batch of 2,048 rows hardly has one twice. With 2,000 different ones in 3M rows, `upper` takes 210 ms in place of 158. All other forms are at most 5% slower there, and most are faster.
+
 ### With an inequality
 
 **A single one doesn't need pairs.** For `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, we sort the outer values, add each row of `t` to the first one that it counts for, and at the end each group to the next one. With 1M rows in `t` and 5,000 outer ones, that takes 29 ms. All pairs take 3,174, and DuckDB 15,525. With 2 outer rows per key, pairs are faster (23 against 36 ms).

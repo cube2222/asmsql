@@ -8,12 +8,15 @@
 //! []      →   8        2        0       →    9     →   []
 //! [NULL]      NULL     1        2            NULL      [NULL]
 //! ```
+//!
+//! If many rows have the same list, it's only calculated [once](crate::repeats) for a batch.
 
 use crate::{
     Error, Result,
     batch::{Batch, Columns, Filtering, Filters, Results, TextKernels, WorkBuffers},
     kernels::compile,
     limit::QueryMemory,
+    repeats::Repeats,
     sink::{BATCH, BatchKernel, NO_STATE},
 };
 use backend::Kernel;
@@ -52,6 +55,9 @@ pub struct EachValueBuffers<'a> {
     beside: Beside,
     functions: Vec<Results>,
     found: Found,
+    repeats: Repeats,
+    /// Of the different rows, if many are the same.
+    different: Vec<Bytes>,
 }
 
 /// Other lists of the same rows, whose values are needed at the same places. That's usual for the fields of a struct, as in `i.price * i.quantity`.
@@ -118,6 +124,8 @@ impl<'a> EachValueKernels<'a> {
             beside: Beside { counts: vec![], lists: self.of.others.iter().map(|_| OtherList::default()).collect() },
             functions: self.of.scan.columns.iter().map(|_| Results::default()).collect(),
             found: Found::default(),
+            repeats: Repeats::default(),
+            different: vec![],
         }
     }
 
@@ -126,7 +134,20 @@ impl<'a> EachValueKernels<'a> {
     /// # Safety
     /// All texts in the rows have to be there, with [`TEXT_SLACK`] bytes after the last row, and there has to be room for the results.
     pub unsafe fn run(&'a self, rows: &[u64], buffers: &mut EachValueBuffers<'a>, results: *mut Bytes, work: &mut WorkBuffers) -> Result<()> {
-        let EachValueBuffers { batch, lists, parents, values, present, valid, places, others, beside, functions, found } = buffers;
+        if unsafe { !buffers.repeats.find(rows, self.of.width) } {
+            return unsafe { self.run_all(rows, buffers, results, work) };
+        }
+        let (repeats, mut different) = (std::mem::take(&mut buffers.repeats), std::mem::take(&mut buffers.different));
+        different.resize(repeats.different().len() / self.of.width + TEXT_SLACK.div_ceil(size_of::<Bytes>()), Bytes::default());
+        unsafe { self.run_all(repeats.different(), buffers, different.as_mut_ptr(), work)? };
+        repeats.numbers().iter().enumerate().for_each(|(row, number)| unsafe { *results.add(row) = different[*number as usize] });
+        (buffers.repeats, buffers.different) = (repeats, different);
+        Ok(())
+    }
+
+    /// The same for each of them, also if they repeat.
+    unsafe fn run_all(&'a self, rows: &[u64], buffers: &mut EachValueBuffers<'a>, results: *mut Bytes, work: &mut WorkBuffers) -> Result<()> {
+        let EachValueBuffers { batch, lists, parents, values, present, valid, places, others, beside, functions, found, .. } = buffers;
         beside.counts.clear();
         beside.lists.iter_mut().for_each(|list| list.lists.clear());
         let count = rows.len() / self.of.width;

@@ -350,7 +350,8 @@ impl<'a> Planner<'a> {
     /// `sources` are the tables of the statement.
     pub fn new(front_end: &'a FrontEnd<'a>, sources: Vec<Source>, options: &'a OptimizerOptions) -> Result<Self> {
         let slow_tables = sources.iter().enumerate().filter(|(_, source)| source.is_slow).map(|(number, _)| number).collect();
-        let known = Known { all_failed: options.only_outer_values, slow_tables, large_intervals: options.only_large_intervals, ..Known::default() };
+        let joins_lists = options.without.contains(&Optimization::ListFunctions);
+        let known = Known { all_failed: options.only_outer_values, joins_lists, slow_tables, large_intervals: options.only_large_intervals, ..Known::default() };
         let program = Program { queries: vec![], root: 0, first: vec![], has_intervals: false };
         let mut planner = Planner {
             front_end,

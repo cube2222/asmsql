@@ -290,7 +290,7 @@ fn resized(expr: &ast::Expr, list: Expr, count: &ast::Expr, fill: Option<&ast::E
 // ---- Aggregates ----
 
 /// What an aggregate with this name returns for the values of a list. `None` if there's none.
-fn aggregate(expr: &ast::Expr, name: &str, list: Expr, others: &[ast::Expr]) -> Result<Option<Expr>> {
+pub fn aggregate(expr: &ast::Expr, name: &str, list: Expr, others: &[ast::Expr]) -> Result<Option<Expr>> {
     let of = values_of(list.ty).expect("it's a list");
     let is_number = types::is_number(of) || of.is_float();
     let not_possible = || unsupported(format!("`{expr}` of {}", list.ty));
@@ -332,7 +332,7 @@ fn aggregate(expr: &ast::Expr, name: &str, list: Expr, others: &[ast::Expr]) -> 
         }
         ("string_agg" | "group_concat" | "listagg", separator) if separator.len() <= 1 => {
             let Some(separator) = separator.first().map_or(Some(",".into()), constant_text) else { return unsupported(format!("`{expr}`, because the separator isn't a constant")) };
-            if_there_are(1, lists::to_string(list.clone(), &separator, None)?)
+            string_agg(list.clone(), &separator)?
         }
         (_, []) if let Some((of_sample, is_root)) = spread(name) => {
             if !is_number {
@@ -347,6 +347,12 @@ fn aggregate(expr: &ast::Expr, name: &str, list: Expr, others: &[ast::Expr]) -> 
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+/// All values as a text with something in between. Null if there are none.
+pub fn string_agg(list: Expr, separator: &str) -> Result<Expr> {
+    let count = of_list(ListKind::Fold(Fold::Count), list.clone().stored().swap_remove(0));
+    Ok(either(Expr::compare(Comparison::Ge, count, long(1)), lists::to_string(list, separator, None)?, Expr::null(Type::Text)))
 }
 
 /// Whether it's about a sample, and whether it's the root.

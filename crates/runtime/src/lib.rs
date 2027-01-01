@@ -45,6 +45,7 @@ mod record;
 mod recursion;
 mod reader;
 mod reduce;
+mod repeats;
 mod result;
 mod rows;
 mod s3;

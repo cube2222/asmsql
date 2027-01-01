@@ -298,6 +298,8 @@ pub struct Known {
     pub failed: HashSet<SubqueryId>,
     /// Whether all of them should do that. For tests.
     pub all_failed: bool,
+    /// Whether subqueries over a list are always joined, and never become functions of the list. See [`Optimization::ListFunctions`](crate::Optimization::ListFunctions).
+    pub joins_lists: bool,
     /// Tables of the statement for which it's faster to store some rows than to read them again, by their number.
     pub slow_tables: HashSet<usize>,
     /// Whether an interval was longer than 292,000 years, so that its length doesn't fit in 64 bits. All of them have [more room](crate::intervals) then.

@@ -1205,9 +1205,14 @@ pub(super) fn unless(mut condition: Expr, error: &str, value: Expr) -> Result<Ex
         Some(false) => return Ok(value),
         None => {}
     }
-    let error = Expr::text(&no_result(error)).rest();
-    let error = Expr::case(condition, error, long(0));
-    Ok(Expr { ty: value.ty, kind: ExprKind::Parsed { value: Box::new(value), error: Box::new(error) } })
+    Ok(fails_if(condition, error, value))
+}
+
+/// The value, unless the condition is true. Then it's an error, also if the value is null.
+pub(super) fn fails_if(condition: Expr, error: &str, value: Expr) -> Expr {
+    let error = Expr::case(condition, Expr::text(&no_result(error)).rest(), long(0));
+    let mut parts = value.clone().stored().into_iter();
+    Expr::each_stored(value.ty, &mut |ty| Expr { ty, kind: ExprKind::Parsed { value: Box::new(parts.next().expect("there's one for each part")), error: Box::new(error.clone()) } })
 }
 
 const LONGEST: i64 = 1 << 40;

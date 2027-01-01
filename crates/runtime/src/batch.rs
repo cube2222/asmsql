@@ -13,13 +13,15 @@ use crate::{
     limit::QueryMemory,
     order::{Order, Shared},
     patterns::{PatternBuffers, Patterns},
+    repeats::Repeats,
     sink::{BATCH, BatchKernel, NO_STATE},
 };
 use backend::Kernel;
 use compiler::{
-    Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn,
+    Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Expr, ExprKind, GroupState, ListFunction, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn,
     ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction, TextWork, Type, WorkSize, run_rows, run_text, compare_columns,
     json_values::{find_kernel, find_unusual},
+    lists::ListKind,
 };
 use extension::{ListValues, Memory, NumberDictionary, Unread};
 use ::kernels::pick::Picked;
@@ -165,11 +167,14 @@ pub struct WorkBuffers {
     strings: Vec<u8>,
     stack: Vec<u8>,
     bitmap: Vec<u8>,
+    repeats: Repeats,
+    /// Results of the different rows, if many are the same.
+    different: Vec<u64>,
 }
 
 impl WorkBuffers {
     pub fn reserve(&mut self, size: WorkSize, memory: &dyn Memory) -> TextWork {
-        let WorkBuffers { strings, stack, bitmap } = self;
+        let WorkBuffers { strings, stack, bitmap, .. } = self;
         for (buffer, size) in [(&mut *strings, size.strings), (stack, size.stack), (bitmap, size.bitmap)] {
             let before = buffer.capacity();
             if size > before {
@@ -239,6 +244,25 @@ impl<'a> TextKernel<'a> {
     /// # Safety
     /// The strings have to be there, with some room after the last one, see [`TextFn`]. The same goes for the results.
     pub unsafe fn run(self, texts: *const Bytes, count: usize, results: *mut u8, buffers: &mut WorkBuffers) -> Result<()> {
+        // Nothing else takes so much longer than finding those that are the same.
+        let is_slow = matches!(self.function, TextFunction::List(ListFunction { kind: ListKind::Sorted(_), .. }));
+        if !is_slow || unsafe { !buffers.repeats.find(from_raw_parts(texts.cast(), 2 * count), 2) } {
+            return unsafe { self.run_all(texts, count, results, buffers) };
+        }
+        let (repeats, mut different) = (std::mem::take(&mut buffers.repeats), std::mem::take(&mut buffers.different));
+        let (texts, width) = (repeats.different(), self.function.stored().width());
+        different.resize((texts.len() / 2 * width + TEXT_SLACK).div_ceil(size_of::<u64>()), 0);
+        unsafe { self.run_all(texts.as_ptr().cast(), texts.len() / 2, different.as_mut_ptr().cast(), buffers)? };
+        let different_at = different.as_ptr().cast::<u8>();
+        for (row, number) in repeats.numbers().iter().enumerate() {
+            unsafe { results.add(row * width).copy_from_nonoverlapping(different_at.add(*number as usize * width), width) };
+        }
+        (buffers.repeats, buffers.different) = (repeats, different);
+        Ok(())
+    }
+
+    /// The same for each of them, also if they repeat.
+    unsafe fn run_all(self, texts: *const Bytes, count: usize, results: *mut u8, buffers: &mut WorkBuffers) -> Result<()> {
         let texts = unsafe { from_raw_parts(texts, count) };
         let size = if self.function.needs_work() { self.function.work_size(texts.iter().map(Bytes::len)) } else { WorkSize::default() };
         let is_too_long = |text: &Bytes| self.function.work_size([text.len()].into_iter()).strings > LONGEST_TEXT;

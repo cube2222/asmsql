@@ -716,7 +716,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let Some(last) = values.pop() else { return Ok(types::first_present(vec![])) };
             let can_grow = values.iter().chain([&last]).any(Expr::repeats_conditions);
             values.into_iter().rev().try_fold(last, |rest, value| {
-                let value = value.or_else(rest);
+                let value = lists::before_empty(value, &rest).or_else(rest);
                 if can_grow { checked_size(value) } else { Ok(value) }
             })
         }

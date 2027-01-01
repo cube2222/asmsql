@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** only the last measurement for faster loops over runs of codes, because the gain is just at the limit. Then come the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), for a new agent.
+**Running now:** [the interactive mode](workdocs/interactive.md), and the last measurement for faster loops over runs of codes, because the gain is just at the limit. Then come the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), for a new agent.
 
 **The whole suite** passed on 2027-01-01, with 1,531 tests, after window functions without `PARTITION BY` on disk, several threads for zstd, and distances between vectors. Only a test about an error message failed, and after its fix, all tests about lists and the end-to-end suite ran once more.
 
@@ -65,7 +65,7 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 
 ### Step 15: An interactive mode
 
-As in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
+The [design](workdocs/interactive.md) is written. As in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
 
 - **Everything lasts for the session:** views, temporary tables, attached databases and their connections, generated code, and the footers of files, as long as these haven't changed. So macros and `SHOW TABLES` make sense then.
 - **Editing:** a history, statements over several lines until the `;`, and the tab key for names of files, columns and functions. Ctrl-C stops the query, and not the program.

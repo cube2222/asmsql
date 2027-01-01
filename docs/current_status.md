@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** whether groups or rows come faster from [PostgreSQL](workdocs/postgresql.md), and its part of `postgres_query`. Parquet, CSV and JSON as [crates of their own](workdocs/extensions.md), of which only moving the readers is left (both step 14). What's still missing [on disk](workdocs/spilling.md): texts of groups, temporary tables, and windows without `PARTITION BY`. A [filter that removes nothing](workdocs/small-fixes.md) and makes common dashboards up to three times as slow, and two casts that aren't protected by a condition. And arrays with a fixed length, such as `FLOAT[768]` (step 13).
 
-**The whole suite** ran on 2027-01-01, after window functions on disk and the fix for a `FULL JOIN`. 1,492 tests passed, and two failed that are only wrong themselves: `blobs::the_same_as_for_texts` compares rows without an order, and `spilling::texts_of_joined_rows_that_do_not_fit` has a memory limit that's too small. They're being corrected.
+**The whole suite** passed on 2027-01-01, with 1,494 tests, after window functions on disk and the fix for a `FULL JOIN`. Two of them were only wrong themselves, and passed once they were corrected.
 
 **The last long run of the random tests** was on 2027-01-01, with 5,171 runs. It found a wrong result (the `FULL JOIN`) and two casts that fail although a condition protects them, which are being fixed. The next one comes after a few more merges.
 

@@ -8,7 +8,7 @@ use crate::{broken::require, limit::ReadMemory, zstd::{self, Task}};
 use std::{mem::swap, vec::IntoIter};
 
 /// The most pages to decompress at once, and how many compressed blocks they can have.
-const AT_ONCE: usize = compiler::zstd::LANES;
+const AT_ONCE: usize = ::kernels::generate::zstd::LANES;
 
 pub struct Pages<'a> {
     pages: IntoIter<Page<'a>>,

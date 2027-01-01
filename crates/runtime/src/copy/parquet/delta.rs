@@ -1,7 +1,8 @@
 //! Parquet's encoding for numbers that are close to the ones before: only the differences are stored, with as few bits as the largest one of a group needs. See
 //! [`DELTA_BINARY_PACKED`](https://github.com/apache/parquet-format/blob/master/Encodings.md#delta-encoding-delta_binary_packed--5).
 
-use super::{hybrid::pack_bits, thrift::varint};
+use super::hybrid::pack_bits;
+use crate::compress::varint;
 
 /// How many differences share the smallest one, and how many the number of bits. All readers know these sizes.
 const BLOCK: usize = 128;

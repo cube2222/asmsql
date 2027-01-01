@@ -9,7 +9,6 @@ use crate::{
     common::{Random, TestColumn, limits, long},
     nested::{NestedColumn, Node},
     random_columns::ListColumn,
-    random_snappy, random_zstd,
 };
 use compiler::DAY;
 use runtime::{Type, add_to_bloom_filter, bloom_filter_hash, place_in_bloom_filter};
@@ -1284,8 +1283,8 @@ impl Writer<'_> {
         let below = &mut |n| self.random.below(n);
         let mut data = match codec {
             Codec::None => return data.to_vec(),
-            Codec::Snappy => random_snappy::compress(data, below),
-            Codec::Zstd => random_zstd::compress(data, below),
+            Codec::Snappy => ::random::snappy::compress(data, below),
+            Codec::Zstd => ::random::zstd::compress(data, below),
         };
         if self.changes.is_active {
             let fields = if codec == Codec::Snappy { in_snappy(&data) } else { in_zstd(&data) };

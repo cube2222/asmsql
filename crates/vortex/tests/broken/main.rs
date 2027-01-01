@@ -18,17 +18,14 @@ mod common;
 #[path = "../../src/flat.rs"]
 #[allow(dead_code)]
 mod flat;
-#[path = "../../../runtime/tests/broken/guard.rs"]
-#[allow(dead_code)]
-mod guard;
 mod handmade;
 mod model;
 
 use common::{Limited, block_on, file, files};
 use extension::{Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Error, KeyCondition, TEXT_SLACK, TextCondition, TextKeyCondition, TextPattern, TextRange, Type, Zone};
-use guard::{Side, TOO_MUCH_MEMORY};
 use handmade::HANDMADE;
 use model::Model;
+use random::guard::{self, Side, TOO_MUCH_MEMORY};
 use runtime::{Engine, Options};
 use std::{
     collections::BTreeMap,

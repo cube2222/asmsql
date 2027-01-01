@@ -311,8 +311,9 @@ impl Drop for Part {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{broken::reading, decompress::tests::Folder, guard::{Side, protect_here}};
+    use crate::broken::reading;
     use extension::{BufferPool, FileBytes};
+    use random::{Folder, guard::{Side, protect_here}};
     use std::{fs, process::Command, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
 
     /// Decompresses a file with several threads, and maybe with memory that can't be accessed on one side of all buffers. Some pieces can have a start that was found, but is wrong. Also returns

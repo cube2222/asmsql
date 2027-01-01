@@ -6,8 +6,8 @@ use crate::{
     parquet_writer::{
         BOOLEAN, BYTE_ARRAY, BYTE_STREAM_SPLIT, DELTA_BINARY_PACKED, DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64, INT96, PLAIN, RLE, RLE_DICTIONARY, Struct, varint, zigzag,
     },
-    random_zstd::{sequence, with_any_matches},
 };
+use ::random::zstd::{sequence, with_any_matches};
 
 /// A number that's only where a broken file could reach it by mistake. It's another one in the second run, so everything that it leads to is
 /// different then.
@@ -401,7 +401,7 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
 ];
 
 /// How much a buffer has more than the page in it.
-const ROOM: i64 = 192 + compiler::SNAPPY_SLACK as i64;
+const ROOM: i64 = 192 + kernels::generate::snappy::SNAPPY_SLACK as i64;
 
 /// Everything that queries usually do with a column, in one table.
 const ALL: [&str; 9] = [

@@ -6,19 +6,13 @@ use super::{
 };
 use crate::{broken::require, decompress, limit::{Buffer, Counted, ReadMemory}, snappy, zstd};
 use compiler::{DECODE_SLACK, LARGEST_GROUP, ROWS_PER_STEP};
+pub use ::kernels::{FIRST_STEP, PADDING, Piece};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
-/// Bytes that must be readable after a page. The pipeline reads up to the end of a step, and kernels that decode values always take 8 of
-/// them. Snappy and zstd need 64 bytes.
-pub const PADDING: usize = 192;
 const _: () = assert!(LARGEST_GROUP + DECODE_SLACK <= PADDING && ROWS_PER_STEP * 8 <= PADDING);
 
 /// The most bytes that can be asked for at once. That's enough for all headers, and for 8 packed values.
 pub const MOST: usize = 64;
-
-/// About how much to decompress at first if probably only the start of a page is needed. After that, it's as much as there is already, so
-/// there are only a few steps. If all of it is needed in the end, that takes up to 4% longer than without them.
-pub const FIRST_STEP: usize = 32 << 10;
 
 /// Where the end of one piece and the start of the next are put together, if something needs both. It's
 /// at the start of the buffer.
@@ -66,15 +60,6 @@ impl PageBuffer {
     }
 }
 
-
-/// Part of a page after decompressing it.
-pub enum Piece<'a> {
-    /// It wasn't compressed, so it's still in the page.
-    InPlace(&'a [u8]),
-    /// It comes right after all earlier output, and is valid as long as the buffer isn't used for another
-    /// page.
-    Buffered(&'a [u8]),
-}
 
 enum Pieces<'a> {
     Snappy(snappy::Pieces<'a>),
@@ -337,9 +322,9 @@ mod tests {
     use crate::{
         limit::unlimited,
         parquet::metadata::{Encoding, PageKind},
-        snappy::tests::{Guarded, Random, random_page},
-        zstd::tests::compress,
     };
+    use ::kernels::compress::deflate;
+    use random::{Random, guard::Guarded, snappy::random_page, zstd::compress};
 
     /// Goes through the content in steps of random sizes.
     fn check(mut content: Content, expected: &[u8], random: &mut Random) {
@@ -383,7 +368,7 @@ mod tests {
         for _ in 0..1000 {
             let (page, output) = random_page(&mut random);
             let zstd = compress(&output, &mut |n| random.below(n));
-            let gzip = crate::compress::tests::gzip(&output);
+            let gzip = deflate::file(&output);
             for (codec, page) in [(Some(Codec::Snappy), page), (Some(Codec::Gzip), gzip), (Some(Codec::Zstd), zstd)] {
                 let (_guard, page) = Guarded::at_end(&page, PADDING);
                 let first_step = [100, 5000, usize::MAX][random.below(3)];

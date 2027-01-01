@@ -1,6 +1,6 @@
 //! Parquet's encoding for small numbers: some of them bit by bit, or a single one that comes many times in a row.
 
-use super::thrift::varint;
+use crate::compress::varint;
 
 /// Encodes numbers with so many bits each.
 pub fn encode<T: Copy + Eq + Into<u32>>(numbers: &[T], width: u32, out: &mut Vec<u8>) {

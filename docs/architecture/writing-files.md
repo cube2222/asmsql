@@ -51,7 +51,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 ## What's compiled at runtime
 
 - **Lines,** as a part of the query. Texts that need quotes or escapes have kernels of their own (`text/csv.rs`, `text/json/string.rs`), which run once for each entry of a dictionary.
-- **The compressor for Snappy** (`snappy/compressor.rs`).
+- **The compressor for Snappy** (`kernels/src/generate/snappy/compressor.rs`).
 
 **Plain Rust** finds dictionaries, packs bits and differences, compresses with zstd and gzip, and writes pages and footers.
 
@@ -72,5 +72,5 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 
 - `crates/compiler/src/front_end/copy.rs`: the statement, its options, and lines
 - `crates/runtime/src/copy/`: `file.rs`, `uploads.rs`, `in_order.rs`, `jobs.rs`, `partitions.rs`, `lines.rs`, `compressed.rs`, and `parquet/`
-- `crates/runtime/src/compress/`: zstd and gzip
+- `crates/kernels/src/compress/`: zstd, gzip and Snappy
 - Tests: `crates/runtime/tests/queries/copy.rs`, `copy_partitions.rs`, `copy_compressed.rs`, `copy_s3.rs` with a fake server, and `copy_parquet.rs`, where DuckDB and PyArrow read our files. Both forgive mistakes, so `parquet_rules.py` checks the rules of the format from the bytes

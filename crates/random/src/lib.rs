@@ -1,7 +1,12 @@
-//! Random numbers for tests. All of them take theirs from here, so that `RANDOM_SEED` gives each of them other ones. That's how `scripts/random_tests.py` looks for
+//! Random numbers for tests, and other things that the tests of several crates need. All of them take theirs from here, so that `RANDOM_SEED` gives each of them other ones. That's how `scripts/random_tests.py` looks for
 //! new cases. Without it, they're always the same.
 
-use std::{ops::Range, sync::LazyLock};
+pub mod guard;
+pub mod samples;
+pub mod snappy;
+pub mod zstd;
+
+use std::{fs, ops::Range, path::PathBuf, sync::LazyLock};
 
 static SEED: LazyLock<u64> = LazyLock::new(|| {
     let seed = number("RANDOM_SEED", 0);
@@ -54,4 +59,30 @@ pub fn some_of<T>(seed: u64, ways: Vec<T>) -> Vec<T> {
         picked.swap_remove((state % picked.len() as u64) as usize);
     }
     ways.into_iter().enumerate().filter(|(number, _)| *number == 0 || picked.contains(number)).map(|(_, way)| way).collect()
+}
+
+/// Numbers that only depend on where they start.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, n: usize) -> usize {
+        (next(&mut self.0) % n as u64) as usize
+    }
+}
+
+/// A folder for temporary files, which disappears with it.
+pub struct Folder(pub PathBuf);
+
+impl Folder {
+    pub fn new(name: &str) -> Folder {
+        let folder = std::env::temp_dir().join(format!("asmsql-{name}-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        Folder(folder)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        _ = fs::remove_dir_all(&self.0);
+    }
 }

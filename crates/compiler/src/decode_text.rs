@@ -3,6 +3,8 @@
 
 use crate::{Bytes, text::{numbers_at, text_at}};
 use backend::{B16, Builder, Cond, Function, P, Q, Val, Var, X};
+use kernels::generate::copy::advance;
+pub use kernels::{TEXT_DECODE_SLACK, generate::copy::copy};
 use std::mem::offset_of;
 
 /// How a page stores its strings.
@@ -46,8 +48,6 @@ pub struct TextInput {
 /// buffer.
 pub type TextDecodeFn = unsafe extern "C" fn(*mut TextInput, usize, *mut Bytes) -> u64;
 
-/// Strings are copied in steps of this size.
-pub const TEXT_DECODE_SLACK: usize = 32;
 
 impl TextDecoder {
     pub const ALL: [TextDecoder; 4] = [TextDecoder::Plain, TextDecoder::Lengths, TextDecoder::Addresses, TextDecoder::Shared];
@@ -146,31 +146,10 @@ impl TextDecoder {
     }
 }
 
-fn advance(f: &mut Builder, pointer: Var<P>, by: usize) {
-    let next = f.add_p_imm(pointer, by);
-    f.set(pointer, next);
-}
-
 fn load_next(f: &mut Builder, lengths: Var<P>) -> Val<X> {
     let len = f.ldr_w(lengths, 0);
     advance(f, lengths, 4);
     len
-}
-
-/// Copies whole vectors. This starts new blocks.
-pub fn copy(f: &mut Builder, from: Val<P>, to: Val<P>, len: Val<X>) {
-    let (from, to, left) = (f.variable(from), f.variable(to), f.variable(len));
-    let end = f.label();
-    f.branch_zero(left, end);
-    let start = f.place_here();
-    let (a, b) = f.ldp_q(from, 0);
-    f.stp_q(a, b, to, 0);
-    advance(f, from, TEXT_DECODE_SLACK);
-    advance(f, to, TEXT_DECODE_SLACK);
-    let fewer = f.sub_x_imm(left, TEXT_DECODE_SLACK);
-    f.set(left, fewer);
-    f.branch_x_imm(left, Cond::Gt, 0, start);
-    f.place(end);
 }
 
 /// By how many bytes stay, which bytes of another vector come after them.

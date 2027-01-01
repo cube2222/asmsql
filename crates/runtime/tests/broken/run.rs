@@ -2,10 +2,10 @@
 
 use crate::{
     common::{Row, cells},
-    guard::{self, Side, TOO_MUCH_MEMORY},
     places::{PLACES, Place, SECRET},
     random,
 };
+use ::random::guard::{self, Side, TOO_MUCH_MEMORY};
 use runtime::{BoxFuture, End, Engine, Error, Filtering, Options, PartOptions, SkipOptions, Storage};
 use std::{
     fmt, io,

@@ -136,7 +136,7 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 - **A large file with gzip** is split anywhere, and [all threads decompress it](#one-large-file-with-gzip).
 - **Any other large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there. That's also so for gzip if there are at least half as many large files as threads, because it takes less CPU time.
 
-**gzip has two steps** ([`deflate.rs`](../../crates/compiler/src/deflate.rs)), also for pages of Parquet files:
+**gzip has two steps** ([`deflate.rs`](../../crates/kernels/src/generate/deflate.rs)), also for pages of Parquet files:
 
 1. **Decoding** makes a token of 8 bytes in each step: up to three literals, and maybe a copy after them. It has no branches, because nobody can guess what comes next, and doesn't touch the output.
 2. **Copying** turns tokens into bytes.
@@ -232,5 +232,6 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 - `crates/extension/src/`: `format.rs`, `table.rs`, `reader.rs`, `batch.rs`, `wanted.rs`, `best.rs`, `fetch.rs`
 - `crates/runtime/src/`: `file_table.rs`, `from_file.rs`, `skipping.rs`, `growing.rs` for everything around formats
 - `crates/runtime/src/`: `parquet/`, `broken.rs`, `lines/`, `web/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
-- `crates/compiler/src/`: `decode.rs`, `decode_text.rs`, `levels.rs`, `snappy.rs`, `zstd/`, `lines/`
+- `crates/compiler/src/`: `decode.rs`, `decode_text.rs`, `levels.rs`, `lines/`
+- `crates/kernels/src/`: Snappy, zstd and gzip, with their kernels in `generate/`
 - `crates/runtime/tests/broken/`: broken files

@@ -10,7 +10,6 @@ mod calendar;
 mod chance;
 mod decode;
 mod decode_text;
-pub mod deflate;
 mod finder;
 mod floats;
 mod frames;
@@ -30,13 +29,11 @@ pub mod planes;
 mod print;
 mod program;
 mod sketch;
-mod snappy;
 mod sort;
 mod text;
 pub mod unnest;
 mod windows;
 mod zones;
-pub mod zstd;
 
 pub use extension::{Bounds, Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Estimate, Exact, Facts, float_order, from_float_order, Hints, IntervalKind, KeyCondition, MomentPattern, NullCondition, ReadAs, ROWS_PER_STEP, Schema, SHORT_TEXT, SmallInt, StructFields, TEXT_SLACK, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, UnsupportedColumn, Zone};
 pub use build::{EarlyStage, CopiedLink, Fetching, JsonRows, JsonWay, LARGEST_KNOWN, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredEnd, StoredOrder, StoredStage, UnnestColumn, UnnestScan, facts_of_sides, size_for};
@@ -69,9 +66,6 @@ pub use zones::{Stretches, ZoneFunction, ZoneKind, memory_of, offsets_of, printe
 pub use optimizer::{ComparingPairs, FrontEnd, GroupingTables, GroupsOfTable, KeyCount, LargePlan, Linking, MakesGroups, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
-pub use snappy::{
-    CompressFn, CompressorState, FIRST_CHUNK, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables, snappy_compressor,
-};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
 pub use text::{blobs, intervals, json as json_values, list as lists, moments, uuid};
 pub use text::{

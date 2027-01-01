@@ -314,8 +314,8 @@ mod tests {
             content::PADDING,
             metadata::{Codec, Page, PageKind},
         },
-        snappy::tests::Random,
     };
+    use random::Random;
 
     /// Delta-packed numbers, in blocks that all have 32 bits for each difference.
     fn pack(numbers: &[u32]) -> Vec<u8> {

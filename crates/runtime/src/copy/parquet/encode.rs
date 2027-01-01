@@ -12,10 +12,9 @@ use super::{
     hybrid,
     index::{Contents, PagePlace, of_contents},
     schema::{Around, ColumnChunk, Leaf, Physical, RowGroup},
-    snappy,
     thrift::Struct,
 };
-use crate::{broken::fail, compress::zstd, sink::BATCH};
+use crate::{broken::fail, compress::{snappy, varint, zstd}, sink::BATCH};
 use extension::Error;
 use compiler::{Compression, DAY, ParquetOptions, Type, intervals, large, lists::{Item, List}, parts_of_interval, unsigned};
 use std::{mem::take, ops::Range};
@@ -549,7 +548,7 @@ fn add_levels(levels: Option<&[u8]>, count: usize, most: u8, out: &mut Vec<u8>) 
     match levels {
         Some(levels) => hybrid::encode(levels, width, out),
         None => {
-            super::thrift::varint(out, count as u64 * 2);
+            varint(out, count as u64 * 2);
             out.push(most);
         }
     }

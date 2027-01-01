@@ -17,8 +17,6 @@ mod changes;
 #[path = "../queries/common.rs"]
 #[allow(dead_code)]
 mod common;
-#[allow(dead_code)]
-mod guard;
 mod handmade;
 #[path = "../queries/parquet_writer.rs"]
 #[allow(dead_code)]
@@ -31,14 +29,9 @@ mod nested;
 #[path = "../queries/random_columns.rs"]
 #[allow(dead_code)]
 mod random_columns;
-#[path = "../queries/random_snappy.rs"]
-#[allow(dead_code)]
-mod random_snappy;
-#[path = "../queries/random_zstd.rs"]
-#[allow(dead_code)]
-mod random_zstd;
 mod run;
 
+use ::random::guard::Guard;
 use run::Report;
 use places::{Expected, PLACES};
 use std::{
@@ -53,7 +46,7 @@ use std::{
 };
 
 #[global_allocator]
-static ALLOCATOR: guard::Guard = guard::Guard;
+static ALLOCATOR: Guard = Guard;
 
 /// How many processes run at the same time.
 const PROCESSES: usize = 3;

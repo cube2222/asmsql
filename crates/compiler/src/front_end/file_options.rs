@@ -11,7 +11,7 @@
 
 use super::{expression, formats, statement::{tokenized, with_syntax}, types, unsupported, walk::walk_mut};
 use crate::{Comparison, Error, Expr, MomentPattern, ReadAs, Result, Type, Zone, moments::MomentFormat};
-use extension::{FileFormat, GivenOption, Setting, WrongOption};
+use extension::{FileFormat, GivenOption, Setting, WrongOption, without_query};
 use sqlparser::ast::{self, BinaryOperator, FunctionArg, FunctionArgExpr, Ident, ObjectNamePart, TableAlias, TableFactor, UnaryOperator, VisitorMut};
 use std::{ops::ControlFlow, sync::Arc};
 
@@ -100,12 +100,6 @@ pub(super) fn named(name: Ident, alias: TableAlias) -> Result<TableFactor> {
     let TableFactor::Table { name: of_new, alias: of_alias, .. } = &mut new else { unreachable!("it's a table") };
     (*of_new, *of_alias) = (ast::ObjectName(vec![ObjectNamePart::Identifier(name)]), Some(alias));
     Ok(new)
-}
-
-/// A URL without what comes after its path: `https://example.com/x.csv?token=123`. Anything else stays the same.
-pub fn without_query(name: &str) -> &str {
-    let is_url = name.starts_with("https://") || name.starts_with("http://");
-    name.split(['?', '#']).next().filter(|_| is_url).unwrap_or(name)
 }
 
 /// `'x'`, `-1`, `true`, `['a', 'b']` or `{'a': 'x'}`

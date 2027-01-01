@@ -853,12 +853,12 @@ impl<'a> Collector<'a> {
         Ok(())
     }
 
-    /// Adds complete groups, or parts of some.
-    fn add_groups(&mut self, table: &Table, ways: &Ways<GroupKernel>, offsets: &mut [u32]) -> Result<()> {
+    /// Adds complete groups, or parts of some. `copies` says whether their strings are gone soon.
+    fn add_groups(&mut self, table: &Table, ways: &Ways<GroupKernel>, offsets: &mut [u32], copies: bool) -> Result<()> {
         parts(table).try_for_each(|(start, slots)| {
             self.add(slots.min(table.used), ways, |kernel, state| {
                 state.rows = offsets.as_mut_ptr();
-                unsafe { kernel.run(table.pointer(start), slots, state)? };
+                unsafe { if copies { kernel.run_copying(table.pointer(start), slots, state)? } else { kernel.run(table.pointer(start), slots, state)? } };
                 Ok(state.buffered as usize)
             })
         })
@@ -872,7 +872,7 @@ impl<'a> Collector<'a> {
         let mut offsets = vec![0; BATCH + 8];
         for ((_, way), next) in self.shared.next.iter().zip(&mut self.next) {
             let NextKernel::Rows(ways) = way else { unreachable!("they are merged with others") };
-            next.add_groups(&self.table, ways, &mut offsets)?;
+            next.add_groups(&self.table, ways, &mut offsets, false)?;
         }
         self.table.clear();
         self.rows = 0;
@@ -1325,16 +1325,12 @@ impl<'a> Thread<'a> {
         }
         let from = &shared.groupings[number];
         unsafe { from.finish_texts(table, texts, buffers)? };
-        // Groups of other groupings can share these texts, and then they have to stay. For everything else, rows get copies.
-        let mut has_own_texts = table.has_own_texts;
-        if has_own_texts && from.next.iter().any(|(to, next)| matches!(next, NextKernel::Rows(_)) && !shared.groupings[*to].layout().texts.is_empty()) {
-            unsafe { on_disk::keep_texts(table, texts)? };
-            has_own_texts = false;
-        }
+        // Then these are gone soon, so whoever keeps one of them needs a copy. Otherwise, all groupings share them.
+        let has_own_texts = table.has_own_texts;
         for ((to, next), own) in from.next.iter().zip(&mut tables[number]) {
             let collector = collector(&mut collectors[*to], shared, *to, table.used)?;
             match next {
-                NextKernel::Rows(ways) => collector.add_groups(table, ways, offsets)?,
+                NextKernel::Rows(ways) => collector.add_groups(table, ways, offsets, has_own_texts)?,
                 NextKernel::Table { rows, reader, ways } => {
                     let (batch, buffers) = own.as_mut().expect("it was made for this");
                     for (start, slots) in parts(table) {

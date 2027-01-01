@@ -6,12 +6,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-- **`row_number() OVER ()` goes by the order of a subquery, if that has one,** as in PostgreSQL and DuckDB: `SELECT x, row_number() OVER () FROM (SELECT x FROM t ORDER BY x DESC)` is a ranking. That goes a step further than your decision that such an order stays if the query around it only filters and calculates. It's the same for all window functions without an `ORDER BY` for which the order makes a difference, such as `lag(x) OVER ()`. With a `PARTITION BY`, the order stays as well, which goes further than the other two: both lost it in our test. Before, the rows were numbered as they come in the table, without any error.
 - **Tables of something that was attached have names as in PostgreSQL:** without quotes, `shop.public.Orders` is the table `orders`. For DuckDB's own tables, it never matters how the letters are written. We haven't tried what its PostgreSQL extension does with a table called `Orders`.
 - **With something attached as `shop`, `FROM shop.csv` is its table `csv`,** and `FROM 'shop.csv'` in quotes is still a file.
 - **`ATTACH` takes `TYPE` and `READ_ONLY` as in DuckDB,** although nothing needs them. There's no `DETACH`, because everything ends with the last statement anyway, and the same name twice is an error.
-- **Independent parts of a statement still run one after the other,** although running them at the same time saved 7.8% in TPC-DS, and 17% in the 34 queries where it's possible. With ten times as much data, it was only 2.4%, and large groupings next to each other got slower. It would also be a lot of work, because 14 places count on a single part. The bar was set before the [trial](independent-parts.md#what-the-trial-has-shown), and two of its three numbers missed it.
-- **If two columns of a subquery have the same name, it's the first one,** as in DuckDB. So `SELECT id FROM (SELECT * FROM a JOIN b ON a.id = b.a_id)` returns the `id` of `a`, without saying that `b` has one as well. That's an error in PostgreSQL and DataFusion, which would be safer, but stop queries that work in DuckDB.
 - **`postgres_query('pg', 'SELECT ...')` runs once for each place in a statement,** also if the text is the same. That's as with two subqueries in PostgreSQL, where `random()` returns something else in each of them. Within a view or a name from `WITH`, it only runs once, however often a statement uses that.
 - **`init.sql` only takes `ATTACH` and `CREATE VIEW`.** Everything else would cost time in each call, such as a temporary table, or print something that a script doesn't expect. A mistake in a view only shows up once a query uses it, so that a database that's gone doesn't stop all other queries.
 - **`--no-init` leaves `init.sql` out,** and `$XDG_CONFIG_HOME` is used in place of `~/.config` if it's set, as in other programs. If the file has a password and others can read it, each call prints a warning with the command that changes that.
@@ -34,7 +31,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`json_each` of a number is an error,** as in PostgreSQL. DuckDB returns a row without a key.
 - **`NaN` and infinity become `null` in JSON,** as in DataFusion and in JavaScript. DuckDB writes `NaN`, which others can't read.
 - **`COPY` to a file whose ending says nothing, such as `.abc`, is an error,** unless there's a `FORMAT`. DuckDB writes CSV. `.tsv` gets tabs, where DuckDB writes commas.
-- **A file isn't forced to the disk before it gets its name.** So it's always complete for other programs, but after a power failure, it could be broken. Waiting for the disk would make small files much slower.
 - **An empty text in CSV is `""`, and null is nothing,** as in PostgreSQL and DuckDB. If we read that again, [both are null](../clarifications.md#json-and-csv).
 - **In JSON files, line breaks within a value of the type `JSON` become spaces,** because each row has to stay on one line.
 - **If a column of texts has bytes that aren't valid UTF-8, a Parquet file declares all of it as bytes.** Otherwise, others couldn't read the file. DuckDB then shows it as `BLOB`.
@@ -73,7 +69,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`regexp_count('aaa', 'a*')` is 1,** as in DataFusion. PostgreSQL says 2, because it also counts the empty text at the end.
 - **`encode(x, 'base64')` has `=` at the end and no line breaks.** PostgreSQL breaks lines after 76 characters, and DataFusion leaves out the `=`.
 - **`version()` returns `asmsql 0.1.0`.**
-- **A large gzip file takes more CPU time than before if several threads share it.** A query that hardly does anything takes 120 instead of 390 ms with 8 threads, but 840 instead of 590 ms of CPU time. That's only done if there are fewer than half as many large files as threads, and if the query has little to do for each row. Otherwise, it costs what it did.
 - **If a gzip file has several mistakes, it can change which one the error is about.** Threads look for lines in one part while others are still checking the parts before. So a broken file can fail because of a line that isn't really there, instead of its checksum.
 - **The first bytes of a CSV or JSON file decide how it's compressed,** and not only its name. So an `x.csv.gz` that isn't compressed works, and so does gzip in a file called `x.csv`. DuckDB, DataFusion and ClickHouse fail for both.
 - **Zeros after the end of a gzip file are ignored,** as `gzip` itself does. A wrong checksum is an error, which DuckDB doesn't notice.
@@ -83,9 +78,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`COPY` with `PARTITION_BY` to S3 keeps small files in memory until the end,** up to 8 MB for each, so that none of them appears before the query is done. With thousands of them, it can reach its memory limit and fail.
 - **If something fails while the files of a folder appear on S3,** some of them may be there already. S3 can't make several files appear at once.
 - **`OVERWRITE_OR_IGNORE` works on S3 as on a disk.** DuckDB says that it doesn't support that there.
-- **If the process is killed during an upload, parts of it stay on S3** and cost money, although nobody sees them. A rule for the bucket can remove them, which [writing files](../architecture/writing-files.md) describes.
 - **`TABLESAMPLE` has two meanings,** because the others don't agree: after `BERNOULLI` and `SYSTEM`, a number is a percentage, as in PostgreSQL. `10%`, `10 ROWS` and a plain `10` mean the same as in DuckDB. `SYSTEM` looks at each row, and not at whole pages.
-- **`uuid()` and `gen_random_uuid()` return text,** because we have no type for UUIDs.
 - **After `setseed(0.5)`, `random()` returns the same numbers with any number of threads,** for the rows of tables, and for joins and groups of these. In DuckDB, that changes from run to run with 8 threads.
 - **`SELECT random() ... ORDER BY random()` is sorted by the number that's shown,** as in PostgreSQL and DuckDB.
 - **Bloom filters and dictionaries of Parquet files are only asked for up to 100 values,** and no longer if they don't rule out at least one of the first 16 row groups. On S3, a filter is only read if the row group needs at least 1 MB. That number is a guess, because we can't measure real S3 here.
@@ -102,8 +95,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **The page index of a Parquet file is only used for a row group if it rules out at least an eighth of its rows.** If its places don't fit the pages, it's ignored without a message, and the column is read as a whole. `--without 'reading page indexes'` turns it off.
 - **`'5'::INTERVAL` is 5 seconds,** as in PostgreSQL and DuckDB. In DataFusion, it's 5 months.
 - **If a CSV or JSON file has several broken lines, the error is about the first one,** whichever thread finds one first.
-- **The flag for spilling to disk takes a folder,** as in `asmsql --spill /mnt/fast "..."`, and has no default, because `/tmp` is in memory on many Linux systems. There's no limit for how much of the disk it takes. The [design](spilling.md) is written, and being built.
-- **Threads that have nothing to do help with the row groups of others,** even if that takes more CPU time in total. In ClickBench, that's up to a third more for a single query, which then takes half as long, and 1.3% for all of them.
 - **Sums of floats over a single row group can now differ in the last digits** between two runs, as for all other files.
 - **`generate_series` in `SELECT` makes rows, as in PostgreSQL.** Before, it was a list there, as in DuckDB, which you had seen. But queries for PostgreSQL that make a row for each day are far more common. `range` still returns a list.
 - **The columns of a `PIVOT` are in the order of their values,** so 2 comes before 10. DuckDB sorts them as texts. There can be at most 2,000.
@@ -113,8 +104,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
   - `listagg(a)` has nothing between the values, as in Oracle, Snowflake and Redshift. DuckDB has a comma.
   - `date_format` takes MySQL's formats. Those of Spark, such as `yyyy-MM`, are an error.
 - **A view that's called `"orders.parquet"` comes before a file with this name, also without quotes.** In DuckDB, `FROM orders.parquet` is the file then, and `FROM 'orders.parquet'` the view.
-- **`SUMMARIZE` is approximate for large tables,** as in DuckDB: the number of different values, with a usual error of 0.81%, and the quantiles, which come from a random sample. So these can change a bit from run to run.
-- **`approx_quantile` without groups comes from a random sample from 134M rows on.** You had seen that it's always exact. That's still about as fast, but all values take 1 GB by then.
 - **`USING SAMPLE 10%` takes each row with a chance of 10%.** DuckDB takes or leaves 2,048 rows at once, so from a small table, you get all rows or none.
 - **`s NOT LIKE ANY ('a%', 'b%')` is true if one of the patterns doesn't match,** as in PostgreSQL. `NOT LIKE ALL` is for texts that match none of them.
 - **`HUGEINT` is another name for `DECIMAL(38, 0)`,** so the largest ones, with 39 digits, are an error.
@@ -125,20 +114,15 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **`'20240131'::DATE` works,** as in PostgreSQL and DataFusion. In DuckDB, it's an error.
 - **Rows of many files on S3 come in the order in which the files arrive,** so without an `ORDER BY`, it can change from run to run. Before, it was the order of the names, but that was never promised.
 - **If the first file has a `SMALLINT` and a later one an `INTEGER`,** the column is a `SMALLINT`, and larger values are an error, as in DuckDB. Before, it became an `INTEGER`.
-- **If a query with a `LIMIT` finds nothing in the first files on S3, it asks for all others at once.** For a rare row among 10,000 files, that takes about half the time, 143 instead of 301 ms on a fake server. But it needs more requests, about 5,200 instead of 500, which cost $0.002.
 - **With `read_csv(..., nullstr = 'NA')`, empty values are null as well,** because you decided that they always are. In DuckDB and with PostgreSQL's `COPY`, they're empty texts then.
-- **What comes out of a pipe or `/dev/stdin` is read into memory as a whole,** so that a query can use it twice. More than the memory limit of a query is an error.
 - **With `union_by_name`, types that have nothing in common become text,** such as a number and a date. DuckDB picks one of them, and then fails at the first value that doesn't fit.
 - **With `union_by_name`, `BIGINT` and `DECIMAL(10, 2)` become `DECIMAL(18, 2)`,** so an integer with more than 16 digits is an error there. In DuckDB, it's `DECIMAL(21, 2)`.
-- **UUIDs in Parquet files are texts with small letters,** because there's no type for them. So `id = 'ABCD...'` with capital letters finds nothing, and in DuckDB and PostgreSQL it does.
 - **`http://` works as well as `https://`,** as in DuckDB. But if a server with `https://` says that the file is at an address with `http://`, that's an error.
 - **If a server can't send parts of a file, all of it is kept in memory.** More than the memory limit of a query is an error.
-- **A large `.csv.zst` or `.json.zst` takes more memory than before,** 233 instead of 103 MB for 773 MB of CSV, and with `zstd -1` also 11% more CPU time. In return, it's 2.8 to 3.5 times as fast on 8 cores. The other way was to keep one thread for it.
 - **`printf('%.2f', 2.675)` is 2.68,** because `2.675` is a decimal and gets rounded as one, like `round(2.675, 2)`. C and DuckDB first make a float of it, which is slightly smaller, and return 2.67.
 - **If a join makes far too many pairs of rows, it stops and the query starts again in another way,** once there are 32 million pairs and what's left would take at least four times as long as everything so far. Its files are read a second time then. If there's no better way after all, up to a fifth of the time was in vain.
 - **An average over a join can differ in the last digit from before,** if some tables are grouped before that. It's still calculated from the exact sum and count.
 
-- **What's calculated from an infinite date is null, unless it's a date or a timestamp itself.** So `valid_to - valid_from` is null for something that hasn't ended yet, and so is `extract(year FROM valid_to)`. In PostgreSQL, the first one is an error for dates and an infinite interval for timestamps, and the second one is `Infinity`. DuckDB returns a number without any meaning for two dates, and an error for two timestamps. If both timestamps are infinite in the same way, it's an error in both of them.
 - **`to_char` and `strftime` of an infinite date are null,** as in PostgreSQL. In DuckDB, they return `infinity`.
 - **A date plus a long interval is an error from the year 294247 on,** because there are no timestamps after that. In the others, it always is one, so they have the same limit. For intervals of up to 1,000 years, nothing checks it.
 - **A query with an interval above 292,000 years runs a second time from the start,** if that's only found out while it runs. Constants say it before. So it's only about intervals that are calculated, or come from a file or a text.
@@ -148,9 +132,6 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 From the [design](fixed-arrays.md). Nothing of it is built yet.
 
-- **Arrays such as `FLOAT[768]` can't have nulls in them,** as in pgvector. DuckDB allows them, but then every distance is an error.
-- **Next to a `FLOAT[]`, the numbers of a constant list are `FLOAT`s,** also if they're written as `1.2e-05`. In DuckDB, that makes all of it a `DOUBLE`. With us, that takes 4.5 times as long today, for digits that the vectors in the file don't have.
-- **`INTEGER[3]` and `TEXT[2]` stay an error** that says they aren't supported. PostgreSQL ignores the number, which would hide mistakes, and DuckDB has all of them.
 - **The cosine distance from a vector of zeros is `NaN`,** as today, and as in DuckDB and pgvector. In DataFusion, it's null.
 
 ## Waiting for Kuba

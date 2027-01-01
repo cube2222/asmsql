@@ -48,7 +48,7 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 - A `LIMIT` stops the work below it.
 - One call of `asmsql` can have several statements, such as `CREATE VIEW ...; SELECT ...`. Views only exist within that call, and nothing is stored between calls, except how a PostgreSQL server lets us in: which address answers, whether it encrypts, and which way of logging in it wants. Never a password or a key, and the URL alone says how safe a connection has to be.
 - Later, there may be sources such as a remote PostgreSQL. So decisions must not assume that reading a table again is cheap, or returns the same. If such a table is too large to read, looking up single rows should be possible.
-- Groups, sorts and joins have to fit in memory for now, or the query fails. Spilling to disk comes later, behind a flag that's off by default.
+- Groups, sorts and joins have to fit in memory for now, or the query fails. Spilling to disk is behind a flag that's off by default, and can have a limit for how much of the disk it takes.
 - The memory that reading a Parquet file takes counts towards the limit of a query.
 - It's fine if the process keeps freed memory for the next query.
 
@@ -92,6 +92,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 - Subqueries always become joins or constants, and never run once per row.
 - Everything that DuckDB can do with them should work, to any depth, also in expressions, and also if they're only connected by an inequality.
 - What happens with an error that no row of the outer query needs is up to whatever is fastest.
+- If two columns of a subquery have the same name, using it is an error, as in PostgreSQL and DataFusion. A `*` still returns both.
 - `WITH RECURSIVE` follows PostgreSQL: aggregates over the recursion, and having it on the inner side of an outer join, are errors in the second part, and so is another type there. But its name can be used twice. `SEARCH`, `CYCLE` and `USING KEY` are left out.
 - A recursion that certainly never ends is an error right away, as long as there are no false positives.
 
@@ -110,6 +111,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 - `string_agg` also takes numbers. A missing separator is an error.
 - Bytes have a type of their own, `BLOB`: for `bytea` in PostgreSQL, `binary` in Vortex, and bytes with a fixed length in Parquet. It's stored like a text, but only functions that make sense for bytes take it, such as `length` and `hex`.
 - Timestamps with nanoseconds have a type of their own, `TIMESTAMP_NS`, and aren't cut. The same goes for the time of a day, as `TIME_NS`.
+- UUIDs get a type of their own, so that it doesn't matter whether they're written with capital letters.
 - Whole numbers can be cast to dates.
 - Dates and timestamps can be infinite, as in PostgreSQL and DuckDB, such as `valid_to = 'infinity'`. That also goes for those in Parquet files.
 - Timestamps with a time zone are shown in the time zone of the machine.
@@ -141,6 +143,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 ### Writing files
 
 - If the file of a `COPY TO` already exists, it's replaced, but only once the new one is complete. So a query that fails doesn't destroy the old one.
+- If it replaces a file, it waits until the new one is really on the disk. So a power failure can't destroy both.
 
 ### Many files
 
@@ -155,6 +158,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 
 ### JSON and CSV
 
+- What comes from a pipe is only kept in memory if a query reads it more than once.
 - JSON files can have one object in each line, objects over several lines, or one large array of objects.
 - Column names and types come from a sample of the first rows while planning. That's 1,000 by default, and can be changed.
 - The parser is generated for these types. If a later value doesn't fit, it's fine to fail or even crash with a good message, or to return anything, as long as it's safe. A number with a fraction in a column of whole numbers is rounded.
@@ -189,11 +193,17 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - Expressions can be 1,000 levels deep. `AND` and `OR` don't count.
 - A recursion without a condition counts as endless, and so does a series with more than 280 trillion values.
 
+**Vectors**
+
+- Arrays such as `FLOAT[768]` can't have nulls in them. `INTEGER[3]` and `TEXT[2]` are an error.
+- Next to a `FLOAT[]`, the numbers of a constant list are `FLOAT`s, also if they're written as `1.2e-05`.
+
 **Names and operators**
 
 - `~` comes after `||`, and `LIKE` before `=`.
 - In `SELECT a + 1 AS b, b * 2`, a column called `b` comes first, also one of the query around it. If two items have the same name from `AS`, it's the last one.
 - `DISTINCT ON (a) ... ORDER BY b` works.
+- Window functions without an order, such as `row_number() OVER ()`, go by the one of a subquery, also within a `PARTITION BY`.
 - `0x1F` is 31.
 - If any statement in one call of `asmsql` has a mistake in its syntax, none of them runs.
 - `DESCRIBE` only returns the names and types of columns. `EXPLAIN` describes the plan in words and SQL.
@@ -201,7 +211,7 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 **Aggregates**
 
 - `count_if` of no rows is 0.
-- `approx_count_distinct` is exact with groups, or below 8M rows. `approx_quantile` is always exact.
+- `approx_count_distinct` is exact with groups, or below 8M rows. `approx_quantile` is exact with groups, and below 134M rows. `SUMMARIZE` is approximate for large tables.
 - `quantile_cont` of decimals is a float, and a fraction below 0 is an error.
 - `corr` is null if one side is always the same.
 
@@ -219,6 +229,7 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - A `RANGE` window over days with a time zone is an error if the zone changes its clocks.
 - `strptime`, `to_date` and `to_timestamp` need texts that fit the whole format. Except for `strptime`, they take formats as in C and as in PostgreSQL, like `to_char`.
 - In PostgreSQL's formats, the `T` in `DDTHH24` stands for itself.
+- What's calculated from an infinite date is null, unless it's a date or a timestamp itself.
 - `generate_series` over dates returns timestamps without a time zone.
 - `time_bucket(INTERVAL '6 hours', t, 'Europe/Warsaw')` starts at midnight there, also in summer. For steps back in time, days come before hours.
 - A list of days with a time zone that depends on the row only works in `FROM` and `unnest`.
@@ -244,6 +255,10 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 
 **Memory and speed**
 
+- Several threads share a large gzip or zstd file, or a row group, if others have nothing to do, although that takes more CPU time and memory altogether.
+- Independent parts of a statement run one after the other.
+- If a query with a `LIMIT` finds nothing in the first files on S3, it asks for all others at once.
+- An upload to S3 that's killed leaves parts there, which a rule for the bucket can remove.
 - Reading JSON and CSV counts towards the memory limit.
 - The process keeps at most 1 GB of freed memory, plus twice what the largest query has needed.
 - An `ASOF JOIN` stores the left table if the right one has at least 32 times as many rows. A constant counts as its time if it has a name.

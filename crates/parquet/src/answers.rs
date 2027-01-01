@@ -173,8 +173,8 @@ impl<'a> Questions<'a> {
                 all.len() - 1
             })
         }
-        // A kernel counts them faster.
-        if questions.iter().all(|question| *question == ListQuestion::Length) {
+        // A kernel counts them faster, and for numbers, there's a [reader](super::vectors) of its own.
+        if questions.iter().all(|question| *question == ListQuestion::Length) || questions.contains(&ListQuestion::Numbers) {
             return None;
         }
         let (mut wanted, mut places) = (vec![], vec![]);
@@ -189,6 +189,7 @@ impl<'a> Questions<'a> {
                 ListQuestion::PlaceOf(value) => Question::Place(wanted(value)),
                 ListQuestion::At(at) => Question::Value(place(*at)),
                 ListQuestion::IsAt(at) => Question::HasValue(place(*at)),
+                ListQuestion::Numbers => unreachable!("that was before"),
             };
             (question, ty)
         };

@@ -18,17 +18,17 @@ SELECT id, title FROM 'docs/*.parquet' WHERE lang = 'en' ORDER BY embedding <=> 
 
 ## What it could bring
 
-CPU time on one core for 50,000 vectors with 768 floats, in ms. The last column is an estimate, from what each part takes alone:
+CPU time of a whole call on one core for 50,000 vectors with 768 floats, in ms. The estimate came from what each part takes alone, but in memory that was mapped already. Mapping the file takes at least 10 ms more, and starting the program 3:
 
-| | DuckDB | Now | Limit | After step 1 |
+| | DuckDB | At first | Estimate | Measured after step 1 |
 |---|---|---|---|---|
-| Not compressed | 405 | 33 | 4 | 6 to 8 |
-| The same, with the vector in the query | 538 | 149 | 4 | 8 to 11 |
-| The same, and a filter leaves one row of 256 | 412 | 29 | Below 1 | 2 to 3 |
-| Snappy | 408 | 34 | 4, and copying | 12 to 16 |
-| zstd | 519 | 123 | Decompressing | 95 to 105 |
-| OpenAI's doubles, Snappy | 990 | 323 | Decompressing | 280 to 300 |
-| Vortex | | 2,458 | | 31, done |
+| Not compressed | 405 | 33 | 6 to 8 | 20 |
+| The same, with the vector in the query | 538 | 149 | 8 to 11 | 23 |
+| The same, and a filter leaves one row of 256 | 412 | 29 | 2 to 3 | 9 |
+| Snappy | 408 | 36 | 12 to 16 | 22 |
+| zstd | 519 | 121 | 95 to 105 | 107 |
+| OpenAI's doubles, Snappy | 990 | 323 | 280 to 300 | Not yet |
+| Vortex | | 2,458 | | 36, and 29 for normal lists |
 
 So files without compression gain a lot, those with Snappy on floats less, and the others hardly anything, because decompressing them takes most of the time. All four real datasets that we looked at use Snappy. For half of them, that's the good case, and for OpenAI's doubles the bad one.
 
@@ -41,7 +41,7 @@ list     [count, nulls?] [0.1] [0.2] [0.3]      made for each row
 vector                   [0.1] [0.2] [0.3]      right in the page
 ```
 
-**Any list without nulls has a vector in it,** 4 bytes after its start. So whoever can't do better makes lists as today, and nothing else has to change. A new `ListPart::Numbers` tells a reader that the numbers are enough.
+**Any list without nulls has a vector in it,** 4 bytes after its start. So whoever can't do better makes lists as today, and nothing else has to change. `ListQuestion::Numbers` asks a reader only for the numbers.
 
 **Parquet, step by step:**
 
@@ -50,7 +50,7 @@ vector                   [0.1] [0.2] [0.3]      right in the page
 3. **A vector that goes on in the next page** is put together, as lists are today. With pages of 1 MB, that's one in 341.
 4. **Everything else stays as it is:** nulls, other lengths, dictionaries, `BYTE_STREAM_SPLIT`, and short lists, whose levels aren't runs. A page decides that for itself.
 
-**Batches get smaller for wide columns.** 2,048 vectors are 6 MB, and don't fit into the cache. With about 256 of them, a page is still there when the distances are calculated. That only matters for compressed files, because others come from memory anyway. Whether it pays off is measured in step 1.
+**Smaller batches for wide columns** were an idea, because 2,048 vectors are 6 MB. They [brought nothing](../research/20270101-vectors.md#without-copying).
 
 **Files that nobody trusts:** a kernel gets a vector only if all its numbers are in the page. That's one comparison for each page if all have the same length, and one for each vector otherwise. The new test for that is a page whose runs promise more than there is.
 
@@ -84,7 +84,7 @@ vector                   [0.1] [0.2] [0.3]      right in the page
 
 ## Steps
 
-1. **Distances without copying,** for lists in Parquet as people have them today. And numbers of a constant list become `FLOAT` next to a `FLOAT[]`. The constants are done. **The bar:** the query over the plain file takes at most a third of today's time, over the file with Snappy at most half, and no query over lists gets slower. This one comes after step 2, because Parquet has just moved to a crate of its own.
+1. **Distances without copying,** for lists in Parquet as people have them today. And numbers of a constant list become `FLOAT` next to a `FLOAT[]`. **Done, but it misses its bars:** the query over the plain file should have taken at most a third of the time, so 11 ms, and takes 20. With Snappy, it should have been half, so 18 ms, and it's 22. They couldn't be met. A whole call takes at least 18 ms: 3 for starting the program, and 15 for [mapping the file and reading it once](../research/20270101-vectors.md#without-copying). The bars came from an estimate that had forgotten both. No other query over lists got slower.
 2. **Lists in Vortex,** with and without a fixed length, through the kernels for numbers. **Done:** the product takes 31 ms instead of 2,458, and `len(vector)` 3.
 3. **The type and the operators.** Mostly the front end.
 4. **Other numbers in files:** `FLOAT16` in Parquet, which is [planned anyway](small-fixes.md), and `halfvec`. Then `TINYINT[768]` with `sdot`, if somebody has such files. 50 GB/s with a byte for each number would be five times as fast as floats.

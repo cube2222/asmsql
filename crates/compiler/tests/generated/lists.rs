@@ -127,6 +127,9 @@ fn functions_with_constants() {
             let lists = lists(of, 30, &mut random);
             let views = Views::new(&lists, &mut random);
             let mut kinds = vec![ListKind::Length, ListKind::HasNulls, ListKind::FirstNull, ListKind::SortKey { with_list: false }, ListKind::SortKey { with_list: true }];
+            if of.is_float() {
+                kinds.push(ListKind::Numbers);
+            }
             for _ in 0..4 {
                 let (from, to) = (place(&mut random), place(&mut random));
                 kinds.extend([ListKind::Has(from), ListKind::Get(from), ListKind::Slice(from, to)]);
@@ -753,15 +756,16 @@ fn values_of_two_lists() {
                 list_of(of, &numbers.map(|number| Some(Item::Number(number))).collect::<Vec<_>>())
             };
             for function in [OfVectors::Dot, OfVectors::SquaredDistance, OfVectors::Cosine] {
-                let lists = [vector(&mut random), vector(&mut random)];
-                let views = Views::new(&lists, &mut random);
+                // Only the numbers, without what comes before them in a list.
+                let vectors = [vector(&mut random), vector(&mut random)].map(|list| ListFunction { of, kind: ListKind::Numbers }.apply_text(&list));
+                let views = Views::new(&vectors, &mut random);
                 let row = RowFunction::List { of, kind: ListRow::OfVectors(function) };
                 let kernel = Kernel::new(&row.generate().allocate(Pool::ALL));
                 let values: Vec<u64> = views.all()[..2].iter().flat_map(|text| [text.first, text.rest]).chain([0; 8]).collect();
                 let (mut result, mut work) = ([0u8; 8], TextWork { strings: null_mut(), stack: null_mut(), bitmap: null_mut() });
                 unsafe { run_rows(row, kernel.function(), &values, 1, result.as_mut_ptr(), &mut work) };
                 // The products can cancel each other out.
-                let (actual, expected) = (i64::from_le_bytes(result), row.apply(&[&lists[0], &lists[1]], &[]));
+                let (actual, expected) = (i64::from_le_bytes(result), row.apply(&[&vectors[0], &vectors[1]], &[]));
                 let float = |number: i64| if of == Type::Float32 { f32::from_bits(number as u32) as f64 } else { f64::from_bits(number as u64) };
                 let (actual, expected) = (float(actual), float(expected));
                 assert!((actual - expected).abs() < 1e-3 || actual.is_nan() && expected.is_nan(), "{function:?} of {len} values: {actual} instead of {expected}");

@@ -143,12 +143,23 @@ pub enum ListQuestion {
     At(i64),
     /// Whether there's one that isn't null.
     IsAt(i64),
+    /// Its numbers, right after each other, as the bytes of a text. If any of them is null, that has one more byte, and can have anything in it. Only for floats.
+    Numbers,
 }
 
 impl ListQuestion {
+    /// Whether these are about vectors: only their numbers, and maybe how many there are.
+    pub fn are_about_vectors(questions: &[ListQuestion]) -> bool {
+        questions.contains(&ListQuestion::Numbers) && questions.iter().all(|question| matches!(question, ListQuestion::Numbers | ListQuestion::Length))
+    }
+
     /// In which type the answers come, given that of the values.
     pub fn ty(&self, of: Type) -> ColumnType {
-        if let ListQuestion::At(_) = self { of.stored() } else { ColumnType::Int32 }
+        match self {
+            ListQuestion::At(_) => of.stored(),
+            ListQuestion::Numbers => ColumnType::Text,
+            _ => ColumnType::Int32,
+        }
     }
 }
 

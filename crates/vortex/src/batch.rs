@@ -10,13 +10,16 @@ use crate::{
     types::{DType, Kind, Meaning, Number, Shape, Step, Unit},
     values::{Content, Decoded, Elements, Room, Values},
 };
-use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ListPart, NumberDictionary, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, broken, require};
+use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ListPart, ListQuestion, NumberDictionary, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, broken, require};
+use ::kernels::generate::lists::count_of;
 use std::{cell::RefCell, collections::HashMap, ops::Range, ptr::null, sync::Arc};
 
 /// Some rows that follow each other, of which any column can be read. What was read is valid as long as this exists, and the entries of dictionaries as long as all [batches](Batches).
 pub struct Batch<'b, 'a> {
     from: &'b Batches<'a>,
     rows: Range<usize>,
+    /// Columns whose [vectors](Self::answer) somebody has asked for already, for which rows, and where they are among what's stored. Several functions can need the same ones.
+    vectors: Vec<(usize, Option<Vec<u32>>, usize)>,
 }
 
 /// Room for columns that no batch needs at the moment, so that nothing is allocated for each of them. It can be passed on to later [batches](Batches).
@@ -80,7 +83,7 @@ enum Numbers {
 
 impl<'b, 'a> Batch<'b, 'a> {
     pub(crate) fn new(from: &'b Batches<'a>, rows: Range<usize>) -> Self {
-        Batch { from, rows }
+        Batch { from, rows, vectors: vec![] }
     }
 
     /// Which rows of the file these are.
@@ -96,7 +99,7 @@ impl<'b, 'a> Batch<'b, 'a> {
             ColumnType::Int32 => self.numbers_in(column, rows, &self.from.spaces.int32, Numbers::Int32)?,
             ColumnType::Int64 => self.numbers_in(column, rows, &self.from.spaces.int64, Numbers::Int64)?,
             ColumnType::Text => match self.from.part_of_lists(column) {
-                Some(part) => self.lists_in(column, part, rows)?,
+                Some(part) => self.lists_in(column, Some(part), rows)?,
                 None => self.texts_in(column, rows)?,
             },
         };
@@ -268,7 +271,42 @@ impl<'b, 'a> Batch<'b, 'a> {
         Ok(Found::Codes(Texts { values: TextValues::Codes(values.cast(), dictionary), count: found, rows: count, valid }))
     }
 
-    fn lists_in(&self, column: usize, part: ListPart, rows: Option<&[u32]>) -> Result<Found> {
+    /// Whether [`Self::answer`] can be asked about a column.
+    pub fn has_vectors(&self, column: usize) -> Result<bool> {
+        let mut has_numbers = ListQuestion::are_about_vectors(self.from.questions(column));
+        Ok(has_numbers && self.from.pieces(column, self.rows.clone(), |piece, _, _| has_numbers &= piece.lists().has_numbers())? && has_numbers)
+    }
+
+    /// The answer to one of the questions about the lists in a column, for all rows or some of them: their [numbers](ListQuestion::Numbers), or how many these are.
+    pub fn answer(&mut self, column: usize, question: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
+        let part = (self.from.questions(column)[question] == ListQuestion::Length).then_some(ListPart::Count);
+        if part.is_none() {
+            if let Some((_, known, number)) = self.vectors.iter().find(|(of, known, _)| *of == column && (known.is_none() || known.as_deref() == rows)) {
+                let all = self.from.stored.borrow();
+                let Stored { values: Numbers::Lists(lists), valid, .. } = &all[*number] else { unreachable!("vectors are stored as lists") };
+                let (Some(rows), None) = (rows, known) else { return Ok(all[*number].batch()) };
+                let mut some: Vec<Bytes> = rows.iter().map(|row| lists.lists[*row as usize]).collect();
+                some.resize(rows.len().next_multiple_of(ROWS_PER_STEP), Bytes::default());
+                let stored = Stored { values: Numbers::Decoded(some), valid: only_some(valid.clone(), rows), _bytes: vec![] };
+                drop(all);
+                return Ok(self.keep(stored));
+            }
+            self.vectors.push((column, rows.map(<[u32]>::to_vec), self.from.stored.borrow().len()));
+        }
+        let Found::Rows(values, valid) = self.lists_in(column, part, rows)? else { unreachable!("somebody has asked before whether they have a fast way") };
+        let stored = match values {
+            Numbers::Lists(lists) if part.is_some() => {
+                let lengths = Numbers::Int32(in_space(lists.lists.iter().map(|list| count_of(list) as i64)));
+                self.from.spaces.lists.borrow_mut().push(lists);
+                Stored { values: lengths, valid, _bytes: vec![] }
+            }
+            values => Stored { values, valid, _bytes: vec![] },
+        };
+        Ok(self.keep(stored))
+    }
+
+    /// Without a part, it's only their numbers.
+    fn lists_in(&self, column: usize, part: Option<ListPart>, rows: Option<&[u32]>) -> Result<Found> {
         let spaces = &self.from.spaces;
         let (mut space, mut valid) = (spaces.lists.borrow_mut().pop().unwrap_or_default(), None);
         space.clear();
@@ -276,11 +314,18 @@ impl<'b, 'a> Batch<'b, 'a> {
             let (lists, segment) = (piece.lists(), self.from.segment(piece.segment));
             self.add_valid(&lists.valid, segment, of_piece.clone(), at, &mut valid);
             let some = rows.map(|rows| in_piece(rows, at, of_piece.len()));
-            lists.write(segment, &Rows { all: of_piece, some: some.as_deref() }, part, &mut space, &self.from.room);
+            let wanted = Rows { all: of_piece, some: some.as_deref() };
+            match part {
+                Some(part) => lists.write(segment, &wanted, part, &mut space, &self.from.room),
+                None => lists.write_vectors(segment, &wanted, &mut space, &self.from.room),
+            }
         })?;
         if !is_fast {
             spaces.lists.borrow_mut().push(space);
             return Ok(Found::NoFastWay);
+        }
+        if part.is_none() {
+            space.place_vectors();
         }
         if let Some(rows) = rows {
             valid = only_some(valid, rows);

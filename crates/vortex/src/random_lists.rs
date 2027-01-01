@@ -179,7 +179,42 @@ fn check(seed: u64) -> Vec<&'static str> {
             assert_eq!(*found, Bytes { rest: if found.has_address() { found.rest } else { Bytes::new(&bytes).rest }, ..Bytes::new(&bytes) }, "seed {seed}, row {row}: there are zeros after a short list");
         }
     }
+    if of.is_float() {
+        check_vectors(seed, &mut writer, (&column, &lists, of), &segment, &room);
+    }
     writer.names
+}
+
+/// Only the numbers of each list, without one around them. If some are null, it only has to say so.
+fn check_vectors(seed: u64, writer: &mut Writer, (column, lists, of): (&ListColumn, &[Option<Vec<Option<Value>>>], Type), segment: &[u8], room: &Room) {
+    writer.names.push("vectors");
+    let (mut space, width) = (ListSpace::default(), of.stored().width());
+    for _ in 0..3 {
+        space.clear();
+        let mut expected = vec![];
+        // From two pieces in the same batch.
+        for _ in 0..2 {
+            let start = writer.below(lists.len());
+            let all = start..lists.len().min(start + 1 + writer.below(BATCH / 2));
+            let some: Option<Vec<u32>> = writer.one_in(2).then(|| (0..all.len() as u32).filter(|_| writer.one_in(3)).collect());
+            column.write_vectors(segment, &Rows { all: all.clone(), some: some.as_deref() }, &mut space, room);
+            expected.extend(some.unwrap_or_else(|| (0..all.len() as u32).collect()).into_iter().map(|row| all.start + row as usize));
+        }
+        space.place_vectors();
+        assert_eq!(space.lists.len(), expected.len());
+        for (found, row) in space.lists.iter().zip(expected) {
+            let Some(list) = &lists[row] else { continue };
+            let numbers: Option<Vec<u8>> = list.iter().map(|value| if let Some(Value::Number(number)) = value { Some(number.to_le_bytes()[..width].to_vec()) } else { None }).collect::<Option<Vec<_>>>().map(|numbers| numbers.concat());
+            let found = bytes_of(found);
+            match numbers {
+                Some(numbers) => assert_eq!(found, numbers, "seed {seed}, row {row}: {list:?}, {:?}", writer.names),
+                None => {
+                    writer.names.push("vectors with nulls");
+                    assert_eq!(found.len(), list.len() * width + 1, "seed {seed}, row {row}: {list:?}, {:?}", writer.names);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -189,6 +224,6 @@ fn lists_with_random_encodings() {
     println!("{} have no fast way", names.iter().filter(|name| **name == "no fast way").count());
     names.sort_unstable();
     names.dedup();
-    names.retain(|name| ["all", "any order", "count", "first", "fixed length", "last", "lists", "numbers", "one after the other", "texts"].contains(name));
-    assert_eq!(names.len(), 10, "{names:?}");
+    names.retain(|name| ["all", "any order", "count", "first", "fixed length", "last", "lists", "numbers", "one after the other", "texts", "vectors", "vectors with nulls"].contains(name));
+    assert_eq!(names.len(), 12, "{names:?}");
 }

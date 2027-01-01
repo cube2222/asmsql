@@ -35,6 +35,7 @@ batch    2,048 rows. A column is only read once something asks for it
 | Only some rows | Up to a 20th of them are unpacked one by one. For more, reading all is as fast |
 | Texts with a dictionary, runs, or few different values | Codes with entries, so a function only runs once for each entry. For a few rows, only their entries are decoded |
 | Which texts match `LIKE '%x%'` | A search in the codes, see [the notes](../research/20261230-vortex.md#patterns) (`patterns.rs`) |
+| Only the numbers of lists with floats, for distances between vectors | They're unpacked one after the other, and no list is made of them |
 | Only how many values each list has, or the first or last ones | For the count, no value is read at all |
 | A number for each entry, in joins and groups by code | The number takes the place of the value, once for each run |
 
@@ -79,4 +80,4 @@ Only a query that needs such a column fails, with an error that says what's in i
 
 - **Encodings that aren't frozen,** because they could still change under the same name.
 - **`pco` and `zstd`,** which only files have that are made to be compact, `variant`, tensors, geographic types and unions.
-- **Without a fast way,** so through the simple decoder: structs with nulls, `f16`, UUIDs, decimals that are stored with 128 bits, and lists of any of these. That's far slower: before lists had a fast way, a query over them took about 75 times as long as over Parquet.
+- **Without a fast way,** so through the simple decoder: structs with nulls, `f16`, UUIDs, decimals that are stored with 128 bits, `FLOAT`s whose numbers have a dictionary (`alp` over `dict`), and lists of any of these. That's far slower: before lists had a fast way, a query over them took about 75 times as long as over Parquet.

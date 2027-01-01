@@ -12,7 +12,7 @@
 use crate::{
     array::{Array, Encoding},
     bits::Bits,
-    kernels::{Ranges, Stored, TOGETHER},
+    kernels::{Ranges, Stored, TOGETHER, as_bytes},
     numbers::{Column, Space, Target},
     packed::BLOCK,
     text_columns::{Buffers, Given, MOST_KEPT, Rows, Sources, TextColumn, TextSpace, WantedTexts, with_bytes},
@@ -59,6 +59,10 @@ pub struct ListSpace {
     starts: Space<i64>,
     lengths: Space<i64>,
     ranges: Ranges,
+    /// How many numbers of [vectors](ListColumn::write_vectors) there are.
+    numbers: usize,
+    /// Whether these have 64 bits.
+    is_wide: bool,
     values: ValueSpace,
 }
 
@@ -145,6 +149,21 @@ impl ListColumn {
         }
     }
 
+    /// Whether the values are numbers, which can be used [without making lists](Self::write_vectors).
+    pub fn has_numbers(&self) -> bool {
+        matches!(self.values, ValueColumn::Numbers(_))
+    }
+
+    /// The same for lists of which only the [numbers](extension::ListQuestion::Numbers) are needed. They stay where they are unpacked, and get their addresses [at the end](ListSpace::place_vectors).
+    pub fn write_vectors(&self, segment: &[u8], rows: &Rows, space: &mut ListSpace, room: &Room) {
+        self.find(segment, rows, space);
+        let ListSpace { lists, places, numbers, is_wide, values, .. } = space;
+        *is_wide = self.of.stored() == ColumnType::Int64;
+        let ValueColumn::Numbers(column) = &self.values else { unreachable!("only numbers are vectors") };
+        let counted = (&mut values.counted, &mut values.valid);
+        if *is_wide { add_vectors(segment, column, places, (&mut values.int64, numbers), counted, lists, room) } else { add_vectors(segment, column, places, (&mut values.int32, numbers), counted, lists, room) }
+    }
+
     /// Finds out which values the lists of some rows have.
     fn find(&self, segment: &[u8], rows: &Rows, ListSpace { places, starts, lengths, .. }: &mut ListSpace) {
         let first = rows.all.start;
@@ -217,6 +236,29 @@ impl ValueColumn {
             (Shape::Single(DType { kind: Kind::Text | Kind::Binary, .. }), _) => ValueColumn::Texts(TextColumn::of(array, given)?),
             _ => return None,
         })
+    }
+}
+
+/// Unpacks the numbers of some lists after those that are there already, and adds for each list how many bytes it has, and with which number it starts.
+fn add_vectors<T: Stored>(segment: &[u8], column: &Column, places: &[Range<usize>], (values, at): (&mut Space<T>, &mut usize), (counted, valid): (&mut usize, &mut Vec<u64>), lists: &mut Vec<Bytes>, room: &Room) {
+    let count = places.iter().fold(*at, |count, place| count.saturating_add(place.len()));
+    let bytes = count.checked_mul(size_of::<T>()).unwrap_or_else(|| broken(TOO_LONG));
+    if bytes > *counted && count > BATCH {
+        room.take(bytes - *counted, 1);
+        *counted = bytes;
+    }
+    values.make_room(count);
+    // Those that follow each other are unpacked as one.
+    for group in places.chunk_by(|a, b| a.end == b.start) {
+        let all = group[0].start..group[group.len() - 1].end;
+        let valid = each_part(&all, &column.valid, segment, valid, |rows| column.write(segment, rows.clone(), values, *at + rows.start - all.start));
+        for place in group {
+            let has_null = valid.is_some_and(|valid| place.clone().any(|value| valid[(value - all.start) / 64] >> ((value - all.start) % 64) & 1 == 0));
+            let len = place.len() * size_of::<T>() + has_null as usize;
+            require(len <= u32::MAX as usize, TOO_LONG);
+            lists.push(Bytes { first: len as u64, rest: (*at + place.start - all.start) as u64 });
+        }
+        *at += all.len();
     }
 }
 
@@ -296,6 +338,14 @@ impl ListSpace {
     pub fn clear(&mut self) {
         self.lists.clear();
         self.buffers.clear();
+        self.numbers = 0;
+    }
+
+    /// Gives vectors their addresses, once all of them are there, because nothing moves anymore.
+    pub fn place_vectors(&mut self) {
+        let ListSpace { lists, values, is_wide, .. } = self;
+        let (bytes, width) = if *is_wide { (as_bytes(values.int64.numbers_mut()), 8) } else { (as_bytes(values.int32.numbers_mut()), 4) };
+        lists.iter_mut().for_each(|vector| *vector = Bytes::new(&bytes[vector.rest as usize * width..][..vector.first as usize]));
     }
 
     /// For whoever needs it next, who has to count the memory again.

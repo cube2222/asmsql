@@ -114,6 +114,7 @@ pub fn question(column: &PipelineColumn) -> Option<ListQuestion> {
         ListKind::Position(item) if function.can_find(item) => ListQuestion::PlaceOf(value(item)),
         ListKind::Get(place) => ListQuestion::At(*place),
         ListKind::Has(place) => ListQuestion::IsAt(*place),
+        ListKind::Numbers => ListQuestion::Numbers,
         _ => return None,
     })
 }
@@ -124,9 +125,9 @@ mod tests {
     use crate::{Error, Schema};
     use compiler::Pipelines;
 
-    /// What a query wants of the columns `a`, a list of numbers, `t`, a list of texts, `i`, an interval, and `x`.
+    /// What a query wants of the columns `a`, a list of numbers, `t`, a list of texts, `i`, an interval, `x`, and `v`, a vector.
     fn wanted(sql: &str) -> Vec<WantedColumn> {
-        let types = [("a", Type::list(Type::Int64)), ("t", Type::list(Type::Text)), ("i", Type::Interval(compiler::IntervalKind::Parts)), ("x", Type::Int64)];
+        let types = [("a", Type::list(Type::Int64)), ("t", Type::list(Type::Text)), ("i", Type::Interval(compiler::IntervalKind::Parts)), ("x", Type::Int64), ("v", Type::list(Type::Float32))];
         let schema = Schema::unknown(types.map(|(name, ty)| (name.to_string(), ty)));
         let query = compiler::parse(sql, |_| Ok::<_, Error>(schema.clone())).unwrap();
         InFiles::new(&Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap().scan, &types.map(|(_, ty)| ty)).wanted.columns
@@ -150,6 +151,14 @@ mod tests {
         // Functions of answers aren't questions of their own, and others need the whole list.
         assert!(of("SELECT upper(t[1]) FROM t").1.contains(&At(1)));
         assert_eq!(of("SELECT list_sort(a), a[1] FROM t"), (ListPart::All, vec![]));
+        // Distances only need the numbers, unless something else needs the list.
+        for function in ["list_distance(v, [1, 2.5])", "list_dot_product(v, v)", "list_cosine_distance([1.2e-05, 2], v)"] {
+            for sql in ["SELECT {} FROM t", "SELECT max({}) FROM t", "SELECT 1 FROM t WHERE {} < 0.5", "SELECT 1 FROM t ORDER BY {} LIMIT 10"] {
+                let sql = sql.replace("{}", function);
+                assert!(ListQuestion::are_about_vectors(&of(&sql).1), "{sql} asks for {:?}", of(&sql).1);
+            }
+        }
+        assert_eq!(of("SELECT v FROM t ORDER BY list_distance(v, [1, 2.5]) LIMIT 10").1, []);
     }
 
     #[test]

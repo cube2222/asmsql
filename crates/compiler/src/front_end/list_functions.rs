@@ -436,9 +436,12 @@ fn vectors(expr: &ast::Expr, arguments: &[ast::Expr], function: OfVectors, is_op
     let to = if types.contains(&Type::Float32) && !needs_more { Type::Float32 } else { Type::Float64 };
     let [first, second] = lists.map(|list| if values_of(list.ty) == Some(to) { Ok(list) } else { lists::cast(list, to, false) });
     let (first, second) = (first?, second?);
-    let [first_length, second_length] = [&first, &second].map(|list| lists::length(list.clone()));
-    let has_nulls = [&first, &second].map(|list| of_list(ListKind::HasNulls, list.clone()));
-    let result = of_row(ListRow::OfVectors(function), first, vec![second]);
+    // Only their numbers, because these can stay where they are in a file.
+    let [first, second] = [first, second].map(|list| of_list(ListKind::Numbers, list));
+    let [first_length, second_length] = [&first, &second].map(|vector| Expr::of_text(TextFunction::Length, vector.clone()));
+    // Each null adds a byte to all of them.
+    let has_nulls = [&first_length, &second_length].map(|length| Expr::compare(Comparison::Ne, calculation(Arithmetic::Remainder, length.clone(), long(2), Type::Int64), long(0)));
+    let result = Expr::of_row(RowFunction::List { of: to, kind: ListRow::OfVectors(function) }, vec![first, second]);
     let float = |value: f64| types::float(value, to);
     let result = match (function, is_opposite) {
         (OfVectors::SquaredDistance, _) => Expr::of_float(FloatFunction::SquareRoot, result),

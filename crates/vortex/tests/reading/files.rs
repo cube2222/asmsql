@@ -2,7 +2,7 @@
 //! readers have to return the same.
 
 use crate::common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed, some_rows};
-use extension::{Column, TextPattern, Type, Zone, float_order};
+use extension::{Bytes, Column, ListPart, ListQuestion, TextPattern, Type, Zone, float_order};
 use runtime::{Engine, Options, Value};
 use std::{
     collections::BTreeSet,
@@ -153,6 +153,51 @@ fn only_some_rows() {
             }
         }
     }
+}
+
+/// Several functions can need the numbers of the same lists, each in other rows.
+#[test]
+fn vectors_in_any_order() {
+    let (mut state, mut checked) = (1, 0);
+    let mut below = |n: usize| random::next(&mut state) as usize % n;
+    for name in ["nested", "small_nested.0_54"] {
+        let file = InMemory::open(file(name)).unwrap();
+        for (number, (_, sql, ty)) in columns(&file).into_iter().enumerate() {
+            let Type::List(of @ (Type::Float32 | Type::Float64)) = ty else { continue };
+            let (all, memory) = (read(&file, number, ty), Limited::new(100 << 20));
+            let fetched = block_on(file.read(&[number], 0..file.rows())).unwrap();
+            let scan = file.scan(&fetched, &memory).with_parts(vec![(number, ListPart::All, &[ListQuestion::Length, ListQuestion::Numbers])]);
+            for _ in 0..10 {
+                let mut batches = scan.batches(&[(number, ty)], 0..file.rows());
+                while let Some(mut batch) = batches.next() {
+                    // The numbers of one of these columns have a dictionary, which has no fast way for 32 bits.
+                    if !batch.has_vectors(0).unwrap() {
+                        continue;
+                    }
+                    let rows = batch.rows();
+                    for _ in 0..4 {
+                        let one_in = 1 + below(4);
+                        let some: Vec<u32> = (0..rows.len() as u32).filter(|_| below(one_in) == 0).collect();
+                        let some = (below(3) > 0).then_some(some);
+                        let [lengths, vectors] = [0, 1].map(|question| batch.answer(0, question, some.as_deref()).unwrap());
+                        for (i, row) in some.unwrap_or_else(|| (0..rows.len() as u32).collect()).into_iter().enumerate() {
+                            let is_valid = vectors.valid.is_null() || unsafe { *vectors.valid.add(i / 8) } >> (i % 8) & 1 == 1;
+                            let found = if is_valid {
+                                let (count, vector) = unsafe { (*lengths.values.cast::<i32>().add(i), (*vectors.values.cast::<Bytes>().add(i)).bytes()) };
+                                assert_eq!(vector.len(), count as usize * of.stored().width());
+                                Value::of_bytes(&[&count.to_le_bytes()[..], vector].concat(), ty).to_string()
+                            } else {
+                                "NULL".into()
+                            };
+                            assert_eq!(found, all[rows.start + row as usize], "{name}, {sql}, row {}", rows.start + row as usize);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 5000, "only {checked} vectors");
 }
 
 /// Threads that take turns with the rows of a file open each piece of it together.

@@ -4,7 +4,7 @@ use crate::{
     common::Random,
     handmade::*,
     parquet_writer::{
-        BOOLEAN, BYTE_ARRAY, BYTE_STREAM_SPLIT, DELTA_BINARY_PACKED, DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64, INT96, PLAIN, RLE, RLE_DICTIONARY, Struct, varint, zigzag,
+        BOOLEAN, BYTE_ARRAY, BYTE_STREAM_SPLIT, DELTA_BINARY_PACKED, DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, DOUBLE, FIXED_LEN_BYTE_ARRAY, INT32, INT64, INT96, PLAIN, RLE, RLE_DICTIONARY, Struct, varint, zigzag,
     },
 };
 use ::random::zstd::{sequence, with_any_matches};
@@ -372,6 +372,17 @@ pub const PLACES: &[(&str, Expected, fn() -> Place)] = &[
         let queries = strings(&["SELECT a FROM t", "SELECT CAST(a AS VARCHAR) FROM t", "SELECT cardinality(a) FROM t"]);
         Place { queries, ..of(vec![Chunk { in_lists: true, ..chunk(INT64, vec![dictionary(1, numbers([5])), page]) }], 1) }
     }),
+    // Vectors, whose numbers stay where they are in the page. Their runs repeat, so these are only compared.
+    ("vectors that are fine", Works, || vectors([levels(0, 1), levels(1, 7)].concat().repeat(100), levels(3, 800), 800, 800, 100)),
+    ("fewer numbers than the vectors have", Error, || vectors([levels(0, 1), levels(1, 7)].concat().repeat(100), levels(3, 800), 800, 700, 100)),
+    ("fewer levels than the vectors have", Error, || vectors([levels(0, 1), levels(1, 7)].concat().repeat(99), levels(3, 800), 800, 800, 100)),
+    ("more levels than the vectors have", Safe, || vectors([levels(0, 1), levels(1, 7)].concat().repeat(200), levels(3, 1600), 800, 800, 100)),
+    ("fewer vectors than rows", Error, || vectors([levels(0, 1), levels(1, 7)].concat().repeat(50), levels(3, 400), 400, 400, 100)),
+    ("vectors that only start", Safe, || vectors(levels(0, 1).repeat(800), levels(3, 800), 800, 800, 100)),
+    ("vectors whose levels don't end", Error, || vectors([levels(0, 1), levels(1, 7)].concat().repeat(100), levels(3, 1 << 40), 1 << 40, 800, 100)),
+    ("vectors that are null, but go on", Safe, || vectors([levels(0, 1), levels(1, 7)].concat().repeat(100), levels(0, 800), 800, 0, 100)),
+    ("a vector with 2^40 numbers", Error, || vectors([levels(0, 1), levels(1, (1 << 40) - 1)].concat(), levels(3, 1 << 40), 1 << 40, 800, 1)),
+    ("a vector with 2^40 nulls", Error, || vectors([levels(0, 1), levels(1, (1 << 40) - 1)].concat(), levels(2, 1 << 40), 1 << 40, 0, 1)),
     ("lists of texts beyond their dictionary", Error, || {
         let page = list_page(16, RLE_DICTIONARY, [levels(0, 16), levels(3, 16)], repeated(77, 16, 8));
         of(vec![Chunk { in_lists: true, ..chunk(BYTE_ARRAY, vec![dictionary(1, texts([(5, &b"hello"[..])])), page]) }], 16)
@@ -498,6 +509,19 @@ fn data_of_lists(values: i64, levels: [Vec<u8>; 2], count: i64) -> Page {
 fn lists(page: Page, rows: i64) -> Place {
     let queries = strings(&["SELECT a FROM t", "SELECT a[2], a FROM t WHERE a[1] = 7", "SELECT a[1], a[-1], list_position(a, 7) FROM t", "SELECT a[a[1]] FROM t", "SELECT cardinality(a) FROM t", "SELECT unnest(a) FROM t", "SELECT a, count(*) FROM t GROUP BY a"]);
     Place { queries, ..of(vec![Chunk { in_lists: true, ..chunk(INT64, vec![page]) }], rows) }
+}
+
+/// The same as floats of which distances only need the numbers, given the levels, how many of them the page claims to have, how many numbers there are, and how many rows.
+fn vectors(repetition: Vec<u8>, definition: Vec<u8>, levels: i64, count: i64, rows: i64) -> Place {
+    let values = numbers((0..count).map(|number| (number as f64 / 7.0).to_bits() as i64));
+    let pages = |page: Page| of(vec![Chunk { in_lists: true, ..chunk(DOUBLE, vec![page]) }], rows);
+    let queries = strings(&[
+        "SELECT list_dot_product(a, a) FROM t",
+        "SELECT list_distance(a, [1, 2, 3, 4, 5, 6, 7, 8]) FROM t ORDER BY 1 LIMIT 10",
+        "SELECT list_cosine_distance(a, [1, 2, 3, 4, 5, 6, 7, 8]) FROM t WHERE a[1] > 3",
+        "SELECT a, list_dot_product(a, a) FROM t",
+    ]);
+    Place { queries, ..pages(list_page(levels, PLAIN, [repetition, definition], values)) }
 }
 
 /// They are put together with some text, which would be written far away.

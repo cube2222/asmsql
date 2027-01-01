@@ -5,7 +5,7 @@ use crate::{
     common::{Random, TestColumn},
     nested::{NestedColumn, Node, random_nested},
     parquet_writer::{Contents, write_nested},
-    random_columns::{ListColumn, random_column, random_lists},
+    random_columns::{ListColumn, random_column, random_lists, random_vectors},
 };
 use compiler::IntervalKind;
 use runtime::{Filtering, Type};
@@ -21,7 +21,7 @@ pub struct File {
 pub fn file(seed: u64) -> File {
     let mut random = Random(seed);
     let most = *random.pick(&[10, 300, 3000, 3000, 10_000]);
-    let rows = random.below(most + 1);
+    let mut rows = random.below(most + 1);
     let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
     columns.extend((0..1 + random.below(3)).map(|i| random_column(i, rows, &mut random)));
     if random.below(5) == 0 {
@@ -35,7 +35,13 @@ pub fn file(seed: u64) -> File {
         let values = (0..rows).map(|_| (random.below(9) > 0).then(|| random.below(texts.len()) as i64)).collect();
         columns.push(TestColumn { texts, ..TestColumn::new("bytes_1", Type::Blob, values, true) });
     }
-    let lists: Vec<ListColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| random_lists(i, rows, &mut random)).collect();
+    let mut lists: Vec<ListColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| random_lists(i, rows, &mut random)).collect();
+    let has_vectors = random.below(4) == 0;
+    if has_vectors {
+        // There are fewer of them if they're long.
+        lists.push(random_vectors(rows, &mut random));
+        rows = rows.min(lists.last().expect("it was just added").starts.len() - 1);
+    }
     let nested: Vec<NestedColumn> = (0..*random.pick(&[0, 0, 1, 1, 2])).map(|i| {
         let depth = 1 + random.below(4);
         random_nested(i, rows, depth, &mut random)
@@ -89,6 +95,9 @@ pub fn file(seed: u64) -> File {
     queries.extend((0..3).map(|_| random.pick(&others).clone()));
     let others: Vec<String> = lists.iter().flat_map(|name| queries_for_lists(name, &mut random)).collect();
     queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
+    if has_vectors {
+        queries.extend(["SELECT list_dot_product(v, v) FROM t", "SELECT id, list_distance(v, v) AS d FROM t WHERE id % 7 < 3 ORDER BY d DESC LIMIT 20"].map(str::to_string));
+    }
     let others: Vec<String> = fields.iter().flat_map(|name| queries_for_fields(name, random.pick(&names).clone().as_str())).collect();
     queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
     let others: Vec<String> = maps.iter().flat_map(|name| queries_for_maps(name)).collect();

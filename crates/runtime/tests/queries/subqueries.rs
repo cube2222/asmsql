@@ -681,7 +681,7 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
     let options = [
         ("usual".to_string(), default.clone(), JoinOptions::default()),
         ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, first_rounds: Some(1), ..default.clone() }, JoinOptions::default()),
-        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), first_rounds: Some(2), ..default.clone() }, JoinOptions { added_filters: if seed % 2 == 0 { AddedFilters::NeverKept } else { AddedFilters::AlwaysKept }, ..random(seed) }),
+        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), most_grouped: Some(1 + seed as usize % 4), first_rounds: Some(2), ..default.clone() }, JoinOptions { added_filters: if seed % 2 == 0 { AddedFilters::NeverKept } else { AddedFilters::AlwaysKept }, ..random(seed) }),
         ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, grouping: GroupingTables::Always(seed + 1), ..default.clone() }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
         ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),

@@ -65,6 +65,9 @@ const ROWS_PER_GROUP: f64 = 2.0;
 /// Tables with a filter are read before anything is grouped if they have at most one in this many of the rows.
 const FAR_SMALLER: usize = 8;
 
+/// How often tables are grouped for a query, also by those that group some of them for it. If it's more, something undoes that each time, and planning would never end.
+const MOST_GROUPED: usize = 100;
+
 /// Stands for the tables that are grouped, in the tree of the others.
 const GROUPED: usize = usize::MAX;
 
@@ -127,9 +130,15 @@ impl Planner<'_> {
             return true;
         }
         let Chosen { groups, plan, tables, most } = chosen;
+        let reader = self.in_the_end(number);
+        self.states[reader].grouped += 1;
+        if self.states[reader].grouped > self.options.most_grouped.unwrap_or(MOST_GROUPED) {
+            debug_assert!(self.options.most_grouped.is_some(), "grouping tables doesn't come to an end: {}", self.describe(&plan));
+            self.note(|_| format!("the tables of query {reader} were grouped too often before they are joined, so it runs without that"));
+            return self.join_without_groups(reader);
+        }
         let names = (0..Query::new(groups.clone(), vec![]).columns().len()).map(|number| number.to_string()).collect();
         let groups = self.add(Query::new(groups, names));
-        debug_assert!(self.states.iter().filter(|state| state.groups_for.is_some()).count() < 200, "grouping tables doesn't come to an end: {}", self.describe(&plan));
         debug_assert!(plan.queries().contains(&groups), "it reads the one that comes next");
         let (query, state) = (&mut self.program.queries[number], &mut self.states[number]);
         let before = Before { plan: std::mem::replace(&mut query.plan, plan), outputs: query.outputs.clone(), pairs: state.pairs.take() };
@@ -140,6 +149,14 @@ impl Planner<'_> {
         state.before_groups.get_or_insert(before);
         self.note(|planner| format!("query {groups} groups some tables of query {number} before they are joined: {}", planner.describe(&planner.program.queries[number].plan)));
         true
+    }
+
+    /// The query for which one groups tables, or for which the query groups that this one is for, and so on.
+    fn in_the_end(&self, mut number: usize) -> usize {
+        while let Some((reader, ..)) = &self.states[number].groups_for {
+            number = *reader;
+        }
+        number
     }
 
     /// The best tables to group.
@@ -172,11 +189,18 @@ impl Planner<'_> {
             return None;
         }
         let known = plan.known_columns();
+        // If this query groups tables for another one, some results may have joined these since then, just to filter their rows. Grouping all the others would be the same query once more, which
+        // gets the same filters again, and so on forever. So each of them has to have fewer tables than the one that it's for.
+        let is_filter = |input: &JoinInput| matches!(input, JoinInput::Table { origin: Origin::Stored(part), .. } if state.narrowed_by.contains(part));
+        let to_group: BTreeSet<usize> = (0..inputs.len()).filter(|input| matches!(inputs[*input], JoinInput::Table { .. }) && !is_filter(&inputs[*input])).collect();
         let mut all = vec![];
         for tables in tree.to_group(&numbering) {
             let own = tables.part.tables();
             // Without any others that have matches of their own, nothing comes more often.
             if state.failed_groups.contains(&own) || sizes.copied.iter().all(|table| own.contains(table)) {
+                continue;
+            }
+            if state.groups_for.is_some() && to_group.iter().all(|table| own.contains(table)) {
                 continue;
             }
             let Some(grouped) = Grouped::new(plan, inputs, &numbering, &known, tables) else { continue };

@@ -83,6 +83,9 @@ pub struct OptimizerOptions {
     pub only_outer_values: bool,
     /// What it does without.
     pub without: BTreeSet<Optimization>,
+    /// How often tables are grouped for a query before they are joined. If it would happen more often, the query runs without any of these groups. `None` is far more than any needs, so it
+    /// only matters if something undoes that each time.
+    pub most_grouped: Option<usize>,
     /// How many rounds of a recursion are planned one by one, before all others [run at once](Then::Repeat). `None` decides that by how long they take.
     pub first_rounds: Option<usize>,
     /// How many bits groups keep at most of a [best row](Optimization::BestRows). If it's larger, it's read again, or the rows are sorted. `None` is a good number.
@@ -268,6 +271,8 @@ struct State {
     /// What that one was before there were any groups, and whether it has gone back to that because a value failed.
     before_groups: Option<group_first::Before>,
     has_failed_groups: bool,
+    /// How often tables were grouped for it, also by those that do that for it.
+    grouped: usize,
     /// A table with a filter whose rows are needed before it's decided about groups.
     reads_first: Option<usize>,
     /// The inputs that turned out to have too many groups.
@@ -294,7 +299,7 @@ struct State {
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], added_filter: None, in_vain: None, before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, groups_for: None, before_groups: None, has_failed_groups: false, reads_first: None, failed_groups: vec![], pairs: None, has_many_pairs: false, tried: 0, large: None, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], added_filter: None, in_vain: None, before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, groups_for: None, before_groups: None, has_failed_groups: false, grouped: 0, reads_first: None, failed_groups: vec![], pairs: None, has_many_pairs: false, tried: 0, large: None, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
     }
 }
 

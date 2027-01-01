@@ -231,6 +231,10 @@ const LARGEST_CHUNK: usize = 1 << 17;
 /// So this is only for keeping queries from needing more and more memory.
 const MANY: usize = (256 << 20) / 8;
 
+/// They also do once this much of the memory is in use, in percent. Finding the rows that aren't needed takes as much as all of them again, and [up to a quarter](crate::sort) of that in addition. So
+/// it would be too late at half of it.
+const WHILE_THERE_IS_ROOM: usize = 40;
+
 /// A thread's end of the result.
 pub struct Writer<'a> {
     shared: &'a Results<'a>,
@@ -409,7 +413,7 @@ impl<'a> Writer<'a> {
     /// Whether rows have to be left out, given how many numbers were just added.
     fn has_to_leave_out(&self, new: usize) -> bool {
         let all = self.shared.collected.fetch_add(new, Relaxed) + new;
-        (all >= MANY || self.shared.memory.is_scarce()) && self.count_numbers() >= self.leave_out_at
+        (all >= MANY || self.shared.memory.is_over(WHILE_THERE_IS_ROOM)) && self.count_numbers() >= self.leave_out_at
     }
 
     /// Only keeps the first rows of each group. The strings of the last rows don't have a copy yet.

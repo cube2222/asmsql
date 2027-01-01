@@ -6,7 +6,8 @@
 //! asmsql "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
-use runtime::{Cancel, Engine, Folder, GroupsFirst, Init, Optimization, Options, QueryResult, SkipOptions, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
+use parquet::{ParquetFormat, ParquetOptions, SkipOptions};
+use runtime::{Cancel, Engine, Folder, GroupsFirst, Init, Optimization, Options, QueryResult, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
     env,
     fs::File,
@@ -64,7 +65,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
-    let mut options = Options::default();
+    let (mut options, mut of_parquet) = (Options::default(), ParquetOptions::default());
     if let Some(megabytes) = take_number(&mut args, "--query-memory") {
         options.query_memory = megabytes << 20;
     }
@@ -86,7 +87,7 @@ fn main() -> ExitCode {
     let leaves_out_init = args.iter().position(|a| a == "--no-init").map(|i| args.remove(i)).is_some();
     options.record = args.iter().position(|a| a == "--record").map(|i| args.remove(i)).is_some();
     while let Some(name) = take_value(&mut args, "--without") {
-        if options.skip.without(&name) {
+        if of_parquet.skip.without(&name) {
             continue;
         }
         let Some(optimization) = Optimization::ALL.into_iter().find(|optimization| optimization.to_string() == name) else {
@@ -117,7 +118,11 @@ fn main() -> ExitCode {
         };
     }
     let can_spill = options.spill.to.is_some();
-    let engine = Engine::new(options).with_format(vortex::VortexFormat::default()).with_source(postgres::Postgres);
+    // The engine works without any of these.
+    let engine = Engine::new(options)
+        .with_format(ParquetFormat { options: of_parquet })
+        .with_format(vortex::VortexFormat::default())
+        .with_source(postgres::Postgres);
     let (mut start, mut is_first) = (Instant::now(), true);
     let done = engine.run_all(sql, &Cancel::new(), |result| {
         let total = start.elapsed();

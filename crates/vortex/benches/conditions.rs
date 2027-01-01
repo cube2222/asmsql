@@ -93,7 +93,7 @@ fn main() {
         read(&[0..file.rows()], Conditions::default(), &mut |batch| values.extend(batch));
         let filter = (!values.is_empty()).then(|| {
             // This reads the same from memory, and hardly has to do anything else.
-            let mut engine = Engine::new(Options { threads: 1, ..Options::default() });
+            let mut engine = Engine::new(Options { threads: 1, ..Options::default() }).with_format(parquet::ParquetFormat::default());
             engine.add("m", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&values)), ("y".into(), MemoryColumn::int64(&values))]));
             let time = |sql: &str| best(|| _ = black_box(engine.query(sql).unwrap()));
             time(&format!("SELECT sum(y) FROM m WHERE x {} {}", &text[at..=at], all[0].constant)) - time("SELECT bit_xor(x) FROM m")

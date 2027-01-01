@@ -5,11 +5,11 @@ use super::{
     metadata::{Codec, Encoding, Page, PageKind},
 };
 use extension::{ReadMemory, require};
-use ::kernels::zstd::{self, Task};
+use kernels::zstd::{self, Task};
 use std::{mem::swap, vec::IntoIter};
 
 /// The most pages to decompress at once, and how many compressed blocks they can have.
-const AT_ONCE: usize = ::kernels::generate::zstd::LANES;
+const AT_ONCE: usize = kernels::generate::zstd::LANES;
 
 pub struct Pages<'a> {
     pages: IntoIter<Page<'a>>,
@@ -127,7 +127,7 @@ impl<'a> Pages<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parquet::{content::PADDING, unlimited};
+    use crate::{content::PADDING, unlimited};
 
     /// Pages with 100 rows each, the content of every one, and the bytes that they are in.
     fn pages(count: usize, len: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

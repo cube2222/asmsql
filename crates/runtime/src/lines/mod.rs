@@ -426,9 +426,10 @@ impl FileFormat for CsvFormat {
         &options::CSV
     }
 
-    /// Anything can be CSV.
-    fn recognizes(&self, _: &[u8]) -> bool {
-        true
+    /// Any text can be CSV, but not what's certainly something else, such as a Parquet or an Excel file.
+    fn recognizes(&self, start: &[u8]) -> bool {
+        // All of a pipe can be there, which would take a while. And a zero later on can also be a mistake in a text.
+        !start[..start.len().min(4096)].contains(&0)
     }
 
     fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {

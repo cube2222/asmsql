@@ -4,8 +4,8 @@ use super::{
     metadata::{Codec, Page},
     thrift::Reader,
 };
-pub use ::kernels::{FIRST_STEP, PADDING, Piece};
-use ::kernels::{decompress, generate::decode::{DECODE_SLACK, LARGEST_GROUP}, snappy, zstd};
+pub use kernels::{FIRST_STEP, PADDING, Piece};
+use kernels::{decompress, generate::decode::{DECODE_SLACK, LARGEST_GROUP}, snappy, zstd};
 use extension::{Buffer, Counted, ROWS_PER_STEP, ReadMemory, require};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
@@ -319,8 +319,8 @@ const TOO_SHORT: &str = "a page has less in it than it should";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parquet::{metadata::{Encoding, PageKind}, unlimited};
-    use ::kernels::compress::deflate;
+    use crate::{metadata::{Encoding, PageKind}, unlimited};
+    use kernels::compress::deflate;
     use random::{Random, guard::Guarded, snappy::random_page, zstd::compress};
 
     /// Goes through the content in steps of random sizes.

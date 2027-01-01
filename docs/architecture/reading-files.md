@@ -10,7 +10,7 @@ How Parquet, JSON and CSV files are read, also from S3.
 
 ## What formats do, and what the engine does
 
-Parquet, CSV and JSON are only known to the engine as a list of formats (`runtime/src/formats.rs`). Everything that they share with it is in the crate `extension`. `runtime/src/formats/tiny.rs` is a whole format in 200 lines, and shows how to write one.
+The engine only knows a list of formats. CSV and JSON are always in it (`runtime/src/formats.rs`). Parquet is the crate `parquet`, and Vortex the crate `vortex`, and `crates/cli/src/main.rs` adds both with `with_format`. Everything that they share with the engine is in the crate `extension`, and the generated code for files is in `kernels`. `runtime/src/formats/tiny.rs` is a whole format in 200 lines, and shows how to write one.
 
 | | Does |
 |---|---|
@@ -231,6 +231,7 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 
 - `crates/extension/src/`: `format.rs`, `table.rs`, `reader.rs`, `batch.rs`, `wanted.rs`, `best.rs`, `fetch.rs`
 - `crates/runtime/src/`: `file_table.rs`, `from_file.rs`, `skipping.rs`, `growing.rs` for everything around formats
-- `crates/runtime/src/`: `parquet/`, `broken.rs`, `lines/`, `web/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
+- `crates/parquet/src/`: reading Parquet files
+- `crates/runtime/src/`: `broken.rs`, `lines/`, `web/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
 - `crates/kernels/src/`: Snappy, zstd and gzip, and all kernels for files in `generate/`, such as `decode.rs` and `levels.rs` for Parquet, and `lines/` for CSV and JSON
 - `crates/runtime/tests/broken/`: broken files

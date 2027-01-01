@@ -2,19 +2,19 @@
 
 mod answers;
 mod column;
-pub mod content;
+mod content;
 mod index;
 mod item_texts;
 mod lists;
 mod metadata;
 mod pages;
-pub mod parts;
+mod parts;
 mod present;
 mod runs;
 mod search;
 mod strings;
 mod text;
-pub mod thrift;
+mod thrift;
 mod wide;
 
 use answers::Questions;
@@ -22,15 +22,15 @@ use column::{Buffers as ColumnBuffers, ColumnReader};
 use content::{PADDING, PageBuffer};
 use item_texts::{ItemBuffers, ItemTexts};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
-use parts::{Opening, Part, PartOptions, Sharing, Work};
+pub use parts::PartOptions;
+use parts::{Opening, Part, Sharing, Work};
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, PartOfColumn, Page, Physical, Presence, RowGroup, Schemas, TAIL, footer_len};
 use futures_util::{FutureExt, StreamExt, future, stream::{self, Stream}};
 use present::{PresentBuffers, PresentReader, PresentValues};
-pub use runs::bits_at;
 use runs::Definition;
 use search::Searches;
-use ::kernels::generate::{decode::Conversion, lists::values_of};
+use kernels::generate::{decode::Conversion, lists::values_of};
 use extension::{
     BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, End, Error, Facts, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart,
     ListValue, ListValues, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch, ReadMemory, ReadWith,
@@ -106,7 +106,7 @@ impl SkipOptions {
 
 /// How a scan finds out what it doesn't have to read.
 #[derive(Clone, Default)]
-pub(crate) struct Skipping {
+struct Skipping {
     searches: Option<Arc<Searches>>,
     pages: Option<Arc<PageFilter>>,
     /// Whether only the pages with needed rows are fetched, if the file isn't in memory.
@@ -380,11 +380,12 @@ pub struct Morsel {
 /// How many row groups have their Bloom filters read at the same time, ahead of the others.
 const ASKED_AT_ONCE: usize = 64;
 
+#[derive(Default)]
 pub struct ParquetFormat {
     pub options: ParquetOptions,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct ParquetOptions {
     pub parts: PartOptions,
     pub skip: SkipOptions,
@@ -421,7 +422,7 @@ struct ParquetOpener {
 }
 
 impl Opener for ParquetOpener {
-    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>> {
         Box::pin(async move {
             let error = |source| Error::Io { name: file.name(), source };
             let mut end = file.read_end(USUAL_END).await.map_err(error)?;
@@ -440,12 +441,12 @@ impl Opener for ParquetOpener {
         true
     }
 
-    fn table(self: Arc<Self>, files: Vec<OpenFile>, _: Option<Arc<dyn Table>>) -> BoxFuture<extension::Result<Arc<dyn Table>>> {
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, _: Option<Arc<dyn Table>>) -> BoxFuture<Result<Arc<dyn Table>>> {
         let files = files.into_iter().map(ParquetFile::from).collect();
         Box::pin(ready(Ok(Arc::new(ParquetTable::of_files(files, self.by_name, self.zone, self.options)) as _)))
     }
 
-    fn more(&self, files: Vec<OpenFile>, first: &dyn Table, reads: &BTreeSet<usize>) -> extension::Result<Option<Arc<dyn Table>>> {
+    fn more(&self, files: Vec<OpenFile>, first: &dyn Table, reads: &BTreeSet<usize>) -> Result<Option<Arc<dyn Table>>> {
         let first: &ParquetTable = (first as &dyn Any).downcast_ref().expect("it has made that");
         let files = files.into_iter().map(ParquetFile::from).collect();
         Ok(first.with_files(files, reads, self.zone)?.map(|table| Arc::new(table) as _))
@@ -533,7 +534,7 @@ struct ParquetReader<'s> {
 }
 
 impl Reader for ParquetReader<'_> {
-    fn run(&self, extension::Part { file, of_table, own: part, data }: extension::Part, Thread { columns, own, memory, helping }: Thread, to: &mut dyn PassOn) -> extension::Result<()> {
+    fn run(&self, extension::Part { file, of_table, own: part, data }: extension::Part, Thread { columns, own, memory, helping }: Thread, to: &mut dyn PassOn) -> Result<()> {
         let OwnPart { morsel, data: shared } = *part.downcast().expect("it's one of its own");
         let data = shared.unwrap_or_else(|| Arc::new(data.expect("it was fetched")));
         let part = |morsel| extension::Part { file, of_table: of_table.clone(), own: Box::new(OwnPart { morsel, data: Some(data.clone()) }), data: None };
@@ -636,7 +637,7 @@ impl ParquetTable {
     }
 
     /// A table with other files, of which a scan only reads these columns. It's an error if one of them can't be read there. `None` if this can only be a part of what it is in all files.
-    fn with_files(&self, files: Vec<ParquetFile>, reads: &BTreeSet<usize>, zone: Zone) -> extension::Result<Option<ParquetTable>> {
+    fn with_files(&self, files: Vec<ParquetFile>, reads: &BTreeSet<usize>, zone: Zone) -> Result<Option<ParquetTable>> {
         // These say what the columns should be like.
         let (first, _) = schemas(if self.by_name { &self.files[..] } else { &self.files[..1] });
         let (more, of_file) = schemas(&files);
@@ -684,7 +685,7 @@ impl ParquetTable {
     }
 
     /// The same morsels, but without the data that nobody needs, according to Bloom filters and page indexes.
-    pub(crate) fn narrowed(&self, morsels: Vec<(Morsel, Fetch)>, wanted: &Wanted, skipping: Skipping, progress: &Arc<dyn Progress>) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
+    fn narrowed(&self, morsels: Vec<(Morsel, Fetch)>, wanted: &Wanted, skipping: Skipping, progress: &Arc<dyn Progress>) -> impl Stream<Item = (Morsel, Fetch)> + Send + 'static + use<> {
         let (table, stored, progress) = (Arc::new(self.clone()), Arc::new(numbers(wanted)), progress.clone());
         let narrow = move |(morsel, fetch): (Morsel, Fetch)| {
             let can_fetch_less = skipping.fetches_less && (skipping.pages.is_some() || morsel.places.is_some());
@@ -772,7 +773,7 @@ impl ParquetTable {
     }
 
     /// Which parts of the table a morsel is made of. Later, others can take some of them.
-    pub(crate) fn parts_in(&self, morsel: &Morsel) -> Range<usize> {
+    fn parts_in(&self, morsel: &Morsel) -> Range<usize> {
         morsel.place..morsel.place + self.parts_of(&self.files[morsel.file].metadata.row_groups[morsel.row_group])
     }
 
@@ -802,7 +803,7 @@ impl ParquetTable {
     }
 
     /// For the record of a statement: how much of it a scan reads.
-    pub(crate) fn reading(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> String {
+    fn reading(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> String {
         let bytes: u64 = morsels.iter().flat_map(|(_, fetch)| &fetch.ranges).map(|range| range.end - range.start).sum();
         let (columns, more) = (wanted.columns.len(), self.files.len() - 1);
         let files = if more > 0 { format!(" and {} more files", grouped(more)) } else { String::new() };
@@ -828,7 +829,7 @@ impl ParquetTable {
     }
 
     /// About how much memory a thread needs for its columns while it reads these row groups. That's only a guess, so it doesn't look at all of them.
-    pub(crate) fn usual_memory(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> usize {
+    fn usual_memory(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> usize {
         let of_column = |number: usize| {
             let len = |morsel: &Morsel| {
                 let Some(leaf) = self.columns[number].files[morsel.file].leaf() else { return 0 };
@@ -1182,12 +1183,12 @@ impl<'a> RowGroupBatch<'a> {
 }
 
 impl ReadBatch for RowGroupBatch<'_> {
-    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<ColumnValues>> {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<ColumnValues>> {
         let place = self.readers[column].place;
         Ok(reading(|| place.to_string(), || self.read_trusted(column, rows))?)
     }
 
-    fn dictionary(&mut self, column: usize) -> extension::Result<Option<NumberDictionary>> {
+    fn dictionary(&mut self, column: usize) -> Result<Option<NumberDictionary>> {
         let (start, all) = (self.start, self.rows);
         let OpenColumn { kind, next, place } = &mut self.readers[column];
         let ReaderKind::Numbers(reader) = kind else { return Ok(None) };
@@ -1199,7 +1200,7 @@ impl ReadBatch for RowGroupBatch<'_> {
         Ok(reading(|| place.to_string(), find)?)
     }
 
-    fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: Option<&[u32]>) -> extension::Result<ColumnBatch> {
+    fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: Option<&[u32]>) -> Result<ColumnBatch> {
         let (start, all) = (self.start, self.rows);
         let OpenColumn { kind, next, place } = &mut self.readers[column];
         let ReaderKind::Numbers(reader) = kind else { unreachable!("only numbers have a dictionary") };
@@ -1223,7 +1224,7 @@ impl ReadBatch for RowGroupBatch<'_> {
         matches!(&self.readers[column].kind, ReaderKind::Lists(reader) if reader.has_questions())
     }
 
-    fn answer(&mut self, column: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> extension::Result<ColumnBatch> {
+    fn answer(&mut self, column: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
         let all = self.rows;
         let (reader, skipped, place) = self.lists(column);
         let answer = || {
@@ -1240,7 +1241,7 @@ impl ReadBatch for RowGroupBatch<'_> {
         matches!(&self.readers[column].kind, ReaderKind::Lists(_))
     }
 
-    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> extension::Result<ListValues> {
+    fn list_values(&mut self, column: usize, rows: Option<&mut [u32]>) -> Result<ListValues> {
         let all = self.rows;
         let (reader, skipped, place) = self.lists(column);
         let read = || {
@@ -1257,7 +1258,7 @@ impl ReadBatch for RowGroupBatch<'_> {
         matches!(&self.readers[column].kind, ReaderKind::Lists(reader) if reader.has_values_at_places())
     }
 
-    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> extension::Result<Vec<ColumnBatch>> {
+    fn items(&mut self, column: usize, places: &[Vec<i64>], rows: Option<&[u32]>) -> Result<Vec<ColumnBatch>> {
         let all = self.rows;
         let (reader, skipped, place) = self.lists(column);
         let read = || {
@@ -1277,15 +1278,37 @@ fn unlimited() -> &'static ReadMemory<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cancel, Engine, Options, Table};
-    use std::path::PathBuf;
+    use extension::FileBytes;
+    use runtime::{Cancel, Engine, Options, SQL_TYPES};
+    use std::{fs::File, io, os::unix::fs::FileExt, path::PathBuf};
+
+    /// A file that's read whenever something is needed of it, because some are too large to have all of them in memory.
+    struct OnDisk(String, File);
+
+    impl Storage for OnDisk {
+        fn name(&self) -> String {
+            self.0.clone()
+        }
+
+        fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
+            let size = self.1.metadata().unwrap().len();
+            let mut bytes = vec![0; len.min(size as usize)];
+            let start = size - bytes.len() as u64;
+            self.1.read_exact_at(&mut bytes, start).unwrap();
+            Box::pin(ready(Ok(End { size, bytes: FileBytes::from(bytes) })))
+        }
+
+        fn read(&self, _: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
+            unreachable!("only the footers are needed")
+        }
+    }
 
     /// What's known about whole columns is the same as from the statistics of all row groups, for files with all kinds of columns, and with other ones in each file.
     #[test]
     fn facts_from_pieces() {
         let folder = std::env::temp_dir().join(format!("facts-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        let engine = Engine::new(Options { by_name: true, ..Options::default() });
+        let engine = Engine::new(Options::default());
         let first = "i AS a, i * 1.5::DOUBLE AS b, CASE WHEN i % 3 = 0 THEN 'text ' || i END AS c, DATE '2024-01-01' + i::INTEGER AS d, [i, NULL] AS e, {'x': i, 'y': NULL::VARCHAR} AS f, \
                      i::DECIMAL(38, 2) AS g, NULL::INTEGER AS h, i % 2 = 0 AS k, i::FLOAT AS m";
         let second = "i::SMALLINT AS a, 'other' AS c, {'x': i::INTEGER} AS f, i::DECIMAL(9, 1) AS g, i AS n, 2 * i AS m";
@@ -1297,12 +1320,14 @@ mod tests {
         // Those of other programs, if they are there.
         let others = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../local/data/bench"));
         files.extend(others.into_iter().flatten().map(|file| file.unwrap().path()).filter(|path| path.extension().is_some_and(|ending| ending == "parquet")));
+        let opener = ParquetFormat::default().opener(&NewTable { path: String::new(), options: &[], by_name: true, zone: Zone::utc(), types: SQL_TYPES });
         let single = files.iter().map(|file| vec![file]);
         for files in single.chain([files[..2].iter().collect()]) {
-            let Table::Files(table) = engine.open(&files).unwrap() else { unreachable!("they are Parquet files") };
-            let table: Arc<ParquetTable> = table.contents();
+            let open = |path: &&PathBuf| opener.clone().open(Arc::new(OnDisk(path.display().to_string(), File::open(path).unwrap()))).now_or_never().expect("nothing waits").unwrap();
+            let table = opener.clone().table(files.iter().map(open).collect(), None).now_or_never().expect("nothing waits").unwrap();
+            let table: &ParquetTable = (&*table as &dyn Any).downcast_ref().expect("it has made that");
             let types: Vec<Type> = table.columns.iter().map(|column| column.ty).collect();
-            let facts = Facts::of_pieces(Pieces::pieces(&*table), &types, |piece, column| table.statistics(piece, column));
+            let facts = Facts::of_pieces(Pieces::pieces(table), &types, |piece, column| table.statistics(piece, column));
             assert_eq!(table.facts(), facts, "{files:?}");
         }
         std::fs::remove_dir_all(folder).unwrap();

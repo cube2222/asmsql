@@ -27,9 +27,9 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 webpki-roots = "1.0.7"
 
 [dev-dependencies]
+parquet = { path = "../parquet" }
 random = { path = "../random" }
 snap = "1.1.2"
-zstd-safe = { version = "8.2.0", default-features = false, features = ["experimental"] }
 
 [[test]]
 name = "signals"

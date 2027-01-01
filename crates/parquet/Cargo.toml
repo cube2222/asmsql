@@ -1,0 +1,16 @@
+[package]
+name = "parquet"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+extension = { path = "../extension" }
+futures-util = "0.3.34"
+kernels = { path = "../kernels" }
+tokio = { version = "1.55.0", features = ["rt"] }
+
+[dev-dependencies]
+random = { path = "../random" }
+runtime = { path = "../runtime" }
+snap = "1.1.2"
+zstd-safe = { version = "8.2.0", default-features = false, features = ["experimental"] }

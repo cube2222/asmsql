@@ -502,7 +502,7 @@ fn filters_skip_row_groups() {
     let ranges = Arc::new(AtomicUsize::new(0));
     let file = InMemory(Arc::new(std::fs::read(&path).unwrap()));
     let mut engine = engine();
-    engine.add("t", engine.open_storage(vec![Arc::new(Counting { file, ranges: ranges.clone() })]).unwrap());
+    engine.add("t", engine.open_storage("parquet", vec![Arc::new(Counting { file, ranges: ranges.clone() })]).unwrap());
     // How many row groups of the 40 may be needed at most.
     for (filter, most) in [
         ("date_trunc('month', t) = '2024-01-01'", 5), ("date_trunc('week', d) = '2024-01-01'", 2), ("date_trunc('quarter', t) = '2023-04-01'", 11), ("date_trunc('decade', t) = '2010-01-01'", 0), ("t::DATE = '2023-05-06'", 2), ("extract(year FROM t) = 2024", 5),

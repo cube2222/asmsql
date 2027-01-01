@@ -22,14 +22,13 @@ use super::{
     item_texts::ItemTexts,
     metadata::{ListLevels, Nesting},
     present::PresentValues,
-    runs::bits_at,
     strings::{BatchMemory, MOST_IN_BATCH},
     thrift::Reader,
 };
-use ::kernels::{
+use kernels::{
     cached::{decode, level_rows, level_starts, levels_reached, make_lists, number_like, unpack_levels},
     generate::{decode::Decoder, levels::{LEVELS_AT_ONCE, PACKED_SLACK, POSITIONS_SLACK}, lists::{RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of}},
-    pick::{Picked, ROOM, gather},
+    pick::{Picked, ROOM, bits_at, gather},
 };
 use extension::{BATCH, Buffer, Bytes, ColumnBatch, ColumnType, Error, ListPart, ListValues, ROWS_PER_STEP, ReadMemory, Result, TextValues, Texts, Type, require};
 use std::{array::from_fn, ops::Range, ptr::{null, null_mut}, slice::from_raw_parts};

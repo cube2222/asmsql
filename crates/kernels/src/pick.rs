@@ -137,3 +137,15 @@ impl Picked {
         ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
     }
 }
+
+/// At least 56 bits, starting with any one. There are zeros after the end of the data.
+#[inline]
+pub fn bits_at(data: &[u8], bit: usize) -> u64 {
+    let rest = data.get(bit / 8..).unwrap_or_default();
+    let word = rest.first_chunk().copied().unwrap_or_else(|| {
+        let mut word = [0; 8];
+        word[..rest.len()].copy_from_slice(rest);
+        word
+    });
+    u64::from_le_bytes(word) >> (bit % 8)
+}

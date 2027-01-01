@@ -108,7 +108,7 @@ fn check_table(seed: u64) {
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
     let mut engine = make_engine(Options { threads: 1, filtering, enough_known: 0, ..options() });
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
-    let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
+    let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage("parquet", table.files.iter().map(in_memory).collect()) }.unwrap();
     engine.add("t", opened);
 
     let texts: Vec<Vec<Option<String>>> = table.nested.iter().map(|column| (0..table.rows()).map(|row| column.node.text(row)).collect()).collect();

@@ -1,14 +1,12 @@
 //! A format can say itself which texts [match a pattern](ReadBatch::matching). Here, one does that in place of Parquet, always or only for some batches, and queries have to return the same.
 
 use super::tests::rows_of;
-use crate::{
-    Engine, Filtering, Options,
-    parquet::{ParquetFormat, ParquetOptions},
-};
+use crate::{Engine, Filtering, Options};
 use extension::{
     BoxFuture, Bytes, ColumnBatch, FileFormat, GivenOption, Hints, ListValues, Memory, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Part, PassOn, Pieces, Preparing, ROWS_PER_STEP, ReadBatch, ReadWith, Reader, Reading, Result, Schema,
     Storage, Table, TextPattern, TextValues, Texts, Thread, Unread, Values, WrongOption,
 };
+use parquet::ParquetFormat;
 use std::{
     ops::Range,
     ptr::null,
@@ -331,8 +329,8 @@ impl Random {
 
 fn with_format(options: Options, when: When) -> (Asked, Engine) {
     let asked = Asked::default();
-    let of = ParquetFormat { options: ParquetOptions { parts: options.parts, skip: options.skip } };
-    (asked.clone(), Engine::new(options).with_format(Answering { of, when, asked }))
+    let engine = Engine::new(options).with_format(ParquetFormat::default());
+    (asked.clone(), engine.with_format(Answering { of: ParquetFormat::default(), when, asked }))
 }
 
 /// If a text is needed for a pattern and for the result, but another filter has already left out most rows, nobody reads it in all of them. That's not possible if a filter needs it again.

@@ -1,11 +1,17 @@
 //! Whole queries over Parquet files from different writers, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{MemoryColumn, MemoryTable, Options, SkipOptions, Type};
+use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type};
+use parquet::{ParquetOptions, SkipOptions};
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+/// An engine that says what it has read, and may ask Bloom filters, dictionaries and page indexes even if that saves hardly anything.
+fn asking_always(always: bool) -> Engine {
+    with_parquet(Options { record: true, ..options() }, ParquetOptions { skip: SkipOptions { always, ..Default::default() }, ..Default::default() })
+}
 
 /// Writes the same rows in many ways.
 fn write_files(columns: &[TestColumn], directory: &Path) -> Vec<PathBuf> {
@@ -195,14 +201,14 @@ fn uuids() {
     let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default", "::VARCHAR")).collect::<Vec<_>>());
     for file in ["default", "index", "split", "delta", "nothing_known", "duckdb", "duckdb_v2"] {
         for always in [false, true] {
-            let engine = make_engine(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
+            let engine = asking_always(always);
             for (sql, expected) in queries.iter().zip(&of_duckdb) {
                 check_any_order(&format!("{file}: {sql}"), &engine.query(&with_table(sql, file, "")).unwrap(), expected);
             }
         }
     }
     let notes = |file: &str, condition: &str| {
-        let result = make_engine(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/{file}.parquet' WHERE {condition}")).unwrap();
+        let result = asking_always(true).query(&format!("SELECT id FROM '{root}/{file}.parquet' WHERE {condition}")).unwrap();
         (rows(&result).len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
     };
     let (count, record) = notes("index", &format!("u = '{one}'"));
@@ -241,7 +247,7 @@ fn bytes_with_a_fixed_length() {
     let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default")).collect::<Vec<_>>());
     for file in ["default", "index", "split", "delta", "plain", "zstd"] {
         for always in [false, true] {
-            let engine = make_engine(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
+            let engine = asking_always(always);
             for (sql, expected) in queries.iter().zip(&of_duckdb) {
                 let ours = engine.query(&with_table(sql, file)).unwrap_or_else(|error| panic!("{file}: {sql}: {error}"));
                 check_any_order(&format!("{file}: {sql}"), &ours, expected);
@@ -249,7 +255,7 @@ fn bytes_with_a_fixed_length() {
         }
     }
     let notes = |condition: &str| {
-        let result = make_engine(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/index.parquet' WHERE {condition}")).unwrap();
+        let result = asking_always(true).query(&format!("SELECT id FROM '{root}/index.parquet' WHERE {condition}")).unwrap();
         (result.rows.len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
     };
     let (count, record) = notes(&format!("hash = {one}"));

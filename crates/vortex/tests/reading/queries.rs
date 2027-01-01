@@ -9,7 +9,7 @@ use vortex::VortexFormat;
 const ROWS_OF_PIECE: usize = 960;
 
 fn engine(threads: usize) -> Engine {
-    Engine::new(Options { threads, ..Options::default() }).with_format(VortexFormat { rows_of_piece: ROWS_OF_PIECE })
+    Engine::new(Options { threads, ..Options::default() }).with_format(parquet::ParquetFormat::default()).with_format(VortexFormat { rows_of_piece: ROWS_OF_PIECE })
 }
 
 /// The rows, or what's wrong. Names of files don't matter, because each format has others.
@@ -93,7 +93,7 @@ fn groups_by_codes() {
     for (by_code, threads) in [(ByCode::Always, 1), (ByCode::Always, 3), (ByCode::Adaptive, 1)] {
         for rows_of_piece in [ROWS_OF_PIECE, 1 << 20] {
             let options = Options { threads, groups: GroupOptions { by_code, ..GroupOptions::default() }, ..Options::default() };
-            let engine = Engine::new(options).with_format(VortexFormat { rows_of_piece });
+            let engine = Engine::new(options).with_format(parquet::ParquetFormat::default()).with_format(VortexFormat { rows_of_piece });
             for name in files() {
                 let (vortex, parquet) = (path(&format!("{name}.vortex")), path(&format!("{}.parquet", name.split('.').next().unwrap())));
                 let columns = result_of(&engine, &format!("DESCRIBE SELECT * FROM {vortex}")).unwrap();
@@ -125,7 +125,7 @@ fn joins_and_groups_by_codes_of_numbers() {
     let (vortex, parquet) = (path("many_texts.vortex"), path("many_texts.parquet"));
     for (by_code, threads, rows_of_piece) in [(ByCode::Always, 1, ROWS_OF_PIECE), (ByCode::Always, 3, ROWS_OF_PIECE), (ByCode::Always, 1, 1 << 20), (ByCode::Adaptive, 1, 1 << 20), (ByCode::Never, 1, 1 << 20)] {
         let options = Options { threads, groups: GroupOptions { by_code, ..GroupOptions::default() }, joins: JoinOptions { by_code, ..JoinOptions::default() }, ..Options::default() };
-        let engine = Engine::new(options).with_format(VortexFormat { rows_of_piece });
+        let engine = Engine::new(options).with_format(parquet::ParquetFormat::default()).with_format(VortexFormat { rows_of_piece });
         for (key, other) in [("store", "account"), ("account", "store")] {
             let some = format!("(SELECT DISTINCT {key} AS k, {key} % 5 AS v FROM t WHERE {key} % 3 = 1)").replace("FROM t", &format!("FROM {parquet}"));
             for sql in [

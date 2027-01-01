@@ -12,11 +12,8 @@
 //! often only work for some minutes.
 
 use super::{Answer, Failure, Retries, Traffic, connections::{Connections, NotConnected}, messages::Length, pace::Limit, permanent, requests::{self, Part}};
-use crate::{
-    Error,
-    parquet::content::PADDING,
-    storage::{self, BoxFuture, End, InMemory, Storage},
-};
+use crate::{Error, storage::{self, BoxFuture, End, InMemory, Storage}};
+use ::kernels::PADDING;
 use bytes::Bytes;
 use ::kernels::generate::lines::LINES_SLACK;
 use futures_util::future::try_join_all;

@@ -138,7 +138,7 @@ fn add_file_with(engine: &mut Engine, name: &str, rows: &str, delay: [Duration; 
         in_progress: Default::default(),
         most: Default::default(),
     }));
-    let table = engine.open_storage(vec![Arc::new(slow.clone())]).unwrap();
+    let table = engine.open_storage("parquet", vec![Arc::new(slow.clone())]).unwrap();
     engine.add(name, table);
     slow
 }

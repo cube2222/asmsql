@@ -11,15 +11,18 @@
 //! ```
 
 use crate::{
-    Engine, Error, Part, Result,
+    Engine,
+    Error,
+    Part,
+    Result,
     batch::{Columns, Results, TextKernels, WorkBuffers},
     kernels::compile,
     limit::QueryMemory,
-    parquet::bits_at,
     schedule::Stop,
     sink::{BATCH, Sink},
     union::UnionTable,
 };
+use ::kernels::pick::bits_at;
 use ::kernels::pick::Picked;
 use backend::Kernel;
 use compiler::{Added, Bytes, ColumnBatch, ColumnType, Facts, JsonRows, JsonWay, PipelineColumn, ROWS_PER_STEP, Scan, TEXT_SLACK, TextFunction, Type, UnnestColumn, UnnestScan, Unnested, WorkSize, error_at, json_values::{MISSING, items::{self, ItemsFn, ItemsState, JsonItems}}, lists, unnest::{SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest}};

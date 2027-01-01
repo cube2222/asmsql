@@ -164,7 +164,7 @@ fn which_format_a_file_gets() {
         format!("SELECT * FROM '{}'", folder.join(name).display())
     };
     let tiny = [b"a\n", &5_i64.to_le_bytes()[..]].concat();
-    let new = || Engine::new(Options::default());
+    let new = || Engine::new(Options::default()).with_format(parquet::ParquetFormat::default());
     let five = [[Some("5".to_string())]];
     let (csv, by_ending) = (write("x.csv", b"b\n7\n"), write("x.greedy", &tiny));
     write("x.other", &tiny);
@@ -174,6 +174,8 @@ fn which_format_a_file_gets() {
     assert_eq!(rows_of(&engine, &format!("SELECT * FROM read_greedy('{}')", folder.join("x.other").display())), five);
     // Pipes and files from the web can come without an ending.
     assert_eq!((engine.recognize(b"PAR1"), new().recognize(b"PAR1"), new().recognize(b"a,b\n")), (Some("greedy"), Some("parquet"), Some("csv")));
+    // Nobody should get an answer from a file whose format isn't there.
+    assert_eq!(Engine::new(Options::default()).recognize(b"PAR1\x15\x04\x15\x00"), None);
     // The last one with a name counts, also if it's one of ours.
     let names = Box::leak(Box::new(Names { name: "csv", endings: &["csv"], functions: &["read_csv"], ..NAMES }));
     assert_eq!(rows_of(&new().with_format(Greedy(names)), &write("y.csv", &tiny)), five);

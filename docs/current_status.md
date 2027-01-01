@@ -62,7 +62,7 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 
 They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
 
-1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Now Parquet, CSV and JSON become crates of their own, in [six steps](workdocs/extensions.md). The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
+1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Parquet is a crate of its own, and the engine still works if the line for it in `main` is left out. CSV and JSON follow.
 2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and queries only ask for the rows and columns that they need. Connections are kept between statements, and joins can ask for up to a million keys. The server also makes groups, also for tables of a join, and we find out while a query runs whether groups or rows come faster. It never has to calculate anything, because we do that over its groups, such as by month. For `ORDER BY ... LIMIT`, it only sends the first rows, with an index if there's one. `postgres_query('pg', 'SELECT ...')` sends a whole query. What's left is trying PgBouncer. [Measurements](research/20261230-postgresql.md)
 3. **[Vortex](architecture/vortex.md):** queries only read what can match, with kernels for numbers and texts, and `LIKE '%x%'` searches compressed texts without decoding them. On 8 cores, we're the fastest in all of TPC-H and in 39 of 41 queries of ClickBench, compared with DuckDB and DataFusion over the same files. Joins and groups look up each entry of a dictionary only once, and with that, TPC-DS takes 11% less CPU time than before. [Measurements](research/20261230-vortex.md)
 
@@ -110,13 +110,13 @@ crates/kernels/        generated code that several crates need, and what's aroun
   src/cached.rs          each of them once, for all queries and threads
 crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
 crates/postgres/       tables of PostgreSQL: the protocol, rows, conditions and groups
-crates/vortex/         Vortex files, as a format that only `crates/cli/src/main.rs` names
+crates/parquet/        Parquet files
+crates/vortex/         Vortex files, which only `crates/cli/src/main.rs` names, as for Parquet
 
 crates/runtime/        everything around generated code: files, threads, memory
   src/lib.rs             `Engine`: tables, options, and running a query
   src/program.rs         runs the parts of a statement that the planner asks for
   src/schedule.rs        IO tasks, worker threads, cancelling
-  src/parquet/           reading Parquet files
   src/lines/             reading JSON and CSV files
   src/s3/                files on S3
   src/groups.rs, joins/, sort/, recursion.rs, rows.rs, totals.rs   running each kind of query

@@ -2,7 +2,7 @@
 
 use super::thrift::Reader;
 use extension::require;
-use ::kernels::{cached::{levels_reached, unpack_levels}, generate::levels::LEVELS_AT_ONCE};
+use kernels::{cached::{levels_reached, unpack_levels}, generate::levels::LEVELS_AT_ONCE, pick::bits_at};
 
 /// What the definition levels of a column mean, if there are no lists. Such a level says how much of what's around a value is there: for a field of a struct that can be null
 /// as well, it's 0 without the struct, 1 if only the field is null, and 2 for a value.
@@ -37,7 +37,7 @@ enum Run {
 const UNPACKED: usize = 1024;
 
 impl<'a> Levels<'a> {
-    /// There have to be [`PACKED_SLACK`](::kernels::generate::levels::PACKED_SLACK) more bytes after the data.
+    /// There have to be [`PACKED_SLACK`](kernels::generate::levels::PACKED_SLACK) more bytes after the data.
     pub fn new(data: &'a [u8], Definition { present, most }: Definition) -> Self {
         Levels { reader: Reader::new(data), present, width: (u8::BITS - most.leading_zeros()) as usize, run: Run::Null, left: 0 }
     }
@@ -132,21 +132,10 @@ fn set_bits(bitmap: &mut [u8], at: usize, count: usize, bits: impl Fn(usize) -> 
     set
 }
 
-/// At least 56 bits, starting with any one. There are zeros after the end of the data.
-pub fn bits_at(data: &[u8], bit: usize) -> u64 {
-    let rest = data.get(bit / 8..).unwrap_or_default();
-    let word = rest.first_chunk().copied().unwrap_or_else(|| {
-        let mut word = [0; 8];
-        word[..rest.len()].copy_from_slice(rest);
-        word
-    });
-    u64::from_le_bytes(word) >> (bit % 8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::kernels::generate::levels::PACKED_SLACK;
+    use kernels::generate::levels::PACKED_SLACK;
 
     #[test]
     fn levels_in_pieces() {

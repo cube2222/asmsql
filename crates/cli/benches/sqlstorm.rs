@@ -33,7 +33,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).filter(|arg| !arg.starts_with("--")).collect();
     let [tables, queries, results, seconds, memory] = &args[..] else { panic!("see scripts/sqlstorm.py") };
     let limit = Duration::from_secs_f64(seconds.parse().unwrap());
-    let mut engine = Engine::new(Options { query_memory: memory.parse::<usize>().unwrap() << 30, ..Options::default() });
+    let mut engine = Engine::new(Options { query_memory: memory.parse::<usize>().unwrap() << 30, ..Options::default() }).with_format(parquet::ParquetFormat::default());
     for file in std::fs::read_dir(tables).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet")) {
         engine.add(file.file_stem().unwrap().to_str().unwrap(), engine.open(&[&file]).unwrap());
     }

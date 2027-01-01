@@ -101,7 +101,8 @@ fn the_same_as_for_texts() {
                     let sql: String = words.map(|word| if word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_') == "x" { word.replacen('x', column, 1) } else { word.into() }).collect();
                     let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
                     let mut rows = cells(&result);
-                    if !query.contains("ORDER BY x") {
+                    // The order within a window function isn't the one of the rows.
+                    if !query.contains("t ORDER BY x") && !query.contains("GROUP BY x ORDER BY x") {
                         rows.sort();
                     }
                     (sql, rows)

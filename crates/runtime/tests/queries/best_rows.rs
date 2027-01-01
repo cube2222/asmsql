@@ -20,21 +20,21 @@ fn random_call(columns: &[TestColumn], random: &mut Random) -> (String, String) 
         _ => value,
     };
     let by = random.pick(columns).name.clone();
+    // 0 and -0 are equal, so either of them can be in a list.
+    let without_sign = |value: String| if ["float", "double"].iter().any(|ty| value.contains(ty)) && !value.contains("VARCHAR") { format!("abs({value})") } else { value };
     let filter = random.pick(&["", "", "", "id % 3 = 1", "small32_some > 20"]);
     let (only, and) = if filter.is_empty() { (String::new(), String::new()) } else { (format!(" FILTER (WHERE {filter})"), format!(" AND {filter}")) };
     match random.below(10) {
         // The first ones of several. With a few, threads only keep these.
         8 => {
             let (count, name) = (*random.pick(&[1, 2, 3, 20, 1000, 1001, 5000]), random.pick(&["arg_max", "arg_min", "max_by"]));
-            let direction = if *name == "arg_min" { "" } else { " DESC" };
+            let (value, direction) = (without_sign(value), if *name == "arg_min" { "" } else { " DESC" });
             (format!("{name}({value}, {by}, {count}){only}"), format!("(array_agg({value} ORDER BY {by}{direction}, id) FILTER (WHERE {value} IS NOT NULL AND {by} IS NOT NULL{and}))[1:{count}]"))
         }
         9 => {
             let count = *random.pick(&[1, 2, 3, 20, 1000, 1001, 5000]);
             let (name, direction) = *random.pick(&[("max", " DESC"), ("min", "")]);
-            // A key has the same bits for 0 and -0, so either of them can be in the list.
-            let value = if value.contains("extremefloat") { "id".to_string() } else { value };
-            let distinct = if value.contains("float") { "" } else { *random.pick(&["", "", "DISTINCT "]) };
+            let (value, distinct) = (without_sign(value), *random.pick(&["", "", "DISTINCT "]));
             (format!("{name}({distinct}{value}, {count}){only}"), format!("(array_agg({distinct}{value} ORDER BY {value}{direction}) FILTER (WHERE {value} IS NOT NULL{and}))[1:{count}]"))
         }
         kind @ 0..=3 => {

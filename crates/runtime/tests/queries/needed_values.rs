@@ -204,6 +204,11 @@ impl Text {
                     if value == rest { rest } else { format!("CASE WHEN {condition} THEN {value} ELSE {rest} END") }
                 })
             }
+            Text::Reverse(text) => {
+                let text = text.simpler();
+                let constant = text.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')).filter(|constant| !constant.contains('\''));
+                constant.map_or_else(|| format!("reverse({text})"), |constant| format!("'{}'", constant.chars().rev().collect::<String>()))
+            }
             _ => self.to_string(),
         }
     }

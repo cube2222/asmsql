@@ -45,7 +45,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 3. **Test:** the subagent runs its new tests and the closest existing ones, about 5 minutes. Each fix gets a test that fails without it.
 4. **Finish:** the subagent moves its work onto the newest `main`. Findings that are useful elsewhere go to `research`, and an `architecture` page is updated if that's relevant, which is rare. The last commit deletes the workdoc. Then it reports briefly.
 5. **Merge:** the main agent reads the diff, runs the end-to-end suite (`by_hand`, 30 s), and pushes `main`. It doesn't repeat other tests. Kuba's decisions go to `docs/clarifications.md`.
-6. **Every few merges:** the whole suite, in the background, and then a long run of the random tests with new seeds, because the suite always has the same queries. Failures are fixed on top.
+6. **Every few merges:** the whole suite, in the background, and then a long run of the random tests with new seeds, because the suite always has the same queries. Failures are fixed on top. The main agent also goes through the [choices to review](docs/workdocs/choices-to-review.md), and only leaves the important ones for Kuba.
 7. **At milestones, or when Kuba asks:** benchmarks and SQLStorm. Speed is only measured here, unless a change is about speed, or in a place that every batch goes through. Then a few queries of TPC-H and ClickBench against the version before are enough, also for a fix.
 
 ### Rules

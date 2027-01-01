@@ -47,6 +47,7 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 - Only the fields that a query uses are read, in every source. The optimizer has to make sure of that for all queries.
 - A `LIMIT` stops the work below it.
 - One call of `asmsql` can have several statements, such as `CREATE VIEW ...; SELECT ...`. Views only exist within that call, and nothing is stored between calls, except how a PostgreSQL server lets us in: which address answers, whether it encrypts, and which way of logging in it wants. Never a password or a key, and the URL alone says how safe a connection has to be.
+- In the interactive mode, `CREATE TABLE` without `TEMP` makes a temporary table. In a single call, it stays an error.
 - Later, there may be sources such as a remote PostgreSQL. So decisions must not assume that reading a table again is cheap, or returns the same. If such a table is too large to read, looking up single rows should be possible.
 - Groups, sorts and joins have to fit in memory for now, or the query fails. Spilling to disk is behind a flag that's off by default, and can have a limit for how much of the disk it takes.
 - The memory that reading a Parquet file takes counts towards the limit of a query.
@@ -136,7 +137,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 - Comparing JSON with a number, a boolean, a date or a timestamp means the same as casting it first, so it fails for other values.
 - Comparing it with text reads the text as JSON. For comparing with text, there's `->>`.
 - Two JSON values are compared by how they're written, so 10 is smaller than 9.
-- There's no type called `JSONB`, as in DuckDB. In PostgreSQL, it compares values and not how they're written, so another name for `JSON` would return something else without an error.
+- There's no type called `JSONB`, as in DuckDB, and no functions that start with `jsonb_`. In PostgreSQL, it compares values and not how they're written, so another name for `JSON` would return something else without an error.
 - `->` and `->>` come before all other operators, also before `::`.
 
 ## Files
@@ -145,6 +146,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 
 - If the file of a `COPY TO` already exists, it's replaced, but only once the new one is complete. So a query that fails doesn't destroy the old one.
 - If it replaces a file, it waits until the new one is really on the disk. So a power failure can't destroy both.
+- `NaN` and infinity are written as `null` in JSON, which has neither of them.
 
 ### Many files
 

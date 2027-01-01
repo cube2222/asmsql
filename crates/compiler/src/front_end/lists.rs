@@ -97,6 +97,23 @@ pub fn empty(of: Type) -> Expr {
     Expr::each_stored(Type::list(of), &mut |ty| Expr::list(values_of(ty).expect("it's a list"), &[]))
 }
 
+/// The same list, or null if it has no values, as `array_agg` returns for no rows.
+pub fn null_if_empty(list: Expr) -> Expr {
+    let has_values = Expr::compare(Comparison::Gt, length(list.clone()), long(0));
+    Expr::case(has_values, list.clone(), Expr::null(list.ty))
+}
+
+/// For `coalesce(value, other)`: if the value is only [null because it's empty](null_if_empty), and the other one is an empty list, the list itself is the same.
+pub fn before_empty(value: Expr, other: &Expr) -> Expr {
+    if values_of(value.ty).is_none_or(|of| *other != empty(of)) {
+        return value;
+    }
+    let list = |part: Expr| if let ExprKind::Case { then, .. } = part.kind { Some(*then) } else { None };
+    let Some(mut lists) = value.clone().stored().into_iter().map(list).collect::<Option<Vec<Expr>>>().map(Vec::into_iter) else { return value };
+    let list = Expr::each_stored(value.ty, &mut |_| lists.next().expect("there's one for each part"));
+    if null_if_empty(list.clone()) == value { list } else { value }
+}
+
 /// A list with something calculated from each value of another one, which has this type.
 pub fn each_value(list: Expr, to: Type, calculate: &dyn Fn(Expr) -> Result<Expr>) -> Result<Expr> {
     if let Some(values) = known_values(&list, usize::MAX) {
@@ -120,9 +137,14 @@ pub fn has_nulls(list: Expr) -> Expr {
     of_list(ListKind::HasNulls, list.stored().swap_remove(0))
 }
 
-/// Where the values of a list are, in this order. They are numbers or texts.
+/// A list with its values in this order. They are numbers or texts.
+pub fn sorted(list: Expr, order: ListOrder) -> Expr {
+    of_list(ListKind::Sorted(order), list)
+}
+
+/// Where the values are, in this order.
 pub fn places_in_order(list: Expr, order: ListOrder) -> Expr {
-    of_list(ListKind::Sorted(ListOrder { of_places: true, ..order }), list)
+    sorted(list, ListOrder { of_places: true, ..order })
 }
 
 /// The values of a list at these places, in that order.
@@ -386,7 +408,12 @@ const FEW_VALUES: usize = 8;
 /// `x op ANY(list)`: whether that's true for any of its values. If it's not, but there are nulls, nobody knows.
 pub fn any(value: &ast::Expr, op: Comparison, list: Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let Some(of) = values_of(list.ty) else { return unsupported(format!("`ANY` or `ALL` of {}", list.ty)) };
-    let value = value_for(value, of, scope)?;
+    any_of(value_for(value, of, scope)?, op, list)
+}
+
+/// The same for a value that's known already.
+pub fn any_of(value: Expr, op: Comparison, list: Expr) -> Result<Expr> {
+    let of = values_of(list.ty).expect("it's a list");
     if !matches!(op, Comparison::Eq | Comparison::Ne) && (values_of(of).is_some() || of.is_composite()) {
         return unsupported(format!("`ANY` or `ALL` of {} with anything but `=` and `<>`", list.ty));
     }
@@ -414,6 +441,11 @@ pub fn any(value: &ast::Expr, op: Comparison, list: Expr, scope: &mut dyn Scope)
     intervals::check_key(list.ty)?;
     let found = of_row(ListRow::Any(op), of, vec![list.clone(), value.clone()]);
     Ok(unless_empty(list, value, found.or(nobody_knows)))
+}
+
+/// Whether `value op x` is true for any value of a list with the same type. If the list or the value is null, it isn't.
+pub fn is_true_for_any(value: Expr, op: Comparison, list: Expr) -> Expr {
+    types::first_present(vec![of_row(ListRow::Any(op), value.ty, vec![list, value]), Expr::constant(0, Type::Boolean)])
 }
 
 /// Whether something holds for any value of a list. Without any values, it's false, even if it's about null.

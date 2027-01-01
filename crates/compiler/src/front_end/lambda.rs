@@ -28,7 +28,7 @@ use sqlparser::{
     parser::{Parser, ParserError},
     tokenizer::{Token, TokenWithSpan},
 };
-use std::{cell::RefCell, ops::ControlFlow, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
+use std::{cell::RefCell, collections::HashMap, ops::ControlFlow, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
 
 /// The function that a comprehension becomes. Nobody has to write that.
 const COMPREHENSION: &str = "list_comprehension";
@@ -141,6 +141,29 @@ impl Items {
         };
         let mut parts = value.stored().into_iter().map(part);
         Expr::each_stored(ty, &mut |_| parts.next().expect("there's one for each part"))
+    }
+
+    /// What an expression about a value and its place is for the value at this place. It's null if the list has none there.
+    pub fn at(&self, place: &Expr, expr: &Expr) -> Expr {
+        let own: Vec<Expr> = lists::item(self.list.clone(), place.clone()).stored().into_iter().chain([place.clone()]).collect();
+        let types: HashMap<usize, Type> = expr.columns().into_iter().map(|column| (column.column_number(), column.ty)).collect();
+        expr.with_columns(&|number| number.checked_sub(self.first).and_then(|number| own.get(number).cloned()).unwrap_or_else(|| Expr::column(number, types[&number])))
+    }
+
+    /// The list itself.
+    pub fn list(&self) -> &Expr {
+        &self.list
+    }
+
+    /// The list with the values of an expression, if that's just a value of the list, or a field of it.
+    pub fn list_of(&self, expr: &Expr) -> Option<Expr> {
+        let ExprKind::Column(number) = expr.kind else { return None };
+        self.list.clone().stored().into_iter().nth(number.checked_sub(self.first)?)
+    }
+
+    /// Whether an expression depends on a value or its place.
+    pub fn are_in(&self, expr: &Expr) -> bool {
+        expr.column_numbers().range(self.first..=self.first + self.list.ty.stored_types().len()).next().is_some()
     }
 
     /// The same expressions as in [`Reduce`], given the column that stands for the result so far, or as in [`Each`] without one. Also returns the list that has the values, and the

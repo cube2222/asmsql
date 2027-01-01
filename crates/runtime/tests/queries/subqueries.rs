@@ -682,7 +682,8 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
         ("usual".to_string(), default.clone(), JoinOptions::default()),
         ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, first_rounds: Some(1), ..default.clone() }, JoinOptions::default()),
         ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), most_grouped: Some(1 + seed as usize % 4), first_rounds: Some(2), ..default.clone() }, JoinOptions { added_filters: if seed % 2 == 0 { AddedFilters::NeverKept } else { AddedFilters::AlwaysKept }, ..random(seed) }),
-        ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, grouping: GroupingTables::Always(seed + 1), ..default.clone() }, random(seed + 1)),
+        // This also joins what would be functions of lists.
+        ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, grouping: GroupingTables::Always(seed + 1), ..without(&[Optimization::ListFunctions]) }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
         ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),
         ("without any optimization".into(), without(&Optimization::ALL), JoinOptions::default()),
@@ -1178,6 +1179,123 @@ fn over_lists_of_the_outer_query() {
     let with = "WITH g AS (SELECT *, [k % 3, x, k][m:] AS l, CASE WHEN id % 4 < 3 THEN [m::INTEGER, 3, NULL] END AS n FROM a)";
     let queries: Vec<String> = queries.iter().map(|query| format!("{with} {query}")).collect();
     compare_fixed("over-lists", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
+}
+
+/// Those that are the same as a function of the list, in all the ways in which that can go wrong: lists that are null or empty, nulls in them, several rows where only one is fine, and errors
+/// that nobody needs.
+#[test]
+fn functions_of_lists() {
+    let queries = [
+        // `ARRAY(...)`
+        "SELECT id, ARRAY(SELECT v + 1 FROM unnest(g.l) AS u(v)), ARRAY(SELECT v FROM unnest(g.l) AS u(v) WHERE v > g.x), ARRAY(SELECT v * g.k FROM unnest(g.n) AS u(v) WHERE v < 5) FROM g",
+        "SELECT id, ARRAY(SELECT v FROM unnest(g.l) AS u(v) ORDER BY v DESC), ARRAY(SELECT v FROM unnest(g.l) AS u(v) ORDER BY v NULLS FIRST), ARRAY(SELECT v FROM unnest(g.w) AS u(v) ORDER BY v) FROM g",
+        "SELECT id, ARRAY(SELECT v + place FROM unnest(g.l) WITH ORDINALITY AS u(v, place) ORDER BY place DESC), ARRAY(SELECT place FROM unnest(g.w) WITH ORDINALITY AS u(v, place) ORDER BY v) FROM g",
+        "SELECT id, ARRAY(SELECT v FROM unnest(g.w) AS u(v) ORDER BY length(v), v), ARRAY(SELECT v FROM unnest(g.w) AS u(v) ORDER BY v LIMIT 2), ARRAY(SELECT DISTINCT v FROM unnest(g.w) AS u(v) ORDER BY v) FROM g",
+        "SELECT id, ARRAY(SELECT v::DOUBLE / 4 FROM unnest(g.l) AS u(v) ORDER BY 1), ARRAY(SELECT {'a': v, 'b': g.s} FROM unnest(g.l) AS u(v) WHERE v > 3) FROM g",
+        // Aggregates
+        "SELECT id, (SELECT array_agg(v) FROM unnest(g.l) AS u(v)), (SELECT array_agg(v) FILTER (WHERE v IS NOT NULL) FROM unnest(g.l) AS u(v)), (SELECT array_agg(v ORDER BY v DESC) FILTER (WHERE v > 3) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT sum(v * g.k) FROM unnest(g.l) AS u(v) WHERE v > 3), (SELECT avg(v) FROM unnest(g.n) AS u(v)), (SELECT max(v) - min(v) + count(*) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT count(*) FROM unnest(g.l) AS u(v) WHERE v > 3), (SELECT count(v) FROM unnest(g.n) AS u(v)), (SELECT count(*) FILTER (WHERE v > g.x) FROM unnest(g.l) AS u(v)), (SELECT count(DISTINCT v) FROM unnest(g.w) AS u(v)) FROM g",
+        "SELECT id, (SELECT string_agg(v, ', ') FROM unnest(g.w) AS u(v)), (SELECT string_agg(upper(v), '' ORDER BY v DESC) FROM unnest(g.w) AS u(v) WHERE v <> ''), (SELECT string_agg(v::VARCHAR, '-') FROM unnest(g.n) AS u(v)) FROM g",
+        "SELECT id, (SELECT max(v) FROM unnest(g.w) AS u(v)), (SELECT min(v) FROM unnest(g.w) AS u(v)), (SELECT bool_or(v > 3) FROM unnest(g.l) AS u(v)), (SELECT bool_and(v > 3) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT sum(v * 0.5) FROM unnest(g.l) AS u(v)), (SELECT max(v + 0.25) FROM unnest(g.l) AS u(v)), (SELECT sum(v::DOUBLE) FROM unnest(g.l) AS u(v)), (SELECT sum(DISTINCT v) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT sum(v) FROM unnest([g.money, g.money, 1.5]) AS u(v)), (SELECT avg(v) FROM unnest([g.money, 1.5]) AS u(v)), (SELECT sum(v * v) FROM unnest([g.money, 1.5]) AS u(v)) FROM g",
+        "SELECT id, round((SELECT stddev(v) FROM unnest(g.l) AS u(v)), 6), round((SELECT var_pop(v) FROM unnest(g.l) AS u(v)), 6), (SELECT median(v) FROM unnest(g.l) AS u(v)), (SELECT bit_or(v) FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT id, (SELECT first(v) FROM unnest(g.l) AS u(v) WHERE v > 2), (SELECT last(v) FROM unnest(g.l) AS u(v)), (SELECT any_value(v) FROM unnest(g.n) AS u(v)), (SELECT arg_max(v, -place) FROM unnest(g.w) WITH ORDINALITY AS u(v, place)) FROM g",
+        "SELECT id, (SELECT sum(v) FROM unnest(g.l) AS u(v) HAVING count(*) > 1), (SELECT count(*) FROM unnest(g.l) AS u(v) LIMIT 0), (SELECT count(*) FROM unnest(g.l) AS u(v) OFFSET 1), (SELECT 5 FROM unnest(g.l) AS u(v) HAVING true) FROM g",
+        "SELECT id, 2 IN (SELECT count(*) FROM unnest(g.l) AS u(v)), EXISTS (SELECT sum(v) FROM unnest(g.l) AS u(v)), EXISTS (SELECT sum(v) FROM unnest(g.l) AS u(v) HAVING max(v) > 5), g.k > ALL (SELECT max(v) FROM unnest(g.l) AS u(v)) FROM g",
+        // Single rows
+        "SELECT id, (SELECT v FROM unnest(g.l) AS u(v) LIMIT 1), (SELECT v FROM unnest(g.l) AS u(v) ORDER BY v DESC LIMIT 1), (SELECT v FROM unnest(g.w) AS u(v) ORDER BY length(v) LIMIT 1 OFFSET 1), (SELECT v FROM unnest(g.w) AS u(v) LIMIT 0) FROM g",
+        "SELECT id, (SELECT v FROM unnest(g.l) WITH ORDINALITY AS u(v, place) WHERE place = 2), (SELECT upper(v) FROM unnest(g.w) WITH ORDINALITY AS u(v, place) WHERE place = g.k) FROM g",
+        "SELECT id, (SELECT p.value FROM unnest(g.p) AS u(p) WHERE p.key = 'x'), (SELECT p.value + g.k FROM unnest(g.p) AS u(p) WHERE p.key = 'm' AND p.value > 1), (SELECT p FROM unnest(g.p) AS u(p) WHERE p.key = 'x') FROM g",
+        // Conditions
+        "SELECT id, EXISTS (SELECT 1 FROM unnest(g.l) AS u(v)), EXISTS (SELECT 1 FROM unnest(g.w) AS u(v) WHERE v = 'one'), NOT EXISTS (SELECT 1 FROM unnest(g.l) AS u(v) WHERE v > g.x OR v IS NULL) FROM g",
+        "SELECT id, x IN (SELECT v FROM unnest(g.l) AS u(v)), x NOT IN (SELECT v FROM unnest(g.n) AS u(v)), s IN (SELECT v FROM unnest(g.w) AS u(v)), k > ALL (SELECT v FROM unnest(g.l) AS u(v) WHERE v < 9), k <> ANY (SELECT v FROM unnest(g.n) AS u(v)) FROM g",
+        "SELECT id, x / 2 IN (SELECT v FROM unnest(g.l) AS u(v)), money IN (SELECT v FROM unnest(g.l) AS u(v)) FROM g",
+        "SELECT count(*) FROM g WHERE x NOT IN (SELECT v FROM unnest(g.n) AS u(v)) OR NOT (k < ALL (SELECT v FROM unnest(g.l) AS u(v)))",
+        "SELECT id, EXISTS (SELECT 1 FROM unnest(g.l) AS u(v) WHERE v = (SELECT max(k) FROM b)), EXISTS (SELECT 1 FROM unnest(g.l) AS u(v) WHERE g.k < v), EXISTS (SELECT 1 FROM unnest(g.w) AS u(v) WHERE v >= g.s), EXISTS (SELECT 1 FROM unnest(g.p) AS u(p) WHERE p.key = 'm') FROM g",
+        // Structs
+        "SELECT id, (SELECT sum(p.value) FROM unnest(g.p) AS u(p) WHERE p.key <> 'x'), (SELECT string_agg(p.key || '=' || p.value, ';' ORDER BY p.value) FROM unnest(g.p) AS u(p)), ARRAY(SELECT p FROM unnest(g.p) AS u(p) WHERE p.value > 3) FROM g",
+        "SELECT id, (SELECT count(p) FROM unnest(g.p) AS u(p)), (SELECT count(*) FROM unnest(g.p) AS u(p) WHERE p.value IS NULL), EXISTS (SELECT 1 FROM unnest(g.p) AS u(p) WHERE p.key = 'x' AND p.value = g.x) FROM g",
+        // Others within them, and several ones together.
+        "SELECT id, ARRAY(SELECT (SELECT sum(w) FROM unnest(g.n) AS m(w) WHERE w > v) FROM unnest(g.l) WITH ORDINALITY AS u(v, place) ORDER BY place), (SELECT count(*) FROM unnest(g.l) AS u(v) WHERE EXISTS (SELECT 1 FROM unnest(g.n) AS m(w) WHERE w = v)) FROM g",
+        "SELECT id, (SELECT count(*) FROM unnest(g.l) AS u(v) WHERE v > (SELECT avg(x) FROM b)) FROM g",
+        // In `FROM`
+        "SELECT g.id, t.* FROM g, LATERAL (SELECT min(v) AS a, max(v) AS b, count(*) AS n FROM unnest(g.l) AS u(v)) AS t",
+        "SELECT g.id, t.* FROM g LEFT JOIN LATERAL (SELECT sum(v) AS a, 1 AS one FROM unnest(g.l) AS u(v) WHERE v > g.k) AS t ON true",
+        "SELECT g.id, t.* FROM g LEFT JOIN LATERAL (SELECT sum(v) AS a, 1 AS one FROM unnest(g.l) AS u(v) HAVING count(*) > 2) AS t ON true",
+        "SELECT g.id, t.* FROM g LEFT JOIN LATERAL (SELECT sum(v) AS a, 1 AS one FROM unnest(g.l) AS u(v)) AS t ON t.a > g.x",
+        "SELECT g.id, t.a, b.id FROM g JOIN LATERAL (SELECT max(v) AS a FROM unnest(g.l) AS u(v) HAVING count(*) > 1) AS t ON t.a > 2 JOIN b ON b.k = t.a",
+        // Many rows with the same list
+        "SELECT g.id, ARRAY(SELECT v + 1 FROM unnest(t.l) AS u(v) WHERE v > 3), ARRAY(SELECT v + g.k FROM unnest(t.l) AS u(v)), ARRAY(SELECT upper(v) || '!' FROM unnest(t.s) AS u(v)), (SELECT p.value FROM unnest(g.p) AS u(p) WHERE p.key = 'x')
+            FROM g JOIN (SELECT k, array_agg(x ORDER BY id) AS l, array_agg(s ORDER BY id) AS s FROM b GROUP BY k) AS t ON t.k = g.k",
+        // Where they are
+        "SELECT (SELECT max(v) FROM unnest(g.l) AS u(v)) AS most, count(*), sum((SELECT count(*) FROM unnest(g.n) AS u(v))) FROM g GROUP BY most HAVING sum((SELECT sum(v) FROM unnest(g.l) AS u(v))) > 5",
+        "SELECT k, (SELECT max(v) FROM unnest(array_agg(x)) AS u(v) WHERE v < 10) FROM g GROUP BY k HAVING EXISTS (SELECT 1 FROM unnest(array_agg(m)) AS u(v) WHERE v > k)",
+        "SELECT g.id, b.id FROM g LEFT JOIN b ON g.k = b.k AND EXISTS (SELECT 1 FROM unnest(g.l) AS u(v) WHERE v = b.x)",
+        "SELECT id, row_number() OVER (ORDER BY (SELECT max(v) FROM unnest(g.l) AS u(v)), id) FROM g ORDER BY (SELECT min(v) FROM unnest(g.l) AS u(v)), id LIMIT 7",
+        // What can fail only does for rows that are needed.
+        "SELECT id, (SELECT sum(v::INTEGER) FROM unnest(g.t) AS u(v) WHERE v <> 'no'), ARRAY(SELECT v::INTEGER FROM unnest(g.t) AS u(v) WHERE v <> 'no' AND v::INTEGER > 2) FROM g",
+        "SELECT id, CASE WHEN x <= 20 THEN (SELECT sum(v::INTEGER) FROM unnest(g.t) AS u(v)) END, CASE WHEN x <= 20 THEN ARRAY(SELECT v::INTEGER FROM unnest(g.t) AS u(v)) END FROM g",
+        "SELECT id, (SELECT sum(v::INTEGER) FROM unnest(g.t) AS u(v)), (SELECT string_agg((v::INTEGER + 1)::VARCHAR, ',') FROM unnest(g.t) AS u(v)) FROM g WHERE x <= 20",
+        "SELECT id, CASE WHEN len(l) < 2 THEN (SELECT v FROM unnest(g.l) AS u(v)) END, CASE WHEN len(w) < 2 THEN (SELECT v || '!' FROM unnest(g.w) AS u(v)) END FROM g",
+    ];
+    let with = "WITH g AS (SELECT *, [k % 3, x, k][m:] AS l, CASE WHEN id % 4 < 3 THEN [m::INTEGER, 3, NULL] END AS n, [s, 'one', NULL, 'two'][m:] AS w,
+        [{'key': 'x', 'value': x}, {'key': 'm', 'value': m}, {'key': 'k', 'value': k}][m:] AS p, [k::VARCHAR, CASE WHEN x > 20 THEN 'no' ELSE x::VARCHAR END] AS t FROM a)";
+    // DuckDB can't do this with several values.
+    let (is_in, written_out) = (
+        "SELECT id, (k, 'x') IN (SELECT p.value, p.key FROM unnest(g.p) AS u(p)) FROM g",
+        "SELECT id, CASE WHEN EXISTS (SELECT 1 FROM unnest(g.p) AS u(p) WHERE k = p.value AND p.key = 'x') THEN true WHEN EXISTS (SELECT 1 FROM unnest(g.p) AS u(p) WHERE (k = p.value AND p.key = 'x') IS NULL) THEN NULL ELSE false END FROM g",
+    );
+    let queries: Vec<[String; 2]> = queries.iter().map(|query| (*query, *query)).chain([(is_in, written_out)]).map(|(query, other)| [query, other].map(|query| format!("{with} {query}"))).collect();
+    compare_in("functions-of-lists", 2, without_each, &queries.iter().map(|[query, other]| (&query[..], &other[..])).collect::<Vec<_>>());
+}
+
+/// A cast that isn't possible only matters where its result is needed, whichever way the subquery runs. DuckDB fails in most of these, and PostgreSQL returns the same for the first one.
+#[test]
+fn values_of_a_list_that_nobody_needs() {
+    for without in [vec![], vec![Optimization::ListFunctions]] {
+        let mut engine = make_engine(Options { optimizer: OptimizerOptions { without: without.into_iter().collect(), ..Default::default() }, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&[1]))]));
+        for (value, expected) in [
+            ("(SELECT v::INTEGER FROM unnest(t.l) AS u(v) LIMIT 1)", "5"),
+            ("(SELECT v::INTEGER FROM unnest(t.l) WITH ORDINALITY AS u(v, i) ORDER BY i DESC LIMIT 1)", "7"),
+            ("(SELECT v::INTEGER FROM unnest(t.l) WITH ORDINALITY AS u(v, i) WHERE i = 3)", "7"),
+            ("(SELECT max(v::INTEGER) FROM unnest(t.l) AS u(v) WHERE v <> 'no')", "7"),
+            ("ARRAY(SELECT v::INTEGER FROM unnest(t.l) AS u(v) WHERE v::INTEGER > 5 AND v <> 'no')", "[7]"),
+            ("(SELECT count(v::INTEGER) FROM unnest(t.l) AS u(v))", "3"),
+            ("EXISTS (SELECT v::INTEGER FROM unnest(t.l) AS u(v))", "true"),
+            // There's no such row, and that isn't the same as one with a null.
+            ("(SELECT coalesce(v, 'none') FROM unnest(t.l) AS u(v) LIMIT 1 OFFSET 5)", "NULL"),
+            ("(SELECT coalesce(v, 'none') FROM unnest(t.l) AS u(v) WHERE v = 'x')", "NULL"),
+        ] {
+            let sql = format!("SELECT {value} FROM (SELECT CASE WHEN n > 0 THEN ['5', 'no', '7'] END AS l FROM t) AS t");
+            assert_eq!(crate::conveniences::rows(&engine, &sql).unwrap_or_else(|error| panic!("{sql}: {error}")).1, [expected], "{sql}");
+        }
+    }
+}
+
+/// A join can't do that, because the subquery in `FROM` would need the outer rows first.
+#[test]
+fn a_list_from_another_subquery() {
+    let mut engine = make_engine(Options::default());
+    engine.add("t", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&[1, 2, 3]))]));
+    let sql = "SELECT n, (SELECT sum(v) FROM unnest(ARRAY(SELECT w * 2 FROM unnest(t.l) AS m(w) WHERE w > 1)) AS u(v) WHERE v < 20) FROM (SELECT n, [n, 5, 12] AS l FROM t) AS t ORDER BY n";
+    assert_eq!(crate::conveniences::rows(&engine, sql).unwrap().1, ["1 10", "2 14", "3 16"]);
+}
+
+/// A value has to be the only one, also if the first one is null.
+#[test]
+fn several_values_of_a_list() {
+    for options in [OptimizerOptions::default(), OptimizerOptions { without: [Optimization::ListFunctions].into(), ..Default::default() }] {
+        let mut engine = make_engine(Options { optimizer: options, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&[1, 2, 3]))]));
+        for list in ["[n, 1]", "[NULL, n]", "[NULL, NULL, n]"] {
+            let sql = format!("SELECT (SELECT v FROM unnest(t.l) AS u(v) WHERE v IS NULL OR v > 0) FROM (SELECT {list} AS l FROM t) AS t");
+            let error = query_in_time(&engine, &sql, 60).expect_err("there are several");
+            assert!(error.to_string().contains("more than one row"), "{sql}: {error}");
+        }
+    }
 }
 
 /// Neither memory nor time may go with the square of a length: 80 GB for these lists, and 68 GB for the text.

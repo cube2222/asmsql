@@ -15,6 +15,7 @@ use super::{
     Body, Columns, Output, conjuncts, has_subquery,
     expression::{NoColumns, Results, Scope, aliased, is_aggregate, is_grouping, passes},
     kept_order,
+    lambda::Items,
     level::Level,
     numbers::{Unnests, values_of},
     outside::{self, is_name, names, seen_from_outside},
@@ -22,10 +23,10 @@ use super::{
     recursion::{self, Named, NamedRows, RoundOf},
     star::{Listed, Star},
     subqueries::{self, Around, Context, EarlyFilter, FromValues, Further, Outer, Part, Values},
-    structs, types, unnest::{self, Unnest}, unsupported, walk::{walk, walk_mut},
+    structs, types, unnest::{self, Repeated, Unnest}, unsupported, walk::{walk, walk_mut},
     as_of, values::Rows,
 };
-use crate::{BestMatch, Column, Comparison, Constants, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
+use crate::{Added, BestMatch, Column, Comparison, Constants, Error, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Result, Schema, Type, plan::{Copied, Kept, Numbering, conditions_of}};
 use sqlparser::ast::{self, Ident, JoinConstraint, JoinOperator, ObjectNamePart, SetExpr, TableFactor, Visitor, VisitorMut};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -140,6 +141,20 @@ impl<'a> FromClause<'a> {
     /// Its table, if there's only one.
     fn only_source(&self) -> Option<&Source<'a>> {
         if let [Joined { first, joins, .. }] = &self.parts[..] && joins.is_empty() { Some(first) } else { None }
+    }
+
+    /// If its only table has the values of a single list of the query around it, that list, and the table. Its columns stand for a value and its place.
+    pub fn values_of_list(&self, around: Around) -> Result<Option<(Items, Tables)>> {
+        let Some(source @ Source { of: SourceKind::Unnest(unnest), .. }) = self.only_source() else { return Ok(None) };
+        let Repeated { added: Added::Lists, lists, .. } = unnest.repeated(&mut NoColumns(around))? else { return Ok(None) };
+        let [list] = &lists[..] else { return Ok(None) };
+        if !unnest::depends_on_rows(list) {
+            return Ok(None);
+        }
+        let items = Items::of(list.clone());
+        let columns = [items.value()].into_iter().chain(unnest.has_place.then(|| items.place())).collect();
+        let table = source.named(columns_with(source.names_of(unnest), columns), JoinTree::default())?;
+        Ok(Some((items, table)))
     }
 
     /// Whether one of its tables has this name.
@@ -1038,6 +1053,9 @@ impl<'a> Source<'a> {
     /// That's `unnest` itself with other columns. Joining the rows with the subquery's would take several times as long. `None` if it's anything else, and also if a name isn't
     /// clear without knowing where the subquery starts.
     fn calculated(&self, left: &Tables, keeps_rows: bool, inputs: &mut Inputs, around: Around) -> Result<Option<Lateral>> {
+        if let Some(lateral) = self.total_of_list(left, keeps_rows, around)? {
+            return Ok(Some(lateral));
+        }
         let SourceKind::Subquery { body, is_named: false, .. } = &self.of else { return Ok(None) };
         let Some(clauses) = body.about_rows().filter(|clauses| !clauses.has_subqueries()) else { return Ok(None) };
         let Some(source @ Source { of: SourceKind::Unnest(_), name: TableName::Alias(name), .. }) = clauses.from.only_source() else { return Ok(None) };
@@ -1058,6 +1076,23 @@ impl<'a> Source<'a> {
         }
         *inputs = own;
         Ok(Some(Lateral { left, right: self.named(columns, JoinTree::default())?, on: on.into_iter().reduce(types::and), best: None }))
+    }
+
+    /// The same for one that returns aggregates of a list, such as `LATERAL (SELECT min(x), max(x) FROM unnest(t.a) AS u (x)) AS r`. They are columns of the same row, see
+    /// [`over_list`](super::over_list).
+    fn total_of_list(&self, left: &Tables, keeps_rows: bool, around: Around) -> Result<Option<Lateral>> {
+        let SourceKind::Subquery { query, body, is_named: false, .. } = &self.of else { return Ok(None) };
+        let Body::Select(clauses) = &**body else { return Ok(None) };
+        if around.context.is_looking() || !clauses.has_only_total() {
+            return Ok(None);
+        }
+        let Some((columns, exists)) = around.context.total_of_list(query, body, clauses, &mut left.scope(around))? else { return Ok(None) };
+        // Without that row, all of its columns would have to be null.
+        if keeps_rows && exists.is_some() {
+            return Ok(None);
+        }
+        let columns = Columns { supported: columns, ..Columns::default() };
+        Ok(Some(Lateral { left: left.clone(), right: self.named(columns, JoinTree::default())?, on: exists, best: None }))
     }
 
     fn names_of(&self, unnest: &Unnest) -> Vec<String> {

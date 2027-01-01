@@ -21,6 +21,7 @@ use super::{
     level::Level,
     numbers::{Number, Unnests, is_number, rows_of, values_of},
     outside::{is_name, known, name_outside, names, seen_from_inside, seen_from_outside},
+    over_list::{self, Rows},
     recursion::{self, Round},
     star::Expanded,
     tables::{Found, Inputs, inner},
@@ -33,7 +34,7 @@ use sqlparser::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::ControlFlow,
     rc::Rc,
 };
@@ -198,6 +199,9 @@ fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
         let names = look.outer.iter().try_for_each(|used| scope.column(&name_outside(&used.name, context)?).map(|_| ()));
         outer.inspect(|outer| outer.nest(false));
         return names.map(|()| Expr::unknown(ty));
+    }
+    if let Body::Select(clauses) = &body && let Some(value) = context.function_of_list(id(query), clauses, &look, &asked, scope)?.filter(|value| value.ty == ty) {
+        return Ok(value);
     }
     let Some(level) = level.filter(|level| !level.is_closed()) else {
         return unsupported("a subquery here that depends on the query around it, or one in `IN`");
@@ -374,7 +378,7 @@ impl Joining<'_, '_> {
         }
         if self.clauses.has_only_total() && !self.look.outer.is_empty() {
             let (columns, exists) = self.only_group(!matches!(asked, Asked::Exists), scope)?;
-            return only_row(asked, columns.into_iter().map(|column| column.expr).collect(), exists);
+            return only_row(&asked, columns.into_iter().map(|column| column.expr).collect(), exists);
         }
         let unnests = if !matches!(asked, Asked::Value) && self.only_looks() { Unnests::ToLook } else { self.look.unnests };
         let (columns, inputs, tree, on) = self.table(false, unnests, scope)?;
@@ -471,7 +475,7 @@ impl Joining<'_, '_> {
         };
         if is_row && own.is_only_table() {
             // Nothing has to be joined for that.
-            return only_row(asked, columns, filters.into_iter().chain(on).reduce(types::and));
+            return only_row(&asked, columns, filters.into_iter().chain(on).reduce(types::and));
         }
         filters.into_iter().for_each(|condition| own.filter(condition));
         let on = on.into_iter().reduce(types::and);
@@ -542,33 +546,39 @@ impl Joining<'_, '_> {
         }
         let clauses = self.clauses;
         let of_clauses = clauses.aggregates();
-        let aggregates = if let Some(value) = self.best_value(&of_clauses, scope)? { vec![value] } else {
+        let of_list = self.context.over_list(self.id, clauses, self.look, scope, |rows, around| rows.aggregates(&of_clauses, around))?;
+        let aggregates = if let Some(aggregates) = of_list { aggregates } else if let Some(value) = self.best_value(&of_clauses, scope)? { vec![value] } else {
             let (aggregates, inputs, tree, on) = self.table(true, self.look.unnests, scope)?;
             self.level.join(JoinKind::Left, inputs, tree, on);
             aggregates
         };
-        let known = of_clauses.into_iter().zip(aggregates).map(|(aggregate, value)| {
-            // The count of nothing is 0, and all others are null.
-            let zero = Expr::constant(0, value.ty);
-            let value = if matches!(&aggregate, ast::Expr::Function(function) if is_count(function)) { types::first_present(vec![value, zero]) } else { value };
-            (aggregate, value)
-        });
-        let results = Results { items: &clauses.select.projection, count: clauses.select.projection.len() };
-        let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named, results };
-        let columns = if needs_columns || clauses.select.having.is_some() { clauses.columns(&mut scope)?.supported } else { vec![] };
-        let having = clauses.select.having.as_ref().map(|having| predicate(having, &mut AliasScope { input: &mut scope, outputs: &columns, alias_first: false }));
-        let (offset, rows) = clauses.numbers_of_rows(scope.around())?;
-        let exists = if offset > 0 || rows == Some(0) { Some(Expr::constant(0, Type::Boolean)) } else { having.transpose()? };
-        Ok((columns, exists))
+        of_only_group(clauses, of_clauses, aggregates, needs_columns, scope)
     }
 }
 
+/// The columns of a subquery with a single group, given its aggregates, and whether that group passes `HAVING`. See [`Joining::only_group`].
+fn of_only_group(clauses: &Clauses, of_clauses: Vec<ast::Expr>, aggregates: Vec<Expr>, needs_columns: bool, scope: &mut dyn Scope) -> Result<(Vec<Output>, Option<Expr>)> {
+    let known = of_clauses.into_iter().zip(aggregates).map(|(aggregate, value)| {
+        // The count of nothing is 0, and all others are null.
+        let zero = Expr::constant(0, value.ty);
+        let value = if matches!(&aggregate, ast::Expr::Function(function) if is_count(function)) { types::first_present(vec![value, zero]) } else { value };
+        (aggregate, value)
+    });
+    let results = Results { items: &clauses.select.projection, count: clauses.select.projection.len() };
+    let mut scope = OnlyGroup { aggregates: known.collect(), outer: scope, named: &clauses.named, results };
+    let columns = if needs_columns || clauses.select.having.is_some() { clauses.columns(&mut scope)?.supported } else { vec![] };
+    let having = clauses.select.having.as_ref().map(|having| predicate(having, &mut AliasScope { input: &mut scope, outputs: &columns, alias_first: false }));
+    let (offset, rows) = clauses.numbers_of_rows(scope.around())?;
+    let exists = if offset > 0 || rows == Some(0) { Some(Expr::constant(0, Type::Boolean)) } else { having.transpose()? };
+    Ok((columns, exists))
+}
+
 /// What's asked about a subquery that has a single row, or none if a condition isn't true.
-fn only_row(asked: Asked, columns: Vec<Expr>, exists: Option<Expr>) -> Result<Expr> {
+fn only_row(asked: &Asked, columns: Vec<Expr>, exists: Option<Expr>) -> Result<Expr> {
     let no = || Expr::constant(0, Type::Boolean);
     let (value, otherwise) = match asked {
         Asked::Exists => (Expr::constant(1, Type::Boolean), no()),
-        Asked::Any(values, op) => (compare_all(values, op, columns)?, no()),
+        Asked::Any(values, op) => (compare_all(values.clone(), *op, columns)?, no()),
         Asked::Value => {
             let value = columns.into_iter().next().expect("it has a column");
             let ty = value.ty;
@@ -581,7 +591,7 @@ fn only_row(asked: Asked, columns: Vec<Expr>, exists: Option<Expr>) -> Result<Ex
     })
 }
 
-fn compare_all(values: Vec<Expr>, op: Comparison, columns: Vec<Expr>) -> Result<Expr> {
+pub fn compare_all(values: Vec<Expr>, op: Comparison, columns: Vec<Expr>) -> Result<Expr> {
     let all = values.into_iter().zip(columns).map(|(value, column)| types::compare(op, value, column)).collect::<Result<Vec<Expr>>>()?;
     Ok(all.into_iter().reduce(types::and).expect("there's at least one"))
 }
@@ -1003,6 +1013,8 @@ struct State {
     /// The queries for names from `WITH`.
     named: HashMap<SubqueryId, usize>,
     looks: HashMap<SubqueryId, Rc<Look>>,
+    /// Subqueries that can't be a [function of a list](over_list), so that nobody has to try that again.
+    not_over_list: HashSet<SubqueryId>,
     /// Whether a subquery from `WITH` uses the query around the one that it's written in.
     uses_outer: HashMap<SubqueryId, bool>,
     /// What a round is like, for the recursions around what's resolved right now.
@@ -1350,6 +1362,47 @@ impl<'a> Context<'a> {
             Body::Set(operation) => operation.resolve(self, values.keys, &mut |side| self.for_values(side.query, &side.body, values)),
             Body::Recursion(recursion) => recursion.resolve(self, Some(values), &mut |side| self.for_values(side.query, &side.body, values)),
         }
+    }
+
+    /// What's asked about a subquery over the values of a list, if that's the same as a function of the list. See [`over_list`].
+    fn function_of_list(&self, id: SubqueryId, clauses: &Clauses, look: &Look, asked: &Asked, scope: &mut dyn Scope) -> Result<Option<Expr>> {
+        if clauses.is_grouped() {
+            let of_clauses = clauses.aggregates();
+            let Some(aggregates) = self.over_list(id, clauses, look, scope, |rows, around| rows.aggregates(&of_clauses, around))? else { return Ok(None) };
+            let (columns, exists) = of_only_group(clauses, of_clauses, aggregates, !matches!(asked, Asked::Exists), scope)?;
+            return only_row(asked, columns.into_iter().map(|column| column.expr).collect(), exists).map(Some);
+        }
+        self.over_list(id, clauses, look, scope, |rows, around| match asked {
+            Asked::Value => rows.value(around),
+            Asked::Exists => rows.exists(around),
+            Asked::Any(values, op) => rows.any(around, values, *op),
+        })
+    }
+
+    /// The columns of a subquery in `FROM` with the aggregates of a list from the tables before it, which are the scope. Also returns whether its only row passes `HAVING`.
+    pub fn total_of_list(&self, query: &ast::Query, body: &Body, clauses: &Clauses, scope: &mut dyn Scope) -> Result<Option<(Vec<Output>, Option<Expr>)>> {
+        let (look, of_clauses) = (self.look(query, body, scope)?, clauses.aggregates());
+        let Some(aggregates) = self.over_list(id(query), clauses, &look, scope, |rows, around| rows.aggregates(&of_clauses, around))? else { return Ok(None) };
+        of_only_group(clauses, of_clauses, aggregates, true, scope).map(Some)
+    }
+
+    /// Does something with the rows of a subquery if they are the values of a list. `None` if they aren't, or if it's not possible.
+    fn over_list<T>(&self, id: SubqueryId, clauses: &Clauses, look: &Look, scope: &mut dyn Scope, find: impl FnOnce(&Rows, Around) -> Result<Option<T>>) -> Result<Option<T>> {
+        let is_possible = !self.known.joins_lists && !self.has_columns && !look.outer.is_empty() && !look.outer.iter().any(|used| random::is_row(&used.name)) && over_list::is_possible(clauses);
+        if !is_possible || self.state.borrow().not_over_list.contains(&id) {
+            return Ok(None);
+        }
+        // That can add inputs, which stay there.
+        look.outer.iter().try_for_each(|used| scope.column(&seen_from_outside(&used.name)).map(|_| ()))?;
+        let so_far = self.so_far();
+        let outer = Direct::new(scope, look);
+        let around = Around { context: self, named: &clauses.named, outer: Some(&outer), level: None, filters: &[] };
+        if let Ok(Some(rows)) = Rows::new(clauses, around) && let Ok(Some(found)) = find(&rows, around) {
+            return Ok(Some(found));
+        }
+        self.only_so_far(so_far);
+        self.state.borrow_mut().not_over_list.insert(id);
+        Ok(None)
     }
 
     /// The same for one with aggregates but without groups. There's a row for all of the values.

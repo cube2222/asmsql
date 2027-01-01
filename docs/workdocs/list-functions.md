@@ -94,9 +94,70 @@ CPU time in ms for 15M values, with DuckDB 2.0.1 in brackets. The tables come fr
 
 That includes reading the lists from Parquet, which is most of it for sums. For 20,000 vectors with 768 floats, `list_cosine_similarity` with a single one takes 43 ms (212), of which 37 are for reading them. With 20 of them, it's 80 ms (405), so about 0.1 µs for each pair.
 
+## Subqueries as functions
+
+Designed and built on 2027-01-01. In PostgreSQL and BigQuery, there are hardly any functions for this, so people write subqueries over the values of a list:
+
+```sql
+SELECT ARRAY(SELECT x + 1 FROM unnest(a) AS u(x)),                       -- list_transform(a, lambda x: x + 1)
+       (SELECT sum(x) FROM unnest(a) AS u(x) WHERE x > 3),               -- list_sum(list_filter(a, lambda x: x > 3))
+       (SELECT p.value FROM unnest(params) AS u(p) WHERE p.key = 'page') -- list_filter(params, lambda p: p.key = 'page')[1].value
+FROM events WHERE EXISTS (SELECT 1 FROM unnest(tags) AS u(x) WHERE x = 'b');
+```
+
+**What others do:**
+
+- **PostgreSQL** runs the subquery for each row.
+- **DuckDB** joins the rows with the results for all different lists, as we did so far.
+- **Trino** [gives each row a number](https://github.com/trinodb/trino/blob/master/core/trino-main/src/main/java/io/trino/sql/planner/iterative/rule/DecorrelateInnerUnnestWithGlobalAggregation.java), makes a row for each value next to all columns of the row, and groups by the number. So there's no join, but still a group for each row.
+- **Spark** has functions with lambdas since 2.4, because [taking arrays apart and collecting them again is expensive](https://www.databricks.com/blog/2017/05/24/working-with-nested-data-using-higher-order-functions-in-sql-on-databricks.html). Rewriting such a query is up to the user.
+- **BigQuery's** documentation teaches [exactly these forms](https://docs.cloud.google.com/bigquery/docs/arrays). How it runs them isn't public.
+
+**Where we go further:** the subquery is turned into the function while planning. So both ways to write it are equally fast, and there's neither a join nor a group.
+
+### How
+
+`front_end/over_list.rs` does it, before a subquery would be joined. The columns of `unnest(a) AS u(x, i)` stand for the argument of a lambda and its place, and then everything in the subquery is resolved as usual: `WHERE` becomes the filter, and `SELECT` the value. So names, types and errors are the same as before.
+
+**Aggregates** are resolved to the same parts as for groups, and each part has a function: `avg(x)` is the average of a list, and `count(*)` its length. What's calculated from them stays, and so do `HAVING` and `LIMIT`.
+
+| | Becomes |
+|---|---|
+| `WHERE` | A filter. Null counts as no |
+| `ARRAY(SELECT f(x) ...)` | The list with `f(x)`. Nothing is an empty list, also if `a` is null |
+| `array_agg` | The same, but nothing is null |
+| `ORDER BY x` in there | A sorted list. By anything else, the places are sorted, and then the values are fetched |
+| `count`, `sum`, `avg`, `min`, `max`, `stddev`, `string_agg`, `first`, `any_value`, `arg_max` and so on | The function of the list. `count` of a null list is 0, all others are null |
+| `FILTER (WHERE ...)` and `DISTINCT` within `count`, `sum` and `avg` | Another filter, and `list_distinct` |
+| `EXISTS`, `IN`, `ANY`, `ALL` | Whether any value is left. For `IN` and so on, nulls make it null, as usual |
+| A single value, or the first one with `LIMIT 1` | The list of the places that pass, and then the value at the first of them. Without `LIMIT`, several are an error, as before |
+| `WITH ORDINALITY` | The place that a lambda can get |
+| Columns of the outer row | The same as in a lambda |
+| A subquery in there that's also one over a list | A lambda in a lambda |
+| `LATERAL (SELECT min(x), max(x) FROM unnest(t.a) AS u(x))` | Columns of the same row |
+
+**Errors** only count where something is needed, and none of them may be new:
+
+- For a single value, the place comes first. So for `['5', 'no']`, `(SELECT x::INTEGER FROM unnest(a) AS u(x) LIMIT 1)` is 5, as with the join and in PostgreSQL. DuckDB fails.
+- `count(x::INTEGER)` only asks whether there's a value, so that never fails.
+- `EXISTS` and `IN` look at all values, as the join did. PostgreSQL stops at the first match.
+
+**Many rows with the same list,** such as after a join, or for tags: the join with numbers calculates something for each different list, and a function for each row. So each batch looks at its first 128 rows. If at least 8 of these have a list that was there before, it looks for all of them, and functions with a lambda and sorting only run once for each. (`runtime/src/repeats.rs`) What that brings, and where it's not enough, is in the [notes](../research/20261228-joins-and-subqueries.md#over-a-list-from-the-outer-row).
+
+**What stays a join:**
+
+- Several lists or other tables in `FROM`, `GROUP BY`, window functions, `DISTINCT`, and `LIMIT` with more than one row.
+- Aggregates without a function: medians and other quantiles, `bit_or`, `mode`, and `DISTINCT` in `array_agg` and `string_agg`.
+- Sums of decimals with more than 9 digits, because they could need more than 64 bits, and the sum of a list can't have these.
+- Lists that are the same for all rows. There, a join can look values up.
+- Random numbers, and subqueries in there that read a table.
+
+If anything isn't possible on the way, the subquery is joined as before, so this never causes an error.
+
 ## What's left
 
-- **Rewriting subqueries waits for step 13** of the action plan, because it's only about speed, and they're 5 to 10 times as fast as in DuckDB already: `ARRAY(SELECT f(x) FROM unnest(a) AS u(x) WHERE ...)` and `(SELECT sum(x) FROM unnest(a) AS u(x))` could become `list_transform`, `list_filter` and `list_sum`. Today, they're joins. With short lists, that's 15 times as slow.
+- **Subqueries that are still joined,** although a function could do it: medians and other quantiles, sums of decimals with more than 9 digits, several lists in one `unnest`, and `LIMIT` with more than one row.
+- **Thousands of different lists that each come many times:** a function of texts takes a third longer there than with the join. Results would have to be kept for more than one batch.
 - **`len(list_filter(...))`** doesn't need the list itself.
 - **Lists of structs,** and `list_zip`, which makes such. **Done.**
 - **Rare functions:** `list_select`, `list_where`, `a[1:4:2]`, quantiles, `entropy`, `histogram`, `skewness` and `kurtosis`.

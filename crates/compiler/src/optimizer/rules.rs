@@ -37,10 +37,12 @@ pub enum Optimization {
     RoundsAtOnce,
     /// The best row of each partition, which groups can find without sorting.
     BestRows,
+    /// Subqueries over the values of a list that become functions of it, in place of a join.
+    ListFunctions,
 }
 
 impl Optimization {
-    pub const ALL: [Optimization; 16] = [
+    pub const ALL: [Optimization; 17] = [
         Optimization::Merging,
         Optimization::SingleRows,
         Optimization::ReadingInPlace,
@@ -57,6 +59,7 @@ impl Optimization {
         Optimization::Narrowing,
         Optimization::RoundsAtOnce,
         Optimization::BestRows,
+        Optimization::ListFunctions,
     ];
 }
 
@@ -80,6 +83,7 @@ impl std::fmt::Display for Optimization {
             Optimization::Narrowing => "filtering by a small table",
             Optimization::RoundsAtOnce => "running all rounds at once",
             Optimization::BestRows => "grouping for the best rows",
+            Optimization::ListFunctions => "functions of lists",
         })
     }
 }

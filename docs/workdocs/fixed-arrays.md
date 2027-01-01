@@ -27,7 +27,7 @@ CPU time of a whole call on one core for 50,000 vectors with 768 floats, in ms. 
 | The same, and a filter leaves one row of 256 | 412 | 29 | 2 to 3 | 9 |
 | Snappy | 408 | 36 | 12 to 16 | 22 |
 | zstd | 519 | 121 | 95 to 105 | 107 |
-| OpenAI's doubles, Snappy | 990 | 323 | 280 to 300 | Not yet |
+| OpenAI's doubles, Snappy | 990 | 303 | 280 to 300 | 276 |
 | Vortex | | 2,458 | | 36, and 29 for normal lists |
 
 So files without compression gain a lot, those with Snappy on floats less, and the others hardly anything, because decompressing them takes most of the time. All four real datasets that we looked at use Snappy. For half of them, that's the good case, and for OpenAI's doubles the bad one.
@@ -91,6 +91,19 @@ vector                   [0.1] [0.2] [0.3]      right in the page
 5. **Later, without an order:** `avg(embedding)`, pgvector's columns over PostgreSQL, and the nearest rows for each row of another table. For the last one, vectors are used again and again, so there a first pass with 8 bits pays off: 15 ns instead of 80.
 
 Steps 1 to 3 are worth doing one after the other. Step 4 can wait for somebody who needs it.
+
+## The state of step 3
+
+There's a draft as a commit that begins with "wip: FLOAT[768]". It was never compiled.
+
+- **An array is a list whose length was checked when it was made.** `Type::Array` is only known to the front end and to results, as `Type::Small` is, and `without_small` makes a list of it.
+- **The cast is in `front_end/arrays.rs`.** It compares the size of the numbers in bytes, where a null adds one. So that's one check for the length and for nulls, and a distance after a cast still only asks a file for the numbers.
+- **The parser doesn't know `<->`, `<#>` and `<+>`,** but splits them into `<` and the rest. The dialect puts them together (`arrays::next_operator`). They come after `+`, like `||`.
+- **A text next to a vector is a vector as well,** as in `v <-> '[1, 2]'`. Its numbers are `DOUBLE` at first, and `FLOAT` next to a `FLOAT[]` if they fit.
+- **DuckDB, tried by hand:** `UNION ALL` of two different lengths is an error, and in the draft it's a list. Results of functions such as `a || b` are lists in both. `FLOAT[0]` is an error, and 100,000 is the most.
+- **Nulls are checked before lengths,** for constants and for rows. That's already so for lists. After a change there, all of `lists::` has to run, and not only the random tests.
+- **Still to check:** `DESCRIBE`, `CREATE TEMP TABLE`, `COPY TO` and reading it again, and a query with a cast in the unit test in `runtime/src/wanted.rs`. The tests so far are in `tests/queries/arrays.rs`.
+- **Each of the [open questions](#questions-for-kuba) is in one place:** nulls in `arrays::cast`, other types in `arrays::with_length`, constants in `are_small_floats`, and vectors of zeros in `vectors`, both in `list_functions.rs`.
 
 ## What stays out
 

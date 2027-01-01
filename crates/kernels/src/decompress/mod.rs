@@ -7,6 +7,7 @@
 //!
 //! Neither of them has a size that's known in advance: a few bytes can stand for many megabytes. So a step also ends once there's enough output.
 
+pub mod apart;
 mod inflate;
 mod stream;
 
@@ -15,7 +16,8 @@ use extension::{Counted, ReadMemory, catch, require, without_query};
 use inflate::Inflate;
 pub use inflate::{Checks, Start, WRONG_CHECKSUM, find as find_start};
 use std::{borrow::Cow, cell::RefCell};
-use stream::Zstd;
+use apart::{Checker, Joiner, Splitter};
+use stream::{Frame, Zstd};
 pub use stream::Frames;
 
 /// Zeros after the input, which can be read.
@@ -106,6 +108,24 @@ impl Input {
         &self.bytes[self.at..self.end]
     }
 
+    /// Adds more of them, in up to two pieces.
+    fn add(&mut self, all: [&[u8]; 2], is_last: bool) {
+        let (left, len) = (self.end - self.at, all[0].len() + all[1].len());
+        // What a kernel can read before the self.
+        const BEFORE: usize = 64;
+        if self.bytes.len() < BEFORE + left + len + PADDING {
+            self.bytes.resize(BEFORE + left + len + PADDING, 0);
+        }
+        self.bytes.copy_within(self.at..self.end, BEFORE);
+        (self.at, self.end) = (BEFORE, BEFORE + left);
+        for bytes in all {
+            self.bytes[self.end..self.end + bytes.len()].copy_from_slice(bytes);
+            self.end += bytes.len();
+        }
+        self.bytes[self.end..self.end + PADDING].fill(0);
+        self.is_last = is_last;
+    }
+
     /// If there are this many bytes, uses them. Without any more in the file, it's broken.
     fn take(&mut self, count: usize) -> Option<&[u8]> {
         if self.end - self.at < count {
@@ -137,9 +157,13 @@ impl Output {
         self.at = before.len();
     }
 
+    fn has_room(&self, room: usize) -> bool {
+        self.at + room <= self.bytes.len()
+    }
+
     /// Starts a step with room for this many bytes. The last `window` bytes stay, or as many as there are.
     fn start(&mut self, window: usize, room: usize) {
-        if self.at + room > self.bytes.len() {
+        if !self.has_room(room) {
             let kept = self.at.min(window);
             self.bytes.copy_within(self.at - kept..self.at, 0);
             self.at = kept;
@@ -183,7 +207,7 @@ impl Decompressor {
         self.kind = Some(Kind::Gzip);
         self.gzip.start_at(start);
         self.gzip.end_at(until);
-        self.add_all(bytes, is_last);
+        self.input.add(bytes, is_last);
     }
 
     /// Does everything that doesn't need what comes before. If something is broken, that's only noticed once somebody needs it.
@@ -249,25 +273,7 @@ impl Decompressor {
 
     /// Adds the next bytes of a file.
     pub fn add(&mut self, bytes: &[u8], is_last: bool) {
-        self.add_all([bytes, &[]], is_last);
-    }
-
-    fn add_all(&mut self, all: [&[u8]; 2], is_last: bool) {
-        let input = &mut self.input;
-        let (left, len) = (input.end - input.at, all[0].len() + all[1].len());
-        // What a kernel can read before the input.
-        const BEFORE: usize = 64;
-        if input.bytes.len() < BEFORE + left + len + PADDING {
-            input.bytes.resize(BEFORE + left + len + PADDING, 0);
-        }
-        input.bytes.copy_within(input.at..input.end, BEFORE);
-        (input.at, input.end) = (BEFORE, BEFORE + left);
-        for bytes in all {
-            input.bytes[input.end..input.end + bytes.len()].copy_from_slice(bytes);
-            input.end += bytes.len();
-        }
-        input.bytes[input.end..input.end + PADDING].fill(0);
-        input.is_last = is_last;
+        self.input.add([bytes, &[]], is_last);
     }
 
     /// Decompresses more of the bytes that it has, up to about `most`. Without any output, it needs more bytes, or the file is over.
@@ -304,6 +310,15 @@ impl Decompressor {
     /// About how many bytes weren't used yet.
     pub fn left(&self) -> usize {
         self.input.end - self.input.at - if self.kind == Some(Kind::Gzip) { self.gzip.used() } else { 0 }
+    }
+
+    /// For going on with a file with zstd in separate steps, which several threads can share. That's only possible within a frame.
+    pub fn take_apart(&mut self) -> Option<(Splitter, Joiner, Checker)> {
+        let Decompressor { kind: Some(Kind::Zstd), input, output, zstd, .. } = self else { return None };
+        let (recent, earlier) = (zstd.recent(), std::mem::take(&mut zstd.earlier));
+        let Frame { window, has_checksum, checksum, size, .. } = zstd.frame.take_if(|frame| !frame.is_done)?;
+        let splitter = Splitter { input: std::mem::take(input), frame: Some((window, has_checksum)), is_new: false, earlier };
+        Some((splitter, Joiner { output: std::mem::take(output), earlier: vec![], recent, window, size }, Checker(checksum)))
     }
 
     /// Counts its memory. Has to be called after each step, because that's when it can grow.

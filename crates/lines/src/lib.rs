@@ -20,6 +20,7 @@ mod csv;
 mod json;
 mod marks;
 mod objects;
+mod one_frame;
 mod options;
 mod reading;
 mod sample;
@@ -49,7 +50,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     ops::Range,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}},
     time::Instant,
 };
 use tokio::runtime::Handle;
@@ -63,6 +64,8 @@ pub struct LineOptions {
     pub piece: usize,
     /// The same for files where every read takes a while to start. On S3, this is one request.
     pub remote_piece: usize,
+    /// Whether several threads share a large frame of zstd. Without this, they do if the others would have to wait for it.
+    pub shares_frames: Option<bool>,
 }
 
 /// If a query only needs the first rows, and these take about this much of a file at most, a single thread reads one piece after
@@ -83,7 +86,7 @@ const SMALLEST_PIECE: usize = 16 << 10;
 
 impl Default for LineOptions {
     fn default() -> Self {
-        LineOptions { sample: 1000, piece: 1 << 20, remote_piece: 2 << 20 }
+        LineOptions { sample: 1000, piece: 1 << 20, remote_piece: 2 << 20, shares_frames: None }
     }
 }
 
@@ -544,6 +547,8 @@ pub struct LineTable {
     uncertain: Arc<[String]>,
     /// Whether a number with a fraction doesn't fit into a column of whole numbers. Otherwise, it's rounded.
     is_exact: bool,
+    /// See [`LineOptions`].
+    shares_frames: Option<bool>,
     /// For reading large compressed files ahead.
     io: Handle,
 }
@@ -694,7 +699,7 @@ impl LineTable {
         let facts = facts_of(&files, columns, density, ratio, shortest);
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { first: files[0].name().into(), files: files.into(), format, names: names.into(), facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart, read_as, checks, uncertain, is_exact: false, io: Handle::current() })
+        Ok(LineTable { first: files[0].name().into(), files: files.into(), format, names: names.into(), facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart, read_as, checks, uncertain, is_exact: false, shares_frames: options.shares_frames, io: Handle::current() })
     }
 
     /// A table with other files that are probably like these.
@@ -807,6 +812,9 @@ struct FileScan<'a> {
     /// If the file has its own format, what finds the fields there. This is set before anything else of the file is processed, but
     /// only if there are formats for single files.
     finders: OnceLock<std::result::Result<Option<Arc<Finders>>, (usize, String)>>,
+    /// How long threads have been busy with its pieces, apart from decompressing them, in ns. And how many of these are done.
+    lines: AtomicU64,
+    lines_done: AtomicUsize,
 }
 
 impl Reader for Scan<'_> {
@@ -829,7 +837,7 @@ impl Reader for Scan<'_> {
 impl<'a> Scan<'a> {
     pub fn new(table: Arc<LineTable>, needed: &[bool], pieces: Pieces, ReadWith { wanted, first, memory, buffers, progress, .. }: ReadWith<'a>) -> Self {
         let first = first_morsels(&table.files, needed, pieces, first).into_iter();
-        let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), memory), first, starts: Mutex::default(), finders: OnceLock::new() };
+        let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), memory), first, starts: Mutex::default(), finders: OnceLock::new(), lines: AtomicU64::new(0), lines_done: AtomicUsize::new(0) };
         let files = table.files.iter().zip(first).map(file).collect();
         Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, streamed: vec![], streams_done: StreamsDone::default(), ahead: 0, memory, buffers, progress, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
@@ -837,7 +845,7 @@ impl<'a> Scan<'a> {
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
     /// takes care of it, or any other one that isn't busy.
     fn go_through(&self, Morsel { file, piece, start, more }: Morsel, data: Fetched, buffers: &mut Buffers, memory: &ReadMemory, to: &mut dyn PassOn) -> Result<()> {
-        let FileScan { split, first, .. } = &self.files[file];
+        let FileScan { split, first, lines, lines_done, .. } = &self.files[file];
         if !self.progress.needs(first + 2 * piece) {
             // Neither are those after it.
             split.abandon();
@@ -869,6 +877,8 @@ impl<'a> Scan<'a> {
         if let Some(links) = links {
             links.count_lines(now.elapsed());
         }
+        lines.fetch_add(now.elapsed().as_nanos() as u64, Relaxed);
+        lines_done.fetch_add(1, Relaxed);
         Ok(())
     }
 

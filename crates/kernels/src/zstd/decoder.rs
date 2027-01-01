@@ -206,6 +206,12 @@ const fn first_state(kind: usize, table: usize) -> usize {
 const USUAL: usize = first_state(KINDS - 1, TABLES);
 const USUAL_SIZE: usize = 64;
 
+impl Default for Decoder {
+    fn default() -> Self {
+        Decoder::new()
+    }
+}
+
 impl Decoder {
     pub fn new() -> Self {
         let mut states = vec![Entry::default(); USUAL + KINDS * USUAL_SIZE];

@@ -1,6 +1,6 @@
 //! Files from the usual tools, in steps of all sizes, and broken ones.
 
-use super::*;
+use super::{apart::{Checker, Decoder, Group, Joiner, Prepared, Splitter}, *};
 use crate::compress::{deflate::{self, Checksum}, zstd};
 use extension::{Error, ReadMemory, Unlimited, reading};
 use random::{Folder, guard::{Side, protect_here}, samples::bytes as samples};
@@ -28,6 +28,51 @@ fn decompress(decompressor: &mut Decompressor, file: &[u8], part: usize, most: u
         decompressor.count(&memory);
     }
     assert!(decompressor.next(most).is_empty());
+    all
+}
+
+/// The same in separate steps, where groups are only put together once there are this many of them.
+fn in_groups(file: &[u8], part: usize, at_once: usize) -> Vec<u8> {
+    let (mut splitter, mut joiner, mut checker, mut decoder) = (Splitter::default(), Joiner::default(), Checker::default(), Decoder::new());
+    let (mut all, mut waiting) = (vec![], vec![]);
+    let mut parts = file.chunks(part).peekable();
+    // The first steps can also be the usual ones.
+    if at_once.is_multiple_of(2) {
+        let mut decompressor = Decompressor::default();
+        decompressor.start();
+        while let Some(part) = parts.next() {
+            decompressor.add(part, parts.peek().is_none());
+            all.extend(decompressor.next(300_000));
+            if let Some(apart) = decompressor.take_apart() {
+                (splitter, joiner, checker) = apart;
+                break;
+            }
+            while let output @ [_, ..] = decompressor.next(300_000) {
+                all.extend(output);
+            }
+        }
+    }
+    let mut join = |waiting: &mut Vec<Group>| {
+        // From back to front, because their order doesn't matter.
+        let mut prepared: Vec<Prepared> = waiting.iter().map(|_| Prepared::default()).collect();
+        waiting.iter().zip(&mut prepared).rev().for_each(|(group, prepared)| group.prepare(&mut decoder, prepared));
+        for (group, prepared) in waiting.drain(..).zip(prepared) {
+            let output = joiner.add(&group, &prepared);
+            checker.add(&group, output);
+            all.extend_from_slice(output);
+        }
+    };
+    loop {
+        while let Some(group) = splitter.next() {
+            waiting.push(group);
+            if waiting.len() == at_once {
+                join(&mut waiting);
+            }
+        }
+        let Some(part) = parts.next() else { break };
+        splitter.add(part, parts.peek().is_none());
+    }
+    join(&mut waiting);
     all
 }
 
@@ -91,6 +136,11 @@ fn files_of_other_tools() {
                 continue;
             }
             assert!(decompress(&mut decompressor, &file, part.min(file.len().max(1)), most) == *sample, "{name}, in parts of {part} bytes, for {most}");
+        }
+        if Kind::of(&file) == Kind::Zstd {
+            for (part, at_once) in [(usize::MAX, 1), (1000, 3), (1000, 2), (1 << 20, 10)].into_iter().filter(|(part, _)| file.len() / part < 20_000) {
+                assert!(in_groups(&file, part, at_once) == *sample, "{name}, in parts of {part} bytes, with {at_once} groups at once");
+            }
         }
         // Without compression, it's the file itself.
         assert!(decompress(&mut decompressor, &[&[7], &file[..]].concat(), 777, 1000)[1..] == file);
@@ -413,7 +463,14 @@ fn broken_files() {
                     break;
                 }
             }
-            match run(&broken, 1 + next(5000), [100, 1 << 20][next(2)]) {
+            let part = 1 + next(5000);
+            let output = run(&broken, part, [100, 1 << 20][next(2)]);
+            if Kind::of(&broken) == Kind::Zstd {
+                let side = [Side::After, Side::Before][next(2)];
+                let other = reading(|| name.clone(), || Ok(protect_here(side, 0xa5, || in_groups(&broken, part, 1 + next(4))))).ok();
+                assert!(other == output, "{name} in groups: {:?} instead of {:?}", other.map(|output| output.len()), output.map(|output| output.len()));
+            }
+            match output {
                 Some(output) => same += (output == samples[number]) as usize,
                 None => errors += 1,
             }

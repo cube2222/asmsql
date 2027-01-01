@@ -307,7 +307,73 @@ For zeros and random bytes, the difference is only the checksum, which takes 25 
 
 - **Larger pieces of 4 MB** only help if threads share a file. One zstd file with a single frame takes 590 instead of 690 ms with them.
 
-**What's left:** a single zstd frame is still decompressed by one thread. And in files with many tiny blocks, making the tables takes half of the time.
+**What's left:** in files with many tiny blocks, making the tables takes half of the time.
+
+### One frame of zstd in several threads
+
+On 2027-01-01, several threads can share a large frame. `lineitem` as CSV, 773 MB once it's decompressed, with the query from above. Before and after, the best of 7, on a quiet machine with 8 cores. With fewer threads, the process only had that many cores:
+
+| | 8 threads | CPU time | 4 threads | 2 threads | 1 thread |
+|---|---|---|---|---|---|
+| Level 1 | 461 → **134 ms** | 668 → 744 ms | 461 → 225 | 464 → 402 | 662 → 663 |
+| Level 3, the default | 595 → **171** | 804 → 839 | 596 → 256 | 690 → 475 | 888 → 892 |
+| Level 9 | 579 → **168** | 789 → 774 | 582 → 243 | 643 → 432 | 843 → 767 |
+| Level 19 | 642 → **228** | 849 → 826 | 643 → 249 | 586 → 424 | 782 → 740 |
+
+2,000 small files take 114 ms and 741 ms of CPU time, as before. Other queries over the file with level 3, while other programs ran:
+
+| | Time before | After | CPU time before | After |
+|---|---|---|---|---|
+| About 6M groups | 624 ms | 242 | 837 ms | 879 |
+| `md5` of each row | 607 | 338 | 1,437 | 1,494 |
+| `md5`, `sha1` and `sha256` | 617 | 389 | 2,233 | 2,294 |
+| Four of each: one thread is enough | 1,454 | 1,525 | 6,710 | 6,716 |
+| A filter that finds few rows, with `LIMIT 500` | 56 | 41 | 66 | 77 |
+| The first 10 rows by price | 619 | 193 | 759 | 791 |
+| Book reviews in JSON, 396 MB | 317 | 187 | 397 | 433 |
+
+- **It takes more memory,** 233 instead of 103 MB for level 3, because more pieces are on their way at the same time.
+- **How many groups of blocks are on their way** makes a difference. With 8 instead of 14, threads wait for each other more often, and a query takes about 10% longer.
+- **Moving the output within one buffer made everybody wait,** because nobody may still read it then. Two buffers that take turns solve that.
+
+**What others do:**
+
+| | One frame |
+|---|---|
+| `zstd -d`, `zstd -T0` | One thread. `-T` is only about compressing |
+| [`pzstd`](https://github.com/facebook/zstd/blob/dev/contrib/pzstd/README.md) | Writes many frames, and only decompresses its own files with several threads. For others, it reads in one thread and decompresses in another |
+| [rapidgzip](https://github.com/mxmlnkn/rapidgzip) | Only gzip and bzip2. Its notes say that files from the normal `zstd` tool can't be decompressed in parallel |
+| DuckDB 2.0.1 | One thread. In [our measurements](#compressed-csv-and-json), many frames didn't help it either |
+| [ClickHouse](https://raw.githubusercontent.com/ClickHouse/ClickHouse/master/src/IO/ZstdInflatingReadBuffer.cpp) | One thread, which calls `ZSTD_decompressStream` in a loop |
+| [zstd for Go](https://pkg.go.dev/github.com/klauspost/compress/zstd) | Four steps, each in a thread: blocks, literals, sequences, output. "Concurrency is often limited to utilizing about 3 cores effectively" |
+| [Gompresso](https://arxiv.org/abs/1606.00519) | For GPUs. Copies that wait for others run in several rounds, or the writer avoids them, for files that are up to 10% larger |
+
+**Where the time goes** with one thread, for the same file and for book reviews:
+
+| | Level 1 | Level 3, the default | Level 9 | Level 19 | Reviews, level 3 |
+|---|---|---|---|---|---|
+| GB per second of output | 1.68 | 1.21 | 1.22 | 1.06 | 1.27 |
+| Tables | 6% | 6% | 5% | 5% | 7% |
+| Literals | 13% | 3% | 3% | 2% | 4% |
+| Sequences | 35% | 32% | 24% | 17% | 32% |
+| **Copying** | **30%** | **45%** | **56%** | **64%** | **44%** |
+| The checksum of the output | 9% | 9% | 6% | 5% | 6% |
+| Passing it on, and the rest | 6% | 6% | 6% | 6% | 7% |
+
+**Copying in several threads doesn't work.** That's calculated from the same files:
+
+| Pieces of | 128 KB | 512 KB | 2 MB | 8 MB |
+|---|---|---|---|---|
+| Copies that need nothing from before their piece, level 3 | 0% | 1% | 4% | 15% |
+| Level 1 | 6% | 8% | 12% | 24% |
+
+- **Waiting until it's there** gives exactly the speed of one thread, also with 1,000 of them. The first copies of each block need the last bytes of the one before.
+- **Two passes, as we do for gzip,** would work, but cost too much. There, copies reach back 32 KB, so a place in there has 16 bits. Here, they reach back 2 to 8 MB, so each byte of output would need 4 bytes that say where it's from. That's 8 to 32 MB for each thread, which doesn't fit into its cache. We estimate that it would take at least 60% more CPU time.
+
+**What helped instead: preparing copies in other threads.** A copy has to find out which distance it has, whether it's longer than a vector, whether it overlaps with itself, and whether it stays within the output. If others do all of that, copying takes 1.8 ns for each sequence at level 3 instead of 3.6, and preparing 1.7. Why that's so is in the notes about [wrong guesses](20261228-generating-code.md#wrong-guesses-cost-more-than-instructions).
+
+- **For Parquet, that isn't worth it.** In frames of 1 MB, like its pages, everything is in the cache. Then one thread takes 15 to 16% longer if it does both, at levels 3, 9 and 19.
+- **With windows of 4 and 8 MB, it's also faster with one thread,** and the whole query takes 5 to 9% less, because whatever is far away is fetched 64 copies before it's needed. So that's always done for windows of more than 2 MB.
 
 ## Filters about the names of files
 
@@ -394,6 +460,7 @@ Sources: ClickHouse's [`ReadManager.cpp`](https://github.com/ClickHouse/ClickHou
 ## Open questions
 
 - How fast are our kernels for zstd, JSON and CSV on the M4? They were only measured on Graviton5.
+- How far ahead should copies of zstd be fetched on the M4, and from which size of the window on? `AHEAD` in `generate/zstd/small.rs` and `FAR` in `decompress/stream.rs` are from Graviton5.
 - How fast are they on the M4's efficiency cores? At about 1.1 GHz, our Snappy beat C++ by less there, and lost with copies of 64 bytes.
 - Could a variant for columns like `l_orderkey` make Snappy faster there?
 - How much do the page index and Bloom filters save on real S3? Our limit of 1 MB for a row group is a guess.

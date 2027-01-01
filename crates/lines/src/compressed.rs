@@ -7,11 +7,12 @@
 //! 2. **If there are many frames** in a large file with zstd, each of them can be decompressed on its own. Finding out where they start only takes a look at the header of each block. So
 //!    each piece is the frames that start in it, and it's like a small file.
 //! 3. **A large file with gzip** has blocks. Where they start has to be guessed, and each of them can refer to what comes before it. How that works is in [`blocks`].
-//! 4. **Any other large file** gets a thread of its own, which decompresses one piece after the other, and passes on what comes out. All others look for lines and fields in there.
+//! 4. **Any other large file** gets a thread of its own, which decompresses one piece after the other, and passes on what comes out. All others look for lines and fields in there. If they
+//!    have to wait for that, and it's zstd, several threads [share the work](super::one_frame).
 //!
 //! A few bytes can stand for very many. So what comes out of a piece is passed on in several **chunks** if it's a lot, and nobody has to have all of it at once.
 
-use super::{LineFile, Morsel, Scan, blocks::{Links, Part}};
+use super::{LineFile, Morsel, Scan, blocks::{Links, Part}, one_frame::Apart};
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 use kernels::{decompress::{Decompressor, Frames, Kind}, generate::lines::LINES_SLACK};
 use extension::{Budget, BufferPool, Counted, Error, Fetch, Fetched, FileBytes, ReadMemory, Reservation, Result, Taken, reading};
@@ -214,7 +215,8 @@ impl Streams<'_, '_> {
         let memory = ReadMemory::new(self.scan.memory);
         let most = self.scan.pieces.chunk;
         decompressor.start();
-        let mut start = 0;
+        let (mut start, mut decompressing) = (0, Duration::ZERO);
+        let threads = self.threads_for_each();
         for piece in 0..input.pieces {
             let (data, reservation) = match held.pop_front() {
                 Some(held) => held,
@@ -222,7 +224,17 @@ impl Streams<'_, '_> {
             };
             decompressor.add(&data.ranges[0], piece + 1 == input.pieces);
             drop(data);
+            // What was read already has to go through the usual way.
+            if held.is_empty()
+                && self.are_waiting(file, threads, decompressing, piece)
+                && let Ok(taken) = Taken::new(Streams::for_sharing(threads), self.scan.memory)
+                && let Some(steps) = decompressor.take_apart()
+            {
+                return self.share_frames(Apart { steps, file, piece, start, reservation, threads, taken }, &mut input, &send);
+            }
+            let now = Instant::now();
             let output = decompressor.next(most);
+            decompressing += now.elapsed();
             let len = output.len();
             let (sender, chunks) = bounded(1);
             let more = if len >= most { More::Chunks(chunks) } else { More::Nothing };
@@ -232,7 +244,9 @@ impl Streams<'_, '_> {
             if len >= most {
                 // Whoever has the piece waits for these, so they can't wait for room in the budget.
                 let _taken = Taken::new(3 * most, self.scan.memory).map_err(|error| Some(error.into()))?;
+                let now = Instant::now();
                 self.rest(file, decompressor, &sender, &mut start)?;
+                decompressing += now.elapsed();
             }
             decompressor.count(&memory);
         }
@@ -240,7 +254,7 @@ impl Streams<'_, '_> {
     }
 
     /// Passes on another chunk of a piece. If the query stops, nobody may ever take it: the piece can still wait for the one before it.
-    fn pass_on(&self, sender: &Sender<Result<Fetched>>, mut chunk: Result<Fetched>) -> Ended<()> {
+    pub fn pass_on(&self, sender: &Sender<Result<Fetched>>, mut chunk: Result<Fetched>) -> Ended<()> {
         const PATIENCE: Duration = Duration::from_millis(5);
         loop {
             match sender.send_timeout(chunk, PATIENCE) {
@@ -333,6 +347,11 @@ impl Streams<'_, '_> {
 }
 
 impl Streams<'_, '_> {
+    /// How many threads there are for each file that isn't done yet.
+    fn threads_for_each(&self) -> f64 {
+        self.threads as f64 / (self.scan.streamed.len() - self.scan.streams_done.done.load(Relaxed)) as f64
+    }
+
     /// The most bytes of a chunk, so that a piece of this size probably only has one.
     fn single_chunk(&self, len: usize) -> usize {
         let expected = (len as f64 * self.scan.table.ratio.expect("the file is compressed")) as usize;
@@ -343,7 +362,7 @@ impl Streams<'_, '_> {
     /// [frames](Self::frames).
     fn blocks(&self, file: usize, input: &mut Input, held: &mut VecDeque<(Fetched, Option<Reservation>)>, send: &dyn Fn(Morsel, Fetched) -> Ended<()>) -> Ended<bool> {
         // Each file has a thread that decompresses it from start to end. With enough of them, all threads have something to do, and that costs less.
-        let threads = self.threads as f64 / (self.scan.streamed.len() - self.scan.streams_done.done.load(Relaxed)) as f64;
+        let threads = self.threads_for_each();
         if input.pieces == 1 || threads <= 2.0 {
             return Ok(false);
         }
@@ -371,12 +390,12 @@ impl Streams<'_, '_> {
 }
 
 /// The pieces of a file as they are read.
-struct Input<'a, 'q> {
-    streams: &'a Streams<'a, 'q>,
+pub struct Input<'a, 'q> {
+    pub streams: &'a Streams<'a, 'q>,
     file: &'a LineFile,
     /// The number of its first morsel.
     first: usize,
-    pieces: usize,
+    pub pieces: usize,
     /// The next one to read, after those that are being read.
     next: usize,
     reads: VecDeque<(JoinHandle<Result<Fetched>>, Option<Reservation>)>,
@@ -384,7 +403,7 @@ struct Input<'a, 'q> {
 
 impl Input<'_, '_> {
     /// The next piece, and room for what comes out of it. Whoever has other pieces that weren't passed on can't wait for room, because that may never come. So then, there may be none.
-    fn next(&mut self, has_others: bool) -> Ended<(Fetched, Option<Reservation>)> {
+    pub fn next(&mut self, has_others: bool) -> Ended<(Fetched, Option<Reservation>)> {
         let Streams { scan, budget, .. } = self.streams;
         let Scan { table, progress, pieces: Pieces { size, chunk, .. }, .. } = scan;
         while self.next < self.pieces && self.reads.len() <= self.streams.scan.ahead {

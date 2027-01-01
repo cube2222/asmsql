@@ -90,7 +90,7 @@ fn sometimes_compressed(files: &[impl AsRef<[u8]>]) -> Vec<Vec<u8>> {
 
 /// An engine that uses pieces of this size.
 pub fn engine_with(piece: usize, filtering: Filtering) -> Engine {
-    with_lines(Options { threads: 3, filtering, ..options() }, LineOptions { sample: usize::MAX, piece, remote_piece: piece })
+    with_lines(Options { threads: 3, filtering, ..options() }, LineOptions { sample: usize::MAX, piece, remote_piece: piece, shares_frames: Some(piece % 2 == 0) })
 }
 
 pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<Table> {
@@ -409,7 +409,7 @@ fn a_limit_stops_reading() {
         let bytes = if is_array { in_array(&bytes) } else { bytes }.into_bytes();
         for piece in [300, 100_000] {
             let (size, read) = (bytes.len(), Arc::new(AtomicUsize::new(0)));
-            let mut engine = with_lines(Options { threads: 3, ..Default::default() }, LineOptions { sample: 10, piece, remote_piece: piece });
+            let mut engine = with_lines(Options { threads: 3, ..Default::default() }, LineOptions { sample: 10, piece, remote_piece: piece, ..Default::default() });
             let file = File { name: "file".into(), bytes: bytes.clone(), is_slow: false, read: read.clone() };
             engine.add("t", open_lines(&engine, format, vec![Arc::new(file)]).unwrap());
             for (sql, first, count) in [("LIMIT 10", 0, 10), ("LIMIT 100 OFFSET 300", 300, 100), ("WHERE i >= 400 LIMIT 5", 400, 5)] {

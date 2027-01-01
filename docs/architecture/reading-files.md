@@ -135,6 +135,7 @@ lines   ····{·····"a": 1,·····"b": [2]···}⏎···{"a": 3}⏎
 - **zstd files with many frames,** such as those from `COPY` and `pzstd`, are split at these. Finding them only takes a look at the header of each block.
 - **A large file with gzip** is split anywhere, and [all threads decompress it](#one-large-file-with-gzip).
 - **Any other large file gets a thread of its own,** which decompresses it from start to end and passes on what comes out. All others look for lines and fields in there. That's also so for gzip if there are at least half as many large files as threads, because it takes less CPU time.
+  **If the others have to wait for it, and it's zstd,** up to five threads [share the work](#one-large-frame-of-zstd).
 
 **gzip has two steps** ([`deflate.rs`](../../crates/kernels/src/generate/deflate.rs)), also for pages of Parquet files:
 
@@ -162,6 +163,22 @@ thread 2      search ─ decode 1 ─┤ last bytes? ├─ copy ─ lines and r
 **That takes 40% more CPU time for decompressing,** so it's only done if it helps: if the thread before isn't done yet, and if the time for lines and rows is so short that decompressing one piece after the other couldn't keep up.
 
 Files with many others in them, such as from `bgzip`, are the easy case, because nothing refers to what's before one of them. The checksum of each file in there is put together from all threads that had a part of it.
+
+### One large frame of zstd
+
+`zstd` writes a single frame, where each block can copy bytes from up to 8 MB before it. So its output can only be made in order. But everything else can be done for each block on its own (`lines/one_frame.rs`):
+
+```
+this thread    reads the file, and cuts it into groups of four blocks
+up to 3        decode literals and sequences, and prepare the copies
+one            copies, in order
+this thread    the checksum, and pieces for whoever looks for lines
+```
+
+- **Preparing copies** (`zstd/prepared.rs`) means: which distance each of them has, and that none is longer than two vectors or overlaps with itself. So whoever copies has nothing left to decide or to check, and is twice as fast.
+- **Two things come from earlier blocks.** Tables can be older ones, and a look at each block tells which (`Earlier`). The last three distances are only known after the first few sequences, so until then, these stay as they are.
+- **It starts within a file,** once the first pieces have shown that all threads together go through the lines faster than one thread decompresses. So a query with much to do for each row stays with one thread.
+- **At most 14 groups are on their way,** each with 512 KB of output. That's what is lost if a `LIMIT` has enough, and they count towards the memory limit with 4 MB each.
 
 ## IO next to processing
 
@@ -192,7 +209,7 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 | Intervals, UUIDs, bytes with a fixed length | - |
 | Nulls, and picking values | Size of the values |
 | Snappy | Short, medium or long pieces, or sorted numbers |
-| zstd | Step, blocks at once, and kind of data |
+| zstd | Step, blocks at once, and kind of data. For copies that were prepared, whether to fetch ahead |
 | gzip | Step, places at once, and whether most copies are long |
 | Lists | Bit width of the levels, and type of the values |
 | Keys in JSON | Length, and how to compare them, but not their names |
@@ -224,7 +241,7 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 - **Two ranges with `OR`** are only known as the range around both, when row groups and pages are left out.
 - **Columns with lists** are always fetched as a whole, because a page doesn't say how many values its rows have.
 - **JSON and CSV have no statistics,** so no part can be skipped.
-- **A large file with zstd and a single frame** is decompressed by a single thread. So is one with gzip that only has a single block, but hardly any program makes these.
+- **A large file with gzip that only has a single block** is decompressed by a single thread, but hardly any program makes these. For zstd, a single frame gets at most about 3.5 times as fast.
 - **If another program shortens a local file,** the process crashes.
 
 ## Where things are

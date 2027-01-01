@@ -75,6 +75,11 @@ impl Resumed {
         self.recent = decoder::START;
     }
 
+    /// The last three distances, which also change if somebody else decompresses blocks of the frame.
+    pub fn recent(&mut self) -> &mut [u32; 3] {
+        &mut self.recent
+    }
+
     /// Decompresses these blocks, which have to be complete, and returns how much output they have.
     ///
     /// # Safety

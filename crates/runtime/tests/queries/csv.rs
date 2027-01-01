@@ -189,7 +189,7 @@ fn several_files() {
     ] {
         for piece in [1, 4, 1 << 20] {
             // Only the first file is in the sample.
-            let mut engine = with_lines(Options { threads: 3, ..Default::default() }, LineOptions { sample: 1, piece, remote_piece: piece });
+            let mut engine = with_lines(Options { threads: 3, ..Default::default() }, LineOptions { sample: 1, piece, remote_piece: piece, ..Default::default() });
             engine.add("t", open(&engine, COMMAS, &[first, other, "", first], piece == 4).unwrap());
             let run = |sql: &str| engine.query(sql).map(|result| texts(cells(&result)).into_iter().map(|row| row.into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>());
             for sql in ["SELECT a, b, c FROM t", "SELECT a, b, c FROM t WHERE a > 0"] {

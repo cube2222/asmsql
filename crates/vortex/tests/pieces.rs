@@ -25,7 +25,7 @@ use std::{
     ptr::null,
     sync::{Arc, atomic::Ordering::Relaxed},
 };
-use vortex::VortexFormat;
+use vortex::{Batches, Scan, SharedPieces, VortexFormat};
 
 /// Everything is needed.
 struct All;
@@ -276,6 +276,43 @@ fn numbers_in_place_of_entries() {
         assert!(by_value.values.iter().all(|values| values.iter().any(|value| value == "NULL") && values.len() > 500));
         assert_eq!(memory.used.load(Relaxed), 0);
     }
+}
+
+/// If each piece has a dictionary of its own, all of them stay until the end of the part. Batches with rows of several pieces don't have one.
+#[test]
+fn pieces_with_dictionaries_of_their_own() {
+    let memory = Limited::new(1 << 20);
+    for (rows, dictionaries) in [(700, 0), (5000, 5)] {
+        let table = open_bytes(handmade::pieces_of_numbers(5, rows), 65_536);
+        let found = read_as(Remembers { by_code: true, ..Remembers::default() }, &table, &[0], Hints::default(), vec![0], &memory);
+        let (mut expected, mut values): (Vec<String>, _) = ((0..5 * rows).map(|row| (100 * (row / rows) + row % rows % 3).to_string()).collect(), found.values[0].clone());
+        // Those with codes only come at the end of the part.
+        expected.sort_unstable();
+        values.sort_unstable();
+        assert!(values == expected && found.dictionaries.len() == dictionaries, "{rows} rows, {} dictionaries", found.dictionaries.len());
+    }
+}
+
+/// Only the last few pieces of a column are kept for other parts. But whoever has the dictionary of an older one doesn't lose it.
+#[test]
+fn others_forget_a_dictionary() {
+    let file = InMemory::open(handmade::pieces_of_numbers(12, 5000)).unwrap();
+    let (memory, shared, columns) = (Limited::new(1 << 20), SharedPieces::default(), [(0, Type::Int64)]);
+    let fetched = block_on(file.read(&[0], 0..file.rows())).unwrap();
+    // Each part has halves of two pieces.
+    let parts: Vec<Range<usize>> = (0..11).map(|part| 5000 * part + 2500..5000 * part + 7500).collect();
+    let scans: Vec<Scan> = parts.iter().map(|rows| file.scan(&fetched, &memory).sharing(&shared, rows.clone())).collect();
+    let mut first = scans[0].batches(&columns, parts[0].clone());
+    let dictionary = first.next().unwrap().dictionary(0).unwrap().expect("these rows are in a single piece");
+    let read_all = |batches: &mut Batches| {
+        while let Some(mut batch) = batches.next() {
+            batch.read(0, None).unwrap();
+        }
+    };
+    read_all(&mut first);
+    scans.iter().zip(&parts).skip(1).for_each(|(scan, rows)| read_all(&mut scan.batches(&columns, rows.clone())));
+    let entries = unsafe { std::slice::from_raw_parts(dictionary.entries.cast::<i64>(), dictionary.count) };
+    assert_eq!(entries, [0, 1, 2]);
 }
 
 /// The same if the entries aren't compressed, and only a part of a piece. They would be right in the bytes of the first part that needs them.

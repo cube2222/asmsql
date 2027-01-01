@@ -137,7 +137,7 @@ In the order of how much it would help, compared with the work. The first two an
 4. **Samples with several threads, or while the first tables are stored.** 1 to 6%.
 5. **Larger tables of a join at the same time.** 1 to 6%, and up to a third. The same scheduler as for parts could do both.
 6. **Conditions about a table with a `LEFT JOIN` as soon as all of their tables are there.** Done: `tpch/30216` stops after 3 ms, before it reads any of the large tables. It's rare in benchmarks, but `LEFT JOIN blocked b ... WHERE b.id IS NULL OR b.until < o.day` is an ordinary thing to write, and it can be the difference between everything and nothing.
-7. **Reading a table once for several parts.** In Q38, that's about 4 of 33 ms. With independent parts at the same time, it's worth less.
+7. **Reading a table once for several parts.** In Q38, that's about 4 of 33 ms. Measured for all queries on 2027-01-01, merging similar subqueries would save 2.4% of TPC-DS, and 4.1% at scale factor 10. That's too little for now, although single queries would be 3 to 5 times as fast. All of it is in the [design](../workdocs/similar-subqueries.md).
 
 With more data, reading takes over: at scale factor 5, 56% of the CPU time in TPC-H is Snappy.
 

@@ -144,6 +144,7 @@ struct Passing<'s, 'a> {
 impl<'s, 'a> Calculate<'a> for OfParts<'s, 'a> {
     type Thread = Passing<'s, 'a>;
     const ROWS: &str = "rows for window functions";
+    const TOGETHER: &'static str = "of one partition";
 
     fn needs(&self, rows: usize, all: usize) -> usize {
         // A copy of them while they are sorted, and the result.

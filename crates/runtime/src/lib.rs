@@ -99,6 +99,7 @@ use file_columns::Folders;
 use file_table::NewFiles;
 use find::{File, Opened};
 use growing::GrowingTable;
+pub use limit::MustFit;
 use limit::{QueryMemory, ReadMemory};
 pub use formats::SQL_TYPES;
 use opening::Opening;
@@ -144,9 +145,9 @@ pub enum Error {
     Detailed(Box<dyn Detailed>),
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),
-    /// The same if there's a disk for what doesn't fit, but it can't be used for this joined table.
-    #[error("the query needs more than the limit of {} MB of memory. The joined table `{table}` has to fit there, because this kind of join can't use the disk", .limit >> 20)]
-    JoinMemory { limit: usize, table: String },
+    /// The same if there's a disk for what doesn't fit, but not for this.
+    #[error("the query needs more than the limit of {} MB of memory. {what}", .limit >> 20)]
+    MustFit { limit: usize, what: MustFit },
     #[error("a text has more than 4 GB")]
     TextTooLong,
     #[error("a list has more than 4 GB")]
@@ -659,7 +660,7 @@ impl Engine {
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| match error {
             Error::Detailed(error) => self.io.block_on(error.with_details()).into(),
-            Error::QueryMemory(limit) => memory.take_disk_error().unwrap_or_else(|| memory.must_fit().map_or(Error::QueryMemory(limit), |table| Error::JoinMemory { limit, table })),
+            Error::QueryMemory(limit) => memory.take_disk_error().unwrap_or_else(|| memory.must_fit().filter(|_| self.can_spill()).map_or(Error::QueryMemory(limit), |what| Error::MustFit { limit, what })),
             error => error,
         })?;
         if let Some(copy) = copy {
@@ -759,8 +760,10 @@ impl Engine {
                 let spill = self.spill(memory, cancel);
                 let on_disk = self.sort_on_disk(&select.output, spill.as_ref(), memory);
                 let shared = rows::Results::new(&select.output, memory, &stop, input.rows_if_few()).going_to(to).with_disk(on_disk.as_ref());
-                let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &tables)))?;
-                rows::finish(&shared, workers, &self.options, cancel)
+                memory.needs(on_disk.is_none().then(|| needs_windows(&select.output)).flatten(), || {
+                    let workers = input.read(&stop, || Ok(rows::Worker::new(&shared, &tables)))?;
+                    rows::finish(&shared, workers, &self.options, cancel)
+                })
             }
             Kind::Totals(totals) => {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
@@ -783,9 +786,12 @@ impl Engine {
                 let sorted: Vec<Option<SortOnDisk>> = grouped.sorted.iter().map(|sorted| SortOnDisk::of_groups(spill.as_ref()?, sorted, &self.options, memory)).collect();
                 let left = LeftTexts::new(memory);
                 let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), (spill.as_ref(), &sorted), &left);
-                let workers = input.read(&stop, || groups::Worker::new(&shared))?;
                 let on_disk = self.sort_on_disk(&grouped.output, spill.as_ref(), memory);
-                groups::finish(&shared, workers, input.running(), (to, on_disk.as_ref()), cancel)
+                let needs_values = sorted.iter().any(Option::is_none).then_some(MustFit::Values);
+                memory.needs(needs_values.or_else(|| needs_windows(&grouped.output).filter(|_| on_disk.is_none())), || {
+                    let workers = input.read(&stop, || groups::Worker::new(&shared))?;
+                    groups::finish(&shared, workers, input.running(), (to, on_disk.as_ref()), cancel)
+                })
             }
         }
     }
@@ -931,6 +937,11 @@ trait Input {
     fn rows_if_few(&self) -> Option<usize> {
         None
     }
+}
+
+/// Whether window functions calculate the rows of a result. Then these all have to be there at once, unless they can go to disk.
+fn needs_windows(output: &Output) -> Option<MustFit> {
+    output.order.as_ref()?.windows.as_ref().map(|_| MustFit::Windows)
 }
 
 /// A query over a single table.

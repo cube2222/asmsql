@@ -2,7 +2,9 @@
 
 use crate::{Error, Result, broken::fail, schedule::Cancel};
 pub use extension::{Buffer, Memory, ReadMemory};
+use extension::grouped;
 use std::{
+    fmt,
     sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}},
     time::Duration,
 };
@@ -17,10 +19,35 @@ pub struct QueryMemory {
     limit: usize,
     /// How much of the limit is only for writing something to disk. Otherwise, there could be nothing left for that, although it gives back much more.
     for_writing: AtomicUsize,
-    /// The name of a large joined table that can't go to disk, although there is one. For the error if there's too little memory.
-    must_fit: Mutex<Option<String>>,
+    must_fit: Mutex<Option<MustFit>>,
     /// The first problem of the disk that rows went to.
     disk_error: Mutex<Option<Error>>,
+}
+
+/// What has to fit into memory, although there's a disk for everything else.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MustFit {
+    /// A joined table with this name.
+    Table(String),
+    /// Window functions without `PARTITION BY` that can need any other row.
+    Windows,
+    /// Values of aggregates like `median` if there are no groups.
+    Values,
+    Recursion,
+    /// So many rows that belong together.
+    Rows(usize, &'static str),
+}
+
+impl fmt::Display for MustFit {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            MustFit::Table(name) => write!(f, "The joined table `{name}` has to fit there, because this kind of join can't use the disk"),
+            MustFit::Windows => write!(f, "All rows have to fit there, because these window functions have no `PARTITION BY`. Only row numbers, ranks, running totals, and values of rows nearby can use the disk then, and only if all of them have the same order"),
+            MustFit::Values => write!(f, "All values have to fit there, because there's no `GROUP BY` for this aggregate"),
+            MustFit::Recursion => write!(f, "All rows of a `WITH RECURSIVE` have to fit there"),
+            MustFit::Rows(count, of) => write!(f, "All {} rows {of} have to fit there", grouped(*count)),
+        }
+    }
 }
 
 /// How often a thread that waits looks if the query was cancelled.
@@ -52,13 +79,24 @@ impl QueryMemory {
         self.limit
     }
 
-    /// See [`Error::JoinMemory`](crate::Error::JoinMemory).
-    pub fn must_fit(&self) -> Option<String> {
+    /// What can't go to disk of what runs right now.
+    pub fn must_fit(&self) -> Option<MustFit> {
         self.must_fit.lock().unwrap().clone()
     }
 
-    pub fn set_must_fit(&self, table: Option<String>) {
-        *self.must_fit.lock().unwrap() = table;
+    pub fn set_must_fit(&self, what: Option<MustFit>) {
+        *self.must_fit.lock().unwrap() = what;
+    }
+
+    /// Does something that needs this. If it fails for lack of memory, the error says so.
+    pub fn needs<T>(&self, what: impl Into<Option<MustFit>>, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(what) = what.into() else { return run() };
+        let before = self.must_fit.lock().unwrap().replace(what);
+        let result = run();
+        if !matches!(result, Err(Error::QueryMemory(_))) {
+            self.set_must_fit(before);
+        }
+        result
     }
 
     /// If the disk has a problem, memory isn't given back anymore, or not in time. So if there's too little of it then, this is the reason.

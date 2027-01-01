@@ -10,7 +10,7 @@ use super::{Known, Task, To, groups::Groups, output, overlap, part::Sorting, par
 use crate::{
     Options, Result,
     copy::InTurns,
-    limit::QueryMemory,
+    limit::{MustFit, QueryMemory},
     rows::{Chunk, Results},
     schedule::{Cancel, in_parallel},
     sink::GroupKernel,
@@ -343,7 +343,8 @@ pub fn each_range<'a>(
             let (ranges, all, round) = split_range(on_disk, range, round, cancel)?;
             each_range(on_disk, ranges.splitters.as_ref().expect("it's sorted"), all, round, (in_blocks, needs), take, cancel)?;
         } else {
-            take(read_together(on_disk, range, cancel)?)?;
+            let must_fit = (part.is_none() && needed > left).then(|| MustFit::Rows(of_rows / on_disk.rows.size, "with the same place in the order of a window function"));
+            on_disk.rows.memory.needs(must_fit, || take(read_together(on_disk, range, cancel)?))?;
         }
     }
     Ok(())

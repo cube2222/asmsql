@@ -8,6 +8,7 @@
 use super::{groups::Groups, on_disk::{SortOnDisk, numbers_of, read_together}};
 use crate::{
     Result,
+    limit::MustFit,
     rows::Chunk,
     schedule::{Cancel, in_parallel},
     spill::{parts::{MOST_PARTS, OfPart, PartWriter, Split, by_part, split_all}},
@@ -30,6 +31,8 @@ pub trait Calculate<'a>: Sync {
 
     /// What the rows are, for a note.
     const ROWS: &str;
+    /// Those that have to be there at the same time, such as the ones "of one group".
+    const TOGETHER: &'static str;
 
     /// How much memory it takes, if the rows have so many bytes, without and with their texts.
     fn needs(&self, rows: usize, all: usize) -> usize;
@@ -133,7 +136,13 @@ impl<'a, C: Calculate<'a>> Parts<'_, 'a, C> {
                 continue;
             }
             self.each(std::mem::take(&mut small))?;
-            if is_too_large { self.split_again(part, round)? } else { self.together(part)? }
+            if is_too_large {
+                self.split_again(part, round)?;
+            } else {
+                // It's only still too large if most of its rows belong together.
+                let must_fit = (needed > most).then(|| MustFit::Rows(of_rows / rows.size, C::TOGETHER));
+                rows.memory.needs(must_fit, || self.together(part))?;
+            }
         }
         self.each(small)
     }

@@ -393,6 +393,26 @@ fn windows_that_do_not_fit() {
     }
 }
 
+/// What can't use the disk says what it is, but only if there's a disk.
+#[test]
+fn what_has_to_fit() {
+    let table = table();
+    for (sql, expected) in [
+        ("SELECT count(*), max(n) FROM (SELECT nth_value(v, 500000) OVER (ORDER BY k, v) AS n FROM t)", "All rows have to fit there, because these window functions have no `PARTITION BY`."),
+        ("SELECT count(*), sum(n) FROM (SELECT row_number() OVER (PARTITION BY v % 2 ORDER BY t, v) AS n FROM t)", "All 750,000 rows of one partition have to fit there"),
+        ("SELECT count(*), sum(n) FROM (SELECT rank() OVER (ORDER BY k % 2) AS n, t FROM t) WHERE t <> ''", "All 750,000 rows with the same place in the order of a window function have to fit there"),
+        ("SELECT count(*), sum(length(s)) FROM (SELECT k % 2 AS k, string_agg(t, ',' ORDER BY v) AS s FROM t GROUP BY 1)", "All 750,000 rows of one group have to fit there"),
+        ("SELECT median(v), median(v * k) FROM t", "All values have to fit there, because there's no `GROUP BY`"),
+        ("WITH RECURSIVE r AS (SELECT v, k, 1 AS n FROM t UNION ALL SELECT v, k, n + 1 FROM r WHERE n < 3) SELECT count(*), sum(v), sum(k) FROM r", "All rows of a `WITH RECURSIVE` have to fit there"),
+        ("SELECT count(*), max(b.t) FROM t AS a ASOF JOIN t AS b ON a.k = b.k AND a.v >= b.v", "The joined table `t` has to fit there"),
+    ] {
+        let error = |spill: SpillOptions| query_in_time(&engine_with(20, spill, &table), sql, 60).map(|result| numbers(&result)).unwrap_err();
+        let with_disk = error(SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() });
+        assert!(matches!(&with_disk, Error::MustFit { .. }) && with_disk.to_string().contains(expected), "{sql}: {with_disk}");
+        assert!(matches!(error(SpillOptions::default()), Error::QueryMemory(_)), "{sql}");
+    }
+}
+
 /// Results that other parts of the statement read, with too little memory for them. They have to be the same as with enough of it.
 #[test]
 fn stored_results_that_do_not_fit() {
@@ -1265,7 +1285,7 @@ fn uneven_joins() {
             };
             let result = match result {
                 Err(error) if error.to_string().contains("rows after joining") => continue,
-                Err(Error::QueryMemory(_) | Error::JoinMemory { .. }) => {
+                Err(Error::QueryMemory(_) | Error::MustFit { .. }) => {
                     // Going to disk never needs more than staying in memory. With tiny limits, there may be too little for the blocks.
                     if megabytes >= 1000 {
                         let mut in_memory = make_engine(Options { threads, query_memory: megabytes << 20, joins, ..options() });

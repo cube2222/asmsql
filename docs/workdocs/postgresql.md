@@ -322,6 +322,22 @@ SELECT c.country, sum(o.price * c.rate) FROM pg.orders AS o JOIN pg.customers AS
 - **Up to 1% of the rows.** With more, all of them come as before, because each range would return as many.
 - **Not yet:** for groups, such as the first 10 days, and for the left side of a `LEFT JOIN`.
 
+### Whole queries
+
+`SELECT * FROM postgres_query('pg', 'SELECT ...')` sends a query that only PostgreSQL understands, or that it can do best. To the rest of `crates/postgres`, it's a view without a name:
+
+```text
+SELECT status, count(*) FROM postgres_query('pg', 'SELECT * FROM orders WHERE data @> ''{"vip": true}''') WHERE price > 100 GROUP BY status
+        →  SELECT "status", count(*) FROM (SELECT * FROM orders WHERE data @> '{"vip": true}'
+           ) AS q ("id", "status", "price", ...) WHERE "price" > $1 GROUP BY "status"
+```
+
+- **So our conditions, limits, groups and first rows still get there.** With a single round trip before that, `LIMIT 0` says which columns there are, and `EXPLAIN` about how many rows.
+- **It has to be able to stand in parentheses:** `SELECT`, `WITH`, `VALUES` or `TABLE`. For `SHOW`, `EXPLAIN`, several statements, and everything that writes, the error says that. And if a function in it writes something, the transaction doesn't allow it.
+- **It's in the same snapshot** as all other tables of the statement. But it may return something else each time, as with `random()`. So if it's needed twice, we store its rows.
+- **Types:** a query doesn't say whether a number is an enum or an array of something unusual, so these are text. A `numeric` without a scale has 20 digits after the point, because that's what an average or a division needs. The same goes for views.
+- **Names:** two columns can have the same one, or `?column?`. We pass them on as they are, and use others within the SQL.
+
 ## What runs there later
 
 In this order, each only if everything about it means the same:
@@ -368,7 +384,7 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: 1,000 at a time over an index, or as a condition for each range.
    - Done: [more than 10,000 of them](../research/20261230-postgresql.md#many-keys), depending on how large the table is.
    - Left: correcting itself while it runs.
-6. **Replicas, PgBouncer and `postgres_query`.** Cancelling is done.
+6. **Replicas and PgBouncer.** Cancelling is done, and so is [`postgres_query`](#whole-queries).
 7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 
 ## Choices

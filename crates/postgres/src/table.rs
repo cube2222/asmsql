@@ -93,6 +93,17 @@ impl RemoteTable {
         self.relation.pages.is_none() && self.relation.estimated_rows.is_none()
     }
 
+    /// A query that somebody has written, whose columns have these names.
+    pub async fn of_query(snapshot: &Arc<Snapshot>, text: &str, zone: Zone) -> crate::Result<RemoteTable> {
+        let (relation, names) = snapshot.relation_of(text).await?;
+        let mut table = RemoteTable::new(snapshot.clone(), relation, zone);
+        // Others are only for columns that we can't read.
+        let name_of = |own: &str| table.relation.columns.iter().position(|column| column.name == own).map(|number| names[number].clone());
+        let found: Vec<String> = table.schema.names.iter().map(|own| name_of(own).expect("it's one of them")).collect();
+        table.schema.names = found;
+        Ok(table)
+    }
+
     /// Asks the server about how many rows such tables have, all of them at once. Otherwise, a join would treat them as if they were huge. If it can't say that, reading them will tell why.
     pub async fn estimate(snapshot: &Arc<Snapshot>, tables: &mut [RemoteTable]) {
         let mut unknown: Vec<&mut RemoteTable> = tables.iter_mut().filter(|table| table.is_unknown()).collect();
@@ -305,8 +316,9 @@ impl RemoteTable {
 
     /// With the name of the table, because the engine only knows the one of the query.
     fn error(&self, error: Error) -> extension::Error {
-        let Relation { schema, name, .. } = &self.relation;
-        extension::Error::Unreadable(format!("{schema}.{name}: {error}"))
+        let Relation { schema, name, kind, .. } = &self.relation;
+        let name = if *kind == RelationKind::Query { name.clone() } else { format!("{schema}.{name}") };
+        extension::Error::Unreadable(format!("{name}: {error}"))
     }
 }
 
@@ -374,6 +386,11 @@ impl Table for RemoteTable {
         Some(Arc::new(GroupedTable { of: self, conditions, keys, groups, schema }))
     }
 
+    /// A query can have `random()` in it, or anything else that returns something new each time.
+    fn is_repeatable(&self) -> bool {
+        self.relation.kind != RelationKind::Query
+    }
+
     fn has_large_decimals(&self) -> bool {
         true
     }
@@ -435,6 +452,10 @@ impl Table for GroupedTable {
         }
         let plan = self.of.with_best_way(plan, &conditions, &with);
         self.of.clone().start(plan, with)
+    }
+
+    fn is_repeatable(&self) -> bool {
+        self.of.is_repeatable()
     }
 
     fn has_large_decimals(&self) -> bool {
@@ -524,6 +545,10 @@ impl Table for FirstRowsTable {
         let plan = if self.has_index.get() == Some(&true) { self.plan_with_index(&columns) } else { self.plan(&columns) };
         with.progress.note(&|| format!("PostgreSQL is asked for `{}`{}", plan.description(), if plan.has_ranges() { ", some pages at a time" } else { "" }));
         self.of.clone().start(plan, with)
+    }
+
+    fn is_repeatable(&self) -> bool {
+        self.of.is_repeatable()
     }
 
     fn has_large_decimals(&self) -> bool {

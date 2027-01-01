@@ -60,13 +60,16 @@ fn name(parts: Vec<String>) -> Result<Name> {
 impl Source for Database {
     fn open(self: Arc<Self>, asked: Vec<Asked>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
         Box::pin(async move {
-            let of_table = |asked: Asked| match asked {
-                Asked::Table(parts) => name(parts),
-                Asked::Query(_) => Err(Error::Table("`postgres_query` isn't possible yet".into()).into()),
-            };
-            let names = asked.into_iter().map(of_table).collect::<Result<Vec<Name>>>()?;
+            let names = asked.iter().filter_map(|asked| if let Asked::Table(parts) = asked { Some(name(parts.clone())) } else { None }).collect::<Result<Vec<Name>>>()?;
             let (snapshot, relations) = Snapshot::open(self.server.clone(), &names, self.connections).await?;
-            let mut tables: Vec<RemoteTable> = relations.into_iter().map(|relation| RemoteTable::new(snapshot.clone(), relation, zone)).collect();
+            let mut relations = relations.into_iter();
+            let mut tables = vec![];
+            for asked in &asked {
+                tables.push(match asked {
+                    Asked::Table(_) => RemoteTable::new(snapshot.clone(), relations.next().expect("there's one for each name"), zone),
+                    Asked::Query(text) => RemoteTable::of_query(&snapshot, text, zone).await.map_err(|error| extension::Error::Unreadable(format!("postgres_query: {error}")))?,
+                });
+            }
             RemoteTable::estimate(&snapshot, &mut tables).await;
             Ok(tables.into_iter().map(|table| Arc::new(table) as _).collect())
         })

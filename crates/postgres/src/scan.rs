@@ -5,7 +5,7 @@
 
 use crate::{
     Canceller, Column, Connection, Error, Event, Query, Result, Rows, Server, Table, Transaction,
-    catalog::{Name, Pages, Questions, Relation, relations},
+    catalog::{Name, Pages, Questions, Relation, questions_about, relation_of, relations},
     conditions::Filter,
     groups::ExpectedGroups,
     kernels::{Field, Shape},
@@ -158,12 +158,15 @@ impl Snapshot {
     ///
     /// Whoever drops this doesn't stop it, because others need the connection.
     async fn ask(self: &Arc<Self>, plans: &[&Plan], question: impl Fn(String) -> String) -> Result<Vec<Table>> {
-        let Some(mut open) = self.idle() else { return Ok(vec![]) };
         let sql: Vec<String> = plans.iter().map(|plan| question(plan.sql(Range::ALL))).collect();
         let parameters: Vec<_> = plans.iter().map(|plan| plan.filter.parameters()).collect();
-        let queries: Vec<Query> = sql.iter().zip(&parameters).map(|(sql, parameters)| Query { parameters, ..Query::new(sql).as_text() }).collect();
+        self.answers(&sql.iter().zip(&parameters).map(|(sql, parameters)| Query { parameters, ..Query::new(sql).as_text() }).collect::<Vec<_>>()).await
+    }
+
+    async fn answers(self: &Arc<Self>, queries: &[Query<'_>]) -> Result<Vec<Table>> {
+        let Some(mut open) = self.idle() else { return Ok(vec![]) };
         // After an error, a transaction can only end, and it's the one that all others need.
-        open.connection.send(&queries)?;
+        open.connection.send(queries)?;
         open.connection.send(&[Query::new(GO_BACK)])?;
         let (snapshot, (sender, answer)) = (self.clone(), oneshot::channel());
         self.server.start(&self.runtime, async move {
@@ -177,12 +180,24 @@ impl Snapshot {
         answer.await.map_err(|_| Error::Broken("nobody has read its answer".into()))?
     }
 
+    /// Finds out what a query returns that somebody has written. It becomes a relation, whose columns have these names for everybody else.
+    pub async fn relation_of(self: &Arc<Self>, text: &str) -> Result<(Relation, Vec<String>)> {
+        let sql = questions_about(text);
+        let answers = self.answers(&sql.each_ref().map(|sql| Query::new(sql).as_text())).await.map_err(|error| match error {
+            // It can't stand in parentheses, or it's several ones.
+            Error::Server(error) if matches!(&error.code[..], "42601" | "0A000") => {
+                Error::Table(format!("{error}\nOnly a single query is possible that could also be a part of another one: `SELECT`, `WITH`, `VALUES` or `TABLE`"))
+            }
+            error => error,
+        })?;
+        let [of_columns, plan] = &answers[..] else { return Err(Error::Broken("it hasn't said which columns a query has".into())) };
+        Ok(relation_of(text, &of_columns.columns, Expected::of(plan).map(|expected| expected.rows)))
+    }
+
     /// What the server expects of some plans, or nothing if it [couldn't be asked](Self::ask).
     pub async fn explain(self: &Arc<Self>, plans: &[&Plan]) -> Result<Vec<Expected>> {
-        self.ask(plans, |sql| format!("EXPLAIN {sql}")).await?.iter().map(|result| {
-            let lines: Vec<String> = result.rows.iter().filter_map(|row| Some(String::from_utf8_lossy(row.first()?.as_ref()?).into_owned())).collect();
-            Expected::new(&lines).ok_or(Error::Broken("its plan for a query has another form".into()))
-        }).collect()
+        let results = self.ask(plans, |sql| format!("EXPLAIN {sql}")).await?;
+        results.iter().map(|result| Expected::of(result).ok_or(Error::Broken("its plan for a query has another form".into()))).collect()
     }
 
     /// How many rows a plan really has, if it could be asked.
@@ -238,6 +253,11 @@ pub struct Expected {
 }
 
 impl Expected {
+    /// What `EXPLAIN` has returned.
+    fn of(result: &Table) -> Option<Expected> {
+        Expected::new(&result.rows.iter().filter_map(|row| Some(String::from_utf8_lossy(row.first()?.as_ref()?).into_owned())).collect::<Vec<_>>())
+    }
+
     /// Such as `Index Scan using t_pkey on t  (cost=0.29..8.31 rows=1 width=10)`, with more lines for what's below that.
     fn new(lines: &[String]) -> Option<Expected> {
         let rows_of = |line: &String| line.split_once(" rows=")?.1.split(' ').next()?.parse::<f64>().ok();
@@ -363,7 +383,7 @@ impl Plan {
         let is_short = enough.is_some_and(|enough| enough <= FEW_ROWS);
         let pages = relation.pages.filter(|pages| !is_short && (filter.is_empty() || pages.all > PAGES_PER_CONNECTION));
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
-        let table = format!("{}.{}", quoted(&relation.schema), quoted(&relation.name));
+        let table = relation.from.clone().unwrap_or_else(|| format!("{}.{}", quoted(&relation.schema), quoted(&relation.name)));
         Plan { list, table, groups, filter, parts: vec![], enough, first: None, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page, most_groups: MOST_NUMBERS }
     }
 

@@ -17,7 +17,7 @@ use crate::{
     types::{DType, Kind, Path, Step},
     values::Room,
 };
-use extension::{Error, Facts, FileBytes, FileColumn, Memory, Piece, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
+use extension::{Content, Error, Facts, FileBytes, FileColumn, Memory, Piece, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
 use std::{
     collections::BTreeSet,
     io,
@@ -54,6 +54,13 @@ pub struct VortexFile {
     /// What was read about the zones of each stored column. There can be none.
     zones: Vec<OnceLock<Option<InZones>>>,
     held: AtomicUsize,
+}
+
+impl Content for VortexFile {
+    fn memory(&self) -> usize {
+        // A column takes a few hundred bytes, with its name, its type and its place in the file.
+        self.segments.len() * size_of::<(Range<u64>, bool)>() + self.columns.len() * 1000 + self.held()
+    }
 }
 
 /// What a file says about each zone of a column.

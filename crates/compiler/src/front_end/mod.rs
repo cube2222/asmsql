@@ -75,7 +75,7 @@ pub use depth::{DEEPEST, with_levels};
 pub use attached::{Attach, InSource};
 pub use extension::without_query;
 pub use file_options::{FileOptions, FileSource, Formats, moment_format, type_named, value_read_as};
-pub use script::{Command, Entry, Init, commands};
+pub use script::{Command, Entry, Init, Names, ScriptOptions, View, ViewCheck, as_written, commands, commands_of_init, one_by_one};
 pub use statement::Statement;
 use std::ops::ControlFlow;
 use grouping::{GroupBy, Keys, number_of_name};

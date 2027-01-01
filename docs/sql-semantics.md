@@ -769,7 +769,8 @@ PostgreSQL has none. DataFusion can parse them, but not run them. We return the 
 | A view that uses a table or column that isn't there | An error right away | An error right away | An error right away | An error right away |
 | `CREATE OR REPLACE VIEW v` after a view that uses `v` | That one uses the new `v` | The new one | The old one | The new one |
 | `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error |
-| `CREATE TEMP TABLE x AS SELECT ...` | Works | Works | Error | Works. The table is in memory until the last statement is done |
+| `CREATE TEMP TABLE x AS SELECT ...` | Works | Works | Error | Works. The table is in memory until the last statement is done, or until the end of the session |
+| `CREATE TABLE x AS SELECT ...` | Stays | Stays, if there's a file for the database | Until the end of the session | In a session, the same as with `TEMP`. Otherwise an error, because nothing would be left of it |
 | `CREATE TABLE x AS SELECT ...` | Works | Works | Works | Error, because it would be gone after the last statement |
 | `CREATE OR REPLACE TEMP TABLE x AS SELECT ... FROM x` | Error | Works | - | Like DuckDB |
 | `CREATE TEMP TABLE x AS SELECT 1 AS a, 2 AS a` | Error | The second one is `a_1` | - | Like DuckDB |

@@ -353,7 +353,7 @@ impl Engine {
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
         let first = table.first().names_of_files().into_iter().collect();
         let at_once = if scan.can_end_early { table.first().files().len() } else { usize::MAX };
-        let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, open: Opening::new(table.files.format.clone(), usize::MAX) };
+        let mut incoming = Incoming { engine: self, table, first, needs_folders: table.needs_folders(&reads), can_end_early: scan.can_end_early, seen: 0, waiting: VecDeque::new(), opening: JoinSet::new(), at_once, memory: Arc::new(Semaphore::new(units)), most: units, open: Opening::new(table.files.format.clone(), usize::MAX, table.files.kept.clone()) };
         let given = &AtomicUsize::new(0);
         let work = |(sink, buffers, memory): &mut (S, ColumnBuffers, ReadMemory), OfChunk(number, part), helpers: &Helpers, give: &dyn Fn(OfChunk)| {
             let chunk = chunks.lock().unwrap()[&number].clone();

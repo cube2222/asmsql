@@ -2,7 +2,7 @@
 
 use super::thrift::{Field, Reader};
 use kernels::{generate::{decode::{Conversion, TimeUnit}, intervals::IN_FILE, large::to_bytes, uuid}, zstd::Around};
-use extension::{ColumnType, Counted, Error, IntervalKind, LARGEST, ReadMemory, Result, SmallInt, Statistics, Type, Zone, broken, float_order, require};
+use extension::{ColumnType, Content, Counted, Error, IntervalKind, LARGEST, ReadMemory, Result, SmallInt, Statistics, Type, Zone, broken, float_order, require};
 use std::{
     ops::Range,
     sync::{Arc, Mutex},
@@ -14,6 +14,14 @@ pub struct Metadata {
     pub row_groups: Vec<RowGroup>,
     /// All of it, for the bounds of texts. Those of decimals with more than 18 digits come after it.
     footer: Vec<u8>,
+}
+
+impl Content for Metadata {
+    fn memory(&self) -> usize {
+        let of_group = |group: &RowGroup| size_of::<RowGroup>() + group.chunks.len() * size_of::<Chunk>();
+        // Names and types take a few times as much as in the file.
+        self.footer.len() + self.row_groups.iter().map(of_group).sum::<usize>() + 4 * self.schema.bytes.len()
+    }
 }
 
 /// The columns of a file. Most files of a table have the same ones, and then they share this.

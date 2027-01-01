@@ -12,6 +12,7 @@ use crate::{
     decompress::START,
     file_columns::{self, Folders},
     growing::GrowingTable,
+    kept::{Kept, KeptOf},
     file_table::{FileTable, NewFiles},
     s3::search::Search,
     web::files::is_url,
@@ -29,22 +30,33 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc::unbounded_channel};
 
-/// What earlier statements of the same call have found and opened, so that it doesn't have to be found and opened again.
-#[derive(Default)]
+/// What earlier statements have found and opened, so that it doesn't have to be found and opened again.
 pub struct Opened {
-    /// By the names of the tables.
+    /// By the names of the tables, only for the current script. Files may have changed until the next one.
     tables: HashMap<String, Found>,
+    /// What's known about files longer than that.
+    kept: Arc<Kept>,
     /// Temporary tables by their names in lowercase, and how much memory each one takes.
     pub temporary: HashMap<String, (Arc<Table>, usize)>,
     /// The tables that later statements need.
     pub later: HashSet<String>,
     /// By their names in lowercase.
     pub attached: HashMap<String, Attached>,
-    /// If anything was.
+    /// If anything was, and only while a script runs.
     pub call: Option<Call>,
 }
 
 impl Opened {
+    pub fn new(kept: Arc<Kept>) -> Opened {
+        Opened { tables: HashMap::new(), kept, temporary: HashMap::new(), later: HashSet::new(), attached: HashMap::new(), call: None }
+    }
+
+    /// Returns the tables that nobody needs anymore.
+    pub fn end_script(&mut self) -> impl Send + use<> {
+        self.kept.end_script();
+        std::mem::take(&mut self.tables)
+    }
+
     /// Files may have changed.
     pub fn clear(&mut self) {
         self.tables.clear();
@@ -91,6 +103,7 @@ pub struct Files {
     /// Whether folders such as `year=2024` are columns.
     has_folders: bool,
     by_name: bool,
+    pub(crate) kept: KeptOf,
     pub state: Mutex<State>,
 }
 
@@ -274,7 +287,7 @@ impl Files {
 
     /// Opens files in this order, and returns how much memory they take.
     async fn open(&self, engine: &Engine, files: Vec<File>) -> Result<(Vec<OpenFile>, usize)> {
-        let opening = Opening::new(self.format.clone(), engine.memory_for_files());
+        let opening = Opening::new(self.format.clone(), engine.memory_for_files(), self.kept.clone());
         let files = opening.open_all(files, engine.options.threads).await?;
         Ok((files, engine.memory_for_files() - opening.left()))
     }
@@ -328,8 +341,15 @@ impl Files {
 
     async fn open_first(&self, engine: &Engine, files: Vec<File>, folders: Folders) -> Result<First> {
         let (files, in_memory) = self.open(engine, files).await?;
-        let table = FileTable::open(&self.format, NewFiles { files: files.clone(), in_memory, folders: Some(folders) }, None).await?;
-        Ok(First { table: Arc::new(table.into()), files, in_memory })
+        let table = self.table(files.clone(), in_memory, folders, None).await?;
+        Ok(First { table, files, in_memory })
+    }
+
+    /// Makes a table of these files. `like` says what the columns are.
+    async fn table(&self, files: Vec<OpenFile>, in_memory: usize, folders: Folders, like: Option<&Arc<Table>>) -> Result<Arc<Table>> {
+        let new = NewFiles { files: files.clone(), in_memory, folders: Some(folders.clone()) };
+        let make = async { FileTable::open(&self.format, new, like.map(|like| like.as_files())).await.map(Table::from) };
+        self.kept.table(&self.source, &files, &folders, like, make).await
     }
 
     /// All files that a statement wants, as a table. If folders have other types than when the filters were planned, `filters` plans them again.
@@ -343,7 +363,7 @@ impl Files {
             && self.source.paths.len() == 1
         {
             let (sender, found) = unbounded_channel();
-            let opening = Opening::new(self.format.clone(), engine.memory_for_files());
+            let opening = Opening::new(self.format.clone(), engine.memory_for_files(), self.kept.clone());
             // The others are done once this has dropped the sender.
             let search = async move {
                 // Some may have been found before.
@@ -364,7 +384,7 @@ impl Files {
             files.sort_by_cached_key(|file| file.file.name());
             let folders = self.folders(&files.iter().map(|file| file.file.name()).collect::<Vec<_>>());
             let in_memory = engine.memory_for_files() - opening.left();
-            return Ok(Arc::new(FileTable::open(&self.format, NewFiles { files, in_memory, folders: Some(folders) }, None).await?.into()));
+            return self.table(files, in_memory, folders, None).await;
         }
         while state.more().await?.is_some() {}
         if state.files.is_empty() {
@@ -399,8 +419,7 @@ impl Files {
         let (others, of_others) = self.open(engine, others).await?;
         let mut others = others.into_iter();
         let files = files.iter().map(|file| known.get(&file.name()).map_or_else(|| others.next().expect("the others were opened"), |known| (*known).clone())).collect();
-        let like = like.as_deref().map(Table::as_files);
-        Ok(Arc::new(FileTable::open(&self.format, NewFiles { files, in_memory: in_memory + of_others, folders: Some(folders) }, like).await?.into()))
+        self.table(files, in_memory + of_others, folders, like.as_ref()).await
     }
 
     /// Finds out which files a statement needs, given the ones that were found first. On S3, folders without any of them aren't listed. Can only be called once, and then, the files are only for
@@ -689,7 +708,8 @@ impl Engine {
         let state = State::new(source.paths.iter().map(search).collect::<Result<Vec<_>>>()?);
         let has_folders = source.options.folders.unwrap_or(self.options.folders);
         let by_name = source.options.by_name.unwrap_or(self.options.by_name);
-        let found = Found::Files(Arc::new(Files { format: self.opener_for(&source), source, has_folders, by_name, state: Mutex::new(state) }));
+        let kept = KeptOf::new(opened.kept.clone(), &source, by_name);
+        let found = Found::Files(Arc::new(Files { format: self.opener_for(&source), source, has_folders, by_name, kept, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
     }
@@ -697,7 +717,8 @@ impl Engine {
     /// The error if something is neither a table nor a file with a format that we have.
     fn unknown(&self, name: &str) -> Error {
         if !Path::new(name).is_file() {
-            return Error::UnknownTable(name.into());
+            // A view can be about something that was detached since then.
+            return Error::UnknownTable(InSource::of(name).map_or(name.into(), |of| shown(&of)));
         }
         let endings: Vec<String> = self.formats.iter().flat_map(|format| format.names().endings).map(|ending| format!(".{ending}")).collect();
         if endings.is_empty() {

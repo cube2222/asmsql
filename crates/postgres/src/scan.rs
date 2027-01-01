@@ -23,7 +23,7 @@ use std::{
 use tokio::{runtime::Handle, sync::oneshot, time::{timeout, timeout_at}};
 
 /// Only reading, and always the same data.
-const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+pub(crate) const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
 /// Whatever is shown as text looks the same for everybody. And if we're gone without saying so, the server notices it while it calculates something. It only knows that since version 14, so it isn't an error if it
 /// can't.
@@ -131,15 +131,7 @@ impl Snapshot {
         let count = Arc::default();
         let counted = Counted::new(&count);
         let queries = [&first[..], &questions.queries(&parameters)].concat();
-        let (connection, results) = loop {
-            let mut connection = server.connect(&queries).await?;
-            // Thousands of columns with their statistics have a few MB.
-            let results = connection.tables(256 << 20).await;
-            // Somebody may have ended it since the last statement. There are only a few of those, and then it's a new one.
-            if results.is_ok() || !connection.is_used || !connection.is_over() {
-                break (connection, results);
-            }
-        };
+        let (connection, results) = server.ask(&queries).await?;
         let (name, relations) = match results.and_then(|results| Snapshot::known(names, &results)) {
             Ok(known) => known,
             Err(error) => {

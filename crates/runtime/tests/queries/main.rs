@@ -83,6 +83,7 @@ mod s3;
 mod s3_server;
 mod scripts;
 mod series;
+mod sessions;
 mod sets;
 mod sketches;
 mod slow_storage;

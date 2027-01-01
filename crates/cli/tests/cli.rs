@@ -1,8 +1,11 @@
 //! Runs the tool itself.
 
 use std::{
-    os::unix::fs::PermissionsExt,
-    process::{Command, Output},
+    fs::File,
+    io::Read,
+    os::{fd::{FromRawFd, OwnedFd}, unix::fs::PermissionsExt},
+    process::{Command, Output, Stdio},
+    ptr::null_mut,
 };
 
 fn asmsql(args: &[&str]) -> Output {
@@ -11,6 +14,52 @@ fn asmsql(args: &[&str]) -> Output {
 
 fn data(name: &str) -> String {
     format!("{}/../../local/data/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Everything that somebody sees in a terminal with so many columns, also errors. Lines end with `\r\n` there.
+fn in_terminal(columns: u16, has_colors: bool, args: &[&str]) -> String {
+    let (mut ours, mut theirs) = (0, 0);
+    let mut size = libc::winsize { ws_row: 50, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
+    assert_eq!(unsafe { libc::openpty(&mut ours, &mut theirs, null_mut(), null_mut(), &mut size) }, 0);
+    let (mut ours, theirs) = unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_asmsql"));
+    command.args(args).env("TERM", "xterm").env("NO_COLOR", if has_colors { "" } else { "1" });
+    let mut child = command.stdout(Stdio::from(theirs.try_clone().unwrap())).stderr(Stdio::from(theirs)).spawn().unwrap();
+    // It has the other side as well, and there's only an end once nobody has that anymore.
+    drop(command);
+    let mut seen = vec![];
+    // On Linux, the end is an error.
+    _ = ours.read_to_end(&mut seen);
+    child.wait().unwrap();
+    String::from_utf8(seen).unwrap().replace("\r\n", "\n")
+}
+
+/// Whoever looks at a terminal gets tables, and nothing that could change what the terminal does.
+#[test]
+fn tables_in_a_terminal() {
+    let without_time = |shown: String| shown.split_inclusive('\n').map(|line| if line.contains(" ms") { line.split(", ").next().unwrap().to_string() + "\n" } else { line.into() }).collect::<String>();
+    let sql = "SELECT 1 AS a, 'some longer text' AS b, NULL AS c; CREATE VIEW v AS SELECT 1 AS a; FROM v";
+    assert_eq!(without_time(in_terminal(36, false, &[sql])), "
+       a │ b              │       c
+ INTEGER │ VARCHAR        │ INTEGER
+─────────┼────────────────┼─────────
+       1 │ some longer t… │    NULL
+1 row
+
+       a
+ INTEGER
+─────────
+       1
+1 row
+".strip_prefix('\n').unwrap());
+    assert!(in_terminal(36, true, &[sql]).contains(" │    \x1b[2mNULL\x1b[22m\n"));
+    let shown = in_terminal(80, false, &["SELECT chr(27) || '[2J' AS a; SELECT (chr(27) || '[2J')::INTEGER"]);
+    assert!(shown.contains(" \\u{1b}[2J\n") && shown.contains("error: ") && !shown.contains('\x1b'), "{shown}");
+    // Most of this one is on disk.
+    let folder = std::env::temp_dir();
+    let long = format!("SELECT WatchID, UserID, URLHash, RefererHash, SearchPhrase FROM '{}' ORDER BY ALL LIMIT 900000", data("hits/hits_0.parquet"));
+    let [in_memory, on_disk] = [&[][..], &["--query-memory", "40", "--spill", folder.to_str().unwrap()]].map(|args| without_time(in_terminal(100, false, &[args, &[&long]].concat())));
+    assert!(in_memory == on_disk && in_memory.contains("… 899,960 rows in between") && in_memory.lines().count() == 45, "{in_memory}\n{on_disk}");
 }
 
 #[test]

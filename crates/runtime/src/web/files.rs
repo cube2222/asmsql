@@ -406,7 +406,9 @@ impl Storage for WebFile {
     }
 
     fn version(&self) -> Vec<u8> {
-        self.0.version.get().map_or(vec![], |version| format!("{version:?}").into())
+        // Its size alone says too little.
+        let known = self.0.version.get().filter(|version| version.tag.is_some() || version.modified.is_some());
+        known.map_or(vec![], |version| format!("{version:?}").into())
     }
 
     fn held(&self) -> usize {

@@ -35,7 +35,15 @@ pub enum Asked {
     Query(String),
 }
 
-/// Something that was attached. It lasts until the last statement of a call.
+/// A table that a source has, for `SHOW TABLES`.
+pub struct Listed {
+    /// As in [`Asked::Table`].
+    pub name: Vec<String>,
+    /// Such as `table` or `view`.
+    pub kind: &'static str,
+}
+
+/// Something that was attached. It lasts until the end of the session, or until `DETACH`.
 ///
 /// All of its functions, and what they return, run on the same `tokio` runtime, which lives until [`finish`](Self::finish) has returned. So it can start tasks of its own at any time, also when
 /// something is dropped.
@@ -43,6 +51,9 @@ pub trait Source: Send + Sync {
     /// Everything that a statement needs of it, in this order. It comes together, so that it can be from the same snapshot, and it's called again for the next statement. Each table is there
     /// once, but the same query can be there several times if the statement has it in several places. Moments are shown in this time zone.
     fn open(self: Arc<Self>, asked: Vec<Asked>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>>;
+
+    /// All tables that somebody can read, in the order in which they should be shown.
+    fn tables(self: Arc<Self>) -> BoxFuture<Result<Vec<Listed>>>;
 
     /// Waits for what still has to be done, such as cancelling on a server. That's always called at the end, also after an error or if somebody has cancelled the statement, and nothing that
     /// `open` has returned is there anymore. But it only gets a few seconds.

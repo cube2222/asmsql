@@ -59,7 +59,7 @@ struct VortexOpener {
 impl VortexOpener {
     fn files(&self, files: Vec<OpenFile>) -> Vec<OneFile> {
         files.into_iter().map(|OpenFile { file, content, .. }| {
-            let opened: Arc<VortexFile> = content.downcast().expect("this has opened it");
+            let opened: Arc<VortexFile> = (content as Arc<dyn Any + Send + Sync>).downcast().expect("this has opened it");
             let of_piece = self.rows_of_piece * opened.rows().div_ceil(self.rows_of_piece).div_ceil(MOST_PIECES).next_power_of_two();
             OneFile { file: opened, storage: file, columns: Arc::new([]), of_piece }
         }).collect()

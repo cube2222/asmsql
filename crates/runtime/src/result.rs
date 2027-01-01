@@ -4,8 +4,20 @@ use crate::{Error, JoinedRows, MemoryTable, Note, Result, Type, Zone, kernels::C
 use compiler::{Bytes, ColumnType, blobs, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::{Arc, OnceLock}};
 
+/// What a result is about, for whoever shows it to people.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ResultKind {
+    /// The rows of a query.
+    Rows,
+    /// What's returned by `DESCRIBE` and `SHOW TABLES`. Nobody wants only some of these rows.
+    Description,
+    /// The lines of `EXPLAIN`. Each row is one of them.
+    Lines,
+}
+
 #[derive(Debug)]
 pub struct QueryResult {
+    pub kind: ResultKind,
     pub names: Vec<String>,
     /// In the order of the table, unless the query sorts them. Groups can come in any order.
     pub rows: Rows,
@@ -80,6 +92,14 @@ impl Rows {
     pub fn in_parts<E: From<Error>>(&self, mut take: impl FnMut(&Rows) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
         let Some(stored) = &self.table else { return take(self) };
         stored.table.in_parts(|rows| take(&rows.with_types(self.types.clone())))
+    }
+
+    /// Calls this with the values of each row that's in this range. If they're on disk, only the parts with these are read.
+    pub fn each_in<E: From<Error>>(&self, wanted: Range<usize>, mut take: impl FnMut(Vec<Option<Value>>) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        match &self.table {
+            Some(stored) => stored.table.in_range(wanted, |rows| rows.with_types(self.types.clone()).iter().try_for_each(|row| take(row.collect()))),
+            None => self.iter_from(wanted.start).take(wanted.len()).try_for_each(|row| take(row.collect())),
+        }
     }
 
     /// With all rows in memory.
@@ -265,16 +285,31 @@ impl Rows {
         self.len() == 0
     }
 
+    /// The type of each value of a row.
+    pub fn column_types(&self) -> Vec<Type> {
+        if self.types.is_empty() { self.columns.iter().map(|column| column.ty).collect() } else { self.types.clone() }
+    }
+
     /// The values of each row, or `None` for null. If some of the rows are on disk, all of them are read first, see [`Rows::in_parts`].
     pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = Option<Value<'_>>>> {
-        let all = self.whole();
+        self.iter_from(0)
+    }
+
+    fn iter_from(&self, first: usize) -> impl Iterator<Item = impl Iterator<Item = Option<Value<'_>>>> {
+        let (all, mut before) = (self.whole(), first);
         // Without any types, each column is a value.
         let widths: Vec<(Type, usize)> = match &all.types[..] {
             [] => all.columns.iter().map(|column| (column.ty, 1)).collect(),
             types => types.iter().map(|ty| (*ty, ty.stored_types().len())).collect(),
         };
         let widths: Arc<[(Type, usize)]> = widths.into();
-        all.pieces.iter().flat_map(|piece| all.parts[piece.part][piece.numbers.clone()].chunks_exact(all.width)).map(move |row| {
+        let pieces = all.pieces.iter().filter_map(move |piece| {
+            let left_out = before.min(piece.numbers.len() / all.width);
+            before -= left_out;
+            let numbers = piece.numbers.start + left_out * all.width..piece.numbers.end;
+            (!numbers.is_empty()).then(|| all.parts[piece.part][numbers].chunks_exact(all.width))
+        });
+        pieces.flatten().map(move |row| {
             let (widths, mut columns) = (widths.clone(), &all.columns[..]);
             (0..widths.len()).map(move |number| {
                 let (ty, width) = widths[number];

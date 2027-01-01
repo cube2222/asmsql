@@ -27,6 +27,7 @@ mod groups;
 mod growing;
 mod helping;
 mod joins;
+mod kept;
 mod kernels;
 mod limit;
 mod made;
@@ -51,6 +52,7 @@ mod rows;
 mod s3;
 mod schedule;
 mod seen;
+mod session;
 mod sink;
 mod skipping;
 mod sort;
@@ -77,7 +79,8 @@ pub use memory::{MemoryColumn, MemoryTable};
 #[doc(hidden)]
 pub use process::{allow_many_files, clean_up_at_signals, give_memory_back, use_large_regions};
 pub use record::Note;
-pub use result::{QueryResult, Rows, Value};
+pub use result::{QueryResult, ResultKind, Rows, Value};
+pub use extension::grouped;
 pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
@@ -93,7 +96,7 @@ use extension::{Budget, BufferPool, Detailed, FileFormat, GivenOption, Hints, Ne
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
-use compiler::{Command, ConstantText, CopyTo, Entry, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use compiler::{ConstantText, CopyTo, Kind, Output, Pipelines, Scan, SortedGroups, Statement};
 use converted::Casts;
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
@@ -101,8 +104,10 @@ use file_table::NewFiles;
 use find::{File, Opened};
 use growing::GrowingTable;
 pub use limit::MustFit;
+pub use session::Session;
 use limit::{QueryMemory, ReadMemory};
 pub use formats::SQL_TYPES;
+use kept::{Kept, KeptOf};
 use opening::Opening;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
@@ -116,7 +121,7 @@ use sort::on_disk::SortOnDisk;
 use spill::Spill;
 use text::LeftTexts;
 use ::kernels::{compress, decompress, zstd};
-use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{collections::HashMap, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
 
@@ -401,8 +406,8 @@ pub struct Options {
     pub time_zone: Zone,
     /// Whether queries can start before all files were found and opened, see [`growing`].
     pub starts_early: bool,
-    /// What runs before each call.
-    pub init: Option<Init>,
+    /// How much memory a session may use for what it knows about files that it has read before.
+    pub kept_files: usize,
 }
 
 impl Default for Options {
@@ -431,7 +436,7 @@ impl Default for Options {
             // As for most programs, it's UTC if the machine has one that doesn't exist.
             time_zone: Zone::local().unwrap_or_else(|_| Zone::utc()),
             starts_early: true,
-            init: None,
+            kept_files: installed / 16,
         }
     }
 }
@@ -528,7 +533,7 @@ impl Engine {
             return Err(Error::NoFiles);
         }
         self.io.block_on(async {
-            let opening = Opening::new(opener.clone(), self.memory_for_files());
+            let opening = Opening::new(opener.clone(), self.memory_for_files(), KeptOf::nothing());
             let files = opening.open_all(files, self.options.threads).await?;
             // The columns from folders, unless the names of the files say which ones there are.
             let folders = (!self.options.folders).then(Folders::default);
@@ -538,7 +543,7 @@ impl Engine {
 
     /// Opens all files that match a URL such as `s3://bucket/path/*.parquet` as a single table.
     pub fn open_s3(&self, url: &str, cancel: &Cancel) -> Result<Table> {
-        let table = self.table(url, &mut Opened::default(), cancel)?;
+        let table = self.table(url, &mut Opened::new(Arc::new(Kept::new(0))), cancel)?;
         Ok(Arc::into_inner(table).expect("nobody else has it"))
     }
 
@@ -566,64 +571,6 @@ impl Engine {
         self.options.memory / 8 * 7
     }
 
-    /// Runs a single query. There can be statements before it that return nothing, such as `CREATE VIEW`.
-    pub fn query(&self, sql: &str) -> Result<QueryResult> {
-        self.query_with(sql, &Cancel::new())
-    }
-
-    /// Runs a query that can be cancelled from another thread.
-    pub fn query_with(&self, sql: &str, cancel: &Cancel) -> Result<QueryResult> {
-        let entries = self.entries(sql)?;
-        if entries.iter().filter(|entry| entry.command.returns_rows()).count() != 1 {
-            return Err(Error::NotASingleQuery);
-        }
-        let mut result = None;
-        self.run_entries(entries, cancel, |only| result = Some(only))?;
-        Ok(result.expect("one of them returns something"))
-    }
-
-    /// Runs any number of statements, one after the other, until one of them fails. Each result is passed on before the next statement starts. Mistakes in the syntax are
-    /// found before the first one starts.
-    pub fn run_all(&self, sql: &str, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        self.run_entries(self.entries(sql)?, cancel, pass_on)
-    }
-
-    fn entries(&self, sql: &str) -> Result<Vec<Entry>> {
-        let functions: Vec<&str> = self.sources.iter().filter_map(|kind| kind.names().query).collect();
-        Ok(compiler::commands(sql, self.options.init.as_ref(), self.options.time_zone, &self.formats, &functions)?)
-    }
-
-    fn run_entries(&self, entries: Vec<Entry>, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        let mut opened = Opened::default();
-        let result = self.run_each(entries, &mut opened, cancel, pass_on);
-        self.finish_sources(std::mem::take(&mut opened.attached));
-        drop(opened);
-        result
-    }
-
-    fn run_each(&self, entries: Vec<Entry>, opened: &mut Opened, cancel: &Cancel, mut pass_on: impl FnMut(QueryResult)) -> Result<()> {
-        let mut entries = VecDeque::from(entries);
-        while let Some(Entry { command, views, is_first }) = entries.pop_front() {
-            opened.later = entries.iter().filter_map(|entry| entry.command.statement()).flat_map(|statement| statement.tables()).cloned().collect();
-            let result = with_levels(command.statement().map_or(0, Statement::levels), || match command {
-                Command::Query(statement) => self.run_statement(statement, None, self.can_spill(), self.usual_notes(), opened, cancel).map(Some),
-                Command::Copy { statement, to } => self.run_statement(statement, Some(&to), false, self.usual_notes(), opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
-                Command::View { place, statement } => self.check_view(place, &statement, &entries, opened, cancel).map(|()| None),
-                Command::Table { name, columns, statement } => self.store_table(name, &columns, statement, opened, cancel).map(|()| None),
-                Command::DropTable(name) => {
-                    opened.temporary.remove(&name);
-                    Ok(None)
-                }
-                Command::Attach(attach) => self.attach(attach, opened, cancel).map(|()| None),
-                Command::Describe(statement) => self.describe(&statement, opened, cancel).map(Some),
-                Command::Explain { statement, to, runs } => self.explain(statement, to.as_ref(), runs, opened, cancel).map(Some),
-            });
-            let result = result.map_err(|error| self.with_place(error, views, is_first, opened, cancel))?;
-            result.into_iter().for_each(&mut pass_on);
-        }
-        Ok(())
-    }
-
     fn usual_notes(&self) -> Notes {
         if self.options.record { Notes::Short } else { Notes::None }
     }
@@ -633,31 +580,31 @@ impl Engine {
     }
 
     /// With `to`, the rows go to a file, and the result says how many there are. `makes_table` says whether they become a table instead.
-    fn run_statement(&self, statement: Statement, to: Option<&CopyTo>, makes_table: bool, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+    fn run_statement(&self, statement: &Statement, to: Option<&CopyTo>, makes_table: bool, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
         let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let cancel = recording.as_ref().unwrap_or(cancel);
         let memory = QueryMemory::new(self.options.query_memory);
         // Without all files, some of the rows would have to be written twice if it starts again.
-        let growing = if to.is_none() { self.only_files(&statement, opened, cancel)? } else { None };
+        let growing = if to.is_none() { self.only_files(statement, opened, cancel)? } else { None };
         let (mut tables, mut started) = (vec![], None);
         if let Some(growing) = growing {
             tables.push(Arc::new(Table::Growing(growing)));
-            match catch(|| Execution::new(self, &tables, &memory, notes).making_table(makes_table).run(&statement, cancel)) {
+            match catch(|| Execution::new(self, &tables, &memory, notes).making_table(makes_table).run(statement, cancel)) {
                 // If all files say what the columns are, nothing is wrong yet if a value doesn't fit, or if there's no such calculation for these types.
                 Err(error) if matches!(error, Error::NeedsAllFiles) || matches!((&error, &*tables[0]), (Error::Detailed(_) | Error::Compiler(_), Table::Growing(growing)) if growing.are_by_name()) => {
                     let Table::Growing(growing) = &*tables[0] else { unreachable!("it's this one") };
-                    tables = vec![self.all_files(&statement, growing, cancel)?];
+                    tables = vec![self.all_files(statement, growing, cancel)?];
                 }
                 result => started = Some(result),
             }
         } else {
-            tables = self.tables_of(&statement, opened, cancel)?;
+            tables = self.tables_of(statement, opened, cancel)?;
         }
         let _held = memory.reserve(tables.iter().map(|table| table.held()).sum::<usize>() + opened.stored_bytes())?;
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
-        let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).making_table(makes_table).run(&statement, cancel)));
+        let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).making_table(makes_table).run(statement, cancel)));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| match error {
             Error::Detailed(error) => self.io.block_on(error.with_details()).into(),
@@ -676,11 +623,11 @@ impl Engine {
             // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
             self.io.spawn_blocking(move || drop(tables));
         }
-        Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
+        Ok(QueryResult { kind: ResultKind::Rows, names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
     }
 
     /// Runs a query, and stores its rows as a table for the statements after it.
-    fn store_table(&self, name: String, columns: &[String], statement: Statement, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
+    fn store_table(&self, name: &str, columns: &[String], statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
         let QueryResult { names, rows, .. } = self.run_statement(statement, None, true, Notes::None, opened, cancel)?;
         if columns.len() > names.len() {
             return Err(compiler::Error::TooManyNames(columns.len(), names.len()).into());
@@ -690,7 +637,7 @@ impl Engine {
         let _held = memory.reserve(opened.stored_bytes() + rows.bytes().iter().sum::<usize>())?;
         let table = MemoryTable::of_statement(rows, compiler::different_names(&names), self.options.threads);
         let bytes = table.bytes();
-        opened.temporary.insert(name, (Arc::new(table.into()), bytes));
+        opened.temporary.insert(name.into(), (Arc::new(table.into()), bytes));
         Ok(())
     }
 

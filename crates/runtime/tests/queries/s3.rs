@@ -224,6 +224,46 @@ fn several_statements_open_files_once() {
     assert!(server.lists.load(SeqCst) < 2 * LISTS);
 }
 
+/// In a session, a folder is listed again, and that says which files have changed. For a single file, a small request does.
+#[test]
+fn sessions_open_files_once() {
+    let (engine, server) = setup();
+    let csv = (0..FILES).map(|i| (format!("lines/{i:03}.csv"), Arc::new(format!("n,s\n{i},a\n").into_bytes())));
+    server.files.lock().unwrap().extend(csv);
+    let mut session = engine.session();
+    let mut run = |sql: &str| {
+        server.answer(|_| NOW);
+        let mut rows = session.query_with(sql, &Cancel::new()).unwrap().rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        rows.sort();
+        (rows, server.ranges())
+    };
+    for sql in [SMALL, "SELECT count(*), sum(n), max(s) FROM 's3://bucket/lines/*.csv'"] {
+        let (first, reads) = run(sql);
+        assert_eq!(reads.len(), FILES, "{sql}");
+        let (second, reads) = run(sql);
+        assert!(first == second && server.lists.load(SeqCst) > 0, "{sql}");
+        // Small ones stay in memory as a whole.
+        if sql == SMALL {
+            assert_eq!(reads, []);
+        }
+    }
+    let changed = server.files.lock().unwrap()["small/part-001.parquet"].clone();
+    server.files.lock().unwrap().insert("small/part-000.parquet".into(), changed.clone());
+    let (_, reads) = run(SMALL);
+    assert_eq!(reads, [("small/part-000.parquet".to_string(), 0..changed.len())]);
+
+    let (first, before) = run(LARGE);
+    let (second, mut reads) = run(LARGE);
+    assert_eq!(first, second);
+    let size = server.files.lock().unwrap()["large.parquet"].len();
+    let end = reads.iter().position(|(_, range)| range.end == size && range.len() == 1).expect("it asks for the version");
+    reads.remove(end);
+    assert!(reads.len() < before.len() && reads.iter().all(|read| before.contains(read)), "{before:?}, {reads:?}");
+    let other = server.files.lock().unwrap()["small/part-002.parquet"].clone();
+    server.files.lock().unwrap().insert("large.parquet".into(), other);
+    assert_eq!(run("SELECT count(*) FROM 's3://bucket/large.parquet'").0, [[ROWS.to_string()]]);
+}
+
 /// A view that nothing uses only needs one file. Otherwise, its files are opened once, and all of them only if that's needed.
 #[test]
 fn views_open_files_once() {

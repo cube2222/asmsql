@@ -68,6 +68,18 @@ fn few_requests() {
     };
     let one_group = read(&run("SELECT max(s) FROM '~/good/large.parquet' WHERE a < 100"));
     assert!(one_group < server.size("large.parquet") / 4, "{one_group}");
+    // In a session, each script asks whether it's still the same file, if the server says something about that. Otherwise, it's read again.
+    let (lasting, last) = (engine(), Some("bytes=-524288".to_string()));
+    let mut session = lasting.session();
+    let mut run = |sql: &str| {
+        session.query_with(&sql.replace('~', &server.url), &runtime::Cancel::new()).unwrap();
+        server.take_requests().into_iter().map(|(_, range)| range).collect::<Vec<_>>()
+    };
+    for (way, is_known) in [("good", true), ("date", true), ("nothing", false)] {
+        let sql = format!("SELECT max(s) FROM '~/{way}/large.parquet' WHERE a < 100");
+        let (first, second) = (run(&sql), run(&sql));
+        assert!(first[0] == last && second.contains(&last) != is_known, "{way}: {first:?}, {second:?}");
+    }
     // Several statements ask only once.
     let script = "SELECT max(s) FROM '~/whole/large.csv'; SELECT min(s) FROM '~/whole/large.csv'".replace('~', &server.url);
     let mut count = 0;

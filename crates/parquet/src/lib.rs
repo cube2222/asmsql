@@ -479,7 +479,7 @@ fn columns_in(stored: Vec<StoredColumn>, schemas: &[OfSchema], of_file: &Arc<[u3
 
 impl From<OpenFile> for ParquetFile {
     fn from(OpenFile { file, content, .. }: OpenFile) -> Self {
-        ParquetFile { storage: file, metadata: content.downcast().expect("`ParquetOpener` has opened it") }
+        ParquetFile { storage: file, metadata: (content as Arc<dyn Any + Send + Sync>).downcast().expect("`ParquetOpener` has opened it") }
     }
 }
 

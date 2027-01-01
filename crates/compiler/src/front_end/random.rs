@@ -316,9 +316,9 @@ impl VisitorMut for Later {
     }
 }
 
-/// Moves a view from another file to where nothing else is, because everything in a statement needs a place of its own. That's after all [`Copies`].
-pub fn as_in_other_file(query: &mut ast::Query) {
-    _ = walk_mut(query, &mut Later((Copies::MOST as u64 + 1) * Copies::LINES));
+/// Moves a view to where nothing else is, as if each one had a file of its own, because everything in a statement needs a place of its own. That's after all [`Copies`] of the files before.
+pub fn as_in_file(query: &mut ast::Query, number: u64) {
+    _ = walk_mut(query, &mut Later(number * (Copies::MOST as u64 + 1) * Copies::LINES));
 }
 
 fn has_sample(query: &ast::Query) -> bool {

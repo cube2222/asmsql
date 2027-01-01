@@ -41,7 +41,7 @@ pub trait Storage: Send + Sync {
         0
     }
 
-    /// Any bytes that are probably different once the file has changed. Only after asking for its size or its end.
+    /// Any bytes that are different once the file has changed, or nothing if nobody knows. Only after asking for its size or its end.
     fn version(&self) -> Vec<u8> {
         vec![]
     }

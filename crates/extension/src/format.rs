@@ -123,14 +123,26 @@ pub trait Opener: Send + Sync {
     }
 }
 
+/// What a format knows about a file. The format turns it into its own type again, as [`Any`].
+pub trait Content: Any + Send + Sync {
+    /// About how much memory it takes. In a session, it stays after a query, and what was used longest ago goes first.
+    fn memory(&self) -> usize;
+}
+
+impl Content for () {
+    fn memory(&self) -> usize {
+        0
+    }
+}
+
 /// A file that was opened.
 #[derive(Clone)]
 pub struct OpenFile {
     /// Usually the one that was opened. But it can also be one that only has a part of it.
     pub file: Arc<dyn Storage>,
     pub size: u64,
-    /// What the format has found out about it.
-    pub content: Arc<dyn Any + Send + Sync>,
+    /// What the format has found out about it. It can be used again by another table, as long as the file stays the same.
+    pub content: Arc<dyn Content>,
     /// If its end is needed again later, from where on. The engine keeps it in memory if it was read anyway.
     pub again: Option<u64>,
 }

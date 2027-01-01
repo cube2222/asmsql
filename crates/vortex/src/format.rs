@@ -381,7 +381,7 @@ impl Reader for VortexReader<'_> {
         let fetched = Fetched::new(needed, &data.ranges);
         let conditions = self.conditions.get(part.file).map_or(Conditions::default(), |conditions| conditions.into());
         let patterns = self.patterns.iter().filter_map(|(column, patterns)| Some((of.number(*column)?, &patterns[..]))).collect();
-        let parts = thread.columns.iter().filter_map(|column| Some((of.number(column.number)?, column.needs.lists))).collect();
+        let parts = thread.columns.iter().filter_map(|column| Some((of.number(column.number)?, column.needs.lists, &column.needs.questions[..]))).collect();
         let scan = of.file.scan(&fetched, self.with.memory).only(conditions).with_patterns(patterns).with_parts(parts).sharing(&self.shared[part.file], self.table.rows_of(part.of_table.start));
         let columns: Vec<(usize, Type)> = thread.columns.iter().map(|column| (of.number(column.number).expect("the engine only asks for those that are there"), column.ty)).collect();
         let spaces: &mut Spaces = thread.own.get();
@@ -422,6 +422,15 @@ impl ReadBatch for OneBatch<'_, '_> {
 
     fn matching(&mut self, column: usize, pattern: usize, rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
         self.0.matching(column, pattern, rows)
+    }
+
+    fn answers(&self, column: usize) -> bool {
+        // If something is broken there, that's an error once the lists are read.
+        self.0.has_vectors(column).unwrap_or(false)
+    }
+
+    fn answer(&mut self, column: usize, output: usize, rows: Option<&[u32]>, _are_last: bool) -> Result<ColumnBatch> {
+        self.0.answer(column, output, rows)
     }
 
     /// The numbers of the rows.

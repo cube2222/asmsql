@@ -262,6 +262,8 @@ enum Physical<'a> {
     FixedText { texts: &'a [String], len: usize },
     /// See [`interval`].
     Interval,
+    Float,
+    Double,
 }
 
 /// The months, days and milliseconds that a number stands for, which isn't negative.
@@ -274,6 +276,7 @@ pub const BOOLEAN: i64 = 0;
 pub const INT32: i64 = 1;
 pub const INT64: i64 = 2;
 pub const INT96: i64 = 3;
+pub const FLOAT: i64 = 4;
 pub const DOUBLE: i64 = 5;
 pub const BYTE_ARRAY: i64 = 6;
 pub const FIXED_LEN_BYTE_ARRAY: i64 = 7;
@@ -313,6 +316,8 @@ impl fmt::Debug for Physical<'_> {
             Physical::Text(texts) => write!(f, "{} different strings", texts.len()),
             Physical::FixedText { texts, len } => write!(f, "{} different strings with {len} bytes", texts.len()),
             Physical::Interval => write!(f, "Interval"),
+            Physical::Float => write!(f, "Float"),
+            Physical::Double => write!(f, "Double"),
         }
     }
 }
@@ -326,6 +331,8 @@ impl Physical<'_> {
             Physical::Int96 => INT96,
             Physical::FixedBytes { .. } | Physical::FixedText { .. } | Physical::Interval => FIXED_LEN_BYTE_ARRAY,
             Physical::Bytes { .. } | Physical::Text(_) => BYTE_ARRAY,
+            Physical::Float => FLOAT,
+            Physical::Double => DOUBLE,
         }
     }
 
@@ -352,8 +359,8 @@ impl Physical<'_> {
         let number = |digits: u8| if digits > 18 { long(value, digits) } else { value as i128 };
         let (value, len) = match self {
             Physical::Bit => return vec![value as u8],
-            Physical::Int32 | Physical::Unsigned32 | Physical::MillisecondsOfDay => return (self.stored(value) as i32).to_le_bytes().to_vec(),
-            Physical::Int64 | Physical::Unsigned64 | Physical::Milliseconds => return self.stored(value).to_le_bytes().to_vec(),
+            Physical::Int32 | Physical::Unsigned32 | Physical::MillisecondsOfDay | Physical::Float => return (self.stored(value) as i32).to_le_bytes().to_vec(),
+            Physical::Int64 | Physical::Unsigned64 | Physical::Milliseconds | Physical::Double => return self.stored(value).to_le_bytes().to_vec(),
             Physical::Int96 => {
                 let (day, time) = (value.div_euclid(DAY) + 2_440_588, value.rem_euclid(DAY) * 1000);
                 return [&time.to_le_bytes()[..], &(day as i32).to_le_bytes()].concat();
@@ -382,6 +389,7 @@ impl Physical<'_> {
             _ if self.is_integer() => &[PLAIN, DELTA_BINARY_PACKED],
             Physical::Bit => &[PLAIN, RLE],
             Physical::Int96 => &[PLAIN],
+            Physical::Float | Physical::Double => &[PLAIN, BYTE_STREAM_SPLIT],
             Physical::FixedBytes { .. } | Physical::FixedText { .. } | Physical::Interval => &[PLAIN, DELTA_BYTE_ARRAY],
             // DuckDB only reads the lengths of text.
             Physical::Bytes { .. } if !exotic => &[PLAIN, DELTA_BYTE_ARRAY],
@@ -391,6 +399,10 @@ impl Physical<'_> {
 
     /// The smallest and largest value. Strings are compared by their bytes.
     fn bounds(self, values: &[Option<i64>]) -> Option<(i64, i64)> {
+        // Floats are bits here, which have another order.
+        if matches!(self, Physical::Float | Physical::Double) {
+            return None;
+        }
         let order = |value: &i64| if let Physical::Text(texts) | Physical::FixedText { texts, .. } = self { (texts[*value as usize].as_bytes(), 0) } else { (&[][..], *value) };
         let values = || values.iter().flatten().copied();
         values().min_by_key(order).zip(values().max_by_key(order))
@@ -625,6 +637,8 @@ impl Writer<'_> {
         let digits = match column.ty {
             Type::Decimal { digits, .. } | Type::LargeDecimal { digits, .. } => digits,
             Type::Boolean => return Physical::Bit,
+            Type::Float32 => return Physical::Float,
+            Type::Float64 => return Physical::Double,
             Type::UInt64 => return Physical::Unsigned64,
             Type::Int64 if column.values.iter().flatten().all(|value| u32::try_from(*value).is_ok()) && self.chance(2) => return Physical::Unsigned32,
             Type::Int64 | Type::TimestampNs | Type::TimestampTzNs(_) | Type::TimeNs => return Physical::Int64,
@@ -710,7 +724,7 @@ impl Writer<'_> {
             // It can also be an enumeration. Some files don't say anything.
             Type::Text => self.random.pick(&[None, Some((0, 1)), Some((4, 4))]).map(|(older, newer)| (older, newer, Struct::new())),
             Type::Json => Some((19, 12, Struct::new())),
-            Type::Boolean | Type::Blob => None,
+            Type::Boolean | Type::Blob | Type::Float32 | Type::Float64 => None,
             // Without that, they would be other numbers.
             _ if physical.is_unsigned() => {
                 let bits = if physical == Physical::Unsigned32 { 32u8 } else { 64 };

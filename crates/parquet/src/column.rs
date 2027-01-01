@@ -240,6 +240,42 @@ impl<'a> ColumnReader<'a> {
         Some(NestedPage { values: page.values, levels })
     }
 
+    /// The same for vectors. What they have of earlier pages stays where it is, because the next page gets another buffer. The one of the last page is in `kept` after that.
+    pub fn next_vectors(&mut self, levels: &mut [Buffer<u8>; 2], kept: &mut PageBuffer) -> Option<NestedPage<'a>> {
+        std::mem::swap(self.page, kept);
+        self.next_nested(levels, false)
+    }
+
+    /// Where the next values of a page with [vectors](Self::next_vectors) are. If they aren't in one piece, or have to be decoded, this doesn't move on.
+    pub fn in_place(&mut self, count: usize) -> Option<*const u8> {
+        let Values { ty, content, encoded, .. } = self.open_values();
+        let len = count * ty.width();
+        (matches!(encoded, Encoded::Plain) && len <= content.in_one_piece()).then(|| content.take(len).as_ptr())
+    }
+
+    /// Adds the next values of such a page to others.
+    pub fn add_values(&mut self, count: usize, out: &mut Vec<u8>) {
+        let (width, page) = (self.ty.width(), self.open.as_mut().expect("it was just opened"));
+        for start in (0..count).step_by(BATCH) {
+            let (now, before) = (BATCH.min(count - start), out.len());
+            // Some more can be written after them.
+            out.resize(before + (now + ROWS_PER_STEP) * width, 0);
+            page.values.read(now, &mut out[before..], self.stored);
+            out.truncate(before + now * width);
+        }
+    }
+
+    pub fn skip_values(&mut self, count: usize) {
+        let page = self.open.as_mut().expect("it was just opened");
+        for start in (0..count).step_by(BATCH) {
+            page.values.skip(BATCH.min(count - start), self.values, self.stored);
+        }
+    }
+
+    fn open_values(&mut self) -> &mut Values<'a> {
+        &mut self.open.as_mut().expect("it was just opened").values
+    }
+
     fn how(&self, page: &Page) -> Opening {
         opening(self.physical, page)
     }

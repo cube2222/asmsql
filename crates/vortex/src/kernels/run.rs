@@ -250,7 +250,8 @@ impl Stage {
 }
 
 /// The same memory as bytes.
-fn as_bytes<T: Whole>(numbers: &mut [T]) -> &mut [u8] {
+#[allow(private_bounds)]
+pub fn as_bytes<T: Whole>(numbers: &mut [T]) -> &mut [u8] {
     // There are no gaps in these, and any bytes are a number.
     unsafe { std::slice::from_raw_parts_mut(numbers.as_mut_ptr().cast(), size_of_val(numbers)) }
 }

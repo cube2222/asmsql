@@ -5,7 +5,7 @@ use crate::{ColumnType, Type, text::{compare_texts, length}};
 use backend::{Builder, Cond, D, D2, P, S4, Val, Var, X};
 use kernels::generate::lists::entry_width;
 
-/// Of two lists of floats with the same type and length, without nulls. If they have different lengths, what's too much doesn't count.
+/// Of two vectors of floats with the same type and length, which are the [numbers](super::ListKind::Numbers) of lists without nulls. If they have different lengths, what's too much doesn't count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OfVectors {
     /// The sum of all products.
@@ -18,14 +18,13 @@ pub enum OfVectors {
 
 impl OfVectors {
     /// A simple version.
-    pub fn apply(self, [a, b]: [List; 2]) -> i64 {
-        let of = a.of;
-        let float = |item: Option<Item>| match item {
-            Some(Item::Number(number)) if of == Type::Float32 => f32::from_bits(number as u32) as f64,
-            Some(Item::Number(number)) => f64::from_bits(number as u64),
-            _ => 0.0,
+    pub fn apply(self, of: Type, vectors: [&[u8]; 2]) -> i64 {
+        let floats = |vector: &[u8]| -> Vec<f64> {
+            if of == Type::Float32 { vector.as_chunks().0.iter().map(|bytes| f32::from_le_bytes(*bytes) as f64).collect() } else { vector.as_chunks().0.iter().map(|bytes| f64::from_le_bytes(*bytes)).collect() }
         };
-        let sum = |a: List, b: List, value: fn(f64, f64) -> f64| a.iter().zip(b.iter()).map(|(a, b)| value(float(a), float(b))).fold(0.0, |sum, value| sum + value);
+        let [a, b] = vectors.map(floats);
+        let (a, b) = (&a[..], &b[..]);
+        let sum = |a: &[f64], b: &[f64], value: fn(f64, f64) -> f64| a.iter().zip(b).map(|(a, b)| value(*a, *b)).fold(0.0, |sum, value| sum + value);
         let product = |a: f64, b: f64| a * b;
         let result = match self {
             OfVectors::Dot => sum(a, b, product),
@@ -36,12 +35,11 @@ impl OfVectors {
     }
 
     /// This starts new blocks.
-    pub fn emit(self, f: &mut Builder, of: Type, lists: [TextVars; 2]) -> Val<X> {
+    pub fn emit(self, f: &mut Builder, of: Type, vectors: [TextVars; 2]) -> Val<X> {
         let is_narrow = of.stored() == ColumnType::Int32;
-        let lists = lists.map(|list| ListVars::new(f, list));
-        let count = f.select_x(lists[0].count, Cond::Below, lists[1].count, lists[0].count, lists[1].count);
-        let bytes = f.lsl_x(count, entry_width(of).ilog2() as usize);
-        let entries = lists.map(|list| list.entries(f));
+        let lens = vectors.map(|vector| length(f, vector.first));
+        let bytes = f.select_x(lens[0], Cond::Below, lens[1], lens[0], lens[1]);
+        let entries = vectors.map(|vector| vector.start(f));
         // The sums of products of both, and for the cosine also those of each one with itself.
         let sums: Vec<[Var<D2>; STREAMS]> = (0..if self == OfVectors::Cosine { 3 } else { 1 }).map(|_| streams(f, [0; 2])).collect();
         each_vector(f, entries, bytes, &mut |f, [a, b], stream, _| {

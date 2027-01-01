@@ -22,7 +22,7 @@ mod handmade;
 mod model;
 
 use common::{Limited, block_on, file, files};
-use extension::{Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Error, KeyCondition, TEXT_SLACK, TextCondition, TextKeyCondition, TextPattern, TextRange, Type, Zone};
+use extension::{Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Error, KeyCondition, ListPart, ListQuestion, TEXT_SLACK, TextCondition, TextKeyCondition, TextPattern, TextRange, Type, Zone};
 use handmade::HANDMADE;
 use model::Model;
 use random::guard::{self, Side, TOO_MUCH_MEMORY};
@@ -267,9 +267,41 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
             outcomes.push(Ok(hash.finish()));
         }
         outcomes.push(with_conditions(&file, number, ty, &memory).map_err(|error| error.to_string()));
+        if let Type::List(of @ (Type::Float32 | Type::Float64)) = ty {
+            outcomes.push(vectors(&file, (number, ty), *of, &memory).map_err(|error| error.to_string()));
+        }
         assert_eq!(memory.used.load(Relaxed), file.held() - held, "all of it is given back, apart from what's known about zones");
     }
     outcomes
+}
+
+/// Lists of floats of which only the numbers are needed, and how many there are.
+fn vectors(file: &VortexFile, (number, ty): (usize, Type), of: Type, memory: &Limited) -> Result<u64, Error> {
+    let rows = 0..file.rows().min(ROWS);
+    let fetched = block_on(file.read(&[number], rows.clone()))?;
+    let (mut hash, width) = (DefaultHasher::new(), of.stored().width());
+    let scan = file.scan(&fetched, memory).with_parts(vec![(number, ListPart::All, &[ListQuestion::Numbers, ListQuestion::Length])]);
+    let mut batches = scan.batches(&[(number, ty)], rows);
+    while let Some(mut batch) = batches.next() {
+        if !batch.has_vectors(0)? {
+            continue;
+        }
+        let count = batch.rows().len();
+        let some: Vec<u32> = (0..count as u32).step_by(3).collect();
+        // First only some rows, or all and then some of them.
+        for rows in [Some(&some[..]), None, Some(&some[..])] {
+            let len = rows.map_or(count, |rows| rows.len());
+            let [vectors, lengths] = [batch.answer(0, 0, rows)?, batch.answer(0, 1, rows)?];
+            look_at(vectors, len, Type::Blob, &mut hash);
+            look_at(lengths, len, Type::Int32, &mut hash);
+            for row in (0..len).filter(|row| vectors.valid.is_null() || unsafe { *vectors.valid.add(row / 8) } >> (row % 8) & 1 == 1) {
+                let [vector, count] = unsafe { [(*vectors.values.cast::<Bytes>().add(row)).len(), *lengths.values.cast::<i32>().add(row) as usize] };
+                // One more byte says that there are nulls.
+                assert!(vector == count * width || vector == count * width + 1, "a vector has {vector} bytes for {count} numbers");
+            }
+        }
+    }
+    Ok(hash.finish())
 }
 
 /// What the engine says about a file.

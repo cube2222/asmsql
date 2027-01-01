@@ -30,7 +30,7 @@ mod series;
 mod sort;
 mod two;
 
-use super::{Bytes, ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, blobs, intervals::unpacked};
+use super::{Bytes, ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, blobs, intervals::unpacked, text_at};
 use extension::ListPart;
 pub use concat::{Joined, SplitItems};
 pub use fold::Fold;
@@ -269,6 +269,8 @@ pub enum ListKind {
     Joined(Joined),
     /// This is about a text: its parts, as if `array_agg` had collected them.
     SplitItems(SplitItems),
+    /// Its numbers, right after each other, as a text. If any of them is null, that has one more byte. So nothing has to be copied, also if they come from a file.
+    Numbers,
 }
 
 impl ListFunction {
@@ -299,6 +301,7 @@ impl ListFunction {
             ListKind::Sorted(ListOrder { of_places: true, .. }) => Type::list(Type::Int64),
             ListKind::Slice(..) | ListKind::OfSortKey | ListKind::OfItems | ListKind::Sorted(_) | ListKind::Turned => Type::list(self.of),
             ListKind::SortKey { .. } | ListKind::Joined(_) | ListKind::SplitItems(_) => Type::Text,
+            ListKind::Numbers => Type::Blob,
         }
     }
 
@@ -375,6 +378,8 @@ impl ListFunction {
                 let (rest, len) = text.split_last_chunk::<4>().expect("there's a list in it");
                 rest[rest.len() - u32::from_le_bytes(*len) as usize..].to_vec()
             }
+            // An empty text is an empty list as well.
+            ListKind::Numbers => text.get(START..).unwrap_or_default()[..list.len() * entry_width(self.of) + list.has_nulls() as usize].to_vec(),
             _ => unreachable!("the result is a number"),
         }
     }
@@ -435,6 +440,12 @@ impl ListFunction {
                 look::text(f, list, place)
             }
             ListKind::OfSortKey => order::emit_list(f, list),
+            ListKind::Numbers => {
+                let (start, count, has_nulls) = (list.start(f), look::count(f, list.first), f.lsr_x(list.first, 63));
+                let len = f.add_x_lsl(has_nulls, count, entry_width(self.of).ilog2() as usize);
+                let first = f.add_p_imm(start, START);
+                text_at(f, len, first)
+            }
             ListKind::Fold(Fold::Extreme { largest }) if self.of.is_text() => fold::extreme_text(f, self.of, list, *largest),
             ListKind::Fold(fold) => fold.emit(f, self.of, list),
             _ => unreachable!("it's a number, or a new string"),
@@ -484,6 +495,7 @@ pub enum ListRow {
     CountCommon,
     /// The list with another number of values. If it `fills`, its last value isn't one of them, but takes the place of those that are missing. Otherwise, these are null.
     Resize { fills: bool },
+    /// Of the [numbers](ListKind::Numbers) of two lists.
     OfVectors(OfVectors),
 }
 
@@ -605,7 +617,7 @@ pub fn simple_two(function: ListRow, of: Type, lists: [&[u8]; 2]) -> i64 {
     let lists = lists.map(|list| List::new(of, list));
     match function {
         ListRow::CountCommon => two::simple_common(lists).len() as i64,
-        ListRow::OfVectors(function) => function.apply(lists),
+        ListRow::OfVectors(_) => unreachable!("these aren't about lists"),
         _ => unreachable!("the result is a text, or it's about one list"),
     }
 }
@@ -684,6 +696,7 @@ impl fmt::Debug for ListFunction {
             ListKind::Position(item) => write!(f, "ItemPosition({of}, {item:?})"),
             ListKind::SortKey { with_list } => write!(f, "SortKey({of}, {with_list})"),
             ListKind::OfSortKey => write!(f, "OfSortKey({of})"),
+            ListKind::Numbers => write!(f, "Numbers({of})"),
             ListKind::OfItems => write!(f, "OfItems({of})"),
             ListKind::Joined(joined) => write!(f, "{joined:?}"),
             ListKind::SplitItems(split) => write!(f, "{split:?}"),

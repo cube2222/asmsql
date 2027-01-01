@@ -393,6 +393,8 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::JsonContains(contains) => format!("json_contains({text}, {})", quoted(contains.to_string().as_bytes())),
         TextFunction::List(function) => match &function.kind {
             ListKind::Length => format!("len({text})"),
+            // Nobody has to know how it's calculated.
+            ListKind::Numbers => text.to_string(),
             ListKind::Fold(Fold::Extreme { largest }) => format!("{}({text})", if *largest { "list_max" } else { "list_min" }),
             ListKind::Fold(fold) => format!("list_{}({text})", name_of(fold)),
             ListKind::Sorted(ListOrder::DISTINCT) => format!("list_distinct({text})"),

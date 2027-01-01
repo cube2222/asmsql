@@ -11,7 +11,7 @@ mod run;
 mod runs;
 mod texts;
 
-pub use run::{Dictionary, Kernel, MORE, Ranges, SearchTables, Stored, Symbols, TOGETHER, Table, Tokens, find_texts, put_moments_together, repeat_runs};
+pub use run::{Dictionary, Kernel, MORE, Ranges, SearchTables, Stored, Symbols, TOGETHER, Table, Tokens, as_bytes, find_texts, put_moments_together, repeat_runs};
 pub use texts::{AFTER_LIMIT, LONGEST_SYMBOL, LONGEST_TOKEN};
 
 /// Where numbers come from, and what happens to them.

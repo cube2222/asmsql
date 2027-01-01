@@ -93,6 +93,35 @@ pub fn random_lists(number: usize, rows: usize, random: &mut Random) -> ListColu
     ListColumn { values, depth, places, starts }
 }
 
+/// Vectors: lists of floats that nearly always have the same length, which is that of the first one, and no nulls in them.
+pub fn random_vectors(rows: usize, random: &mut Random) -> ListColumn {
+    // The levels of long lists are runs, and those of short ones are packed.
+    let len = *random.pick(&[1, 2, 3, 4, 7, 16, 100, 768, 3000]);
+    let (null_lists, others, nulls) = (random.below(3) == 0, random.below(6) == 0, random.below(6) == 0);
+    let (mut places, mut starts) = (vec![], vec![]);
+    for row in 0..rows.min(1 + 300_000 / len) {
+        starts.push(places.len());
+        let len = |random: &mut Random| match random.below(50) {
+            0..5 if null_lists && row > 0 => None,
+            0 if others && row > 0 => Some(random.below(2 * len)),
+            _ => Some(len),
+        };
+        add_list(0, 0, 1, &len, random, &mut places);
+    }
+    starts.push(places.len());
+    let ty = *random.pick(&[Type::Float32, Type::Float64]);
+    let few = random.below(3) == 0;
+    let mut values = vec![];
+    for (_, place) in &mut places {
+        let float = if few { random.below(20) as f64 / 4.0 - 2.0 } else { random.next() as i64 as f64 / i64::MAX as f64 };
+        let is_there = *place == 2 && !(nulls && random.below(10_000) == 0);
+        *place += is_there as u64;
+        values.push(is_there.then_some(if ty == Type::Float32 { (float as f32).to_bits() as i32 as i64 } else { float.to_bits() as i64 }));
+    }
+    let nullable = values.iter().any(|value| value.is_none()) || random.below(2) == 0;
+    ListColumn { values: TestColumn::new("v", ty, values, nullable), depth: 1, places, starts }
+}
+
 /// `goes_on` is which list the first value belongs to, and `len` chooses how many there are, or `None` for null.
 fn add_list(outside: usize, goes_on: u64, depth: usize, len: &dyn Fn(&mut Random) -> Option<usize>, random: &mut Random, places: &mut Vec<(u64, u64)>) {
     let null = 2 * outside as u64;

@@ -15,6 +15,7 @@ mod search;
 mod strings;
 mod text;
 mod thrift;
+mod vectors;
 mod wide;
 
 use answers::Questions;
@@ -32,7 +33,7 @@ use runs::Definition;
 use search::Searches;
 use kernels::generate::{decode::Conversion, lists::values_of};
 use extension::{
-    BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, End, Error, Facts, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart,
+    BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, End, Error, Facts, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart, ListQuestion,
     ListValue, ListValues, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch, ReadMemory, ReadWith,
     Reader, Reading, Result, START_MEMORY, Schema, SeveralFiles, Start, Statistics, Storage, StoredColumn, StructFields, Table, TableColumns, Thread, Type, USUAL_END,
     UnsupportedColumn, Values as ColumnValues, Wanted, WantedColumn, WrongOption, Zone, grouped, reading, require, sample,
@@ -49,6 +50,7 @@ use std::{
     },
 };
 use text::{TextBuffers, TextReader};
+use vectors::{VectorBuffers, VectorReader};
 use wide::{WideKind, kind_of};
 
 /// Buffers for reading a column, which are reused for all morsels.
@@ -58,6 +60,7 @@ pub struct Buffers {
     text: TextBuffers,
     items: ItemBuffers,
     lists: ListBuffers,
+    vectors: VectorBuffers,
     present: PresentBuffers,
     /// The dictionary, if somebody has looked at it before the column is read.
     dictionary: PageBuffer,
@@ -994,7 +997,7 @@ impl ParquetTable {
         for ((WantedColumn { number, ty, needs }, range), buffers) in wanted.iter().zip(places.iter().copied()).zip(buffers) {
             let (column, ty) = (&self.columns[*number], *ty);
             let place = Place { file, column };
-            let Buffers { numbers, text, items, lists, present, pages: counted, fixed, .. } = buffers;
+            let Buffers { numbers, text, items, lists, vectors, present, pages: counted, fixed, .. } = buffers;
             fixed.grow_to(FIXED, memory);
             let mut pages = |has: HasLevels, is_sampled: bool| -> Result<Vec<Page>> {
                 if let Some(pages) = searched.remove(number) {
@@ -1026,6 +1029,14 @@ impl ParquetTable {
                     let of = std::iter::successors(values_of(ty), |ty| values_of(*ty)).last().expect("it's a list");
                     // How many values a list has is at the start of each page.
                     let pages = pages(HasLevels { repetition: true, definition: true }, morsel.is_sample || needs.lists == ListPart::Count)?;
+                    if let ([list], None) = (&nesting.lists[..], conversion)
+                        && ListQuestion::are_about_vectors(&needs.questions)
+                    {
+                        let width = of.stored().width();
+                        let numbers = ColumnReader::new(of.stored(), *physical, None, None, pages, numbers, memory);
+                        readers.push(OpenColumn { kind: ReaderKind::Vectors(Box::new(VectorReader::new(numbers, width, *list, nesting.value, &needs.questions, vectors, memory))), next: 0, place });
+                        continue;
+                    }
                     let (lists, answers) = lists.both();
                     // The values can be lists as well.
                     let questions = if nesting.lists.len() == 1 { Questions::new(of, &needs.questions, answers) } else { None };
@@ -1107,6 +1118,7 @@ enum ReaderKind<'a> {
     Numbers(Box<ColumnReader<'a>>),
     Text(Box<TextReader<'a>>),
     Lists(Box<ListReader<'a>>),
+    Vectors(Box<VectorReader<'a>>),
 }
 
 /// The current batch of a row group.
@@ -1160,6 +1172,7 @@ impl<'a> RowGroupBatch<'a> {
                 reader.skip(skipped)?;
                 ColumnValues::Texts(reader.load(self.rows, rows)?)
             }
+            ReaderKind::Vectors(_) => unreachable!("it only has answers"),
         }))
     }
 
@@ -1210,11 +1223,27 @@ impl ReadBatch for RowGroupBatch<'_> {
     }
 
     fn answers(&self, column: usize) -> bool {
-        matches!(&self.readers[column].kind, ReaderKind::Lists(reader) if reader.has_questions())
+        match &self.readers[column].kind {
+            ReaderKind::Lists(reader) => reader.has_questions(),
+            ReaderKind::Vectors(_) => true,
+            _ => false,
+        }
     }
 
     fn answer(&mut self, column: usize, output: usize, rows: Option<&[u32]>, are_last: bool) -> Result<ColumnBatch> {
-        let all = self.rows;
+        let (all, start) = (self.rows, self.start);
+        if let OpenColumn { kind: ReaderKind::Vectors(reader), next, place } = &mut self.readers[column] {
+            // It's done with this batch already if somebody has asked before.
+            let before = std::mem::replace(next, start + all);
+            let answer = || {
+                if let Some(skipped) = start.checked_sub(before) {
+                    reader.skip(skipped)?;
+                    reader.read(all, rows.filter(|_| are_last))?;
+                }
+                Ok(reader.found(output, rows))
+            };
+            return Ok(reading(|| place.to_string(), answer)?);
+        }
         let (reader, skipped, place) = self.lists(column);
         let answer = || {
             if let Some(skipped) = skipped {

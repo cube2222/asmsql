@@ -7,7 +7,7 @@ use crate::{
     changes::Changes,
     common::*,
     parquet_writer::{Contents, RandomFile, write_lists},
-    random_columns::{ListColumn, random_column, random_lists},
+    random_columns::{ListColumn, random_column, random_lists, random_vectors},
     random_files::InMemory,
 };
 use compiler::lists::List;
@@ -192,6 +192,45 @@ fn random_lists_in_files() {
             });
         }
     });
+}
+
+/// How far vectors are from each other. In a file, only their numbers are needed, which can stay in its pages. In memory, they are lists like all others.
+fn check_vectors(seed: u64) {
+    let mut random = Random(seed);
+    let most = *random.pick(&[10, 300, 5000]);
+    let vectors = random_vectors(1 + random.below(most), &mut random);
+    let rows = vectors.starts.len() - 1;
+    let id = TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false);
+    let contents = if random.below(4) == 0 { Contents::Exotic } else { Contents::Mixed };
+    let file = write_lists(&[id], std::slice::from_ref(&vectors), 0..rows, contents, &mut random, &mut Changes::default());
+    let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together][seed as usize % 3];
+    let mut engine = make_engine(Options { threads: 1, filtering, ..options() });
+    let storage: Arc<dyn Storage> = Arc::new(InMemory(Arc::new(file.bytes.clone())));
+    engine.add("t", engine.open_storage("parquet", &[], vec![storage]).unwrap());
+    let lists: Vec<Option<Vec<u8>>> = (0..rows).map(|row| vectors.list(row)).collect();
+    engine.add("m", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&(0..rows as i64).collect::<Vec<_>>())), ("v".into(), MemoryColumn::text_as(vectors.ty(), &lists))]));
+    // The first one is never null.
+    let one = Value::List(List::new(vectors.values.ty, lists[0].as_ref().unwrap())).to_string().replace("nan", "0");
+    let (id, step) = (random.below(rows), 2 + random.below(300));
+    let queries = [
+        "SELECT id, list_dot_product(v, v), list_cosine_similarity(v, v) FROM t".to_string(),
+        format!("SELECT id, list_distance(v, {one}) FROM t"),
+        format!("SELECT id FROM t ORDER BY list_cosine_distance(v, {one}), id LIMIT 5"),
+        format!("SELECT id, list_distance(v, {one}) FROM t WHERE id % {step} = 0"),
+        format!("SELECT id FROM t WHERE id % {step} = 1 ORDER BY list_distance(v, (SELECT v FROM t WHERE id = {id})), id LIMIT 3"),
+        format!("SELECT max(list_dot_product(v, {one})), count(v) FROM t WHERE list_distance(v, {one}) > 0.5"),
+        format!("SELECT id, v FROM t ORDER BY list_distance(v, {one}), id LIMIT 2"),
+        format!("SELECT count(*) FROM t WHERE list_distance(v, {one}) IS NULL"),
+    ];
+    for query in queries {
+        let [found, expected] = ["t", "m"].map(|table| engine.query(&query.replace("FROM t", &format!("FROM {table}"))).map(|result| cells(&result)).map_err(|error| error.to_string()));
+        assert!(found == expected, "{:.300} over {rows} rows is {:.500} instead of {:.500}\n{}To repeat this: VECTOR_SEED={seed} VECTOR_TABLES=1", query, format!("{found:?}"), format!("{expected:?}"), file.layout);
+    }
+}
+
+#[test]
+fn vectors_in_files() {
+    random::seeds("VECTOR_SEED", "VECTOR_TABLES", 150).for_each(check_vectors);
 }
 
 /// Files from DuckDB and PyArrow, compared with DuckDB. Statistics are about the values in these, and not about the lists.

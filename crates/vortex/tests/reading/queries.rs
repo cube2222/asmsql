@@ -86,6 +86,34 @@ fn all_columns() {
     assert!(worked > 2000, "only {worked} queries have no error");
 }
 
+/// Distances between lists of floats only need their numbers, which are never put together as lists.
+#[test]
+fn vectors() {
+    let engine = engine(2);
+    let mut worked = 0;
+    for name in ["nested.vortex", "small_nested.0_54.vortex", "no_rows.vortex"] {
+        let (vortex, parquet) = (path(name), path(&format!("{}.parquet", name.split('.').next().unwrap())));
+        for v in ["three", "floats"] {
+            let queries = [
+                format!("SELECT list_dot_product({v}, {v}) FROM t"),
+                format!("SELECT list_distance({v}, [1, 2.5, 3]) FROM t WHERE len({v}) = 3"),
+                format!("SELECT list_cosine_distance({v}, [0.1, 2.5, 3]) FROM t WHERE len({v}) = 3"),
+                // For all rows, and then again for some of them.
+                format!("SELECT list_dot_product({v}, {v}) AS d, {v}[1] IS NULL FROM t WHERE list_dot_product({v}, {v}) > 500 ORDER BY d DESC"),
+                format!("SELECT list_dot_product({v}, {v}) AS d FROM t WHERE {v}[1] < 20 ORDER BY d LIMIT 10"),
+                // Something else needs the lists.
+                format!("SELECT {v}, list_dot_product({v}, {v}) FROM t"),
+                format!("SELECT count(*) FROM t WHERE list_dot_product({v}, {v}) IS NULL"),
+                // Not all of them have the same length.
+                format!("SELECT list_distance({v}, [1, 2.5, 3]) FROM t"),
+                format!("SELECT max(list_distance({v}, (SELECT {v} FROM t WHERE len({v}) = 3 LIMIT 1))) FROM t WHERE len({v}) = 3"),
+            ];
+            worked += queries.iter().filter(|sql| compare(&engine, sql, &vortex, &parquet)).count();
+        }
+    }
+    assert!(worked > 45, "only {worked} queries have no error");
+}
+
 /// Texts come as codes, and each piece of a column can have another dictionary. Groups need their entries until the end of a part, also if the next piece is open already.
 #[test]
 fn groups_by_codes() {

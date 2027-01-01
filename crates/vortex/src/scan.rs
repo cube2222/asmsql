@@ -17,7 +17,7 @@ use crate::{
     types::{DType, Kind, Shape, Step},
     values::{Room, Values},
 };
-use extension::{BATCH, ColumnType, ListPart, Memory, Result, Statistics, Type, float_order, reading};
+use extension::{BATCH, ColumnType, ListPart, ListQuestion, Memory, Result, Statistics, Type, float_order, reading};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -45,7 +45,7 @@ pub struct Scan<'a> {
     lengths: Vec<(usize, Lengths)>,
     /// What the query compares the texts of some columns with.
     patterns: Vec<(usize, &'a [Pattern])>,
-    parts: Vec<(usize, ListPart)>,
+    parts: Vec<(usize, ListPart, &'a [ListQuestion])>,
     /// How much memory these take.
     room: Mutex<usize>,
 }
@@ -157,8 +157,8 @@ impl<'a> Scan<'a> {
         self
     }
 
-    /// With how much of the lists is needed, for some columns.
-    pub fn with_parts(mut self, parts: Vec<(usize, ListPart)>) -> Self {
+    /// With how much of the lists is needed, for some columns, and what questions there are about them.
+    pub fn with_parts(mut self, parts: Vec<(usize, ListPart, &'a [ListQuestion])>) -> Self {
         self.parts = parts;
         self
     }
@@ -363,7 +363,12 @@ impl<'s> Batches<'s> {
     /// How much of its lists is needed, if it's a column with lists.
     pub(crate) fn part_of_lists(&self, column: usize) -> Option<ListPart> {
         let Wanted { number, ty: Type::List(_), .. } = &self.columns[column] else { return None };
-        Some(self.scan.parts.iter().find(|(of, _)| of == number).map_or(ListPart::All, |(_, part)| *part))
+        Some(self.scan.parts.iter().find(|(of, ..)| of == number).map_or(ListPart::All, |(_, part, _)| *part))
+    }
+
+    /// The questions about a column with lists.
+    pub(crate) fn questions(&self, column: usize) -> &'s [ListQuestion] {
+        self.scan.parts.iter().find(|(of, ..)| *of == self.columns[column].number).map_or(&[], |(_, _, questions)| questions)
     }
 
     pub(crate) fn stored_as(&self, column: usize) -> ColumnType {

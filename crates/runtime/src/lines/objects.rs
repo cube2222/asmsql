@@ -376,7 +376,7 @@ impl Gap<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snappy::tests::Random;
+    use random::Random;
 
     /// The lines of a file that comes in pieces of these sizes, without empty ones, and where each one starts in the file. Also what comes before its end.
     fn lines(file: &[u8], mut size: impl FnMut() -> usize) -> (Vec<(u64, String)>, Before) {

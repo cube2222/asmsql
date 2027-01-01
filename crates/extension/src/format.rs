@@ -111,3 +111,9 @@ pub struct OpenFile {
     /// If its end is needed again later, from where on. The engine keeps it in memory if it was read anyway.
     pub again: Option<u64>,
 }
+
+/// A URL without what comes after its path: `https://example.com/x.csv?token=123`. Anything else stays the same.
+pub fn without_query(name: &str) -> &str {
+    let is_url = name.starts_with("https://") || name.starts_with("http://");
+    name.split(['?', '#']).next().filter(|_| is_url).unwrap_or(name)
+}

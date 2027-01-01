@@ -18,6 +18,17 @@ pub trait Memory: Sync {
     fn give_back(&self, bytes: usize);
 }
 
+/// Without a limit, for tests and programs that don't count it.
+pub struct Unlimited;
+
+impl Memory for Unlimited {
+    fn take(&self, _: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn give_back(&self, _: usize) {}
+}
+
 /// Some of it, which is given back on drop.
 pub struct Taken<'a> {
     memory: &'a dyn Memory,

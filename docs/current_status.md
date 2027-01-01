@@ -102,9 +102,10 @@ crates/compiler/       SQL → functions for the backend
   src/text/              functions of text, JSON, lists and regular expressions
   src/lines/             kernels for JSON and CSV files
   src/sort/              kernels for sorting
-  src/*.rs               kernels for Parquet's encodings, Snappy, zstd, joins and windows
+  src/*.rs               kernels for Parquet's encodings, joins and windows
   tests/                 random pipelines and kernels, compared with simple versions
 
+crates/kernels/        generated code that several crates need, and what's around it: Snappy, zstd and gzip. Knows nothing about queries or file formats
 crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
 crates/postgres/       tables of PostgreSQL: the protocol, rows, conditions and groups
 crates/vortex/         Vortex files, as a format that only `crates/cli/src/main.rs` names
@@ -123,7 +124,7 @@ crates/runtime/        everything around generated code: files, threads, memory
   tests/queries/         whole queries against DuckDB. `by_hand/` is the suite on realistic data, as plain `.sql` files
   tests/broken/          broken Parquet files
 
-crates/random/         random numbers for the tests of all crates, which `RANDOM_SEED` changes
+crates/random/         random numbers and other helpers for the tests of all crates. `RANDOM_SEED` changes the numbers
 crates/cli/            the `asmsql` tool, and the benchmarks in `benches/`
 scripts/               tests, benchmarks, comparing engines and versions, and setting up a machine
 docs/                  see AGENTS.md. How to test, measure and set up a machine is in `development.md`

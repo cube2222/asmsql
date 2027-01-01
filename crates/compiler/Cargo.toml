@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 backend = { path = "../backend" }
 extension = { path = "../extension" }
+kernels = { path = "../kernels" }
 # Only its lists of characters, such as those of `\w`. It has no dependencies.
 # With its default features, because another package turns these on anyway. Otherwise, everything is compiled a second time for `-p`.
 regex-syntax = "0.8.12"

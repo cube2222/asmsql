@@ -57,21 +57,9 @@ impl Storage for File {
     }
 }
 
-/// The tests don't need all of it.
-#[allow(dead_code)]
-#[path = "../../src/compress"]
-mod compress {
-    mod bits;
-    pub mod deflate;
-    mod fse;
-    mod lengths;
-    mod literals;
-    pub mod zstd;
-}
-
 /// The same file with gzip or zstd, in one or several streams or frames.
 pub fn compressed(file: &[u8], is_gzip: bool, streams: usize) -> Vec<u8> {
-    use compress::{deflate::{self, Checksum}, zstd};
+    use kernels::compress::{deflate::{self, Checksum}, zstd};
     let mut all = vec![];
     for part in file.chunks(file.len().div_ceil(streams).max(1)).chain(file.is_empty().then_some(file)) {
         if !is_gzip {

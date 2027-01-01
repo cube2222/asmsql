@@ -16,7 +16,6 @@ mod encode;
 mod hybrid;
 mod index;
 mod schema;
-mod snappy;
 mod thrift;
 
 use super::{Copy, RowWriter, Target, in_order::{Consumer, InOrder}, jobs::{Done, Jobs}, partitions::PartitionReader};

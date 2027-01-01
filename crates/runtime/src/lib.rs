@@ -12,10 +12,8 @@ mod bound;
 mod broken;
 mod choice;
 mod chosen;
-mod compress;
 mod converted;
 mod copy;
-mod decompress;
 mod each_value;
 mod describe;
 mod extremes;
@@ -28,10 +26,6 @@ mod from_file;
 mod group_table;
 mod groups;
 mod groups_there;
-#[cfg(test)]
-#[path = "../tests/broken/guard.rs"]
-#[allow(dead_code)]
-mod guard;
 mod growing;
 mod joins;
 mod kernels;
@@ -62,7 +56,6 @@ mod schedule;
 mod seen;
 mod sink;
 mod skipping;
-mod snappy;
 mod sort;
 mod spill;
 mod storage;
@@ -72,7 +65,6 @@ mod union;
 mod unnest;
 mod wanted;
 mod web;
-mod zstd;
 
 pub use batch::Filtering;
 pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, Finished, Init, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
@@ -100,8 +92,10 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 
 #[cfg(test)]
 #[global_allocator]
-static ALLOCATOR: guard::Guard = guard::Guard;
+static ALLOCATOR: random::guard::Guard = random::guard::Guard;
 
+// Everything in here finds them as its own modules.
+use ::kernels::{compress, decompress, snappy, zstd};
 use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading, SourceKind};
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;

@@ -1,5 +1,7 @@
 //! Writes the Thrift compact protocol, which Parquet's metadata is written in.
 
+use crate::compress::varint;
+
 /// The numbers of types in the protocol.
 const TRUE: u8 = 1;
 const FALSE: u8 = 2;
@@ -116,12 +118,4 @@ fn list(bytes: &mut Vec<u8>, kind: u8, len: usize) {
 
 fn zigzag(bytes: &mut Vec<u8>, value: i64) {
     varint(bytes, (value << 1 ^ value >> 63) as u64);
-}
-
-pub fn varint(bytes: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        bytes.push(value as u8 | 0x80);
-        value >>= 7;
-    }
-    bytes.push(value as u8);
 }

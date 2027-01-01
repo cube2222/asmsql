@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** the first rows by an index in [PostgreSQL](workdocs/postgresql.md), then whether groups or rows come faster, and `postgres_query`. Joins by dictionary codes over [Vortex](workdocs/vortex.md). Parquet, CSV and JSON as [crates of their own](workdocs/extensions.md) (all step 14). Window functions, temporary tables and everything else that's missing [on disk](workdocs/spilling.md), with SQLStorm next to it. And a design for independent parts at the same time (step 13).
+**Running now:** the first rows by an index in [PostgreSQL](workdocs/postgresql.md), then whether groups or rows come faster, and `postgres_query`. Joins by dictionary codes over [Vortex](workdocs/vortex.md). Parquet, CSV and JSON as [crates of their own](workdocs/extensions.md) (all step 14). Window functions, temporary tables and everything else that's missing [on disk](workdocs/spilling.md), with SQLStorm next to it. And a [filter that removes nothing](workdocs/small-fixes.md) and makes common dashboards up to three times as slow (step 13).
 
 **The whole suite** passed on 2027-01-01, with 1,482 tests, after groups of a server before a join.
 
@@ -42,12 +42,11 @@ They're [described here](workdocs/stored-results.md): passing them on without st
 
 ### Step 13: Faster and larger
 
-Where our lead comes from, and what's left, is [measured](research/20261230-where-the-time-goes.md). Done are queries that find few rows, opening many files, gzip, reading arrays in JSON only once, and grouping before joins. Left are:
+Where our lead comes from, and what's left, is [measured](research/20261230-where-the-time-goes.md). Done are queries that find few rows, opening many files, gzip, reading arrays in JSON only once, and grouping before joins. Running independent parts of a statement at the same time was [tried and left out](workdocs/independent-parts.md#what-the-trial-has-shown): it saved 7.8% in TPC-DS, and 2.4% with ten times as much data. Left are:
 
 - **[Spill to disk](workdocs/spilling.md)** with `--spill <folder>`: groups, sorted rows, inner, left and full joins, `EXISTS` and `IN` are done. So are [results between the parts of a statement](workdocs/spilling.md#results-between-parts). With 100 MB at scale factor 5, two of 99 queries of TPC-DS fail, and 31 in DuckDB. Joins on disk also stop at far too many pairs. Next are window functions. Then benchmark on data that's larger than memory, such as the New York taxi dataset.
 - **[Working with dictionary codes instead of values](workdocs/dictionary-codes.md)** is done for Parquet: joins look up each entry only once (3 to 3.5% less CPU time for TPC-DS), and groups by code take up to 43% less in ClickBench, and 34% in TPC-H Q1. What's left is `read_as` for Vortex. Conditions by code would hardly bring anything, and counting codes for a sum isn't faster.
 - **Grouping many different values on many cores:** from 16 to 32, it hardly gets faster, because [each access to memory takes three times as long](workdocs/many-cores-profile.md#counters-on-32-cores-2026-12-29). So less data has to be moved: smaller rows in partitions, whole cache lines that are written without reading them, and fewer passes.
-- **Run independent parts of a statement at the same time.** The [design](workdocs/independent-parts.md) is ready. In theory, it saves 12% in TPC-DS, 5% with ten times as much data, and nothing in TPC-H and the Join Order Benchmark. A trial shows how much of that is real, and only then it's built. The same could store larger tables of a join at the same time, which would save up to 8% in the Join Order Benchmark.
 - **Read a table only once** for several subqueries.
 - **Subqueries over `unnest(a)` as functions of the list,** such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
 - **Arrays with a fixed length,** such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba)
@@ -80,7 +79,7 @@ As in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-3
 
 **The history was rewritten on 2026-12-30,** because three papers had to be removed. So all commits from before have other IDs now. `local/rewrite-20261230/ids.tsv` has the old and the new ones, and there is a backup on the remote machine.
 
-**Parked commits,** which nobody may abandon: `bbd5c6a8` (counters that say what each thread does and when, for measuring), `e3260aa1` (when each part of a statement could start, and how many threads are busy, also for measuring), `b74b4d57` (reading stored results in batches, for step 8), `60f8744c` (moving conditions into queries that are used several times), and `5f3a4afd` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
+**Parked commits,** which nobody may abandon: `bbd5c6a8` (counters that say what each thread does and when, for measuring), `e3260aa1` (when each part of a statement could start, and how many threads are busy, also for measuring), `dd215d18` (the trial of running up to three parts at the same time), `b74b4d57` (reading stored results in batches, for step 8), `60f8744c` (moving conditions into queries that are used several times), and `5f3a4afd` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

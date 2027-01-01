@@ -1,17 +1,19 @@
 # Independent parts at the same time
 
-For step 13 of the [action plan](../current_status.md). Designed on 2027-01-01. Nothing of it is built, only measured.
+For step 13 of the [action plan](../current_status.md). Designed on 2027-01-01.
+
+**The [trial](#what-the-trial-has-shown) missed the bar,** so this stays out. What's here is for whoever comes back to it, above all the [list of what counts on a single part](#what-would-go-wrong-today).
 
 **Goal:** parts of a statement that don't need each other run at the same time, such as the two sides of a join of subqueries, or six totals for a dashboard. The result, the errors and the plan are the same every time, and the same as if the parts ran one after the other.
 
 **In short:**
 
-- **It's still worth about 12% in TPC-DS with little data, and 5% with ten times as much.** That's not spread thinly: with little data, 11 of 99 queries would take at least 30% less time, and 31 at least 10%.
+- **By calculation, it's worth about 12% in TPC-DS with little data, and 5% with ten times as much.** That's not spread thinly: with little data, 11 of 99 queries would take at least 30% less time, and 31 at least 10%.
 - **Three parts at once are enough.** They bring nearly all of it.
-- **HyPer leaves it out,** because a single pipeline usually keeps all cores busy. With little data, that isn't so for us. Its other reason is the cache, and whether that matters is what the trial has to show.
+- **HyPer leaves it out,** because a single pipeline usually keeps all cores busy. With little data, that isn't so for us. Its other reason is the cache, which hardly matters here.
 - **Today's code would read freed memory if two parts ran at once.** The [list of such spots](#what-would-go-wrong-today) is the most important part of this page.
 - **Parts run at the same time, but the planner hears of them in a fixed order.** Nearly everything else follows from that.
-- **First a trial,** which says whether the calculated gain is real.
+- **In a trial, about half to two thirds of that was real,** and large groupings got slower.
 
 ## What it would bring
 
@@ -38,7 +40,7 @@ All parts that are possible were planned at once, but still ran one after the ot
 
 DuckDB takes 54 to 70 ms for them at scale factor 1, and 111 to 197 at 5, both with the start of the program. So we're far ahead already, and this is about getting better, and not about catching up.
 
-**What the calculation leaves out:** parts that run together share the cache and the memory, and there are more threads than cores. Both make it slower, and only the [trial](#the-trial) can say by how much. Run one after the other, it gives the measured time to within 0.4%, and everything here is compared with that.
+**What the calculation leaves out:** parts that run together share the cache and the memory, and there are more threads than cores. Both make it slower, and only the [trial](#what-the-trial-has-shown) could say by how much. Run one after the other, it gives the measured time to within 0.4%, and everything here is compared with that.
 
 **How many parts at once?**
 
@@ -61,9 +63,9 @@ DuckDB takes 54 to 70 ms for them at scale factor 1, and 111 to 197 at 5, both w
 **Do HyPer's reasons hold for us?**
 
 - **"Few pipelines, with different amounts of work"** is a reason against using *only* this kind of parallelism. HyPer expects that a single pipeline keeps all cores busy anyway. With little data, it doesn't: in TPC-DS at scale factor 1, only 36 of 309 parts keep all 8 threads busy for at least half of their time, and 61% of the whole time has at most one busy thread. At scale factor 10, it's 146 of 312 parts and 26%. So with more data, HyPer's reason gets better, and our gain smaller.
-- **The cache** is a real reason, and we don't know yet how much it matters. The trial measures it.
+- **The cache** costs parts that run together 3 to 3.5% more CPU time, as [the trial](#what-the-trial-has-shown) shows.
 
-**DuckDB's rule isn't for us.** In the calculation, it brings 3.6% at scale factor 10, and sharing equally 5.4. Large parts also have phases with a single thread, which another one can fill.
+**DuckDB's rule seemed to be too strict for us.** In the calculation, it brings 3.6% at scale factor 10, and sharing equally 5.4. Large parts also have phases with a single thread, which another one can fill.
 
 ## Where we go further
 
@@ -154,7 +156,7 @@ The planner hands out everything that's possible, in the order of today. A part 
 
 **One limit, but an account for each part.** `QueryMemory` already keeps what's in use apart from the rest. An account for a part shares that number and has everything else for itself: texts that were left, buffers, the reserve for writing, the name of a table that's too large, and how to cancel. That solves 1, 4, 5 and 12.
 
-**If a part fails for lack of memory while others run,** it isn't an error yet. All others are stopped, and from then on, the parts of this statement run one by one, starting with the first one that isn't finished. So everything that works today still works. It costs the time of what was stopped, and that's rare, because nothing starts next to others once half of the memory is in use.
+**If a part fails for lack of memory while others run,** it isn't an error yet. All others are stopped, and from then on, the parts of this statement run one by one, starting with the first one that isn't finished. Parts that are finished, but wait for their turn, keep their results. If there's still too little memory, these are dropped and run again when it's their turn, because one after the other, they wouldn't have been there yet. So everything that works today still works. It costs the time of what was stopped, and that's rare, because nothing starts next to others once half of the memory is in use.
 
 **With `--spill`,** all parts see together how much is in use, and write something once that's too much. That may be more than if they ran alone, but never fails for that reason. If there's anything to win by dividing it better, as [DuckDB does for its joins](https://www.vldb.org/pvldb/vol18/p2748-kuiper.pdf), that comes later.
 
@@ -170,6 +172,8 @@ The planner hands out everything that's possible, in the order of today. A part 
 
 ## Tables of a join
 
+These numbers are calculated in the same way as those for parts. There, a trial reached 45 to 66% of them.
+
 Within a part, small tables are stored at the same time already, and larger ones one after the other. If each one started as soon as those that it looks into are there, it would save:
 
 | | Together | Most |
@@ -182,7 +186,30 @@ Within a part, small tables are stored at the same time already, and larger ones
 
 **It comes after the parts, as a step of its own.** It needs the same account for memory and the same order, but it's a change of the join's own rule.
 
-## The trial
+## What the trial has shown
+
+It's a parked commit, `dd215d18`. The same program ran one part at a time, and up to three, in turns and with nothing else running. Of two measurements at scale factor 1, the second one counts, because the first was exactly at the bar. That was decided before it ran.
+
+| | Scale factor 1 | Scale factor 10 | The bar |
+|---|---|---|---|
+| Time saved in TPC-DS | 7.8% of the calculated 11.8% | 2.4% of 5.4% (2.8% in another run) | Two thirds. **Missed**, with 66 and 45% |
+| CPU time | +2.1% | +1.0% | At most +3%. Met |
+| Queries over 5% slower | None for certain | Q61 in all three runs, by 6 to 9% | None. **Missed** |
+| Three large groupings with `UNION ALL` | 50 and 50 ms | 208 → 276 ms, at scale factor 5 | The same |
+
+- **It does work where parts can overlap:** in 34 of 99 queries of TPC-DS, 17% less time at scale factor 1, and 5% at 10. Q83 takes 10 ms instead of 18, and Q77 16 instead of 24.
+- **Queries with a single part** aren't slower: 0.3% at scale factor 1, and -0.5% at 10.
+
+**Why it's less than calculated:**
+
+- **It isn't the cache.** The same parts need 3.5 and 3.0% more CPU time next to others, in TPC-DS at scale factors 1 and 10. So HyPer's second reason hardly matters here.
+- **Large groupings need fresh memory.** One after the other, each uses the memory of the one before. Together, the kernel has to provide and clear twice as much: 450 instead of 70 ms of CPU, with nine times as many page faults. The rest of the program only needs 3% more. So DuckDB's rule, that two large parts wait for each other, is right for us as well, for another reason.
+- **Planned early, parts can't filter each other.** Three large groupings that are joined take 636 ms of CPU today, and 1,046 if they're planned at once, also if they still run one after the other. That's what the rule about waiting is for, and the trial doesn't have it.
+- **Most of what's missing isn't explained.** At scale factor 10, about 190 ms are missing, and the additional CPU time is only worth about 50 on 8 cores. Interrupted threads were our guess, but with much shorter time slices for the process, it was the same. So seats for threads wouldn't bring much, as far as we can tell.
+
+**What could be tried,** if somebody comes back to it: both rules about waiting. They only prevent losses, so they don't get it over the bar by themselves.
+
+## The trial, as it was planned
 
 **The question:** is the calculated gain real, or do shared caches and too many threads eat it up?
 

@@ -19,6 +19,7 @@ Things that we might try, without any commitment. One line each.
 - Find every `NaN` in Parquet files, and still skip row groups.
 - If a value in JSON or CSV doesn't fit, make the column wider and start the query over.
 - Read a table only once for [several similar subqueries](workdocs/similar-subqueries.md). Two queries of TPC-DS get 3 to 5 times as fast, and all of it 2.4%.
+- The type `UNION(num INTEGER, str VARCHAR)` from DuckDB, where each value is one of several types and knows which one.
 - jemalloc with large pages on Linux, [if we ever need to give memory back](research/20261228-graviton.md#what-each-setting-does).
 
 ## Ideas from Claude

@@ -28,7 +28,8 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 4. Four small changes that Kuba agreed to: there's no type `JSONB` anymore, and none of the eight functions with `jsonb_`, and the error says to write `json`. The same name twice in a subquery is an error, `COPY` waits for the disk if it replaces a file, and a limit for the disk with `--spill`.
 5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
 6. The type `FLOAT[768]`, and then a type for UUIDs.
-7. After the limit is reset on January 7: reading a pipe without keeping it in memory, `VARIANT` columns of Parquet files as JSON (Kuba), and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.
+7. If tokens permit: what makes us faster than DuckDB. (Kuba) [Where the time goes](research/20261230-where-the-time-goes.md) says how much each operator takes, but not why ours take less. So for about ten queries (the largest leads, typical ones, and some where we're hardly faster), switch off our optimizations one by one, and see what each brings. Then compare what's left per row: decompressing, decoding, filtering, hashing and adding up. The result is a note with a short answer for each query, and ideas for what we could still gain.
+8. After the limit is reset on January 7: reading a pipe without keeping it in memory, `VARIANT` columns of Parquet files as JSON (Kuba), and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.
 
 **At most two agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used.
 

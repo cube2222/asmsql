@@ -314,6 +314,12 @@ fn single_functions_of_lists() {
         ("list_sum([9223372036854775807, 1])", "the sum of a list doesn't fit in 64 bits"),
         ("list_distance([1.0, 2.0], [3.0])", "both vectors need the same length"),
         ("list_dot_product([1, NULL], [1, 2])", "a vector can't have nulls in it"),
+        ("list_distance([1.5::REAL, 2], [1, NULL])", "a vector can't have nulls in it"),
+        ("list_cosine_distance([1, NULL], [NULL, 2])", "a vector can't have nulls in it"),
+        // Also if they have different lengths.
+        ("list_distance([1, NULL], [1, 2, 3])", "a vector can't have nulls in it"),
+        ("list_cosine_similarity([1.5::REAL, 2, 3], [NULL, 1])", "a vector can't have nulls in it"),
+        ("list_dot_product([1.5::REAL, 2], [1])", "both vectors need the same length"),
     ] {
         let error = run(sql).unwrap_err().to_string();
         assert!(error.contains(expected), "{sql}: {error}");

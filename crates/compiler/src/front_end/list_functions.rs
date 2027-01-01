@@ -451,6 +451,11 @@ fn vectors(expr: &ast::Expr, arguments: &[ast::Expr], function: OfVectors, is_op
     };
     let result = if function == OfVectors::Cosine { either(Expr::compare(Comparison::Eq, first_length.clone(), long(0)), Expr::null(to), result) } else { result };
     let [first_nulls, second_nulls] = has_nulls;
-    let result = unless(first_nulls.or(second_nulls), "a vector can't have nulls in it", result)?;
-    unless(Expr::compare(Comparison::Ne, first_length, second_length), "both vectors need the same length", result)
+    let nulls = first_nulls.or(second_nulls);
+    let without_nulls = |result: Expr| unless(nulls.clone(), "a vector can't have nulls in it", result);
+    // With a null, there's a byte more, which would look like another length. So nulls count first, as in DuckDB. For rows, that's the check around the other one. But what's wrong with constants is
+    // an error as soon as somebody checks it.
+    without_nulls(result.clone())?;
+    let result = unless(Expr::compare(Comparison::Ne, first_length, second_length), "both vectors need the same length", result)?;
+    without_nulls(result)
 }

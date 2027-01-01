@@ -2,6 +2,9 @@
 [build]
 rustflags = ["-C", "target-cpu=native"]
 
+[target.aarch64-unknown-linux-gnu]
+linker = "scripts/lld-cc.sh"
+
 # Encryption gets its random numbers from the operating system. The library's own source would take
 # 25 ms when it starts.
 [env]

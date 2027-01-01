@@ -126,11 +126,13 @@ fn main() -> ExitCode {
         .with_format(ParquetFormat { options: of_parquet })
         .with_format(vortex::VortexFormat::default())
         .with_source(postgres::Postgres);
-    let (mut start, mut is_first) = (Instant::now(), true);
+    let (mut start, mut is_first, mut is_broken) = (Instant::now(), true, false);
     let done = engine.run_all(sql, &Cancel::new(), |result| {
         let total = start.elapsed();
-        // Whoever reads the output may stop early.
-        let _ = print(&result, is_first);
+        if let Err(Unprinted::Broken(error)) = print(&result, is_first) {
+            eprintln!("error: {error}");
+            is_broken = true;
+        }
         for note in &result.record {
             eprintln!("{:>8.2} ms  {}", note.at.as_secs_f64() * 1000.0, note.text);
         }
@@ -148,7 +150,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     // Nobody has to wait for closing connections and files, or for freeing memory.
-    std::process::exit(0)
+    std::process::exit(is_broken as i32)
 }
 
 /// What runs before each call, if there's a file for that.
@@ -189,22 +191,45 @@ fn take_value(args: &mut Vec<String>, name: &str) -> Option<String> {
     args.drain(at..at + 2).nth(1)
 }
 
+/// Why not all of a result is in the output.
+enum Unprinted {
+    /// Whoever reads the output may stop early.
+    Closed,
+    /// Some of it was on disk, and can't be read anymore.
+    Broken(runtime::Error),
+}
+
+impl From<io::Error> for Unprinted {
+    fn from(_: io::Error) -> Self {
+        Unprinted::Closed
+    }
+}
+
+impl From<runtime::Error> for Unprinted {
+    fn from(error: runtime::Error) -> Self {
+        Unprinted::Broken(error)
+    }
+}
+
 /// There's an empty line between two results.
-fn print(result: &QueryResult, is_first: bool) -> io::Result<()> {
+fn print(result: &QueryResult, is_first: bool) -> Result<(), Unprinted> {
     let mut out = BufWriter::new(io::stdout().lock());
     if !is_first {
         writeln!(out)?;
     }
     writeln!(out, "{}", result.names.join("\t"))?;
-    for row in result.rows.iter() {
-        for (i, value) in row.enumerate() {
-            let tab = if i == 0 { "" } else { "\t" };
-            match value {
-                Some(value) => write!(out, "{tab}{value}")?,
-                None => write!(out, "{tab}NULL")?,
+    result.rows.in_parts(|rows| {
+        for row in rows.iter() {
+            for (i, value) in row.enumerate() {
+                let tab = if i == 0 { "" } else { "\t" };
+                match value {
+                    Some(value) => write!(out, "{tab}{value}")?,
+                    None => write!(out, "{tab}NULL")?,
+                }
             }
+            writeln!(out)?;
         }
-        writeln!(out)?;
-    }
-    out.flush()
+        Ok::<(), Unprinted>(())
+    })?;
+    Ok(out.flush()?)
 }

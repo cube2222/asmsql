@@ -201,14 +201,14 @@ fn memory_of_temporary_tables() {
     let table = |name: &str| format!("CREATE OR REPLACE TEMP TABLE {name} AS SELECT x, x + 1 AS y FROM generate_series(1, 1500000) AS s (x)");
     let run = |statements: &[String]| results(&engine, &statements.join("; "));
     let last = "SELECT count(*) FROM generate_series(1, 5)".to_string();
-    // Each of them takes 24 MB, and three times as much while it's made.
+    // Each of them takes 24 MB.
     assert_eq!(run(&[table("a"), last.clone()]), (vec!["count(*): 5".to_string()], None));
     // Those that were replaced or dropped don't count anymore.
     let many: Vec<String> = (0..6).map(|_| table("a")).chain([last.clone()]).collect();
     assert_eq!(run(&many).1, None);
     let dropped: Vec<String> = (0..6).flat_map(|_| [table("a"), "DROP TABLE a".to_string()]).chain([last.clone()]).collect();
     assert_eq!(run(&dropped).1, None);
-    let (found, error) = run(&[table("a"), table("b"), table("c"), table("d"), last]);
+    let (found, error) = run(&[table("a"), table("b"), table("c"), table("d"), table("e"), last]);
     assert!(found.is_empty() && error.as_ref().is_some_and(|error| error.contains("memory")), "{error:?}");
 }
 

@@ -52,18 +52,26 @@ pub struct Execution<'a> {
     on_disk: Option<Arc<Store>>,
     /// If the rows of the statement go to a file. Then its result says how many there are.
     copy: Option<&'a Copy<'a>>,
+    /// Whether the rows of the statement become a table, as stored results do. Then they can go to disk.
+    makes_table: bool,
+    /// How much memory was taken before the statement, such as by temporary tables. These stay, so they count as stored results.
+    before: usize,
     /// For the [hashes](Hashing::of_part).
     seed: u32,
 }
 
 impl<'a> Execution<'a> {
     pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, notes: Notes) -> Self {
-        Execution { engine, tables, names: &[], made: MadeTables::default(), memory, notes, stored: HashMap::new(), on_disk: None, copy: None, seed: 0 }
+        Execution { engine, tables, names: &[], made: MadeTables::default(), memory, notes, stored: HashMap::new(), on_disk: None, copy: None, makes_table: false, before: memory.used(), seed: 0 }
     }
 
     pub fn copying(self, copy: Option<&'a Copy<'a>>) -> Self {
         let seed = if copy.is_some() { seed_for_file(self.tables.iter().flat_map(|table| table.versions())) } else { 0 };
         Execution { copy, seed, ..self }
+    }
+
+    pub fn making_table(self, makes_table: bool) -> Self {
+        Execution { makes_table, ..self }
     }
 
     /// Returns the rows of the statement, and the names of their columns.
@@ -137,11 +145,18 @@ impl<'a> Execution<'a> {
         let needs_less = planner.can_need_less_memory(part.number, self.engine.options.spill.to.is_some());
         let is_large = Cell::new(false);
         // Threads make the table right away if nothing else happens with all of its rows before.
-        let making = match &part.then {
+        let of_result = |columns: &[(String, Type)]| columns.iter().flat_map(|(_, ty)| ty.stored_types()).collect::<Vec<Type>>();
+        let columns = match &part.then {
+            _ if part.first_of_each.is_some() || part.is_repeated || part.enough.is_some() => None,
             // What a recursion adds rows to has even chunks, and so it's made once all rows are there.
-            Then::Store { types, columns, unless: None, adds_to: None, grows: false } if part.first_of_each.is_none() && !part.is_repeated && part.enough.is_none() => Some(Making::new(columns.clone(), (types.clone(), part.large.as_ref().map(|large| large.types.clone())), self.memory, self.engine.options.results, self.results_on_disk(&part, &own_cancel))),
+            Then::Store { types, columns, unless: None, adds_to: None, grows: false } => Some((columns.clone(), types.clone(), part.large.as_ref().map(|large| large.types.clone()))),
+            Then::Return(columns) if self.makes_table => {
+                let types = of_result(columns);
+                Some(((0..types.len()).collect(), types, part.large.as_ref().map(|large| of_result(&large.result))))
+            }
             _ => None,
         };
+        let making = columns.map(|(columns, types, large)| Making::new(columns, (types, large), self.memory, self.engine.options.results, self.results_on_disk(&part, &own_cancel)));
         let making_rows = || self.rows_of(&part, &is_large, making.as_ref().map(|making| making as &dyn Target), &own_cancel);
         let rows = match if is_attempt || needs_less { catch(making_rows) } else { making_rows() } {
             Ok(rows) => rows,
@@ -174,6 +189,10 @@ impl<'a> Execution<'a> {
             _ if part.enough.is_some_and(|enough| rows.len() < enough) => Outcome::TooFew,
             Then::Return(columns) => {
                 let (names, types) = columns.into_iter().unzip();
+                let rows = match making {
+                    Some(making) => Rows::of_table(making.table(cancel)?.0),
+                    None => rows,
+                };
                 // For `COPY`, it's only how many rows there were.
                 return Ok(Some((if self.copy.is_some() { rows } else { rows.with_types(types) }, names)));
             }
@@ -203,7 +222,7 @@ impl<'a> Execution<'a> {
         let store = self.on_disk.get_or_insert_with(|| Store::new(to.clone(), *zstd, self.engine.io.handle()));
         let limit = self.memory.limit();
         let stored: usize = self.stored.values().map(|(_, reservation)| reservation.bytes()).sum();
-        let most = (limit / 100 * results.most_stored).saturating_sub(stored);
+        let most = (limit / 100 * results.most_stored).saturating_sub(stored + self.before);
         Some(OnDisk { spill: Spill::of(store, self.memory, cancel), from: *from, most, largest: limit / CHUNKS_SHARE / threads })
     }
 

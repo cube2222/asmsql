@@ -1,11 +1,11 @@
 //! Tables in memory, for testing and for measuring queries without IO and decoding.
 
 use crate::{
-    Bounds, Column, Facts, Result, Rows, Schema, Type,
+    Bounds, Column, Error, Facts, Result, Rows, Schema, Type,
     batch::{Columns, Results, TextKernels},
     chosen::ChosenRows,
     limit::QueryMemory,
-    schedule::Stop,
+    schedule::{Cancel, Stop},
     sink::{BATCH, Sink},
     spill::{Block, Rows as BlockRows, Spill, Store, TextsAt},
 };
@@ -428,8 +428,13 @@ impl MemoryTable {
 
     /// The result of a statement, as a table for others.
     pub(crate) fn of_statement(rows: Rows, names: Vec<String>, threads: usize) -> Self {
-        let types: Vec<Type> = rows.types().iter().flat_map(|ty| ty.stored_types()).collect();
         let composite = rows.types().iter().enumerate().filter(|(_, ty)| ty.is_composite()).map(|(number, ty)| (number, *ty)).collect();
+        // Threads have usually made it already.
+        let rows = match rows.into_table() {
+            Ok(table) => return MemoryTable { names, composite, numbers_rows: true, ..table },
+            Err(rows) => rows,
+        };
+        let types: Vec<Type> = rows.types().iter().flat_map(|ty| ty.stored_types()).collect();
         let outputs: Vec<usize> = (0..types.len()).collect();
         let is_empty = rows.columns().is_empty();
         let table = if is_empty { MemoryTable::without_rows(&outputs, &types) } else { MemoryTable::of_result(rows, &outputs, &types, threads) };
@@ -731,6 +736,54 @@ impl MemoryTable {
         Some(FromDisk { table: self, spill, columns, chunks: left.into_iter().map(|left| Mutex::new((left, None))).collect() })
     }
 
+    /// Passes on all rows in their order, some of them at a time. Their texts are only there meanwhile.
+    pub(crate) fn in_parts<E: From<Error>>(&self, mut pass_on: impl FnMut(Rows) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let (memory, cancel) = (QueryMemory::new(usize::MAX), Cancel::new());
+        let morsels: Vec<(usize, Range<usize>)> = self.all_stretches().map(|stretch| stretch.first..stretch.first + stretch.rows).enumerate().collect();
+        let from_disk = self.from_disk(0..self.columns.len(), &morsels, &memory, &Stop::new(&cancel));
+        let (mut places, mut width) = (vec![], 0);
+        for ty in &self.types {
+            let value = if ty.is_text() { 2 } else { 1 };
+            places.push(OutputColumn { ty: *ty, value: width, present: Some(width + value) });
+            width += value + 1;
+        }
+        for (_, morsel) in morsels {
+            let Stretch { chunk, start, .. } = self.stretch_of(morsel.start);
+            let loaded = from_disk.as_ref().map(|from_disk| from_disk.chunk(chunk)).transpose()?.flatten();
+            let mut numbers = vec![0; morsel.len() * width];
+            for (number, (column, place)) in self.columns.iter().zip(&places).enumerate() {
+                let StoredValues { values: ColumnBatch { values, valid }, .. } = self.stored(number, column, chunk, &loaded).after(start);
+                for (row, numbers) in numbers.chunks_exact_mut(width).enumerate() {
+                    unsafe {
+                        let is_there = valid.is_null() || *valid.add(row / 8) >> (row % 8) & 1 == 1;
+                        numbers[place.value + if place.ty.is_text() { 2 } else { 1 }] = is_there as i64;
+                        match place.ty.stored() {
+                            // What's there for null can be anything.
+                            _ if !is_there => {}
+                            ColumnType::Int32 => numbers[place.value] = *values.cast::<i32>().add(row) as i64,
+                            ColumnType::Int64 => numbers[place.value] = *values.cast::<i64>().add(row),
+                            ColumnType::Text => numbers[place.value..][..2].copy_from_slice(&*values.cast::<[i64; 2]>().add(row)),
+                        }
+                    }
+                }
+            }
+            pass_on(Rows::new(places.clone(), width, vec![numbers], vec![]))?;
+            drop(loaded);
+            from_disk.iter().for_each(|from_disk| from_disk.done(chunk));
+        }
+        Ok(())
+    }
+
+    /// The values of a column in a chunk, which may just have been loaded.
+    fn stored(&self, number: usize, column: &Option<MemoryColumn>, chunk: usize, loaded: &Option<Arc<Loaded>>) -> StoredValues {
+        let Some(column) = column else { return StoredValues::NONE };
+        let mut stored = column.stored(chunk);
+        if let Some((_, rows)) = loaded.iter().flat_map(|loaded| loaded.iter()).find(|(other, _)| *other == number) {
+            stored.values.values = rows.memory.as_ptr().cast();
+        }
+        stored
+    }
+
     /// Passes on the rows of a morsel, or of a part of one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run(&self, (number, morsel): (usize, Range<usize>), chosen: Option<&ChosenRows>, from_disk: Option<&FromDisk>, columns: &TextKernels, sink: &mut impl Sink, stop: &Stop) -> Result<()> {
@@ -743,15 +796,7 @@ impl MemoryTable {
         // Whoever stops early doesn't need the rest of the chunks.
         let is_needed = !stop.is_stopped() && stop.needs(number) && chosen.is_none_or(|chosen| chosen.has_any(number..number + 1));
         let loaded = from_disk.filter(|_| is_needed).map(|from_disk| from_disk.chunk(chunk)).transpose()?.flatten();
-        let of_column = |(number, column): (usize, &Option<MemoryColumn>)| {
-            let Some(column) = column else { return StoredValues::NONE };
-            let mut stored = column.stored(chunk);
-            if let Some((_, rows)) = loaded.iter().flat_map(|loaded| loaded.iter()).find(|(other, _)| *other == number) {
-                stored.values.values = rows.memory.as_ptr().cast();
-            }
-            stored.after(start)
-        };
-        let mut stored: Vec<StoredValues> = self.columns.iter().enumerate().map(of_column).collect();
+        let mut stored: Vec<StoredValues> = self.columns.iter().enumerate().map(|(number, column)| self.stored(number, column, chunk, &loaded).after(start)).collect();
         let mut numbers: Vec<i64> = vec![];
         if read().any(|column| is_number(column) || Some(column.number) == self.numbers) {
             numbers.reserve(rows + ROWS_PER_STEP);

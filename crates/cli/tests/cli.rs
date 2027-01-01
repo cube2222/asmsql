@@ -53,6 +53,20 @@ fn sorted_rows() {
     assert_eq!(run("SELECT UserID FROM {} ORDER BY UserID LIMIT 3").lines().count(), 4);
 }
 
+/// A result that doesn't fit into memory looks the same as any other.
+#[test]
+fn results_on_disk() {
+    let sql = format!("SELECT WatchID, UserID, URLHash, RefererHash, SearchPhrase FROM '{}' ORDER BY ALL LIMIT 900000", data("hits/hits_0.parquet"));
+    let run = |args: &[&str]| asmsql(&[args, &[&sql]].concat());
+    let expected = run(&[]);
+    assert!(expected.status.success() && expected.stdout.iter().filter(|byte| **byte == b'\n').count() == 900_001);
+    let too_large = String::from_utf8(run(&["--query-memory", "40"]).stderr).unwrap();
+    assert!(too_large.starts_with("error: the query needs more than"), "{too_large}");
+    let folder = std::env::temp_dir();
+    let output = run(&["--query-memory", "40", "--spill", folder.to_str().unwrap()]);
+    assert!(output.status.success() && output.stdout == expected.stdout, "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 #[test]
 fn errors() {
     let hits = data("hits/hits_0.parquet");

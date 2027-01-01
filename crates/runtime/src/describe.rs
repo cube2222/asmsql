@@ -50,7 +50,7 @@ impl Engine {
     pub(crate) fn explain(&self, statement: Statement, to: Option<&CopyTo>, runs: bool, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let lines = if runs {
             let start = Instant::now();
-            let result = self.run_statement(statement, to, Notes::WithPlans, opened, cancel)?;
+            let result = self.run_statement(statement, to, to.is_none() && self.can_spill(), Notes::WithPlans, opened, cancel)?;
             let Compiled { kernels, time } = result.compiled;
             let rows = if to.is_some() { result.rows.number() as usize } else { result.rows.len() };
             let total = format!("{} in total, and {} row{}. {} kernels were generated in {}, added up over all threads.", in_ms(start.elapsed()), grouped(rows), if rows == 1 { "" } else { "s" }, grouped(kernels), in_ms(time));

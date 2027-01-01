@@ -414,6 +414,72 @@ fn stored_results_that_do_not_fit() {
     }
 }
 
+/// Results that somebody prints. They don't have to be there all at once.
+#[test]
+fn printed_results_that_do_not_fit() {
+    let table = table();
+    let key = |v: usize| v * 7919 % KEYS;
+    let text = |v: usize| format!("the text of key number {}", key(v));
+    let of_row = |v: usize| vec![v.to_string(), key(v).to_string(), text(v), format!("[{v}, NULL]"), if v % 3 == 0 { "NULL".into() } else { "this text is a part of the query".into() }];
+    let columns = "v, k, t, [v, NULL] AS l, CASE WHEN v % 3 > 0 THEN 'this text is a part of the query' END AS c";
+    for (sql, count, place) in [
+        (format!("SELECT {columns} FROM t"), ROWS, &(|row| row) as &dyn Fn(usize) -> usize),
+        (format!("SELECT {columns} FROM t ORDER BY v DESC"), ROWS, &|row| ROWS - 1 - row),
+        (format!("SELECT {columns} FROM t WHERE v % 5 = 2 ORDER BY v DESC OFFSET 1000"), ROWS / 5 - 1000, &|row| ROWS - 3 - 5 * (row + 1000)),
+    ] {
+        assert!(matches!(engine_with(40, SpillOptions::default(), &table).query(&sql), Err(Error::QueryMemory(_))), "{sql}");
+        let fake = Arc::new(Fake::default());
+        let result = query_in_time(&engine_with(40, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), &sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert!(note_of(&result).contains("chunks of this result went to disk"), "{sql}: {}", note_of(&result));
+        assert_eq!(result.rows.len(), count);
+        let check = |rows: &runtime::Rows, first: usize| rows.iter().enumerate().map(|(row, values)| {
+            let values: Vec<String> = values.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect();
+            assert_eq!(values, of_row(place(first + row)), "row {} of {sql}", first + row);
+        }).count();
+        let (mut done, mut most) = (0, 0);
+        result.rows.in_parts(|rows| {
+            let of_part = check(rows, done);
+            (done, most) = (done + of_part, most.max(of_part));
+            Ok::<_, Error>(())
+        }).unwrap();
+        assert!(done == count && most < count / 5, "{done} rows of {count}, and up to {most} at once: {sql}");
+        // Whoever has enough memory can still ask for all of them, and as often as they want.
+        assert_eq!([check(&result.rows, 0), result.rows.iter().count()], [count; 2]);
+        drop(result);
+        fake.is_closed_soon(&sql);
+    }
+}
+
+/// Tables that stay for all later statements of a call. These still have to get some memory.
+#[test]
+fn temporary_tables_that_do_not_fit() {
+    let (table, all, keys) = (table(), ROWS as i64, KEYS as i64);
+    let sum = all * (all - 1) / 2;
+    for (sql, expected) in [
+        (
+            "CREATE TEMP TABLE w AS SELECT v, k, t, [v, k] AS l FROM t; SELECT count(*), sum(v), sum((t = 'the text of key number ' || k)::INTEGER), sum(l[1]), sum((l[2] = k)::INTEGER) FROM w",
+            vec![all, sum, all, sum, all],
+        ),
+        (
+            "CREATE TEMP TABLE w AS SELECT v, k, t FROM t; CREATE TEMP TABLE u AS SELECT k, count(*) AS n, max(t) AS t, CASE WHEN count(*) = 3 THEN 'this text is a part of the query' END AS c FROM w GROUP BY k;
+             SELECT count(*), sum(n), sum((w.t = u.t)::INTEGER), sum((c = 'this text is a part of the query')::INTEGER) FROM w JOIN u ON u.k = w.k",
+            vec![all, 3 * all, all, all],
+        ),
+        (
+            "CREATE TEMP TABLE w AS SELECT v, t FROM t ORDER BY v DESC; CREATE TEMP TABLE u AS SELECT * FROM w; DROP TABLE w; SELECT count(DISTINCT t), count(*), (SELECT v FROM u LIMIT 1) FROM u",
+            vec![keys, all, all - 1],
+        ),
+    ] {
+        assert!(matches!(engine_with(60, SpillOptions::default(), &table).query(sql), Err(Error::QueryMemory(_))), "{sql}");
+        let fake = Arc::new(Fake::default());
+        let result = query_in_time(&engine_with(60, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(numbers(&result), expected, "{sql}");
+        assert!(fake.written.load(Relaxed) > 0);
+        drop(result);
+        fake.is_closed_soon(sql);
+    }
+}
+
 /// Only once all tables of a join are stored, it's known that sums need 128 bits. That's right before threads make the columns of the result.
 #[test]
 fn stored_results_with_large_sums() {

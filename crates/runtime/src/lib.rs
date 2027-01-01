@@ -604,8 +604,8 @@ impl Engine {
         while let Some(Entry { command, views, is_first }) = entries.pop_front() {
             opened.later = entries.iter().filter_map(|entry| entry.command.statement()).flat_map(|statement| statement.tables()).cloned().collect();
             let result = with_levels(command.statement().map_or(0, Statement::levels), || match command {
-                Command::Query(statement) => self.run_statement(statement, None, self.usual_notes(), opened, cancel).map(Some),
-                Command::Copy { statement, to } => self.run_statement(statement, Some(&to), self.usual_notes(), opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
+                Command::Query(statement) => self.run_statement(statement, None, self.can_spill(), self.usual_notes(), opened, cancel).map(Some),
+                Command::Copy { statement, to } => self.run_statement(statement, Some(&to), false, self.usual_notes(), opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
                 Command::View { place, statement } => self.check_view(place, &statement, &entries, opened, cancel).map(|()| None),
                 Command::Table { name, columns, statement } => self.store_table(name, &columns, statement, opened, cancel).map(|()| None),
                 Command::DropTable(name) => {
@@ -626,8 +626,12 @@ impl Engine {
         if self.options.record { Notes::Short } else { Notes::None }
     }
 
-    /// With `to`, the rows go to a file, and the result says how many there are.
-    fn run_statement(&self, statement: Statement, to: Option<&CopyTo>, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+    fn can_spill(&self) -> bool {
+        self.options.spill.to.is_some()
+    }
+
+    /// With `to`, the rows go to a file, and the result says how many there are. `makes_table` says whether they become a table instead.
+    fn run_statement(&self, statement: Statement, to: Option<&CopyTo>, makes_table: bool, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
         let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
@@ -638,7 +642,7 @@ impl Engine {
         let (mut tables, mut started) = (vec![], None);
         if let Some(growing) = growing {
             tables.push(Arc::new(Table::Growing(growing)));
-            match catch(|| Execution::new(self, &tables, &memory, notes).run(&statement, cancel)) {
+            match catch(|| Execution::new(self, &tables, &memory, notes).making_table(makes_table).run(&statement, cancel)) {
                 // If all files say what the columns are, nothing is wrong yet if a value doesn't fit, or if there's no such calculation for these types.
                 Err(error) if matches!(error, Error::NeedsAllFiles) || matches!((&error, &*tables[0]), (Error::Detailed(_) | Error::Compiler(_), Table::Growing(growing)) if growing.are_by_name()) => {
                     let Table::Growing(growing) = &*tables[0] else { unreachable!("it's this one") };
@@ -651,7 +655,7 @@ impl Engine {
         }
         let _held = memory.reserve(tables.iter().map(|table| table.held()).sum::<usize>() + opened.stored_bytes())?;
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
-        let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).run(&statement, cancel)));
+        let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).making_table(makes_table).run(&statement, cancel)));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| match error {
             Error::Detailed(error) => self.io.block_on(error.with_details()).into(),
@@ -675,15 +679,13 @@ impl Engine {
 
     /// Runs a query, and stores its rows as a table for the statements after it.
     fn store_table(&self, name: String, columns: &[String], statement: Statement, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
-        let QueryResult { names, rows, .. } = self.run_statement(statement, None, Notes::None, opened, cancel)?;
+        let QueryResult { names, rows, .. } = self.run_statement(statement, None, true, Notes::None, opened, cancel)?;
         if columns.len() > names.len() {
             return Err(compiler::Error::TooManyNames(columns.len(), names.len()).into());
         }
         let names: Vec<String> = columns.iter().chain(&names[columns.len()..]).cloned().collect();
         let memory = QueryMemory::new(self.options.query_memory);
-        // While they become a table, they are there twice.
-        let all: Vec<Type> = rows.types().iter().flat_map(|ty| ty.stored_types()).collect();
-        let _held = memory.reserve(opened.stored_bytes() + rows.bytes() + rows.len() * MemoryTable::width_of(&(0..all.len()).collect::<Vec<_>>(), &all))?;
+        let _held = memory.reserve(opened.stored_bytes() + rows.bytes().iter().sum::<usize>())?;
         let table = MemoryTable::of_statement(rows, compiler::different_names(&names), self.options.threads);
         let bytes = table.bytes();
         opened.temporary.insert(name, (Arc::new(table.into()), bytes));

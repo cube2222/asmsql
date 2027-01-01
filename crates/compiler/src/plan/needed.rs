@@ -16,14 +16,14 @@ use std::cell::Cell;
 type Needed<'a> = &'a dyn Fn(Expr) -> Expr;
 
 /// The most parts that an expression can have. With that many, planning takes about a second.
-const MOST_PARTS: usize = 100_000;
+pub(crate) const MOST_PARTS: usize = 100_000;
 
-fn if_true(condition: &Expr, value: Expr) -> Expr {
+pub(crate) fn if_true(condition: &Expr, value: Expr) -> Expr {
     let null = Expr::null(value.ty);
     Expr::case(condition.clone(), value, null)
 }
 
-fn if_not_true(condition: &Expr, value: Expr) -> Expr {
+pub(crate) fn if_not_true(condition: &Expr, value: Expr) -> Expr {
     let null = Expr::null(value.ty);
     Expr::case(condition.clone(), null, value)
 }
@@ -182,7 +182,7 @@ impl Expr {
     }
 
     /// How many parts it has at any depth, but not more than `most`.
-    fn count_parts(&self, most: usize) -> usize {
+    pub(crate) fn count_parts(&self, most: usize) -> usize {
         fn left_after(expr: &Expr, left: usize) -> Option<usize> {
             expr.parts().into_iter().try_fold(left.checked_sub(1)?, |left, part| left_after(part, left))
         }

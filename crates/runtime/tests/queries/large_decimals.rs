@@ -594,3 +594,56 @@ fn errors() {
         ("SELECT sum(x) * sum(x) * 0 FROM t", "more than 38 digits"),
     ]);
 }
+
+/// With 128 bits, a calculation is made for all rows before anything else runs. So what it's made from must not fail for rows that don't need it.
+#[test]
+fn only_fails_for_rows_that_need_it() {
+    let mut engine = engine();
+    let numbers = |name: &str, ty: Type, value: &dyn Fn(i64) -> Option<i64>| (name.to_string(), MemoryColumn::nullable(ty, &(1..=3000).map(value).collect::<Vec<_>>()));
+    let decimal = Type::Decimal { digits: 18, scale: 4 };
+    let d = |i: i64| Some(if i > 2000 { 427_803_537_133_613_426 } else { i * 1000 });
+    let texts = |has_bad: bool| MemoryColumn::text(&(1..=3000).map(|i| if i <= 2000 { Some(format!("{i}.5")) } else { has_bad.then(|| "no".into()) }).collect::<Vec<Option<String>>>());
+    engine.add("t", MemoryTable::new(vec![
+        numbers("i", Type::Int64, &|i| Some(i)),
+        numbers("few", Type::Int64, &|i| (i <= 2000).then_some(1)),
+        numbers("e", decimal, &|_| Some(640_152_898_314_057_508)),
+        numbers("d", decimal, &d),
+        ("s".into(), texts(true)),
+        // The same without anything that fails.
+        numbers("good_d", decimal, &|i| d(i).filter(|_| i <= 2000)),
+        ("good_s".into(), texts(false)),
+    ]));
+    for value in [
+        "CAST($d AS DECIMAL(18, 6)) + e",
+        "CAST($d AS DECIMAL(18, 6)) + 1",
+        "CAST($s AS DECIMAL(18, 4)) + e",
+        "CAST($s AS DECIMAL(18, 4)) * CAST($d AS DECIMAL(18, 6))",
+        "abs(CAST($d AS DECIMAL(18, 6)) - e)",
+        // With 128 bits, the result itself can be too large as well.
+        "$d * $d * $d * $d",
+        "CASE WHEN i % 3 = 0 THEN $d * $d * $d * $d ELSE CAST($d AS DECIMAL(18, 6)) + e END * 2",
+        "greatest(CAST($d AS DECIMAL(18, 6)), e) + 1",
+        "round(CAST($d AS DECIMAL(18, 6)) + e, 2)",
+    ] {
+        let with = |sql: &str, [d, s]: [&str; 2]| sql.replace("VALUE", value).replace("$d", d).replace("$s", s);
+        for from in [
+            "SELECT max(VALUE) FROM t WHERE i <= 2000",
+            "SELECT count(*), min(i) FROM t WHERE i > 2000 OR VALUE > 100",
+            "SELECT count(*), min(i) FROM t WHERE VALUE > 100 AND i <= 2000",
+            "SELECT count(*), min(i) FROM t WHERE NOT (i <= 2000 AND VALUE <= 100)",
+            // Null is as good as false here, so nobody needs the other side either.
+            "SELECT count(*), min(i) FROM t WHERE few = 1 AND VALUE > 100 OR i = 2500",
+            "SELECT count(*), min(i) FROM t WHERE NOT (few <> 1 OR VALUE <= 100)",
+            "SELECT count(*), min(i) FROM t WHERE CASE WHEN i > 2000 THEN i % 2 = 0 ELSE VALUE > 100 END",
+            "SELECT sum(CASE WHEN i <= 2000 THEN VALUE ELSE 0 END), count(CASE WHEN i > 2000 THEN NULL ELSE VALUE END) FROM t",
+            "SELECT sum(VALUE) FILTER (WHERE i <= 2000), max(VALUE) FILTER (WHERE i <= 2000) FROM t",
+            "SELECT i % 7 AS k, sum(CASE WHEN i <= 2000 THEN VALUE END) FROM t GROUP BY k ORDER BY k",
+            "SELECT CASE WHEN i > 2000 THEN 'large' WHEN VALUE > 100 THEN 'some' ELSE (VALUE)::VARCHAR END AS r FROM t ORDER BY i",
+            "SELECT count(*), sum(other) FROM t JOIN (SELECT i AS other FROM t) AS u ON t.i = u.other AND (t.i > 2000 OR VALUE > 100)",
+            "SELECT count(*), count(other) FROM t LEFT JOIN (SELECT i AS other FROM t) AS u ON t.i = u.other AND CASE WHEN other > 2000 THEN false ELSE VALUE > 100 END",
+        ] {
+            let result = |columns: [&str; 2]| engine.query(&with(from, columns)).map(|result| cells(&result)).unwrap_or_else(|error| panic!("{}: {error}", with(from, columns)));
+            assert_eq!(result(["d", "s"]), result(["good_d", "good_s"]), "{}", with(from, ["d", "s"]));
+        }
+    }
+}

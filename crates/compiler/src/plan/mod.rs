@@ -25,6 +25,7 @@ pub use change::{Copied, Kept, Numbering};
 pub use expr::{Each, Expr, ExprKind, PLACES_IN_MORSEL, Reduce, either_bounds, extreme_bounds, infinities};
 pub use facts::{become_exact, rows_of_all};
 pub use joins::{BestMatch, JoinInput, JoinKind, JoinTree, conditions_of};
+pub(crate) use needed::{MOST_PARTS, if_not_true, if_true};
 pub use numbers::{Arithmetic, NO_RESULT, TOO_LARGE};
 pub use ranks::{Fraction, Rank};
 pub use sql::all_to_sql;

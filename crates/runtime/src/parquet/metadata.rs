@@ -8,7 +8,8 @@ use crate::{
     limit::{Counted, ReadMemory},
     zstd::Around,
 };
-use compiler::{Conversion, IntervalKind, SmallInt, TimeUnit, float_order, intervals::IN_FILE, large::{LARGEST, to_bytes}, uuid};
+use compiler::{IntervalKind, SmallInt, float_order, large::LARGEST};
+use ::kernels::generate::{decode::{Conversion, TimeUnit}, intervals::IN_FILE, large::to_bytes, uuid};
 use std::{
     ops::Range,
     sync::{Arc, Mutex},

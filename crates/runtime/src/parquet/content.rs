@@ -5,8 +5,9 @@ use super::{
     thrift::Reader,
 };
 use crate::{broken::require, decompress, limit::{Buffer, Counted, ReadMemory}, snappy, zstd};
-use compiler::{DECODE_SLACK, LARGEST_GROUP, ROWS_PER_STEP};
+use compiler::ROWS_PER_STEP;
 pub use ::kernels::{FIRST_STEP, PADDING, Piece};
+use ::kernels::generate::decode::{DECODE_SLACK, LARGEST_GROUP};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 const _: () = assert!(LARGEST_GROUP + DECODE_SLACK <= PADDING && ROWS_PER_STEP * 8 <= PADDING);

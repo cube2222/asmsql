@@ -2,11 +2,12 @@
 
 use super::{
     ConstantText, Substring, TextVars, WorkSize, characters, length,
-    new::{NEW_TEXT_SLACK, NewString},
+    NEW_TEXT_SLACK, NewString,
     substring::walk,
 };
-use crate::{decode_text::copy, generate::{TextWriter, constants}};
+use crate::generate::{TextWriter, constants};
 use backend::{B16, Builder, Cond, P, Q, Val, Var, X};
+use kernels::generate::copy::copy;
 use std::{array::from_fn, fmt, ops::Range};
 
 /// Makes a string as long as it says, in characters: repeats another one before or after it, or cuts off its end.

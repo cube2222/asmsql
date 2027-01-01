@@ -14,7 +14,7 @@
 //! all others       ' '' '' '         ','
 //! ```
 
-use super::{ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, length, new::NewString};
+use super::{ConstantText, NEW_TEXT_SLACK, TextVars, WorkSize, NewString, length};
 use backend::{B16, Builder, Cond, P, Val, Var, X};
 use std::{fmt, ops::Range};
 

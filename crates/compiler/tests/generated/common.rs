@@ -4,19 +4,8 @@
 
 use backend::{Function, Kernel, Pool};
 use compiler::{Bytes, RowFunction, TEXT_SLACK, TextFn, TextFunction, TextWork, WorkSize, run_rows, run_text};
+pub use random::Random;
 use std::{ops::Range, ptr::null_mut};
-
-pub struct Random(pub u64);
-
-impl Random {
-    pub fn next(&mut self) -> u64 {
-        random::next(&mut self.0)
-    }
-
-    pub fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
 
 pub fn range(bytes: &[u8]) -> Range<usize> {
     bytes.as_ptr() as usize..bytes.as_ptr() as usize + bytes.len()

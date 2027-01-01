@@ -6,10 +6,63 @@
 //!
 //! An empty list and one that's null have a place among the values as well, with a [level](crate::levels) that says so.
 
-use super::{END_WIDTH, START, TextVars, entry_width, look::{add_entries, first_byte}, make::{finish, header}};
-use crate::{Bytes, ColumnType, Type, text::{NEW_TEXT_SLACK, new::NewString}};
+//! How lists are stored is in `compiler/src/text/list.rs`.
+
+use super::texts::{NEW_TEXT_SLACK, NewString, TextVars, numbers_at};
 use backend::{BitRange, Builder, Cond, D2, Function, Mask, P, Q, S4, Val, Var, X};
+use extension::{Bytes, ColumnType, SHORT_TEXT, Type};
 use std::{array::from_fn, mem::offset_of};
+
+/// If it's set, there are nulls.
+pub const HAS_NULLS: u32 = 1 << 31;
+
+/// Before the entries.
+pub const START: usize = 4;
+
+/// Of the entry of a text or a list.
+pub const END_WIDTH: usize = 4;
+
+/// The type of the values if it's a list.
+pub fn values_of(ty: Type) -> Option<Type> {
+    if let Type::List(of) = ty { Some(*of) } else { None }
+}
+
+/// How many values a list has, or 0 for an empty text.
+pub fn count_of(list: &Bytes) -> u32 {
+    (list.first >> 32) as u32 & !HAS_NULLS
+}
+
+pub fn entry_width(of: Type) -> usize {
+    if of.is_text() { END_WIDTH } else { of.stored().width() }
+}
+
+/// The two numbers of a list that was written to `strings`, given how many bytes it has. If they are all that's needed of it, the next one takes its place.
+pub fn finish(f: &mut Builder, header: Val<X>, len: Val<X>, strings: Var<P>) -> [Val<X>; 2] {
+    let (first, rest) = (f.add_x_lsl(len, header, 32), f.ldur_x(strings, START));
+    let numbers = numbers_at(f, len, first, rest, strings.fixed());
+    let (after, longest) = (f.add_p(strings, len), f.constant::<X>(SHORT_TEXT as u64));
+    let next = f.select_p(len, Cond::Above, longest, after, strings.fixed());
+    f.set(strings, next);
+    numbers
+}
+
+pub fn header(f: &mut Builder, count: Val<X>, has_nulls: Val<X>) -> Val<X> {
+    f.add_x_lsl(count, has_nulls, HAS_NULLS.trailing_zeros() as usize)
+}
+
+/// Where the bytes of the first value start, given how many values there are, and whether any of them is null.
+pub fn first_byte(f: &mut Builder, count: Val<X>, has_nulls: Val<X>) -> Val<X> {
+    let after = f.add_x_imm(count, 7);
+    let bytes = f.lsr_x(after, 3);
+    let bytes = f.mul_x(bytes, has_nulls);
+    let start = f.add_x_imm(bytes, START);
+    f.add_x_lsl(start, count, END_WIDTH.ilog2() as usize)
+}
+
+/// Moves an address on by some entries.
+pub fn add_entries(f: &mut Builder, start: Val<P>, count: Val<X>, width: usize) -> Val<P> {
+    f.add_p_scaled(start, count, width.ilog2() as usize)
+}
 
 const WORD: usize = 8;
 

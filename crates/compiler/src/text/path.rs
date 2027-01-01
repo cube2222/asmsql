@@ -1,7 +1,7 @@
 //! Values in the names of folders, such as `city=S%C3%A3o%20Paulo`: everything but letters, digits and `-._~` is written as a percent sign and two hexadecimal digits, as in
 //! [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986#section-2.1).
 
-use super::{TextVars, length, new::NewString};
+use super::{TextVars, NewString, length};
 use backend::{BitRange, Builder, P, Val, Var, X};
 use std::ops::Range;
 

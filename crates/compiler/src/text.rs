@@ -17,7 +17,6 @@ mod like;
 mod md5;
 pub mod list;
 pub mod moments;
-mod new;
 mod number_format;
 mod numbers;
 mod order;
@@ -36,7 +35,6 @@ mod sha512;
 mod substring;
 mod translate;
 mod trim;
-pub mod uuid;
 
 use crate::{Bounds, Bytes, ColumnType, IntervalKind, SHORT_TEXT, TEXT_SLACK, TextRange, Type, hash, large, lines::Converter, memory_of};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
@@ -64,7 +62,8 @@ use find::{Needle, PartNumber};
 use like::is_continuation;
 pub use digest::DigestKind;
 pub use encode::Encoding;
-use new::NEW_TEXT_SLACK;
+pub use kernels::generate::uuid;
+pub use kernels::generate::texts::{NEW_TEXT_SLACK, NewString, TextVars, address, constants, length, numbers_at, text_at};
 use std::{array::from_fn, fmt, mem::offset_of, ops::Range, sync::Arc};
 
 /// A string in a query. Generated code has the address of its bytes, which never move, and can also read what's after them.
@@ -76,6 +75,21 @@ pub struct ConstantText {
 impl ConstantText {
     pub fn new(text: &[u8]) -> ConstantText {
         ConstantText { padded: [text, &[0; TEXT_SLACK]].concat().into() }
+    }
+
+    /// Writes it at the end of a new text. There's a copy of up to 64 bytes in the code.
+    pub fn append_to(&self, f: &mut Builder, new: NewString) {
+        let bytes = self.bytes();
+        if bytes.len() > 4 * 16 {
+            let (from, len) = (f.constant::<P>(bytes.as_ptr() as u64), f.constant::<X>(bytes.len() as u64));
+            return new.append(f, from, len);
+        }
+        for (number, chunk) in bytes.chunks(16).enumerate() {
+            let chunk = f.constant::<B16>(from_fn(|i| chunk.get(i).copied().unwrap_or(0)));
+            f.str_q(chunk, new.end, number * 16);
+        }
+        let len = f.constant::<X>(bytes.len() as u64);
+        new.skip(f, len);
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -632,74 +646,6 @@ impl TextFunction {
         };
         parts.into_iter().map(|part| part.as_ptr() as usize..part.as_ptr() as usize + part.len()).chain(of_kernel).chain([constants()]).collect()
     }
-}
-
-/// A string in generated code, as the two numbers of a [`Bytes`].
-#[derive(Clone, Copy)]
-pub struct TextVars {
-    pub first: Var<X>,
-    pub rest: Var<X>,
-    /// Where both are in memory. It must be possible to read [`TEXT_SLACK`] bytes after them.
-    pub place: Var<P>,
-}
-
-impl TextVars {
-    /// Where its bytes are, also if they are part of the two numbers.
-    fn start(self, f: &mut Builder) -> Val<P> {
-        let len = length(f, self.first);
-        let (inside, outside) = (f.add_p_imm(self.place, 4), address(f, self.rest));
-        let most = f.constant::<X>(SHORT_TEXT as u64);
-        f.select_p(len, Cond::BelowEq, most, inside, outside)
-    }
-}
-
-/// In bytes, from the first number of a text.
-pub fn length(f: &mut Builder, first: Var<X>) -> Val<X> {
-    f.and_x_imm(first, Mask(BitRange { start: 0, len: 32 }))
-}
-
-/// The address of a string that has one, from its second number.
-pub fn address(f: &mut Builder, rest: Var<X>) -> Val<P> {
-    let zero = f.constant::<P>(0);
-    f.add_p(zero, rest)
-}
-
-/// The bits of a short string with each length. The others have to be 0.
-static BITS: [[u64; 2]; SHORT_TEXT + 1] = {
-    let mut bits = [[u64::MAX; 2]; SHORT_TEXT + 1];
-    let mut len = 0;
-    while len < SHORT_TEXT {
-        let all = (1u128 << (32 + 8 * len)) - 1;
-        bits[len] = [all as u64, (all >> 64) as u64];
-        len += 1;
-    }
-    bits
-};
-
-/// The memory that [`text_at`] reads apart from the string.
-pub fn constants() -> Range<usize> {
-    let range = BITS.as_ptr_range();
-    range.start as usize..range.end as usize
-}
-
-/// The two numbers of the string with this length at an address. This reads at least the first 12 bytes there.
-pub fn text_at(f: &mut Builder, len: Val<X>, address: Val<P>) -> [Val<X>; 2] {
-    let (start, rest) = (f.ldr_x(address, 0), f.ldur_x(address, 4));
-    let first = f.add_x_lsl(len, start, 32);
-    numbers_at(f, len, first, rest, address)
-}
-
-/// The same, given the length together with the first 4 bytes, and the 8 bytes after them. There's no branch for short
-/// strings, because they are often mixed with others.
-pub fn numbers_at(f: &mut Builder, len: Val<X>, first: Val<X>, rest: Val<X>, address: Val<P>) -> [Val<X>; 2] {
-    let (bits, longest) = (f.constant::<P>(BITS.as_ptr() as u64), f.constant::<X>(SHORT_TEXT as u64));
-    let row = f.select_x(len, Cond::Above, longest, longest, len);
-    let bits = f.add_p_scaled(bits, row, 4);
-    let (first_bits, rest_bits) = f.ldp_x(bits, 0);
-    let (first, rest) = (f.and_x(first, first_bits), f.and_x(rest, rest_bits));
-    let zero = f.constant::<P>(0);
-    let address = f.distance(address, zero);
-    [first, f.select_x(len, Cond::Above, longest, address, rest)]
 }
 
 /// Emits the comparison of two strings, each given by its two numbers. The result is -1 if the left one comes first, 0 if

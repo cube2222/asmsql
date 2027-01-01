@@ -11,7 +11,8 @@ use crate::{
     random_columns::ListColumn,
 };
 use compiler::DAY;
-use runtime::{Type, add_to_bloom_filter, bloom_filter_hash, place_in_bloom_filter};
+use kernels::bloom;
+use runtime::Type;
 use std::{collections::HashMap, fmt, fmt::Write, ops::Range, slice};
 
 pub struct RandomFile {
@@ -987,9 +988,9 @@ impl Writer<'_> {
         let most = values.len() / 16 + 2;
         let mut blocks = vec![[0; 8]; if self.chance(2) { 1 + self.random.below(most) } else { most.next_power_of_two() }];
         for value in values.iter().flatten() {
-            let hash = bloom_filter_hash(&physical.encode(*value));
-            let place = place_in_bloom_filter(hash, blocks.len());
-            add_to_bloom_filter(&mut blocks[place], hash);
+            let hash = bloom::hash(&physical.encode(*value));
+            let place = bloom::place(hash, blocks.len());
+            bloom::add(&mut blocks[place], hash);
         }
         note!(self, "      Bloom filter with {} blocks", blocks.len());
         let mut kind = || {

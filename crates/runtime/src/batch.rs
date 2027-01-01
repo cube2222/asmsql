@@ -2,27 +2,27 @@
 //! filtering, only for these. In queries with joins, looking up rows in a stored table is a filter as well.
 
 use crate::{
-    Error, Result,
+    Error,
+    Result,
     choice::Choice,
     each_value::{EachValueBuffers, EachValueKernels},
     reduce::{ReduceBuffers, ReduceKernels},
     joins::{Deferred, Deferring, DefersAgain, Lookup, LookupBuffers, Room},
-    kernels::{compile, decode},
+    kernels::compile,
     broken::fail,
     limit::QueryMemory,
-    pick::pick_bits,
     order::{Order, Shared},
     patterns::{PatternBuffers, Patterns},
     sink::{BATCH, BatchKernel, NO_STATE},
 };
 use backend::Kernel;
 use compiler::{
-    Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Decoder, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn, ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction,
-    TextWork, Type, WorkSize, run_rows, run_text,
-    compare_columns,
+    Bytes, CONCAT_SLACK, ColumnBatch, ColumnType, CompareFn, Comparison, Expr, ExprKind, GroupState, ListItem, Made, MadeOf, OverTable, Pipeline, PipelineColumn,
+    ROWS_PER_STEP, RowFn, RowFunction, Scan, TEXT_SLACK, TextFn, TextFunction, TextWork, Type, WorkSize, run_rows, run_text, compare_columns,
     json_values::{find_kernel, find_unusual},
 };
 use extension::{ListValues, Memory, NumberDictionary, Unread};
+use ::kernels::{cached::decode, generate::decode::Decoder, pick::pick_bits};
 use std::{
     collections::BTreeSet,
     ops::Range,

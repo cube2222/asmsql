@@ -15,13 +15,9 @@
 //! If there are many groups, each morsel only has a few rows of them. Then parts are merged in the order of the table, and pieces go on with the next morsel, see
 //! [`GroupState::piece_shift`](crate::GroupState::piece_shift).
 
-use crate::{
-    Bytes, ConstantText, FieldType, Layout, SHORT_TEXT, TEXT_SLACK,
-    decode_text::copy,
-    lists::HAS_NULLS,
-    text::{address, length, text_at},
-};
+use crate::{Bytes, ConstantText, FieldType, Layout, SHORT_TEXT, TEXT_SLACK, lists::HAS_NULLS, text::{address, length, text_at}};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
+use kernels::generate::copy::copy;
 use std::{array::from_fn, mem::offset_of, ptr::null};
 
 /// Some texts of a group. Their bytes come right after this.

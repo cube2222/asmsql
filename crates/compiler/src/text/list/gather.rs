@@ -4,9 +4,10 @@
 //! values 7 8 9, ends 2 2 3  →  [7, 8], [], [9]
 //! ```
 
-use super::{START, TextVars, add_entries, entry_width, look::first_byte, make::{finish, header}};
-use crate::{Bytes, ColumnType, Type, decode_text::copy, generate::first_bytes, text::length};
+use super::TextVars;
+use crate::{Bytes, ColumnType, Type, generate::first_bytes, text::length};
 use backend::{B16, Builder, Cond, Function, P, Q, S4, Val, Var, X};
+use kernels::generate::{copy::copy, lists::{START, add_entries, entry_width, finish, first_byte, header}};
 use std::mem::offset_of;
 
 const WORD: usize = 8;

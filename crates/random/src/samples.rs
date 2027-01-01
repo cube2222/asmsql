@@ -60,3 +60,28 @@ pub fn bytes() -> Vec<Vec<u8>> {
     all.push([&noise[..], &vec![0; 3 << 20], &noise, b"the end"].concat());
     all
 }
+
+/// Strings that often only differ in a single place. Some are the same as an earlier one.
+pub fn strings(random: &mut Random) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = vec![vec![], vec![0], vec![0, 0], b"abc".to_vec(), vec![0xff; 40]];
+    for _ in 0..60 {
+        let mut text = if random.below(2) == 0 {
+            all[random.below(all.len())].clone()
+        } else {
+            let most = [8, 14, 40, 200][random.below(4)];
+            let len = random.below(most);
+            (0..len).map(|_| random.next() as u8).collect()
+        };
+        match random.below(4) {
+            0 if !text.is_empty() => {
+                let at = random.below(text.len());
+                text[at] ^= 1 << random.below(8);
+            }
+            1 => text.push(random.below(3) as u8),
+            2 => drop(text.pop()),
+            _ => {}
+        }
+        all.push(text);
+    }
+    all
+}

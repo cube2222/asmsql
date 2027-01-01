@@ -11,7 +11,7 @@
 use super::{
     Bytes, TextWork, WorkSize,
     intervals::{MONTH, length_of, pack, simple_pack},
-    new::NEW_TEXT_SLACK,
+    NEW_TEXT_SLACK,
     parse::{AROUND, InTexts, MOST_SHOWN, error, no_result},
 };
 use crate::{

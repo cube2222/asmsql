@@ -1,8 +1,9 @@
 //! Gets values out of lists, and goes through all of them.
 
-use super::{END_WIDTH, START, TextVars, entry_width};
+use super::TextVars;
 use crate::{ColumnType, Type, text::text_at};
 use backend::{BitRange, Builder, Cond, Mask, P, Val, Var, X};
+use kernels::generate::lists::{END_WIDTH, START, add_entries, entry_width, first_byte};
 
 /// How many values a list has, from the first number of its text.
 pub fn count(f: &mut Builder, first: Var<X>) -> Val<X> {
@@ -48,20 +49,6 @@ impl ListVars {
     pub fn first_byte(self, f: &mut Builder) -> Val<X> {
         first_byte(f, self.count.fixed(), self.has_nulls.fixed())
     }
-}
-
-/// The same, given how many values it has.
-pub fn first_byte(f: &mut Builder, count: Val<X>, has_nulls: Val<X>) -> Val<X> {
-    let after = f.add_x_imm(count, 7);
-    let bytes = f.lsr_x(after, 3);
-    let bytes = f.mul_x(bytes, has_nulls);
-    let start = f.add_x_imm(bytes, START);
-    f.add_x_lsl(start, count, END_WIDTH.ilog2() as usize)
-}
-
-/// Moves an address on by some entries.
-pub fn add_entries(f: &mut Builder, start: Val<P>, count: Val<X>, width: usize) -> Val<P> {
-    f.add_p_scaled(start, count, width.ilog2() as usize)
 }
 
 /// A single bit, by its number.

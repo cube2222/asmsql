@@ -8,28 +8,11 @@
 //!      ↘ 17 bytes, or none ↗             ↘ 17 bytes, or none, if it's too large
 //! ```
 
-use super::{LARGEST, LONGEST, LargeFunction, LargeKind, PIECES};
-use crate::{
-    Arithmetic, Bytes, MAX_DECIMAL_BYTES, SHORT_TEXT, TextWork, Type,
-    generate::TextWriter,
-    plan::power_of_ten,
-    text::address,
-};
+use super::{LargeFunction, LargeKind, PIECES};
+use crate::{Arithmetic, SHORT_TEXT, TextWork, Type, generate::TextWriter, plan::power_of_ten, text::address};
 use backend::{BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
+use kernels::generate::large::{Results, TOP, Wide, length_of, negate_if, of_short, size, subtract};
 use std::mem::offset_of;
-
-/// A number with 128 bits. The high ones have the sign.
-#[derive(Clone, Copy)]
-pub(super) struct Wide<V = Val<X>> {
-    pub high: V,
-    pub low: V,
-}
-
-/// The highest bit.
-const TOP: u64 = 1 << 63;
-
-/// The high half of the numbers with 12 bytes goes from the negative one of this up to it.
-const SHORT_LIMIT: u64 = (super::SIGN - super::OF_BYTE >> 64) as u64;
 
 impl LargeFunction {
     /// See [`RowFn`](crate::RowFn). `None` if there's only plain Rust for it so far.
@@ -188,179 +171,12 @@ impl LargeFunction {
     }
 }
 
-/// Makes texts of the numbers of a file. That's a [`DecodeFn`](crate::DecodeFn), and `extra` is the memory for long ones, which needs room for all of them.
-pub(crate) fn decoder(bytes: usize) -> Function {
-    assert!((1..=MAX_DECIMAL_BYTES).contains(&bytes));
-    let mut builder = Builder::new();
-    let f = &mut builder;
-    let (input, groups) = (f.parameter::<P>(), f.parameter::<X>());
-    let (strings, out) = (f.parameter::<P>(), f.parameter::<P>());
-    let left = f.lsl_x(groups, 3);
-    let left = f.variable(left);
-    let next = f.place_here();
-    let first = f.ldur_x(input, 0);
-    let first = f.rev_x(first);
-    // Moves the number down, and fills up the rest with its sign.
-    let unused = 8 * (MAX_DECIMAL_BYTES - bytes);
-    let number = if bytes > 8 {
-        let low = f.ldur_x(input, bytes - 8);
-        Wide { high: if unused == 0 { first } else { f.asr_x(first, unused) }, low: f.rev_x(low) }
-    } else {
-        let low = if unused == 64 { first } else { f.asr_x(first, unused - 64) };
-        Wide { high: f.asr_x(low, 63), low }
-    };
-    let to = Results::new(f);
-    let long = to.store(f, number, None, out);
-    for (pointer, by) in [(input, bytes), (out, size_of::<Bytes>())] {
-        let after = f.add_p_imm(pointer, by);
-        f.set(pointer, after);
-    }
-    let fewer = f.sub_x_imm(left, 1);
-    f.set(left, fewer);
-    f.branch_not_zero(left, next);
-    let ok = f.mov_x_imm(0);
-    f.ret(ok);
-
-    f.set_rare(true);
-    to.store_long(f, long, strings);
-    to.store_nothing(f);
-    builder.finish()
-}
-
-impl Wide<Var<X>> {
-    fn fixed(self) -> Wide {
-        Wide { high: self.high.fixed(), low: self.low.fixed() }
-    }
-}
-
-// ---- The two ways to store them ----
-
-/// The length of a text, given its first number.
-fn length_of(f: &mut Builder, first: Val<X>) -> Val<X> {
-    f.and_x_imm(first, Mask(BitRange { start: 0, len: 32 }))
-}
-
-/// From the two numbers of a text with 12 bytes.
-fn of_short(f: &mut Builder, first: Val<X>, rest: Val<X>) -> Wide {
-    let (bytes, sign) = (f.rev_x(first), f.constant::<X>(TOP));
-    // The first four bytes are the lower half now, and the length is the higher one.
-    let high = f.lsl_x(bytes, 32);
-    let high = f.eor_x(high, sign);
-    Wide { high: f.asr_x(high, 32), low: f.rev_x(rest) }
-}
-
-fn to_short(f: &mut Builder, Wide { high, low }: Wide) -> [Val<X>; 2] {
-    // Adding this flips the sign and adds the length. The other bits of a negative number go away together with the carry.
-    let more = f.constant::<X>((SHORT_TEXT as u64).swap_bytes() + (1 << 31));
-    let first = f.add_x(high, more);
-    [f.rev_x(first), f.rev_x(low)]
-}
-
-/// Where the result of a row comes from.
-pub(super) struct Results {
-    /// Of a text, or only the first one for a number.
-    halves: [Var<X>; 2],
-    /// The number of a text.
-    number: Wide<Var<X>>,
-    pub stored: Label,
-    /// A rare block for rows without a result.
-    pub nothing: Label,
-}
-
-impl Results {
-    pub fn new(f: &mut Builder) -> Self {
-        let [high, low] = [(); 2].map(|()| f.uninitialized());
-        Results { halves: [(); 2].map(|()| f.uninitialized()), number: Wide { high, low }, stored: f.label(), nothing: f.label() }
-    }
-
-    /// Writes a number as a text. If `fails` isn't 0, there is none. Returns the start of a rare block for long ones.
-    pub fn store(&self, f: &mut Builder, number: Wide, fails: Option<Val<X>>, out: Var<P>) -> Label {
-        f.set(self.number.high, number.high);
-        f.set(self.number.low, number.low);
-        if let Some(fails) = fails {
-            f.branch_not_zero(fails, self.nothing);
-        }
-        let long = f.label();
-        let (limit, all) = (f.constant::<X>(SHORT_LIMIT), f.constant::<X>(2 * SHORT_LIMIT));
-        let distance = f.add_x(self.number.high, limit);
-        f.branch_x(distance, Cond::AboveEq, all, long);
-        let text = to_short(f, self.number.fixed());
-        self.set(f, text);
-        f.place(self.stored);
-        f.stp_x(self.halves[0], self.halves[1], out, 0);
-        long
-    }
-
-    fn set(&self, f: &mut Builder, text: [Val<X>; 2]) {
-        self.halves.iter().zip(text).for_each(|(half, value)| f.set(*half, value));
-    }
-
-    fn store_long(&self, f: &mut Builder, long: Label, strings: Var<P>) {
-        f.place(long);
-        self.set_long(f, strings);
-        f.jump(self.stored);
-    }
-
-    pub fn set_long(&self, f: &mut Builder, strings: Var<P>) {
-        let text = to_long(f, self.number, strings, self.nothing);
-        self.set(f, text);
-    }
-
-    fn store_nothing(&self, f: &mut Builder) {
-        f.place(self.nothing);
-        let zero = f.constant::<X>(0);
-        self.set(f, [zero; 2]);
-        f.jump(self.stored);
-    }
-}
-
-/// Goes to `nothing` if it has more than 38 digits.
-fn to_long(f: &mut Builder, number: Wide<Var<X>>, strings: Var<P>, nothing: Label) -> [Val<X>; 2] {
-    let all = size(f, number.fixed());
-    let (high, low) = (f.constant::<X>((LARGEST >> 64) as u64), f.constant::<X>(LARGEST as u64));
-    let is_too_large = f.is_below_xx(high, low, all.high, all.low);
-    f.branch_not_zero(is_too_large, nothing);
-    let (sign, ones) = (f.constant::<X>(TOP), f.constant::<X>(0xff));
-    let negative = f.asr_x(number.high, 63);
-    let mark = f.bic_x(ones, negative);
-    f.strb(mark, strings, 0);
-    let high = f.eor_x(number.high, sign);
-    let (high, low) = (f.rev_x(high), f.rev_x(number.low));
-    let at = f.add_p_imm(strings, 1);
-    f.stp_x(high, low, at, 0);
-    let start = f.ldr_x(strings, 0);
-    let len = f.constant::<X>(LONGEST as u64);
-    let nowhere = f.constant::<P>(0);
-    let text = [f.add_x_lsl(len, start, 32), f.distance(strings, nowhere)];
-    let after = f.add_p_imm(strings, LONGEST);
-    f.set(strings, after);
-    text
-}
-
 // ---- Calculating ----
 
 pub(super) fn add(f: &mut Builder, left: Wide, right: Wide) -> Wide {
     let (low, carry) = f.add_x_carry(left.low, right.low);
     let high = f.add_x(left.high, right.high);
     Wide { high: f.add_x(high, carry), low }
-}
-
-fn subtract(f: &mut Builder, left: Wide, right: Wide) -> Wide {
-    let (low, borrow) = f.sub_x_borrow(left.low, right.low);
-    let high = f.sub_x(left.high, right.high);
-    Wide { high: f.sub_x(high, borrow), low }
-}
-
-/// The opposite number if `negative` is -1, and the same if it's 0.
-pub(super) fn negate_if(f: &mut Builder, number: Wide, negative: Val<X>) -> Wide {
-    let flipped = Wide { high: f.eor_x(number.high, negative), low: f.eor_x(number.low, negative) };
-    subtract(f, flipped, Wide { high: negative, low: negative })
-}
-
-/// Without its sign.
-fn size(f: &mut Builder, number: Wide) -> Wide {
-    let negative = f.asr_x(number.high, 63);
-    negate_if(f, number, negative)
 }
 
 /// If the right one is small, it has at most 64 bits without its sign.

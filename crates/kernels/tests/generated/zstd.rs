@@ -2,9 +2,8 @@
 //! work together is tested in the runtime, with real pages.
 
 use backend::{Function, Kernel, Pool};
-use kernels::generate::zstd::{
-    COPY_SLACK, Copier, CopyFn, CopyState, Entry, Huffman, HuffmanFn, LANES, Lane, MOST_IN_ROUND, PAIR_BITS, PairHuffman, PairHuffmanFn, PairStream,
-    STRIDE, SYMBOLS, Sequence, SequencesFn, Stream, huffman, pair, pair_huffman, sequences,
+use kernels::{
+    generate::zstd::{COPY_SLACK, Copier, CopyFn, CopyState, Entry, Huffman, HuffmanFn, LANES, Lane, MOST_IN_ROUND, PAIR_BITS, PairHuffman, PairHuffmanFn, PairStream, STRIDE, SYMBOLS, Sequence, SequencesFn, Stream, huffman, pair, pair_huffman, sequences},
 };
 use std::{array::from_fn, ops::Range};
 

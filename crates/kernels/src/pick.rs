@@ -1,7 +1,7 @@
 //! Picks some of the values of a column, given their positions or their rows.
 
-use crate::{kernels::decode, sink::BATCH};
-use compiler::{ColumnType, Decoder, ROWS_PER_STEP};
+use crate::{cached::decode, generate::decode::Decoder};
+use extension::{BATCH, ColumnType, ROWS_PER_STEP};
 use std::ops::Range;
 
 /// Kernels work on this many values at once, so there has to be room for more than a batch.

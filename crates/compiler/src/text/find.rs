@@ -10,7 +10,7 @@
 
 use super::{
     ConstantText, SHORT_TEXT, TextVars, characters_at, length,
-    new::NewString,
+    NewString,
     search::{BLOCK, differs, places, share_of_byte},
     substring::part,
 };
@@ -339,7 +339,7 @@ pub fn replace(f: &mut Builder, text: TextVars, strings: Var<P>, from: &Needle, 
         let (at, size) = (f.add_p(start, done), f.sub_x(place, done));
         new.append(f, at, size);
         match to {
-            Needle::Constant(text) => new.append_constant(f, text),
+            Needle::Constant(text) => text.append_to(f, new),
             Needle::Text { start, len } => new.append(f, start.fixed(), len.fixed()),
         }
         let size = from.len(f);

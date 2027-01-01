@@ -6,7 +6,7 @@
 //!
 //! The kernel copies 16 bytes at a time, up to the next one that needs an escape. That one is looked up in a table.
 
-use crate::text::{TextVars, length, new::NewString};
+use crate::text::{TextVars, NewString, length};
 use backend::{B16, Builder, Cond, P, Val, Var, X};
 use std::{ops::Range, sync::LazyLock};
 

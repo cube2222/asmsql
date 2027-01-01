@@ -26,7 +26,6 @@ mod items;
 mod look;
 mod make;
 mod order;
-mod ranges;
 mod series;
 mod sort;
 mod two;
@@ -37,24 +36,17 @@ pub use concat::{Joined, SplitItems};
 pub use fold::Fold;
 pub use gather::{GatherFn, GatherState, gather, gathered_size};
 pub use items::{item, kernel as item_kernel};
-pub use look::{ListVars, add_entries, bit};
+pub use look::{ListVars, bit};
+pub use kernels::generate::lists::add_entries;
 pub use make::kernel as make_kernel;
-pub use ranges::{RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, ranges, ranges_size, same};
+pub use kernels::generate::lists::{HAS_NULLS, count_of, entry_width, values_of};
 pub use series::{simple as simple_series, write as write_series};
 pub use sort::ListOrder;
 pub use two::OfVectors;
 use crate::{Bounds, ColumnType, Comparison, Type, float_order, from_float_order, write_interval, write_value};
 use backend::{Builder, P, Val, Var, X};
+use kernels::generate::lists::{END_WIDTH, START};
 use std::{fmt, ops::Range};
-
-/// If it's set, there are nulls.
-pub const HAS_NULLS: u32 = 1 << 31;
-
-/// Before the entries.
-const START: usize = 4;
-
-/// Of the entry of a text or a list.
-const END_WIDTH: usize = 4;
 
 /// The most values that `ARRAY[...]` can have if some of them aren't constants, because each one has code of its own.
 pub const MOST_MADE: usize = 4000;
@@ -73,20 +65,6 @@ pub enum Item<'a> {
 pub struct List<'a> {
     of: Type,
     bytes: &'a [u8],
-}
-
-/// The type of the values if it's a list.
-pub fn values_of(ty: Type) -> Option<Type> {
-    if let Type::List(of) = ty { Some(*of) } else { None }
-}
-
-/// How many values a list has, or 0 for an empty text.
-pub fn count_of(list: &Bytes) -> u32 {
-    (list.first >> 32) as u32 & !HAS_NULLS
-}
-
-pub fn entry_width(of: Type) -> usize {
-    if of.is_text() { END_WIDTH } else { of.stored().width() }
 }
 
 impl<'a> List<'a> {

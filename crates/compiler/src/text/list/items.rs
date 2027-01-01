@@ -6,9 +6,10 @@
 //! others:  how many bytes there are, with 4 bytes, and then these. For null, only the highest bit of the length is set
 //! ```
 
-use super::{END_WIDTH, HAS_NULLS, Item, START, TextVars, entry_width, list_of, look::{add_entries, first_byte}, make::{add_bit, finish, header}};
-use crate::{ColumnType, Type, text::{TextWork, length, new::NewString}};
+use super::{Item, TextVars, list_of, make::add_bit};
+use crate::{ColumnType, Type, text::{TextWork, NewString, length}};
 use backend::{BitRange, Builder, Cond, Function, Mask, P, Val, Var, X};
+use kernels::generate::lists::{END_WIDTH, HAS_NULLS, START, add_entries, entry_width, finish, first_byte, header};
 use std::mem::offset_of;
 
 const WORD: usize = 8;

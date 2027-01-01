@@ -26,22 +26,14 @@ use super::{
     text::TextReader,
     thrift::Reader,
 };
-use crate::{
-    Error, Result,
-    batch::{Picked, gather},
-    broken::require,
-    kernels::{decode, level_rows, level_starts, levels_reached, make_lists, number_like, unpack_levels},
-    limit::{Buffer, ReadMemory},
-    outputs::Outputs,
-    pick::ROOM,
-    sink::BATCH,
-};
-use compiler::{
-    Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, Type,
-    levels::{LEVELS_AT_ONCE, PACKED_SLACK, POSITIONS_SLACK},
-    lists::{RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of},
-};
+use crate::{Error, Result, batch::{Picked, gather}, broken::require, limit::{Buffer, ReadMemory}, outputs::Outputs, sink::BATCH};
+use compiler::{Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Type};
 use extension::{ListPart, ListValues, TextValues, Texts};
+use ::kernels::{
+    cached::{decode, level_rows, level_starts, levels_reached, make_lists, number_like, unpack_levels},
+    generate::{decode::Decoder, levels::{LEVELS_AT_ONCE, PACKED_SLACK, POSITIONS_SLACK}, lists::{RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of}},
+    pick::ROOM,
+};
 use std::{array::from_fn, ops::Range, ptr::{null, null_mut}, slice::from_raw_parts};
 
 /// Buffers that are used again for the next morsel.

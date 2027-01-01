@@ -15,17 +15,10 @@ use super::{
     runs::bits_at,
     strings::BatchMemory,
 };
-use crate::{
-    Result,
-    batch::Picked,
-    broken::require,
-    kernels::{decode, same_numbers},
-    limit::ReadMemory,
-    pick::find_present,
-    sink::BATCH,
-};
-use compiler::{Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK, Type};
+use crate::{Result, batch::Picked, broken::require, limit::ReadMemory, sink::BATCH};
+use compiler::{Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, TEXT_SLACK, Type};
 use extension::{ListQuestion, ListValue};
+use ::kernels::{cached::{decode, same_numbers}, generate::decode::Decoder, pick::find_present};
 use std::{ops::Range, ptr::null, slice::from_raw_parts_mut};
 
 /// Something about a list. All of these are null without one.

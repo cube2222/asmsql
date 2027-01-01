@@ -10,16 +10,10 @@ use super::{
     content::{Content, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical, RowGroup},
 };
-use crate::{
-    Type,
-    bloom::{BLOCK, hash, may_have, place},
-    broken::catch,
-    limit::ReadMemory,
-    parquet::thrift::{Field, Reader},
-    storage::Storage,
-};
-use compiler::{Comparison, Conversion, TimeUnit, uuid};
+use crate::{Type, broken::catch, limit::ReadMemory, parquet::thrift::{Field, Reader}, storage::Storage};
+use compiler::Comparison;
 use extension::Hints;
+use ::kernels::{bloom::{BLOCK, hash, may_have, place}, generate::{decode::{Conversion, TimeUnit}, uuid}};
 use std::{
     ops::Range,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},

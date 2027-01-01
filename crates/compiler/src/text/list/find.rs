@@ -1,8 +1,9 @@
 //! Finds a value in a list. Numbers are compared 16 bytes at a time.
 
-use super::{ConstantItem, TextVars, entry_width, look::{Entry, ListVars, for_each, text_of}};
+use super::{ConstantItem, TextVars, look::{Entry, ListVars, for_each, text_of}};
 use crate::{Bytes, ColumnType, Comparison, Type, generate::{Scalar, branch_if_different, condition, float_order}, text::{compare_with, equals}};
 use backend::{B16, Builder, Cond, D2, S4, Val, Var, X};
+use kernels::generate::lists::entry_width;
 
 /// The value that a list may have.
 pub enum Wanted<'a> {

@@ -1,9 +1,11 @@
 //! Generated code that several parts need, and everything around it that checks what goes in and out. It knows nothing about queries or file formats.
 
+pub mod bloom;
 pub mod cached;
 pub mod compress;
 pub mod decompress;
 pub mod generate;
+pub mod pick;
 pub mod snappy;
 pub mod zstd;
 

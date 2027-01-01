@@ -17,11 +17,8 @@ use crate::{
     sink::{BatchKernel, NO_STATE},
 };
 use backend::Kernel;
-use compiler::{
-    Bytes, ColumnBatch, ColumnType, Error, GroupState, ROWS_PER_STEP, ReduceList, TEXT_SLACK, Type,
-    lists::count_of,
-    unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest},
-};
+use compiler::{Bytes, ColumnBatch, ColumnType, Error, GroupState, ROWS_PER_STEP, ReduceList, TEXT_SLACK, Type, unnest::{UNNEST_SLACK, UnnestFn, UnnestState, unnest}};
+use ::kernels::generate::lists::count_of;
 use std::{ptr::null, slice::from_raw_parts_mut};
 
 /// The code, which all threads share.

@@ -9,9 +9,10 @@
 //!
 //! Texts are sorted by their first 8 bytes, next to their places in the list. Only if these are the same, the texts themselves are compared.
 
-use super::{END_WIDTH, Item, List, ListVars, START, TextVars, entry_width, fold::scalar_order, list_of, look::{Entry, add_entries, bit, first_byte, for_each, load}, make::{add_bit, finish, header}, order_of};
-use crate::{ColumnType, Type, decode_text::copy, generate::branch_if_different, text::{compare_texts, length, text_at}};
+use super::{Item, List, ListVars, TextVars, fold::scalar_order, list_of, look::{Entry, bit, for_each, load}, make::add_bit, order_of};
+use crate::{ColumnType, Type, generate::branch_if_different, text::{compare_texts, length, text_at}};
 use backend::{Builder, Cond, Label, P, Val, Var, X};
+use kernels::generate::{copy::copy, lists::{END_WIDTH, START, add_entries, entry_width, finish, first_byte, header}};
 use std::array::from_fn;
 
 /// How a list is sorted.

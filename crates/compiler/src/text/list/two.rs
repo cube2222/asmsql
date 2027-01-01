@@ -1,8 +1,9 @@
 //! Functions of two lists: which values both have, and how close two vectors are.
 
-use super::{Item, List, ListVars, TextVars, entry_width, fold::{STREAMS, each_vector, scalar_order, streams, sum_of}, look::load, order_of, sort::{pick, text_with}};
+use super::{Item, List, ListVars, TextVars, fold::{STREAMS, each_vector, scalar_order, streams, sum_of}, look::load, order_of, sort::{pick, text_with}};
 use crate::{ColumnType, Type, text::{compare_texts, length}};
 use backend::{Builder, Cond, D, D2, P, S4, Val, Var, X};
+use kernels::generate::lists::entry_width;
 
 /// Of two lists of floats with the same type and length, without nulls. If they have different lengths, what's too much doesn't count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

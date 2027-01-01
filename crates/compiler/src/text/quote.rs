@@ -4,7 +4,7 @@
 //! a b → a b    a,b → 'a,b'    it's → 'it\'s'    null → 'null'    (nothing) → ''
 //! ```
 
-use super::{TextVars, length, new::NewString};
+use super::{TextVars, NewString, length};
 use backend::{B16, Builder, Cond, D2, Label, P, Q, Val, Var, X};
 use std::array::from_fn;
 

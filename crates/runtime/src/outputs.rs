@@ -1,16 +1,11 @@
 //! What a query needs of a column with [texts](Texts): the texts themselves, or functions of them. If they are codes, functions are only calculated once for each entry of the dictionary, and
 //! looked up at the end.
 
-use crate::{
-    Result,
-    batch::{Results, TextKernel, TextKernels, WorkBuffers},
-    kernels::decode,
-    limit::{Buffer, ReadMemory},
-    pick::{ROOM, find_some, pick, pick_at, pick_bits},
-};
+use crate::{Result, batch::{Results, TextKernel, TextKernels, WorkBuffers}, limit::{Buffer, ReadMemory}};
 use backend::Kernel;
-use compiler::{Bytes, ColumnBatch, ColumnType, Decoder, ROWS_PER_STEP, TEXT_SLACK};
+use compiler::{Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, TEXT_SLACK};
 use extension::{Dictionary, ReadBatch, TextValues, Texts, Unread};
+use ::kernels::{cached::decode, generate::decode::Decoder, pick::{ROOM, find_some, pick, pick_at, pick_bits}};
 use std::{ptr::null, slice::from_raw_parts, sync::OnceLock};
 
 // Functions of text can also read this many bytes after the last string.

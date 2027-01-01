@@ -25,12 +25,9 @@ use super::{
     program::{At, ByteRange, Inst, Program, bytes_of, chars_of, last_bytes},
     table::Table,
 };
-use crate::{
-    Bytes, SHORT_TEXT,
-    decode_text::copy,
-    text::{TextVars, TextWork, length, search::{differs, share_of_byte}, text_at},
-};
+use crate::{Bytes, SHORT_TEXT, text::{TextVars, TextWork, length, search::{differs, share_of_byte}, text_at}};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Label, Mask, P, Val, Var, X};
+use kernels::generate::copy::copy;
 use std::{array::from_fn, collections::HashSet, mem::offset_of};
 
 /// How much can be written after the last new string.

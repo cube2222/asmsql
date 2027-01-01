@@ -9,7 +9,7 @@
 use super::{Form, JsonFunction, Shape, truth::Held, condition::Filter, find::{Node, Texts}};
 use crate::{
     TextWork,
-    text::{WorkSize, new::NewString},
+    text::{NewString, WorkSize},
 };
 use backend::{Builder, Cond, Function, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of};

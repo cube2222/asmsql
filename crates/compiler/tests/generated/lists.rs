@@ -3,11 +3,11 @@
 use crate::common::{Random, Row, Views, applied, check, check_rows, range, text};
 use backend::{Kernel, Pool};
 use compiler::{
-    Bytes, ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, TextFn, TextFunction, TextWork, Type, Zone, float_order,
-    lists::{ConstantItem, Fold, GatherFn, GatherState, Item, Joined, List, ListKind, ListOrder, ListRow, MOST_MADE, OfVectors, RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, SplitItems, count_of, gather, gathered_size, item, list_of, ranges, ranges_size, same, same_float, write_list},
-    run_rows,
+    Bytes, ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, TextFn, TextFunction, TextWork, Type, Zone, float_order, run_rows,
+    lists::{ConstantItem, Fold, GatherFn, GatherState, Item, Joined, List, ListKind, ListOrder, ListRow, MOST_MADE, OfVectors, SplitItems, gather, gathered_size, item, list_of, same_float, write_list},
     unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
 };
+use kernels::generate::lists::{RANGES_SLACK, RangesFn, RangesKind, RangesState, SameFn, count_of, ranges, ranges_size, same};
 use std::{cmp::Ordering, ptr::null_mut};
 
 const COMPARISONS: [Comparison; 6] = [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];

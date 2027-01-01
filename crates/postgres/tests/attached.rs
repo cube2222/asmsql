@@ -4,7 +4,7 @@ mod common;
 
 use common::{Postgres, ask, open, value};
 use random::number;
-use extension::{Facts, SourceKind, Zone};
+use extension::{Asked, Facts, SourceKind, Zone};
 use postgres::Postgres as Source;
 use runtime::{Cancel, Engine, Optimization, OptimizerOptions, Options};
 use std::{collections::BTreeSet, fs, sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc::channel}, thread::{self, available_parallelism}, time::Duration};
@@ -278,7 +278,7 @@ fn estimates() {
     let names = ["orders", "customers", "nothing", "recent", "by_day"].map(|name| vec!["public".to_string(), name.to_string()]);
     let source = Source.attach(&data.server.url("trusted"), &[]).unwrap();
     let facts: Vec<Facts> = data.runtime.block_on(async {
-        let tables = source.clone().open(names.into(), Zone::utc()).await.unwrap();
+        let tables = source.clone().open(names.map(Asked::Table).into(), Zone::utc()).await.unwrap();
         let facts = tables.iter().map(|table| table.schema().facts).collect();
         drop(tables);
         source.finish().await;

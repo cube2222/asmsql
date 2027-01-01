@@ -1,6 +1,6 @@
 //! What happens to a source at Ctrl-C. This needs a process of its own, whose first thread calls [`clean_up_at_signals`], so it isn't one of the usual tests.
 
-use extension::{BoxFuture, GivenOption, NeededFiles, PassOn, Part, ReadWith, Reader, Reading, Result, Schema, Source, SourceKind, SourceNames, Table, Thread, Type, WrongOption, Zone};
+use extension::{Asked, BoxFuture, GivenOption, NeededFiles, PassOn, Part, ReadWith, Reader, Reading, Result, Schema, Source, SourceKind, SourceNames, Table, Thread, Type, WrongOption, Zone};
 use futures_util::{StreamExt, stream};
 use runtime::{Cancel, Engine, Options, clean_up_at_signals};
 use std::{
@@ -20,7 +20,7 @@ struct Silent;
 
 impl SourceKind for Silent {
     fn names(&self) -> &'static SourceNames {
-        &SourceNames { schemes: &["silent"], options: &[] }
+        &SourceNames { schemes: &["silent"], options: &[], query: None }
     }
 
     fn check(&self, _: &[GivenOption]) -> std::result::Result<(), WrongOption> {
@@ -33,8 +33,8 @@ impl SourceKind for Silent {
 }
 
 impl Source for Silent {
-    fn open(self: Arc<Self>, names: Vec<Vec<String>>, _: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
-        Box::pin(async move { Ok(names.iter().map(|_| Arc::new(Silent) as _).collect()) })
+    fn open(self: Arc<Self>, asked: Vec<Asked>, _: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
+        Box::pin(async move { Ok(asked.iter().map(|_| Arc::new(Silent) as _).collect()) })
     }
 
     fn finish(self: Arc<Self>) -> BoxFuture<()> {

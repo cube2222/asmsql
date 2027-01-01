@@ -1,10 +1,11 @@
-//! A source that writes down what it's asked for. Its tables have the numbers from 0 on in a column `a`, and as many parts as their name says.
+//! A source that writes down what it's asked for. Its tables have the numbers from 0 on in a column `a`, and as many parts as their name says. Its queries are such a number as well, and then
+//! `changing` if it returns something else each time, or `twins` for two columns with the same name.
 
 use crate::{
     Cancel, Engine, Init, Options, Zone,
     formats::tests::{FromServer, NUMBERS, rows_of},
 };
-use extension::{BoxFuture, Error, GivenOption, NeededFiles, ReadWith, Reading, Result, Schema, Setting, Source, SourceKind, SourceNames, Table, WrongOption};
+use extension::{Asked, BoxFuture, Error, GivenOption, NeededFiles, ReadWith, Reading, Result, Schema, Setting, Source, SourceKind, SourceNames, Table, Type, WrongOption};
 use std::{
     fs,
     sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::SeqCst}},
@@ -20,11 +21,12 @@ struct Server {
     open: Arc<AtomicUsize>,
     /// If set, each `open` waits until so many others have started as well.
     at_once: Option<Arc<Barrier>>,
+    takes_no_queries: bool,
 }
 
 struct Attached(Server, String);
 
-struct OnServer(Arc<FromServer>, Server);
+struct OnServer(Arc<FromServer>, Server, String);
 
 impl Drop for OnServer {
     fn drop(&mut self) {
@@ -34,10 +36,17 @@ impl Drop for OnServer {
 
 impl Table for OnServer {
     fn schema(&self) -> Schema {
-        self.0.schema()
+        if self.2.contains("twins") { Schema::unknown([("a".to_string(), Type::Int64), ("a".to_string(), Type::Int64)]) } else { self.0.schema() }
+    }
+
+    fn is_repeatable(&self) -> bool {
+        !self.2.contains("changing")
     }
 
     fn read<'s>(self: Arc<Self>, needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
+        if !self.is_repeatable() {
+            self.1.log("read".into());
+        }
         self.0.clone().read(needed, with)
     }
 }
@@ -64,7 +73,8 @@ impl Server {
 
 impl SourceKind for Server {
     fn names(&self) -> &'static SourceNames {
-        &SourceNames { schemes: &["server", "srv"], options: &[("connections", &["threads"]), ("schema", &[])] }
+        const NAMES: SourceNames = SourceNames { schemes: &["server", "srv"], options: &[("connections", &["threads"]), ("schema", &[])], query: Some("server_query") };
+        if self.takes_no_queries { &SourceNames { query: None, ..NAMES } } else { &NAMES }
     }
 
     fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
@@ -79,21 +89,24 @@ impl SourceKind for Server {
 }
 
 impl Source for Attached {
-    fn open(self: Arc<Self>, names: Vec<Vec<String>>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
+    fn open(self: Arc<Self>, asked: Vec<Asked>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
         Box::pin(async move {
             let Attached(server, name) = &*self;
-            let all: Vec<String> = names.iter().map(|name| name.join("/")).collect();
+            let all: Vec<String> = asked.iter().map(|asked| match asked { Asked::Table(name) => name.join("/"), Asked::Query(query) => format!("({query})") }).collect();
             server.log(format!("{name}: open {}{}", all.join(", "), if zone == Zone::named("Europe/Warsaw").unwrap() { "" } else { " in another zone" }));
             if let Some(barrier) = &server.at_once {
                 timeout(Duration::from_secs(20), barrier.wait()).await.expect("the other one opens at the same time");
             }
-            let table = |name: &Vec<String>| {
-                let last = name.last().expect("it has a name");
+            let table = |asked: &Asked| {
+                let (last, more) = match asked {
+                    Asked::Table(name) => (&name.last().expect("it has a name")[..], ""),
+                    Asked::Query(query) => query.split_once(char::is_whitespace).unwrap_or((query, "")),
+                };
                 let (parts, fails) = last.trim_start_matches("fails_").parse().map(|parts| (parts, last.starts_with("fails_").then_some(1))).map_err(|_| Error::Unreadable(format!("there's no table `{last}`")))?;
                 server.open.fetch_add(1, SeqCst);
-                Ok(Arc::new(OnServer(Arc::new(FromServer { parts, fails, ..FromServer::default() }), server.clone())) as _)
+                Ok(Arc::new(OnServer(Arc::new(FromServer { parts, fails, ..FromServer::default() }), server.clone(), more.into())) as _)
             };
-            names.iter().map(table).collect()
+            asked.iter().map(table).collect()
         })
     }
 
@@ -225,6 +238,71 @@ fn before_each_call() {
     ] {
         assert_eq!(run(&server.engine_with(Some(init)), "SELECT 5"), Err(format!("in init.sql: {expected}")));
     }
+}
+
+/// `server_query('one', '...')` sends a whole query there.
+#[test]
+fn queries_for_a_source() {
+    let server = Server::default();
+    let engine = server.engine();
+    let run = |sql: &str| run(&engine, &format!("{ATTACH}{sql}"));
+    let asked = || server.take().into_iter().filter_map(|line| line.strip_prefix("one: open ").map(String::from).or(Some(line).filter(|line| line == "read"))).collect::<Vec<_>>();
+    assert_eq!(run("SELECT sum(a) FROM server_query('one', '2')"), Ok((NUMBERS * (2 * NUMBERS - 1)).to_string()));
+    assert_eq!(asked(), ["(2)"]);
+    // It's called like the function if it has no other name, and the text stays as it is.
+    for sql in [
+        "SELECT max(server_query.a) FROM Server_Query('ONE', '1') WHERE server_query.a < 8",
+        "SELECT max(q.b) FROM server_query('one', '1') AS q(b) WHERE b < 8",
+        "CREATE TEMP TABLE t AS SELECT * FROM server_query('one', '1') WHERE a < 8; SELECT max(a) FROM t",
+        "SELECT max(a) FROM (SELECT a FROM server_query('o' || 'ne', '1') ORDER BY a LIMIT 8)",
+    ] {
+        assert_eq!((run(sql), asked()), (Ok("7".into()), vec!["(1)".to_string()]), "{sql}");
+    }
+    // Making a view only asks for its columns.
+    assert_eq!(run("CREATE VIEW v AS SELECT * FROM server_query('one', '1 changing'); SELECT max(a) FROM v WHERE a < 8"), Ok("7".into()));
+    assert_eq!(asked(), ["(1 changing)", "(1 changing)", "read"]);
+    for (text, sent) in [("'1 it''s \"A\".b) (C; -- x'", "1 it's \"A\".b) (C; -- x"), ("$$1 it's 'B'$$", "1 it's 'B'"), ("'1\n  LIMIT 5'", "1\n  LIMIT 5")] {
+        assert_eq!(run(&format!("SELECT count(*) FROM server_query('one', {text})")), Ok(NUMBERS.to_string()));
+        assert_eq!(asked(), [format!("({sent})")]);
+    }
+    assert!(run("DESCRIBE SELECT * FROM server_query('one', '1')").is_ok());
+    // Everything of a statement is opened together. The same query is there once for each place, but the same table only once.
+    server.take();
+    let join = "JOIN server_query('one', '1') AS y ON x.a = y.a JOIN server_query('one', '1') AS z ON x.a = z.a JOIN one.\"2\" AS t ON t.a = x.a";
+    assert_eq!(run(&format!("SELECT count(*) FROM one.\"2\" AS x {join}")), Ok(NUMBERS.to_string()));
+    let opened = asked();
+    let mut opened: Vec<&str> = opened[0].split(", ").collect();
+    opened.sort();
+    assert_eq!(opened, ["(1)", "(1)", "2"]);
+    // If it returns something else each time, each place only reads it once, also if the statement needs its rows twice. Views and names from `WITH` are a single place.
+    let changing = "SELECT * FROM server_query('one', '1 changing')";
+    for (sql, times) in [
+        (format!("WITH q AS ({changing}) SELECT count(*) FROM q AS x JOIN q AS y ON x.a = y.a + 1 WHERE x.a < 9"), 1),
+        (format!("WITH q AS ({changing}) SELECT count(*) FROM q WHERE a < (SELECT avg(a) FROM q WHERE a < 16)"), 1),
+        (format!("CREATE VIEW v AS {changing}; SELECT count(*) FROM v AS x JOIN v AS y ON x.a = y.a WHERE x.a < 8"), 1),
+        (format!("SELECT count(*) FROM ({changing}) AS x JOIN ({changing}) AS y ON x.a = y.a WHERE x.a < 8"), 2),
+    ] {
+        assert_eq!(run(&sql), Ok("8".into()), "{sql}");
+        let asked = asked()[sql.starts_with("CREATE VIEW") as usize..].to_vec();
+        assert_eq!(asked[0], vec!["(1 changing)"; times].join(", "), "{sql}");
+        assert_eq!(asked[1..], vec!["read"; times], "{sql}");
+    }
+    // Two columns can have the same name. As in a subquery, it's the first of them.
+    assert_eq!(run("SELECT count(*) FROM (SELECT * FROM server_query('one', '1 twins'))"), Ok(NUMBERS.to_string()));
+    assert_eq!(run("SELECT x + y FROM server_query('one', '1 twins') AS t(x, y) ORDER BY 1 DESC LIMIT 1"), Ok((2 * NUMBERS - 2).to_string()));
+    assert_eq!(run("SELECT max(a) FROM server_query('one', '1 twins')"), Ok((NUMBERS - 1).to_string()));
+    for (sql, expected) in [
+        ("SELECT * FROM other_query('one', '1')", "not supported: `other_query` for `one`. Its function is `server_query`"),
+        ("SELECT * FROM server_query('two', '1')", "not supported: `server_query` for `two`, because nothing was attached with that name"),
+        ("SELECT * FROM server_query('one')", "not supported: `server_query` without exactly two constant texts, as in `server_query('shop', 'SELECT 1')`: the name of something that was attached, and a query for it"),
+        ("SELECT * FROM (SELECT 'x' AS s), server_query('one', s)", "not supported: `server_query` without exactly two constant texts, as in `server_query('shop', 'SELECT 1')`: the name of something that was attached, and a query for it"),
+        ("SELECT * FROM server_query('one', 'nothing')", "there's no table `nothing`"),
+        ("SELECT sum(a) FROM server_query('one', 'fails_3')", "the server is gone"),
+    ] {
+        assert_eq!(run(sql), Err(expected.into()), "{sql}");
+    }
+    let without = Server { takes_no_queries: true, ..Server::default() }.engine();
+    assert_eq!(self::run(&without, &format!("{ATTACH}SELECT * FROM server_query('one', '1')")), Err("not supported: `server_query` for `one`, because that takes no queries".into()));
 }
 
 /// Whatever is wrong with an `ATTACH`, the error only shows names of options.

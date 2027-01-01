@@ -134,18 +134,23 @@ It has the same `Table` and `Reader` as a format. Only finding the tables is dif
 
 ```rust
 trait SourceKind {
-    /// What its URLs start with, such as `postgres`, and its options for `ATTACH`.
+    /// What its URLs start with, such as `postgres`, its options for `ATTACH`, and its function for whole queries, such as `postgres_query`.
     fn names(&self) -> &'static SourceNames;
     fn check(&self, options: &[GivenOption]) -> Result<(), WrongOption>;
     /// For `ATTACH 'postgres://...' AS shop (CONNECTIONS 2)`. It doesn't connect yet.
     fn attach(&self, url: &str, options: &[GivenOption]) -> Result<Arc<dyn Source>>;
 }
 trait Source {
-    /// All of its tables that a statement needs, at once, so that they can be from the same snapshot.
-    /// For `shop.public.orders`, the name is `["public", "orders"]`. Moments are shown in this time zone.
-    fn open(self: Arc<Self>, names: Vec<Vec<String>>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>>;
+    /// Everything that a statement needs of it, at once, so that it can be from the same snapshot. Moments are shown in this time zone.
+    fn open(self: Arc<Self>, asked: Vec<Asked>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>>;
     /// Waits for what still has to be done after the last statement, such as cancelling on the server.
     fn finish(self: Arc<Self>) -> BoxFuture<()>;
+}
+enum Asked {
+    /// For `shop.public.orders`, it's `["public", "orders"]`.
+    Table(Vec<String>),
+    /// For `postgres_query('shop', 'SELECT ...')`, it's the text of the query.
+    Query(String),
 }
 ```
 
@@ -157,8 +162,9 @@ trait Source {
 
 **What the engine promises to a source:**
 
-- **`open` gets all names at once,** also those of tables within views. If a statement has tables of two sources, both open them at the same time. Each statement opens its tables again, also if the one before had the same ones.
+- **`open` gets everything at once,** also tables and queries within views. A view is a single place, however often a statement uses it. If a statement has tables of two sources, both open them at the same time. Each statement opens its tables again, also if the one before had the same ones.
 - **Names are in lowercase, unless they are in quotes,** as in PostgreSQL. In `FROM shop.public.orders`, the table is called `orders` in the rest of the query.
+- **Each table is there once, and each query once for each place,** because it can return something else each time. If its `Table::is_repeatable` is false, the engine stores the rows once it needs them twice. In the rest of the statement, a query is called like its function, unless it has another name.
 - **No error of the engine has the URL in it,** because that can have a password.
 - **`open`, the stream of parts and `finish` run on the same `tokio` runtime,** which lives until `finish` has returned. So a source can start tasks of its own whenever something is dropped, and only has to wait for them in `finish`. The engine doesn't have to know them.
 - **`finish` is always called,** also after an error. It gets a few seconds. That's also the case at Ctrl-C in our own program, and in any other one that calls `clean_up_at_signals`: the signal cancels the query first, and only ends the process after that.
@@ -175,7 +181,7 @@ trait Source {
 
 **`Hints::enough` can be passed on as a `LIMIT`.** It counts rows of the table, before any condition, and is only set if the statement has none.
 
-`postgres_query` comes after that. **What should only stay possible for now:**
+**What should only stay possible for now:**
 
 - **Estimates for the order of joins.** The source could ask the server about all tables at once, before joins are ordered.
 - **The bound of the best rows as a value,** for `WHERE t >= $1` in the next query.

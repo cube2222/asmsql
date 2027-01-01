@@ -183,7 +183,7 @@ impl FileTable {
     }
 
     pub fn is_repeatable(&self) -> bool {
-        self.files.iter().all(|file| file.is_repeatable())
+        self.contents.is_repeatable() && self.files.iter().all(|file| file.is_repeatable())
     }
 
     pub fn folders(&self) -> Folders {

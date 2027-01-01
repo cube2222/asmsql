@@ -88,14 +88,18 @@ fn as_table(table: &mut TableFactor, formats: Formats) -> Result<()> {
     };
     let alias = alias.clone().unwrap_or_else(|| TableAlias { explicit: true, name: Ident::new(function.value.to_lowercase()), columns: vec![], at: None });
     // It keeps its place, which says where a name was used.
-    let name = Ident { value: own, quote_style: Some('"'), span: function.span };
+    *table = named(Ident { value: own, quote_style: Some('"'), span: function.span }, alias)?;
+    Ok(())
+}
+
+/// A table with this name, which a query calls by another one.
+pub(super) fn named(name: Ident, alias: TableAlias) -> Result<TableFactor> {
     let sql = tokenized("SELECT * FROM x").and_then(with_syntax)?;
     let ast::SetExpr::Select(mut select) = *sql.body else { unreachable!("it's a `SELECT`") };
     let mut new = select.from.remove(0).relation;
     let TableFactor::Table { name: of_new, alias: of_alias, .. } = &mut new else { unreachable!("it's a table") };
     (*of_new, *of_alias) = (ast::ObjectName(vec![ObjectNamePart::Identifier(name)]), Some(alias));
-    *table = new;
-    Ok(())
+    Ok(new)
 }
 
 /// A URL without what comes after its path: `https://example.com/x.csv?token=123`. Anything else stays the same.

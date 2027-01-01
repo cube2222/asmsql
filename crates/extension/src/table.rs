@@ -65,7 +65,8 @@ pub trait Table: Any + Send + Sync {
     }
 
     /// A table with groups of these rows, if it can make them where the rows are, such as on a server. It's `None` unless all of it means exactly the same there as in the engine, or if it isn't worth it, for
-    /// example because there are about as many groups as rows. It never has to calculate anything, because the engine asks for groups by all columns that it needs for that.
+    /// example because there are about as many groups as rows. It never has to calculate anything, because the engine asks for groups by all columns that it needs for that. It only has
+    /// to round timestamps down.
     ///
     /// The same group can come any number of times, and the engine puts them together. The columns are the keys, with the types that they have here, and then one for each partial result: counts are a
     /// [`Type::Int64`] and never null, a sum is a decimal with up to 38 digits for that type and for decimals, and a [`Type::Int64`] for smaller ones, and everything else has the type of its column.

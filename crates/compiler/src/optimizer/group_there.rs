@@ -9,7 +9,7 @@
 //! ```
 //!
 //! **The table doesn't have to calculate anything.** It groups by all columns that a calculation is about, so what's calculated is the same for all rows of a group. That way, any function works, and nobody
-//! needs to know whether it means the same there. Only a column with too many different values for that is added up there, or its smallest or largest value is looked for.
+//! needs to know whether it means the same there. Timestamps are rounded down to [what a calculation needs](Expr::rounding_of), such as the day for a month. Only a column with too many different values for that is added up there, or its smallest or largest value is looked for.
 //!
 //! The same group can come several times, because a server makes them for one part of its table after the other. So they are grouped once more, and everything after that stays as it is. The table that comes
 //! back is one like any other, and nobody else has to know what its rows are.
@@ -32,7 +32,7 @@ use crate::{
     front_end::types,
     plan::{columns_of_keys, type_of_missing_keys},
 };
-use extension::{Grouping, Partial};
+use extension::{Grouping, Key, Partial};
 use std::fmt;
 
 /// A table that can make groups of its rows.
@@ -115,9 +115,9 @@ impl Wanted {
         }
         let mut groups = Groups { facts, table, keys: vec![], partial: vec![], totals: vec![], first_total: 0, has_constants: false };
         loop {
-            let count = groups.keys.len();
+            let before = groups.keys.clone();
             let (filter, keys, results) = groups.rewritten(&left, plan)?;
-            if groups.keys.len() == count {
+            if groups.keys == before {
                 // The table can still leave out rows that certainly don't match.
                 let grouping = Grouping { conditions, hints: hints_of(&left, &input), keys: groups.keys, partial: groups.partial };
                 return Some(Wanted { grouping, filter, keys, aggregates: groups.totals, results });
@@ -131,7 +131,7 @@ impl Wanted {
     /// Which columns of the groups have [128 bits](crate::large) because the same ones of the table do.
     fn large_columns(&self, of_table: &Facts) -> Vec<usize> {
         let of_partial = self.grouping.partial.iter().map(|partial| if let Partial::Min(number) | Partial::Max(number) | Partial::Sum(number) = partial { Some(*number) } else { None });
-        let same = self.grouping.keys.iter().copied().map(Some).chain(of_partial);
+        let same = self.grouping.keys.iter().map(|key| Some(key.column)).chain(of_partial);
         same.enumerate().filter(|(_, number)| number.is_some_and(|number| of_table.columns[number].ty.is_large())).map(|(place, _)| place).collect()
     }
 
@@ -157,8 +157,8 @@ impl Wanted {
 struct Groups<'a> {
     facts: &'a Facts,
     table: &'a dyn MakesGroups,
-    /// The columns of the table by which it groups. In here, these are the known ones, because they're the same for all rows of a group.
-    keys: Vec<usize>,
+    /// What the table groups by. In here, that's what is known, because it's the same for all rows of a group.
+    keys: Vec<Key>,
     partial: Vec<Partial>,
     /// What's calculated from all of them. The columns of these start with this number.
     totals: Vec<Aggregate>,
@@ -220,9 +220,14 @@ impl Groups<'_> {
         let columns = value.column_numbers();
         self.has_constants |= columns.is_empty();
         for column in columns {
-            place(&mut self.keys, column);
+            let rounding = value.rounding_of(column);
+            match self.keys.iter_mut().find(|key| key.column == column) {
+                // It may be needed in more detail than before.
+                Some(key) => key.rounding = key.rounding.zip(rounding).map(|(before, needed)| before.and(needed)),
+                None => self.keys.push(Key { column, rounding }),
+            }
         }
-        Some(value.map_columns(&|column| self.keys.iter().position(|key| *key == column).expect("it's one of them")))
+        Some(value.map_columns(&|column| self.keys.iter().position(|key| key.column == column).expect("it's one of them")))
     }
 
     fn is_known(&self, value: &Expr) -> bool {
@@ -230,12 +235,22 @@ impl Groups<'_> {
     }
 
     fn unknown_columns(&self, value: &Expr) -> Vec<usize> {
-        value.column_numbers().into_iter().filter(|column| !self.keys.contains(column)).collect()
+        let is_known = |column: &usize| {
+            let Some(key) = self.keys.iter().find(|key| key.column == *column) else { return false };
+            let Some(has) = key.rounding else { return true };
+            value.rounding_of(*column).is_some_and(|needed| has.and(needed) == has)
+        };
+        value.column_numbers().into_iter().filter(|column| !is_known(column)).collect()
     }
 
     /// How many different values its largest column has, among those that aren't known.
     fn different(&self, value: &Expr) -> f64 {
         self.unknown_columns(value).into_iter().map(|column| self.table.different(column).unwrap_or(f64::INFINITY)).fold(0.0, f64::max)
+    }
+
+    /// Whether it's only null where one of its columns is.
+    fn is_strict(&self, value: &Expr) -> bool {
+        value.is_strict_for(&|column| self.facts.of(column))
     }
 
     fn partial(&mut self, wanted: Partial, ty: Type) -> Expr {
@@ -268,7 +283,7 @@ impl Groups<'_> {
                 or_zero(self.total(Aggregate::Sum(count)))
             }
             // A sum with 128 bits is one of [pieces](Expr::pieces) by now. Those of all partial sums also add up to the total.
-            Aggregate::Sum(value) if let Some(Expr { ty, kind: ExprKind::Column(number) }) = value.whole() && !self.keys.contains(number) => {
+            Aggregate::Sum(value) if let Some(Expr { ty, kind: ExprKind::Column(number) }) = value.whole() && !self.is_known(value) => {
                 let sum = self.partial(Partial::Sum(*number), *ty);
                 self.total(Aggregate::Sum(value.with_columns(&|_| sum.clone())))
             }
@@ -351,7 +366,7 @@ impl Groups<'_> {
         let unknown = self.unknown_columns(value);
         match (unknown.iter().any(|column| self.facts.of(*column).nullable), &unknown[..]) {
             (false, _) => Some(times),
-            (true, [column]) if value.is_strict() => Some(Times::Values(*column)),
+            (true, [column]) if self.is_strict(value) => Some(Times::Values(*column)),
             _ => None,
         }
     }
@@ -370,11 +385,12 @@ impl Groups<'_> {
         }
         // The known columns are null in all rows of a group, or in none.
         match self.times_of(value, Times::Rows) {
-            Some(times) if value.is_strict() => {
-                let columns = value.column_numbers().into_iter().filter(|column| self.keys.contains(column) && self.facts.of(*column).nullable);
-                let known: Vec<Expr> = columns.map(|column| Expr::column(column, self.facts.columns[column].ty)).collect();
+            Some(times) if self.is_strict(value) => {
+                let unknown = self.unknown_columns(value);
+                let columns = value.column_numbers().into_iter().filter(|column| !unknown.contains(column) && self.facts.of(*column).nullable);
+                let are_null: Vec<Expr> = columns.map(|column| Expr::column(column, self.facts.columns[column].ty).is_null()).collect();
                 let times = self.times(times);
-                known.iter().try_fold(times, |times, column| Some(Expr::case(self.known(column)?.is_null(), zero(), times)))
+                are_null.iter().try_fold(times, |times, is_null| Some(Expr::case(self.known(is_null)?, zero(), times)))
             }
             _ => {
                 let value = self.known(value)?;

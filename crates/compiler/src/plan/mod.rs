@@ -11,6 +11,7 @@ mod form;
 mod joins;
 mod large;
 mod like;
+mod moments;
 mod needed;
 mod nulls;
 mod numbers;

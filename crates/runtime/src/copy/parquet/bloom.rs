@@ -1,8 +1,8 @@
 //! Decides which columns get a [Bloom filter](crate::bloom), and makes it.
 
 use super::{columns::Values, schema::Physical, thrift::Struct};
-use crate::bloom::{BLOCK, Block, add, hash, place};
 use compiler::unsigned;
+use ::kernels::bloom::{BLOCK, Block, add, hash, place};
 
 /// A filter is only worth it if the column has at least so many times its size. Otherwise, reading the column hardly takes longer.
 const SMALLEST_COLUMN: usize = 16;

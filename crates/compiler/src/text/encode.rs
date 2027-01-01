@@ -12,7 +12,7 @@
 //!
 //! [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648)
 
-use super::{TextVars, WorkSize, length, new::NEW_TEXT_SLACK, text_at};
+use super::{TextVars, WorkSize, NEW_TEXT_SLACK, length, text_at};
 use crate::generate::first_bytes;
 use backend::{B16, BitRange, Builder, Cond, D2, Label, Mask, P, Q, S4, Val, Var, X};
 use std::{array::from_fn, ops::Range};

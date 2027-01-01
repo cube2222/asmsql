@@ -7,7 +7,7 @@
 //! aé€b → a C3 A9 E2 82 AC b → b AC 82 E2 A9 C3 a → b E2 82 AC C3 A9 a → b€éa
 //! ```
 
-use super::{SHORT_TEXT, TextVars, WorkSize, address, length, new::NEW_TEXT_SLACK, text_at};
+use super::{SHORT_TEXT, TextVars, WorkSize, NEW_TEXT_SLACK, address, length, text_at};
 use crate::generate::first_bytes;
 use backend::{B16, Builder, Cond, D2, P, Q, Val, Var, X};
 use std::array::from_fn;

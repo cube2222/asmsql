@@ -1,12 +1,16 @@
 //! The kernels that all queries and threads share. The first one that needs a kernel generates it.
 
 use crate::generate::{
+    decode::{DecodeFn, Decoder},
+    decode_text::{TextDecodeFn, TextDecoder},
     deflate,
+    levels::{self, MOST_LEVEL_BITS, ReachedFn, RowsFn, StartsFn, UnpackFn},
+    lists::{self, RangesFn, RangesKind, SameFn},
     snappy::{self, CompressFn, Snappy, SnappyFn},
     zstd,
 };
 use backend::Kernel;
-use extension::compile;
+use extension::{ColumnType, SharedKernels, Type, compile};
 use std::sync::OnceLock;
 
 /// The kernel for a Snappy decompressor. The first caller generates it.
@@ -61,4 +65,64 @@ pub fn zstd_sequences(blocks: usize) -> zstd::SequencesFn {
 pub fn zstd_copy(copier: zstd::Copier) -> zstd::CopyFn {
     static KERNELS: [OnceLock<Kernel>; zstd::Copier::ALL.len()] = [const { OnceLock::new() }; zstd::Copier::ALL.len()];
     unsafe { KERNELS[copier as usize].get_or_init(|| compile(|| copier.generate())).function() }
+}
+
+/// The kernel for a decoder. The first caller generates it. This runs several times for each batch and column. If it's
+/// inlined, most of finding the number happens while compiling.
+#[inline(always)]
+pub fn decode(decoder: Decoder) -> DecodeFn {
+    static DECODERS: [OnceLock<Kernel>; Decoder::COUNT] = [const { OnceLock::new() }; Decoder::COUNT];
+    unsafe { DECODERS[decoder.number()].get_or_init(|| compile(|| decoder.generate())).function() }
+}
+
+/// The kernel that finds strings which are stored in this way. The first caller generates it.
+pub fn decode_text(decoder: TextDecoder) -> TextDecodeFn {
+    static KERNELS: [OnceLock<Kernel>; TextDecoder::ALL.len()] = [const { OnceLock::new() }; TextDecoder::ALL.len()];
+    unsafe { KERNELS[decoder as usize].get_or_init(|| compile(|| decoder.generate())).function() }
+}
+
+/// The kernel that unpacks levels of nested columns with this many bits. The first caller generates it, as for the next ones.
+pub fn unpack_levels(width: usize) -> UnpackFn {
+    static KERNELS: [OnceLock<Kernel>; MOST_LEVEL_BITS + 1] = [const { OnceLock::new() }; MOST_LEVEL_BITS + 1];
+    unsafe { KERNELS[width].get_or_init(|| compile(|| levels::unpack(width))).function() }
+}
+
+/// The kernel that finds out which levels are large enough.
+pub fn levels_reached() -> ReachedFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(levels::reached)).function() }
+}
+
+/// The kernel that finds the levels where a list starts.
+pub fn level_starts() -> StartsFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(levels::starts)).function() }
+}
+
+/// The kernel that finds the row of each value in lists.
+pub fn level_rows() -> RowsFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(levels::rows)).function() }
+}
+
+/// The kernel that finds the numbers of this type that are the same as another one.
+pub fn same_numbers(of: Type) -> SameFn {
+    static KERNELS: SharedKernels<Type> = SharedKernels::new();
+    unsafe { KERNELS.get(number_like(of), lists::same) }
+}
+
+/// Of all types with numbers that are copied and compared in the same way, always the same one.
+pub fn number_like(of: Type) -> Type {
+    match of.stored() {
+        _ if of.is_float() => of,
+        ColumnType::Int32 => Type::Int32,
+        ColumnType::Int64 => Type::Int64,
+        ColumnType::Text => Type::Text,
+    }
+}
+
+/// The kernel that makes lists from the values of a column.
+pub fn make_lists(kind: RangesKind) -> RangesFn {
+    static KERNELS: SharedKernels<RangesKind> = SharedKernels::new();
+    unsafe { KERNELS.get(kind, lists::ranges) }
 }

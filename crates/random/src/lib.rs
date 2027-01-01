@@ -65,6 +65,10 @@ pub fn some_of<T>(seed: u64, ways: Vec<T>) -> Vec<T> {
 pub struct Random(pub u64);
 
 impl Random {
+    pub fn next(&mut self) -> u64 {
+        next(&mut self.0)
+    }
+
     pub fn below(&mut self, n: usize) -> usize {
         (next(&mut self.0) % n as u64) as usize
     }

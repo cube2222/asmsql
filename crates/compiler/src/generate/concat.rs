@@ -8,14 +8,9 @@
 //! ```
 
 use super::{calendar::SingleDate, division::{divide, rounded_down}};
-use crate::{
-    Arithmetic, Bounds, ConstantText, DateFunction, IntervalKind, SHORT_TEXT, Type,
-    calendar::DAY,
-    plan::infinities,
-    decode_text::{AFTER, copy},
-    text::{address, length, numbers_at},
-};
+use crate::{Arithmetic, Bounds, ConstantText, DateFunction, IntervalKind, SHORT_TEXT, Type, calendar::DAY, plan::infinities, text::{address, length, numbers_at}};
 use backend::{B16, BitRange, Builder, Cond, D2, H8, Label, Mask, P, S4, Val, Var, X};
+use kernels::generate::{copy::copy, decode_text::AFTER};
 use std::{array::from_fn, ops::Range};
 
 /// How much is written after the end of a text.

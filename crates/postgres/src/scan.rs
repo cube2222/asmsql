@@ -233,6 +233,8 @@ pub struct Expected {
     pub found: f64,
     /// Whether it finds them with an index, and never goes through a whole table.
     pub uses_index: bool,
+    /// What it would cost, where reading the next page of a table is 1.
+    pub cost: f64,
 }
 
 impl Expected {
@@ -240,9 +242,10 @@ impl Expected {
     fn new(lines: &[String]) -> Option<Expected> {
         let rows_of = |line: &String| line.split_once(" rows=")?.1.split(' ').next()?.parse::<f64>().ok();
         let rows = rows_of(lines.first()?)?;
+        let cost = lines.first()?.split_once("..")?.1.split(' ').next()?.parse().ok()?;
         let found = lines.iter().filter_map(rows_of).fold(rows, f64::max);
         let has = |text: &str| lines.iter().any(|line| line.contains(text));
-        Some(Expected { rows, found, uses_index: (has("Index Scan") || has("Index Only Scan")) && !has("Seq Scan") })
+        Some(Expected { rows, found, uses_index: (has("Index Scan") || has("Index Only Scan")) && !has("Seq Scan"), cost })
     }
 
     /// Whether a [single query](Plan::use_index) with an index is better than going through all pages. With more rows, both take about as long, and several connections can only share the second way.
@@ -264,6 +267,8 @@ pub struct Plan {
     parts: Vec<Filter>,
     /// If any rows do, how many are enough. Each range returns at most as many.
     enough: Option<usize>,
+    /// If only so many of the first rows in some order are needed, of each range. It starts with `ORDER BY`.
+    first: Option<(String, usize)>,
     /// Only the rows of so many percent of the pages, from everywhere in the table.
     sample: Option<f64>,
     /// Whether the first rows can be enough. Then the next range is only asked for if somebody wants it, so that there's usually nothing to cancel.
@@ -359,7 +364,7 @@ impl Plan {
         let pages = relation.pages.filter(|pages| !is_short && (filter.is_empty() || pages.all > PAGES_PER_CONNECTION));
         let rows_per_page = pages.map_or(1, |pages| pages.rows * pages.all.div_ceil(pages.most.max(1)).max(1));
         let table = format!("{}.{}", quoted(&relation.schema), quoted(&relation.name));
-        Plan { list, table, groups, filter, parts: vec![], enough, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page, most_groups: MOST_NUMBERS }
+        Plan { list, table, groups, filter, parts: vec![], enough, first: None, sample: None, can_end_early: false, shape, columns: columns.collect(), pages, rows_per_page, most_groups: MOST_NUMBERS }
     }
 
     fn sql(&self, range: Range) -> String {
@@ -371,7 +376,10 @@ impl Plan {
         };
         conditions.extend_from_slice(self.filter_of(range).conditions());
         let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
-        let limit = self.enough.map_or(String::new(), |enough| format!(" LIMIT {enough}"));
+        let limit = match &self.first {
+            Some((order, rows)) => format!(" {order} LIMIT {rows}"),
+            None => self.enough.map_or(String::new(), |enough| format!(" LIMIT {enough}")),
+        };
         let (list, groups) = match &self.groups {
             Some(Groups { rows, .. }) if range.as_rows => (rows, String::new()),
             Some(Groups { keys, .. }) if !keys.is_empty() => (&self.list, format!(" GROUP BY {keys}")),
@@ -379,6 +387,11 @@ impl Plan {
         };
         // With the same number, it's the same pages every time.
         let sample = self.sample.map_or(String::new(), |percent| format!(" TABLESAMPLE SYSTEM ({percent}) REPEATABLE (1)"));
+        // Otherwise, the server puts all columns that are needed together for each row, and only sorts them after that, which takes nearly twice as long. In partitions, several rows can have the same place,
+        // but a few more rows don't matter.
+        if self.first.is_some() && self.has_ranges() {
+            return format!("SELECT {list} FROM {table} WHERE ctid = ANY (ARRAY(SELECT ctid FROM {table}{filter}{limit}))", table = self.table);
+        }
         format!("SELECT {list} FROM {}{sample}{filter}{groups}{limit}", self.table)
     }
 
@@ -440,6 +453,17 @@ impl Plan {
     /// The same for a lot of keys, where each query gets some of them. All of these filters together are the one of the plan.
     pub fn use_index_for_parts(&mut self, parts: Vec<Filter>) {
         (self.pages, self.rows_per_page, self.parts) = (None, 1, parts);
+    }
+
+    /// Only so many of the first rows are needed.
+    pub fn only_first(&mut self, order: String, rows: usize) {
+        self.first = Some((order, rows));
+    }
+
+    /// The first rows, if an index has those where a column is null in another place than they're needed. So these rows get a query of their own, and the second one only runs if the first one
+    /// hasn't returned enough.
+    pub fn one_after_the_other(&mut self, parts: [Filter; 2]) {
+        self.use_index_for_parts(parts.into());
     }
 
     fn filter_of(&self, range: Range) -> &Filter {
@@ -670,7 +694,7 @@ impl Scan {
 
     /// Whether it only asks for one range at a time so far, because that may be enough. After a few of them, that isn't likely anymore.
     pub fn is_careful(&self) -> bool {
-        self.plan.can_end_early && self.ranges.size < MANY_PAGES
+        self.plan.can_end_early && self.ranges.size < MANY_PAGES || self.plan.first.is_some() && !self.plan.parts.is_empty()
     }
 
     /// Once somebody goes on, it's worth it to have more connections.
@@ -753,6 +777,8 @@ impl Scan {
             }
             Event::Done(_) => {
                 self.ranges.finished(busy.ranges[0], busy.started.elapsed());
+                let has_enough = self.plan.first.as_ref().is_some_and(|(_, rows)| !self.plan.parts.is_empty() && busy.rows >= *rows as u64);
+                self.ranges.is_done |= has_enough;
                 self.ranges.as_rows |= self.plan.returned_too_many_groups(busy.ranges[0], busy.rows);
                 // It may not have had any rows.
                 self.others_may_help();

@@ -25,6 +25,8 @@ pub enum Optimization {
     GroupingFirst,
     /// Tables that make groups of their own rows, such as those on a server.
     GroupingThere,
+    /// The same for the first rows in some order.
+    SortingThere,
     /// Outer joins that add nothing that's needed, or only the key of another one, and `DISTINCT` over rows that are different already.
     UnneededJoins,
     /// Conditions that are checked as early as possible.
@@ -38,7 +40,7 @@ pub enum Optimization {
 }
 
 impl Optimization {
-    pub const ALL: [Optimization; 15] = [
+    pub const ALL: [Optimization; 16] = [
         Optimization::Merging,
         Optimization::SingleRows,
         Optimization::ReadingInPlace,
@@ -49,6 +51,7 @@ impl Optimization {
         Optimization::TablesBetween,
         Optimization::GroupingFirst,
         Optimization::GroupingThere,
+        Optimization::SortingThere,
         Optimization::UnneededJoins,
         Optimization::EarlyConditions,
         Optimization::Narrowing,
@@ -71,6 +74,7 @@ impl std::fmt::Display for Optimization {
             Optimization::TablesBetween => "a table between others",
             Optimization::GroupingFirst => "grouping before joins",
             Optimization::GroupingThere => "grouping on a server",
+            Optimization::SortingThere => "sorting on a server",
             Optimization::UnneededJoins => "leaving out joins",
             Optimization::EarlyConditions => "moving conditions",
             Optimization::Narrowing => "filtering by a small table",

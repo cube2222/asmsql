@@ -1,8 +1,9 @@
 //! Puts lists together: two of them for `||`, or the texts of one for `array_to_string`. And the opposite, for `string_to_array`.
 
-use super::{END_WIDTH, HAS_NULLS, START, TextVars, entry_width, look::{Entry, ListVars, add_entries, bit, first_byte, for_each, load}, make::{copy_exactly, finish, header}};
-use crate::{ConstantText, Type, decode_text::copy, text::{equals, find::{Needle, each_match}, is_continuation, length, new::NewString, text_at}};
+use super::{TextVars, look::{Entry, ListVars, bit, for_each, load}, make::copy_exactly};
+use crate::{ConstantText, Type, text::{NewString, equals, find::{Needle, each_match}, is_continuation, length, text_at}};
 use backend::{Builder, Cond, P, Val, Var, X};
+use kernels::generate::{copy::copy, lists::{END_WIDTH, HAS_NULLS, START, add_entries, entry_width, finish, first_byte, header}};
 
 /// The most bytes of two lists together, from how many both have. If only one of them has nulls, there are bits for the values of the other one as well.
 pub fn longest(len: usize) -> usize {
@@ -149,7 +150,7 @@ impl Joined {
         let list = ListVars::new(f, list);
         let new = NewString::new(f, strings);
         if self.in_brackets {
-            new.append_constant(f, &ConstantText::new(b"["));
+            ConstantText::new(b"[").append_to(f, new);
         }
         let zero = f.mov_x_imm(0);
         let has_some = f.variable(zero);
@@ -159,7 +160,7 @@ impl Joined {
             }
             let first = f.label();
             f.branch_zero(has_some, first);
-            new.append_constant(f, &self.separator);
+            self.separator.append_to(f, new);
             f.place(first);
             let one = f.mov_x_imm(1);
             f.set(has_some, one);
@@ -168,7 +169,7 @@ impl Joined {
             (Entry::Null, None) => {}
             (Entry::Null, Some(null)) => {
                 separate(f);
-                new.append_constant(f, null);
+                null.append_to(f, new);
             }
             (Entry::Bytes { start, len }, _) => {
                 separate(f);
@@ -177,7 +178,7 @@ impl Joined {
             (Entry::Number(_), _) => unreachable!("it's a list of texts"),
         });
         if self.in_brackets {
-            new.append_constant(f, &ConstantText::new(b"]"));
+            ConstantText::new(b"]").append_to(f, new);
         }
         new.finish(f)
     }

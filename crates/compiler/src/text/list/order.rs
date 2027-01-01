@@ -15,9 +15,10 @@
 //! In texts, the bytes 0 and 1 are written as 1 1 and 1 2, so that 0 is always the end. No key is the start of another one, so anything can come after it, such as
 //! the list itself for `min` and `max`.
 
-use super::{END_WIDTH, Item, List, START, TextVars, entry_width, look::{Entry, ListVars, for_each}};
-use crate::{ColumnType, Type, float_order, text::{length, new::NewString, text_at}};
+use super::{Item, List, TextVars, look::{Entry, ListVars, for_each}};
+use crate::{ColumnType, Type, float_order, text::{NewString, length, text_at}};
 use backend::{B16, BitRange, Builder, Cond, Mask, P, Val, Var, X};
+use kernels::generate::lists::{END_WIDTH, START, entry_width};
 
 const END: u8 = 0;
 const VALUE: u8 = 1;

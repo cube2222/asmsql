@@ -34,8 +34,8 @@ Planned on 2027-01-01. Today, they're folders in `runtime`, with 9,000 and 5,800
 
 | Step | What moves | From |
 |---|---|---|
-| 1. **`kernels`: compression** | The kernels for Snappy, zstd and gzip, and everything around them: reading in pieces, writing for `COPY` | `compiler/src/{snappy,zstd,deflate}`, `runtime/src/{snappy,zstd,decompress,compress}` |
-| 2. **`kernels`: decoders** | Packed numbers, texts, levels, ranges of lists, picking values, and Bloom filters | `compiler/src/{decode,decode_text,levels,planes}.rs`, `runtime/src/{pick,bloom}.rs`, and a part of both `kernels.rs` |
+| 1. **`kernels`: compression** (done) | The kernels for Snappy, zstd and gzip, and everything around them: reading in pieces, writing for `COPY` | `compiler/src/{snappy,zstd,deflate}`, `runtime/src/{snappy,zstd,decompress,compress}` |
+| 2. **`kernels`: decoders** (done) | Packed numbers, texts, levels, ranges of lists, picking values, and Bloom filters | `compiler/src/{decode,decode_text,levels}.rs`, `runtime/src/{pick,bloom}.rs`, and a part of `runtime/src/kernels.rs`. Together with what they share with `compiler`: how texts, lists, intervals and large decimals are stored |
 | 3. **Parquet without the engine** | Nothing yet. What it still has from there gets another place, or goes through the interface: `Outputs`, `Picked`, `SameTexts` and its options | Within `runtime` |
 | 4. **The crate `parquet`** | `runtime/src/parquet`. The engine starts without it, and `main` adds it with `with_format` | `runtime` |
 | 5. **`kernels`: numbers and dates in texts,** which `CAST` needs as well | Reading values, and looking for the marks of CSV and JSON | `compiler/src/lines`, and a few helpers from `text` |
@@ -131,6 +131,8 @@ struct ReadWith<'s> {
 | **`Table::sample`** and `is_for_one_thread` | Only for tables without pieces: rows from many places, for estimates, and whether it's so small that one thread is enough |
 | **`Table::most_keys`** | With how many keys of a join it gets a list of them. For files, 10,000 are enough to skip row groups. A server can want far more, because it can look them up |
 | **`Table::grouped`** | A table of groups of its rows, which are made where the rows are. The same group can come several times, and the engine groups them once more. It's the only one where the engine can't check anything again, so the table has to say no unless it does exactly the same. An answer is needed right away |
+| **`Table::first_rows`** | The same table with only the first rows in some order, for `ORDER BY ... LIMIT`. More rows don't matter, because the engine still sorts them |
+| **`Table::different`, `is_exact`** | What the two before need: about how many different values a column has, and whether the table checks some conditions exactly as the engine does |
 | **`Table::other_types`** | Which columns have another type in a file, or aren't there. The engine casts them |
 | **`Thread`** | Buffers that a thread keeps from one part to the next, and giving some of its part to a thread that has nothing to do |
 

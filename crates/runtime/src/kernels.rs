@@ -2,30 +2,13 @@
 
 use backend::Kernel;
 use compiler::{
-    ConvertFn, Converter, CopyFn, DecodeFn, Decoder, KeyFindFn, KeyFinder, NullsFn, SortFn, Sorter, TextDecodeFn, TextDecoder, copy_matches, csv,
-    ColumnType, Type,
+    ConvertFn, Converter, CopyFn, KeyFindFn, KeyFinder, NullsFn, SortFn, Sorter, copy_matches, csv,
     json::{self, BracketsFn, JsonFindFn, JsonFinder, UnescapeFn},
-    levels::{self, MOST_LEVEL_BITS, ReachedFn, RowsFn, StartsFn, UnpackFn},
-    lists::{self, RangesFn, RangesKind, SameFn},
     planes::{self, DifferencesFn, PlaneKernel, PlanesFn},
 };
 pub use extension::{Compiled, compile, working_time};
 use extension::SharedKernels;
 use std::sync::OnceLock;
-
-/// The kernel for a decoder. The first caller generates it. This runs several times for each batch and column. If it's
-/// inlined, most of finding the number happens while compiling.
-#[inline(always)]
-pub fn decode(decoder: Decoder) -> DecodeFn {
-    static DECODERS: [OnceLock<Kernel>; Decoder::COUNT] = [const { OnceLock::new() }; Decoder::COUNT];
-    unsafe { DECODERS[decoder.number()].get_or_init(|| compile(|| decoder.generate())).function() }
-}
-
-/// The kernel that finds strings which are stored in this way. The first caller generates it.
-pub fn decode_text(decoder: TextDecoder) -> TextDecodeFn {
-    static KERNELS: [OnceLock<Kernel>; TextDecoder::ALL.len()] = [const { OnceLock::new() }; TextDecoder::ALL.len()];
-    unsafe { KERNELS[decoder as usize].get_or_init(|| compile(|| decoder.generate())).function() }
-}
 
 /// The kernel that converts fields of text files. The first caller generates it.
 pub fn converter(converter: Converter) -> ConvertFn {
@@ -81,12 +64,6 @@ pub fn unescape(has_many: bool) -> UnescapeFn {
     unsafe { KERNELS[has_many as usize].get_or_init(|| compile(|| json::unescape(has_many))).function() }
 }
 
-/// The kernel that unpacks levels of nested columns with this many bits. The first caller generates it, as for the next ones.
-pub fn unpack_levels(width: usize) -> UnpackFn {
-    static KERNELS: [OnceLock<Kernel>; MOST_LEVEL_BITS + 1] = [const { OnceLock::new() }; MOST_LEVEL_BITS + 1];
-    unsafe { KERNELS[width].get_or_init(|| compile(|| levels::unpack(width))).function() }
-}
-
 /// The kernels that split rows into their bytes, and that put them together again.
 pub fn planes(kernel: PlaneKernel) -> PlanesFn {
     static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
@@ -97,46 +74,6 @@ pub fn planes(kernel: PlaneKernel) -> PlanesFn {
 pub fn differences() -> DifferencesFn {
     static KERNEL: OnceLock<Kernel> = OnceLock::new();
     unsafe { KERNEL.get_or_init(|| compile(planes::differences)).function() }
-}
-
-/// The kernel that finds out which levels are large enough.
-pub fn levels_reached() -> ReachedFn {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    unsafe { KERNEL.get_or_init(|| compile(levels::reached)).function() }
-}
-
-/// The kernel that finds the levels where a list starts.
-pub fn level_starts() -> StartsFn {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    unsafe { KERNEL.get_or_init(|| compile(levels::starts)).function() }
-}
-
-/// The kernel that finds the row of each value in lists.
-pub fn level_rows() -> RowsFn {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    unsafe { KERNEL.get_or_init(|| compile(levels::rows)).function() }
-}
-
-/// The kernel that finds the numbers of this type that are the same as another one.
-pub fn same_numbers(of: Type) -> SameFn {
-    static KERNELS: SharedKernels<Type> = SharedKernels::new();
-    unsafe { KERNELS.get(number_like(of), lists::same) }
-}
-
-/// Of all types with numbers that are copied and compared in the same way, always the same one.
-pub fn number_like(of: Type) -> Type {
-    match of.stored() {
-        _ if of.is_float() => of,
-        ColumnType::Int32 => Type::Int32,
-        ColumnType::Int64 => Type::Int64,
-        ColumnType::Text => Type::Text,
-    }
-}
-
-/// The kernel that makes lists from the values of a column.
-pub fn make_lists(kind: RangesKind) -> RangesFn {
-    static KERNELS: SharedKernels<RangesKind> = SharedKernels::new();
-    unsafe { KERNELS.get(kind, lists::ranges) }
 }
 
 /// The kernel for a step of sorting. The first caller generates it.

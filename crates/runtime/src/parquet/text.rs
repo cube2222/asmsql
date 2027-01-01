@@ -10,14 +10,10 @@ use super::{
     strings::{StringBuffers, Strings},
     wide::{WideBuffers, WideKind, WideNumbers},
 };
-use crate::{
-    broken::require,
-    limit::{Buffer, ReadMemory},
-    pick::{ROOM, find_some, pick, pick_at},
-    sink::BATCH,
-};
-use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK};
+use crate::{broken::require, limit::{Buffer, ReadMemory}, sink::BATCH};
+use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_SLACK};
 use extension::{Dictionary, TextValues, Texts};
+use ::kernels::{TEXT_DECODE_SLACK, pick::{ROOM, find_some, pick, pick_at}};
 use std::ptr::null;
 
 const _: () = assert!(TEXT_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);

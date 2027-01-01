@@ -8,7 +8,7 @@
 //! First, [`TextGroups::Measure`] says how long all of this can get. So nothing ever has to grow, and the new texts come right after each other. The first row of
 //! each group then gets the new text in place of its own.
 
-use super::{Bytes, ConstantText, TextVars, new::NewString};
+use super::{Bytes, ConstantText, NewString, TextVars};
 use crate::{KeyEnd, generate::branch_if_different};
 use backend::{Builder, Cond, Function, P, Var, X};
 use std::mem::offset_of;
@@ -131,7 +131,7 @@ fn join(at: usize, group: KeyEnd, texts: &[usize], separator: &ConstantText) -> 
     let (text_first, text_rest) = f.ldp_x(place, 0);
     let text = TextVars { first: f.variable(text_first), rest: f.variable(text_rest), place: f.variable(place) };
     new.append_text(f, text);
-    new.append_constant(f, separator);
+    separator.append_to(f, new);
     let here = f.get(row);
     f.set(before, here);
     let after = f.add_p_imm(pairs, PAIR);

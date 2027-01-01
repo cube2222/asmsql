@@ -15,7 +15,7 @@ use crate::{
     wanted::InFiles,
 };
 use compiler::{Facts, Scan, Schema, Type};
-use extension::{BoxFuture, End, Grouping, Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
+use extension::{BoxFuture, End, FirstRows, Grouping, Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
 use std::{
     collections::{BTreeSet, HashSet},
     io,
@@ -231,6 +231,11 @@ impl FileTable {
     pub fn grouped(&self, wanted: &Grouping) -> Option<FileTable> {
         let groups = self.contents.clone().grouped(wanted)?;
         Some(FileTable::without_files(&format!("groups of {}", self.first), groups))
+    }
+
+    /// See [`extension::Table::first_rows`]. Only for a table without files.
+    pub fn first_rows(&self, wanted: &FirstRows) -> Option<FileTable> {
+        Some(FileTable::without_files(&self.first, self.contents.clone().first_rows(wanted)?))
     }
 
     /// What one of its columns is called, and the file that says so.

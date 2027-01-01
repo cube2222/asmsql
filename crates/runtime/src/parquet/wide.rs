@@ -11,12 +11,9 @@ use super::{
     metadata::{Encoding, Page, Physical, wide},
     strings::{BatchMemory, StringBuffers},
 };
-use crate::{Error, broken::{fail, require}, kernels::decode, limit::{Buffer, ReadMemory}};
-use compiler::{
-    Bytes, ColumnType, Conversion, Decoder, ROWS_PER_STEP, Type,
-    intervals::{IN_FILE, LONG, is_cut},
-    large, uuid,
-};
+use crate::{Error, broken::{fail, require}, limit::{Buffer, ReadMemory}};
+use compiler::{Bytes, ColumnType, ROWS_PER_STEP, Type, large};
+use ::kernels::{cached::decode, generate::{decode::{Conversion, Decoder}, intervals::{IN_FILE, LONG, is_cut}, uuid}};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// How much memory one of them can need.

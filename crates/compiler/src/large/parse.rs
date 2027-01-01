@@ -4,13 +4,14 @@
 //! "-1234567890123456789.25"  →  1234567890123456, 78925  →  1234567890123456 * 10^5 + 78925, without its point
 //! ```
 
-use super::{LARGEST, kernel::{Results, Wide, add, negate_if}, to_text};
+use super::{LARGEST, kernel::add, to_text};
 use crate::{
     Bytes, TextWork,
     lines::{OfValues, Source, no_digits, nibbles, numbers::{self, MOST_DIGITS, POWERS, combine_all, load, moved_to_end, skip_sign, without_point}, parse::wide_number},
     text::parse::InTexts,
 };
 use backend::{B16, Builder, Cond, Function, P, Val, Var, X};
+use kernels::generate::large::{Results, Wide, negate_if};
 use std::{mem::offset_of, ops::Range};
 
 /// The first number with more digits than this.

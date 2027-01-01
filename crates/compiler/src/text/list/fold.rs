@@ -3,9 +3,10 @@
 //!
 //! The place of a null has a 0, so sums don't have to know which values are null.
 
-use super::{Item, List, ListVars, TextVars, entry_width, look::{Entry, for_each}};
+use super::{Item, List, ListVars, TextVars, look::{Entry, for_each}};
 use crate::{ColumnType, Type, float_order, from_float_order, generate::first_bytes, text::{compare_texts, no_result, text_at}};
 use backend::{B16, BitRange, Builder, Cond, D, D2, Mask, P, Q, S4, Val, Var, X};
+use kernels::generate::lists::entry_width;
 use std::{array::from_fn, sync::LazyLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

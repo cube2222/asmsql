@@ -1,8 +1,9 @@
 //! UUIDs: 128 bits as 36 characters, such as `0b7e1a3c-52f4-4c1d-9a6e-3f0d2b8c7e55`. Those from `uuid()` are random, apart from the six bits that say that it's one of these
 //! ([version 4](https://www.rfc-editor.org/rfc/rfc9562#name-uuid-version-4)). Parquet files have the 16 bytes, and both forms have the same order.
 
-use super::{SHORT_TEXT, text_at};
+use super::texts::{self, text_at};
 use backend::{B16, Builder, P, Q, Val, Var, X};
+use extension::SHORT_TEXT;
 use std::{array::from_fn, ops::Range};
 
 /// How long the text is.
@@ -15,7 +16,7 @@ pub const IN_FILE: usize = 16;
 
 /// What [`write`] reads apart from its arguments.
 pub fn memory() -> Range<usize> {
-    super::constants()
+    texts::constants()
 }
 
 /// Which bits of the bytes have a fixed value, and these values.

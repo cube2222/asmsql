@@ -1,22 +1,11 @@
-//! Decimals that can need more than 64 bits.
-//!
-//! Only some of them do, so that's a [type](crate::Type::LargeDecimal) of its own. While something is calculated, they're a pair of numbers. Everywhere else, they're like a
-//! text whose bytes are in the order of the numbers. So everything that knows texts can sort them, group by them, and pass them on:
-//!
-//! ```text
-//! 12 bytes: the number with 96 bits, with the most significant byte first and the sign flipped. The first byte is never 0 or 255
-//! 17 bytes: 0 for a negative number and 255 for the others, and then 128 bits in the same way
-//! ```
-//!
-//! That's the same as a short text, so it doesn't need any other memory. Only numbers from about 3.9 * 10^28 on take the second way. There's a single way to write each
-//! number, so two of them are equal if their bytes are.
+//! Functions of decimals that can need more than 64 bits. While something is calculated, they're a pair of numbers. How they're stored is [here](kernels::generate::large).
 
 mod kernel;
 pub(crate) mod parse;
 
-use crate::{Arithmetic, Bounds, Bytes, SHORT_TEXT, Type, plan::power_of_ten};
-pub(crate) use kernel::decoder;
+use crate::{Arithmetic, Bounds, Type, plan::power_of_ten};
 pub use extension::LARGEST;
+pub use kernels::generate::large::{LONGEST, from_bytes, is_short, to_bytes, to_text};
 use std::fmt;
 
 /// What's calculated from one or two decimals, of which some have 64 bits. It's a [function of a row](crate::RowFunction), and the large ones come first.
@@ -149,52 +138,6 @@ fn to_float(number: i128, scale: u8) -> f64 {
     format!("{number}e-{scale}").parse().expect("it's a number")
 }
 
-/// The sign of a number with 96 bits.
-const SIGN: i128 = 1 << 95;
-
-/// How many different numbers have the same first byte.
-const OF_BYTE: i128 = 1 << 88;
-
-/// How many bytes the largest ones have.
-pub const LONGEST: usize = 17;
-
-/// Whether 12 bytes are enough.
-pub fn is_short(number: i128) -> bool {
-    (OF_BYTE - SIGN..SIGN - OF_BYTE).contains(&number)
-}
-
-pub fn to_bytes(number: i128) -> Vec<u8> {
-    if is_short(number) {
-        return (number + SIGN).to_be_bytes()[4..].to_vec();
-    }
-    [&[if number < 0 { 0 } else { u8::MAX }][..], &(number as u128 ^ 1 << 127).to_be_bytes()].concat()
-}
-
-pub fn from_bytes(bytes: &[u8]) -> i128 {
-    let number = bytes.iter().skip((bytes.len() > 12) as usize).fold(0, |number, byte| number << 8 | *byte as u128);
-    if bytes.len() > 12 { (number ^ 1 << 127) as i128 } else { number as i128 - SIGN }
-}
-
-/// The same as a text. If it's a long one, that uses some of this memory. If it has more than 38 digits, the text is empty.
-///
-/// # Safety
-/// There has to be room for [`LONGEST`] bytes.
-pub unsafe fn to_text(number: i128, memory: &mut *mut u8) -> Bytes {
-    if number.unsigned_abs() > LARGEST as u128 {
-        return Bytes::default();
-    }
-    let bytes = to_bytes(number);
-    if bytes.len() <= SHORT_TEXT {
-        return Bytes::new(&bytes);
-    }
-    unsafe {
-        let start = *memory;
-        start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-        *memory = start.add(bytes.len());
-        Bytes::new(std::slice::from_raw_parts(start, bytes.len()))
-    }
-}
-
 /// Writes one with this many digits after the point, like all other decimals.
 pub fn write(f: &mut dyn fmt::Write, number: i128, scale: u8) -> fmt::Result {
     if scale == 0 {
@@ -213,22 +156,6 @@ pub fn printed(number: i128, scale: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bytes_have_the_order_of_the_numbers() {
-        let largest = 10i128.pow(38) - 1;
-        let near = |number: i128| (-3..=3).map(move |more| number + more);
-        let ends = [0, 1 << 31, 1 << 32, 1 << 63, 1 << 64, 1 << 88, SIGN - OF_BYTE, SIGN, 1 << 96, 1 << 120, largest - 3];
-        let mut numbers: Vec<i128> = ends.into_iter().flat_map(|end| [end, -end]).flat_map(near).collect();
-        numbers.sort();
-        numbers.dedup();
-        let bytes: Vec<Vec<u8>> = numbers.iter().map(|number| to_bytes(*number)).collect();
-        assert!(bytes.is_sorted_by(|a, b| a < b));
-        for (number, bytes) in numbers.iter().zip(&bytes) {
-            assert_eq!(from_bytes(bytes), *number);
-            assert_eq!(bytes.len(), if is_short(*number) { 12 } else { LONGEST }, "{number}");
-        }
-    }
 
     #[test]
     fn pieces_add_up_to_the_sum() {

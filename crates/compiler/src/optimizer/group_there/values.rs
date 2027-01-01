@@ -1,6 +1,6 @@
 //! What a query needs of the groups of a table, and how it calculates everything else from that.
 
-use super::{MakesGroups, average};
+use super::{super::CanHelp, average};
 use crate::{Aggregate, Arithmetic, Bounds, Column, Comparison, Expr, ExprKind, Type, front_end::types};
 use extension::{Key, Partial};
 use std::ops::Range;
@@ -10,7 +10,7 @@ const LATER: usize = 1 << 32;
 
 /// The groups of a table while it's decided what they need.
 pub struct Groups<'a> {
-    table: &'a dyn MakesGroups,
+    table: &'a dyn CanHelp,
     /// The columns of all tables of the query, and which ones are those of this table. All others are the same for a whole group, because they're those of a row that it's joined with.
     columns: &'a [Column],
     own: Range<usize>,
@@ -63,7 +63,7 @@ pub fn placed(column: usize, own: &Range<usize>, width: usize) -> usize {
 }
 
 impl<'a> Groups<'a> {
-    pub fn new(table: &'a dyn MakesGroups, columns: &'a [Column], own: Range<usize>, can_be_missing: bool, first_total: usize) -> Self {
+    pub fn new(table: &'a dyn CanHelp, columns: &'a [Column], own: Range<usize>, can_be_missing: bool, first_total: usize) -> Self {
         Groups { table, columns, own, can_be_missing, keys: vec![], partial: vec![], totals: vec![], first_total, has_constants: false }
     }
 

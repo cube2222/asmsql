@@ -1,11 +1,11 @@
 //! Compares the kernels for the levels of nested columns with simple versions.
 
-use crate::common::{Random, range};
 use backend::{Function, Kernel, Pool};
-use compiler::levels::{LEVELS_AT_ONCE, MOST_LEVEL_BITS, PACKED_SLACK, POSITIONS_SLACK, ReachedFn, RowsFn, StartsFn, UnpackFn, reached, rows, starts, unpack};
+use kernels::generate::levels::{LEVELS_AT_ONCE, MOST_LEVEL_BITS, PACKED_SLACK, POSITIONS_SLACK, ReachedFn, RowsFn, StartsFn, UnpackFn, reached, rows, starts, unpack};
+use random::Random;
 use std::ops::Range;
 
-fn ints<T>(numbers: &[T]) -> Range<usize> {
+fn range<T>(numbers: &[T]) -> Range<usize> {
     let numbers = numbers.as_ptr_range();
     numbers.start as usize..numbers.end as usize
 }
@@ -68,7 +68,7 @@ fn levels_that_are_large_enough() {
             let mut bits = vec![0x5555u64; levels.len() / 64];
             let arguments = [levels.as_ptr() as u64, count as u64, least as u64, bits.as_mut_ptr() as u64];
             let found = if interpreted {
-                unsafe { function.interpret(&arguments, &[range(&levels), ints(&bits)]) as usize }
+                unsafe { function.interpret(&arguments, &[range(&levels), range(&bits)]) as usize }
             } else {
                 unsafe { kernel.function::<ReachedFn>()(levels.as_ptr(), count, least, bits.as_mut_ptr()) }
             };
@@ -92,7 +92,7 @@ fn where_lists_start() {
             let mut positions = vec![7; expected.len() + POSITIONS_SLACK];
             let arguments = [levels.as_ptr() as u64, count as u64, limit as u64, positions.as_mut_ptr() as u64];
             let found = if interpreted {
-                unsafe { function.interpret(&arguments, &[range(&levels), ints(&positions)]) as usize }
+                unsafe { function.interpret(&arguments, &[range(&levels), range(&positions)]) as usize }
             } else {
                 unsafe { kernel.function::<StartsFn>()(levels.as_ptr(), count, limit, positions.as_mut_ptr()) }
             };
@@ -119,7 +119,7 @@ fn rows_of_values() {
             let (mut rows, mut positions) = (vec![7u32; expected.len() + 1], vec![7u32; expected.len() + 1]);
             let found = if interpreted {
                 let arguments = [repetition.as_ptr() as u64, definition.as_ptr() as u64, count as u64, least as u64, first as u64, rows.as_mut_ptr() as u64, positions.as_mut_ptr() as u64];
-                unsafe { function.interpret(&arguments, &[range(&repetition), range(&definition), ints(&rows), ints(&positions)]) as usize }
+                unsafe { function.interpret(&arguments, &[range(&repetition), range(&definition), range(&rows), range(&positions)]) as usize }
             } else {
                 unsafe { kernel.function::<RowsFn>()(repetition.as_ptr(), definition.as_ptr(), count, least, first, rows.as_mut_ptr(), positions.as_mut_ptr()) }
             };

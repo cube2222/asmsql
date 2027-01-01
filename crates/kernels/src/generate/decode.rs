@@ -3,8 +3,9 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use crate::{Arithmetic, Bytes, ColumnType, calendar::DAY, generate::division::rounded_down, intervals, large, text::text_at, uuid};
+use super::{division::divide_down, intervals, large, texts::text_at, uuid};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
+use extension::{Bytes, ColumnType, calendar::DAY};
 use std::array::from_fn;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,10 +19,10 @@ pub enum Decoder {
     /// to 64 bits for both types, because some writers don't let them wrap around.
     Delta { ty: ColumnType, width: usize },
     /// Decimals as bytes: signed integers of `bytes` bytes, with the most significant one first. If they don't fit in
-    /// the type, their first bits are lost, and `extra` isn't used. For text, that's what [large ones](crate::large) are
-    /// stored as, and `extra` is memory for [`LONGEST`](crate::large::LONGEST) bytes of each value.
+    /// the type, their first bits are lost, and `extra` isn't used. For text, that's what [large ones](super::large) are
+    /// stored as, and `extra` is memory for [`LONGEST`](super::large::LONGEST) bytes of each value.
     BigEndian { ty: ColumnType, bytes: usize },
-    /// Months, days and milliseconds with 32 bits each, as an [interval with parts](crate::intervals). `extra` is memory for [`LONG`](crate::intervals::LONG) bytes of
+    /// Months, days and milliseconds with 32 bits each, as an [interval with parts](super::intervals). `extra` is memory for [`LONG`](super::intervals::LONG) bytes of
     /// each value. Those that are too long are empty.
     Intervals,
     /// [UUIDs](uuid) with 16 bytes as texts. `extra` is memory for [`LEN`](uuid::LEN) bytes of each value.
@@ -51,11 +52,11 @@ pub enum Conversion {
     Time(TimeUnit),
     /// The low half is a number without a sign.
     Unsigned32,
-    /// All of it is one, for a [`Type::UInt64`](crate::Type::UInt64).
+    /// All of it is one, for a [`Type::UInt64`](extension::Type::UInt64).
     Unsigned64,
     /// 16 bytes that become a text, see [`uuid`].
     Uuid,
-    /// This many bytes, for a [`Type::Blob`](crate::Type::Blob).
+    /// This many bytes, for a [`Type::Blob`](extension::Type::Blob).
     Bytes(u32),
 }
 
@@ -506,7 +507,7 @@ fn timestamps(f: &mut Builder, unit: TimeUnit, input: Var<P>, out: Var<P>) {
     }
     for i in 0..8 {
         let (time, day) = (f.ldur_x(input, i * 12), f.ldur_w(input, i * 12 + 8));
-        let time = rounded_down(f, Arithmetic::Floor, time, 1000);
+        let time = divide_down(f, time, 1000);
         let (start, size) = (f.constant::<X>(JULIAN_START as u64), f.constant::<X>(DAY as u64));
         let day = f.sub_x(day, start);
         let result = f.madd_x(day, size, time);

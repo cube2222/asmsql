@@ -1,10 +1,8 @@
 //! Definition levels, which say for each row of an optional column whether it has a value.
 
 use super::thrift::Reader;
-use crate::{broken::require, kernels::{levels_reached, unpack_levels}};
-#[cfg(test)]
-use compiler::levels::PACKED_SLACK;
-use compiler::levels::LEVELS_AT_ONCE;
+use crate::broken::require;
+use ::kernels::{cached::{levels_reached, unpack_levels}, generate::levels::LEVELS_AT_ONCE};
 
 /// What the definition levels of a column mean, if there are no lists. Such a level says how much of what's around a value is there: for a field of a struct that can be null
 /// as well, it's 0 without the struct, 1 if only the field is null, and 2 for a value.
@@ -39,7 +37,7 @@ enum Run {
 const UNPACKED: usize = 1024;
 
 impl<'a> Levels<'a> {
-    /// There have to be [`PACKED_SLACK`] more bytes after the data.
+    /// There have to be [`PACKED_SLACK`](::kernels::generate::levels::PACKED_SLACK) more bytes after the data.
     pub fn new(data: &'a [u8], Definition { present, most }: Definition) -> Self {
         Levels { reader: Reader::new(data), present, width: (u8::BITS - most.leading_zeros()) as usize, run: Run::Null, left: 0 }
     }
@@ -148,6 +146,7 @@ pub fn bits_at(data: &[u8], bit: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::kernels::generate::levels::PACKED_SLACK;
 
     #[test]
     fn levels_in_pieces() {

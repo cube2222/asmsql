@@ -9,7 +9,7 @@
 //!                " ", 0 → write 4 bytes, and go on in the same place
 //! ```
 
-use super::{NEW_TEXT_SLACK, TextVars, WorkSize, length, new::NewString};
+use super::{NEW_TEXT_SLACK, TextVars, WorkSize, NewString, length};
 use backend::{BitRange, Builder, Cond, P, Val, Var, X};
 use std::{collections::HashMap, fmt, ops::Range, sync::Arc};
 

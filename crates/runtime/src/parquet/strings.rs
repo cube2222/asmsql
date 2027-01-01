@@ -5,13 +5,9 @@ use super::{
     content::{Content, PageBuffer},
     metadata::Encoding,
 };
-use crate::{
-    broken::{broken, require},
-    kernels::decode_text,
-    limit::{Buffer, Counted, ReadMemory},
-    pick::pick_at,
-};
-use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecoder, TextInput};
+use crate::{broken::{broken, require}, limit::{Buffer, Counted, ReadMemory}};
+use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_SLACK};
+use ::kernels::{TEXT_DECODE_SLACK, cached::decode_text, generate::decode_text::{TextDecoder, TextInput}, pick::pick_at};
 use std::{
     ptr::{null, null_mut},
     slice::{from_raw_parts, from_raw_parts_mut},

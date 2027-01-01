@@ -6,7 +6,7 @@ use crate::{
     broken::catch,
     chosen::ChosenTable,
     copy::{Copy, Target},
-    groups_there::TablesOfGroups,
+    helping::MadeTables,
     limit::{QueryMemory, Reservation},
     made::{Making, OnDisk},
     progression::ProgressionTable,
@@ -37,8 +37,8 @@ pub struct Execution<'a> {
     /// The tables of the statement, and what they are called there.
     tables: &'a [Arc<Table>],
     names: &'a [String],
-    /// More tables, which are groups that some of them make. Their numbers come after those.
-    groups: TablesOfGroups,
+    /// More tables, which some of them have made. Their numbers come after those.
+    made: MadeTables,
     memory: &'a QueryMemory,
     /// What it says while it runs, see [`Notes`].
     notes: Notes,
@@ -54,7 +54,7 @@ pub struct Execution<'a> {
 
 impl<'a> Execution<'a> {
     pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, notes: Notes) -> Self {
-        Execution { engine, tables, names: &[], groups: TablesOfGroups::default(), memory, notes, stored: HashMap::new(), on_disk: None, copy: None, seed: 0 }
+        Execution { engine, tables, names: &[], made: MadeTables::default(), memory, notes, stored: HashMap::new(), on_disk: None, copy: None, seed: 0 }
     }
 
     pub fn copying(self, copy: Option<&'a Copy<'a>>) -> Self {
@@ -84,8 +84,8 @@ impl<'a> Execution<'a> {
         let options = OptimizerOptions { takes_notes: self.notes != Notes::None, explains: self.notes == Notes::WithPlans, ..self.engine.options.optimizer.clone() };
         let source = |(number, table): (usize, &Arc<Table>)| {
             let name = self.names.get(number).cloned().unwrap_or_default();
-            let groups = self.groups.of(table, &name, self.tables.len(), options.explains);
-            let source = Source { groups, ..table.source(name) };
+            let helper = self.made.of(table, &name, self.tables.len(), options.explains);
+            let source = Source { helper, ..table.source(name) };
             if options.explains { source.with_columns(&table.schema()) } else { source }
         };
         let sources = self.tables.iter().enumerate().map(source).collect();
@@ -375,7 +375,7 @@ impl<'a> Execution<'a> {
     /// For the record.
     fn name(&self, origin: &Origin) -> String {
         match origin {
-            Origin::Table(number) if let Some(groups) = number.checked_sub(self.tables.len()) => self.groups.name(groups),
+            Origin::Table(number) if let Some(made) = number.checked_sub(self.tables.len()) => self.made.name(made),
             Origin::Table(number) => self.names.get(*number).cloned().unwrap_or_default(),
             Origin::Stored(part) => format!("part {part}"),
             Origin::Union { sides, .. } => sides.iter().map(|side| self.name(&side.origin)).collect::<Vec<_>>().join(" ∪ "),
@@ -390,7 +390,7 @@ impl<'a> Execution<'a> {
 
     fn table(&self, origin: &Origin, facts: &Facts) -> Arc<Table> {
         match origin {
-            Origin::Table(number) if let Some(groups) = number.checked_sub(self.tables.len()) => self.groups.table(groups),
+            Origin::Table(number) if let Some(made) = number.checked_sub(self.tables.len()) => self.made.table(made),
             Origin::Table(number) => self.tables[*number].clone(),
             Origin::Stored(part) => self.stored[part].0.clone(),
             Origin::Constants(constants) => Arc::new(constant_table(constants, facts).into()),

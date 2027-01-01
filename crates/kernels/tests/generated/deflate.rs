@@ -1,7 +1,9 @@
 //! Runs the kernels for DEFLATE on random data, in the interpreter to check what memory they access, and as machine code. How they work together is tested in the runtime, with real files.
 
 use backend::{Function, Kernel, Pool};
-use kernels::generate::deflate::{COPY_SLACK, Copier, CopyFn, Copying, DISTANCE_BITS, DecodeFn, Decoding, Distance, LONGEST, Missing, PARTS, SYMBOL_BITS, Symbol, TRACE_SLACK, Token, TraceFn, Tracing, WINDOW, copier, decoder, tracer};
+use kernels::{
+    generate::deflate::{COPY_SLACK, Copier, CopyFn, Copying, DISTANCE_BITS, DecodeFn, Decoding, Distance, LONGEST, Missing, PARTS, SYMBOL_BITS, Symbol, TRACE_SLACK, Token, TraceFn, Tracing, WINDOW, copier, decoder, tracer},
+};
 use std::{array::from_fn, ops::Range};
 
 struct Random(u64);

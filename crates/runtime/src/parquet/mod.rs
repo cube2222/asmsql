@@ -31,7 +31,7 @@ use extension::{
 };
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, ColumnType, Conversion, StructFields, UnsupportedColumn, grouped, lists::values_of};
+use compiler::{ColumnBatch, ColumnType, StructFields, UnsupportedColumn, grouped};
 use content::{PADDING, PageBuffer};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
 use parts::{Opening, Part, PartOptions, Sharing, Work};
@@ -42,6 +42,7 @@ use present::{PresentBuffers, PresentReader, PresentValues};
 pub use runs::bits_at;
 use runs::Definition;
 use search::Searches;
+use ::kernels::generate::{decode::Conversion, lists::values_of};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, VecDeque},

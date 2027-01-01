@@ -8,16 +8,14 @@ use super::{
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
-use crate::{
-    ColumnType,
-    broken::require,
-    kernels::decode,
-    limit::{Buffer, ReadMemory},
-    pick::{find_present, pick_at},
-    sink::BATCH,
-};
+use crate::{ColumnType, broken::require, limit::{Buffer, ReadMemory}, sink::BATCH};
 use extension::NumberDictionary;
-use compiler::{Bytes, ColumnBatch, Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, ROWS_PER_STEP, TimeUnit, levels::PACKED_SLACK};
+use compiler::{Bytes, ColumnBatch, ROWS_PER_STEP};
+use ::kernels::{
+    cached::decode,
+    generate::{decode::{Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit}, levels::PACKED_SLACK},
+    pick::{find_present, pick_at},
+};
 use std::{
     array::from_fn,
     ptr::{null, null_mut},

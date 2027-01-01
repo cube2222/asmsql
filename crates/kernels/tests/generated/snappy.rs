@@ -2,8 +2,8 @@
 //! memory they access, and as machine code. The same goes for the compressor, with random bytes.
 
 use backend::{Kernel, Pool};
-use kernels::generate::snappy::{
-    CompressFn, CompressorState, FIRST_CHUNK, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables, snappy_compressor,
+use kernels::{
+    generate::snappy::{CompressFn, CompressorState, FIRST_CHUNK, SNAPPY_BLOCK, SNAPPY_COMPRESSOR_SLACK, SNAPPY_PLACES, SNAPPY_SLACK, SNAPPY_TAIL, Snappy, SnappyFn, SnappyState, SnappyTables, snappy_compressor},
 };
 use std::{mem::MaybeUninit, ops::Range};
 

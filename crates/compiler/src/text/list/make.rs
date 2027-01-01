@@ -1,28 +1,15 @@
 //! Makes new lists: from the values of a row, or from a part of another list.
 
-use super::{END_WIDTH, HAS_NULLS, START, TextVars, entry_width, look::{ListVars, add_entries, bit, first_byte, load}};
-use crate::{SHORT_TEXT, Type, decode_text::copy, text::{TextWork, new::NewString, numbers_at}};
+use super::{TextVars, look::{ListVars, bit, load}};
+use crate::{Type, text::{NewString, TextWork}};
 use backend::{BitRange, Builder, Cond, Function, Mask, P, Val, Var, X};
+use kernels::generate::{copy::copy, lists::{END_WIDTH, START, add_entries, entry_width, finish, first_byte, header}};
 use std::mem::offset_of;
 
 const WORD: usize = 8;
 
 /// Up to how many texts have code of their own in [`kernel`].
 const FEW: usize = 8;
-
-/// The two numbers of a list that was written to `strings`, given how many bytes it has. If they are all that's needed of it, the next one takes its place.
-pub fn finish(f: &mut Builder, header: Val<X>, len: Val<X>, strings: Var<P>) -> [Val<X>; 2] {
-    let (first, rest) = (f.add_x_lsl(len, header, 32), f.ldur_x(strings, START));
-    let numbers = numbers_at(f, len, first, rest, strings.fixed());
-    let (after, longest) = (f.add_p(strings, len), f.constant::<X>(SHORT_TEXT as u64));
-    let next = f.select_p(len, Cond::Above, longest, after, strings.fixed());
-    f.set(strings, next);
-    numbers
-}
-
-pub fn header(f: &mut Builder, count: Val<X>, has_nulls: Val<X>) -> Val<X> {
-    f.add_x_lsl(count, has_nulls, HAS_NULLS.trailing_zeros() as usize)
-}
 
 /// The kernel for `ARRAY[...]`, see [`RowFn`](crate::RowFn). Each row has the values, and then a number for each of them, which is 0 if it's null.
 ///

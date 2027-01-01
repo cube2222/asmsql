@@ -34,35 +34,17 @@
 mod values;
 
 use super::{
-    Optimization, Planner,
+    CanHelp, MadeTable, Optimization, Planner,
     group_first::{Before, average},
 };
 use crate::{
-    Aggregate, Bounds, Column, Expr, Facts, Hints, JoinInput, JoinKind, JoinTree, Origin, Plan, Source, Type,
+    Aggregate, Bounds, Column, Expr, Facts, Hints, JoinInput, JoinKind, JoinTree, Origin, Plan, Type,
     build::filter::{conjuncts, exactly, hints_of},
     plan::{Numbering, columns_of_keys, conditions_of, type_of_missing_keys},
 };
 use extension::{Grouping, Partial};
-use std::{fmt, ops::Range};
+use std::ops::Range;
 use values::{Groups, placed};
-
-/// A table that can make groups of its rows.
-pub trait MakesGroups: fmt::Debug + Send + Sync {
-    /// See [`different`](extension::Table::different).
-    fn different(&self, column: usize) -> Option<f64>;
-    /// See [`is_exact`](extension::Table::is_exact).
-    fn is_exact(&self, conditions: &Hints) -> bool;
-    /// See [`grouped`](extension::Table::grouped).
-    fn grouped(&self, wanted: &Grouping) -> Option<GroupsOfTable>;
-}
-
-/// The groups of a table, which are one more table of the statement.
-pub struct GroupsOfTable {
-    /// It has to be the next number after those that there are.
-    pub number: usize,
-    pub source: Source,
-    pub facts: Facts,
-}
 
 impl Planner<'_> {
     /// For a query that would run next, because everything about it is known by then. Returns whether its table makes the groups.
@@ -72,11 +54,11 @@ impl Planner<'_> {
         }
         let before = &self.program.queries[number].plan;
         let found = Place::all(before).into_iter().find_map(|place| {
-            let table = self.sources[place.table].groups.as_deref()?;
+            let table = self.sources[place.table].helper.as_deref()?;
             let wanted = Wanted::new(before, &place, table)?;
             Some((table.grouped(&wanted.grouping)?, wanted))
         });
-        let Some((GroupsOfTable { number: made, source, facts }, wanted)) = found else { return false };
+        let Some((MadeTable { number: made, source, facts }, wanted)) = found else { return false };
         // After these columns, there can be a number for each row.
         assert!(made == self.sources.len() && facts.columns.len() >= wanted.grouping.keys.len() + wanted.grouping.partial.len(), "it's one more table, with a column for all that was asked for");
         let (before, large) = (before.clone(), wanted.large.clone());
@@ -189,7 +171,7 @@ struct Wanted {
 
 impl Wanted {
     /// `None` if something needs all of the rows.
-    fn new(plan: &Plan, place: &Place, table: &dyn MakesGroups) -> Option<Wanted> {
+    fn new(plan: &Plan, place: &Place, table: &dyn CanHelp) -> Option<Wanted> {
         let Place { facts, input, ref own, can_be_missing, .. } = *place;
         let bounds = |number: usize| facts.of(number);
         // Conditions are about the columns of the table alone then.

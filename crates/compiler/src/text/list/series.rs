@@ -1,8 +1,9 @@
 //! Values that are all the same distance from each other, for `generate_series`. They always have 64 bits.
 
-use super::{Item, START, list_of, make::finish};
+use super::{Item, list_of};
 use crate::{Line, Type};
 use backend::{Builder, Cond, P, Val, Var, X};
+use kernels::generate::lists::{START, finish};
 
 const WORD: usize = 8;
 

@@ -216,6 +216,20 @@ With 10 Gbit/s, sending 185 MB takes 150 ms, but the server prepares the next ro
 - **On the same machine, groups are up to 59% slower** than rows, above all with little data.
 - **All 22 queries of TPC-H** return the same with and without groups. Only Q1, Q6 and Q18 use them. In most others, the largest table is joined by the number of an order or a part, and that has too many different values.
 
+<a id="first-rows"></a>
+**The first rows in some order,** for `ORDER BY ... LIMIT`. The best of three runs, in ms, alone on 2027-01-01. "All" is the same program with `--without "sorting on a server"`:
+
+| | 1 Gbit/s: the first rows | all | DuckDB, handing over | DuckDB without that | Same machine: the first rows | all | DuckDB, handing over | DuckDB without that |
+|---|---|---|---|---|---|---|---|---|
+| The latest 100 `orders`, with an index | 20 | 1,900 | 52 | 1,870 | 10 | 138 | 32 | 116 |
+| The latest 100 of `lineitem` with `l_shipmode = 'AIR'`, with an index | 21 | 1,400 | 171 | 1,408 | 11 | 240 | 151 | 199 |
+| 10 `orders` by price, two columns | 85 | 460 | 71 | 466 | 56 | 65 | 51 | 57 |
+| 10 of `lineitem` by price, all columns | 227 | 9,800 | 173 | 9,770 | 195 | 842 | 154 | 784 |
+| One supplier, 600 rows, with an index | 20 | 18 | 21 | 105 | 11 | 11 | 1 | 66 |
+
+- **PostgreSQL puts all columns together before it sorts,** for each row, unless these are all columns of the table in its own order. For 4,000 pages of `lineitem`, 10 rows with all columns took 44 ms in our order, 17 in its own, and 25 if the query first finds the places with `ctid = ANY (ARRAY(SELECT ctid ...))`. So we do that, and the fourth query takes 195 ms instead of 322.
+- **Without an index, DuckDB is a bit faster** if it hands over the query, because PostgreSQL then uses three processes of its own. We have four connections, and need the second step.
+
 **DuckDB 2.0.1 hands over whole queries** if its extension can translate everything in them: joins, groups, conditions and functions. Only the result comes back then, with a single `COPY`. The setting is `pg_enable_remote_pushdown`, and it's on by default. `pg_debug_show_queries` shows what it sends. If anything can't be translated, such as `approx_count_distinct`, it reads all pages in ranges, as before. A small table that's in DuckDB doesn't change that: its keys aren't passed on.
 
 | | Server, CPU time | Elapsed |

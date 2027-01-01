@@ -1,7 +1,10 @@
 //! Compares every decode kernel with a simple implementation.
 
 use backend::{Kernel, Pool};
-use compiler::{Bytes, ColumnType, Conversion, DAY, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit, intervals::{LONG, MONTH, is_cut, simple_pack, unpacked}, large::{LARGEST, LONGEST, to_bytes as to_bytes_of_large}, uuid};
+use extension::{Bytes, ColumnType, LARGEST, calendar::DAY};
+use kernels::{
+    generate::{decode::{Conversion, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit}, intervals::{LONG, MONTH, is_cut, simple_pack, unpacked}, large::{LONGEST, to_bytes as to_bytes_of_large}, uuid},
+};
 use std::ops::Range;
 
 const TYPES: [ColumnType; 2] = [ColumnType::Int32, ColumnType::Int64];
@@ -226,7 +229,7 @@ fn texts_with_the_same_length() {
         let mut input: Vec<u8> = (0..VALUES * len).map(|_| random.next() as u8).collect();
         // Short ones are a part of the result, and there has to be something to read after the last one.
         input.resize(input.len() + 12, 0xaa);
-        let decoded = run(Decoder::SameLength, &input, &mut (len as u64).to_le_bytes(), Some(compiler::blobs::memory()));
+        let decoded = run(Decoder::SameLength, &input, &mut (len as u64).to_le_bytes(), Some(kernels::generate::texts::constants()));
         for (bytes, text) in input.chunks_exact(len).zip(decoded.as_chunks::<16>().0) {
             let text = unsafe { text.as_ptr().cast::<Bytes>().read_unaligned() };
             assert_eq!(text.len(), len);

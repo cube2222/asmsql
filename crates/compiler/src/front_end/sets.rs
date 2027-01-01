@@ -10,7 +10,7 @@
 //! a EXCEPT ALL b      as often as the first side has it more than the second one
 //! ```
 
-use super::{Clauses, Output, columns_of, intervals::{check_key, grouped}, recursion::{Named, Recursion, RoundOf}, structs, subqueries::{Carried, Context, Outer}, types, unsupported};
+use super::{Clauses, Output, columns_of, intervals::{check_key, grouped}, recursion::{Named, Recursion, RoundOf, from_inside}, structs, subqueries::{Carried, Context, Outer}, types, unsupported};
 use crate::{Aggregate, Arithmetic, Compared, Comparison, Error, Expr, Facts, Origin, Plan, Query, Result, Type};
 use sqlparser::ast::{self, SetExpr, SetOperator, SetQuantifier};
 
@@ -37,8 +37,13 @@ pub struct Side<'a> {
 }
 
 impl<'a> Body<'a> {
-    /// `named` are the subqueries from `WITH` around it.
+    /// For a query within another one, whose `named` are those that it can use from `WITH`.
     pub fn new(query: &'a ast::Query, named: &[Named<'a>]) -> Result<Self> {
+        Body::on_same_level(query, &from_inside(named))
+    }
+
+    /// The same for one that isn't further in, such as a side of a `UNION`.
+    fn on_same_level(query: &'a ast::Query, named: &[Named<'a>]) -> Result<Self> {
         match &*query.body {
             SetExpr::SetOperation { op, set_quantifier, left, right } => Ok(Body::Set(SetOperation::new(*op, *set_quantifier, [left, right], named)?)),
             _ => Ok(Body::Select(Clauses::new(query, named)?)),
@@ -83,7 +88,7 @@ impl<'a> SetOperation<'a> {
         exprs.push(rest);
         let side = |side: &'a SetExpr| {
             let SetExpr::Query(query) = side else { unreachable!("all others were turned into queries") };
-            Ok(Side { query, body: Body::new(query, named)? })
+            Ok(Side { query, body: Body::on_same_level(query, named)? })
         };
         let operation = SetOperation {
             op: if op == SetOperator::Minus { SetOperator::Except } else { op },

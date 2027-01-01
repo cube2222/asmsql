@@ -26,7 +26,7 @@ pub struct Named<'a> {
     pub further: usize,
 }
 
-/// The same ones within a query of this one.
+/// The same ones within a query of this one. Only [`Body::new`] needs that.
 pub fn from_inside<'a>(named: &[Named<'a>]) -> Vec<Named<'a>> {
     named.iter().map(|named| Named { further: named.further + 1, ..named.clone() }).collect()
 }
@@ -43,7 +43,6 @@ pub enum NamedRows<'a> {
 impl<'a> Named<'a> {
     /// `is_recursive` says whether it's from `WITH RECURSIVE`, and `before` are the subqueries that it can use.
     pub fn new(subquery: &'a ast::Cte, is_recursive: bool, before: &[Named<'a>]) -> Self {
-        let before = &from_inside(before);
         let body = if is_recursive && uses_itself(subquery) { Recursion::new(subquery, before).map(Body::Recursion) } else { Body::new(&subquery.query, before) };
         Named { subquery, rows: NamedRows::All(body.map(Rc::new)), further: 0 }
     }

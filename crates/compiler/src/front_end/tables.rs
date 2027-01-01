@@ -846,7 +846,7 @@ impl<'a> Source<'a> {
             TableFactor::Derived { subquery, .. } => {
                 let of = match &*subquery.body {
                     SetExpr::Values(values) if subquery.to_string() == values.to_string() => SourceKind::Rows(Rows::new(values)?),
-                    _ => SourceKind::Subquery { query: subquery, body: Rc::new(Body::new(subquery, &recursion::from_inside(named))?), is_named: false, further: 0 },
+                    _ => SourceKind::Subquery { query: subquery, body: Rc::new(Body::new(subquery, named)?), is_named: false, further: 0 },
                 };
                 (of, TableName::None)
             }

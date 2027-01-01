@@ -23,7 +23,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 **Order,** agreed with Kuba on 2027-01-01, for a week with a limited number of tokens:
 
 1. What's running now.
-2. Grouping on many cores, while Kuba's machine with 32 cores is up.
+2. Why Q72, Q21 and Q62 of TPC-DS [got slower](benchmarks-large.md#what-has-changed-since). For Q72, it's probably one of three changes to joins with two inequalities: `5d5659ef`, `7b7c718c` or `51269660`. It also shows with a single core, so it doesn't need the large machine. Grouping on many cores does, and comes when it runs the next time.
 3. [The interactive mode](#step-15-an-interactive-mode). The Homebrew tap is done, and only has to be tried on a Mac. After that, remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
 4. The full benchmark of step 6, and one with data that's larger than memory.
 5. The type `FLOAT[768]`.

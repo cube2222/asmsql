@@ -232,6 +232,9 @@ fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usi
     for (least, sql) in [
         (16, "SELECT v, k FROM t ORDER BY v DESC LIMIT 1 OFFSET 1400000".to_string()),
         (40, "SELECT v, t FROM t ORDER BY t, v LIMIT 1 OFFSET 1400000".into()),
+        // The table is in the same order, or the other way around.
+        (30, "SELECT v, t FROM t ORDER BY v LIMIT 1 OFFSET 1400000".into()),
+        (30, "SELECT v, t, k FROM t ORDER BY v DESC LIMIT 1 OFFSET 1400000".into()),
         (40, "SELECT count(*), sum(n) FROM (SELECT v, t, count(*) AS n FROM t GROUP BY v, t)".into()),
         (40, format!("SELECT count(*), sum(a.v % 1000 * (b.v % 1000)), max(b.t) {joined}")),
         (60, "WITH g AS (SELECT v % 700000 AS x, count(*) AS n, max(t) AS t FROM t GROUP BY 1) SELECT count(*), sum(g.n), max(h.t) FROM g JOIN g AS h ON h.x = g.x + 1".into()),

@@ -268,11 +268,11 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
 fn run_queries(bytes: &[u8]) -> Vec<Outcome> {
     let path = std::env::temp_dir().join(format!("broken-{}.vortex", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
-    // With a single thread, the results don't depend on time.
+    // With a single thread, the results don't depend on time. But a file can have another error in each of its pieces, and which of them comes first does.
     let engine = Engine::new(Options { threads: 1, query_memory: MEMORY, ..Options::default() }).with_format(VortexFormat { rows_of_piece: 640 });
     // A small file can have any number of rows.
     let outcomes = ["SELECT * FROM t LIMIT 5000", "SELECT count(*) FROM (SELECT DISTINCT * FROM (SELECT * FROM t LIMIT 5000))"].map(|sql| {
-        let result = engine.query(&sql.replace("FROM t", &format!("FROM '{}'", path.display()))).map_err(|error| error.to_string().replace(&path.display().to_string(), "x.vortex"))?;
+        let result = engine.query(&sql.replace("FROM t", &format!("FROM '{}'", path.display()))).map_err(|_| "a query over it fails".to_string())?;
         let mut hash = DefaultHasher::new();
         result.rows.iter().for_each(|row| row.for_each(|value| value.map(|value| value.to_string()).hash(&mut hash)));
         Ok(hash.finish())

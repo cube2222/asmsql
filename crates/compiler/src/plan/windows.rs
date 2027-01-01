@@ -1,6 +1,6 @@
 //! Window functions, and the rows that they are about.
 
-use super::{Aggregate, Expr, Type};
+use super::{Aggregate, Expr, ExprKind, Type};
 
 /// A value for each row that also depends on others: those of its partition, which have the same values in this many of the first keys.
 #[derive(Clone, Debug, PartialEq)]
@@ -128,7 +128,38 @@ impl Frame {
     }
 }
 
+/// If a function needs rows that are further away than this, all rows have to be there.
+const FURTHEST: i64 = 1 << 12;
+
 impl WindowFunction {
+    /// How many rows before and after the current one it needs at most, apart from the first one of the partition, and those with the same place. `None` if that can be any.
+    pub fn reach(&self) -> Option<[usize; 2]> {
+        let to = |rows: i64| (rows.abs() <= FURTHEST).then(|| [rows.min(0).unsigned_abs() as usize, rows.max(0) as usize]);
+        // Where a frame starts or ends, compared with the current row. Without any order, all rows have the same place.
+        let has_order = self.order > self.partition;
+        let end = |frame: &Frame, end: &FrameEnd| match (frame.units, end) {
+            (FrameUnits::Rows, FrameEnd::Offset(rows)) => to(*rows),
+            (_, FrameEnd::Offset(0)) if has_order => Some([0, 0]),
+            _ => None,
+        };
+        let has_start = |frame: &Frame| frame.start == FrameEnd::Unbounded && frame.excluded == Excluded::Nothing;
+        match &self.value {
+            WindowValue::RowNumber | WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist | WindowValue::Ntile(_) => Some([0, 0]),
+            WindowValue::Before { rows, ignores_nulls: false, .. } => match rows.kind {
+                ExprKind::Constant(rows) => to(rows.checked_neg()?),
+                _ => None,
+            },
+            WindowValue::Of { place: WindowPlace::First, frame, ignores_nulls: false, .. } if has_start(frame) => Some([0, 0]),
+            WindowValue::Of { place: WindowPlace::Last, frame, ignores_nulls: false, .. } if has_start(frame) => end(frame, &frame.end),
+            WindowValue::Aggregate(_, frame) if frame.excluded == Excluded::Nothing => {
+                let start = if frame.start == FrameEnd::Unbounded { [0, 0] } else { end(frame, &frame.start)? };
+                let end = end(frame, &frame.end)?;
+                Some([start[0].max(end[0]), start[1].max(end[1])])
+            }
+            _ => None,
+        }
+    }
+
     pub fn ty(&self) -> Type {
         match &self.value {
             WindowValue::PercentRank | WindowValue::CumeDist => Type::Float64,

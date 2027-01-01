@@ -79,6 +79,8 @@ pub struct Splitters {
 
 /// How to find the part of a row. See [`SortState`] for what this needs.
 enum Search {
+    /// If there's only one part.
+    Nothing,
     /// Works for all splitters. The number of parts is 2 to the power of `levels`. `compared` is how many words of a row are
     /// compared with them.
     Tree { compared: usize, levels: usize, tree: Vec<u64> },
@@ -98,6 +100,11 @@ const RANGE_BITS: usize = 13;
 const MOST_IN_RANGE: usize = 5;
 
 impl Splitters {
+    /// For rows without any key. All of them are in the only part.
+    pub fn none() -> Self {
+        Splitters { parts: vec![None], search: Search::Nothing }
+    }
+
     /// For about this many parts of similar size.
     pub fn new(pieces: &[&[i64]], order: &Order, parts: usize) -> Self {
         let words = order.words;
@@ -214,11 +221,17 @@ pub struct Assigned {
 
 impl Assigned {
     pub fn new(rows: &[i64], words: usize, splitters: &Splitters) -> Self {
+        if let Search::Nothing = splitters.search {
+            let count = rows.len() / words;
+            // See `SortState::ends` for why they start with 1.
+            return Assigned { parts: vec![1; count], counts: vec![0, count as u32] };
+        }
         let mut assigned = Assigned { parts: Vec::with_capacity(rows.len() / words), counts: vec![0; 2 * splitters.parts.len()] };
         let (parts, counts) = (assigned.parts.as_mut_ptr(), assigned.counts.as_mut_ptr());
         let state = SortState { parts, counts, ..NO_SORT_STATE };
         let mut known = vec![];
         let (kernel, mut state) = match splitters.search {
+            Search::Nothing => unreachable!("see above"),
             Search::Tree { compared, levels, ref tree } => {
                 (Sorter::Assign { words, compared, levels }, SortState { splitters: tree.as_ptr(), ..state })
             }

@@ -34,7 +34,7 @@ fn groups() {
     assert!(text.starts_with("error: the query needs more than the limit of 0 MB of memory\nWith `--spill <folder>`, "), "{text}");
     let folder = std::env::temp_dir();
     let output = asmsql(&["--query-memory", "0", "--spill", folder.to_str().unwrap(), &sql]);
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: the query needs more than the limit of 0 MB of memory\n");
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: the query needs more than the limit of 0 MB of memory\n`--query-memory <MB>` changes the limit.\n");
 }
 
 #[test]

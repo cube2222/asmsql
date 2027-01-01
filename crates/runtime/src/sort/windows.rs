@@ -16,6 +16,10 @@
 //!
 //! Rows with the same place in the order stay in the one that they came in, so the same query always has the same result.
 
+mod ranges;
+
+pub use ranges::windows_in_ranges;
+
 use super::{
     Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task,
     by_hash::{Calculate, Calculated, in_parts},
@@ -92,7 +96,7 @@ pub fn windows<'a>(calculation: &Calculation<'a, '_>, options: &SortOptions, (ch
             task.rows.copy_from_slice(source);
         }
         let mut done = |start: usize, sorted: Sorted| {
-            let count = worker.put(sorted, rows.from(start));
+            let count = put(sorted, rows.from(start), &mut worker.gathered);
             worker.part(start, rows.from(start), count, edges)
         };
         match task.known {
@@ -140,6 +144,7 @@ struct Passing<'s, 'a> {
 impl<'s, 'a> Calculate<'a> for OfParts<'s, 'a> {
     type Thread = Passing<'s, 'a>;
     const ROWS: &str = "rows for window functions";
+    const TOGETHER: &'static str = "of one partition";
 
     fn needs(&self, rows: usize, all: usize) -> usize {
         // A copy of them while they are sorted, and the result.
@@ -375,7 +380,7 @@ const AFTER_ALL: u64 = i64::MAX as u64;
 
 impl<'a, 'q> Calculation<'a, 'q> {
     pub fn new(shared: &'q Results<'a>, order: &'q Order, windows: &'q Windows) -> Self {
-        let Windows { levels, records, fields, lists, searched, slid } = windows;
+        let Windows { levels, records, fields, lists, searched, slid, .. } = windows;
         let find_groups = WindowKernel::FindGroups { words: order.words, levels: levels.clone(), texts: order.texts.iter().map(|text| text.at).collect() };
         Calculation {
             shared,
@@ -673,29 +678,6 @@ impl<'a, 'q, 'c> Worker<'a, 'q, 'c> {
         Worker { calculation, found: Found::default(), records: vec![], lists: vec![], frames: Frames::default(), gathered: vec![], made: Made::default() }
     }
 
-    /// Moves sorted rows to where they stay, unless they are there already. Returns how many there are.
-    fn put(&mut self, sorted: Sorted, place: Rows) -> usize {
-        let words = place.words;
-        let sorted = match sorted {
-            Sorted::Rows(rows) => rows,
-            Sorted::Pairs(pairs) => {
-                let numbers = pairs.len() / 2 * words;
-                self.gathered.clear();
-                self.gathered.reserve(numbers);
-                let mut state = SortState { output: self.gathered.as_mut_ptr().cast(), ..NO_SORT_STATE };
-                unsafe {
-                    run(Sorter::Gather { words }, pairs, 2, &mut state);
-                    self.gathered.set_len(numbers);
-                }
-                &self.gathered
-            }
-        };
-        if sorted.as_ptr() != place.first {
-            unsafe { place.first.copy_from_nonoverlapping(sorted.as_ptr(), sorted.len()) };
-        }
-        sorted.len() / words
-    }
-
     fn find_groups(&mut self, rows: Rows, count: usize) {
         let Found { flags, groups, counts } = &mut self.found;
         flags.clear();
@@ -762,6 +744,29 @@ impl<'a, 'q, 'c> Worker<'a, 'q, 'c> {
         let known = found.state(counts, first.wrapping_sub(range.start * fields));
         calculation.output(start, rows, range, known, lists, None, frames, made)
     }
+}
+
+/// Moves sorted rows to where they stay, unless they are there already. Returns how many there are. `gathered` is room for them before that.
+fn put(sorted: Sorted, place: Rows, gathered: &mut Vec<i64>) -> usize {
+    let words = place.words;
+    let sorted = match sorted {
+        Sorted::Rows(rows) => rows,
+        Sorted::Pairs(pairs) => {
+            let numbers = pairs.len() / 2 * words;
+            gathered.clear();
+            gathered.reserve(numbers);
+            let mut state = SortState { output: gathered.as_mut_ptr().cast(), ..NO_SORT_STATE };
+            unsafe {
+                run(Sorter::Gather { words }, pairs, 2, &mut state);
+                gathered.set_len(numbers);
+            }
+            gathered
+        }
+    };
+    if sorted.as_ptr() != place.first {
+        unsafe { place.first.copy_from_nonoverlapping(sorted.as_ptr(), sorted.len()) };
+    }
+    sorted.len() / words
 }
 
 impl Found {
@@ -989,17 +994,18 @@ impl<'a> Large<'a> {
         Ok(Segment { rows: range, groups, counts, lists, sums, blocks })
     }
 
+    /// The groups at later levels have other numbers among all rows than in the segment, if there are so many before.
+    fn count_from(groups: &mut [Vec<u64>], before: &[u64; MOST_LEVELS]) {
+        let levels = groups.len();
+        for (level, groups) in groups.iter_mut().enumerate().filter(|(level, _)| group_size(*level, levels) > 1) {
+            groups.chunks_exact_mut(group_size(level, levels)).for_each(|group| group[1..].iter_mut().zip(&before[level + 1..]).for_each(|(number, before)| *number += before));
+        }
+    }
+
     /// Finds out what's before the rows. The segments come in order.
     fn add_segment(&mut self, calculation: &Calculation, segment: &mut Segment) {
-        let levels = calculation.levels();
-        for (level, (all, groups)) in self.found.groups.iter_mut().zip(&mut segment.groups).enumerate() {
-            let size = group_size(level, levels);
-            if size > 1 {
-                // The groups at later levels have other numbers among all rows.
-                groups.chunks_exact_mut(size).for_each(|group| group[1..].iter_mut().zip(&self.found.counts[level + 1..]).for_each(|(number, before)| *number += before));
-            }
-            all.append(groups);
-        }
+        Large::count_from(&mut segment.groups, &self.found.counts);
+        self.found.groups.iter_mut().zip(&mut segment.groups).for_each(|(all, groups)| all.append(groups));
         let own = segment.counts;
         segment.counts = self.found.counts;
         self.found.counts.iter_mut().zip(own).for_each(|(all, own)| *all += own);

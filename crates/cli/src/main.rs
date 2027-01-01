@@ -144,8 +144,10 @@ fn main() -> ExitCode {
     });
     if let Err(error) = done {
         eprintln!("error: {error}");
-        if matches!(error, runtime::Error::QueryMemory(_)) && !can_spill {
-            eprintln!("With `--spill <folder>`, groups, sorted rows and joined tables that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit.");
+        match error {
+            runtime::Error::QueryMemory(_) if !can_spill => eprintln!("With `--spill <folder>`, groups, sorted rows and joined tables that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit."),
+            runtime::Error::QueryMemory(_) | runtime::Error::MustFit { .. } => eprintln!("`--query-memory <MB>` changes the limit."),
+            _ => {}
         }
         return ExitCode::FAILURE;
     }

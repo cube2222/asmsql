@@ -7,7 +7,7 @@ use crate::{
     chosen::ChosenTable,
     copy::{Copy, Target},
     helping::MadeTables,
-    limit::{QueryMemory, Reservation},
+    limit::{MustFit, QueryMemory, Reservation},
     made::{Making, OnDisk},
     progression::ProgressionTable,
     record::in_ms,
@@ -132,7 +132,7 @@ impl<'a> Execution<'a> {
         // A part that fails also stops everything else that has the same one.
         let own_cancel = cancel.inner();
         if let Then::Repeat { .. } = part.then {
-            return self.repeat(&part, planner, &own_cancel);
+            return self.memory.needs(MustFit::Recursion, || self.repeat(&part, planner, &own_cancel));
         }
         for (number, table) in self.tables.iter().enumerate() {
             let reads = part.plan.count_reads(number);
@@ -157,10 +157,14 @@ impl<'a> Execution<'a> {
             _ => None,
         };
         let making = columns.map(|(columns, types, large)| Making::new(columns, (types, large), self.memory, self.engine.options.results, self.results_on_disk(&part, &own_cancel)));
-        let making_rows = || self.rows_of(&part, &is_large, making.as_ref().map(|making| making as &dyn Target), &own_cancel);
+        let is_recursive = matches!(part.then, Then::Store { adds_to: Some(_), .. } | Then::Store { grows: true, .. });
+        let making_rows = || self.memory.needs(is_recursive.then_some(MustFit::Recursion), || self.rows_of(&part, &is_large, making.as_ref().map(|making| making as &dyn Target), &own_cancel));
+        // If it may fail, somebody else can need too much memory later.
+        let before = self.memory.must_fit();
         let rows = match if is_attempt || needs_less { catch(making_rows) } else { making_rows() } {
             Ok(rows) => rows,
             Err(error) if matches!(error, crate::Error::TooMany) || is_attempt && matches!(error, crate::Error::QueryMemory(_)) => {
+                self.memory.set_must_fit(before);
                 planner.finished(part.number, Outcome::TooMany);
                 return Ok(None);
             }
@@ -173,6 +177,7 @@ impl<'a> Execution<'a> {
                 return Ok(None);
             }
             Err(crate::Error::QueryMemory(_)) if needs_less => {
+                self.memory.set_must_fit(before);
                 planner.needs_less_memory(part.number);
                 return Ok(None);
             }

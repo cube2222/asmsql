@@ -67,7 +67,7 @@ use crate::{
     ColumnType, groups, Engine, Error, Input, Part, Result, Rows, Table,
     batch::{Batch, Filtering, Filters, OfTable, Pass, TableKernel, TextKernels},
     copy::Target,
-    limit::{QueryMemory, Reservation},
+    limit::{MustFit, QueryMemory, Reservation},
     memory::{self, StoredValues},
     recursion::Feeds,
     rows,
@@ -757,7 +757,7 @@ impl<'a> Run<'a> {
         let must_fit = self.spill.is_some() && collecting.is_none();
         let before = (memory.must_fit(), memory.used());
         if must_fit {
-            memory.set_must_fit(Some(self.names[stage.table].clone()));
+            memory.set_must_fit(Some(MustFit::Table(self.names[stage.table].clone())));
         }
         let stop = Stop::new(cancel);
         // Each row comes once for each match that it carries. In memory, that's only the number of the key, and the pairs are made at the end.

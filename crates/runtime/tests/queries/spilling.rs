@@ -241,6 +241,9 @@ fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usi
         (24, "SELECT count(*), sum(n) FROM (SELECT row_number() OVER (PARTITION BY k ORDER BY v) AS n FROM t)".into()),
         (24, "SELECT count(*), sum(m)::BIGINT FROM (SELECT k, median(v) AS m FROM t GROUP BY k)".into()),
         (60, "SELECT count(*), max(l) FROM (SELECT lag(t) OVER (PARTITION BY k ORDER BY v) AS l FROM t)".into()),
+        (24, "SELECT count(*), sum(s % 1000), max(n), max(r) FROM (SELECT sum(v) OVER w AS s, row_number() OVER w AS n, rank() OVER w AS r FROM t WINDOW w AS (ORDER BY k))".into()),
+        (24, "SELECT count(*), sum(n) FROM (SELECT row_number() OVER () AS n, v FROM t) WHERE v >= 0".into()),
+        (60, "SELECT count(*), max(l), sum(n) FROM (SELECT lag(t) OVER w AS l, row_number() OVER w AS n FROM t WINDOW w AS (ORDER BY t, v))".into()),
         (80, format!("SELECT b.k, count(*) AS n, max(a.t) AS m {joined} GROUP BY b.k ORDER BY n, b.k DESC LIMIT 1 OFFSET 400000")),
         // What's left of each group goes to another grouping while the sorted rows are still there.
         (50, "SELECT count(*), sum(length(s)) FROM (SELECT k, string_agg(t, ',') AS s FROM t GROUP BY k)".into()),
@@ -368,6 +371,12 @@ fn windows_that_do_not_fit() {
         (80, "WITH w AS (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v) AS m FROM t) SELECT count(*), sum(a.m), max(length(b.t)) FROM w AS a JOIN w AS b ON b.v = a.v", vec![all, 6 * KEYS as i64, 29]),
         // Threads leave out rows that can't be among the best ones, as long as they know those.
         (80, "SELECT count(*), sum(v), max(length(t)) FROM (SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY k ORDER BY v DESC) <= 2)", vec![2 * KEYS as i64, sum(&|rows| rows[1] + rows[2]), 29]),
+        // Without any partitions, one range after the other is calculated. These functions only need a few other rows, and sums over all before.
+        (16, "SELECT count(*), sum(n), sum((n = v + 1)::INTEGER) FROM (SELECT v, row_number() OVER (ORDER BY v) AS n FROM t)", vec![all, all * (all + 1) / 2, all]),
+        (16, "SELECT count(*), sum(n), sum((s = n * (2 * 1500000 - n - 1) // 2)::INTEGER) FROM (SELECT row_number() OVER w AS n, sum(v) OVER w AS s FROM t WINDOW w AS (ORDER BY v DESC))", vec![all, all * (all + 1) / 2, all]),
+        (60, "SELECT count(*), count(l), sum((l < t)::INTEGER), sum((a = v + 1)::INTEGER) FROM (SELECT v, t, lag(t) OVER (ORDER BY t, v) AS l, lead(v) OVER (ORDER BY v) AS a FROM t)", vec![all, all - 1, KEYS as i64 - 1, all - 1]),
+        (16, "SELECT count(*), max(r), max(d), sum((r = 3 * k + 1)::INTEGER), sum((d = k + 1)::INTEGER), sum((c = 3 * k + 3)::INTEGER) FROM (SELECT k, rank() OVER w AS r, dense_rank() OVER w AS d, count(*) OVER w AS c FROM t WINDOW w AS (ORDER BY k))", vec![all, all - 2, KEYS as i64, all, all, all]),
+        (16, "SELECT count(*), sum((f = 0)::INTEGER), sum((s = least(v, 3) + 1)::INTEGER) FROM (SELECT v, first_value(v) OVER (ORDER BY v) AS f, count(*) OVER (ORDER BY v ROWS 3 PRECEDING) AS s FROM t)", vec![all, all, all]),
         // Each of these partitions has to fit, but not all of them together.
         (80, "SELECT count(*), max(n), sum(n) FROM (SELECT row_number() OVER (PARTITION BY v % 20 ORDER BY t, v) AS n FROM t)", vec![all, all / 20, all / 20 * (all / 20 + 1) / 2 * 20]),
     ] {
@@ -381,6 +390,26 @@ fn windows_that_do_not_fit() {
         }
         fake.is_closed_soon(sql);
         assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
+}
+
+/// What can't use the disk says what it is, but only if there's a disk.
+#[test]
+fn what_has_to_fit() {
+    let table = table();
+    for (sql, expected) in [
+        ("SELECT count(*), max(n) FROM (SELECT nth_value(v, 500000) OVER (ORDER BY k, v) AS n FROM t)", "All rows have to fit there, because these window functions have no `PARTITION BY`."),
+        ("SELECT count(*), sum(n) FROM (SELECT row_number() OVER (PARTITION BY v % 2 ORDER BY t, v) AS n FROM t)", "All 750,000 rows of one partition have to fit there"),
+        ("SELECT count(*), sum(n) FROM (SELECT rank() OVER (ORDER BY k % 2) AS n, t FROM t) WHERE t <> ''", "All 750,000 rows with the same place in the order of a window function have to fit there"),
+        ("SELECT count(*), sum(length(s)) FROM (SELECT k % 2 AS k, string_agg(t, ',' ORDER BY v) AS s FROM t GROUP BY 1)", "All 750,000 rows of one group have to fit there"),
+        ("SELECT median(v), median(v * k) FROM t", "All values have to fit there, because there's no `GROUP BY`"),
+        ("WITH RECURSIVE r AS (SELECT v, k, 1 AS n FROM t UNION ALL SELECT v, k, n + 1 FROM r WHERE n < 3) SELECT count(*), sum(v), sum(k) FROM r", "All rows of a `WITH RECURSIVE` have to fit there"),
+        ("SELECT count(*), max(b.t) FROM t AS a ASOF JOIN t AS b ON a.k = b.k AND a.v >= b.v", "The joined table `t` has to fit there"),
+    ] {
+        let error = |spill: SpillOptions| query_in_time(&engine_with(20, spill, &table), sql, 60).map(|result| numbers(&result)).unwrap_err();
+        let with_disk = error(SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() });
+        assert!(matches!(&with_disk, Error::MustFit { .. }) && with_disk.to_string().contains(expected), "{sql}: {with_disk}");
+        assert!(matches!(error(SpillOptions::default()), Error::QueryMemory(_)), "{sql}");
     }
 }
 
@@ -1256,7 +1285,7 @@ fn uneven_joins() {
             };
             let result = match result {
                 Err(error) if error.to_string().contains("rows after joining") => continue,
-                Err(Error::QueryMemory(_) | Error::JoinMemory { .. }) => {
+                Err(Error::QueryMemory(_) | Error::MustFit { .. }) => {
                     // Going to disk never needs more than staying in memory. With tiny limits, there may be too little for the blocks.
                     if megabytes >= 1000 {
                         let mut in_memory = make_engine(Options { threads, query_memory: megabytes << 20, joins, ..options() });

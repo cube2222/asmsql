@@ -1576,6 +1576,7 @@ impl<'s, 'a> AddingLeft<'s, 'a> {
 impl<'s, 'a> Calculate<'a> for AddingLeft<'s, 'a> {
     type Thread = (Thread<'a>, Batch<'s>, group_table::Buffers);
     const ROWS: &str = "rows that are sorted for groups";
+    const TOGETHER: &'static str = "of one group";
 
     fn needs(&self, rows: usize, all: usize) -> usize {
         // A copy of the rows while they are sorted. If their texts are put together, there's also one of these, and a row for each group.

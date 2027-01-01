@@ -61,6 +61,9 @@ pub trait Stored: Whole + Copy + Default + 'static {
 
     fn to_i64(self) -> i64;
 
+    /// Moves it up by so many bits, and puts another number below.
+    fn above(self, bits: usize, low: Self) -> Self;
+
     /// Whether none of them is outside of these limits. The compiler makes vector instructions of a loop as simple as these: for 2,048 numbers with 32 bits, it takes 0.06 ns for each, and any other way
     /// of writing it took at least 0.18.
     fn are_within(numbers: &[Self], limits: [i64; 2]) -> bool;
@@ -77,6 +80,10 @@ impl Stored for i32 {
 
     fn to_i64(self) -> i64 {
         self as i64
+    }
+
+    fn above(self, bits: usize, low: Self) -> Self {
+        self << bits | low
     }
 
     fn are_within(numbers: &[Self], [least, most]: [i64; 2]) -> bool {
@@ -100,6 +107,10 @@ impl Stored for i64 {
 
     fn to_i64(self) -> i64 {
         self
+    }
+
+    fn above(self, bits: usize, low: Self) -> Self {
+        self << bits | low
     }
 
     fn are_within(numbers: &[Self], [least, most]: [i64; 2]) -> bool {

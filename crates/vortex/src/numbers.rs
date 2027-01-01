@@ -73,6 +73,8 @@ enum Numbers {
     /// The first bits of floats and the others. There are only a few different first ones, which are in the right place here. Codes without one have a 0, up to a power of two. Then come those that
     /// don't have a code.
     Halves { codes: Box<Column>, first: Vec<i64>, others: Others, rest: Box<Column> },
+    /// The same if kernels can look up the first bits, and both have as many bits as the result. The first ones aren't moved up yet.
+    PackedHalves { first: Box<Column>, rest: Box<Column>, rest_bits: usize },
     /// Codes for values that each block of 1,024 numbers has for itself, given where they start for each block, and where the last ones end. `offset` codes come before the first row.
     BlockCodes { codes: Box<Column>, starts: Vec<usize>, offset: usize, values: Vec<i64> },
 }
@@ -120,6 +122,7 @@ pub struct Space<T> {
     bytes: Vec<u8>,
     /// For numbers that others are made of.
     parts: Vec<Space<i64>>,
+    rest: Option<Box<Space<T>>>,
 }
 
 /// How many numbers there's room for before the first one.
@@ -127,7 +130,7 @@ const BEFORE: usize = BLOCK;
 
 impl<T: Stored> Default for Space<T> {
     fn default() -> Self {
-        Space { numbers: vec![T::default(); BEFORE + BATCH.next_multiple_of(BLOCK) + BLOCK + MORE], spare: vec![], buffer: vec![], bytes: vec![], parts: vec![] }
+        Space { numbers: vec![T::default(); BEFORE + BATCH.next_multiple_of(BLOCK) + BLOCK + MORE], spare: vec![], buffer: vec![], bytes: vec![], parts: vec![], rest: None }
     }
 }
 
@@ -324,6 +327,9 @@ impl Column {
                 simple(Numbers::Moments { parts: Box::new([days, seconds?, rest?]), units: [second, times] }, valid)
             }
             Encoding::Halves { first, codes, rest, rest_bits, patches } => {
+                if let Some(column) = Column::of_packed_halves((first, codes), (rest, *rest_bits), patches.as_ref(), target, segment, room) {
+                    return Some(column);
+                }
                 let codes = Column::of(codes, Target::Places, segment, room)?;
                 let rest = Column::of(rest, Target::Places, segment, room)?;
                 let shifted = |first: i64| first << rest_bits;
@@ -354,6 +360,22 @@ impl Column {
     /// The entries that its numbers are from, if they are from a dictionary.
     pub fn entries(&self) -> Option<&Arc<Entries>> {
         self.dictionary.as_ref().map(|(entries, _)| entries)
+    }
+
+    /// Floats in two halves, if that's stored as the official writer does it: with at most 16 different first halves.
+    fn of_packed_halves((first, codes): (&[i128], &Array), (rest, rest_bits): (&Array, usize), patches: Option<&Patches>, target: Target, segment: &[u8], room: &Room) -> Option<Self> {
+        const MOST: usize = 16;
+        (first.len() <= MOST).then_some(())?;
+        // Patches can have any code, so there has to be something for all of them.
+        let entries = Entries::of(first.iter().map(|first| *first as i64).chain(std::iter::repeat(0)).take(MOST).collect(), None, target.bits(), room);
+        let mut first = Column::of_codes(codes, Arc::new(entries), segment, room).filter(|column| matches!(&column.numbers, Numbers::Packed { few, .. } if 1 << few.width <= MOST))?;
+        let rest = Column::of(rest, if target.bits() == 32 { Target::Lengths } else { Target::Places }, segment, room)?;
+        if let Some(patches) = patches {
+            let values = Column::of(&patches.values, Target::Places, segment, room)?.all(segment, room);
+            first.others.push(Others { places: Arc::new(Column::places(patches, segment, room)?), values });
+        }
+        let (len, bits, valid) = (codes.len, target.bits(), first.valid.clone());
+        Some(Column { len, bits, numbers: Numbers::PackedHalves { first: Box::new(first), rest: Box::new(rest), rest_bits }, others: vec![], times: 1, limits: None, valid, known: Known::Nothing, dictionary: None })
     }
 
     /// Numbers that belong to the entries of a dictionary.
@@ -477,7 +499,10 @@ impl Entries {
     pub fn new(values: &Column, target: Target, segment: &[u8], room: &Room) -> Self {
         let bits = target.bits();
         let valid = (!values.valid.is_all()).then(|| Arc::new(values.all_valid(segment, room)));
-        let values: Vec<i64> = values.all(segment, room);
+        Entries::of(values.all(segment, room), valid, bits, room)
+    }
+
+    fn of(values: Vec<i64>, valid: Option<Arc<Vec<bool>>>, bits: usize, room: &Room) -> Self {
         room.take(values.len().next_power_of_two(), bits / 8);
         let (least, most) = (values.iter().min().copied().unwrap_or(0), values.iter().max().copied().unwrap_or(0));
         let bytes = match most.wrapping_sub(least) as u64 {
@@ -831,6 +856,14 @@ impl Column {
                 others.write(codes, rows.start);
                 space.numbers_mut()[at..].iter_mut().zip(codes.iter().zip(rest.numbers())).for_each(|(number, (first, rest))| *number = T::from_i64(first | rest));
                 space.parts = parts;
+            }
+            Numbers::PackedHalves { first, rest, rest_bits } => {
+                first.write(segment, rows.clone(), space, at);
+                let mut of_rest = space.rest.take().unwrap_or_default();
+                rest.write(segment, rows.clone(), &mut of_rest, 0);
+                let out = &mut space.numbers_mut()[at..at + rows.len()];
+                out.iter_mut().zip(&of_rest.numbers()[..rows.len()]).for_each(|(number, rest)| *number = number.above(*rest_bits, *rest));
+                space.rest = Some(of_rest);
             }
             Numbers::Pieces { starts, pieces } => {
                 let mut number = starts.partition_point(|start| *start <= rows.start) - 1;

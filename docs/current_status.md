@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** [the interactive mode](workdocs/interactive.md), and the last measurement for faster loops over runs of codes, because the gain is just at the limit. Then come the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), for a new agent.
 
-**The whole suite** passed on 2027-01-01, with 1,531 tests, after window functions without `PARTITION BY` on disk, several threads for zstd, and distances between vectors. Only a test about an error message failed, and after its fix, all tests about lists and the end-to-end suite ran once more.
+**The whole suite** passed on 2027-01-01, with 1,539 tests, after subqueries over lists became functions of the list. Two tests still expected a join there, and passed once they were changed. `scripts/on_disk.py` found no differences either, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
 **The last long run of the random tests** was on 2027-01-01, the third one of that day, with 4,064 runs of 582 tests. It found no mistake in the engine. The next one comes after a few more merges.
 
@@ -25,10 +25,10 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 1. What's running now.
 2. Why Q72, Q21 and Q62 of TPC-DS [got slower](benchmarks-large.md#what-has-changed-since). For Q72, it's probably one of three changes to joins with two inequalities: `5d5659ef`, `7b7c718c` or `51269660`. It also shows with a single core, so it doesn't need the large machine. Grouping on many cores does, and comes when it runs the next time.
 3. [The interactive mode](#step-15-an-interactive-mode). The Homebrew tap is done, and only has to be tried on a Mac. After that, remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
-4. Four small changes that Kuba agreed to: there's no type `JSONB` anymore, and none of the eight functions with `jsonb_`, and the error says to write `json`. The same name twice in a subquery is an error, `COPY` waits for the disk if it replaces a file, and a limit for the disk with `--spill`. Two larger ones come after January 7: a type for UUIDs, and reading a pipe without keeping it in memory.
-5. The full benchmark of step 6, and one with data that's larger than memory.
-6. The type `FLOAT[768]`.
-7. The experiments, which can wait until the limit is reset on January 7: step 8, all filters in one kernel, and the approach of the FNV project.
+4. Four small changes that Kuba agreed to: there's no type `JSONB` anymore, and none of the eight functions with `jsonb_`, and the error says to write `json`. The same name twice in a subquery is an error, `COPY` waits for the disk if it replaces a file, and a limit for the disk with `--spill`.
+5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
+6. The type `FLOAT[768]`, and then a type for UUIDs.
+7. After the limit is reset on January 7: reading a pipe without keeping it in memory, and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.
 
 **At most two agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used.
 

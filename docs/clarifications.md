@@ -136,6 +136,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 - Comparing JSON with a number, a boolean, a date or a timestamp means the same as casting it first, so it fails for other values.
 - Comparing it with text reads the text as JSON. For comparing with text, there's `->>`.
 - Two JSON values are compared by how they're written, so 10 is smaller than 9.
+- There's no type called `JSONB`, as in DuckDB. In PostgreSQL, it compares values and not how they're written, so another name for `JSON` would return something else without an error.
 - `->` and `->>` come before all other operators, also before `::`.
 
 ## Files
@@ -231,6 +232,7 @@ Claude made these, and Kuba has seen them and found that they make sense. They a
 - In PostgreSQL's formats, the `T` in `DDTHH24` stands for itself.
 - What's calculated from an infinite date is null, unless it's a date or a timestamp itself.
 - `generate_series` over dates returns timestamps without a time zone.
+- `generate_series` in `SELECT` makes rows, as in PostgreSQL, and `range` a list.
 - `time_bucket(INTERVAL '6 hours', t, 'Europe/Warsaw')` starts at midnight there, also in summer. For steps back in time, days come before hours.
 - A list of days with a time zone that depends on the row only works in `FROM` and `unnest`.
 - A sum of differences between timestamps is a single number of hours and days. Averages of intervals are exact. If a group has several equal ones, such as 24 hours and 1 day, any of them can be shown.

@@ -25,7 +25,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 1. What's running now.
 2. Why Q72, Q21 and Q62 of TPC-DS [got slower](benchmarks-large.md#what-has-changed-since). For Q72, it's probably one of three changes to joins with two inequalities: `5d5659ef`, `7b7c718c` or `51269660`. It also shows with a single core, so it doesn't need the large machine. Grouping on many cores does, and comes when it runs the next time.
 3. [The interactive mode](#step-15-an-interactive-mode). The Homebrew tap is done, and only has to be tried on a Mac. After that, remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
-4. Three small changes that Kuba agreed to: the same name twice in a subquery is an error, `COPY` waits for the disk if it replaces a file, and a limit for the disk with `--spill`. Two larger ones come after January 7: a type for UUIDs, and reading a pipe without keeping it in memory.
+4. Four small changes that Kuba agreed to: there's no type `JSONB` anymore, and the error says to write `JSON`. The same name twice in a subquery is an error, `COPY` waits for the disk if it replaces a file, and a limit for the disk with `--spill`. Two larger ones come after January 7: a type for UUIDs, and reading a pipe without keeping it in memory.
 5. The full benchmark of step 6, and one with data that's larger than memory.
 6. The type `FLOAT[768]`.
 7. The experiments, which can wait until the limit is reset on January 7: step 8, all filters in one kernel, and the approach of the FNV project.

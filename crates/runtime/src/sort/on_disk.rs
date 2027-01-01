@@ -27,6 +27,10 @@ const BEST_SHARE: usize = 4;
 /// go to disk with their own threshold, and they would have to write everything if the rows had taken that much already.
 const MOST_FOR_GROUPS: usize = 50;
 
+/// How many percent of the limit ranges may take while they are sorted, however much is left right then. What becomes of them can take up to [a third](crate::ResultOptions::most_stored), and the chunks that
+/// threads are filling come on top.
+const MOST_FOR_RANGES: usize = 40;
+
 /// How often the same rows are written, before a range that's still too large just has to fit.
 const MOST_ROUNDS: usize = 4;
 
@@ -247,7 +251,8 @@ fn pass_on<'a>(on_disk: &SortOnDisk<'a>, splitters: &Splitters, all: Vec<OfPart<
         if !overlap(&done.wanted, first, count) {
             continue;
         }
-        let (needed, left) = (bytes + of_rows, on_disk.rows.memory.left() / 4 * 3);
+        let memory = on_disk.rows.memory;
+        let (needed, left) = (bytes + of_rows, (memory.left() / 4 * 3).min(memory.limit() / 100 * MOST_FOR_RANGES));
         let is_too_large = needed > left.min(on_disk.rows.options.sort.largest_range) && !range.blocks.is_empty() && round < MOST_ROUNDS;
         if part.is_some() && !is_too_large && needed * threads <= left {
             small.push((first, range));

@@ -140,7 +140,8 @@ impl Simplifier<'_> {
     /// condition.
     fn decided(&mut self, tree: JoinTree, conditions: &mut Vec<Expr>) -> JoinTree {
         let JoinTree::Other { kind, left, right, on } = tree else { return tree };
-        let left = Box::new(self.decided(*left, conditions));
+        // If rows of the right side stay without a match, all rows of the left side have to be there until it's known which ones have one. The conditions only come after that.
+        let left = if kind.keeps_right() { left } else { Box::new(self.decided(*left, conditions)) };
         if kind == JoinKind::Left && self.has_no_match(&right, &on, conditions) {
             let columns = self.columns(&right);
             self.known.extend(columns.into_iter().map(|column| (column, Known::Null)));

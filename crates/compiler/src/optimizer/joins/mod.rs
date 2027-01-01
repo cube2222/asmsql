@@ -638,6 +638,9 @@ mod tests {
             ("a LEFT JOIN b ON a.x = b.x WHERE b.y IS NULL", vec![(Anti, 1)]),
             ("a LEFT JOIN b ON a.y = b.y WHERE b.x IS NULL", vec![(Left, 1)]),
             ("a RIGHT JOIN b ON a.x = b.x WHERE a.z IS NULL AND b.y > 3", vec![(Anti, 0)]),
+            ("a LEFT JOIN b ON a.x = b.x LEFT JOIN c ON a.y = c.y WHERE b.x IS NULL", vec![(Left, 2), (Anti, 1)]),
+            // A row of `c` has a match also if that one is left out after that.
+            ("a LEFT JOIN b ON a.x = b.x FULL JOIN c ON a.y = c.y WHERE b.x IS NULL", vec![(Full, 2), (Left, 1)]),
         ] {
             assert_eq!(kinds(from), expected, "{from}");
         }

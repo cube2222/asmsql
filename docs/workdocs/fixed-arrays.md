@@ -1,0 +1,110 @@
+# Arrays with a fixed length
+
+For step 13 of the [action plan](../current_status.md). Kuba asked for it. Designed on 2027-01-01, and nothing is built yet. Where all numbers come from, and what others do, is in the [notes](../research/20270101-vectors.md).
+
+**Goal:** the nearest rows by their embeddings, over files as they are, without an index:
+
+```sql
+SELECT id, title FROM 'docs/*.parquet' WHERE lang = 'en' ORDER BY embedding <=> [0.012, -0.034, ...] LIMIT 10;
+```
+
+**In short:**
+
+- **Everything is about reading.** A distance over 768 floats takes 80 ns, as long as reading them from memory. We take 660 ns today, DuckDB 8,100 and DataFusion 4,200. The rest goes into levels and into making lists.
+- **So vectors stay in the page.** A kernel gets their address there. That doesn't need a new type, and helps all queries that people write today.
+- **The vector that's written in the query** should count as `FLOAT`. Today, its `1.2e-05` makes everything a `DOUBLE`, and the query takes 4.5 times as long.
+- **The type `FLOAT[768]` comes after that.** It's mostly for queries that were written for DuckDB or pgvector.
+- **No index, no early stop, and no first pass with fewer bits.** The last two bring too little for a file that's read once.
+
+## What it could bring
+
+CPU time on one core for 50,000 vectors with 768 floats, in ms. The last column is an estimate, from what each part takes alone:
+
+| | DuckDB | Now | Limit | After step 1 |
+|---|---|---|---|---|
+| Not compressed | 405 | 33 | 4 | 6 to 8 |
+| The same, with the vector in the query | 538 | 149 | 4 | 8 to 11 |
+| The same, and a filter leaves one row of 256 | 412 | 29 | Below 1 | 2 to 3 |
+| Snappy | 408 | 34 | 4, and copying | 12 to 16 |
+| zstd | 519 | 123 | Decompressing | 95 to 105 |
+| OpenAI's doubles, Snappy | 990 | 323 | Decompressing | 280 to 300 |
+| Vortex | | 2,458 | | 20 to 40, in step 2 |
+
+So files without compression gain a lot, those with Snappy on floats less, and the others hardly anything, because decompressing them takes most of the time. All four real datasets that we looked at use Snappy. For half of them, that's the good case, and for OpenAI's doubles the bad one.
+
+## Reading without copying
+
+**A vector in memory is only its numbers.** To the rest of the engine, it looks like a `BLOB`: 16 bytes with a length and an address. That address can be in a page of a file. Our lists can't do that, because each one starts with the number of its values.
+
+```
+list     [count, nulls?] [0.1] [0.2] [0.3]      made for each row
+vector                   [0.1] [0.2] [0.3]      right in the page
+```
+
+**Any list without nulls has a vector in it,** 4 bytes after its start. So whoever can't do better makes lists as today, and nothing else has to change. A new `ListPart::Numbers` tells a reader that the numbers are enough.
+
+**Parquet, step by step:**
+
+1. **The levels of a page are only looked at as runs.** The one that says what's null is a single run if nothing is. The other one has two or three runs for each vector: a 0 where it starts, and then only 1s. So 768 levels are some bytes, and not 768 steps.
+2. **If each vector of the page has the same length,** row *i* is at a fixed distance from the start. A filter that leaves few rows then only needs a multiplication for each of them, and never touches the others.
+3. **A vector that goes on in the next page** is put together, as lists are today. With pages of 1 MB, that's one in 341.
+4. **Everything else stays as it is:** nulls, other lengths, dictionaries, `BYTE_STREAM_SPLIT`, and short lists, whose levels aren't runs. A page decides that for itself.
+
+**Batches get smaller for wide columns.** 2,048 vectors are 6 MB, and don't fit into the cache. With about 256 of them, a page is still there when the distances are calculated. That only matters for compressed files, because others come from memory anyway. Whether it pays off is measured in step 1.
+
+**Files that nobody trusts:** a kernel gets a vector only if all its numbers are in the page. That's one comparison for each page if all have the same length, and one for each vector otherwise. The new test for that is a page whose runs promise more than there is.
+
+## The kernels
+
+- **One for each function, type and length.** The length is known from the constant, so there are no leftovers and no checks within the loop. A row with another length is an error before the kernel runs. If the vector comes from a subquery, nobody knows its length while planning, and there's a kernel for any length, as today.
+- **What's known about a constant is calculated once.** For the cosine, that's its own length, so two sums are left instead of three.
+- **Doubles become floats on the way** if the other side is a `FLOAT`, which costs nothing if they come from memory.
+- **Four or eight sums at a time?** On the Graviton5, four are faster in the cache (47 and 58 ns). The M4 has other units, so that stays an option of the kernel until somebody can measure it there.
+- **Nothing changes for `LIMIT 10`:** each thread only keeps rows that are better than its worst one so far. Even with `SELECT *`, that's 40 ms instead of 33. If a query needs the vector itself as well, it's a list, and the distance uses the numbers in that.
+
+## The type
+
+| | |
+|---|---|
+| `FLOAT[768]`, `DOUBLE[768]` | A type of its own. Casting a list with another length is an error, and null with `TRY_CAST`. Text such as `'[1, 2, 3]'` works, too |
+| `vector(768)`, `vector` | Other names for `FLOAT[768]` and `FLOAT[]`, as in pgvector |
+| `INTEGER[3]`, `TEXT[2]` and others | Not supported, with an error that says so, as today. PostgreSQL ignores the number, but that would hide mistakes |
+| `array_distance`, `array_cosine_distance`, `array_cosine_similarity`, `array_inner_product`, `array_negative_inner_product` | We have all of them for lists already. They take both kinds |
+| `<->`, `<=>`, `<#>`, `<+>` | As in pgvector: distance, cosine distance, negative product, and the sum of all differences. DuckDB has the first two |
+| All functions for lists | The array becomes a list first |
+| Columns of files | Stay lists, also if the file says that the length is fixed, as in DuckDB |
+
+**Arrays have no nulls in them.** DuckDB allows them, but then every distance is an error. pgvector doesn't allow them either.
+
+## Where we go further
+
+- **No copies.** As far as we know, all others copy the numbers out of the page first. Hardwood, a reader in Java, also looks at levels as runs, but then copies whole pages.
+- **A filter saves reading,** because rows that it removes cost nothing.
+- **The distance is as fast as the memory,** with a kernel for exactly this length. All eight cores together read 245 GB/s, so 1M vectors with 768 floats could take about 13 ms. Beyond that, only fewer bytes for each number help, which is step 4.
+
+## Steps
+
+1. **Distances without copying,** for lists in Parquet as people have them today. And numbers of a constant list become `FLOAT` next to a `FLOAT[]`. **The bar:** the query over the plain file takes at most a third of today's time, and no query over lists gets slower.
+2. **Lists in Vortex,** with and without a fixed length, through the kernels for numbers. Today, they take about 75 times as long as over plain Parquet, and even `len(vector)` takes 3 seconds for 50,000 rows. That's a gap in the reader, and not only about vectors.
+3. **The type and the operators.** Mostly the front end.
+4. **Other numbers in files:** `FLOAT16` in Parquet, which is [planned anyway](small-fixes.md), and `halfvec`. Then `TINYINT[768]` with `sdot`, if somebody has such files. 50 GB/s with a byte for each number would be five times as fast as floats.
+5. **Later, without an order:** `avg(embedding)`, pgvector's columns over PostgreSQL, and the nearest rows for each row of another table. For the last one, vectors are used again and again, so there a first pass with 8 bits pays off: 15 ns instead of 80.
+
+Steps 1 to 3 are worth doing one after the other. Step 4 can wait for somebody who needs it.
+
+## What stays out
+
+- **An index** such as HNSW. It has to be stored somewhere, and we store nothing between calls.
+- **Stopping a distance early.** With real embeddings, 58 to 64% of the numbers are needed anyway, and it only works for the distance, not for products.
+- **A first pass with fewer bits over files with floats.** They have to be read as a whole for that.
+- **Another order of the numbers in memory,** as in PDX. Turning them around takes longer than it saves.
+- **Several threads within one row group.** A file with a single one is read by one thread, as in DuckDB. Datasets have many files or many row groups.
+
+## Questions for Kuba
+
+None of them stops us. They go to the [choices to review](choices-to-review.md):
+
+1. **May arrays have nulls in them?** I'd say no, as in pgvector.
+2. **Is a constant next to a `FLOAT[]` a `FLOAT`, also if it's written as `1.2e-05`?** I'd say yes. The results then only have the digits of a `FLOAT`, but so have the vectors in the file. DuckDB makes it a `DOUBLE` for `1.2e-05`, and a `FLOAT` for `0.000012`. In its documentation, all constants are cast.
+3. **Is `INTEGER[3]` an error, or the same as `INTEGER[]`,** as in PostgreSQL?
+4. **The cosine distance from a vector of zeros** is `NaN`, as in DuckDB and pgvector, and as it is today. DataFusion says null.

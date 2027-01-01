@@ -171,6 +171,16 @@ All of them are built. How it works is in [Vortex files](../architecture/vortex.
 - **Compact files come second.** I'd do zstd in step 6, and `pco` only if somebody has such files. It's a format of its own, and a lot of work.
 - **No writing at first.** Later, `COPY TO 'x.vortex'` could be worth it, because the files are smaller and faster to read than Parquet. Then we'd also decide how they look.
 
+<a id="arrays-with-a-fixed-length"></a>
+## Arrays with a fixed length
+
+From the [design](fixed-arrays.md). Nothing of it is built yet.
+
+- **Arrays such as `FLOAT[768]` can't have nulls in them,** as in pgvector. DuckDB allows them, but then every distance is an error.
+- **Next to a `FLOAT[]`, the numbers of a constant list are `FLOAT`s,** also if they're written as `1.2e-05`. In DuckDB, that makes all of it a `DOUBLE`. With us, that takes 4.5 times as long today, for digits that the vectors in the file don't have.
+- **`INTEGER[3]` and `TEXT[2]` stay an error** that says they aren't supported. PostgreSQL ignores the number, which would hide mistakes, and DuckDB has all of them.
+- **The cosine distance from a vector of zeros is `NaN`,** as today, and as in DuckDB and pgvector. In DataFusion, it's null.
+
 ## Waiting for Kuba
 
 - **May `asmsql` remember between two calls how a PostgreSQL server lets us in?** That goes against your decision that nothing is stored between calls, so we don't. It would save the first connection up to three of its eight round trips: three with SCRAM, TLS and `sslmode=require`, two if the certificate is checked, and one without TLS. With 50 ms for each, that's 150 ms for every call. The file would say which address answered, whether it can encrypt, and which way of logging in it wants, but no passwords.

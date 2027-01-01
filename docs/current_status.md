@@ -24,7 +24,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 1. What's running now.
 2. Grouping on many cores, while Kuba's machine with 32 cores is up.
-3. A Homebrew tap that builds from source, and then [the interactive mode](#step-15-an-interactive-mode). After that, remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
+3. [The interactive mode](#step-15-an-interactive-mode). The Homebrew tap is done, and only has to be tried on a Mac. After that, remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
 4. The full benchmark of step 6, and one with data that's larger than memory.
 5. The type `FLOAT[768]`.
 6. The experiments, which can wait until the limit is reset on January 7: step 8, all filters in one kernel, and the approach of the FNV project.

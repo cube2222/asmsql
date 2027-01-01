@@ -93,11 +93,19 @@ plan
 
 ## Installation
 
+### With Homebrew
+
+```sh
+brew install cube2222/asmsql/asmsql
+```
+
+This builds it from source, which takes a few minutes, so that it's compiled for exactly your processor. `brew install --HEAD cube2222/asmsql/asmsql` builds the newest state instead of the last version.
+
 ### Requirements
 
 * **A 64-bit ARM processor.** There's no x86 support. It needs ARMv8.2 with the instructions for dot products, AES and SHA-2, which every Mac with Apple silicon has, and AWS Graviton from the second generation on. `sha384` and `sha512` also need the instructions for SHA-512. It's only tested on an Apple M4 and on Graviton5 so far.
 * **macOS or Linux**
-* **To build it:** a recent stable [Rust](https://rustup.rs) (1.100 and 1.101 work, 1.95 crashes on macOS), and a C compiler, such as from `build-essential` or Xcode's command line tools
+* **To build it without Homebrew:** a recent stable [Rust](https://rustup.rs) (1.100 and 1.101 work, 1.95 crashes on macOS), and a C compiler, such as from `build-essential` or Xcode's command line tools
 
 ### Build from source
 

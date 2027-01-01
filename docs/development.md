@@ -39,6 +39,16 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 - **After changes to how Vortex files are read,** `BROKEN_ALL=1 scripts/heavy.sh cargo test --workspace --release --test broken -- every_number` changes each number of all of these files to up to 19 others, which takes 13 minutes. Usually, it's only one in 23 of these changes.
 - **New instructions** take one entry in `crates/backend/src/inst.rs`. The tests cover them automatically.
 
+## Releasing a version
+
+People install asmsql with `brew install cube2222/asmsql/asmsql`, which builds the newest version from source. The formula is in [homebrew-asmsql](https://github.com/cube2222/homebrew-asmsql), and a clone of that in `local/homebrew-asmsql`. Its settings let it use the login for this repository. For a new version, which only Kuba decides about:
+
+1. Set the `version` in `Cargo.toml`, run the whole suite, and push `main`.
+2. `jj tag set v0.2.0 -r main` and `jj git push --tag v0.2.0`.
+3. Download `https://github.com/cube2222/asmsql/archive/refs/tags/v0.2.0.tar.gz`, and put its name and `sha256sum` into `Formula/asmsql.rb`. Push that with `git`.
+
+Before the first version, we built the archive with exactly the settings of the formula: `CARGO_PROFILE_RELEASE_DEBUG=0 cargo install --locked --root=<folder> --path=crates/cli`. That's worth doing again if something about the build has changed.
+
 ## Measuring
 
 - **Run `scripts/quick_check.py` before you hand in a change to what every batch goes through,** also if it's a fix. It takes two programs from `cargo build --release -p cli --bin asmsql`: one from before the change, and one with it. A copy of row numbers with `extend(rows.into_iter().flatten())` in place of `extend_from_slice` once made TPC-H Q1 80% slower, because such an iterator goes through them one by one.

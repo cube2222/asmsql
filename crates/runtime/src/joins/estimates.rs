@@ -166,6 +166,12 @@ impl<'a> Asked<'_, 'a> {
         !is_all && self.run.rows_of(*table).is_none() && !self.samples.0.borrow().contains_key(table)
     }
 
+    /// See [`Sample::different_keys`], for a table that was asked about before.
+    pub fn different_keys(&self, table: usize, keys: &BTreeSet<usize>) -> Option<usize> {
+        let samples = self.samples.0.borrow();
+        samples.get(&table)?.as_ref()?.iter().map(|sample| sample.different_keys(keys)).sum()
+    }
+
     /// Of all these tables at the same time. `checked` is only used to leave out what can't have a match.
     fn take_samples(&self, of: impl IntoIterator<Item = Left>) {
         let run = self.run;
@@ -358,6 +364,17 @@ impl<'a> Sample<'a> {
         let count = (0..self.kept).filter(|row| matches.iter().all(|matches| matches[*row])).count();
         let share = |count: usize, of: usize| if of == 0 { 1.0 } else { (count as f64).max(NOTHING) / of as f64 };
         self.of as f64 * share(self.passed, self.rows) * share(count, self.kept)
+    }
+
+    /// About how many different values these keys have, if most of them come in several places of the table. Otherwise, there can be far more of them.
+    fn different_keys(&self, keys: &BTreeSet<usize>) -> Option<usize> {
+        let mut places = HashMap::<Vec<Vec<u8>>, BTreeSet<u64>>::new();
+        for row in self.together(keys).0 {
+            let key = keys.iter().map(|key| self.keys[key].bytes(row)).collect();
+            places.entry(key).or_default().insert(self.places[row]);
+        }
+        let all: usize = places.values().map(BTreeSet::len).sum();
+        (2 * places.len() <= all).then_some(places.len())
     }
 
     /// About how many rows have the same key as a random one.

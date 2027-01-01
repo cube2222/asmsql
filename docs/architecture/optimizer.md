@@ -96,7 +96,7 @@ Reading a table again [isn't always cheap, or even possible](../clarifications.m
 
 - **What's left to do at all:** results without rows, or with a single one
 - **Whether some tables are grouped before a join:** exact numbers of rows, and the pairs that a join has made so far
-- **Whether a table filters a subquery:** its exact number of rows
+- **Whether a table filters a subquery:** its exact number of rows, and how many [different values](../../crates/compiler/src/plan/different.rs) the key can have. For `date_trunc('month', d)`, that's the number of months, and not of days
 - **Whether a result from `WITH` is used again:** the rows and columns that it has
 - **When to stop planning each round of a recursion:** the time for the rounds so far
 - **Within a part:** see [joins](joins-and-subqueries.md), [grouping and sorting](grouping-and-sorting.md), and [reading files](reading-files.md)

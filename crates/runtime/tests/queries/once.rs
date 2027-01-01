@@ -1,7 +1,7 @@
 //! A storage like a remote database could be: it's slow, and each part of it can only be read once for each query.
 
 use crate::{common::*, parquet_writer::{Contents, write}};
-use runtime::{BoxFuture, End, Engine, Options, Storage};
+use runtime::{AddedFilters, BoxFuture, End, Engine, JoinOptions, Options, Storage};
 use std::{
     io,
     ops::Range,
@@ -86,12 +86,18 @@ pub fn add_once(engine: &mut Engine, name: &str, columns: &[TestColumn], is_remo
     file
 }
 
-/// Everything that one of these queries reads is only read once, and only the columns that it uses.
+/// Everything that one of these queries reads is only read once, and only the columns that it uses. Also if a filter is left out while the query runs.
 #[test]
 fn tables_are_only_read_once() {
+    for added_filters in [AddedFilters::Adaptive, AddedFilters::NeverKept] {
+        only_read_once(JoinOptions { added_filters, ..Default::default() });
+    }
+}
+
+fn only_read_once(joins: JoinOptions) {
     let numbers = |factor: i64| (0..5000).map(|i| Some(i * factor % 5003)).collect();
     let columns = [("k", 7), ("x", 11), ("y", 13)].map(|(name, factor)| TestColumn::new(name, runtime::Type::Int64, numbers(factor), false));
-    let mut engine = make_engine(Options { threads: 3, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, joins, ..Default::default() });
     let files = ["t", "u"].map(|name| add_once(&mut engine, name, &columns, true, &mut Random(5)));
     let read = |sql: &str| {
         files.iter().for_each(|file| file.start());
@@ -112,6 +118,7 @@ fn tables_are_only_read_once() {
     same(&format!("SELECT count(*) FROM t AS a JOIN t AS b ON a.k = b.x WHERE {}", any("a.y")), ["kxy", ""]);
     same(&format!("SELECT count(*) FROM (SELECT k FROM t UNION ALL SELECT k FROM t WHERE {} UNION ALL SELECT x FROM u)", any("x")), ["kx", "x"]);
     same("SELECT count(*) FROM t, u", ["", ""]);
+    same("SELECT sum(s) FROM (SELECT k, count(*) FROM t WHERE k % 10 = 3 GROUP BY k) AS a LEFT JOIN (SELECT k, sum(x) AS s FROM u GROUP BY k) AS b ON a.k = b.k", ["k", "kx"]);
     // The subquery first runs for all of its keys, and fails. Then it runs again for those that are needed.
     let (count, _) = read("SELECT count(*) FROM t WHERE x > 0 AND k > (SELECT sum(5 // u.k) FROM u WHERE u.k = t.y)");
     assert!(count > 0);

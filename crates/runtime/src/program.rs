@@ -149,6 +149,10 @@ impl<'a> Execution<'a> {
                 planner.finished(part.number, Outcome::TooMany);
                 return Ok(None);
             }
+            Err(crate::Error::InVain) => {
+                planner.finished(part.number, Outcome::InVain);
+                return Ok(None);
+            }
             Err(crate::Error::ManyPairs(pairs)) => {
                 planner.finished(part.number, Outcome::ManyPairs(pairs));
                 return Ok(None);
@@ -342,11 +346,11 @@ impl<'a> Execution<'a> {
         plan.tables_mut().into_iter().map(table).unzip()
     }
 
-    fn joined_rows(&self, Part { plan, counts_pairs, large, .. }: &Part, hashing: Hashing, is_large: &Cell<bool>, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
+    fn joined_rows(&self, Part { plan, counts_pairs, filter, large, .. }: &Part, hashing: Hashing, is_large: &Cell<bool>, to: Option<&dyn Target>, cancel: &Cancel) -> Result<Rows> {
         let engine = self.engine;
         let mut known = plan.clone();
         let (tables, names) = self.tables_of(&mut known);
-        let joins = |plan: &Plan, filters_early: bool| Joins::new(plan, hashing, filters_early).map(|joins| joins.expect("it has a join").counting(*counts_pairs));
+        let joins = |plan: &Plan, filters_early: bool| Joins::new(plan, hashing, filters_early).map(|joins| joins.expect("it has a join").counting(*counts_pairs).with_filter(*filter));
         let run = |joined: &Joins, cancel: &Cancel| {
             let with_large = |rows: usize| -> Result<Option<Joins>> {
                 let Some(large) = large.as_ref().filter(|large| large.is_needed(plan, rows)) else { return Ok(None) };

@@ -31,6 +31,7 @@ mod file_filters;
 mod group_first;
 mod group_there;
 mod helpers;
+mod in_vain;
 pub mod joins;
 mod inline;
 mod large_decimals;
@@ -54,6 +55,7 @@ pub use explain::explain;
 pub use file_filters::filters_of_files;
 pub use group_first::{GroupingTables, KeyCount, ManyPairs};
 pub use helpers::{CanHelp, MadeTable};
+pub use in_vain::AddedFilter;
 pub use rules::Optimization;
 pub use source::Source;
 
@@ -141,6 +143,8 @@ pub struct Part {
     pub enough: Option<usize>,
     /// Whether its joins should count their pairs, because there's [another way](Outcome::ManyPairs) if there are too many.
     pub counts_pairs: bool,
+    /// If its joins only add a filter, which may be [in vain](Outcome::InVain).
+    pub filter: Option<AddedFilter>,
     /// How it runs if its joins can return too many rows for sums with 64 bits. Whoever runs it has to [say so](Planner::has_large_decimals).
     pub large: Option<LargePlan>,
     pub then: Then,
@@ -179,6 +183,8 @@ pub enum Outcome {
     NotAtOnce,
     /// Its joins would make far more pairs than there are rows.
     ManyPairs(ManyPairs),
+    /// Its [filter](Part::filter) costs more than it saves.
+    InVain,
     /// Nobody needs it anymore.
     Unneeded,
     Constant(Expr),
@@ -238,6 +244,10 @@ struct State {
     is_as_early_as_possible: Vec<Expr>,
     /// The stored results in which all of its rows have a match, for the same reason.
     narrowed_by: Vec<usize>,
+    /// The one of these that can be [left out](in_vain) again.
+    added_filter: Option<usize>,
+    /// How many rows the smallest one had that was left out.
+    in_vain: Option<usize>,
     /// A result from before the program that could take its place. Whether it has everything that's needed is only known once the program can't get better
     /// anymore.
     before: Option<usize>,
@@ -284,7 +294,7 @@ struct State {
 
 impl State {
     fn new(before: Option<usize>) -> Self {
-        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, groups_for: None, before_groups: None, has_failed_groups: false, reads_first: None, failed_groups: vec![], pairs: None, has_many_pairs: false, tried: 0, large: None, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
+        State { needs: Needs::default(), connections: None, passed: Rows::all(), is_as_early_as_possible: vec![], narrowed_by: vec![], added_filter: None, in_vain: None, before, is_separate: false, most: None, has_tried_outer: false, compares_pairs: false, compares_together: false, has_between: false, groups_for: None, before_groups: None, has_failed_groups: false, reads_first: None, failed_groups: vec![], pairs: None, has_many_pairs: false, tried: 0, large: None, has_single_rounds: false, rounds: (0, Duration::ZERO), round_started: None, is_endless: false, checked: vec![], length_of_periods: None }
     }
 }
 
@@ -404,6 +414,7 @@ impl<'a> Planner<'a> {
             // Whether that can lead to something better is only known by now.
             if let For::Result | For::Query(_) | For::Constant(_) = running.of && let Some(query) = self.query_of(&running.of) {
                 part.counts_pairs = self.counts_pairs(query);
+                part.filter = self.added_filter(query);
                 part.large = self.states[query].large.as_ref().map(|large| large.query.clone());
                 if let (Some(large), Then::Store { unless: Some(most), .. }) = (&mut part.large, &part.then) {
                     large.plan = large.plan.clone().with_at_most(*most);
@@ -447,7 +458,7 @@ impl<'a> Planner<'a> {
             Some(narrow::First::Attempt(attempt)) => {
                 let Attempt { plan, columns, types, most, .. } = &attempt;
                 let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None, grows: false };
-                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, large: None, then };
+                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, filter: None, large: None, then };
                 return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail, rows: 0 }));
             }
             Some(narrow::First::Query(query)) => return inner(query),
@@ -469,7 +480,7 @@ impl<'a> Planner<'a> {
         if let Then::Store { unless: Some(most), .. } = then {
             plan = plan.with_at_most(most);
         }
-        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, counts_pairs: false, large: None, then }, Running { of, columns, can_fail, rows: 0 }))
+        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, counts_pairs: false, filter: None, large: None, then }, Running { of, columns, can_fail, rows: 0 }))
     }
 
     /// Whether something that runs right now has to be finished before anything else can be done for a query.
@@ -516,6 +527,10 @@ impl<'a> Planner<'a> {
                 if let Some(query) = self.query_of(&of) {
                     self.states[query].pairs = Some(pairs);
                 }
+            }
+            (of, Outcome::InVain) => {
+                self.note(|_| format!("part {part} is faster without its filter"));
+                self.leave_out_filter(self.query_of(&of).expect("the program hasn't changed"));
             }
             (For::Constant(subquery), Outcome::Constant(value)) => {
                 self.known.values.insert(subquery, value.for_front_end());
@@ -915,7 +930,7 @@ pub(crate) mod tests {
         plan_shape(&program.queries[number].plan)
     }
 
-    fn plan_shape(plan: &Plan) -> String {
+    pub fn plan_shape(plan: &Plan) -> String {
         let start = match plan.source() {
             Plan::Scan { origin: Origin::Query(_), .. } => "Query",
             Plan::Scan { origin: Origin::Stored(_), .. } => "Stored",

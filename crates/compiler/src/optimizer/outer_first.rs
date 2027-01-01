@@ -24,8 +24,8 @@ pub(super) const STORED_ROW: usize = 150;
 /// The same for everything else that a part takes, such as generating its code, while most threads have nothing to do.
 pub(super) const PART: usize = 4_000_000;
 
-/// With fewer groups than this, adding a row to one takes hardly longer than looking up whether it's needed. Then only far fewer rows may filter a subquery: one in
-/// this many of its groups. With 10 million rows, it was worth it for up to 7% of 500 groups, 20% of 1,000, and 33% of 2,000 to 16,000.
+/// With fewer groups than this, adding a row to one takes no longer than looking up whether it's needed. Then only far fewer rows may filter a subquery: one in this many of its groups. That
+/// only rules out what can't be worth it. Whether it is depends on how many rows are left, which is only known [later](super::in_vain).
 const HARDLY_ANY_GROUPS: usize = 2000;
 const FAR_FEWER: usize = 8;
 
@@ -34,6 +34,8 @@ pub struct Work {
     /// How many rows it reads, and about how many nanoseconds of a thread each of them takes.
     pub rows: usize,
     each: usize,
+    /// How many groups it can have at most, if it has any.
+    pub(super) groups: usize,
     /// How many rows may filter it so that it's worth it. Otherwise, it would have most of its rows or groups anyway.
     pub most_filtering: usize,
 }
@@ -196,16 +198,14 @@ impl Planner<'_> {
     fn work_of_others(&self, number: usize, seen: &mut HashSet<usize>, known: &mut HashMap<usize, Vec<Bounds>>) -> Work {
         let plan = &self.program.queries[number].plan;
         let rows = self.rows_read(plan);
-        let mut work = Work { rows, each: 4, most_filtering: rows / FEW };
+        let mut work = Work { rows, each: 4, groups: 1, most_filtering: rows / FEW };
         let operators = plan.operators();
         // There can be a filter between the tables and the groups.
         if let Some(Plan::Aggregate { input, keys, aggregates, .. }) = operators.iter().find(|operator| matches!(operator, Plan::Aggregate { .. })) {
             let known = self.known_values(number, known);
-            let values = |key: &Expr| {
-                let Bounds { min, max, .. } = input.before_grouping(key.clone()).map_or(key.ty.values(), |key| key.bounds(&|number| known[number]));
-                if key.ty.is_text() { usize::MAX } else { usize::try_from(max as i128 - min as i128 + 2).unwrap_or(usize::MAX) }
-            };
+            let values = |key: &Expr| input.before_grouping(key.clone()).map_or(usize::MAX, |key| key.most_different(&|number| known[number]));
             let groups = keys.iter().map(values).fold(1, usize::saturating_mul).min(rows);
+            work.groups = groups;
             work.most_filtering = groups / if groups < HARDLY_ANY_GROUPS { FAR_FEWER } else { FEW };
             let has_texts = |aggregate: &Aggregate| aggregate.needs_groups() || aggregate.value().is_some_and(|value| value.ty.is_text() && !aggregate.is_count());
             work.each = match groups {
@@ -215,6 +215,9 @@ impl Planner<'_> {
                 100_000.. => 9,
                 _ => 4,
             };
+        }
+        if let Some(rows) = self.states[number].in_vain {
+            work.most_filtering = work.most_filtering.min(rows / FEW);
         }
         if operators.iter().any(|operator| matches!(operator, Plan::Window { .. })) {
             work.each = work.each.max(50);

@@ -179,11 +179,16 @@ impl JoinTree {
 
     /// The same tree with other numbers of inputs, and other expressions.
     pub fn changed(&self, input: &dyn Fn(usize) -> usize, expr: &dyn Fn(&Expr) -> Expr) -> JoinTree {
-        let part = |part: &JoinTree| part.changed(input, expr);
+        self.with_conditions(input, expr, expr)
+    }
+
+    /// The same, where conditions change in another way than [values](JoinKind::values).
+    pub fn with_conditions(&self, input: &dyn Fn(usize) -> usize, condition: &dyn Fn(&Expr) -> Expr, value: &dyn Fn(&Expr) -> Expr) -> JoinTree {
+        let part = |part: &JoinTree| part.with_conditions(input, condition, value);
         match self {
             JoinTree::Table(number) => JoinTree::Table(input(*number)),
-            JoinTree::Inner { parts, on } => JoinTree::Inner { parts: parts.iter().map(part).collect(), on: on.as_ref().map(expr) },
-            JoinTree::Other { kind, left, right, on } => JoinTree::Other { kind: kind.changed(input, expr), left: Box::new(part(left)), right: Box::new(part(right)), on: on.as_ref().map(expr) },
+            JoinTree::Inner { parts, on } => JoinTree::Inner { parts: parts.iter().map(part).collect(), on: on.as_ref().map(condition) },
+            JoinTree::Other { kind, left, right, on } => JoinTree::Other { kind: kind.changed(input, value), left: Box::new(part(left)), right: Box::new(part(right)), on: on.as_ref().map(condition) },
         }
     }
 

@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, ResultOptions, RoundOptions, SortOptions, SpillOptions, Strategy, SubqueryFilters, Type};
+use runtime::{AddedFilters, Engine, Error, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, ResultOptions, RoundOptions, SortOptions, SpillOptions, Strategy, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -675,7 +675,7 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
     let options = [
         ("usual".to_string(), default.clone(), JoinOptions::default()),
         ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, first_rounds: Some(1), ..default.clone() }, JoinOptions::default()),
-        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), first_rounds: Some(2), ..default.clone() }, random(seed)),
+        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), first_rounds: Some(2), ..default.clone() }, JoinOptions { added_filters: if seed % 2 == 0 { AddedFilters::NeverKept } else { AddedFilters::AlwaysKept }, ..random(seed) }),
         ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, grouping: GroupingTables::Always(seed + 1), ..default.clone() }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
         ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),
@@ -975,6 +975,30 @@ fn compare(ways: &Ways, tables: &[Vec<TestColumn>], setup: &str, seed: u64, quer
     }
 }
 
+/// A stored result filters a subquery by a key that can't be calculated for all of its rows. What rules the others out is only in the query around both.
+#[test]
+fn filters_by_keys_that_fail_for_other_rows() {
+    let column = |name: &str, rows: i64, value: &dyn Fn(i64) -> i64| (name.to_string(), MemoryColumn::int64(&(1..=rows).map(value).collect::<Vec<_>>()));
+    let mut engine = make_engine(Options { record: true, ..Default::default() });
+    engine.add("small", MemoryTable::new(vec![column("i", 30, &|i| i), column("large", 30, &|i| if i > 20 { i64::MAX } else { 100 })]));
+    engine.add("many", MemoryTable::new(vec![column("k", 200_000, &|i| i % 20_000)]));
+    // For the last one, nobody can tell before for which rows it fails.
+    for (key, can_filter) in [("few.s::INTEGER", true), ("(few.s || '0')::INTEGER // 10", true), ("few.i * few.large", false)] {
+        for join in ["JOIN", "LEFT JOIN"] {
+            let run = |most: i64| engine.query(&format!(
+                "WITH few AS (SELECT i, CASE WHEN i > 20 THEN 'no' ELSE (i * 100)::VARCHAR END AS s, max(large) AS large FROM small GROUP BY i)
+                SELECT count(*), sum(n)::BIGINT, (SELECT count(*) FROM few) FROM few {join} (SELECT k, count(*) AS n FROM many GROUP BY k) AS b ON {key} = b.k WHERE few.i <= {most}"
+            ));
+            let result = run(20).unwrap_or_else(|error| panic!("{key} with {join}: {error}"));
+            assert_eq!(rows(&result), [[Some(20), Some(200), Some(30)]], "{key} with {join}");
+            let is_filtered = result.record.iter().any(|note| note.text.contains("(many semi"));
+            assert_eq!(is_filtered, can_filter, "{key} with {join}");
+            // This one isn't ruled out.
+            assert!(matches!(run(21), Err(Error::Compiler(error)) if error.is_about_row()), "{key} with {join}");
+        }
+    }
+}
+
 /// For looking at a single query, with the tables of `SUBQUERY_SEED`, and one of the [`all_ways`] in `SUBQUERY_WAY`: prints our rows and DuckDB's for each of the lines in
 /// `SUBQUERY_SQL`.
 #[test]
@@ -992,6 +1016,7 @@ fn try_queries() {
             rows.sort();
             rows.iter().take(500).map(|row| row.iter().map(|cell| format!("{cell:?} ")).collect::<String>() + "\n").collect::<String>()
         };
+        ways.files.iter().for_each(|file| file.start());
         println!("-- {query}\n{}\n-- DuckDB\n{}", engine.query(query).map_or_else(|error| error.to_string(), |result| sorted(cells(&result))), expected.map_or_else(|error| error, sorted));
     }
 }

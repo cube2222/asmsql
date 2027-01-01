@@ -10,7 +10,7 @@
 //! where it's not worth it anymore. If the first ones show that there will be too many, it stops even earlier, because then the table has to be read again. The same
 //! goes for `INTERSECT` and `EXCEPT`, where one side can filter the other one.
 
-use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::{Connections, JoinKey}};
+use super::{Optimization, Planner, SubqueryFilters, combined::Combined, joins::{Connections, JoinKey, without_failing}};
 use crate::{Compared, Comparison, Expr, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Side, Type, plan::Numbering, plan::become_exact};
 use std::collections::HashSet;
 
@@ -282,10 +282,15 @@ impl Planner<'_> {
         let keys = keys.iter().filter(|(_, own)| own.column_numbers().iter().all(|column| *column >= carried));
         // Its plan only has some of the columns.
         let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
-        let keys: Vec<(Expr, Expr)> = keys.map(|(outer, own)| (outer.clone(), own.map_columns(&position))).collect();
+        // That result can have rows that the query around it rules out. Nothing may fail for these, so they just don't have a match. For all others, the same key is calculated there again.
+        let keys: Vec<(Expr, Expr)> = keys.filter_map(|(outer, own)| Some((without_failing(outer)?, own.map_columns(&position)))).collect();
         let Some(plan) = query.plan.with_matches(Origin::Stored(part), self.results[&part].stored.facts.clone(), &keys, is_null_same) else { return false };
-        self.set_plan(number, plan);
+        let before = std::mem::replace(&mut self.program.queries[number].plan, plan);
+        self.states[number].connections = None;
         self.states[number].narrowed_by.push(part);
+        if !is_null_same {
+            self.remember_filter(number, part, &before);
+        }
         true
     }
 

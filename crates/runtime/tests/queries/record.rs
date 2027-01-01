@@ -1,8 +1,8 @@
 //! What a query says about its decisions, and that these are the right ones for data that leaves no doubt.
 
-use crate::common::make_engine;
+use crate::{common::make_engine, lines::open_as_they_are};
 use compiler::{Optimization, SubqueryFilters, Type};
-use runtime::{Engine, GroupsFirst, MemoryColumn, MemoryTable, Options};
+use runtime::{AddedFilters, Engine, GroupsFirst, LineFormat, MemoryColumn, MemoryTable, Options};
 
 /// `few` has 100 rows with the numbers up to 100 as its keys, `more` has 1,000, and `many` has 4 million with those up to 2 million. `x` is never 7.
 fn engine(change: impl Fn(&mut Options)) -> Engine {
@@ -102,6 +102,58 @@ fn tables_are_only_grouped_for_many_rows() {
     // Joins promise no order for texts, so tables with these can be grouped as well.
     let (parts, _) = parts(&engine, "SELECT a.k, string_agg(DISTINCT b.x % 7, ',') FROM more AS a JOIN many AS b ON a.k % 10 = b.k % 10 GROUP BY a.k");
     assert!(parts[0].contains("many → group by 2"), "{parts:?}");
+}
+
+/// If groupings are joined, the result of one can filter the others. But that's only worth it if it removes enough, compared with what a group costs.
+#[test]
+fn filters_that_cost_more_than_they_save_are_left_out() {
+    /// Enough for a sample to be worth it.
+    const ROWS: usize = 1_000_000;
+    let with_texts = |change: &dyn Fn(&mut Options)| {
+        let mut engine = engine(change);
+        let words = ["north", "east", "south", "west", "a place with a long name", ""];
+        let texts: Vec<Option<&str>> = (0..ROWS).map(|row| Some(words[row * 7 % 6])).collect();
+        let numbers = MemoryColumn::typed(Type::Int64, &(0..ROWS as i64).collect::<Vec<_>>());
+        engine.add("places", MemoryTable::new(vec![("s".into(), MemoryColumn::text(&texts)), ("n".into(), numbers)]));
+        engine
+    };
+    let joined = |key: &str, first: &str, second: &str| format!("SELECT a.k, n, m FROM (SELECT {key} AS k, count(*) AS n FROM {first} GROUP BY 1) AS a LEFT JOIN (SELECT {key} AS k, {second} GROUP BY 1) AS b ON a.k = b.k");
+    let (usual, kept) = (with_texts(&|_| {}), with_texts(&|options| options.joins.added_filters = AddedFilters::AlwaysKept));
+    let choice = |sql: &str| {
+        let (parts, others) = parts(&usual, sql);
+        let is_filtered = |parts: &[String]| parts.iter().any(|part| part.contains("semi"));
+        let mut rows = [&usual, &kept].map(|engine| engine.query(sql).unwrap().rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect::<Vec<_>>()).collect::<Vec<_>>());
+        rows.iter_mut().for_each(|rows| rows.sort());
+        assert_eq!(rows[0], rows[1], "{sql}");
+        (is_filtered(&parts), others.contains("is faster without its filter"))
+    };
+    // 100 of two million keys.
+    assert_eq!(choice(&joined("k", "few", "sum(x) AS m FROM many")), (true, false));
+    // All rows have one of six texts, and nobody knows that before.
+    assert_eq!(choice(&joined("s", "places WHERE n < 100", "sum(n) AS m FROM places")), (true, true));
+    // Only a sixth of the rows is left here, but there are so few groups that adding all rows to them is faster. For a long text in each group, it's not.
+    let grouped = |second: &str| joined("s", "places WHERE n < 100 AND s = 'west'", second);
+    assert_eq!(choice(&grouped("sum(n) AS m FROM places")), (true, true));
+    assert_eq!(choice(&grouped("max(s || n) AS m FROM places")), (true, false));
+    // A tenth of them is left, but a lookup for each row takes longer than adding all of them to a few groups.
+    assert_eq!(choice(&joined("x", "few", "sum(k) AS m FROM many")), (true, true));
+    // There can't be many more groups than there are in the first result.
+    assert_eq!(choice(&joined("x", "more", "sum(k) AS m FROM many")), (false, false));
+}
+
+/// Getting the rows of a remote table takes far longer than looking them up. And some servers look for the matches themselves.
+#[test]
+fn filters_of_remote_tables_stay() {
+    let bytes = ["s,x\n".to_string()].into_iter().chain((0..20_000).map(|row| format!("text {},{row}\n", row % 6))).collect::<String>().into_bytes();
+    for is_remote in [false, true] {
+        let mut engine = engine(|_| {});
+        let table = open_as_they_are(&engine, LineFormat::Csv { delimiter: None }, vec![bytes.clone()], is_remote).unwrap();
+        engine.add("texts", table);
+        let grouped = |condition: &str| format!("(SELECT s, count(*) AS n FROM texts {condition} GROUP BY s)");
+        let (parts, others) = parts(&engine, &format!("SELECT a.s, b.n FROM {} AS a LEFT JOIN {} AS b ON a.s = b.s", grouped("WHERE x < 5"), grouped("")));
+        assert!(parts.iter().any(|part| part.contains("semi")), "{parts:?}");
+        assert_eq!(others.contains("is faster without its filter"), !is_remote, "{others}");
+    }
 }
 
 /// In a chain of outer joins, each table is only needed as far as the one before it has matches there. Otherwise, all four million rows would be stored.

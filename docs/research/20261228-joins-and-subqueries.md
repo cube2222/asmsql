@@ -134,7 +134,25 @@ A subquery that groups 10M rows by 1M keys, in ms, by how many of the keys the o
 | Text | 79 | 40 | 54 | 77 | 105 | 170 |
 
 - **It pays off up to about a third of the keys,** or [less](../../crates/compiler/src/optimizer/outer_first.rs) with fewer than 2,000 groups.
-- **A wrong choice isn't a disaster,** with a factor of about 2 in both directions.
+- **A wrong choice isn't a disaster,** with a factor of about 2 in both directions, except with few groups.
+
+**With few groups, a lookup costs more than it can save** (2027-01-01). Since groups are made by the codes of a dictionary, adding a row to one of a few hundred takes about 1 ns. A lookup takes 4, so it's a loss even if only 1% of the rows are left. CPU time in ms with and without the filter, for the 6M rows of `lineitem` and by how many of them are left:
+
+| Groups | What's calculated | 1% | 10% | 30% | All |
+|---|---|---|---|---|---|
+| 84 months | `count(*)` | 33, **16** | 63, **34** | 73, **36** | 75, **21** |
+| | 4 sums | 59, 57 | 95, **74** | 110, **77** | 115, **60** |
+| | A text | **33**, 72 | **69**, 90 | 86, 93 | 106, **75** |
+| 10,000 suppliers | `count(*)` | 35, 30 | 39, 32 | 47, **34** | |
+| | 4 sums | **63**, 79 | **69**, 80 | 87, 84 | |
+| 200,000 parts | `count(*)` | **64**, 92 | **79**, 99 | 105, 112 | |
+| | 4 sums | **92**, 144 | **114**, 147 | **141**, 159 | |
+| 1.5M orders | `count(*)` | **66**, 100 | **78**, 111 | 111, 126 | |
+| | A text | **69**, 161 | **90**, 175 | **129**, 188 | |
+
+- **A simple formula fits all 60 measurements:** in ns for each row, a group takes 1, 2 from 2,000 groups on, and 8 from 100,000 on. Each number that's added up takes 1 more, and each text 8. A lookup takes 4, and then 3 more for each row that's left.
+- **It matters for dashboards,** which join several groupings by month. We filtered the later ones by the months of the first, although all rows have one of them. That took 121 instead of 42 ms of CPU time, and 64 instead of 35 by a text with 7 values.
+- **What's still worth it with few groups:** leaving out whole row groups, for example if a file is sorted by time.
 
 ### Over a list from the outer row
 
@@ -335,6 +353,7 @@ They're from Graviton5, or guesses, and the M4 has other caches. `optimizer` is 
 | Bloom filters if at most a third of the keys match | `joins/filter.rs` | Measured |
 | Sorting the rows of a key from 8 on | `ENOUGH_TO_SORT` in `joins/places.rs` | Measured. Best were 4 to 8 with 1M inner rows, and 8 to 16 with 20,000 |
 | Grouping by a stored row if there are 2 for each | `optimizer/joins/by_row.rs` | Measured. With long texts, 1 is better |
+| What a group and a lookup take, for leaving out a filter | `optimizer/in_vain.rs` | Measured |
 | A sample costs as much as storing 150,000 rows | `sample_price` in `joins/mod.rs` | Measured. 17 times that for remote files is a guess |
 | A thread's groups may take 64 MB if memory is scarce | `LARGEST_TABLE` in `groups/early.rs` | A guess. Graviton5 has 48 MB of L3 |
 | That's if merging leaves less than a quarter | `MANY_SHARED`, same file | A guess |

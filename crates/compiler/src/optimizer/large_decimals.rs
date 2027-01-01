@@ -21,8 +21,8 @@
 //! If something isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
 use super::{Planner, Then, group_first::average};
-use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::columns_of_keys, unsigned, facts_of_sides};
-use std::{cell::Cell, collections::{BTreeMap, HashMap}};
+use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::{MOST_PARTS, columns_of_keys, if_not_true, if_true}, unsigned, facts_of_sides};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}};
 
 /// What stands for some columns now: the same ones with another type, or something that's calculated from others.
 type Changed = BTreeMap<usize, Expr>;
@@ -312,7 +312,8 @@ impl Side {
         let changed = columns_with(self.origin.take_types_of(&mut self.facts, queries, deciding)?, 0);
         let rows = self.facts.most_rows as u128;
         let enlarging = Enlarging { sizes: Sizes::of_columns(&self.facts.columns, rows), deciding, ..Enlarging::new(&changed) };
-        self.columns.iter_mut().chain(&mut self.filter).chain(others).for_each(|expr| *expr = enlarging.expression(expr));
+        self.columns.iter_mut().chain(others).for_each(|expr| *expr = enlarging.expression(expr));
+        self.filter.iter_mut().for_each(|filter| *filter = enlarging.condition(filter));
         (!enlarging.failed.get()).then_some(())
     }
 }
@@ -437,7 +438,7 @@ impl Plan {
         let mut plan = match source {
             Plan::Join { inputs, tree } => {
                 let enlarging = Enlarging { sizes, deciding, ..Enlarging::new(&changed) };
-                let tree = tree.changed(&|input| input, &|expr| enlarging.expression(expr));
+                let tree = tree.with_conditions(&|input| input, &|on| enlarging.condition(on), &|expr| enlarging.expression(expr));
                 if enlarging.failed.get() {
                     return None;
                 }
@@ -448,7 +449,8 @@ impl Plan {
         };
         for operator in self.operators() {
             let enlarging = Enlarging { sizes, deciding, ..Enlarging::new(&changed) };
-            plan = operator.again(plan, &|expr| enlarging.expression(expr));
+            let is_filter = matches!(operator, Plan::Filter { .. });
+            plan = operator.again(plan, &|expr| if is_filter { enlarging.condition(expr) } else { enlarging.expression(expr) });
             let mut split = Changed::new();
             match (&mut plan, operator) {
                 (Plan::Aggregate { keys, sets, aggregates, .. }, Plan::Aggregate { aggregates: old, .. }) => {
@@ -726,11 +728,30 @@ struct Enlarging<'a> {
     /// If it isn't there, only what's about something large becomes large itself.
     deciding: Option<&'a Deciding<'a>>,
     failed: Cell<bool>,
+    /// The conditions around what it's changing right now, from the outermost one on.
+    around: RefCell<Vec<Around>>,
+    /// How many parts all [copies](Self::if_needed) of these have so far.
+    copied: Cell<usize>,
+}
+
+/// A condition that says for which rows something is needed.
+struct Around {
+    before: Expr,
+    now: Expr,
+    /// Whether it has to be true, or mustn't be.
+    is_true: bool,
+    size: usize,
+}
+
+impl Around {
+    fn new(before: Expr, now: Expr, is_true: bool) -> Self {
+        Around { size: now.count_parts(MOST_PARTS), before, now, is_true }
+    }
 }
 
 impl<'a> Enlarging<'a> {
     fn new(changed: &'a Changed) -> Self {
-        Enlarging { changed, sizes: Sizes::default(), deciding: None, failed: Cell::new(false) }
+        Enlarging { changed, sizes: Sizes::default(), deciding: None, failed: Cell::new(false), around: RefCell::default(), copied: Cell::new(0) }
     }
 
     fn changes(&self, is_changed: bool) {
@@ -835,17 +856,97 @@ impl<'a> Enlarging<'a> {
         if value.ty.is_large() && !expr.ty.is_large() && !expr.ty.can_be_large() { value.large_cast(expr.ty) } else { value }
     }
 
+    /// The same for a condition that rules out rows. Its parts run one after the other, so none of them fails for what the ones before it have ruled out.
+    fn condition(&self, condition: &Expr) -> Expr {
+        condition.conjuncts().into_iter().map(|part| self.decided(part, Some(true))).reduce(Expr::and).expect("there's at least one")
+    }
+
+    /// The same for something that decides what else is needed. If only one result of a condition matters, that's `wanted`, and null is as good as the other one.
+    fn decided(&self, expr: &Expr, wanted: Option<bool>) -> Expr {
+        let (is_and, parts) = match &expr.kind {
+            ExprKind::Not(_) => return expr.map_parts(|inner| self.decided(inner, wanted.map(|wanted| !wanted))),
+            ExprKind::And(parts) => (true, parts),
+            ExprKind::Or(parts) => (false, parts),
+            ExprKind::Case { condition, then, otherwise } => return self.picked(expr, [condition, then, otherwise], wanted),
+            _ => return self.number(expr),
+        };
+        let depth = self.around.borrow().len();
+        let mut new = vec![];
+        for part in parts {
+            let now = self.decided(part, wanted);
+            // For the ones after it, this has to be true, or it mustn't be.
+            let around = |before: &Expr, now: &Expr| match (is_and, wanted) {
+                (true, Some(true)) => Around::new(before.clone(), now.clone(), true),
+                (true, _) => Around::new(before.clone().negated(), now.clone().negated(), false),
+                (false, Some(false)) => Around::new(before.clone().negated(), now.clone().negated(), true),
+                (false, _) => Around::new(before.clone(), now.clone(), false),
+            };
+            self.around.borrow_mut().push(around(part, &now));
+            new.push(now);
+        }
+        self.around.borrow_mut().truncate(depth);
+        if new == *parts { expr.clone() } else { new.into_iter().reduce(if is_and { Expr::and } else { Expr::or }).expect("there are at least two") }
+    }
+
+    /// The same for a `CASE`.
+    fn picked(&self, expr: &Expr, [condition, then, otherwise]: [&Expr; 3], wanted: Option<bool>) -> Expr {
+        // The front end repeats conditions in texts. Changing them again in there would only make them larger.
+        let known = self.around.borrow().iter().find(|around| around.before == *condition).map(|around| (around.now.clone(), around.is_true));
+        let now = known.as_ref().map_or_else(|| self.decided(condition, Some(true)), |(now, _)| now.clone());
+        let for_branch = |is_true: bool, change: &dyn Fn() -> Expr| {
+            let is_new = known.as_ref().is_none_or(|(_, known)| *known != is_true);
+            if is_new {
+                self.around.borrow_mut().push(Around::new(condition.clone(), now.clone(), is_true));
+            }
+            let value = change();
+            if is_new {
+                self.around.borrow_mut().pop();
+            }
+            value
+        };
+        let value = |value: &Expr| if expr.ty == Type::Boolean { self.decided(value, wanted) } else { self.number(value) };
+        let mut values = [for_branch(true, &|| value(then)), for_branch(false, &|| value(otherwise))];
+        if now == *condition && values[0] == *then && values[1] == *otherwise {
+            return expr.clone();
+        }
+        let is_large = values.iter().any(|value| value.ty.is_large());
+        if is_large {
+            let enlarged = |is_true: bool, value: &Expr| for_branch(is_true, &|| if value.ty.is_large() { value.clone() } else { self.if_needed(value.clone()).enlarged() });
+            values = [enlarged(true, &values[0]), enlarged(false, &values[1])];
+        }
+        let [then, otherwise] = values;
+        let value = Expr::case(now, then, otherwise);
+        if is_large { value } else { Expr { ty: expr.ty, ..value } }
+    }
+
+    /// A calculation with 64 bits knows which rows need it. But if it's a part of something with 128 bits, that's [made](Expr::is_made) for all rows. So where a `CASE`, `AND` or `OR` around it
+    /// doesn't need it, it's null there instead of failing.
+    fn if_needed(&self, value: Expr) -> Expr {
+        // What's made knows that already about everything that it's made from.
+        fn can_fail(value: &Expr) -> bool {
+            value.can_fail_for_any() || !value.is_made() && value.parts().into_iter().any(can_fail)
+        }
+        let around = self.around.borrow();
+        if around.is_empty() || !can_fail(&value) || self.copied.get() > MOST_PARTS {
+            return value;
+        }
+        self.copied.set(self.copied.get() + around.iter().map(|around| around.size).sum::<usize>());
+        // The closest one comes first, so that it can't fail either where the others already say that it isn't needed.
+        around.iter().rev().fold(value, |value, Around { now, is_true, .. }| if *is_true { if_true(now, value) } else { if_not_true(now, value) })
+    }
+
     /// The same as a part of a calculation. There, a whole number can become a large decimal without digits after the point, because the front end uses some in between.
     fn number(&self, expr: &Expr) -> Expr {
         match &expr.kind {
             ExprKind::Column(number) => return self.changed.get(number).cloned().unwrap_or_else(|| expr.clone()),
             ExprKind::LargeConstant(number) => return Expr::of_large_constant(*number, expr.ty.scale()),
             ExprKind::Cast(value) if is_large_value(expr) => return self.number(value),
+            ExprKind::Not(_) | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Case { .. } => return self.decided(expr, None),
             _ => {}
         }
         let is_calculated = matches!(
             expr.kind,
-            ExprKind::Arithmetic { .. } | ExprKind::Abs(_) | ExprKind::Cast(_) | ExprKind::Convert(_) | ExprKind::Compare { .. } | ExprKind::Case { .. } | ExprKind::Extreme { .. } | ExprKind::In { .. } | ExprKind::IsNull(_)
+            ExprKind::Arithmetic { .. } | ExprKind::Abs(_) | ExprKind::Cast(_) | ExprKind::Convert(_) | ExprKind::Compare { .. } | ExprKind::Extreme { .. } | ExprKind::In { .. } | ExprKind::IsNull(_)
         );
         let before = expr.parts();
         let parts: Vec<Expr> = before.iter().map(|part| if is_calculated { self.number(part) } else { self.expression(part) }).collect();
@@ -855,12 +956,12 @@ impl<'a> Enlarging<'a> {
         }
         self.changes(needs_more);
         match &expr.kind {
-            ExprKind::Parsed { value, .. } if needs_more && let Some(text) = value.unparsed() => return Expr::text_to_large(text.clone(), expr.ty, false),
-            ExprKind::Convert(_) if needs_more => return Expr::float_to_large(parts[0].clone().convert_to_double(), expr.ty, false),
+            ExprKind::Parsed { value, .. } if needs_more && let Some(text) = value.unparsed() => return Expr::text_to_large(self.if_needed(text.clone()), expr.ty, false),
+            ExprKind::Convert(_) if needs_more => return Expr::float_to_large(self.if_needed(parts[0].clone()).convert_to_double(), expr.ty, false),
             _ if let Some((value, divisor)) = expr.as_rounded() => {
                 let value = self.number(value);
                 if value.ty.is_large() {
-                    return value.large_rounded(divisor, expr.ty.scale());
+                    return self.if_needed(value).large_rounded(divisor, expr.ty.scale());
                 }
             }
             _ => {}
@@ -868,6 +969,8 @@ impl<'a> Enlarging<'a> {
         let is_new = |part: &Expr, before: &Expr| part.ty.is_large() && !before.ty.is_large();
         let has_new = parts.iter().zip(&before).any(|(part, before)| is_new(part, before));
         let is_number = matches!(expr.ty, Type::Int32 | Type::Int64 | Type::Decimal { .. });
+        let becomes_made = (has_new || needs_more) && !matches!(expr.kind, ExprKind::IsNull(_) | ExprKind::Parsed { .. });
+        let parts: Vec<Expr> = if becomes_made { parts.into_iter().map(|part| self.if_needed(part)).collect() } else { parts };
         match (&expr.kind, &parts[..]) {
             (ExprKind::Arithmetic { op, .. }, [left, right]) if has_new && is_number || needs_more => {
                 let result = Expr::large_arithmetic(*op, left.clone(), right.clone(), expr.ty.scale());
@@ -890,7 +993,6 @@ impl<'a> Enlarging<'a> {
                 let never = Expr::case(value.clone().is_null(), Expr::null(Type::Boolean), Expr::constant(0, Type::Boolean));
                 return list.iter().map(equal).reduce(Expr::or).unwrap_or(never);
             }
-            (ExprKind::Case { .. }, [condition, then, otherwise]) => return Expr::case(condition.clone(), then.clone().enlarged(), otherwise.clone().enlarged()),
             (ExprKind::Extreme { largest, .. }, [left, right]) => return Expr::extreme(*largest, left.clone().enlarged(), right.clone().enlarged()),
             (ExprKind::Parsed { .. }, [value, error]) => return Expr { ty: value.ty, kind: ExprKind::Parsed { value: Box::new(value.clone()), error: Box::new(error.clone()) } },
             (ExprKind::Concat(_), _) => return Expr::concat(parts.into_iter().map(|part| if part.ty.is_large() { part.large_to_text() } else { part }).collect()),

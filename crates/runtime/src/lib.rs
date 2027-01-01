@@ -68,7 +68,7 @@ pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, E
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy, rows_by_code};
 pub use recursion::RoundOptions;
-pub use joins::{ByCode, RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
+pub use joins::{AddedFilters, ByCode, RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
 pub use file_table::FileTable;
 pub use lines::{LineFormat, LineOptions};
@@ -169,7 +169,11 @@ pub enum Error {
     #[doc(hidden)]
     #[error("there are too many rows")]
     TooMany,
-    /// See [`compiler::Outcome::ManyPairs`]. That never gets there either.
+    /// See [`compiler::Outcome::InVain`]. That never gets there either.
+    #[doc(hidden)]
+    #[error("a filter isn't worth it")]
+    InVain,
+    /// See [`compiler::Outcome::ManyPairs`]. Neither does this.
     #[doc(hidden)]
     #[error("a join makes too many pairs of rows")]
     ManyPairs(compiler::ManyPairs),

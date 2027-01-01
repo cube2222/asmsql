@@ -14,9 +14,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** calculations over the groups of [PostgreSQL](workdocs/postgresql.md) (step 14). For [Vortex](workdocs/vortex.md), `LIKE '%x%'` on compressed texts, and then a trial of the same idea with Parquet. Groups that [work with dictionary codes](workdocs/dictionary-codes.md) (step 13). Joins [on disk](workdocs/spilling.md) that stop at too many pairs, then window functions, with SQLStorm next to it. And builds that take less time and disk.
+**Running now:** calculations over the groups of [PostgreSQL](workdocs/postgresql.md), and `postgres_query` (step 14). For [Vortex](workdocs/vortex.md), `LIKE '%x%'` on compressed texts, and then a trial of the same idea with Parquet. Window functions [on disk](workdocs/spilling.md), with SQLStorm next to it. And builds that take less time and disk.
 
-**The whole suite** passed on 2027-01-01, with 1,464 tests, after stored results on disk and groups that PostgreSQL makes.
+**The whole suite** passed on 2027-01-01, with 1,466 tests, after groups by the codes of their keys.
 
 **Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
 

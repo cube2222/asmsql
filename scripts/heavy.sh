@@ -4,6 +4,8 @@
 #
 # - `FIRST=1 scripts/heavy.sh ...` goes to the front of the queue. That's for the main agent, because others wait for its merges.
 # - `ALONE=1 scripts/heavy.sh ...` waits until nothing else runs, and nothing starts next to it. That's for benchmarks, so they should be short.
+# - After 30 minutes, a command is stopped if others are waiting, and this returns 124. So several things should be a job each, not one with `&&`. `LONG=1` is for what really takes longer, such
+#   as a whole benchmark.
 #
 # If memory runs out, a machine without swap hangs completely, because it reads programs from the disk over and over. So a command only starts if enough memory is
 # free, and can't take more than its limit. If there's hardly any left, the youngest one is stopped. Then this returns 75, and it can be tried again.
@@ -17,7 +19,7 @@ total=$(memory MemTotal)
 places=$((total / 7500 > 0 ? total / 7500 : 1))
 build_jobs=$((($(nproc) + places - 1) / places))
 # `lowest` is above the 10% where earlyoom starts to stop the largest programs.
-limit=7000 needed=5000 lowest=$((total / 7)) order=2
+limit=7000 needed=5000 lowest=$((total / 7)) order=2 longest=1800
 [ -n "$FIRST" ] && order=1
 # Other engines can take much memory, and nobody else needs it then.
 [ -n "$ALONE" ] && limit=$((total - 4500)) lowest=$((total / 10)) order=0 build_jobs=$(nproc)
@@ -73,6 +75,11 @@ while kill -0 $job 2> /dev/null; do
     systemctl --user kill --signal=KILL $unit
     echo "heavy.sh stopped this, because the machine had less than $lowest MB of memory left. Try it again." >&2
     exit 75
+  fi
+  if [ -z "$LONG" ] && [ $(($(date +%s) - started)) -ge $longest ] && [ -n "$(alive queue)" ]; then
+    systemctl --user kill --signal=KILL $unit
+    echo "heavy.sh stopped this after $((longest / 60)) minutes, because others are waiting. Split it into several jobs, or use LONG=1 if it can't be shorter." >&2
+    exit 124
   fi
   sleep 1 9>&-
 done

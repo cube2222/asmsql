@@ -14,7 +14,7 @@ use crate::{
     spill::Spill,
     text::Texts,
 };
-use compiler::{Bytes, OutputColumn};
+use compiler::{Bytes, ConstantText, OutputColumn};
 use std::{any::Any, ops::Range, slice::from_raw_parts_mut, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}}};
 
 /// How stored results are made. Anything but the default is only for tests, so that small tables also have several chunks.
@@ -51,8 +51,9 @@ pub struct Making<'a> {
     has_written: AtomicBool,
     rows: AtomicUsize,
     made: Mutex<Vec<Made<'a>>>,
-    /// The strings that rows have the addresses of, and that others have made.
+    /// The strings that rows have the addresses of, and that others have made, or that are a part of the code.
     kept: Mutex<Vec<Vec<u8>>>,
+    constants: Mutex<Vec<ConstantText>>,
 }
 
 /// When chunks go to disk.
@@ -91,7 +92,7 @@ struct Made<'a> {
 
 impl<'a> Making<'a> {
     pub fn new(columns: Vec<usize>, (types, large_types): (Vec<Type>, Option<Vec<Type>>), memory: &'a QueryMemory, options: ResultOptions, on_disk: Option<OnDisk<'a>>) -> Self {
-        Making { columns, types, large_types, is_large: AtomicBool::new(false), memory, options, on_disk, in_memory: AtomicUsize::new(0), has_written: AtomicBool::new(false), rows: AtomicUsize::new(0), made: Mutex::default(), kept: Mutex::default() }
+        Making { columns, types, large_types, is_large: AtomicBool::new(false), memory, options, on_disk, in_memory: AtomicUsize::new(0), has_written: AtomicBool::new(false), rows: AtomicUsize::new(0), made: Mutex::default(), kept: Mutex::default(), constants: Mutex::default() }
     }
 
     fn types(&self) -> &[Type] {
@@ -157,7 +158,7 @@ impl<'a> Making<'a> {
         let mut kept = std::mem::take(&mut *self.kept.lock().unwrap());
         kept.extend(texts.into_iter().flat_map(Texts::into_chunks));
         let size = kept.iter().map(Vec::capacity).sum();
-        let kept: Arc<dyn Any + Send + Sync> = Arc::new(kept);
+        let kept: Arc<dyn Any + Send + Sync> = Arc::new((kept, self.constants.into_inner().unwrap()));
         table.keep(kept, size);
         reservation.grow_to(table.bytes())?;
         Ok((table, reservation))
@@ -207,6 +208,10 @@ impl Target for Making<'_> {
             }
         }
         Ok(())
+    }
+
+    fn keep_constants(&self, constants: Vec<ConstantText>) {
+        self.constants.lock().unwrap().extend(constants);
     }
 
     fn finish(self: Box<Self>, _: &Cancel) -> Result<usize> {

@@ -121,6 +121,11 @@ impl<'a> Entries<'a> {
         self.are_known || before >= dictionary.count || self.choice.times().is_some_and(|[by_value, by_code]| left * (by_value - by_code) > dictionary.count as f64 * by_value)
     }
 
+    /// Whether [`Self::look_up`] has nothing to do for the current dictionary.
+    pub fn are_known(&self) -> bool {
+        self.are_known
+    }
+
     /// Whether the next rows should find their match by code. If not, that's only to measure how long it takes otherwise.
     pub fn are_used(&self) -> bool {
         self.when == ByCode::Always || self.choice.uses_second()

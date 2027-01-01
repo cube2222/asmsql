@@ -79,6 +79,8 @@ pub struct Order<'a> {
     is_trial: bool,
     /// Whether the next batch isn't measured, because it often has to open pages that many others use as well. That's the first one of a trial, and the first one of all.
     is_opening: bool,
+    /// How much of the time for the current batch doesn't count, see [`Self::leave_out`].
+    left_out: Duration,
     /// How many batches are left until the next exchange, and when the last one was.
     left: usize,
     since: Instant,
@@ -87,7 +89,7 @@ pub struct Order<'a> {
 impl<'a> Order<'a> {
     pub fn new(shared: &'a Shared) -> Self {
         let count = shared.state.lock().unwrap().filters.len();
-        let mut order = Order { shared, filters: vec![], measured: vec![Measured::default(); count], is_trial: false, is_opening: true, left: INTERVAL, since: Instant::now() };
+        let mut order = Order { shared, filters: vec![], measured: vec![Measured::default(); count], is_trial: false, is_opening: true, left_out: Duration::ZERO, left: INTERVAL, since: Instant::now() };
         order.sort(&shared.state.lock().unwrap());
         order
     }
@@ -97,8 +99,15 @@ impl<'a> Order<'a> {
         self.filters.sort_by(|a, b| state.filters[*a].cost().total_cmp(&state.filters[*b].cost()));
     }
 
+    /// Tells that the first filter took this long for something that it only does once for very many rows, such as looking up all entries of a dictionary, and generating the kernel for that. So it
+    /// doesn't count for these few. The error is small, because entries are only looked up if doing that for each row would take as long.
+    pub fn leave_out(&mut self, time: Duration) {
+        self.left_out += time;
+    }
+
     /// Tells how long the first filter took for a batch. Returns whether the order is another one from now on.
     pub fn measure(&mut self, rows: usize, passed: usize, time: Duration) -> bool {
+        let time = time.saturating_sub(std::mem::take(&mut self.left_out));
         if !std::mem::take(&mut self.is_opening) {
             let new = Measured { rows: rows as f64, removed: (rows - passed) as f64, seconds: time.as_secs_f64() };
             self.measured[self.filters[0]].add(new);
@@ -184,6 +193,23 @@ mod tests {
                 order.measure(2000, 20, Duration::from_micros(time));
             }
         }
+    }
+
+    /// The better filter looks up the entries of a dictionary in its second batch, which takes as long as 50 batches do after that. That's no reason to never start with it.
+    #[test]
+    fn looking_up_entries_does_not_count() {
+        let shared = Shared::new([1.0, 2.0]);
+        let (mut order, mut first) = (Order::new(&shared), [0; 2]);
+        for _ in 0..350 {
+            let filter = order.filters[0];
+            first[filter] += 1;
+            let once = if filter == 1 && first[1] == 2 { 100 } else { 0 };
+            let (time, passed) = [(once + 4, 400), (once + 2, 20)][filter];
+            order.since -= Duration::from_micros(time);
+            order.leave_out(Duration::from_micros(once));
+            order.measure(2000, passed, Duration::from_micros(time));
+        }
+        assert!(first[1] > 300, "{first:?}");
     }
 
     #[test]

@@ -1185,15 +1185,20 @@ impl<'a> Batch<'a> {
             has_codes = dictionary.is_some();
             if entries.are_worth_it(dictionary.as_ref(), count)
                 && let Some(dictionary) = dictionary
-                && unsafe { lookup.look_up_entries(&dictionary, (column, ty), &mut self.columns, &mut self.numbers, buffers) }
-                && buffers.entries.are_used()
             {
-                let start = buffers.entries.are_measured().then(Instant::now);
-                let matches = source.read_as(column, self.left.as_deref(), buffers.entries.matches())?;
-                self.load(source, lookup.other_reads(), position)?;
-                let kept = unsafe { lookup.run_by_code(matches, &mut self.columns, count, self.left.as_deref(), &mut self.numbers, needs_matches, buffers) };
-                buffers.entries.measure(count, start);
-                return kept;
+                let start = (!entries.are_known()).then(Instant::now);
+                let are_known = unsafe { lookup.look_up_entries(&dictionary, (column, ty), &mut self.columns, &mut self.numbers, buffers) };
+                if position == 0 && let (Some(choice), Some(start)) = (&mut self.choice, start) {
+                    choice.leave_out(start.elapsed());
+                }
+                if are_known && buffers.entries.are_used() {
+                    let start = buffers.entries.are_measured().then(Instant::now);
+                    let matches = source.read_as(column, self.left.as_deref(), buffers.entries.matches())?;
+                    self.load(source, lookup.other_reads(), position)?;
+                    let kept = unsafe { lookup.run_by_code(matches, &mut self.columns, count, self.left.as_deref(), &mut self.numbers, needs_matches, buffers) };
+                    buffers.entries.measure(count, start);
+                    return kept;
+                }
             }
         }
         let start = (has_codes && buffers.entries.are_measured()).then(Instant::now);

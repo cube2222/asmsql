@@ -304,6 +304,15 @@ impl<'a> Scope<'a> for LambdaScope<'_, 'a> {
         self.outer.around()
     }
 
+    fn has(&self, name: &ast::Expr) -> bool {
+        let first = match name {
+            ast::Expr::Identifier(name) => Some(name),
+            ast::Expr::CompoundIdentifier(names) => names.first(),
+            _ => None,
+        };
+        first.is_some_and(|name| self.argument(name).is_some()) || self.outer.has(name)
+    }
+
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         struct Finder<'f>(&'f dyn Fn(&Ident) -> bool);
         impl Visitor for Finder<'_> {

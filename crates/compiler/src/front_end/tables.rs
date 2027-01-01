@@ -103,6 +103,8 @@ enum SourceKind<'a> {
         body: Rc<Body<'a>>,
         /// Whether it's one from `WITH`.
         is_named: bool,
+        /// See [`Named::further`].
+        further: usize,
     },
     /// Within a recursion.
     LastRound(RoundOf<'a>),
@@ -844,7 +846,7 @@ impl<'a> Source<'a> {
             TableFactor::Derived { subquery, .. } => {
                 let of = match &*subquery.body {
                     SetExpr::Values(values) if subquery.to_string() == values.to_string() => SourceKind::Rows(Rows::new(values)?),
-                    _ => SourceKind::Subquery { query: subquery, body: Rc::new(Body::new(subquery, named)?), is_named: false },
+                    _ => SourceKind::Subquery { query: subquery, body: Rc::new(Body::new(subquery, &recursion::from_inside(named))?), is_named: false, further: 0 },
                 };
                 (of, TableName::None)
             }
@@ -852,11 +854,11 @@ impl<'a> Source<'a> {
             TableFactor::Table { name, .. } => {
                 let [ObjectNamePart::Identifier(own)] = &name.0[..] else { return unsupported(name) };
                 match named.iter().rfind(|named| named.is(&own.value)) {
-                    Some(Named { subquery, rows }) => {
+                    Some(Named { subquery, rows, further }) => {
                         let ast::Cte { alias, query, .. } = subquery;
                         columns.extend(column_names(alias)?.into_iter().skip(columns.len()));
                         let of = match rows {
-                            NamedRows::All(body) => SourceKind::Subquery { query, body: body.clone()?, is_named: true },
+                            NamedRows::All(body) => SourceKind::Subquery { query, body: body.clone()?, is_named: true, further: *further },
                             NamedRows::OfLastRound => SourceKind::LastRound(RoundOf(subquery)),
                         };
                         (of, TableName::Alias(alias.name.value.clone()))
@@ -886,6 +888,14 @@ impl<'a> Source<'a> {
     }
 
     fn resolve(&self, inputs: &mut Inputs, around: Around, is_inner: bool) -> Result<Tables> {
+        let where_written;
+        let around = match &self.of {
+            SourceKind::Subquery { query, body, further: further @ 1.., .. } => {
+                where_written = around.context.where_written(query, body, around, *further)?;
+                Around { outer: where_written.as_ref().map(|outer| outer as &dyn Outer), ..around }
+            }
+            _ => around,
+        };
         let Around { context, outer, .. } = around;
         let further = outer.map(|outer| Further { outer, context });
         let outer = further.as_ref().map(|outer| outer as &dyn Outer);
@@ -906,7 +916,7 @@ impl<'a> Source<'a> {
                 context.dependent_table(query, body, inputs, around)?
             }
             // Whether a join runs for each use of a name depends on what these uses need.
-            SourceKind::Subquery { query, body, is_named } if let Some(clauses) = body.about_rows() && (!*is_named || !clauses.has_joins() || context.depends(query, body, around)?) => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
+            SourceKind::Subquery { query, body, is_named, .. } if let Some(clauses) = body.about_rows() && (!*is_named || !clauses.has_joins() || context.depends(query, body, around)?) => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
             SourceKind::Subquery { query, body, .. } => nested(&mut || {
                 if context.is_looking() {
                     return Ok(without_open(inputs.add_table(Origin::Joined, context.schema_from(query, body, around)?)));
@@ -964,7 +974,7 @@ impl<'a> Source<'a> {
             let (columns, tree) = rows.resolve(inputs, &mut left.scope(around))?;
             return Ok(Some(Lateral { left: left.clone(), right: self.named(columns, tree)?, on: None, best: None }));
         }
-        let SourceKind::Subquery { query, body, is_named: false } = &self.of else { return Ok(None) };
+        let SourceKind::Subquery { query, body, is_named: false, .. } = &self.of else { return Ok(None) };
         let context = around.context;
         around.outer.inspect(|outer| outer.nest(true));
         let names = context.names_from(query, body, &mut left.scope(around));
@@ -1466,6 +1476,10 @@ pub struct TableScope<'a> {
 impl<'a> Scope<'a> for TableScope<'a> {
     fn around(&self) -> Around<'a> {
         self.around
+    }
+
+    fn has(&self, name: &ast::Expr) -> bool {
+        self.has(name)
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {

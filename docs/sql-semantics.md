@@ -34,6 +34,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | `SELECT a + 1 AS b, b * 2`, also in `WHERE`, aggregates, window functions and subqueries | Error | Works | Error | Works |
 | The same if a table has a column `b` | The column | The column | The column | The column |
 | The same if only the query around it has one | The column | The new `b` | The column | The column |
+| The same in a `WITH` or a view, if only the query that uses it has one | Error | The new `b` | Error | The new `b` |
 | `SELECT b * 2, a + 1 AS b` | Error | Error | Error | Error |
 | `SELECT (SELECT ...) AS b, b * 2` | Error | Error | Error | Works |
 | `GROUP BY b + 1` | Error | Error | Works | Works |

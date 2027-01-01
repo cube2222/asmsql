@@ -19,6 +19,11 @@ pub trait Scope<'a> {
     /// The column of the input that has the value of this expression. `None` if it has to be calculated.
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>>;
 
+    /// Whether a name is about one of its own tables.
+    fn has(&self, _name: &ast::Expr) -> bool {
+        false
+    }
+
     /// What `*` stands for. Columns that it replaces are still there.
     fn all(&self, _star: &Star) -> Result<Columns> {
         unsupported("`*` without a table")
@@ -134,6 +139,10 @@ impl<'a> Scope<'a> for GroupScope<'a> {
         Around { level: self.level, ..self.table.around() }
     }
 
+    fn has(&self, name: &ast::Expr) -> bool {
+        self.table.has(name)
+    }
+
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {
         if random::is_row(expr) {
             return random::any_row(self).map(Some);
@@ -228,6 +237,10 @@ pub struct AliasScope<'s, 'a> {
 impl<'a> Scope<'a> for AliasScope<'_, 'a> {
     fn around(&self) -> Around<'a> {
         self.input.around()
+    }
+
+    fn has(&self, name: &ast::Expr) -> bool {
+        self.input.has(name)
     }
 
     fn column(&mut self, expr: &ast::Expr) -> Result<Option<Expr>> {

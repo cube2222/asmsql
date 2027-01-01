@@ -20,7 +20,7 @@ use super::{
     intervals::{self, Interval},
     level::Level,
     numbers::{Number, Unnests, is_number, rows_of, values_of},
-    outside::{is_name, known, name_outside, names, seen_from_outside},
+    outside::{is_name, known, name_outside, names, seen_from_inside, seen_from_outside},
     recursion::{self, Round},
     star::Expanded,
     tables::{Found, Inputs, inner},
@@ -165,7 +165,7 @@ fn of(query: &ast::Query, asked: Asked, scope: &mut dyn Scope) -> Result<Expr> {
     }
     // Whatever it uses is used by a subquery of this query, and not by the query itself.
     outer.inspect(|outer| outer.nest(true));
-    let body = Body::new(query, scope.around().named)?;
+    let body = Body::new(query, &recursion::from_inside(scope.around().named))?;
     if let Some(round) = body.last_rounds().first() {
         return round.unsupported("a subquery in an expression that reads");
     }
@@ -706,6 +706,21 @@ pub trait Outer {
     /// Whether the names that come now are used by a subquery within the subquery.
     fn nest(&self, _starts: bool) {}
 
+    /// What the query with these rows can use from around itself. Only known while a subquery is looked at, because after that, one table can have all values from outside.
+    fn further(&self) -> Option<&dyn Outer> {
+        None
+    }
+
+    /// Whether a name is about the tables of that query.
+    fn has(&self, _name: &ast::Expr) -> bool {
+        false
+    }
+
+    /// Whether it's not really a query around, but the one that an expression is in.
+    fn is_same_query(&self) -> bool {
+        false
+    }
+
     /// The input that has the values of the outer rows, if they are a table.
     fn table(&self) -> Option<usize> {
         None
@@ -729,6 +744,8 @@ struct Recorder<'s, 'a> {
     used: RefCell<Vec<Used>>,
     part: Cell<Part>,
     nested: Cell<usize>,
+    /// Whether that's an expression of the query that the scope is about, and not a subquery.
+    is_expression: bool,
 }
 
 impl Outer for Recorder<'_, '_> {
@@ -755,6 +772,20 @@ impl Outer for Recorder<'_, '_> {
 
     fn nest(&self, starts: bool) {
         self.nested.set(if starts { self.nested.get() + 1 } else { self.nested.get() - 1 });
+    }
+
+    fn further(&self) -> Option<&dyn Outer> {
+        let next = self.scope.borrow().around().outer?;
+        if next.is_same_query() { next.further() } else { Some(next) }
+    }
+
+    fn has(&self, name: &ast::Expr) -> bool {
+        let scope = self.scope.borrow();
+        scope.has(name) || scope.around().outer.is_some_and(|outer| outer.is_same_query() && outer.has(name))
+    }
+
+    fn is_same_query(&self) -> bool {
+        self.is_expression
     }
 }
 
@@ -791,7 +822,11 @@ impl<'a> Scope<'a> for OnlyOuter<'a> {
     }
 
     fn column(&mut self, name: &ast::Expr) -> Result<Option<Expr>> {
-        if let Some(outer) = self.0.outer { outer.column(name).map(Some) } else { NoColumns(self.0).column(name) }
+        match self.0.outer {
+            Some(outer) => outer.column(name).map(Some),
+            // There's nothing that an aggregate could belong to, so its columns are what's unknown.
+            None => Err(Error::UnknownColumn(names(name).first().unwrap_or(name).to_string())),
+        }
     }
 }
 
@@ -816,6 +851,58 @@ impl Outer for Further<'_> {
 
     fn nest(&self, starts: bool) {
         self.outer.nest(starts);
+    }
+
+    fn further(&self) -> Option<&dyn Outer> {
+        Some(self.outer)
+    }
+
+    fn table(&self) -> Option<usize> {
+        self.outer.table()
+    }
+
+    fn values(&self) -> Option<(&Values, &[Expr])> {
+        self.outer.values()
+    }
+
+    fn some_values(&self, context: &Context, names: Vec<(ast::Expr, Expr)>, unnests: Unnests, inputs: &mut Inputs) -> (Values, Vec<Expr>, Option<(JoinTree, Vec<Expr>)>) {
+        self.outer.some_values(context, names, unnests, inputs)
+    }
+}
+
+/// What's around the place where a subquery from `WITH` is written, for a query that uses it further in. The queries in between pass the names on.
+pub struct WhereWritten<'a> {
+    outer: &'a dyn Outer,
+    /// How many queries are in between.
+    further: usize,
+}
+
+impl<'a> WhereWritten<'a> {
+    /// Without the queries in between.
+    fn itself(&self) -> Option<&'a dyn Outer> {
+        (0..self.further).try_fold(self.outer, |outer, _| outer.further())
+    }
+}
+
+impl Outer for WhereWritten<'_> {
+    fn column(&self, name: &ast::Expr) -> Result<Expr> {
+        self.outer.column(&seen_from_inside(name, self.further))
+    }
+
+    fn start(&self, part: Part) {
+        self.outer.start(part);
+    }
+
+    fn nest(&self, starts: bool) {
+        self.outer.nest(starts);
+    }
+
+    fn further(&self) -> Option<&dyn Outer> {
+        self.itself()?.further()
+    }
+
+    fn has(&self, name: &ast::Expr) -> bool {
+        self.itself().is_some_and(|outer| outer.has(name))
     }
 
     fn table(&self) -> Option<usize> {
@@ -916,6 +1003,8 @@ struct State {
     /// The queries for names from `WITH`.
     named: HashMap<SubqueryId, usize>,
     looks: HashMap<SubqueryId, Rc<Look>>,
+    /// Whether a subquery from `WITH` uses the query around the one that it's written in.
+    uses_outer: HashMap<SubqueryId, bool>,
     /// What a round is like, for the recursions around what's resolved right now.
     rounds: HashMap<SubqueryId, Rc<Round>>,
     /// Whether a subquery is just looked at, so that everything that's made for it goes away again.
@@ -1096,6 +1185,45 @@ impl<'a> Context<'a> {
         Ok((Origin::Query(number), self.state.borrow().queries[number].schema()))
     }
 
+    /// What a subquery from `WITH` can use from outside, where it's used in another query than the one that it's written in, which is so many queries `further` out. It never sees the queries that use it,
+    /// so its names mean the same everywhere, as in standard SQL:
+    ///
+    /// ```text
+    /// WITH w AS (SELECT i, i * 2 AS f FROM t WHERE f > 10) SELECT f, (SELECT count(*) FROM w) FROM w                  the `f` in `w` isn't the one of the outer rows
+    /// SELECT (WITH w AS (SELECT x FROM b WHERE b.k = a.k) SELECT count(*) FROM (SELECT * FROM w) AS q) FROM a         but `a.k` is
+    /// ```
+    ///
+    /// `None` if it doesn't use anything.
+    pub fn where_written<'o>(&self, query: &ast::Query, body: &Body, around: Around<'o>, further: usize) -> Result<Option<WhereWritten<'o>>> {
+        let Some(outer) = around.outer else { return Ok(None) };
+        let written = WhereWritten { outer, further };
+        // Rows of a round can belong to some values from outside, whatever their names are.
+        if !body.last_rounds().is_empty() {
+            return Ok(Some(written));
+        }
+        let known = self.state.borrow().uses_outer.get(&id(query)).copied();
+        if !self.is_looking() {
+            return Ok(Some(written).filter(|_| known.expect("the subquery that it's in was looked at before")));
+        }
+        let uses = if let Some(known) = known { known } else {
+            let itself = written.itself();
+            let uses = itself.is_some() && !self.look(query, body, &mut OnlyOuter(Around { outer: itself, ..around }))?.outer.is_empty();
+            self.state.borrow_mut().uses_outer.insert(id(query), uses);
+            uses
+        };
+        if !uses {
+            return Ok(None);
+        }
+        // The queries in between pass on names, so they can't have the same ones.
+        let look = self.look(query, body, &mut OnlyOuter(Around { outer: Some(&written), ..around }))?;
+        for between in std::iter::successors(Some(outer), |outer| outer.further()).take(further) {
+            if let Some(name) = look.outer.iter().map(|used| &used.name).find(|name| !random::is_row(name) && between.has(name)) {
+                return unsupported(format!("`{name}` from around a `WITH` if a query that uses it has a column with that name as well"));
+            }
+        }
+        Ok(Some(written))
+    }
+
     /// Whether a subquery in `FROM` uses values of the outer rows, which are a table of the query that it's in.
     pub fn depends(&self, query: &ast::Query, body: &Body, around: Around) -> Result<bool> {
         if around.outer.is_none_or(|outer| outer.table().is_none()) {
@@ -1243,7 +1371,7 @@ impl<'a> Context<'a> {
         if let Some(look) = self.state.borrow().looks.get(&id(query)) {
             return Ok(look.clone());
         }
-        let (mut outer, resolved) = self.names_used(scope, |recorder| body.resolve(self, Some(recorder)))?;
+        let (mut outer, resolved) = self.names_used(scope, false, |recorder| body.resolve(self, Some(recorder)))?;
         if outer.iter().all(|used| random::is_row(&used.name)) {
             // As in the other engines, a subquery like `(SELECT random())` only runs once if there's nothing else that depends on the row.
             outer.clear();
@@ -1255,11 +1383,11 @@ impl<'a> Context<'a> {
         Ok(look)
     }
 
-    /// Resolves something just to see which names it uses. Everything that's made for it goes away again.
-    fn names_used<T>(&self, scope: &mut dyn Scope, resolve: impl FnOnce(&Recorder) -> Result<T>) -> Result<(Vec<Used>, T)> {
+    /// Resolves a subquery or an expression just to see which names it uses. Everything that's made for it goes away again.
+    fn names_used<T>(&self, scope: &mut dyn Scope, is_expression: bool, resolve: impl FnOnce(&Recorder) -> Result<T>) -> Result<(Vec<Used>, T)> {
         let so_far = self.so_far();
         let was_looking = std::mem::replace(&mut self.state.borrow_mut().is_looking, true);
-        let recorder = Recorder { scope: RefCell::new(scope), used: RefCell::default(), part: Cell::new(Part::Tables), nested: Cell::new(0) };
+        let recorder = Recorder { scope: RefCell::new(scope), used: RefCell::default(), part: Cell::new(Part::Tables), nested: Cell::new(0), is_expression };
         let resolved = resolve(&recorder);
         self.state.borrow_mut().is_looking = was_looking;
         self.only_so_far(so_far);
@@ -1288,7 +1416,7 @@ impl<'a> Context<'a> {
     /// The names in an expression, also those that its subqueries use from the query that it's in.
     pub fn names_in(&self, expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Vec<ast::Expr>> {
         let named = scope.around().named;
-        let (used, _) = self.names_used(scope, |recorder| expression(expr, &mut NoColumns(Around { context: self, named, outer: Some(recorder), level: None, filters: &[] })))?;
+        let (used, _) = self.names_used(scope, true, |recorder| expression(expr, &mut NoColumns(Around { context: self, named, outer: Some(recorder), level: None, filters: &[] })))?;
         Ok(used.into_iter().map(|used| used.name).collect())
     }
 
@@ -1310,7 +1438,7 @@ impl<'a> Context<'a> {
         let id = id(query);
         let is_new = !self.is_looking() && self.state.borrow().first.iter().all(|first| first.subquery != id);
         if is_new {
-            let resolved = Clauses::new(query, scope.around().named)?.resolve(self, None, &Carried::default())?;
+            let resolved = Clauses::new(query, &recursion::from_inside(scope.around().named))?.resolve(self, None, &Carried::default())?;
             let query = match wanted {
                 Wanted::Value => Query { plan: resolved.plan.with_at_most(2), ..resolved },
                 // Its columns don't matter.

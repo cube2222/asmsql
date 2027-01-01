@@ -9,7 +9,7 @@
 
 use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, select};
-use extension::{Budget, BufferPool, Fetch, Fetched};
+use extension::{Budget, BufferPool, Fetch, Fetched, Part};
 use futures_util::{Stream, StreamExt};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -214,9 +214,20 @@ impl Stop {
     }
 }
 
+/// Something that waits for what has to be fetched for it.
+pub trait Waiting: Send + 'static {
+    fn part(&self) -> &Part;
+}
+
+impl Waiting for Part {
+    fn part(&self) -> &Part {
+        self
+    }
+}
+
 /// Reads one range after the other into the ready queue, several at once, as far as the budget
 /// allows. `make` combines a morsel with its data. Stops when all are done or nothing more is needed. After that, it has nothing of any morsel anymore.
-pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
+pub async fn fetch_all<M: Waiting, R: Send + 'static>(
     morsels: impl Stream<Item = extension::Result<(M, Fetch)>> + Send + 'static,
     make: fn(M, Fetched) -> R,
     ready: Sender<Result<R>>,
@@ -236,12 +247,13 @@ pub async fn fetch_all<M: Send + 'static, R: Send + 'static>(
                 }
             };
             // The next one can still be good by another key.
-            if fetch.least.len() > 1 && !stop.is_needed(&fetch.least) {
+            let least = &morsel.part().least;
+            if least.len() > 1 && !stop.is_needed(least) {
                 continue;
             }
             let reservation = budget.reserve(fetch.bytes()).await;
-            if !stop.needs(fetch.number) || !stop.is_needed(&fetch.least) {
-                if fetch.least.len() > 1 {
+            if !stop.needs(morsel.part().number) || !stop.is_needed(least) {
+                if least.len() > 1 {
                     continue;
                 }
                 // They come in the order of the table, or with the best ones first, so the others aren't needed either.
@@ -500,7 +512,7 @@ mod tests {
         let made = left.clone();
         let morsels = futures_util::stream::iter(0..3).map(move |number| {
             made.fetch_add(1, SeqCst);
-            Ok((Slow(made.clone()), Fetch::brought(number, 8)))
+            Ok((Part::new(number, 0, Slow(made.clone())), Fetch::brought(8)))
         });
         // Nobody takes them from the queue, so each read drops its own.
         let (ready, _) = crossbeam_channel::unbounded();

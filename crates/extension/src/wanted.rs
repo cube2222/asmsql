@@ -15,7 +15,7 @@ pub struct Wanted {
 pub struct WantedColumn {
     /// Its number in the table.
     pub number: usize,
-    /// As what its values have to come. That's its type in the file, apart from decimals with more than 18 digits, which can also be a [`Type::LargeDecimal`].
+    /// As what its values have to come. That's its type in the file. Only decimals with more than 18 digits can also be a [`Type::LargeDecimal`], and a reader has to have both ways.
     pub ty: Type,
     /// A hint: what the query does with it.
     pub needs: Needs,

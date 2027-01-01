@@ -10,9 +10,13 @@ use std::{any::Any, ops::Range, sync::Arc};
 
 /// What a thread takes at once.
 pub struct Part {
+    /// The one of its first morsel. If the table has an order, its morsels are numbered in it.
+    pub number: usize,
     pub file: usize,
     /// If single rows are [read again](Chosen): which [parts of the table](crate::Pieces::parts) this has.
     pub of_table: Range<usize>,
+    /// If only the best rows are needed: the first start that its rows can have by each [key](crate::BestRows). Without any, nothing is known about them.
+    pub least: Vec<Start>,
     /// Whatever the reader wants to remember.
     pub own: Box<dyn Any + Send>,
     /// What was fetched for it.
@@ -20,9 +24,19 @@ pub struct Part {
 }
 
 impl Part {
-    /// One of a file, with whatever the reader wants to remember.
-    pub fn new(file: usize, own: impl Any + Send) -> Part {
-        Part { file, of_table: 0..0, own: Box::new(own), data: None }
+    /// The one with this number, in a file, and with whatever the reader wants to remember.
+    pub fn new(number: usize, file: usize, own: impl Any + Send) -> Part {
+        Part { number, file, of_table: 0..0, least: vec![], own: Box::new(own), data: None }
+    }
+
+    /// What the reader has remembered. It has to have this type, and can only be taken once.
+    pub fn take_own<T: 'static>(&mut self) -> T {
+        *std::mem::replace(&mut self.own, Box::new(())).downcast().expect("`read` has put it there")
+    }
+
+    /// Whether any of its rows can still be needed. For a part with several morsels, that's the first one.
+    pub fn is_needed(&self, progress: &dyn Progress) -> bool {
+        !progress.is_stopped() && progress.needs(self.number) && progress.is_needed(&self.least)
     }
 }
 

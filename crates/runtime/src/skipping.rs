@@ -6,13 +6,15 @@ use crate::{
     file_columns::FileColumns,
 };
 use compiler::{BestFirst, Condition, ExtremeColumn, FirstKey, Scan, Type};
-use extension::{BestKey, BestPieces, BestRows, KeyOrder, Piece, Pieces, Statistics};
+use extension::{BestKey, BestPieces, BestRows, Column, KeyOrder, Piece, Pieces, Statistics};
 use std::{collections::HashSet, sync::Arc};
 
 /// Everything that's known about the pieces of a table.
 #[derive(Clone, Copy)]
 pub struct Known<'t> {
     pub table: &'t dyn Pieces,
+    /// Also those that come from the names of files.
+    pub columns: &'t [Column],
     pub of_files: &'t FileColumns,
     /// Pieces that no scan reads, because everything about them is known.
     pub left_out: &'t HashSet<usize>,
@@ -126,7 +128,7 @@ impl<'t> Known<'t> {
         if self.of_files.has(key.column) {
             return self.of_files.first_by(piece.file, key).map(Start::from);
         }
-        ends_by(key, &self.statistics(number, key.column), piece.rows, self.table.type_of(key.column))
+        ends_by(key, &self.statistics(number, key.column), piece.rows, self.columns[key.column].ty)
     }
 }
 
@@ -180,10 +182,6 @@ mod tests {
         fn statistics(&self, _: usize, _: usize) -> Statistics<'_> {
             self.1
         }
-
-        fn type_of(&self, _: usize) -> Type {
-            Type::Int64
-        }
     }
 
     /// Files can come from anybody.
@@ -192,7 +190,7 @@ mod tests {
         let of_files = FileColumns::new(1, ["x"].into_iter(), &[], None, &["t".into()]);
         for (nulls, present) in [(Some(1), Some(2)), (Some(3), Some(0)), (Some(4), None), (None, None)] {
             let table = OnePiece(Piece { rows: 3, file: 0 }, Statistics { nulls, ..Default::default() });
-            let known = Known { table: &table, of_files: &of_files, left_out: &HashSet::new() };
+            let known = Known { table: &table, columns: &[Column::any(Type::Int64, true)], of_files: &of_files, left_out: &HashSet::new() };
             let expected: Vec<Extremes> = present.map(|present| vec![[Some(present), Some(0)]]).into_iter().collect();
             let left = if present.is_some() { [3, 0] } else { [0, 3] };
             let (found, rows, _) = known.extremes(&[ExtremeColumn::Present(0)], &[]);

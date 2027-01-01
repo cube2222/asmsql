@@ -206,10 +206,6 @@ impl Pieces for VortexTable {
     fn statistics(&self, piece: usize, column: usize) -> Statistics<'_> {
         self.files[self.pieces[piece].file].known(column, self.rows_of(piece))
     }
-
-    fn type_of(&self, column: usize) -> Type {
-        self.schema.facts.columns[column].ty
-    }
 }
 
 impl Table for VortexTable {
@@ -281,10 +277,6 @@ impl Table for VortexTable {
         columns.into_iter().filter_map(other).collect()
     }
 
-    fn has_large_decimals(&self) -> bool {
-        true
-    }
-
     /// They are the numbers of the rows.
     fn places_in_last(&self) -> usize {
         self.files.last().map_or(0, |file| file.file.rows())
@@ -346,21 +338,19 @@ impl VortexTable {
         };
         let columns: Vec<usize> = columns.iter().filter_map(|column| file.number(*column)).collect();
         let needed = file.file.needed(&columns, &rows)?;
-        let fetch = Fetch { least: least.clone(), ..Fetch::new(number, file.storage.clone(), needed.ranges.clone(), PADDING) };
-        let part = Part { file: number_of_file, of_table: piece..piece + 1, own: Box::new(OwnPart { number, first: of_piece.start, rows, needed, least }), data: None };
+        let fetch = Fetch::new(file.storage.clone(), needed.ranges.clone(), PADDING);
+        let part = Part { of_table: piece..piece + 1, least, ..Part::new(number, number_of_file, OwnPart { first: of_piece.start, rows, needed }) };
         Ok((part, fetch))
     }
 }
 
 /// Some rows of a file on their way to a thread.
 struct OwnPart {
-    number: usize,
     /// The first row of its piece.
     first: usize,
     /// Those that are needed.
     rows: Vec<Range<usize>>,
     needed: Needed,
-    least: Vec<Start>,
 }
 
 struct VortexReader<'s> {
@@ -381,15 +371,13 @@ impl Drop for VortexReader<'_> {
 }
 
 impl Reader for VortexReader<'_> {
-    fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
-        let OwnPart { number, first, rows, needed, least } = *part.own.downcast().expect("`read` has put it there");
-        let of = &self.table.files[part.file];
-        let progress = self.with.progress;
-        let is_done = || progress.is_stopped() || !progress.needs(number) || !progress.is_needed(&least);
-        if is_done() {
+    fn run(&self, mut part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
+        if !part.is_needed(&**self.with.progress) {
             return Ok(());
         }
-        let data = part.data.expect("the engine has fetched it");
+        let OwnPart { first, rows, needed } = part.take_own();
+        let of = &self.table.files[part.file];
+        let data = part.data.take().expect("the engine has fetched it");
         let fetched = Fetched::new(needed, &data.ranges);
         let conditions = self.conditions.get(part.file).map_or(Conditions::default(), |conditions| conditions.into());
         let patterns = self.patterns.iter().filter_map(|(column, patterns)| Some((of.number(*column)?, &patterns[..]))).collect();
@@ -398,8 +386,8 @@ impl Reader for VortexReader<'_> {
         let spaces: &mut Spaces = thread.own.get();
         let mut batches = scan.batches_in(&columns, rows).with(std::mem::take(spaces));
         // Others may wait for its number, also if nothing comes.
-        to.start_morsel(number);
-        while !is_done()
+        to.start_morsel(part.number);
+        while part.is_needed(&**self.with.progress)
             && let Some(batch) = batches.next()
         {
             let of_piece = batch.rows().start - first..batch.rows().end - first;

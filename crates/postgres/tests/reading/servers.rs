@@ -86,7 +86,7 @@ async fn round_trips() {
             proxy.seen.take();
         }
     }
-    // Together with a query, and then again when the server is known already. These numbers are in `docs/workdocs/postgresql.md`.
+    // Together with a query, and then again when the server is known already. These numbers are in `docs/research/20261230-postgresql.md`.
     for (user, first, later) in [("trusted", 2, 1), ("plain", 2, 1), ("md5", 2, 2), ("scram", 3, 2)] {
         for (mode, more) in [("disable", 0), ("prefer", 1)] {
             let url = format!("{}?sslmode={mode}", server.url(user));

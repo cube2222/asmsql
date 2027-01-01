@@ -39,6 +39,17 @@
 - **A build of one's own in one line,** such as `asmsql::cli().with(MyFormat)`. Today, somebody has to copy `crates/cli`.
 - **Functions for single values,** which write their instructions right into the loop of a query. (Kuba agreed that they come later.)
 
+**[Tables of PostgreSQL](../architecture/postgresql.md),** most useful first (2027-01-01):
+
+- **The first groups,** such as `GROUP BY day ORDER BY day LIMIT 10` with an index on `day`. Only ten days would have to be read, and we ask for all.
+- **The first rows of the left side of a `LEFT JOIN`,** with `ORDER BY ... LIMIT`. Today, that only works for a single table.
+- **Conditions for `jsonb`,** such as `@>`, which can have an index. With `postgres_query`, they already work.
+- **Joins between two of its tables,** if few rows come out. Keys from a join get close to that if one of them is small.
+- **If keys from a join take longer than expected,** the rest could be read in ranges, without the keys that are done.
+- **`sum(price * amount)` with many different values in both** sends all rows. The server would have to multiply, which is slow there.
+- **Numbers as text over slow networks,** because they have a third fewer bytes than in binary.
+- To measure: a real network with TLS, and a table that's larger than the memory of the server. All limits come from a table in memory.
+
 **To measure when nothing else runs:**
 
 - The slowest open queries of SQLStorm on their own: `tpch/27776`, `tpcds/8075`, `tpcds/26325`, `tpcds/12579`, `job/3865`, `tpcds/10855`, `tpcds/26643` and `job/27379`.

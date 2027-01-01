@@ -8,7 +8,7 @@ use crate::{
     sort::NO_SORT_STATE,
 };
 use compiler::{Bytes, GroupState, Layout, NewText, SortState, Sorter, TEXT_SLACK, TextRoom, json_values::MISSING};
-use std::{cmp::Ordering, ptr::null_mut};
+use std::{cmp::Ordering, ptr::null_mut, sync::Mutex};
 
 /// Copies of strings. They never move.
 pub struct Texts<'a> {
@@ -39,6 +39,40 @@ impl Drop for TextChunk<'_> {
 
 // The pointers are to memory that it owns.
 unsafe impl Send for Texts<'_> {}
+
+/// Texts that threads have left because others still have their addresses. They count until someone takes them.
+pub struct LeftTexts<'a> {
+    memory: &'a QueryMemory,
+    chunks: Mutex<Vec<Vec<u8>>>,
+}
+
+impl<'a> LeftTexts<'a> {
+    pub fn new(memory: &'a QueryMemory) -> Self {
+        LeftTexts { memory, chunks: Mutex::default() }
+    }
+
+    /// Everything that was left so far. It doesn't count anymore.
+    pub fn take(&self) -> Vec<Vec<u8>> {
+        let chunks = std::mem::take(&mut *self.chunks.lock().unwrap());
+        self.memory.give_back_reserved(chunks.iter().map(Vec::capacity).sum());
+        chunks
+    }
+}
+
+impl Drop for LeftTexts<'_> {
+    fn drop(&mut self) {
+        free(self.take());
+    }
+}
+
+/// Frees texts that nobody uses anymore. Tests notice if somebody does, as for those of a thread.
+pub fn free(texts: Vec<Vec<u8>>) {
+    for mut bytes in texts {
+        if cfg!(debug_assertions) {
+            unsafe { bytes.as_mut_ptr().write_bytes(0xdd, bytes.capacity()) };
+        }
+    }
+}
 
 const FIRST_CHUNK: usize = 4 << 10;
 const LARGEST_CHUNK: usize = 1 << 20;
@@ -159,12 +193,13 @@ impl<'a> Texts<'a> {
         Ok(())
     }
 
-    /// Leaves the memory to the query, for as long as it runs.
-    pub fn leave(mut self) {
-        for mut chunk in std::mem::take(&mut self.chunks) {
-            let bytes = std::mem::take(&mut chunk.bytes);
-            chunk.reservation.take().expect("only this takes it").leave(bytes);
-        }
+    /// Leaves the memory to others.
+    pub fn leave(mut self, to: &LeftTexts<'a>) {
+        let chunks = self.chunks.iter_mut().map(|chunk| {
+            chunk.reservation.take().expect("only this takes it").keep();
+            std::mem::take(&mut chunk.bytes)
+        });
+        to.chunks.lock().unwrap().extend(chunks);
     }
 
     /// The memory, for as long as someone uses the strings.
@@ -349,4 +384,30 @@ unsafe fn keep_better(fields: *mut [u64; 3], texts: &mut Texts, number: usize) -
 pub unsafe fn compare(a: &[i64], b: &[i64]) -> Ordering {
     let text = |numbers: &[i64]| Bytes { first: numbers[0] as u64, rest: numbers[1] as u64 };
     unsafe { text(a).bytes().cmp(text(b).bytes()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// They count for as long as they're there, and go to those who ask the list of their own grouping.
+    #[test]
+    fn left_by_threads() {
+        let memory = QueryMemory::new(1 << 20);
+        let (left, other) = (LeftTexts::new(&memory), LeftTexts::new(&memory));
+        let mut texts = Texts::new(&memory);
+        let start = texts.allocate(5).unwrap();
+        unsafe { start.copy_from_nonoverlapping(b"hello".as_ptr(), 5) };
+        let used = memory.used();
+        texts.leave(&left);
+        assert!(used > 0 && memory.used() == used && other.take().is_empty());
+        let taken = left.take();
+        assert_eq!((memory.used(), taken.len(), unsafe { std::slice::from_raw_parts(start, 5) }), (0, 1, &b"hello"[..]));
+
+        let mut texts = Texts::new(&memory);
+        texts.allocate(5).unwrap();
+        texts.leave(&left);
+        drop(left);
+        assert_eq!(memory.used(), 0);
+    }
 }

@@ -17,8 +17,6 @@ pub struct QueryMemory {
     limit: usize,
     /// How much of the limit is only for writing something to disk. Otherwise, there could be nothing left for that, although it gives back much more.
     for_writing: AtomicUsize,
-    /// What somebody has left for as long as the query needs it.
-    left: Mutex<Vec<Vec<u8>>>,
     /// The name of a large joined table that can't go to disk, although there is one. For the error if there's too little memory.
     must_fit: Mutex<Option<String>>,
     /// The first problem of the disk that rows went to.
@@ -47,7 +45,7 @@ struct AllLater {
 
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), kept: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), left: Mutex::default(), must_fit: Mutex::default(), disk_error: Mutex::default() }
+        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), kept: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), must_fit: Mutex::default(), disk_error: Mutex::default() }
     }
 
     pub fn limit(&self) -> usize {
@@ -107,13 +105,6 @@ impl QueryMemory {
     /// Whether more than half of it is in use.
     pub fn is_scarce(&self) -> bool {
         self.used() > self.limit / 2
-    }
-
-    /// Everything that was left so far. It doesn't count anymore.
-    pub fn take_left(&self) -> Vec<Vec<u8>> {
-        let left = std::mem::take(&mut *self.left.lock().unwrap());
-        self.counter.used.fetch_sub(left.iter().map(Vec::capacity).sum::<usize>(), Relaxed);
-        left
     }
 
     /// Threads that wait for memory give up once this is cancelled. Without it, they always wait for everything that comes back [later](Later).
@@ -200,6 +191,11 @@ impl QueryMemory {
         self.kept.load(Relaxed)
     }
 
+    /// For a [reservation](Reservation::keep) that's gone without that.
+    pub fn give_back_reserved(&self, bytes: usize) {
+        self.counter.used.fetch_sub(bytes, Relaxed);
+    }
+
     /// For whoever knows that some of it is gone earlier.
     pub fn give_back_kept(&self, bytes: usize) {
         self.kept.fetch_sub(bytes, Relaxed);
@@ -250,17 +246,11 @@ impl<'a> Reservation<'a> {
         Later { counter, bytes }
     }
 
-    /// Doesn't give it back on drop.
+    /// Doesn't give it back on drop, but with [`QueryMemory::give_back_reserved`].
     pub fn keep(self) -> usize {
         let bytes = self.bytes;
         std::mem::forget(self);
         bytes
-    }
-
-    /// Leaves memory that this is about until someone [takes](QueryMemory::take_left) it. It still counts.
-    pub fn leave(self, memory: Vec<u8>) {
-        self.memory.left.lock().unwrap().push(memory);
-        std::mem::forget(self);
     }
 }
 

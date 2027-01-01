@@ -12,7 +12,7 @@ use crate::{
     memory::{Bounded, Chunk, MORSEL, MemoryTable, Stretch, wider},
     schedule::{Cancel, Stop},
     spill::Spill,
-    text::Texts,
+    text::{Texts, free},
 };
 use compiler::{Bytes, ConstantText, OutputColumn};
 use std::{any::Any, ops::Range, slice::from_raw_parts_mut, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}}};
@@ -207,6 +207,7 @@ impl Target for Making<'_> {
                 }
             }
         }
+        free(texts);
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 # Reading from PostgreSQL
 
-What we measured and read before designing [our extension for PostgreSQL](../workdocs/postgresql.md). How others let people add sources is in the [notes on extensions](20261230-extensions.md).
+What we measured and read for [our extension for PostgreSQL](../architecture/postgresql.md). How others let people add sources is in the [notes on extensions](20261230-extensions.md).
 
 **How it was measured,** on 2026-12-30: PostgreSQL 18.7 and a small client in Rust on the same Graviton5 with 8 cores, over a socket. The table is `lineitem` of TPC-H at scale factor 1, with 6M rows and 840 MB, all of it in memory. `shared_buffers` had its default of 128 MB. CPU times are from runs next to other jobs, and so are elapsed times unless it says "alone". Each number is the best of three runs. Nothing here says anything about a real network or a slow disk.
 
@@ -77,7 +77,7 @@ CPU seconds of our own process for 6M rows, without the kernel:
 - **It would add 0.8 MB** to a small program with the runtime and the TLS library that we have, and 50 more crates. Our tool has 41 MB. (Both without debug information)
 - **Encryption** costs little: AES-128-GCM runs at 5.6 GB/s for each core here, so 1.2 GB take 0.2 s on each side. (`openssl speed`)
 - **The finished client** takes 0.13 s for 6M rows with 5 columns (335 MB) until they're in buffers, over a socket and with the kernel. That's another table than above. Over TCP, it's 0.13 to 0.17, and with TLS 0.24 to 0.26. So nearly all of it is the kernel, and encryption takes 0.1 s.
-- **PgBouncer 1.25.1 takes everything that we send early:** the first queries together with the last message of logging in, and for later connections also the password together with the first message. That's with SCRAM, MD5, plain passwords and none, with and without TLS, and in both `session` and `transaction` mode. It also knows how to start TLS without asking. So it needs as few [round trips](../workdocs/postgresql.md#connecting) as PostgreSQL itself. Other programs of this kind weren't tried.
+- **PgBouncer 1.25.1 takes everything that we send early:** the first queries together with the last message of logging in, and for later connections also the password together with the first message. That's with SCRAM, MD5, plain passwords and none, with and without TLS, and in both `session` and `transaction` mode. It also knows how to start TLS without asking. So it needs as few [round trips](#round-trips) as PostgreSQL itself. Other programs of this kind weren't tried.
 
 **With our finished kernel,** in ns for each row, over 6M rows with one connection (2026-12-31, next to other jobs). DuckDB is 2.0.1 with its own extension, where [handing over whole queries](#whole-queries-within-postgresql) was turned off. `events` has numbers, moments, texts and nulls:
 
@@ -264,11 +264,11 @@ Ours don't include putting the groups of all ranges together. For 90,001 groups,
 
 - **Without a network in between, it hardly makes a difference,** because the server is busy for as long in both cases. But the second query sends 332 MB as rows, and a few KB as groups.
 - **By supplier, it takes 26% longer here.** That's 185 MB of rows, and about 6 MB as groups of each range. [Over a network](#groups-over-a-network), it depends on how fast that is.
-- **By part and by order, our scan sends rows after all.** At first, we compared the number of groups with the rows of the whole table, and these two took 469 and 353 ms. Now it's about [a single range](../workdocs/postgresql.md#groups-and-totals).
+- **By part and by order, our scan sends rows after all.** At first, we compared the number of groups with the rows of the whole table, and these two took 469 and 353 ms. Now it's about a single range: with `r` rows, and `D` values that are spread over the table, that has about `D · (1 − e^(−r/D))` groups.
 - **`GROUP BY l_shipdate` takes DuckDB 1 ms,** because PostgreSQL uses the index on that column for `ORDER BY l_shipdate LIMIT 10`, and stops after 10 days. We make all groups. Handing over the order and the limit together with the groups would do the same for us.
 
 <a id="groups-or-rows"></a>
-**Groups or rows, decided while the query runs.** How long a page takes is measured in both ways, as the [design](../workdocs/postgresql.md#groups-or-rows) says. Four connections, three runs each, in ms, alone on 2027-01-01. "Rows" is the same program with `--without "grouping on a server"`. The two networks are [simulated](#groups-over-a-network):
+**Groups or rows, decided while the query runs.** How long a page takes is measured in both ways. ([How](../architecture/postgresql.md#what-else-the-server-does)) Four connections, three runs each, in ms, alone on 2027-01-01. "Rows" is the same program with `--without "grouping on a server"`. The two networks are [simulated](#groups-over-a-network):
 
 | | Same machine | Rows | 5 Gbit/s | Rows | 1 Gbit/s | Rows |
 |---|---|---|---|---|---|---|
@@ -296,6 +296,14 @@ Ours don't include putting the groups of all ranges together. For 90,001 groups,
 | `sum(l_extendedprice * l_quantity)`, by the quantity | 300 | 276 | 303 | 274 |
 
 **DuckDB takes nearly twice as long for Q1 if it hands it over,** because PostgreSQL then multiplies decimals twice for each row, and that's slow. We multiply 396 times for each range.
+
+**It's also less work for the server** if it doesn't calculate anything, and has more groups instead. One process, over `lineitem` with 6M rows, in ms, next to other jobs:
+
+| | It calculates everything | It gets more keys |
+|---|---|---|
+| Q1 | 2,656 with 4 groups | 1,665 with 396 |
+| Q6 | 467 with 1 | 422 with 3 |
+| By month | 1,460 with 84 | 910 by day, with 2,526 |
 
 **Timestamps are rounded down there, and that takes longer on the same machine** than sending them, because `date_trunc` with a time zone is slow. 6M events of a year, mixed, in Warsaw's time, the best of three runs in ms:
 
@@ -407,11 +415,47 @@ We compared all pairs of values at the limits of each type with `=`, `<`, `<=` a
 
 - **Connecting** took 4 ms, and four at once 9. Starting a transaction and exporting its snapshot took 0.4 ms. Over a network with TLS, connecting needs about 6 round trips: one for TCP, two for TLS, and three for the password.
 - **A snapshot** can be used by others for as long as the transaction that exported it is open. ([Functions](https://www.postgresql.org/docs/18/functions-admin.html)) That also works on a replica, [since version 10](https://www.postgresql.org/message-id/174791480466.798.17122832105389395178%40wrigleys.postgresql.org). (From a search)
-- **PgBouncer** with a pool for transactions keeps the same connection within a transaction. `SET` outside of one, and parameters that it doesn't know when a connection starts, don't work. ([Features](https://www.pgbouncer.org/features.html))
 - **On a replica,** a query that's in the way of new data is stopped after a while. [We tried it](#standbys).
 - **`COPY` can't be stopped** without closing the connection or asking a second one to cancel it. ([Protocol](https://www.postgresql.org/docs/18/protocol-flow.html))
 - **A query that only asks for some rows at a time** never uses several processes. ([Parallel queries](https://www.postgresql.org/docs/18/when-can-parallel-query-be-used.html))
 - **A server doesn't notice that a client is gone** until it sends something, unless [`client_connection_check_interval`](https://www.postgresql.org/docs/18/runtime-config-connection.html) is set. It's off by default.
+
+<a id="round-trips"></a>
+**How many round trips it takes until the first row is there,** without the one for TCP. The tests count them:
+
+| | Step by step, as `psql` does it | Our first connection | Each later one |
+|---|---|---|---|
+| **Without TLS:** no password | 2 | 2 | 1 |
+| Plain password | 3 | 2 | 1 |
+| MD5 | 3 | 2 | 2 |
+| SCRAM | 4 | 3 | 2 |
+| **With TLS:** no password | 4 | 4 | 2 |
+| Plain password | 5 | 4 | 2 |
+| MD5 | 5 | 4 | 3 |
+| SCRAM, and we don't know who the server is (`sslmode=require`) | 6 | 6 | 3 |
+| SCRAM, and its certificate is checked | 6 | 5 | 3 |
+
+- **The first queries go along with the last message of logging in.** But if we can't know yet who the server is, they wait until it has proven that it knows the password. That's the line with `sslmode=require`.
+- **From version 17 on, encryption starts without asking for it.** Older servers need one more round trip for each later connection. So does TLS 1.2, for all of them.
+- **With `sslmode=prefer`,** the default, a server without TLS takes one more for the first connection.
+- **A program in between could forget queries that come so early.** So if nothing comes back for 200 ms, we ask for something small. If the answer to that comes first, they are sent again.
+
+<a id="pgbouncer"></a>
+**PgBouncer** stands in front of many databases, and lets lots of clients share a few connections. We tried 1.25.1 on 2027-01-01, in front of TPC-H at scale factor 1:
+
+| | What happens |
+|---|---|
+| `pool_mode = transaction` or `session` | Everything works: several connections in the same snapshot, groups, keys from joins, connections that are kept between statements, and `postgres_query` |
+| `pool_mode = statement` | An error, because we need transactions. It says which modes work |
+| Prepared statements | Ours have no name, and are only used within the same transaction. So they don't need its support for that |
+| Settings | We only send what it knows when a connection starts. All others are `SET LOCAL`, in our transaction. With `?options=-c statement_timeout=5s` in the URL, it refuses us, and says that it doesn't know this setting |
+| Cancelling | Arrives at the server, also with Ctrl-C |
+| More clients than `max_client_conn` | It refuses a connection, and the others go on |
+| A pool with fewer than four connections | It lets all of ours in, and then makes some of them wait for the ones that we have. See below |
+
+**With a small pool, queries waited for themselves** for two minutes, which is its `query_wait_timeout`: with `default_pool_size` 1 or 2, and with `max_db_connections = 3`. Each of the waiting connections had been given a range. Now, if one isn't there in time, another one that has nothing to do reads its range. The same queries take 0.4 to 1.2 s (next to other jobs). That should also help with other programs of this kind, which we haven't tried.
+
+- **If others use the whole pool,** we wait as well, until PgBouncer gives up. The error says that it was the pool. That's also so if the same database is attached twice and the pool only has one connection, because each needs one of its own.
 
 <a id="a-database-from-practice"></a>
 ## A database as people have it
@@ -439,4 +483,4 @@ We made one with everything that databases collect over the years, and read all 
 
 ## Not measured
 
-- PgBouncer, a table that's larger than memory, and a real network. A slower one was only [simulated](#groups-over-a-network).
+- A table that's larger than memory, and a real network. A slower one was only [simulated](#groups-over-a-network).

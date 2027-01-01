@@ -1,6 +1,6 @@
 //! Memory for the texts of `string_agg` in the order of the table, and how they become a single one for each group. See [`compiler::pieces`].
 
-use crate::{Options, Result, kernels::compile, limit::QueryMemory, text::Texts};
+use crate::{Options, Result, kernels::compile, limit::QueryMemory, text::{LeftTexts, Texts}};
 use backend::Kernel;
 use compiler::{
     Bytes, ConstantText, GroupState, Layout, TEXT_SLACK,
@@ -8,18 +8,19 @@ use compiler::{
 };
 use std::{arch::asm, ops::Range, ptr::{null, null_mut}};
 
-/// Where a thread's pieces go. They stay until the end of the query, because all kinds of groups can refer to them.
+/// Where a thread's pieces go. They stay until all groups are done, because all kinds of them can refer to them.
 pub struct PieceRoom<'a> {
     texts: Texts<'a>,
     /// How much a row or a group needs, or 0 if its groups have no texts.
     least: usize,
     memory: &'a QueryMemory,
+    left: &'a LeftTexts<'a>,
 }
 
 impl<'a> PieceRoom<'a> {
-    /// `separators` are those of a group's texts.
-    pub fn new(separators: &[(usize, ConstantText)], memory: &'a QueryMemory) -> Self {
-        PieceRoom { texts: Texts::new(memory), least: separators.iter().map(|(_, separator)| least_room(separator.bytes().len())).sum(), memory }
+    /// `separators` are those of a group's texts. At the end, the pieces go to `left`.
+    pub fn new(separators: &[(usize, ConstantText)], memory: &'a QueryMemory, left: &'a LeftTexts<'a>) -> Self {
+        PieceRoom { texts: Texts::new(memory), least: separators.iter().map(|(_, separator)| least_room(separator.bytes().len())).sum(), memory, left }
     }
 
     /// How much memory it has taken, which is about as much as the texts have.
@@ -94,7 +95,7 @@ impl<'a> PieceRoom<'a> {
 
 impl Drop for PieceRoom<'_> {
     fn drop(&mut self) {
-        self.start_again().leave();
+        self.start_again().leave(self.left);
     }
 }
 

@@ -1,6 +1,6 @@
 //! Reading what the parts of a table need, ahead of the threads that go through them. A format only says which bytes these are.
 
-use crate::{Error, FileBytes, Result, Start, Storage};
+use crate::{Error, FileBytes, Result, Storage};
 use std::{
     ops::Range,
     sync::{
@@ -12,28 +12,24 @@ use tokio::sync::Semaphore;
 
 /// What a part of a table needs, all from one file. Or how much data it [brings along](Fetch::brought).
 pub struct Fetch {
-    /// The number of the part. If the table has an order, the parts are numbered in it.
-    pub number: usize,
     /// If there are any ranges.
     pub file: Option<Arc<dyn Storage>>,
     pub ranges: Vec<Range<u64>>,
     /// Readable bytes after each range.
     pub padding: usize,
-    /// The first start that its rows can have by each [key](crate::BestRows). Without any, nothing is known about them.
-    pub least: Vec<Start>,
     /// How many bytes it has without fetching any.
     pub brought: usize,
 }
 
 impl Fetch {
-    pub fn new(number: usize, file: Arc<dyn Storage>, ranges: Vec<Range<u64>>, padding: usize) -> Fetch {
-        Fetch { number, ranges, padding, least: vec![], file: Some(file), brought: 0 }
+    pub fn new(file: Arc<dyn Storage>, ranges: Vec<Range<u64>>, padding: usize) -> Fetch {
+        Fetch { ranges, padding, file: Some(file), brought: 0 }
     }
 
     /// For a part that has its data already, such as from a server. So many bytes count like those that are fetched, until the part is dropped, and the engine only asks for the next part once
     /// there's room.
-    pub fn brought(number: usize, bytes: usize) -> Fetch {
-        Fetch { number, ranges: vec![], padding: 0, least: vec![], file: None, brought: bytes }
+    pub fn brought(bytes: usize) -> Fetch {
+        Fetch { ranges: vec![], padding: 0, file: None, brought: bytes }
     }
 
     /// How much memory it takes.
@@ -238,7 +234,7 @@ mod tests {
         }
         runtime().block_on(async {
             let pool = Arc::new(BufferPool(Mutex::new(vec![vec![7; 200]])));
-            let fetch = Fetch::new(0, Arc::new(Ones), vec![10..20], 64);
+            let fetch = Fetch::new(Arc::new(Ones), vec![10..20], 64);
             let fetched = fetch.run(pool, Some(Budget::new(UNIT, UNIT).reserve(1).await)).await.unwrap();
             let FileBytes::Buffer(buffer, 10) = &fetched.ranges[0] else { panic!("it was read") };
             assert_eq!(buffer[..], [[1; 10].as_slice(), &[0; 64]].concat());

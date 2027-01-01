@@ -358,7 +358,7 @@ impl ColumnContent {
 /// A row group, or some parts of it.
 #[derive(Clone)]
 pub struct Morsel {
-    /// The number of its first part, see [`Fetch::number`].
+    /// The number of its first part.
     number: usize,
     /// The number that this one has among all parts of the table, also those that are skipped.
     place: usize,
@@ -491,10 +491,6 @@ impl Pieces for ParquetTable {
         column.files[file].statistics(&metadata.row_groups[piece - self.first_pieces[file]], metadata, column.ty)
     }
 
-    fn type_of(&self, column: usize) -> Type {
-        self.columns[column].ty
-    }
-
     fn bytes(&self, piece: usize, columns: &BTreeSet<usize>) -> u64 {
         let file = self.pieces[piece].file;
         let group = &self.files[file].metadata.row_groups[piece - self.first_pieces[file]];
@@ -527,17 +523,16 @@ struct OwnPart {
 struct ParquetReader<'s> {
     table: Arc<ParquetTable>,
     skipping: Skipping,
-    /// For questions about lists of texts.
     /// How many morsels there are.
     count: usize,
     with: ReadWith<'s>,
 }
 
 impl Reader for ParquetReader<'_> {
-    fn run(&self, extension::Part { file, of_table, own: part, data }: extension::Part, Thread { columns, own, memory, helping }: Thread, to: &mut dyn PassOn) -> Result<()> {
-        let OwnPart { morsel, data: shared } = *part.downcast().expect("it's one of its own");
-        let data = shared.unwrap_or_else(|| Arc::new(data.expect("it was fetched")));
-        let part = |morsel| extension::Part { file, of_table: of_table.clone(), own: Box::new(OwnPart { morsel, data: Some(data.clone()) }), data: None };
+    fn run(&self, mut of: extension::Part, Thread { columns, own, memory, helping }: Thread, to: &mut dyn PassOn) -> Result<()> {
+        let OwnPart { morsel, data: shared } = of.take_own();
+        let data = shared.unwrap_or_else(|| Arc::new(of.data.take().expect("it was fetched")));
+        let part = |morsel: Morsel| extension::Part { of_table: of.of_table.clone(), ..extension::Part::new(morsel.number, of.file, OwnPart { morsel, data: Some(data.clone()) }) };
         let sharing = Sharing { helping, part: &part, least: self.table.options.parts.least };
         Ok(self.table.run(morsel, &data, self, columns, own.get(), memory, to, &sharing)?)
     }
@@ -561,9 +556,7 @@ impl Table for ParquetTable {
         let ReadWith { wanted, chosen, finds_places, is_sample, is_alone, threads, most: room, first: number, progress, .. } = with;
         let mut morsels = self.morsels(wanted, &pieces, finds_places, chosen);
         let numbers = morsels.last().map_or(0, |(morsel, _)| morsel.number + self.parts_in(morsel).len());
-        for (morsel, fetch) in &mut morsels {
-            (morsel.number, fetch.number) = (morsel.number + number, fetch.number + number);
-        }
+        morsels.iter_mut().for_each(|(morsel, _)| morsel.number += number);
         if is_sample {
             self.only_some(wanted, &mut morsels);
         }
@@ -587,7 +580,7 @@ impl Table for ParquetTable {
         let skipping = Skipping::new(&self, &with);
         let (count, each) = (morsels.len(), self.usual_memory(wanted, &morsels));
         let table = self.clone();
-        let part = move |(morsel, fetch): (Morsel, Fetch)| Ok((extension::Part { file: morsel.file, of_table: table.parts_in(&morsel), own: Box::new(OwnPart { morsel, data: None }), data: None }, fetch));
+        let part = move |(morsel, fetch): (Morsel, Fetch)| Ok((extension::Part { of_table: table.parts_in(&morsel), least: morsel.least.clone(), ..extension::Part::new(morsel.number, morsel.file, OwnPart { morsel, data: None }) }, fetch));
         let parts = self.narrowed(morsels, wanted, skipping.clone(), progress).map(part).boxed();
         let reader = Box::new(ParquetReader { table: self.clone(), skipping, count, with });
         Reading { parts, reader, count: Some(count), may_share: true, numbers: Some(numbers), each, ahead: [start, room], in_order: false }
@@ -611,10 +604,6 @@ impl Table for ParquetTable {
             }
         }
         others
-    }
-
-    fn has_large_decimals(&self) -> bool {
-        true
     }
 
     /// The places are the numbers of the rows.
@@ -677,7 +666,7 @@ impl ParquetTable {
             let ranges = self.leaves(&stored, file).0.into_iter().map(|leaf| metadata.row_groups[row_group].range(leaf)).collect();
             let number = if finds_places { place } else { next };
             next += count;
-            let fetch = Fetch::new(number, storage.clone(), ranges, PADDING);
+            let fetch = Fetch::new(storage.clone(), ranges, PADDING);
             let places = chosen.map(|chosen| chosen.stretches(place..place + count, rows).into_iter().map(Stretch::from).collect());
             morsels.push((Morsel { number, place, file, row_group, parts: None, places, is_sample: false, fetched: None, least: vec![], is_ruled_out: false }, fetch));
         }
@@ -764,7 +753,7 @@ impl ParquetTable {
         });
         let columns = columns.collect();
         let before = fetch.bytes();
-        let less = Fetch { least: fetch.least.clone(), ..Fetch::new(fetch.number, file, ranges, fetch.padding) };
+        let less = Fetch::new(file, ranges, fetch.padding);
         if less.bytes() < before {
             skipping.unread.fetch_add(before - less.bytes(), Relaxed);
             (*fetch, morsel.fetched) = (less, Some(Arc::new(columns)));
@@ -865,8 +854,8 @@ impl ParquetTable {
     fn best_first(&self, pieces: &[usize], morsels: &mut Vec<(Morsel, Fetch)>, BestPieces { order, least, probably }: BestPieces) -> usize {
         let mut rest = std::mem::take(morsels).into_iter().peekable();
         let of_piece = |(piece, least): (&usize, Vec<Start>)| {
-            let (mut morsel, mut fetch) = rest.next_if(|(morsel, _)| self.first_pieces[morsel.file] + morsel.row_group == *piece)?;
-            (morsel.least, fetch.least) = (least.clone(), least);
+            let (mut morsel, fetch) = rest.next_if(|(morsel, _)| self.first_pieces[morsel.file] + morsel.row_group == *piece)?;
+            morsel.least = least;
             Some((morsel, fetch))
         };
         let mut all: Vec<Option<(Morsel, Fetch)>> = pieces.iter().zip(least).map(of_piece).collect();

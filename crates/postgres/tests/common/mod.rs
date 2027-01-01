@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}},
     time::{Duration, Instant},
 };
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpStream, UnixStream}, sync::mpsc, time::{sleep, sleep_until}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional}, net::{TcpStream, UnixStream}, sync::{Semaphore, mpsc}, task::JoinHandle, time::{sleep, sleep_until}};
 
 /// The same PostgreSQL that other tests compare with.
 fn tools() -> PathBuf {
@@ -295,6 +295,74 @@ pub async fn fragile(port: u16) -> (u16, Arc<AtomicUsize>) {
         }
     });
     (own, broken)
+}
+
+/// Has only so many connections to the server. Everybody else gets in, but then waits until one is free. PgBouncer does the same.
+pub struct Pool {
+    pub port: u16,
+    /// How many are waiting.
+    pub waiting: Arc<AtomicUsize>,
+    /// Without this, nobody gets in anymore.
+    pub listens: JoinHandle<()>,
+}
+
+pub async fn small_pool(port: u16, most: usize) -> Pool {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (own, waiting, free) = (listener.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)), Arc::new(Semaphore::new(most)));
+    let shared = waiting.clone();
+    let listens = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (waiting, free) = (shared.clone(), free.clone());
+            tokio::spawn(async move {
+                let mut start = vec![0; 4];
+                client.read_exact(&mut start).await?;
+                start.resize(i32::from_be_bytes(start[..].try_into().unwrap()) as usize, 0);
+                client.read_exact(&mut start[4..]).await?;
+                // Cancelling something takes no place.
+                if start[4..8] == 80_877_102i32.to_be_bytes() {
+                    let mut server = TcpStream::connect(("127.0.0.1", port)).await?;
+                    server.write_all(&start).await?;
+                    return copy_bidirectional(&mut client, &mut server).await.map(|_| ());
+                }
+                let is_first = free.available_permits() > 0;
+                if !is_first {
+                    client.write_all(&[message(b'R', &[0; 4]), message(b'Z', b"I")].concat()).await?;
+                }
+                waiting.fetch_add(1, SeqCst);
+                let mut early = vec![0; 64 << 10];
+                let turn = async {
+                    let mut sent = 0;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            turn = free.acquire() => return Some((turn.unwrap(), sent)),
+                            count = client.read(&mut early[sent..]) => match count {
+                                Ok(count @ 1..) => sent += count,
+                                _ => return None,
+                            },
+                        }
+                    }
+                }.await;
+                waiting.fetch_sub(1, SeqCst);
+                let Some((_turn, sent)) = turn else { return Ok(()) };
+                let mut server = TcpStream::connect(("127.0.0.1", port)).await?;
+                server.write_all(&start).await?;
+                // The client has been let in already, so it doesn't get to see this.
+                while !is_first {
+                    let mut header = [0; 5];
+                    server.read_exact(&mut header).await?;
+                    let size = i32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4;
+                    server.read_exact(&mut vec![0; size]).await?;
+                    if header[0] == b'Z' {
+                        break;
+                    }
+                }
+                server.write_all(&early[..sent]).await?;
+                copy_bidirectional(&mut client, &mut server).await.map(|_| ())
+            });
+        }
+    });
+    Pool { port: own, waiting, listens }
 }
 
 /// `seen` is called as soon as something comes.

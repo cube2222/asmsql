@@ -124,10 +124,10 @@ impl<'r, 'a> PartWriter<'r, 'a> {
     /// Returns where the next rows of each part go, which have so many bytes. All of them have to be written there. If there's too little memory for that, everything that's there already
     /// goes to disk first, so all of its texts still have to be there.
     pub fn places(&mut self, new: &[usize]) -> Result<Vec<*mut u64>> {
-        if self.make_room(new).is_err() {
+        if self.make_room(new, false).is_err() {
             // Others can have what's left. But whatever this thread has can go to disk, and there's always some memory for that.
             self.write_all()?;
-            self.make_room(new)?;
+            self.make_room(new, true)?;
         }
         let place = |(part, bytes): (usize, &usize)| {
             let Some(last) = self.rows[part].last_mut().filter(|_| *bytes > 0) else { return null_mut() };
@@ -167,13 +167,14 @@ impl<'r, 'a> PartWriter<'r, 'a> {
         Ok(vec![own])
     }
 
-    /// Makes sure that so many more bytes fit into the last chunk of each part.
-    fn make_room(&mut self, new: &[usize]) -> Result<()> {
+    /// Makes sure that so many more bytes fit into the last chunk of each part. `is_last_way` says whether that may also take the memory that's only for writing, because these rows are written soon.
+    fn make_room(&mut self, new: &[usize], is_last_way: bool) -> Result<()> {
         for (part, bytes) in new.iter().enumerate().filter(|(_, bytes)| **bytes > 0) {
             let all = &mut self.rows[part];
             if all.last().is_none_or(|last| last.memory.capacity() * 8 - last.bytes < *bytes) {
                 let capacity = (self.bytes[part] / 2).clamp(FIRST_CHUNK, LARGEST_CHUNK).max(*bytes).div_ceil(8);
-                let reservation = self.on_disk.memory.reserve(capacity * 8)?;
+                let memory = self.on_disk.memory;
+                let reservation = if is_last_way { memory.reserve_for_writing(capacity * 8)? } else { memory.reserve(capacity * 8)? };
                 let memory = Vec::with_capacity(capacity);
                 self.split.chosen.in_memory[part].fetch_add(memory.capacity() * 8, Relaxed);
                 all.push(Rows { memory, bytes: 0, reservation });

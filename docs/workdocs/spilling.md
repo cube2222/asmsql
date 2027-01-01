@@ -80,7 +80,7 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 
 **Texts of a result** are copied, because those of a block are gone after its partition. That's also why other groupings that share these texts get copies.
 
-**Not yet:** `string_agg` and `array_agg`. Their groups have addresses of many pieces, which are only put together at the end. Until then, these have to fit. And groups that are made before a join.
+**Not yet:** groups that are made before a join. `string_agg` and `array_agg` [sort their rows](#step-6-rows-that-are-sorted-by-group) instead.
 
 **With less and less memory,** on 30M rows with 19M different comments (TPC-H at scale factor 5, 8 threads, 2026-12-30). Each number is the time in ms, and after it how many MB were written. Everything went through the page cache, so the slow disk of this machine hardly shows here.
 
@@ -105,7 +105,7 @@ address │ rows: 4,000 groups of 24 bytes │ texts │ checksum
 ### What step 1 leaves open
 
 - **Close to the smallest limit, a query can fail in one run and work in the next.** With 3 threads, that was 2 of about 280 runs of the test `spilling::groups_that_do_not_fit` with 24 MB, 1 of 300 with 40 MB, and none of 900 with 60 MB. The blocks that threads collect take up to 6 MB alone there. Smaller blocks would help, but nobody needs that so far.
-- **`string_agg`, `array_agg`, and groups before a join** have to fit.
+- **Groups before a join** have to fit.
 - **When it starts** (75%), how much it frees (12%), and the shares in `on_disk.rs` are guesses. Only the whole was measured.
 - **On the M4,** nothing was tried: neither the speed nor punching holes.
 
@@ -425,9 +425,12 @@ WHERE NOT EXISTS (SELECT * FROM t0 AS e WHERE e.j->'t' = t1.j->'t')
 
 **Without an `ORDER BY`, `string_agg` and `array_agg` don't sort in memory.** They collect pieces, which is faster, but can't go to disk. So if there's too little memory, the part runs again and sorts.
 
-**What's still wrong: `string_agg` with many groups fails now and then, also with more memory than it needs.** With 1.5M rows, 500,000 groups and 3 threads, 12 of 99 runs with 52 to 300 MB failed, the last ones with 190. Such a query has always failed before, and it never returns anything wrong. What becomes of each group is another grouping, which needs memory while the rows are still there, and threads only notice that once their tables are full. Who has the memory at that moment isn't measured yet. The test `texts_of_many_groups` accepts this error, and no other one.
+**What becomes of these groups needs memory at the same time,** because it's usually another grouping. With 1.5M rows, 500,000 groups and 3 threads, 12 of 120 runs with 40 to 250 MB failed because of that at first, and then none of 160. What helped:
 
-**If the texts of groups go to another grouping,** as in `SELECT max(s) FROM (SELECT k, string_agg(t, ',') AS s ... GROUP BY k)`, all of them have to fit. The next grouping has the addresses of these texts, so they're copied once they were on disk, and then they stay. That's so for all groups with texts since step 1, and not only for `string_agg`.
+- **Sorted rows only take up to half of the limit,** and not three quarters. Their parts are also smaller, so that all threads together leave a quarter of what's left to others.
+- **Groups are only merged early if there's really memory for that.** The share of a thread has a lower limit, and was taken for granted.
+- **If others have taken the rest, a thread writes what it has,** and then goes on. Before, that was an error.
+- **A failed attempt gives everything back.** The pieces of texts that it had collected stayed until the end of the query, and took up to half of the memory from the second attempt.
 
 **What's left:** windows without `PARTITION BY`, and a single group that's too large. What follows is the design from before.
 

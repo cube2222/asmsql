@@ -319,10 +319,6 @@ impl Pieces for TableWithPieces {
         let ends = self.known.get().and_then(|known| known.get(&column)).map(|ends| ends[piece]);
         Statistics { min: ends.map(|[min, _]| min), max: ends.map(|[_, max]| max), nulls: Some(0), are_exact: true, ..Statistics::default() }
     }
-
-    fn type_of(&self, _: usize) -> Type {
-        Type::Int64
-    }
 }
 
 /// Before each scan, a table is asked to read what it can say about the columns that matter: those with conditions, the keys of a join once the other table is known, and what rows are sorted by.
@@ -450,10 +446,6 @@ impl Pieces for WrongTable {
     fn statistics(&self, _: usize, _: usize) -> Statistics<'_> {
         Statistics::default()
     }
-
-    fn type_of(&self, _: usize) -> Type {
-        Type::Int64
-    }
 }
 
 /// Generated code relies on how many rows there are at most, so it's an error if a table has more of them than it says.
@@ -492,12 +484,11 @@ pub(crate) struct FromServer {
     pub held: Arc<[AtomicUsize; 2]>,
 }
 
-/// The number of the part comes first.
-struct Numbers(usize, Vec<i64>, Arc<[AtomicUsize; 2]>);
+struct Numbers(Vec<i64>, Arc<[AtomicUsize; 2]>);
 
 impl Drop for Numbers {
     fn drop(&mut self) {
-        self.2[0].fetch_sub(8 * self.1.len(), Relaxed);
+        self.1[0].fetch_sub(8 * self.0.len(), Relaxed);
     }
 }
 
@@ -528,7 +519,7 @@ impl Table for FromServer {
                 table.held[1].fetch_max(held, Relaxed);
                 // They're numbered as they come, whatever is in there. With a prime number, each of them comes once.
                 let first = (number * 7919 % table.parts * NUMBERS) as i64;
-                Ok((Part::new(0, Numbers(number, (first..first + NUMBERS as i64).collect(), table.held.clone())), Fetch::brought(number, bytes)))
+                Ok((Part::new(number, 0, Numbers((first..first + NUMBERS as i64).collect(), table.held.clone())), Fetch::brought(bytes)))
             }
         };
         let parts = stream::iter(0..self.parts).then(part).boxed();
@@ -540,8 +531,8 @@ struct FromServerReader;
 
 impl Reader for FromServerReader {
     fn run(&self, part: Part, _: Thread, to: &mut dyn PassOn) -> Result<()> {
-        let Numbers(number, numbers, _) = part.own.downcast_ref().expect("it's from here");
-        to.start_morsel(*number);
+        let Numbers(numbers, _) = part.own.downcast_ref().expect("it's from here");
+        to.start_morsel(part.number);
         for (i, some) in numbers.chunks(BATCH).enumerate() {
             let rows = i * BATCH..i * BATCH + some.len();
             unsafe { to.batch(&mut OneColumn(some, rows.start), rows)? };

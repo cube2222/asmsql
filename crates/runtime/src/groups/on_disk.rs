@@ -67,7 +67,8 @@ pub(super) struct OnDisk<'a> {
 }
 
 impl<'a> OnDisk<'a> {
-    pub fn new(spill: &'a Spill<'a>, layout: &Layout, options: &'a Options, memory: &'a QueryMemory) -> Self {
+    /// Some of the partitions go to disk once so many percent of the limit are in use, or as many as for everything else if that's less.
+    pub fn new(spill: &'a Spill<'a>, layout: &Layout, most: usize, options: &'a Options, memory: &'a QueryMemory) -> Self {
         let for_each_thread = memory.limit() / BLOCKS_SHARE / options.threads;
         let bits = (for_each_thread / options.spill.block.start()).max(1).ilog2().clamp(FEWEST_BITS, PARTITION_BITS as u32);
         let words = |field: &usize| layout.fields[*field].offset / 8;
@@ -75,7 +76,7 @@ impl<'a> OnDisk<'a> {
             spill,
             memory,
             options,
-            chosen: Chosen::new(options.spill.from, usize::MAX, 1 << bits),
+            chosen: Chosen::new(options.spill.from.min(most), usize::MAX, 1 << bits),
             block: (for_each_thread >> bits).clamp(*options.spill.block.start(), *options.spill.block.end()),
             unfinished: AtomicUsize::new(0),
             largest_chunk: (memory.limit() / CHUNKS_SHARE / (options.threads << bits)).clamp(LEAST_CHUNK, LARGEST_CHUNK),
@@ -200,7 +201,8 @@ impl Collector<'_> {
     pub(super) fn can_merge(&self) -> bool {
         let Collector { shared: Shared { on_disk: Some(on_disk), .. }, partitions: Some(partitions), texts, .. } = self else { return true };
         let largest = (0..partitions.rooms.len()).map(|partition| partitions.bytes(partition)).max().unwrap_or(0);
-        largest * FOR_TABLE + texts.bytes() <= on_disk.share()
+        // A share is never less than some amount, even if nobody has that much left.
+        largest * FOR_TABLE + texts.bytes() <= on_disk.share().min(on_disk.memory.left() / on_disk.options.threads)
     }
 
     /// Writes a partition with its texts if they have at least so many bytes.
@@ -221,7 +223,7 @@ impl Collector<'_> {
     }
 
     /// Writes all partitions, also those that aren't on disk otherwise. After that, nothing needs any of the texts.
-    fn write_all(&mut self) -> Result<()> {
+    pub(super) fn write_all(&mut self) -> Result<()> {
         let bits = self.shared.bits;
         (0..1 << bits).try_for_each(|partition| self.write(partition, 1))?;
         let old = self.texts.start_again(bits);

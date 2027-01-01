@@ -26,7 +26,7 @@ use crate::{
     limit::{QueryMemory, ReadMemory},
     opening::Opening,
     reader::{Giving, ScanProgress, fitting, note_given},
-    schedule::{self, Helpers, Stop},
+    schedule::{self, Helpers, Stop, Waiting},
     sink::Sink,
 };
 use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then};
@@ -305,6 +305,12 @@ struct Running<'a> {
 /// A part of the chunk with this number.
 struct OfChunk(usize, extension::Part);
 
+impl Waiting for OfChunk {
+    fn part(&self) -> &extension::Part {
+        &self.1
+    }
+}
+
 impl Engine {
     /// Reads such a table with several threads, like [`Engine::scan_one`].
     pub(crate) fn scan_growing<S: Sink + Send>(&self, table: &GrowingTable, scan: &Scan, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
@@ -341,7 +347,7 @@ impl Engine {
         let (budget, threads) = (Budget::new(start_with, most_ahead), if in_order { 1 } else { fitting(self.options.threads, each, memory, stop) });
         // Whoever makes the morsels waits if nobody needs them yet.
         let (to_fetch, mut morsels) = mpsc::channel(if scan.can_end_early { 1 } else { 1 << 10 });
-        let make = |(number, part): (usize, extension::Part), data: Fetched| OfChunk(number, extension::Part { data: Some(data), ..part });
+        let make = |OfChunk(number, part): OfChunk, data: Fetched| OfChunk(number, extension::Part { data: Some(data), ..part });
         let fetching = self.io.spawn(schedule::fetch_all(poll_fn(move |context| morsels.poll_recv(context)), make, sender.clone(), budget.clone(), self.read_buffers.clone(), stop.clone()));
 
         let units = (most / UNIT).min(Semaphore::MAX_PERMITS).min(u32::MAX as usize);
@@ -418,7 +424,7 @@ impl Engine {
                         return Err(Error::NeedsAllFiles);
                     }
                     morsels += numbers;
-                    let mut to_read = parts.map(move |part| part.map(|(part, fetch)| ((number, part), fetch)));
+                    let mut to_read = parts.map(move |part| part.map(|(part, fetch)| (OfChunk(number, part), fetch)));
                     if left > 0 {
                         let feeders = reader.feeders();
                         let chunk = Arc::new(Running { reader, table, _prepared: prepared, _memory: held, left: AtomicUsize::new(left), known_rows, rows: AtomicUsize::new(0) });

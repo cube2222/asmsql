@@ -303,9 +303,9 @@ impl RemoteTable {
                 }
                 match next {
                     Ok(Some(rows)) => {
-                        let fetch = Fetch::brought(number, rows.rows.memory());
+                        let fetch = Fetch::brought(rows.rows.memory());
                         in_use.count.fetch_add(1, Relaxed);
-                        Some((Ok((Part::new(0, OwnPart { number, rows, _counted: Counts(in_use) }), fetch)), (Some(scan), number + 1)))
+                        Some((Ok((Part::new(number, 0, OwnPart { rows, _counted: Counts(in_use) }), fetch)), (Some(scan), number + 1)))
                     }
                     Ok(None) => None,
                     Err(error) => Some((Err(table.error(error)), (None, number))),
@@ -395,10 +395,6 @@ impl Table for RemoteTable {
         self.relation.kind != RelationKind::Query
     }
 
-    fn has_large_decimals(&self) -> bool {
-        true
-    }
-
     /// The more pages it has, the more keys are faster than reading all of them.
     fn most_keys(&self) -> usize {
         let Some(pages) = self.relation.pages else { return FEW_KEYS };
@@ -460,10 +456,6 @@ impl Table for GroupedTable {
 
     fn is_repeatable(&self) -> bool {
         self.of.is_repeatable()
-    }
-
-    fn has_large_decimals(&self) -> bool {
-        true
     }
 
     fn is_for_one_thread(&self, needed: &[bool]) -> bool {
@@ -555,10 +547,6 @@ impl Table for FirstRowsTable {
         self.of.is_repeatable()
     }
 
-    fn has_large_decimals(&self) -> bool {
-        true
-    }
-
     fn is_for_one_thread(&self, _: &[bool]) -> bool {
         true
     }
@@ -580,7 +568,6 @@ fn count_keys(hints: &Hints) -> usize {
 
 /// Some rows on their way to a thread.
 struct OwnPart {
-    number: usize,
     rows: Rows,
     _counted: Counts,
 }
@@ -616,22 +603,21 @@ struct Kept {
 }
 
 impl Reader for TableReader<'_> {
-    fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
-        // It counts until the end of this.
-        let OwnPart { number, rows, _counted } = *part.own.downcast().expect("`read` has put it there");
-        let is_done = || self.with.progress.is_stopped() || !self.with.progress.needs(number);
-        if is_done() {
+    fn run(&self, mut part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
+        if !part.is_needed(&**self.with.progress) {
             return Ok(());
         }
+        // It counts until the end of this.
+        let OwnPart { rows, _counted } = part.take_own();
         let Kept { reader, counted } = thread.own.get();
         if reader.as_ref().is_none_or(|reader| !Arc::ptr_eq(reader.plan(), &self.plan)) {
             *reader = Some(PartReader::new(self.plan.clone()));
         }
         let reader = reader.as_mut().expect("it was just made");
         reader.start(rows);
-        to.start_morsel(number);
+        to.start_morsel(part.number);
         let mut start = 0;
-        while !is_done() {
+        while part.is_needed(&**self.with.progress) {
             let count = reader.next().map_err(|error| self.table.error(error))?;
             if count == 0 {
                 break;

@@ -48,11 +48,6 @@ pub trait Table: Any + Send + Sync {
         true
     }
 
-    /// Whether it can read decimals of 38 digits as numbers of 128 bits.
-    fn has_large_decimals(&self) -> bool {
-        false
-    }
-
     /// If it's joined with a table that has no more rows than this, its [hints](Hints::key_conditions) have a list of all keys there. With more, they only have the smallest and the largest one. Making
     /// a list takes about as long as sorting it, so a table should only ask for a long one if that saves it much more.
     fn most_keys(&self) -> usize {
@@ -118,10 +113,8 @@ pub type Other = (usize, Option<Type>, Type);
 pub trait Pieces {
     fn pieces(&self) -> &[Piece];
 
-    /// Of one of its own columns, and not of those that come from the names of files. The same goes for its type.
+    /// Of one of its own columns, and not of those that come from the names of files.
     fn statistics(&self, piece: usize, column: usize) -> Statistics<'_>;
-
-    fn type_of(&self, column: usize) -> Type;
 
     /// How many bytes some of its columns have in a piece, or 0 if nobody knows.
     fn bytes(&self, _piece: usize, _columns: &BTreeSet<usize>) -> u64 {

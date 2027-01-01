@@ -130,8 +130,8 @@ impl Table for TinyTable {
     fn read<'s>(self: Arc<Self>, _needed: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
         let part = |(number, OpenFile { file, size, .. }): (usize, &OpenFile)| {
             let rows = self.header(number).len as u64..*size;
-            let fetch = Fetch::new(with.first + number, file.clone(), vec![rows], 0);
-            Ok((Part::new(number, fetch.number), fetch))
+            // There's nothing else to remember about it.
+            Ok((Part::new(with.first + number, number, ()), Fetch::new(file.clone(), vec![rows], 0)))
         };
         let parts: Vec<_> = self.files.iter().enumerate().map(part).collect();
         Reading::new(Some(parts.len()), stream::iter(parts).boxed(), TinyReader { table: self }, &with)
@@ -146,10 +146,9 @@ struct TinyReader {
 
 impl Reader for TinyReader {
     fn run(&self, part: Part, thread: Thread, to: &mut dyn PassOn) -> Result<()> {
-        let number = part.own.downcast_ref::<usize>().expect("`read` has put it there");
         let fetched = part.data.expect("the engine has fetched it");
         let row = self.table.header(part.file).row();
-        to.start_morsel(*number);
+        to.start_morsel(part.number);
         for (i, rows) in fetched.ranges[0].chunks(BATCH * row).enumerate() {
             // Only the columns that the query needs.
             let column = |number: usize| {

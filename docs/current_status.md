@@ -4,7 +4,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 ## Action plan
 
-**Everything up to and including step 13 can go ahead without waiting for Kuba,** who agreed to that on 2026-12-28 and is mostly hands-off for a while. Step 14 comes before the rest of step 13, so it's included, and its design has been approved. That also holds after a compaction, and in a new session:
+**Everything up to and including step 13 can go ahead without waiting for Kuba,** who agreed to that on 2026-12-28 and is mostly hands-off for a while. That also holds after a compaction, and in a new session:
 
 - **Each larger step needs a design,** as always. The main agent writes it as a workdoc and then goes ahead, without waiting for an approval.
 - **Where engines disagree,** check PostgreSQL, DuckDB and DataFusion, and pick the most reasonable. If all three agree, do the same.
@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** [PostgreSQL](workdocs/postgresql.md) behind PgBouncer (step 14). What's still missing [on disk](workdocs/spilling.md): a gap with `string_agg`, temporary tables, and windows without `PARTITION BY`. Distances between vectors without copying them, as the second step of [arrays with a fixed length](workdocs/fixed-arrays.md). Designs for several threads for a single `.zst` file, and for reading a table only once for several subqueries. And measuring how much time unpacking takes (all step 13).
+**Running now,** all for step 13: the alias below, and then temporary tables and windows without `PARTITION BY` [on disk](workdocs/spilling.md). Distances between vectors without copying them, as the second step of [arrays with a fixed length](workdocs/fixed-arrays.md). Decoding and copying apart, as the first step of [several threads for zstd](workdocs/zstd-threads.md). A design for kernels for runs of codes, and one for reading a table only once for several subqueries.
 
 **The whole suite** passed on 2027-01-01, with 1,509 tests, after CSV and JSON became a crate of their own.
 
@@ -22,9 +22,9 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **The last long run of the random tests** was on 2027-01-01, the second one of that day, with 3,508 runs. It found the alias above, and a query over lists that takes more memory than its limit, which isn't explained yet. The first one had found a wrong result of a `FULL JOIN` and two casts that weren't protected, which are fixed. The next one comes after a few more merges.
 
-**Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
+**Order:** the rest of step 13, then steps 6 and 8, and step 15 at the end.
 
-**Steps 1 to 5, 7 and 9 to 12 are done:** the features that were missing for everyday queries, all types, files in and out, and long runs of random tests. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for numbers and intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
+**Steps 1 to 5, 7, 9 to 12 and 14 are done:** the features that were missing for everyday queries, all types, files in and out, long runs of random tests, and [extensions](architecture/extensions.md), with [PostgreSQL](architecture/postgresql.md) and [Vortex](architecture/vortex.md) as the first ones. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for numbers and intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
 
 - **`scripts/semantics/differences.py`** asks all four engines 51,000 questions, and finds where all others agree and we do something else.
 - **`scripts/growth.py`** finds queries that get far slower with more data.
@@ -58,15 +58,6 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 - **All filters in one kernel.** Try whether that helps.
 - **The approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project)** for a kernel that waits for its own results, once profiling shows which one.
 - **Kernels for runs of codes, and for picking the rows that are left after a filter.** They're loops in Rust today, which take 14% of the CPU time of TPC-DS and 25% of ClickBench Q4. Worth it if TPC-DS takes at least 5% less. Unpacking values and using them in the same loop is [off the table](research/20261228-generating-code.md#which-share-unpacking-takes): in 214 of 277 queries, all unpacking takes less than 10%. (Kuba's rule)
-
-<a id="extensions"></a>
-### Step 14: Extensions
-
-They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What others do is in the [notes](research/20261230-extensions.md).
-
-1. **[The interface](architecture/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Parquet, CSV and JSON are crates of their own, and the engine doesn't know any format until `main` adds it.
-2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and queries only ask for the rows and columns that they need. Connections are kept between statements, and joins can ask for up to a million keys. The server also makes groups, also for tables of a join, and we find out while a query runs whether groups or rows come faster. It never has to calculate anything, because we do that over its groups, such as by month. For `ORDER BY ... LIMIT`, it only sends the first rows, with an index if there's one. `postgres_query('pg', 'SELECT ...')` sends a whole query. What's left is trying PgBouncer. [Measurements](research/20261230-postgresql.md)
-3. **[Vortex](architecture/vortex.md):** queries only read what can match, with kernels for numbers and texts, and `LIKE '%x%'` searches compressed texts without decoding them. On 8 cores, we're the fastest in all of TPC-H and in 39 of 41 queries of ClickBench, compared with DuckDB and DataFusion over the same files. Joins and groups look up each entry of a dictionary only once, and with that, TPC-DS takes 11% less CPU time than before. [Measurements](research/20261230-vortex.md)
 
 ### Step 15: An interactive mode
 

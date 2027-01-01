@@ -209,10 +209,6 @@ impl FileTable {
         self.contents.pieces().is_none()
     }
 
-    pub fn has_large_decimals(&self) -> bool {
-        self.contents.has_large_decimals()
-    }
-
     pub fn most_keys(&self) -> usize {
         self.contents.most_keys()
     }
@@ -272,7 +268,7 @@ impl FileTable {
 
     /// Everything that's known about its pieces. `None` if nobody knows what they are.
     pub fn known(&self) -> Option<Known<'_>> {
-        self.contents.pieces().map(|table| Known { table, of_files: &self.columns, left_out: &self.left_out })
+        self.contents.pieces().map(|table| Known { table, columns: &self.known_schema().facts.columns, of_files: &self.columns, left_out: &self.left_out })
     }
 
     /// The pieces that a scan can't leave out, if they are known.

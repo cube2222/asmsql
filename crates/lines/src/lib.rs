@@ -617,7 +617,7 @@ impl Table for LineTable {
             () if *is_remote || !is_alone => [most; 2],
             () => [START_MEMORY.max(first(2 * threads)), most],
         };
-        let parts = self.morsels(needed, pieces, number).map(|(morsel, fetch)| Ok((morsel.into(), fetch)));
+        let parts = self.morsels(needed, pieces, number).map(Ok);
         // If there are more files after these, they need room as well.
         let pieces_ahead = if in_order { 0 } else if *is_remote && is_alone { 8 } else { 2 };
         let reader = Scan { streamed, ahead: pieces_ahead, ..Scan::new(self.clone(), needed, pieces, with) };
@@ -760,7 +760,7 @@ impl LineTable {
 
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough. Those of [streams](Self::streams) aren't there.
     /// `first` is the number of the first one.
-    fn morsels(&self, needed: &[bool], pieces: Pieces, first: usize) -> impl Iterator<Item = (Morsel, Fetch)> + Send + use<> {
+    fn morsels(&self, needed: &[bool], pieces: Pieces, first: usize) -> impl Iterator<Item = (Part, Fetch)> + Send + use<> {
         let (files, needed) = (self.files.to_vec(), needed.to_vec());
         let first = first_morsels(&files, &needed, pieces, first);
         let is_compressed = self.ratio.is_some();
@@ -769,8 +769,8 @@ impl LineTable {
             (0..if is_compressed && count > 1 { 0 } else { count }).map(move |i| {
                 let start = i as u64 * pieces.size as u64;
                 let range = if is_compressed { 0..file.size } else { start..file.size.min(start + pieces.size as u64) };
-                let fetch = Fetch::new(first + 2 * i, file.storage.clone(), vec![range], LINES_SLACK);
-                (Morsel { file: number, piece: i, start, more: if is_compressed { More::Compressed(pieces.chunk) } else { More::Nothing } }, fetch)
+                let morsel = Morsel { file: number, piece: i, start, more: if is_compressed { More::Compressed(pieces.chunk) } else { More::Nothing } };
+                (Part::new(first + 2 * i, number, morsel), Fetch::new(file.storage.clone(), vec![range], LINES_SLACK))
             })
         })
     }
@@ -809,15 +809,10 @@ struct FileScan<'a> {
     finders: OnceLock<std::result::Result<Option<Arc<Finders>>, (usize, String)>>,
 }
 
-impl From<Morsel> for Part {
-    fn from(morsel: Morsel) -> Self {
-        Part::new(morsel.file, morsel)
-    }
-}
-
 impl Reader for Scan<'_> {
-    fn run(&self, Part { own: morsel, data, .. }: Part, Thread { own, memory, .. }: Thread, to: &mut dyn PassOn) -> Result<()> {
-        Ok(self.go_through(*morsel.downcast().expect("it's one of its own"), data.expect("it was fetched"), own.get(), memory, to)?)
+    fn run(&self, mut part: Part, Thread { own, memory, .. }: Thread, to: &mut dyn PassOn) -> Result<()> {
+        let data = part.data.take().expect("it was fetched");
+        self.go_through(part.take_own(), data, own.get(), memory, to)
     }
 
     fn feeders(&self) -> usize {
@@ -826,7 +821,8 @@ impl Reader for Scan<'_> {
 
     fn feed(&self, budget: &Arc<Budget>, threads: usize, pass_on: &dyn Fn(Result<Part>) -> bool) {
         let streams = Streams { scan: self, threads, budget: budget.clone() };
-        streams.run(&|piece| pass_on(piece.map(|(morsel, data)| Part { data: Some(data), ..morsel.into() }).map_err(Into::into)));
+        let part = |(morsel, data): (Morsel, Fetched)| Part { data: Some(data), ..Part::new(self.files[morsel.file].first + 2 * morsel.piece, morsel.file, morsel) };
+        streams.run(&|piece| pass_on(piece.map(part)));
     }
 }
 

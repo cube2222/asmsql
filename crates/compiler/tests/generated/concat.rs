@@ -61,15 +61,18 @@ fn constants_of(expr: &Expr) -> Vec<Range<usize>> {
     own.into_iter().chain(expr.parts().into_iter().flat_map(constants_of)).collect()
 }
 
-/// Runs a query with a single column of text, and returns that in all rows.
-fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Option<Vec<u8>>>> {
+/// The text in all rows, or none if it's a constant. If the query fails, it's what the pipeline returns.
+type Texts = Result<Option<Vec<Option<Vec<u8>>>>, u64>;
+
+/// Runs a query with a single column of text.
+fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Texts {
     let rows = data[0].values.len();
     let schema = Schema::new(data.iter().map(|data| &data.name), Facts::exact(rows, data.iter().map(Data::column).collect()));
     let query = parse(&format!("SELECT {expr} FROM t"), |_| Ok::<_, Error>(schema.clone())).unwrap();
     let pipelines = Pipelines::new(&query.plan, Hashing::default()).unwrap();
     let columns = &pipelines.scan.columns;
     // If all values are the same, it's a constant.
-    let Some(made) = columns.iter().rev().find_map(|column| column.made.as_ref()) else { return None };
+    let Some(made) = columns.iter().rev().find_map(|column| column.made.as_ref()) else { return Ok(None) };
     let MadeOf::Parts { bytes, texts } = &made.how else { unreachable!("it's put together") };
 
     let mut inputs: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = vec![];
@@ -116,7 +119,9 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
     } else {
         unsafe { Kernel::new(&function).function::<PipelineFn>()(batches.as_ptr().cast(), rows, (&raw mut state).cast()) }
     };
-    assert_eq!(status, DONE);
+    if status != DONE {
+        return Err(status);
+    }
     let end = unsafe { state.strings.offset_from(strings_at) };
     assert!((0..=(size - CONCAT_SLACK) as isize).contains(&end), "{end} of {size} bytes");
     let text = |row: usize| {
@@ -130,12 +135,12 @@ fn run(expr: &str, data: &[Data], pool: Pool, interprets: bool) -> Option<Vec<Op
         assert!(text.has_address() || text == Bytes::new(&bytes));
         is_valid.then_some(bytes)
     };
-    Some((0..rows).map(text).collect())
+    Ok(Some((0..rows).map(text).collect()))
 }
 
 fn check(expr: &str, data: &[Data], expected: &dyn Fn(usize) -> Option<Vec<u8>>, random: &mut Random) {
     let interprets = data[0].values.len() < 100 && random.below(2) == 0;
-    let rows = run(expr, data, random.pick(&[Pool::ALL, Pool::first(8)]), interprets);
+    let rows = run(expr, data, random.pick(&[Pool::ALL, Pool::first(8)]), interprets).unwrap_or_else(|status| panic!("{expr} returns {status}"));
     for (row, actual) in rows.into_iter().flatten().enumerate() {
         let expected = expected(row);
         assert!(actual == expected, "{expr}, row {row}: {:?} instead of {:?}", actual.map(|text| String::from_utf8_lossy(&text).to_string()), expected.map(|text| String::from_utf8_lossy(&text).to_string()));
@@ -270,6 +275,8 @@ fn all_dates() {
 
 /// The bounds of values come from files, which can be wrong. Then the text is too, but it must not need more memory than there is for it. `run` checks
 /// that.
+///
+/// It can also be an error that a value is out of range: nobody looks for infinite times if there can't be any, and then the local time doesn't fit.
 #[test]
 fn values_outside_of_their_bounds() {
     let mut random = Random(5);
@@ -285,7 +292,8 @@ fn values_outside_of_their_bounds() {
             let is_day = matches!(ty.without_zone(), Type::Date | Type::Timestamp | Type::TimestampNs);
             let formats = ["strftime(x, '%Y')", "strftime(x, '%Y%m%d at %H:%M:%S.%n')", "strftime(x, '%-d of %B')"].into_iter().filter(|_| is_day);
             for expr in ["x::VARCHAR", "x || ' and ' || x"].into_iter().chain(formats) {
-                run(expr, &data, Pool::ALL, i % 2 == 0);
+                let result = run(expr, &data, Pool::ALL, i % 2 == 0);
+                assert!(result.is_ok() || result == Err(OUT_OF_RANGE) && ty.zone().is_some(), "{expr} of a {ty:?} within {bounds:?}: {:?}", result.err());
             }
         }
     }

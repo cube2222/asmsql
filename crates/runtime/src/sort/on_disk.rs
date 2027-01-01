@@ -364,8 +364,8 @@ fn split_again<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, start: usize, ro
     let count = ((bytes + of_rows) * 4).div_ceil(on_disk.rows.memory.left().min(options.sort.largest_range).max(1)).clamp(4, MOST_PARTS);
     let mut blocks = range.blocks.into_iter();
     let mut first: Vec<Rows> = range.rows;
-    // Blocks that were written at different times can have different rows, but reading more of them for that isn't worth it.
-    while first.iter().map(|rows| rows.memory.capacity() * 8).sum::<usize>() < on_disk.rows.memory.left() / 8
+    // Blocks that were written at different times can have different rows, but reading more of them for that isn't worth it. One is always needed, even if there's no memory left. Then that's the error.
+    while (first.iter().all(|rows| rows.bytes == 0) || first.iter().map(|rows| rows.memory.capacity() * 8).sum::<usize>() < on_disk.rows.memory.left() / 8)
         && let Some(block) = blocks.next()
     {
         first.push(on_disk.rows.rows_of(Err(block))?);

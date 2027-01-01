@@ -65,7 +65,7 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 
 **Addresses of texts change** when a block is read into other memory. All of them move by the same distance, so one number is added to each.
 
-**`string_agg` and `array_agg` don't go to disk yet.** How it works for sorted rows is [below](#sorted-rows-on-disk), and for joins [on their page](joins-and-subqueries.md#stored-tables-on-disk).
+**`string_agg` and `array_agg` collect pieces, which can't go to disk.** If they need too much memory, they run again with [sorted rows](#sorted-groups-on-disk) instead. How it works for other sorted rows is [below](#sorted-rows-on-disk), and for joins [on their page](joins-and-subqueries.md#stored-tables-on-disk).
 
 ## The best row of each group
 
@@ -121,7 +121,18 @@ With `--spill <folder>`, they can also take more memory than a query may have. (
 
 **With a `LIMIT`,** each thread usually [only keeps the best rows](#how-limit-min-and-max-avoid-work). If these could take more than a quarter of the memory limit, threads collect all rows instead, because only these can go to disk.
 
-**The result has to fit into memory,** unless it goes [to a file](writing-files.md#how-it-runs). Window functions don't go to disk yet.
+**The result has to fit into memory,** unless it goes [to a file](writing-files.md#how-it-runs). The same goes for window functions without `PARTITION BY`.
+
+<a id="sorted-groups-on-disk"></a>
+## Window functions, medians and texts on disk
+
+These sort rows only to have those of each group next to each other. So with `--spill`, rows are split by the hash of their group, and not by ranges. (`runtime/src/sort/by_hash.rs`)
+
+1. **Once memory gets scarce,** threads move their rows to 16 to 256 parts, whenever a chunk is full. All rows of a group are in the same part. As with groups, the last parts go to disk, and only as many as needed.
+2. **At the end, each part is calculated as if it was all there is,** with the same code as in memory. If the parts are small, each thread takes one. Otherwise, all threads work on the same one.
+3. **A part that's too large** is split again, by other bits of the hash. A single group has to fit.
+
+**What's calculated goes on right away:** to a stored result or a file for window functions, and to another grouping for all others. Both can go to disk themselves.
 
 ## What's decided while the query runs, and from what
 

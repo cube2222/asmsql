@@ -1,8 +1,8 @@
 //! Results of queries.
 
-use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::{Texts, free}};
+use crate::{Error, JoinedRows, MemoryTable, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::{Texts, free}};
 use compiler::{Bytes, ColumnType, blobs, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
-use std::{any::Any, fmt, ops::Range, sync::Arc};
+use std::{any::Any, fmt, ops::Range, sync::{Arc, OnceLock}};
 
 #[derive(Debug)]
 pub struct QueryResult {
@@ -34,6 +34,20 @@ pub struct Rows {
     _texts: Vec<Vec<u8>>,
     /// The same for those that are part of the code.
     _constants: Vec<ConstantText>,
+    /// If threads have made a table of all rows, some of which can be on disk. Then there are none here, and only the types are known.
+    table: Option<Box<StoredRows>>,
+}
+
+/// A result as a table, and all of its rows once somebody needs them at the same time.
+struct StoredRows {
+    table: MemoryTable,
+    all: OnceLock<Rows>,
+}
+
+impl fmt::Debug for StoredRows {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "a table with {} rows", self.table.len())
+    }
 }
 
 /// Rows that are next to each other in a part.
@@ -47,7 +61,47 @@ impl Rows {
     /// All rows of the parts.
     pub(crate) fn new(columns: Vec<OutputColumn>, width: usize, parts: Vec<Vec<i64>>, texts: Vec<Vec<u8>>) -> Self {
         let pieces = parts.iter().enumerate().map(|(part, numbers)| Piece { part, numbers: 0..numbers.len() }).collect();
-        Rows { columns, types: vec![], width, parts, pieces, _texts: texts, _constants: vec![] }
+        Rows { columns, types: vec![], width, parts, pieces, _texts: texts, _constants: vec![], table: None }
+    }
+
+    pub(crate) fn of_table(table: MemoryTable) -> Self {
+        Rows { table: Some(Box::new(StoredRows { table, all: OnceLock::new() })), ..Rows::default() }
+    }
+
+    /// The table, if there is one.
+    pub(crate) fn into_table(self) -> std::result::Result<MemoryTable, Self> {
+        match self.table {
+            Some(stored) => Ok(stored.table),
+            None => Err(self),
+        }
+    }
+
+    /// Calls this with some rows at a time, in their order. If the result doesn't fit into memory, that's the only way to read it without having all of it there.
+    pub fn in_parts<E: From<Error>>(&self, mut take: impl FnMut(&Rows) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let Some(stored) = &self.table else { return take(self) };
+        stored.table.in_parts(|rows| take(&rows.with_types(self.types.clone())))
+    }
+
+    /// With all rows in memory.
+    fn whole(&self) -> &Rows {
+        let Some(StoredRows { table, all }) = self.table.as_deref() else { return self };
+        all.get_or_init(|| {
+            let (memory, mut whole) = (QueryMemory::new(usize::MAX), Rows::default());
+            let result = table.in_parts(|mut rows| {
+                // What's on disk is only there for a moment.
+                let mut texts = Texts::new(&memory);
+                for numbers in &mut rows.parts {
+                    rows.columns.iter().filter(|column| column.ty.is_text()).try_for_each(|column| unsafe { texts.keep_all(numbers, rows.width, column.value) })?;
+                }
+                whole.pieces.extend(rows.pieces.into_iter().map(|piece| Piece { part: piece.part + whole.parts.len(), ..piece }));
+                whole.parts.extend(rows.parts);
+                whole._texts.extend(texts.into_chunks());
+                (whole.columns, whole.width) = (rows.columns, rows.width);
+                Ok::<(), Error>(())
+            });
+            result.unwrap_or_else(|error| panic!("the rest of the result can't be read: {error}"));
+            whole.with_types(self.types.clone())
+        })
     }
 
     /// The same as values of these types.
@@ -137,14 +191,14 @@ impl Rows {
         if self.columns.iter().any(|column| is_text(&column)) && self.len() * 2 >= groups {
             return Ok(Rows { _texts: self._texts.into_iter().chain(texts).collect(), ..self });
         }
-        let Rows { columns, types, width, mut parts, pieces, _constants, .. } = self;
+        let Rows { columns, types, width, mut parts, pieces, _constants, table, .. } = self;
         let mut copies = Texts::new(memory);
         for Piece { part, numbers } in &pieces {
             let rows = &mut parts[*part][numbers.clone()];
             columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(rows, width, column.value) })?;
         }
         free(texts);
-        Ok(Rows { columns, types, width, parts, pieces, _texts: copies.into_chunks(), _constants })
+        Ok(Rows { columns, types, width, parts, pieces, _texts: copies.into_chunks(), _constants, table })
     }
 
     /// See [`Rows::with_types`].
@@ -152,9 +206,14 @@ impl Rows {
         &self.types
     }
 
-    /// How much memory they take, with their texts.
-    pub(crate) fn bytes(&self) -> usize {
-        self.parts.iter().map(Vec::capacity).sum::<usize>() * size_of::<i64>() + self.size_of_texts()
+    /// How much memory they take, with their texts, and how much more until they are a [table](MemoryTable::of_statement).
+    pub(crate) fn bytes(&self) -> [usize; 2] {
+        if let Some(stored) = &self.table {
+            return [stored.table.bytes(), 0];
+        }
+        let types: Vec<Type> = self.types.iter().flat_map(|ty| ty.stored_types()).collect();
+        let bytes = self.parts.iter().map(Vec::capacity).sum::<usize>() * size_of::<i64>() + self.size_of_texts();
+        [bytes, self.len() * MemoryTable::width_of(&(0..types.len()).collect::<Vec<_>>(), &types)]
     }
 
     /// Where the columns are in a row.
@@ -198,23 +257,25 @@ impl Rows {
     }
 
     pub fn len(&self) -> usize {
-        self.pieces.iter().map(|piece| piece.numbers.len() / self.width).sum()
+        let of_table = self.table.as_ref().map_or(0, |stored| stored.table.len());
+        self.pieces.iter().map(|piece| piece.numbers.len() / self.width).sum::<usize>() + of_table
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The values of each row, or `None` for null.
+    /// The values of each row, or `None` for null. If some of the rows are on disk, all of them are read first, see [`Rows::in_parts`].
     pub fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = Option<Value<'_>>>> {
+        let all = self.whole();
         // Without any types, each column is a value.
-        let widths: Vec<(Type, usize)> = match &self.types[..] {
-            [] => self.columns.iter().map(|column| (column.ty, 1)).collect(),
+        let widths: Vec<(Type, usize)> = match &all.types[..] {
+            [] => all.columns.iter().map(|column| (column.ty, 1)).collect(),
             types => types.iter().map(|ty| (*ty, ty.stored_types().len())).collect(),
         };
         let widths: Arc<[(Type, usize)]> = widths.into();
-        self.pieces.iter().flat_map(|piece| self.parts[piece.part][piece.numbers.clone()].chunks_exact(self.width)).map(move |row| {
-            let (widths, mut columns) = (widths.clone(), &self.columns[..]);
+        all.pieces.iter().flat_map(|piece| all.parts[piece.part][piece.numbers.clone()].chunks_exact(all.width)).map(move |row| {
+            let (widths, mut columns) = (widths.clone(), &all.columns[..]);
             (0..widths.len()).map(move |number| {
                 let (ty, width) = widths[number];
                 let (own, others) = columns.split_at(width);

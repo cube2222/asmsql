@@ -9,15 +9,16 @@
 use super::{Known, Task, To, groups::Groups, output, overlap, part::Sorting, parts::{Assigned, SAMPLES, Splitters, sample}, sort_rows, by_hash::move_to_parts};
 use crate::{
     Options, Result,
+    copy::InTurns,
     limit::QueryMemory,
     rows::{Chunk, Results},
-    schedule::{Cancel, Stop, in_order, in_parallel},
+    schedule::{Cancel, in_parallel},
     sink::GroupKernel,
-    spill::{Rows, Spill, parts::{MOST_PARTS, OfPart, PartWriter, Piece, RowsOnDisk, Split, by_part, split_all}},
+    spill::{Block, Rows, Spill, parts::{MOST_PARTS, OfPart, PartWriter, Piece, RowsOnDisk, Split, by_part, split_all}},
     text::Texts,
 };
 use compiler::{KeyEnd, Order, Output, Place, SortedGroups};
-use std::{ops::Range, sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
+use std::{ops::Range, sync::{Mutex, OnceLock}};
 
 /// With a `LIMIT`, threads usually only keep the best rows. If these could take more than this part of the limit, all rows are collected, because then they can go to disk.
 const BEST_SHARE: usize = 4;
@@ -26,8 +27,15 @@ const BEST_SHARE: usize = 4;
 /// go to disk with their own threshold, and they would have to write everything if the rows had taken that much already.
 const MOST_FOR_GROUPS: usize = 50;
 
+/// How many percent of the limit ranges may take while they are sorted, however much is left right then. What becomes of them can take up to [a third](crate::ResultOptions::most_stored), and the chunks that
+/// threads are filling come on top.
+const MOST_FOR_RANGES: usize = 40;
+
 /// How often the same rows are written, before a range that's still too large just has to fit.
 const MOST_ROUNDS: usize = 4;
+
+/// How many blocks of a range say how it's split again. With more, reading them twice would take too long.
+const MOST_BLOCKS_TO_LOOK_AT: usize = 64;
 
 /// What all threads share for rows that are sorted, if they can go to disk.
 pub struct SortOnDisk<'a> {
@@ -112,9 +120,10 @@ impl<'a> SortOnDisk<'a> {
         if self.is_in_use() {
             return Ok(true);
         }
-        let needed = chunks.clone().map(|chunk| chunk.numbers.len() * 8).sum::<usize>() + more;
-        // A bit more, for what's only there for a moment.
-        if needed + needed / 16 <= self.rows.memory.left() {
+        let of_rows = chunks.clone().map(|chunk| chunk.numbers.len() * 8).sum::<usize>();
+        let needed = of_rows + more;
+        // Each row also gets the number of a part before it moves there. And a bit more, for what's only there for a moment.
+        if needed + of_rows / self.rows.size * size_of::<u16>() + needed / 16 <= self.rows.memory.left() {
             return Ok(false);
         }
         let rows: Vec<&[i64]> = chunks.map(|chunk| &chunk.numbers[..]).filter(|rows| !rows.is_empty()).collect();
@@ -201,8 +210,7 @@ struct Done<'s, 'a> {
     shared: &'s Results<'a>,
     kernel: GroupKernel<'a>,
     wanted: Range<usize>,
-    /// How many parts were passed on so far.
-    parts: AtomicUsize,
+    file: Option<InTurns<'s>>,
     rows: Vec<Chunk<'a>>,
     texts: Vec<Texts<'a>>,
 }
@@ -219,7 +227,7 @@ pub fn sorted<'a>(shared: &Results<'a>, on_disk: &SortOnDisk<'a>, writers: Vec<R
     let size = on_disk.order.words * 8;
     let count = all.iter().map(|range| range.bytes().0 / size).sum::<usize>();
     let end = shared.query.limit.map_or(count, |limit| limit.saturating_add(shared.query.offset).min(count));
-    let mut done = Done { shared, kernel: GroupKernel::new(&on_disk.order.output), wanted: shared.query.offset.min(end)..end, parts: AtomicUsize::new(0), rows: vec![], texts: vec![] };
+    let mut done = Done { shared, kernel: GroupKernel::new(&on_disk.order.output), wanted: shared.query.offset.min(end)..end, file: shared.sorted_to.map(|to| InTurns::new(to, cancel)), rows: vec![], texts: vec![] };
     let (first, parts) = (chosen.first(), chosen.parts());
     let megabytes = |bytes: u64| bytes.div_ceil(1 << 20);
     let [written, before] = on_disk.rows.spill.written().map(megabytes);
@@ -243,7 +251,8 @@ fn pass_on<'a>(on_disk: &SortOnDisk<'a>, splitters: &Splitters, all: Vec<OfPart<
         if !overlap(&done.wanted, first, count) {
             continue;
         }
-        let (needed, left) = (bytes + of_rows, on_disk.rows.memory.left() / 4 * 3);
+        let memory = on_disk.rows.memory;
+        let (needed, left) = (bytes + of_rows, (memory.left() / 4 * 3).min(memory.limit() / 100 * MOST_FOR_RANGES));
         let is_too_large = needed > left.min(on_disk.rows.options.sort.largest_range) && !range.blocks.is_empty() && round < MOST_ROUNDS;
         if part.is_some() && !is_too_large && needed * threads <= left {
             small.push((first, range));
@@ -274,14 +283,8 @@ fn sort_each<'a>(on_disk: &SortOnDisk<'a>, ranges: Vec<(usize, OfPart<'a>)>, don
         let keep = (!order.strings.is_empty()).then_some(&mut kept);
         sort_rows(shared, order, &options.sort, (chunks, keep), 1, cancel, (wanted, start), To::Next(take)).map(drop)
     };
-    if let Some(to) = shared.sorted_to {
-        let first = done.parts.fetch_add(ranges.len(), Relaxed);
-        in_order(threads, ranges.into_iter().enumerate(), cancel, || Ok(to.writer(Stop::new(cancel), false)), |writer, (number, (start, range))| {
-            writer.start_part(first + number);
-            sort(start, range, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns, false) })?;
-            writer.end_part()
-        })?;
-        return Ok(());
+    if let Some(file) = &done.file {
+        return file.add(threads, ranges, || Ok(()), |(), writer, (start, range)| sort(start, range, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns, false) }));
     }
     let made = in_parallel(threads, ranges.into_iter(), cancel, || Ok((vec![], Texts::new(on_disk.rows.memory))), |(all, texts), (start, range)| {
         sort(start, range, &mut |mut made| {
@@ -305,7 +308,7 @@ fn sort_together<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, start: usize, 
     // Texts are right after their rows.
     let mut kept = vec![];
     let keep = (!order.strings.is_empty()).then_some(&mut kept);
-    let to = if done.shared.sorted_to.is_some() { To::File(&done.parts) } else { To::Result };
+    let to = done.file.as_ref().map_or(To::Result, To::File);
     let mut sorted = sort_rows(done.shared, order, &options.sort, (chunks, keep), options.threads, cancel, (&done.wanted, start), to)?;
     let mut texts = Texts::new(on_disk.rows.memory);
     sorted.iter_mut().try_for_each(|(_, chunk)| keep_texts(done.shared, chunk, &mut texts))?;
@@ -336,14 +339,10 @@ fn pass_on_equal<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, mut start: usi
         })
     };
     let begin = || Sorting::new(order, &options.sort, shared.memory);
-    if let Some(to) = shared.sorted_to {
-        let first = done.parts.fetch_add(tasks.len(), Relaxed);
-        in_order(threads, tasks.into_iter().enumerate(), cancel, || Ok((begin(), to.writer(Stop::new(cancel), false))), |(sorting, writer), (number, (start, piece))| {
-            writer.start_part(first + number);
-            make(sorting, start, piece, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns, false) })?;
-            writer.end_part()
-        })?;
-        return Ok(());
+    if let Some(file) = &done.file {
+        return file.add(threads, tasks, || Ok(begin()), |sorting, writer, (start, piece)| {
+            make(sorting, start, piece, &mut |made| unsafe { writer.add(&made.numbers, shared.query.width, &shared.query.columns, false) })
+        });
     }
     let made = in_parallel(threads, tasks.into_iter(), cancel, || Ok((begin(), vec![], Texts::new(on_disk.rows.memory))), |(sorting, all, texts), (start, piece)| {
         make(sorting, start, piece, &mut |mut made| {
@@ -356,25 +355,45 @@ fn pass_on_equal<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, mut start: usi
     Ok(())
 }
 
+/// Copies of rows that say what a range is like, for splitting it into so many others, and their texts. Blocks that were written at different times often have different rows, such as if the table is in this
+/// order already. So these are from everywhere. Blocks with some of them are read twice, but only one of them is there at a time.
+fn some_rows<'a>(on_disk: &SortOnDisk<'a>, range: &OfPart<'a>, count: usize) -> Result<(Vec<i64>, Texts<'a>)> {
+    let words = on_disk.order.words;
+    let (mut all, mut texts) = (vec![], Texts::new(on_disk.rows.memory));
+    let mut keep = |rows: &[&[i64]], count: usize| {
+        let mut some = sample(rows, words, count);
+        // With few rows, the same one comes many times, and a text can have many MB.
+        some.dedup_by_key(|row| row.as_ptr());
+        let start = all.len();
+        all.extend(some.concat());
+        on_disk.order.texts.iter().try_for_each(|text| unsafe { texts.keep_all(&mut all[start..], words, text.at) })
+    };
+    let (blocks, of_blocks) = (range.blocks.len(), range.blocks.iter().map(Block::rows).sum::<usize>());
+    let some = (2 * count).min(MOST_BLOCKS_TO_LOOK_AT).min(blocks);
+    let of_each = 2 * SAMPLES * count.div_ceil(some);
+    for number in 0..some {
+        let rows = on_disk.rows.read_again(&range.blocks[(2 * number + 1) * blocks / (2 * some)])?;
+        keep(&[numbers_of(&rows)], of_each)?;
+    }
+    // Those in memory count as much as they have of all rows.
+    let in_memory: Vec<&[i64]> = range.rows.iter().map(numbers_of).filter(|rows| !rows.is_empty()).collect();
+    if !in_memory.is_empty() {
+        let bytes = range.rows.iter().map(|rows| rows.bytes).sum::<usize>();
+        keep(&in_memory, (of_each * some * bytes).div_ceil(of_blocks).min(of_each * some))?;
+    }
+    Ok((all, texts))
+}
+
 /// Writes a range that's too large once more, in smaller ones.
 fn split_again<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, start: usize, round: usize, done: &mut Done<'_, 'a>, cancel: &Cancel) -> Result<()> {
     let (options, order) = (on_disk.rows.options, on_disk.order);
     let (of_rows, bytes) = range.bytes();
     // They should be small enough even if they aren't equally large.
     let count = ((bytes + of_rows) * 4).div_ceil(on_disk.rows.memory.left().min(options.sort.largest_range).max(1)).clamp(4, MOST_PARTS);
-    let mut blocks = range.blocks.into_iter();
-    let mut first: Vec<Rows> = range.rows;
-    // Blocks that were written at different times can have different rows, but reading more of them for that isn't worth it. One is always needed, even if there's no memory left. Then that's the error.
-    while (first.iter().all(|rows| rows.bytes == 0) || first.iter().map(|rows| rows.memory.capacity() * 8).sum::<usize>() < on_disk.rows.memory.left() / 8)
-        && let Some(block) = blocks.next()
-    {
-        first.push(on_disk.rows.rows_of(Err(block))?);
-    }
-    let pieces: Vec<&[i64]> = first.iter().map(numbers_of).filter(|rows| !rows.is_empty()).collect();
-    let ranges = on_disk.split(&pieces, count, 0)?;
+    let (rows, _texts) = some_rows(on_disk, &range, count)?;
+    let ranges = on_disk.split(&[&rows], count, 0)?;
     let splitters = ranges.splitters.as_ref().expect("it's sorted");
-    let pieces = first.into_iter().map(Ok).chain(blocks.map(Err));
-    let all = split_all(&on_disk.rows, &ranges.split, pieces, cancel, |rows, parts| move_rows(numbers_of(rows), order, splitters, parts))?;
+    let all = split_all(&on_disk.rows, &ranges.split, range.pieces(), cancel, |rows, parts| move_rows(numbers_of(rows), order, splitters, parts))?;
     let largest = all.iter().map(|range| range.bytes().0).max().unwrap_or(0);
     // If that hardly helped, it doesn't the next time, either. Then it just has to fit.
     let round = if largest > of_rows / 4 * 3 { MOST_ROUNDS } else { round + 1 };

@@ -181,7 +181,7 @@ This is ext4 on EBS, which does 130 MB/s. Measured on 2026-12-30 and 31, with 30
 
 **Many rows with the same key** get a range of their own, which doesn't have to be sorted, so it's passed on block by block, however large it is.
 
-**`COPY ... TO` gets each part as soon as it's sorted,** so the result never has to be in memory. That's useful without the flag as well. All other results have to fit, and count towards the limit while further ranges are sorted.
+**`COPY ... TO` gets each part as soon as it's sorted,** so the result never has to be in memory. That's useful without the flag as well. All other results [become tables](#built-whole-statements), which can go to disk themselves.
 
 **Long texts** stay where they are while their rows are in memory. If a thread has too many of them, it writes all of its ranges, also those that would fit. It does the same if there's no room left for moving rows, because there's always some memory for writing. So 3 threads can sort 1.5M rows with 90 MB in 20 MB of memory.
 
@@ -207,9 +207,8 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 - **Window functions** still have to fit. That's [step 6](#step-6-rows-that-are-sorted-by-group).
 - **Writing Parquet needs more than sorting.** The same 1.5M rows need 60 MB if they go to a Parquet file, because its row groups are put together in memory. Without sorting, it's 25.
-- **Printing a sorted result** could work like `COPY`, part by part. Until then, the whole result has to fit.
 - **Sorted CSV and JSON files:** their lines are made before sorting, so the lines go to disk, and not the narrow rows.
-- **The splitters come from the rows of a single thread.** If those are different from what comes later, ranges are split again. The bounds in the footers could help, but aren't used.
+- **The splitters come from the rows of a single thread.** If those are different from what comes later, such as in a table that's sorted already, a range is split again, and its rows are written twice. The bounds in the footers could help, but aren't used.
 
 ## Step 4: joins
 
@@ -408,6 +407,17 @@ No, but both start in the same place. [That plan](stored-results.md) would add a
 SELECT count(*), sum(t1.id), min(t0.s), max(t1.t) FROM t1 FULL JOIN t0 ON t0.k = t1.k
 WHERE NOT EXISTS (SELECT * FROM t0 AS e WHERE e.j->'t' = t1.j->'t')
 ```
+
+### Built: whole statements
+
+**A result that's printed and a temporary table are made in the same way,** if there's a folder for it. Printing reads one chunk after the other (`Rows::in_parts`), and whoever asks for all rows at once (`Rows::iter`) gets them in memory. Temporary tables stay for all later statements of a call, so they count towards the third of the limit that stored results may take together.
+
+**Two mistakes in sorting came out with that.** Both were there before, for results between parts:
+
+- **A table that's already in the order that somebody sorts by** needed more memory than any other. Ranges are chosen from the rows that are there once memory runs out, so all later ones belonged to a single range, and its first blocks said nothing about how to split it. Now up to 64 blocks from everywhere in a range say that.
+- **Each range had writers of its own,** which left chunks that weren't full in memory. Now threads go on with the writers from before (`InTurns`).
+
+With 1.5M rows and 3 threads, `ORDER BY v DESC` with five columns, lists among them, failed in 27 of 28 runs with 40 to 130 MB before that. Ranges also leave room for the result now, and take up to 40% of the limit.
 
 ## Step 6: rows that are sorted by group
 

@@ -98,6 +98,34 @@ pub trait RowWriter {
     fn pass_on_rest(&mut self) -> Result<()>;
 }
 
+/// Passes on rows whose order is known, some parts of them at a time. Each time, threads go on with the writers from before, because what a writer collects can stay in memory until it's enough.
+pub struct InTurns<'t> {
+    to: &'t dyn Target,
+    cancel: &'t Cancel,
+    /// How many parts there were so far.
+    parts: AtomicUsize,
+    idle: Mutex<Vec<Box<dyn RowWriter + Send + 't>>>,
+}
+
+impl<'t> InTurns<'t> {
+    pub fn new(to: &'t dyn Target, cancel: &'t Cancel) -> Self {
+        InTurns { to, cancel, parts: AtomicUsize::new(0), idle: Mutex::default() }
+    }
+
+    /// Runs this for each of the next parts, which are started in their order. `start` makes what a thread needs for that.
+    pub fn add<T: Send, S: Send>(&self, threads: usize, parts: Vec<T>, start: impl Fn() -> Result<S> + Sync, run: impl Fn(&mut S, &mut dyn RowWriter, T) -> Result<()> + Sync) -> Result<()> {
+        let first = self.parts.fetch_add(parts.len(), Relaxed);
+        let writer = || self.idle.lock().unwrap().pop().unwrap_or_else(|| self.to.writer(Stop::new(self.cancel), false));
+        let done = in_order(threads.min(parts.len()).max(1), parts.into_iter().enumerate(), self.cancel, || Ok((start()?, writer())), |(state, writer), (number, part)| {
+            writer.start_part(first + number);
+            run(state, &mut **writer, part)?;
+            writer.end_part()
+        })?;
+        self.idle.lock().unwrap().extend(done.into_iter().map(|(_, writer)| writer));
+        Ok(())
+    }
+}
+
 /// What a statement writes: a file, or a folder with a file for each partition. All of them have a number, and a single one has 0. They only appear once they're complete.
 trait Files: Send {
     /// Adds something at the end of a file.

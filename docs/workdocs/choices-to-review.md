@@ -157,6 +157,9 @@ These are from the [design](postgresql.md). Queries can read tables and views wi
 - **Connecting takes 30 seconds at most,** unless `connect_timeout` says otherwise. `psql` waits as long as the system does, which can be minutes.
 - **Settings that we don't have** are an error if they're in the URL or a service, such as certificates of the client. In a variable, they're ignored, unless the connection would be less safe without them, such as `PGSSLCRL`.
 - **A `numeric` without a scale has 10 digits after the point if there are no statistics,** so before the first `ANALYZE`. With them, it's as you've seen: the most digits that they show. DuckDB makes it a float, where the last digits get lost silently.
+- **In views and in `postgres_query`, it has 20,** because averages and divisions need up to that many there. So an average of 5.5 is shown as `5.50000000000000000000`. Casting it in the query, such as to `numeric(12, 2)`, avoids that.
+- **`postgres_query` only takes what could also be a subquery.** So `SHOW` and `EXPLAIN` are errors. DuckDB has the same limit.
+- **Arrays that are declared with several dimensions** are text, as PostgreSQL prints them, such as `{{1,2},{3,4}}`. DuckDB makes nested lists of them. Without such a declaration, PostgreSQL allows them as well, and then it's an error that says how to read them, as in DuckDB.
 - **Infinite intervals, and timestamps after the year 294246,** are errors, because we can't store them. PostgreSQL only has the first ones since version 17.
 - **Table names with capital letters** are looked for as they're written, and then with small letters, because that's what PostgreSQL makes of names without quotes. So `pg.public.Orders` finds `orders`.
 

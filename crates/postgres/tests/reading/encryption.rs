@@ -1,8 +1,6 @@
 //! TLS with a real server, and with others that shouldn't be trusted.
 
-mod common;
-
-use common::{ENCODED, PASSWORD, Postgres, Proxy, connect, open, settings, trips, value};
+use crate::common::{ENCODED, PASSWORD, Postgres, Proxy, connect, open, settings, trips, value};
 use postgres::{Connection, Environment, Error, Query, Result, Server, Settings};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::{Arc, LazyLock, Mutex}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt, copy, split}, net::{TcpListener, TcpStream}, time::sleep};
@@ -213,17 +211,17 @@ async fn certificates() {
             let loaded = "SELECT pg_conf_load_time()::text";
             let before = value(&mut control, loaded).await;
             for (setting, ending) in [("ssl_cert_file", "crt"), ("ssl_key_file", "key")] {
-                common::ask(&mut control, &format!("ALTER SYSTEM SET {setting} = '{certificate}.{ending}'")).await.unwrap();
+                crate::common::ask(&mut control, &format!("ALTER SYSTEM SET {setting} = '{certificate}.{ending}'")).await.unwrap();
             }
             value(&mut control, "SELECT pg_reload_conf()").await;
-            common::until("the server should read its settings again", async || value(&mut open(&server.local_url("trusted")).await, loaded).await != before).await;
+            crate::common::until("the server should read its settings again", async || value(&mut open(&server.local_url("trusted")).await, loaded).await != before).await;
             current = certificate;
             // Without a file, anybody is fine, and the password is still bound to the certificate. With Ed25519, that's not defined.
             for version in ["TLSv1.2", "TLSv1.3"] {
                 let versions = format!("sslmode=require&ssl_min_protocol_version={version}&ssl_max_protocol_version={version}");
                 let bound = attempt(&with(&server, "scram", "localhost", &format!("{versions}&channel_binding=require"))).await;
                 match bound {
-                    Ok(mut connection) => assert_eq!(common::value(&mut connection, "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()").await, version, "{certificate}"),
+                    Ok(mut connection) => assert_eq!(crate::common::value(&mut connection, "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()").await, version, "{certificate}"),
                     Err(error) => assert!(*certificate == "ed25519" && error.to_string().contains("a certificate that isn't for Ed25519"), "{certificate}: {error}"),
                 }
                 attempt(&with(&server, "scram", "localhost", &versions)).await.unwrap_or_else(|error| panic!("{certificate}: {error}"));

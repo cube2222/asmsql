@@ -78,7 +78,7 @@ How many round trips it takes until the first row is there, without the one for 
 - **If a connection broke in the meantime,** there's a new one, and nobody notices. Everything that we send only reads, so it can be sent again. If a server doesn't answer at all, it takes a second to find out.
 - **After ten seconds without any use,** they are closed, because a server only has so many.
 - **Each `ATTACH` has its own,** also if two of them are the same database.
-- **At the end of a call,** we leave without waiting for the last answer.
+- **At the end of a call,** we only wait for the last answers of a server nearby, which takes less than a millisecond. Without that, it writes `FATAL: connection to client lost` into its log. If it's further away, we just leave.
 
 **What could still be saved:** a statement asks for the catalog again, although the one before may have had the same tables. The answer would have to be the same for the new snapshot, and mostly isn't, because tables grow. Knowing from an earlier call how a server lets us in would save up to three round trips for the first connection, but nothing is stored between calls.
 
@@ -176,7 +176,7 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **Several statements** in one call each have a snapshot of their own, as in PostgreSQL. A temporary table is the way to keep one.
 - **The transaction ends as soon as the last row was read,** and not when we're done. As long as it's open, PostgreSQL can't clean up old rows.
 - **With PgBouncer,** a transaction keeps its connection, so this works. We only use `SET LOCAL`, within the transaction. If a second connection ends up on another server and doesn't know the snapshot, everything goes over the first one.
-- **On a replica,** a long query can be stopped by new data. That's an error which says so, because we may have used some of the rows already.
+- **On a standby,** a long query can be [stopped by new data](../research/20261230-postgresql.md#standbys). That's an error which says what to do, because we may have used some of the rows already.
 
 ## Being a good guest
 
@@ -213,6 +213,16 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **What counts is a single range, and not the whole table.** If 6M rows have 200,000 different parts, that's one for 30 rows. But they're everywhere, so a range with 400,000 rows has 173,000 of them, and that took more than twice as long as sending the rows. With `r` rows and `D` values that are spread over the table, a range has about `D · (1 − e^(−r/D))` groups.
 - **If the table is stored in the order of a key,** which is common for the number of an order or a session, a range only has its part of the values. The `correlation` in `pg_stats` says so.
 - **The statistics say before** which case it is, and each range with at least 10,000 rows corrects them. If more than a tenth of the rows would come back as groups, they're sent as rows. That limit is a guess.
+
+<a id="groups-or-rows"></a>
+**Whether groups or rows are faster is measured while the query runs,** because it depends on the network, and an address doesn't say which one that is: behind `localhost`, there can be a tunnel. Only the time for a page counts:
+
+1. All connections start with groups, for 1,000 pages each. So nobody loses anything where groups are faster, which is the case for nearly everybody.
+2. Then one of them gets 100 pages as rows. If a page takes more than twice as long like that, groups it is. Over 1 Gbit/s, that's always the end of it.
+3. Otherwise, each connection gets 1,000 pages as rows, at about the same time, because they share the network and the server.
+4. If a page takes less than 85% of the time as rows, all others come as rows. We group them, as if the server had too many groups.
+
+It only happens for tables with at least 10,000 pages, 80 MB, and never if only the server can calculate something. The record of the query says what came out of it. [Measurements](../research/20261230-postgresql.md#groups-or-rows)
 
 ### The planner's side of groups
 
@@ -322,6 +332,22 @@ SELECT c.country, sum(o.price * c.rate) FROM pg.orders AS o JOIN pg.customers AS
 - **Up to 1% of the rows.** With more, all of them come as before, because each range would return as many.
 - **Not yet:** for groups, such as the first 10 days, and for the left side of a `LEFT JOIN`.
 
+### Whole queries
+
+`SELECT * FROM postgres_query('pg', 'SELECT ...')` sends a query that only PostgreSQL understands, or that it can do best. To the rest of `crates/postgres`, it's a view without a name:
+
+```text
+SELECT status, count(*) FROM postgres_query('pg', 'SELECT * FROM orders WHERE data @> ''{"vip": true}''') WHERE price > 100 GROUP BY status
+        →  SELECT "status", count(*) FROM (SELECT * FROM orders WHERE data @> '{"vip": true}'
+           ) AS q ("id", "status", "price", ...) WHERE "price" > $1 GROUP BY "status"
+```
+
+- **So our conditions, limits, groups and first rows still get there.** With a single round trip before that, `LIMIT 0` says which columns there are, and `EXPLAIN` about how many rows.
+- **It has to be able to stand in parentheses:** `SELECT`, `WITH`, `VALUES` or `TABLE`. For `SHOW`, `EXPLAIN`, several statements, and everything that writes, the error says that. And if a function in it writes something, the transaction doesn't allow it.
+- **It's in the same snapshot** as all other tables of the statement. But it may return something else each time, as with `random()`. So if it's needed twice, we store its rows.
+- **Types:** a query doesn't say whether a number is an enum or an array of something unusual, so these are text. A `numeric` without a scale has 20 digits after the point, because that's what an average or a division needs. The same goes for views.
+- **Names:** two columns can have the same one, or `?column?`. We pass them on as they are, and use others within the SQL.
+
 ## What runs there later
 
 In this order, each only if everything about it means the same:
@@ -363,12 +389,16 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
    - Done: [the planner](#the-planners-side-of-groups), and [calculations](#calculations) with more keys.
    - Done: [groups before a join](#groups-before-a-join).
-   - Left: `ORDER BY` with a `LIMIT` over groups, if there's an index for that order. And groups are [slower than rows](../research/20261230-postgresql.md#calculations-of-groups) if the server is on the same machine, above all with timestamps (307 ms instead of 188). An address doesn't say that, because a tunnel looks the same. So it would have to be measured, going by how fast the first ranges come.
+   - Left: `ORDER BY` with a `LIMIT` over groups, if there's an index for that order. For `GROUP BY day ORDER BY day LIMIT 10`, only ten days would have to be read.
+   - Done: [groups or rows](#groups-or-rows), whatever is faster.
 5. **Keys from joins.**
    - Done: 1,000 at a time over an index, or as a condition for each range.
    - Done: [more than 10,000 of them](../research/20261230-postgresql.md#many-keys), depending on how large the table is.
    - Left: correcting itself while it runs.
-6. **Replicas, PgBouncer and `postgres_query`.** Cancelling is done.
+6. **Other servers, and whole queries.**
+   - Done: [`postgres_query`](#whole-queries), cancelling, and [standbys](../research/20261230-postgresql.md#standbys), which can cancel our queries.
+   - Done: reading [a database as people have it](../research/20261230-postgresql.md#a-database-from-practice).
+   - Left: PgBouncer, which nobody has tried.
 7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 
 ## Choices

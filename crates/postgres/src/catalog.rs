@@ -3,7 +3,7 @@
 //! Some of it is certain, as long as it's from the same snapshot as the rows, and some of it is only an estimate. These two stay apart, because an estimate may decide about what's faster, but never about
 //! what's in the result.
 
-use crate::{Connection, Error, Format, Parameter, Query, Result, Table};
+use crate::{Column, Connection, Error, Format, Parameter, Query, Result, Table, types::quoted};
 use std::collections::BTreeMap;
 
 /// How a table is called in a query.
@@ -20,6 +20,8 @@ pub struct Relation {
     pub schema: String,
     pub name: String,
     pub kind: RelationKind,
+    /// What's read if it isn't this name: a [query](RelationKind::Query).
+    pub from: Option<String>,
     pub columns: Vec<RemoteColumn>,
     pub indexes: Vec<Index>,
     /// `None` if it can't be read in ranges of pages.
@@ -36,6 +38,8 @@ pub enum RelationKind {
     View,
     /// Its rows are on another server.
     Foreign,
+    /// What somebody has written themselves. To us, it's a view without a name.
+    Query,
 }
 
 /// How much there is on the disk. That's certain, because later rows can't be seen in our snapshot.
@@ -162,7 +166,8 @@ SELECT f.number, a.attnum, a.attname,
         WHERE o.oid = a.attcollation AND d.datname = current_database()
     ),
     t.oid, base.modifier, t.typtype, format_type(t.oid, base.modifier),
-    v.oid, v.typtype, format_type(v.oid, base.modifier),
+    -- With several dimensions, it's read as text, so then it has no values of its own.
+    CASE WHEN a.attndims < 2 THEN v.oid END, v.typtype, format_type(v.oid, base.modifier),
     CASE WHEN t.oid = 1700 AND base.modifier < 0 THEN s.histogram_bounds::text END,
     s.null_frac, s.n_distinct, s.most_common_freqs[1], s.avg_width, s.correlation,
     bounds.of[1], bounds.of[array_upper(bounds.of, 1)],
@@ -209,6 +214,54 @@ impl Questions {
     pub fn queries<'a>(&'a self, parameters: &'a [Parameter<'a>]) -> [Query<'a>; 3] {
         self.sql.each_ref().map(|sql| Query { parameters, ..Query::new(sql).as_text() })
     }
+}
+
+/// How many digits come after the point of a `numeric` that's calculated. An average of whole numbers has 16, and a third has 20.
+const CALCULATED_SCALE: u8 = 20;
+
+/// The numbers of usual arrays in `pg_type`, and of their values. They are the same on all servers.
+const ARRAYS: [(u32, u32); 18] = [
+    (1000, 16), (1001, 17), (1005, 21), (1007, 23), (1016, 20), (1021, 700), (1022, 701), (1009, 25), (1015, 1043), (1182, 1082), (1183, 1083), (1115, 1114), (1185, 1184), (1187, 1186), (1231, 1700), (2951, 2950),
+    (199, 114), (3807, 3802),
+];
+
+/// What makes a query a part of another one. It can end with a semicolon, and with a comment after that.
+fn in_parentheses(text: &str) -> String {
+    let text = text.trim_end();
+    format!("({}\n)", text.strip_suffix(';').unwrap_or(text))
+}
+
+/// Asks which columns a query has, without running it, and about how many rows.
+pub fn questions_about(text: &str) -> [String; 2] {
+    let query = in_parentheses(text);
+    [format!("SELECT * FROM {query} AS q LIMIT 0"), format!("EXPLAIN SELECT * FROM {query} AS q")]
+}
+
+/// A query as something that can be read, given what the server says about its columns. Several of these can have the same name, or a strange one such as `?column?`. So they get others here, and the first ones are
+/// returned as well.
+pub fn relation_of(text: &str, columns: &[Column], estimated_rows: Option<f64>) -> (Relation, Vec<String>) {
+    let of_type = |number: u32, modifier: i32| {
+        let name = if number == 1700 { "numeric" } else { "value" };
+        RemoteType { number, modifier, is_enum: false, values: None, name: name.into(), seen_scale: Some(CALCULATED_SCALE) }
+    };
+    let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+    let mut all: Vec<RemoteColumn> = vec![];
+    for (number, Column { name, ty, modifier, .. }) in columns.iter().enumerate() {
+        let is_taken = |name: &str| names[..number].iter().any(|other| other == name) || all.iter().any(|other| other.name == name);
+        let mut name = name.clone();
+        let mut next = number;
+        while is_taken(&name) {
+            name = format!("column {next}");
+            next += 1;
+        }
+        let values = ARRAYS.iter().find(|(array, _)| array == ty).map(|(_, value)| Box::new(of_type(*value, *modifier)));
+        // Nobody says which collation it has, so texts could be equal that have different bytes.
+        all.push(RemoteColumn { name, ty: RemoteType { values, ..of_type(*ty, *modifier) }, order: Order::Loose, is_never_null: false, can_read: true, estimates: None });
+    }
+    let list = all.iter().map(|column| quoted(&column.name)).collect::<Vec<_>>().join(", ");
+    let from = format!("{} AS q ({list})", in_parentheses(text));
+    let relation = Relation { schema: String::new(), name: "postgres_query".into(), kind: RelationKind::Query, from: Some(from), columns: all, indexes: vec![], pages: None, estimated_rows };
+    (relation, names)
 }
 
 /// The values of a row, as text.
@@ -289,7 +342,7 @@ fn relation(row: &mut Row, columns: Vec<Row>, indexes: Vec<Row>) -> Result<Relat
     let (mut found, mut numbers) = (vec![], vec![]);
     for mut row in columns {
         numbers.push(row.number::<i32>()?);
-        found.push(column(&mut row)?);
+        found.push(column(&mut row, matches!(kind, RelationKind::View | RelationKind::MaterializedView))?);
     }
     let indexes = indexes.into_iter().map(|mut row| {
         let (method, places, keys) = (row.text()?.to_string(), row.text()?, row.number()?);
@@ -299,10 +352,10 @@ fn relation(row: &mut Row, columns: Vec<Row>, indexes: Vec<Row>) -> Result<Relat
         let is_unique = is_unique && !is_partial && columns.iter().all(Option::is_some);
         Ok(Index { method, columns, is_unique, is_primary, is_partial })
     });
-    Ok(Relation { indexes: indexes.collect::<Result<_>>()?, schema, name, kind, columns: found, pages, estimated_rows })
+    Ok(Relation { indexes: indexes.collect::<Result<_>>()?, from: None, schema, name, kind, columns: found, pages, estimated_rows })
 }
 
-fn column(row: &mut Row) -> Result<RemoteColumn> {
+fn column(row: &mut Row, is_calculated: bool) -> Result<RemoteColumn> {
     let (name, is_never_null, can_read) = (row.text()?.to_string(), row.is_true()?, row.is_true()?);
     let text_order = match row.optional()? {
         Some("bytes") => Order::Bytes,
@@ -318,7 +371,7 @@ fn column(row: &mut Row) -> Result<RemoteColumn> {
     let ends = row.optional()?.zip(row.optional()?).map(|(first, last)| [first.to_string(), last.to_string()]);
     let common = row.optional()?.map(array).unwrap_or_default();
     let is_open = number == 1700 && modifier < 0;
-    let seen_scale = if is_open { seen.iter().chain(&common).map(|value| digits_after_point(value)).max() } else { None };
+    let seen_scale = if is_open { seen.iter().chain(&common).map(|value| digits_after_point(value)).max().or(is_calculated.then_some(CALCULATED_SCALE)) } else { None };
     let ty = RemoteType { number, modifier, is_enum: kind == "e", values, name: shown, seen_scale };
     let estimates = nulls.map(|nulls| Estimates { nulls, different: different.unwrap_or(0.0), most_common: most_common.unwrap_or(0.0), width: width.unwrap_or(0.0), order, ends, common });
     Ok(RemoteColumn { name, ty, order: text_order, is_never_null, can_read, estimates })

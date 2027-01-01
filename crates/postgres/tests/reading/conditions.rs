@@ -1,8 +1,6 @@
 //! Conditions that the server gets, compared with what they mean for us. It may return more rows than needed, but never fewer.
 
-mod common;
-
-use common::{Postgres, ask, open, settings};
+use crate::common::{Postgres, ask, open, settings};
 use extension::{Comparison, Condition, Hints, KeyCondition, NullCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Zone, float_order};
 use postgres::{
     Server,

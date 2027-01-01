@@ -1,8 +1,6 @@
 //! Several statements in one call. They share connections, but each of them sees the newest data.
 
-mod common;
-
-use common::{Postgres, ask, fragile, open, settings, until, value};
+use crate::common::{Postgres, ask, fragile, open, settings, until, value};
 use postgres::{Postgres as Source, Server, catalog::Name, scan::Snapshot};
 use runtime::{Cancel, Engine, Options};
 use std::{sync::{Arc, atomic::Ordering::SeqCst, mpsc::channel}, thread, time::{Duration, Instant}};

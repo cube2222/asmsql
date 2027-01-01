@@ -33,7 +33,7 @@ impl fmt::Display for Wrong {
             Wrong::TooLate => "has a timestamp after the year 294246, which is too late for us",
             Wrong::InfiniteInterval => "has an infinite interval, and ours can't be infinite",
             Wrong::LongInterval => "has an interval above 292,000 years, which is too long for us",
-            Wrong::SeveralDimensions => "has an array with several dimensions, and our lists only have one",
+            Wrong::SeveralDimensions => "has an array with several dimensions, and our lists only have one. As a text, it can be read, with `x::text` in `postgres_query`",
             Wrong::LongList => "has an array with more than 4 GB",
         })
     }

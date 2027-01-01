@@ -1,8 +1,6 @@
 //! What we find out about tables, and reading them, with a real server.
 
-mod common;
-
-use common::{Postgres, Proxy, ask, open, settings, until, value};
+use crate::common::{Postgres, Proxy, ask, open, settings, until, value};
 use extension::{ReadBatch, SmallInt, Type, Zone};
 use postgres::{
     Connection, Error, Result, Server,
@@ -161,7 +159,7 @@ async fn catalog() {
         let error = relations(&url, &["recent", table]).await.unwrap_err();
         assert!(matches!(&error, Error::Table(text) if text.contains(expected)), "{error}");
     }
-    let other = url.replace("trusted@", &format!("scram:{}@", common::ENCODED));
+    let other = url.replace("trusted@", &format!("scram:{}@", crate::common::ENCODED));
     for table in ["shop.orders", "secret.x", "never_analyzed"] {
         let error = relations(&other, &[table]).await.unwrap_err().to_string();
         assert!(error.contains("we may not read `") && error.contains("GRANT SELECT"), "{error}");
@@ -314,7 +312,7 @@ async fn intervals_and_lists() {
         let empty = [Some(words(&[0])), None, Some([words(&[NULLS + 1, 0]), vec![0]].concat())];
         assert_eq!(bytes(&reader, column, 1), empty[match column { 3 => 1, 8 => 2, _ => 0 }], "column {column}");
     }
-    assert!(matches!(first("square").await, Err(Error::Value(text)) if text == "the column `x` in PostgreSQL has an array with several dimensions, and our lists only have one"));
+    assert!(matches!(first("square").await, Err(Error::Value(text)) if text == "the column `x` in PostgreSQL has an array with several dimensions, and our lists only have one. As a text, it can be read, with `x::text` in `postgres_query`"));
     let odd = relations(&url, &["odd"]).await.unwrap().remove(0);
     let odd = schema(&odd.columns, 1, zone());
     assert_eq!((&odd.names[..], &odd.unsupported[0].reason[..]), (&["y".to_string()][..], "is a list of decimals with more than 18 digits, which isn't supported"));

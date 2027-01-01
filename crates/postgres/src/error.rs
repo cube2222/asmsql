@@ -71,11 +71,28 @@ impl ServerError {
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "PostgreSQL says: {} ({})", self.message, self.code)?;
+        if self.message.ends_with("due to conflict with recovery") {
+            write!(f, "\nThis server is a standby. It had to take over a change of the main server, and couldn't wait until the query is over. Trying again can help, and so does `hot_standby_feedback = on` or a longer \
+                `max_standby_streaming_delay` there")?;
+        }
         for (name, text) in [("Detail", &self.detail), ("Hint", &self.hint), ("Context", &self.context)] {
             if let Some(text) = text {
                 write!(f, "\n{name}: {text}")?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_standby_cancels_a_query() {
+        let error = |message: &str| ServerError { code: "40001".into(), message: message.into(), detail: Some("User query might have needed to see row versions that must be removed.".into()), ..Default::default() }.to_string();
+        let text = error("canceling statement due to conflict with recovery");
+        assert!(text.contains("This server is a standby") && text.contains("`max_standby_streaming_delay` there\nDetail: User query"), "{text}");
+        assert!(!error("could not serialize access due to concurrent update").contains("standby"));
     }
 }

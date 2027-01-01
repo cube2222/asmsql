@@ -23,18 +23,15 @@
 //! [`TEXT_SLACK`]: crate::TEXT_SLACK
 
 use super::{Form, JsonFunction, MISSING, Shape, Step, truth::{Checks, Held}, collect::{self, Notes}, condition::Filter, convert, items::Output, parse::plain_kind, string::escaped};
-use crate::{
-    Bytes, TextWork, Type,
-    lines::{
+use crate::{Bytes, TextWork, Type, text::{TextVars, address, length, text_at}};
+use kernels::generate::lines::{
         json::{
             self,
             nested::{Checker, count, look_back_all},
             tokens::{BLOCK, Block, Reader, any, bits, is, load, without_escaped},
         },
         others_before,
-    },
-    text::{TextVars, address, length, text_at},
-};
+    };
 use backend::{B16, BitRange, Builder, Cond, D, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range, sync::{Arc, LazyLock}};
 

@@ -9,7 +9,8 @@
 //! The first line also has the way in which they are printed. Kernels read that one, and texts without any backslash, which stand for themselves. All others are left to plain Rust.
 
 use super::{Bytes, Encoding, TextVars, TextWork, constants, length, parse::InTexts, quote::branch_if_any, text_at};
-use crate::{generate::first_bytes, lines::{OfValues, Source}};
+use crate::generate::first_bytes;
+use kernels::generate::lines::{OfValues, Source};
 use backend::{B16, BitRange, Builder, Cond, Function, Mask, Val, X};
 use std::{mem::offset_of, ops::Range};
 

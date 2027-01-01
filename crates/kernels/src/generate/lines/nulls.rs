@@ -4,7 +4,7 @@ use super::Fields;
 use backend::{Builder, Cond, Function, P, Val, Var, X};
 use std::mem::offset_of;
 
-/// Goes through the rows that a [`ConvertFn`](crate::ConvertFn) left out, given how many there are (at least one), the values, and a
+/// Goes through the rows that a [`ConvertFn`](super::ConvertFn) left out, given how many there are (at least one), the values, and a
 /// bitmap for all rows, where each bit is set. Clears the bits of rows without a value, and their values as well. Returns how many
 /// others there are. These are at the start of the list then.
 pub type NullsFn = unsafe extern "C" fn(*const Fields, usize, *mut u8, *mut u8) -> u64;

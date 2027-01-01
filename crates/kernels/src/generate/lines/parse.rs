@@ -1,16 +1,13 @@
 //! Simple versions of the kernels in Rust, for values that are written in an unusual way, and for finding out the types of
 //! columns.
 
-use crate::{
-    Type, Zone,
-    calendar::{HOUR, MINUTE, SECOND},
-    front_end::dates,
-};
+use super::moments;
+use extension::{Type, Zone, calendar::{HOUR, MINUTE, SECOND}};
 
 /// Reads a value of a type other than text, without its quotes. `None` if it isn't one.
 pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     let text = text.trim_ascii();
-    if let Some(infinite) = dates::infinite(text, ty) {
+    if let Some(infinite) = moments::infinite(text, ty) {
         return Some(infinite);
     }
     match ty {
@@ -20,8 +17,8 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         Type::Float64 => str::from_utf8(text).ok()?.parse::<f64>().ok().map(|float| float.to_bits() as i64),
         Type::Boolean if text.eq_ignore_ascii_case(b"true") => Some(1),
         Type::Boolean if text.eq_ignore_ascii_case(b"false") => Some(0),
-        Type::Date => dates::date(str::from_utf8(text).ok()?),
-        Type::Time | Type::TimeNs => dates::time(str::from_utf8(text).ok()?, ty),
+        Type::Date => moments::date(str::from_utf8(text).ok()?),
+        Type::Time | Type::TimeNs => moments::time(str::from_utf8(text).ok()?, ty),
         // It would lose what it says about its time zone.
         Type::Timestamp | Type::TimestampNs if has_zone(text) => None,
         _ if matches!(ty.without_zone(), Type::Timestamp | Type::TimestampNs) => moment(str::from_utf8(text).ok()?, ty),
@@ -31,10 +28,10 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
 
 /// A timestamp of a type, in UTC or in the time zone that comes after it: `Z`, `+02`, `+0200`, `+02:00` or `+01:24:30`. If the type has a zone, that can also be a name such as `Europe/Warsaw`,
 /// and without anything, it's local time in the zone of the type.
-pub(crate) fn moment(text: &str, ty: Type) -> Option<i64> {
+pub fn moment(text: &str, ty: Type) -> Option<i64> {
     // Given how far a local time is ahead of UTC. Only the moment itself has to fit.
     let read = |text: &str, ahead: &dyn Fn(i64) -> i64| {
-        let (seconds, nanos) = dates::moment(text)?;
+        let (seconds, nanos) = moments::moment(text)?;
         let local = seconds.checked_mul(SECOND)?.checked_add(nanos / 1000)?;
         let micros = local as i128 - ahead(local) as i128;
         let number = if ty.has_nanos() { micros * 1000 + nanos as i128 % 1000 } else { micros };
@@ -75,12 +72,12 @@ pub(crate) fn moment(text: &str, ty: Type) -> Option<i64> {
 
 /// The closest integer to a number that can have a point and an exponent, after moving the point by this many digits. If two are equally
 /// close, it's the even one, or the one that is further away from 0.
-pub(crate) fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64> {
+pub fn whole_number(text: &[u8], scale: u8, to_even: bool) -> Option<i64> {
     wide_number(text, scale, to_even, 1 << 64).and_then(|number| i64::try_from(number).ok())
 }
 
 /// The same with up to 128 bits. `None` as well if it's much larger than `most`.
-pub(crate) fn wide_number(text: &[u8], scale: u8, to_even: bool, most: i128) -> Option<i128> {
+pub fn wide_number(text: &[u8], scale: u8, to_even: bool, most: i128) -> Option<i128> {
     let (negative, text) = match text {
         [b'-', rest @ ..] => (true, rest),
         [b'+', rest @ ..] => (false, rest),
@@ -166,7 +163,7 @@ impl Guess {
             },
             // Without seconds, it could also be minutes and seconds, or the result of a game.
             b'0'..=b'9' if text.len() >= 8 && text[2] == b':' && text[5] == b':' && is(Type::Time) => if has_nanos(text) { Type::TimeNs } else { Type::Time },
-            b'-' | b'i' | b'I' if dates::infinite(text, Type::Date).is_some() => return Guess::Infinite,
+            b'-' | b'i' | b'I' if moments::infinite(text, Type::Date).is_some() => return Guess::Infinite,
             b'-' if Guess::number(text) == Type::Int64 => return Guess::Negative,
             b'-' | b'.' | b'0'..=b'9' => Guess::number(text),
             b'n' | b'N' | b'i' | b'I' if is(Type::Float64) => Type::Float64,
@@ -291,8 +288,8 @@ mod tests {
 
     #[test]
     fn timestamps() {
-        let utc = |text: &str| dates::timestamp(text);
-        let nanos = |text: &str| dates::timestamp_ns(text);
+        let utc = |text: &str| moments::moment(text).and_then(|(seconds, nanos)| Some(seconds.checked_mul(SECOND)? + nanos / 1000));
+        let nanos = |text: &str| moments::moment(text).and_then(|(seconds, nanos)| i64::try_from(seconds as i128 * SECOND as i128 * 1000 + nanos as i128).ok());
         for (text, expected) in [
             ("2020-01-31 10:20:30", "2020-01-31 10:20:30"), ("2020-01-31T10:20:30.5", "2020-01-31 10:20:30.5"), ("2020-01-31 10:20", "2020-01-31 10:20:00"), ("2020-01-31 10:20:30.123456789", "2020-01-31 10:20:30.123456789"),
             ("2020-01-31", "2020-01-31 00:00:00"),

@@ -1,68 +1,10 @@
 //! The kernels that all queries and threads share.
 
 use backend::Kernel;
-use compiler::{
-    ConvertFn, Converter, CopyFn, KeyFindFn, KeyFinder, NullsFn, SortFn, Sorter, copy_matches, csv,
-    json::{self, BracketsFn, JsonFindFn, JsonFinder, UnescapeFn},
-    planes::{self, DifferencesFn, PlaneKernel, PlanesFn},
-};
+use compiler::{CopyFn, KeyFindFn, KeyFinder, SortFn, Sorter, copy_matches, planes::{self, DifferencesFn, PlaneKernel, PlanesFn}};
 pub use extension::{Compiled, compile, working_time};
 use extension::SharedKernels;
 use std::sync::OnceLock;
-
-/// The kernel that converts fields of text files. The first caller generates it.
-pub fn converter(converter: Converter) -> ConvertFn {
-    static KERNELS: SharedKernels<Converter> = SharedKernels::new();
-    unsafe { KERNELS.get(converter, Converter::generate) }
-}
-
-/// The kernel that marks values, lines and quotes in CSV files. The first caller generates it, as for all of these.
-pub fn marker(marker: csv::Marker) -> csv::MarkFn {
-    static KERNELS: SharedKernels<csv::Marker> = SharedKernels::new();
-    unsafe { KERNELS.get(marker, csv::Marker::generate) }
-}
-
-/// The kernel that removes the marks of what's in quotes.
-pub fn unquote() -> csv::UnquoteFn {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    unsafe { KERNEL.get_or_init(|| compile(csv::unquote)).function() }
-}
-
-/// The kernel that finds lines by their marks, either all of them, or only those that have something in them.
-pub fn lines(with_empty: bool) -> csv::LinesFn {
-    static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
-    unsafe { KERNELS[with_empty as usize].get_or_init(|| compile(|| csv::lines(with_empty))).function() }
-}
-
-/// The kernel that finds the nulls among the values that couldn't be converted, given how many bytes each one takes, and what quotes are.
-pub fn nulls(width: usize, quote: Option<u8>) -> NullsFn {
-    static KERNELS: SharedKernels<(usize, Option<u8>)> = SharedKernels::new();
-    unsafe { KERNELS.get((width, quote), csv::nulls) }
-}
-
-/// The same for JSON.
-pub fn json_nulls(width: usize) -> NullsFn {
-    static KERNELS: SharedKernels<usize> = SharedKernels::new();
-    unsafe { KERNELS.get(width, json::nulls) }
-}
-
-/// The kernel that finds fields in lines of JSON.
-pub fn json_finder(finder: JsonFinder) -> JsonFindFn {
-    static KERNELS: SharedKernels<JsonFinder> = SharedKernels::new();
-    unsafe { KERNELS.get(finder, JsonFinder::generate) }
-}
-
-/// The kernel that marks brackets in JSON.
-pub fn brackets() -> BracketsFn {
-    static KERNEL: OnceLock<Kernel> = OnceLock::new();
-    unsafe { KERNEL.get_or_init(|| compile(json::brackets)).function() }
-}
-
-/// The kernel for strings in JSON with escaped characters, either few or many of them. The first caller generates it.
-pub fn unescape(has_many: bool) -> UnescapeFn {
-    static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
-    unsafe { KERNELS[has_many as usize].get_or_init(|| compile(|| json::unescape(has_many))).function() }
-}
 
 /// The kernels that split rows into their bytes, and that put them together again.
 pub fn planes(kernel: PlaneKernel) -> PlanesFn {

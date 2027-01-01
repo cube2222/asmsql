@@ -33,7 +33,8 @@ use batch::{Batch, Finders};
 use options::Given;
 pub use compressed::Pieces;
 use compressed::{More, PieceStart, Streams, StreamsDone};
-use compiler::{Bytes, Converter, LINES_SLACK, NullsFn, ReadAs};
+use compiler::{Bytes, ReadAs};
+use ::kernels::generate::lines::{Converter, LINES_SLACK, NullsFn};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
 use reading::Check;
@@ -126,7 +127,7 @@ pub struct Found {
     pub ends: Vec<u32>,
     /// For each field that the query needs, where its value starts in each line. They have room for a whole batch.
     pub places: Vec<Vec<u32>>,
-    /// The same for [`Fields::string_ends`](compiler::Fields::string_ends), if the format finds out about them.
+    /// The same for [`Fields::string_ends`](::kernels::generate::lines::Fields::string_ends), if the format finds out about them.
     pub string_ends: Vec<Vec<u32>>,
 }
 
@@ -325,7 +326,7 @@ pub trait Format: Send + Sync {
     /// Finds some fields in every line. Each one is given by its number in [`Found::places`], and by that of its column.
     fn finder(&self, fields: &[(usize, usize)]) -> Box<dyn Finder>;
 
-    /// The kernel for a column, and what can come after its values, see [`Fields::ends`](compiler::Fields::ends). Without a
+    /// The kernel for a column, and what can come after its values, see [`Fields::ends`](::kernels::generate::lines::Fields::ends). Without a
     /// kernel, [`Format::value`] gets all of them.
     fn converter(&self, column: usize) -> (Option<Converter>, &[u8; 256]);
 

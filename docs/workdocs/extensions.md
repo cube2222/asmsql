@@ -38,13 +38,18 @@ Planned on 2027-01-01. Today, they're folders in `runtime`, with 9,000 and 5,800
 | 2. **`kernels`: decoders** (done) | Packed numbers, texts, levels, ranges of lists, picking values, and Bloom filters | `compiler/src/{decode,decode_text,levels}.rs`, `runtime/src/{pick,bloom}.rs`, and a part of `runtime/src/kernels.rs`. Together with what they share with `compiler`: how texts, lists, intervals and large decimals are stored |
 | 3. **Parquet without the engine** (done) | Picked values go to `kernels`, and a few constants to `extension`. Which texts of a list a query asks for is found out by a small loop in `item_texts.rs`, in place of `Outputs` and `SameTexts` | Within `runtime` |
 | 4. **The crate `parquet`** | `runtime/src/parquet`. The engine starts without it, and `main` adds it with `with_format` | `runtime` |
-| 5. **`kernels`: numbers and dates in texts,** which `CAST` needs as well | Reading values, and looking for the marks of CSV and JSON | `compiler/src/lines`, and a few helpers from `text` |
+| 5. **`kernels`: numbers and dates in texts,** which `CAST` needs as well (done) | All kernels for CSV and JSON, reading dates in plain Rust, and the tables of time zones | `compiler/src/lines`, and a part of `front_end/dates.rs`, `zones.rs`, `generate/offsets.rs` and `runtime/src/kernels.rs` |
 | 6. **The crate `lines`** | `runtime/src/lines`, in the same way as Parquet | `runtime` |
 
 - **What stays in `runtime`:** writing files with `COPY`, folders and `filename`, many files, S3 and pipes, dictionaries of texts with their functions, and everything that plans. It only knows formats by their names.
 - **In tests,** `Engine::new` is there over 250 times. They get a function that adds all formats, which is a single replacement.
 - **Speed:** a small function in another crate isn't inlined unless it says so. So after each step, `quick_check.py` runs, and after steps 4 and 6, all four benchmarks. If something gets more than 1% slower, it gets an `#[inline]`, or stays where it was.
 - **It's done** once the engine compiles, and answers queries over CSV files, with the line for Parquet left out of `main`. That becomes a test.
+- **What `lines` still needs from the engine** in step 6, besides a few imports:
+  - **Three questions about SQL,** as a small trait in `extension` that comes with `NewTable`: the type with a name, such as `DECIMAL(10, 2)`, whether a text fits a format of dates, and whether a type can be cast to another one. Other formats can ask as well.
+  - **Buffers that are used again,** for what comes out of compressed files. Only reading needs them, and not opening a table. So they can come with `ReadWith`.
+  - **A handle of `tokio`,** to read ahead while a thread decompresses. A table is opened within the engine's runtime, so a format can take the handle there, and the engine doesn't have to pass it on.
+  - **`InMemory`,** a file that was read as a whole, which goes to `extension`.
 
 ### A file format only knows its files
 

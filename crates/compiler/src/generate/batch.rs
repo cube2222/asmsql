@@ -6,7 +6,7 @@
 use super::{
     Failures, GroupState, Parameters, ROWS_PER_STEP, address, calendar, column_pointers,
     lanes::{Active, Calculator, Known, Lanes},
-    pack,
+    offsets, pack,
 };
 use crate::{Bounds, Check, ColumnType, Loop, Pipeline, Step, Value, hash, GroupHashing};
 use backend::{BitRange, Builder, Cond, D, D2, Label, P, Q, S4, Val, Var, X};
@@ -510,7 +510,7 @@ impl Generator<'_> {
                     (out, groups)
                 }
                 Step::ZoneOffset { out, value, of } => {
-                    let groups = values[value].map(|group| Group { lanes: Lanes::Wide(of.lanes(&mut self.calculator(), group.lanes)), ..group });
+                    let groups = values[value].map(|group| Group { lanes: Lanes::Wide(offsets::lanes(&mut self.calculator(), of, group.lanes)), ..group });
                     (out, groups)
                 }
                 Step::And { out, left, right } => (out, from_fn(|g| self.and_or(values[left][g], values[right][g], false))),

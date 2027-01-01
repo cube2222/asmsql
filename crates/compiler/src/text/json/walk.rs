@@ -7,7 +7,7 @@ use super::{
     Form,
     find::{Level, Node, Texts},
 };
-use crate::lines::json::tokens::BLOCK;
+use kernels::generate::lines::json::tokens::BLOCK;
 use backend::{Cond, Label, X};
 use std::array::from_fn;
 

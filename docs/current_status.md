@@ -101,12 +101,13 @@ crates/compiler/       SQL → functions for the backend
   src/pipeline.rs        pipelines as lists of loops, as plain data
   src/generate/          pipelines → functions
   src/text/              functions of text, JSON, lists and regular expressions
-  src/lines/             kernels for JSON and CSV files
   src/sort/              kernels for sorting
   src/*.rs               kernels for joins and windows
   tests/                 random pipelines and kernels, compared with simple versions
 
-crates/kernels/        generated code that several crates need, and what's around it: Snappy, zstd and gzip, and the encodings of Parquet. Knows nothing about queries
+crates/kernels/        generated code that several crates need, and what's around it. Knows nothing about queries
+  src/generate/          kernels for Parquet, CSV and JSON, Snappy, zstd and gzip, and how texts and lists are stored
+  src/cached.rs          each of them once, for all queries and threads
 crates/extension/      what the engine and extensions have in common: types, conditions, files, memory, kernels
 crates/postgres/       tables of PostgreSQL: the protocol, rows, conditions and groups
 crates/vortex/         Vortex files, as a format that only `crates/cli/src/main.rs` names

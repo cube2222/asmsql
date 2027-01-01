@@ -36,7 +36,7 @@ mod substring;
 mod translate;
 mod trim;
 
-use crate::{Bounds, Bytes, ColumnType, IntervalKind, SHORT_TEXT, TEXT_SLACK, TextRange, Type, hash, large, lines::Converter, memory_of};
+use crate::{Bounds, Bytes, ColumnType, IntervalKind, SHORT_TEXT, TEXT_SLACK, TextRange, Type, hash, large};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
@@ -64,6 +64,7 @@ pub use digest::DigestKind;
 pub use encode::Encoding;
 pub use kernels::generate::uuid;
 pub use kernels::generate::texts::{NEW_TEXT_SLACK, NewString, TextVars, address, constants, length, numbers_at, text_at};
+use kernels::generate::{lines::Converter, zones::memory_of};
 use std::{array::from_fn, fmt, mem::offset_of, ops::Range, sync::Arc};
 
 /// A string in a query. Generated code has the address of its bytes, which never move, and can also read what's after them.

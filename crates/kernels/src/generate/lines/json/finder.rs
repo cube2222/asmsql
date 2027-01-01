@@ -34,7 +34,7 @@ use std::{array::from_fn, mem::offset_of, ptr::null};
 #[derive(Debug)]
 pub struct JsonLines {
     /// The first line, and the end of the last one, which is always a line break. It must be possible to read
-    /// [`LINES_SLACK`](crate::LINES_SLACK) bytes after that.
+    /// [`LINES_SLACK`](crate::generate::lines::LINES_SLACK) bytes after that.
     pub start: *const u8,
     pub end: *const u8,
     /// The next line. Not used if there's a list of rows.
@@ -50,7 +50,7 @@ pub struct JsonLines {
     /// none.
     pub places: *const *mut u32,
     pub nowhere: usize,
-    /// The same for the ends of long strings, which have to be 0 before. See [`Fields::string_ends`](crate::Fields::string_ends).
+    /// The same for the ends of long strings, which have to be 0 before. See [`Fields::string_ends`](crate::generate::lines::Fields::string_ends).
     pub string_ends: *const *mut u32,
     pub search: *const Search,
 }

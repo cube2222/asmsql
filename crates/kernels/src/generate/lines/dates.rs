@@ -1,8 +1,9 @@
 //! Dates such as `1994-01-31`, and timestamps such as `1994-01-31 10:20:30.5`, in microseconds or nanoseconds.
 
 use super::{InLines, OfValues, Source, nibbles};
-use crate::{Type, Zone, calendar::{DAY, MINUTE}, offsets_of};
+use crate::generate::zones::offsets_of;
 use backend::{B16, BitRange, Builder, Cond, D2, Function, H8, Mask, P, S4, Val, X};
+use extension::{Type, Zone, calendar::{DAY, MINUTE}};
 use std::{array::from_fn, ops::Range};
 
 /// For each month from 0 to 127, and that again for years with 366 days: how many days there are in it, and from bit 8 on, in
@@ -231,13 +232,13 @@ pub fn time(source: &mut impl Source, at: Val<P>, ty: Type) {
 }
 
 /// The moment of a local time, in microseconds.
-pub(crate) fn utc(f: &mut Builder, local: Val<X>, zone: Zone) -> Val<X> {
+pub fn utc(f: &mut Builder, local: Val<X>, zone: Zone) -> Val<X> {
     let offset = offset(f, local, zone, true);
     f.sub_x(local, offset)
 }
 
 /// How far local time is ahead of UTC, at a moment in UTC or at a local time. All in microseconds.
-pub(crate) fn offset(f: &mut Builder, time: Val<X>, zone: Zone, is_local: bool) -> Val<X> {
+pub fn offset(f: &mut Builder, time: Val<X>, zone: Zone, is_local: bool) -> Val<X> {
     match zone.only_offset() {
         Some(offset) => f.constant::<X>(offset as u64),
         None => offsets_of(zone, is_local).found(f, time),
@@ -273,7 +274,7 @@ fn neighbors(f: &mut Builder, digits: Val<B16>) -> Val<H8> {
 }
 
 /// The same for the digits in these lanes.
-pub(crate) fn pairs<const N: usize>(f: &mut Builder, digits: Val<B16>, lanes: [u8; N]) -> Val<H8> {
+pub fn pairs<const N: usize>(f: &mut Builder, digits: Val<B16>, lanes: [u8; N]) -> Val<H8> {
     let lanes = f.constant::<B16>(places(lanes));
     let digits = f.tbl_16b(digits, lanes);
     neighbors(f, digits)
@@ -288,7 +289,7 @@ fn days(f: &mut Builder, digits: Val<B16>) -> (Val<X>, Val<X>) {
 }
 
 /// The same for a date that's given by its century, the year in it, the month and the day.
-pub(crate) fn days_of(f: &mut Builder, [century, year, month, day]: [Val<X>; 4]) -> (Val<X>, Val<X>) {
+pub fn days_of(f: &mut Builder, [century, year, month, day]: [Val<X>; 4]) -> (Val<X>, Val<X>) {
     // Only every fourth century has a year with 366 days at its start.
     let zero = f.constant::<X>(0);
     let decides = f.select_x(year, Cond::Eq, zero, century, year);

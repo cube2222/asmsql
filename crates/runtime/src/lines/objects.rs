@@ -18,9 +18,8 @@
 //! Whatever is wrong between two objects stays there, or gets a special byte. So it's in a line that isn't an object, and whoever reads that one notices it, at the right time.
 
 use super::split::{After, Before, STATES, State};
-use crate::kernels;
 use extension::{BufferPool, Fetched, FileBytes};
-use compiler::{LINES_SLACK, json::{BlockMarks, Brackets}};
+use ::kernels::{cached, generate::lines::{LINES_SLACK, json::{BlockMarks, Brackets}}};
 use std::sync::Arc;
 
 /// Takes the place of an object's first bracket if there's no comma before it.
@@ -191,7 +190,7 @@ impl Objects {
             _ => unreachable!("there's a copy"),
         };
         assert!(!matches!(&piece.ranges[0], FileBytes::Buffer(buffer, _) if buffer.len() < len + LINES_SLACK));
-        let kernel = kernels::brackets();
+        let kernel = cached::brackets();
         let mut state = Brackets { outside: [0; 2], all: [0; 2], bytes: from, text: to, marks: self.marks.as_mut_ptr(), in_string: 0, is_escaped: 0, breaks_in: 0, breaks_outside: 0 };
         if whole > 0 {
             unsafe { kernel(&mut state, whole) };

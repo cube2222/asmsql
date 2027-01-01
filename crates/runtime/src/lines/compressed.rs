@@ -18,7 +18,7 @@ use crate::{
     decompress::{Decompressor, Frames, Kind},
 };
 use extension::{Budget, BufferPool, Counted, Fetch, Fetched, FileBytes, ReadMemory, Reservation, Taken};
-use compiler::LINES_SLACK;
+use ::kernels::generate::lines::LINES_SLACK;
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 use std::{
     collections::VecDeque,

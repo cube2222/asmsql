@@ -19,7 +19,7 @@
 use super::{Format, compressed::More, marks::Marks, objects::{self, Nesting, Seen}};
 use crate::Result;
 use extension::{BufferPool, Fetched, Memory, ReadMemory, Taken};
-use compiler::LINES_SLACK;
+use ::kernels::generate::lines::LINES_SLACK;
 use std::{
     collections::BTreeMap,
     ops::{Deref, Range},

@@ -1,7 +1,8 @@
 //! Compares the kernels that convert the fields of JSON and CSV files with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{Bytes, ConvertFn, Converter, Fields, LINES_SLACK, Type, Zone, ends, parse_value, memory_of};
+use extension::{Bytes, Type, Zone};
+use kernels::generate::{lines::{ConvertFn, Converter, Fields, LINES_SLACK, ends, parse as parse_value}, zones::memory_of};
 use std::{ops::Range, ptr::null};
 
 struct Random(u64);

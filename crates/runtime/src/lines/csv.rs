@@ -17,17 +17,14 @@ use super::{
     search::find,
     split::{STATES, State},
 };
-use crate::{
-    Result, Type,
-    kernels::{compile, lines, nulls},
-};
+use crate::{Result, Type, kernels::compile};
 use backend::Kernel;
-use compiler::{
-    Converter, Guess, NullsFn, Zone,
-    csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker},
-    ends, parse_value, type_named,
-};
+use compiler::{Zone, type_named};
 use extension::ADVICE;
+use ::kernels::{
+    cached::{lines, nulls},
+    generate::lines::{Converter, Guess, NullsFn, csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker}, ends, parse as parse_value},
+};
 use std::{borrow::Cow, ops::Range, sync::{Arc, OnceLock}};
 
 /// If there's only one column, an empty line is a row with a null.

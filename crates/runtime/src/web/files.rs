@@ -18,7 +18,7 @@ use crate::{
     storage::{self, BoxFuture, End, InMemory, Storage},
 };
 use bytes::Bytes;
-use compiler::LINES_SLACK;
+use ::kernels::generate::lines::LINES_SLACK;
 use futures_util::future::try_join_all;
 use http::{Request, StatusCode, Uri, header};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};

@@ -1,26 +1,7 @@
 //! Functions of times that depend on a time zone, see [`Zone`].
 
-use crate::{Bounds, Exact, OffsetTable, Zone, calendar::SECOND};
+use crate::{Bounds, Exact, Zone, calendar::SECOND};
 use extension::CYCLE;
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{LazyLock, Mutex},
-};
-
-/// The offsets of a zone at any moment in UTC, or at any local time, for kernels. Only for zones whose offset changes. They stay until the process ends.
-pub fn offsets_of(zone: Zone, is_local: bool) -> &'static OffsetTable {
-    static KNOWN: LazyLock<Mutex<HashMap<(Zone, bool), &'static OffsetTable>>> = LazyLock::new(Mutex::default);
-    KNOWN.lock().unwrap().entry((zone, is_local)).or_insert_with(|| {
-        let (first, changes, repeats_from) = zone.changes(is_local);
-        Box::leak(Box::new(OffsetTable::new(first, &changes, repeats_from.map(|from| (from, CYCLE)))))
-    })
-}
-
-/// The memory that these kernels read.
-pub fn memory_of(zone: Zone) -> Vec<Range<usize>> {
-    if zone.only_offset().is_some() { vec![] } else { [false, true].iter().flat_map(|is_local| offsets_of(zone, *is_local).memory()).collect() }
-}
 
 /// Something about a time that depends on a zone. Times can be in microseconds or nanoseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

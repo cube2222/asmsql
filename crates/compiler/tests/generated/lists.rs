@@ -421,7 +421,7 @@ fn series_as_rows() {
                     let place = state.as_ptr_range();
                     let bytes = |numbers: &Vec<i64>| { let place = numbers.as_ptr_range(); place.start as usize..place.end as usize };
                     let ranges = [bytes(&numbers[0]), bytes(&numbers[1]), bytes(&numbers[2]), bytes(&values), range(&present), bytes_of(&parents), place.start as usize..place.end as usize];
-                    let ranges = [ranges.to_vec(), step.zone.map_or(vec![], compiler::memory_of)].concat();
+                    let ranges = [ranges.to_vec(), step.zone.map_or(vec![], kernels::generate::zones::memory_of)].concat();
                     let mut found = vec![];
                     loop {
                         let count = unsafe { if interpreted { code.interpret(&[state.as_mut_ptr() as u64], &ranges) as usize } else { kernel.function::<SeriesFn>()(state.as_mut_ptr()) } };

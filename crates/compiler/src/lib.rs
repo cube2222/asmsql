@@ -16,7 +16,6 @@ mod generate;
 mod hash;
 mod interpret;
 pub mod large;
-mod lines;
 mod math;
 mod optimizer;
 pub mod pieces;
@@ -47,7 +46,6 @@ pub use generate::{
 };
 pub use interpret::{NumberedRows, Results, Rows};
 pub use optimizer::joins::{AtOnce, ByRow, ByRows, Choosing, Estimates, Finished, JoinKey, JoinRule, JoinStep, JoinTable, Joins, KeyValues, Left, Link, LinkKind, Progress, Running, Stage, find as find_finished};
-pub use lines::{ConvertFn, Converter, Fields, Guess, LINES_SLACK, NullsFn, csv, ends, has_zone, json, parse as parse_value};
 pub use pipeline::{
     Best, BestFirst, BestText, ByCode, Check, Code, ColumnSource, EachValue, ExtremeOfColumn, Field, FieldType, FirstGroups, FirstKey, FirstOfGroups, FirstText, GroupTable, Grouped, Grouping, Input, JoinedColumn, JoinedValue, Keeps,
     KeyRows, KeyText, KeyWithCodes, Kind, MOST_CODES, Layout, Lookup, Loop, LeftOfGroup, ListItem, Distances, Made, MadeOf, Merge, Next, Order, Output, OutputColumn, OverTable, Packed, PairFilter, Pipeline, PipelineColumn,
@@ -57,7 +55,7 @@ pub use plan::{
     Aggregate, Arithmetic, BestMatch, BestRow, Each, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, JoinInput, JoinKind, JoinTree, KeySet, OfCounts, OfPairs, Plan, PLACES_IN_MORSEL, Precision, Rank, Reduce, SortKey, Spread, TextOfRows, WindowFunction, WindowPlace, WindowValue, conversion_can_fail, converted,
 };
 pub use print::{NumberForm, parts_of_interval, printed, unsigned, write_interval, write_value};
-pub use zones::{Stretches, ZoneFunction, ZoneKind, memory_of, offsets_of, printed_offset};
+pub use zones::{Stretches, ZoneFunction, ZoneKind, printed_offset};
 pub use optimizer::{ComparingPairs, FrontEnd, GroupingTables, MadeTable, KeyCount, LargePlan, Linking, CanHelp, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};

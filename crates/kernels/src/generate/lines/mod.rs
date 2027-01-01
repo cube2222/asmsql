@@ -8,20 +8,19 @@
 //! `json.rs` and `csv.rs` have what only one of the two formats needs.
 
 pub mod csv;
-pub(crate) mod dates;
+pub mod dates;
 pub mod json;
+pub mod moments;
 mod nulls;
-pub(crate) mod numbers;
-pub(crate) mod parse;
+pub mod numbers;
+pub mod parse;
 
 pub use nulls::NullsFn;
 pub use parse::{Guess, has_zone, parse};
-pub(crate) use parse::{moment, whole_number};
+pub use parse::{moment, whole_number};
 
-use crate::{
-    Bytes, TEXT_SLACK, Type, Zone,
-    text::{constants, text_at},
-};
+use crate::generate::texts::{constants, text_at};
+use extension::{Bytes, TEXT_SLACK, Type, Zone};
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 
@@ -156,14 +155,14 @@ impl Converter {
         }
     }
 
-    /// The memory that the kernels read apart from what they get as arguments, and from the [tables of zones](crate::memory_of).
+    /// The memory that the kernels read apart from what they get as arguments, and from the [tables of zones](super::zones::memory_of).
     pub fn memory() -> Vec<Range<usize>> {
         [&numbers::memory()[..], &[dates::memory(), constants()]].concat()
     }
 }
 
 /// What a kernel for numbers and dates gets its values from. It goes from one value to the next one.
-pub(crate) trait Source {
+pub trait Source {
     fn f(&mut self) -> &mut Builder;
 
     /// Four bits for each of 16 characters that isn't a digit. They come from `offset` bytes after `at`, and [`digits`] made this of them.
@@ -178,7 +177,7 @@ pub(crate) trait Source {
 }
 
 /// A kernel that does nothing else.
-pub(crate) trait OfValues: Source + Sized {
+pub trait OfValues: Source + Sized {
     /// Starts with the next value, and returns where it is. This also starts a new block.
     fn new() -> (Self, Val<P>);
 
@@ -186,14 +185,14 @@ pub(crate) trait OfValues: Source + Sized {
 }
 
 /// Four bits for each character that isn't a digit, given 16 of them without the `0` of ASCII.
-pub(crate) fn no_digits(f: &mut Builder, digits: Val<B16>) -> Val<X> {
+pub fn no_digits(f: &mut Builder, digits: Val<B16>) -> Val<X> {
     let nines = f.constant::<B16>([9; 16]);
     let others = f.cmhi_16b(digits, nines);
     nibbles(f, others)
 }
 
 /// The same if the text ends at `end`, and `digits` are from `offset` bytes after `at`. Whatever comes after the end isn't part of it.
-pub(crate) fn others_before(f: &mut Builder, digits: Val<B16>, end: Var<P>, at: Val<P>, offset: usize) -> Val<X> {
+pub fn others_before(f: &mut Builder, digits: Val<B16>, end: Var<P>, at: Val<P>, offset: usize) -> Val<X> {
     let others = no_digits(f, digits);
     let left = f.distance(end, at);
     let left = if offset > 0 { f.sub_x_imm(left, offset) } else { left };
@@ -354,7 +353,7 @@ fn booleans() -> Function {
 }
 
 /// Four bits for each byte of a comparison.
-pub(crate) fn nibbles(f: &mut Builder, mask: Val<B16>) -> Val<X> {
+pub fn nibbles(f: &mut Builder, mask: Val<B16>) -> Val<X> {
     let bits = f.shrn_8b(mask.cast(), 4);
     f.fmov_x_d(bits)
 }

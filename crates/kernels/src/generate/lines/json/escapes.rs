@@ -20,7 +20,8 @@ use super::{
     branch_unless_end,
     tokens::{BLOCK, Block, bits, escapes, is, load},
 };
-use crate::{Bytes, text::text_at};
+use crate::generate::texts::text_at;
+use extension::Bytes;
 use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range};
 
@@ -28,14 +29,14 @@ use std::{array::from_fn, mem::offset_of, ops::Range};
 #[repr(C)]
 #[derive(Debug)]
 pub struct EscapedTexts {
-    /// Where the lines start, and where each string is after that, by row. See [`Fields`](crate::Fields).
+    /// Where the lines start, and where each string is after that, by row. See [`Fields`](crate::generate::lines::Fields).
     pub start: *const u8,
     pub places: *const u32,
-    /// What can come after a string, see [`Fields::ends`](crate::Fields::ends).
+    /// What can come after a string, see [`Fields::ends`](crate::generate::lines::Fields::ends).
     pub ends: *const [u8; 256],
     /// The numbers of the rows to look at. Afterwards, those that are left: they aren't strings, or broken.
     pub rows: *mut u32,
-    /// Free memory for characters, and what's still free afterwards. It has to be [`LINES_SLACK`](crate::LINES_SLACK) bytes
+    /// Free memory for characters, and what's still free afterwards. It has to be [`LINES_SLACK`](crate::generate::lines::LINES_SLACK) bytes
     /// larger than all of the strings.
     pub to: *mut u8,
     /// Where to write the strings, by row.

@@ -166,7 +166,8 @@ SELECT f.number, a.attnum, a.attname,
         WHERE o.oid = a.attcollation AND d.datname = current_database()
     ),
     t.oid, base.modifier, t.typtype, format_type(t.oid, base.modifier),
-    v.oid, v.typtype, format_type(v.oid, base.modifier),
+    -- With several dimensions, it's read as text, so then it has no values of its own.
+    CASE WHEN a.attndims < 2 THEN v.oid END, v.typtype, format_type(v.oid, base.modifier),
     CASE WHEN t.oid = 1700 AND base.modifier < 0 THEN s.histogram_bounds::text END,
     s.null_frac, s.n_distinct, s.most_common_freqs[1], s.avg_width, s.correlation,
     bounds.of[1], bounds.of[array_upper(bounds.of, 1)],

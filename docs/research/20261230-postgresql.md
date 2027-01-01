@@ -392,11 +392,35 @@ We compared all pairs of values at the limits of each type with `=`, `<`, `<=` a
 - **Connecting** took 4 ms, and four at once 9. Starting a transaction and exporting its snapshot took 0.4 ms. Over a network with TLS, connecting needs about 6 round trips: one for TCP, two for TLS, and three for the password.
 - **A snapshot** can be used by others for as long as the transaction that exported it is open. ([Functions](https://www.postgresql.org/docs/18/functions-admin.html)) That also works on a replica, [since version 10](https://www.postgresql.org/message-id/174791480466.798.17122832105389395178%40wrigleys.postgresql.org). (From a search)
 - **PgBouncer** with a pool for transactions keeps the same connection within a transaction. `SET` outside of one, and parameters that it doesn't know when a connection starts, don't work. ([Features](https://www.pgbouncer.org/features.html))
-- **On a replica,** a query that's in the way of new data is stopped after a while. ([Hot standby](https://www.postgresql.org/docs/18/hot-standby.html))
+- **On a replica,** a query that's in the way of new data is stopped after a while. [We tried it](#standbys).
 - **`COPY` can't be stopped** without closing the connection or asking a second one to cancel it. ([Protocol](https://www.postgresql.org/docs/18/protocol-flow.html))
 - **A query that only asks for some rows at a time** never uses several processes. ([Parallel queries](https://www.postgresql.org/docs/18/when-can-parallel-query-be-used.html))
 - **A server doesn't notice that a client is gone** until it sends something, unless [`client_connection_check_interval`](https://www.postgresql.org/docs/18/runtime-config-connection.html) is set. It's off by default.
 
+<a id="a-database-from-practice"></a>
+## A database as people have it
+
+We made one with everything that databases collect over the years, and read all of it, as the owner and as a user with few rights. That was on 2027-01-01.
+
+**These work:**
+
+- 3,000 tables, one with 1,500 columns, and one that was never analyzed. Attaching takes as long as with a few tables, because we only ask about those in the query.
+- 60 partitions and a default one, inherited tables, foreign tables, views (one over 12 joins, one with groups), and materialized views.
+- Names with capitals and spaces, such as `pg."Sales Dept"."Big Orders"`, and columns called `select`.
+- `jsonb`, `json`, `uuid`, arrays, and domains over other types. As text: enums, `inet`, ranges, `money`, bits, `hstore`, `citext`, `xml`, composite types and `timetz`.
+- Columns that are generated, or were dropped.
+- `pg_catalog` and `information_schema`.
+- Rights for some columns only, and policies for rows. For a table that we may not read, the error says so.
+- A standby, also with several connections in the same snapshot.
+
+**These don't:**
+
+- **An array with several dimensions,** unless its column is declared like that, as `integer[][]`. Then it's text, such as `{{1,2},{3,4}}`. PostgreSQL [doesn't check what was declared](https://www.postgresql.org/docs/18/arrays.html), so any array can have more, and our lists only have one type. The error says how to read it as text. DuckDB makes nested lists of what's declared, and has an error for the others, too.
+- **A table without any column.** `SELECT *` is an error, and only `count(*)` works.
+
+<a id="standbys"></a>
+**A standby can cancel our queries.** If the main server has cleaned up rows that a query may still need, the standby [waits for at most 30 seconds](https://www.postgresql.org/docs/18/hot-standby.html#HOT-STANDBY-CONFLICT) by default before it takes over that change, and then cancels the query. We tried it with a limit of 0 seconds, and a `DELETE` and `VACUUM` on the main server. That closes our connection, with `terminating connection due to conflict with recovery`. Our error says what helps: trying again, `hot_standby_feedback = on`, or a longer `max_standby_streaming_delay`. The next statement works again. With `hot_standby_feedback`, the same query wasn't cancelled.
+
 ## Not measured
 
-- A network, TLS, a password, PgBouncer, a replica, and a table that's larger than memory.
+- PgBouncer, a table that's larger than memory, and a real network. A slower one was only [simulated](#groups-over-a-network).

@@ -78,7 +78,7 @@ How many round trips it takes until the first row is there, without the one for 
 - **If a connection broke in the meantime,** there's a new one, and nobody notices. Everything that we send only reads, so it can be sent again. If a server doesn't answer at all, it takes a second to find out.
 - **After ten seconds without any use,** they are closed, because a server only has so many.
 - **Each `ATTACH` has its own,** also if two of them are the same database.
-- **At the end of a call,** we leave without waiting for the last answer.
+- **At the end of a call,** we only wait for the last answers of a server nearby, which takes less than a millisecond. Without that, it writes `FATAL: connection to client lost` into its log. If it's further away, we just leave.
 
 **What could still be saved:** a statement asks for the catalog again, although the one before may have had the same tables. The answer would have to be the same for the new snapshot, and mostly isn't, because tables grow. Knowing from an earlier call how a server lets us in would save up to three round trips for the first connection, but nothing is stored between calls.
 
@@ -176,7 +176,7 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 - **Several statements** in one call each have a snapshot of their own, as in PostgreSQL. A temporary table is the way to keep one.
 - **The transaction ends as soon as the last row was read,** and not when we're done. As long as it's open, PostgreSQL can't clean up old rows.
 - **With PgBouncer,** a transaction keeps its connection, so this works. We only use `SET LOCAL`, within the transaction. If a second connection ends up on another server and doesn't know the snapshot, everything goes over the first one.
-- **On a replica,** a long query can be stopped by new data. That's an error which says so, because we may have used some of the rows already.
+- **On a standby,** a long query can be [stopped by new data](../research/20261230-postgresql.md#standbys). That's an error which says what to do, because we may have used some of the rows already.
 
 ## Being a good guest
 
@@ -384,7 +384,10 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Done: 1,000 at a time over an index, or as a condition for each range.
    - Done: [more than 10,000 of them](../research/20261230-postgresql.md#many-keys), depending on how large the table is.
    - Left: correcting itself while it runs.
-6. **Replicas and PgBouncer.** Cancelling is done, and so is [`postgres_query`](#whole-queries).
+6. **Other servers, and whole queries.**
+   - Done: [`postgres_query`](#whole-queries), cancelling, and [standbys](../research/20261230-postgresql.md#standbys), which can cancel our queries.
+   - Done: reading [a database as people have it](../research/20261230-postgresql.md#a-database-from-practice).
+   - Left: PgBouncer, which nobody has tried.
 7. **Measuring over a real network,** with TLS, and with a table that's larger than memory. Then the limits above are checked again.
 
 ## Choices

@@ -57,6 +57,29 @@ fn errors() {
     assert_eq!(data.connections(), 0);
 }
 
+/// Our lists only have one dimension. A column of PostgreSQL can be declared with several, but any array can have them.
+#[test]
+fn arrays_with_several_dimensions() {
+    let Some(data) = &*DATA else { return };
+    let (_turn, engine) = (data.turn(), data.engine(4));
+    data.ask("CREATE TABLE squares (id integer, declared integer[][], other integer[])");
+    data.ask("INSERT INTO squares VALUES (1, '{{1,2},{3,4}}', '{1,2}'), (2, '{{5,6}}', '{{7,8}}'), (3, NULL, NULL)");
+    for (sql, expected) in [
+        ("SELECT id, declared FROM pg.squares ORDER BY id", Ok(vec![["1", "{{1,2},{3,4}}"], ["2", "{{5,6}}"], ["3", "NULL"]])),
+        ("SELECT id, declared FROM pg.squares WHERE declared = '{{5,6}}'", Ok(vec![["2", "{{5,6}}"]])),
+        ("SELECT id, other FROM pg.squares WHERE id = 1", Ok(vec![["1", "[1, 2]"]])),
+        ("SELECT id, o FROM postgres_query('pg', 'SELECT id, other::text AS o FROM squares') WHERE id < 3 ORDER BY id", Ok(vec![["1", "{1,2}"], ["2", "{{7,8}}"]])),
+        ("SELECT id, other FROM pg.squares", Err("the column `other` in PostgreSQL has an array with several dimensions")),
+    ] {
+        let found = rows(&engine, &data.on_server(sql));
+        match expected {
+            Ok(expected) => assert_eq!(found, Ok(expected.iter().map(|row| row.iter().map(|value| (*value != "NULL").then(|| value.to_string())).collect()).collect()), "{sql}"),
+            Err(why) => assert!(found.as_ref().is_err_and(|error| error.contains(why)), "{sql}: {found:?}"),
+        }
+    }
+    data.ask("DROP TABLE squares");
+}
+
 /// Queries that only the server understands, and what we do with their rows.
 #[test]
 fn whole_queries() {

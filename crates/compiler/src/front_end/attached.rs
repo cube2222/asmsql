@@ -72,9 +72,10 @@ pub(super) fn is_missing_semicolon(tokens: &[TokenWithSpan], error: Error) -> Er
 
 /// Makes a single name of each table of something that was attached, and of each query for it. Without another one, such a table is called by the last part of it, and `shop.public.orders.id` and `public.orders.id` are
 /// the same as `orders.id`. The result of a query is called like its function.
-pub(super) fn join_names(query: &mut ast::Query, attached: &HashSet<String>) -> Result<()> {
+pub(super) fn join_names(query: &mut ast::Query, attached: &HashSet<String>, functions: &[&str]) -> Result<()> {
     struct Join<'a> {
         attached: &'a HashSet<String>,
+        functions: &'a [&'a str],
         /// The parts of all names that a query can also use for columns.
         names: Vec<Vec<Ident>>,
         error: Option<Error>,
@@ -83,7 +84,7 @@ pub(super) fn join_names(query: &mut ast::Query, attached: &HashSet<String>) -> 
         type Break = ();
 
         fn pre_visit_table_factor(&mut self, table: &mut TableFactor) -> ControlFlow<()> {
-            match query_of(table, self.attached) {
+            match query_of(table, self.attached, self.functions) {
                 Ok(Some(query)) => *table = query,
                 Ok(None) => {}
                 Err(error) => {
@@ -108,7 +109,7 @@ pub(super) fn join_names(query: &mut ast::Query, attached: &HashSet<String>) -> 
             ControlFlow::Continue(())
         }
     }
-    let mut join = Join { attached, names: vec![], error: None };
+    let mut join = Join { attached, functions, names: vec![], error: None };
     _ = walk_mut(query, &mut join);
     if let Some(error) = join.error {
         return Err(error);
@@ -119,8 +120,8 @@ pub(super) fn join_names(query: &mut ast::Query, attached: &HashSet<String>) -> 
     Ok(())
 }
 
-/// The table for `postgres_query('shop', 'SELECT 1')`. Only whoever runs the statement knows what `shop` is, and whether that's the right function for it.
-fn query_of(table: &TableFactor, attached: &HashSet<String>) -> Result<Option<TableFactor>> {
+/// The table for `postgres_query('shop', 'SELECT 1')`, if that's one of these functions. Only whoever runs the statement knows what `shop` is, and whether that's the right one for it.
+fn query_of(table: &TableFactor, attached: &HashSet<String>, functions: &[&str]) -> Result<Option<TableFactor>> {
     let (name, args, alias) = match table {
         TableFactor::Table { name, args: Some(ast::TableFunctionArgs { args, settings: None }), alias, .. } => (name, args, alias),
         TableFactor::Function { name, args, alias, .. } => (name, args, alias),
@@ -128,7 +129,7 @@ fn query_of(table: &TableFactor, attached: &HashSet<String>) -> Result<Option<Ta
     };
     let [ObjectNamePart::Identifier(function)] = &name.0[..] else { return Ok(None) };
     let own = function.value.to_lowercase();
-    if !own.ends_with("_query") || !own.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    if !functions.contains(&&own[..]) {
         return Ok(None);
     }
     let text = |arg: &FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = arg { constant_text(value) } else { None };

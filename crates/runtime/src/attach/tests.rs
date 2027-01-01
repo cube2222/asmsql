@@ -292,7 +292,6 @@ fn queries_for_a_source() {
     assert_eq!(run("SELECT x + y FROM server_query('one', '1 twins') AS t(x, y) ORDER BY 1 DESC LIMIT 1"), Ok((2 * NUMBERS - 2).to_string()));
     assert_eq!(run("SELECT max(a) FROM server_query('one', '1 twins')"), Ok((NUMBERS - 1).to_string()));
     for (sql, expected) in [
-        ("SELECT * FROM other_query('one', '1')", "not supported: `other_query` for `one`. Its function is `server_query`"),
         ("SELECT * FROM server_query('two', '1')", "not supported: `server_query` for `two`, because nothing was attached with that name"),
         ("SELECT * FROM server_query('one')", "not supported: `server_query` without exactly two constant texts, as in `server_query('shop', 'SELECT 1')`: the name of something that was attached, and a query for it"),
         ("SELECT * FROM (SELECT 'x' AS s), server_query('one', s)", "not supported: `server_query` without exactly two constant texts, as in `server_query('shop', 'SELECT 1')`: the name of something that was attached, and a query for it"),
@@ -301,8 +300,15 @@ fn queries_for_a_source() {
     ] {
         assert_eq!(run(sql), Err(expected.into()), "{sql}");
     }
+    // Only its own function is taken, and any other one is as if nothing was attached.
+    for sql in ["SELECT * FROM other_query('one', '1')", "SELECT * FROM jsonb_path_query('[1, 2]')"] {
+        assert_eq!(run(sql).unwrap_err(), Engine::new(Options::default()).query(sql).unwrap_err().to_string(), "{sql}");
+    }
+    let of_paths = "(SELECT '[1, 2, 3]'::JSON AS items) AS t, jsonb_path_query(items, '$[*]') AS item";
+    assert_eq!(run(&format!("SELECT count(*) FROM server_query('one', '1') AS x JOIN (SELECT item::INTEGER AS item FROM {of_paths}) AS y ON x.a = y.item")), Ok("3".into()));
     let without = Server { takes_no_queries: true, ..Server::default() }.engine();
-    assert_eq!(self::run(&without, &format!("{ATTACH}SELECT * FROM server_query('one', '1')")), Err("not supported: `server_query` for `one`, because that takes no queries".into()));
+    let sql = "SELECT * FROM server_query('one', '1')";
+    assert_eq!(self::run(&without, &format!("{ATTACH}{sql}")).unwrap_err(), Engine::new(Options::default()).query(sql).unwrap_err().to_string());
 }
 
 /// Whatever is wrong with an `ATTACH`, the error only shows names of options.

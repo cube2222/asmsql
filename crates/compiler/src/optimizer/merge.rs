@@ -1,7 +1,7 @@
 //! Runs a query together with the one whose result it reads, so that nothing has to be stored in between.
 
 use super::Planner;
-use crate::{Aggregate, Bounds, Expr, ExprKind, Origin, Plan, plan::with_sorted_texts};
+use crate::{Aggregate, Bounds, Expr, ExprKind, Origin, Plan, SortKey, WindowFunction, WindowValue, build::MOST_SORT_KEYS, plan::{are_in_table_order, with_sorted_texts}};
 
 impl Planner<'_> {
     pub(super) fn merge(&mut self, number: usize) -> bool {
@@ -38,7 +38,7 @@ impl Plan {
         let mut below = (**input).clone();
         let mut above = self.operators();
         let only_picks = |operator: &Plan| matches!(operator, Plan::Limit { .. } | Plan::Project { .. });
-        let (mut limit, mut sort) = (None, None);
+        let (mut limit, mut sort, mut for_windows) = (None, None, None);
         if let Plan::Limit { offset, rows, .. } = below {
             // Which rows these are is decided before anything else.
             if !above.iter().all(|operator| only_picks(operator)) {
@@ -52,6 +52,15 @@ impl Plan {
             // As in PostgreSQL and DuckDB, `array_agg(x)` and others get the values in this order, so the rows have to be stored like that.
             if limit.is_none() && above.iter().any(|operator| matches!(operator, Plan::Aggregate { aggregates, .. } if aggregates.iter().any(Aggregate::needs_order_of_table))) {
                 return None;
+            }
+            // So do window functions without an order of their own, as in `row_number() OVER ()`. For them, it's enough to sort by these keys as well.
+            if let Some(Plan::Window { keys: own, functions, .. }) = above.iter().find(|operator| !matches!(operator, Plan::Filter { .. }))
+                && are_in_table_order(functions, own.len())
+            {
+                if own.len() + keys.len() > MOST_SORT_KEYS {
+                    return None;
+                }
+                for_windows = Some(keys.clone());
             }
             sort = (keeps_order || limit.is_some()).then(|| keys.clone());
             below = below.into_input().expect("it's not a table");
@@ -83,7 +92,25 @@ impl Plan {
             }
             plan = Plan::Limit { input: Box::new(plan), offset, rows };
         }
-        Some(plan.then(&above, &of_inner))
+        let mut plan = plan.then(&above, &of_inner);
+        if let Some(keys) = for_windows {
+            plan.sort_windows_by(keys);
+        }
+        Some(plan)
+    }
+
+    /// Gives an order to window functions that have none.
+    fn sort_windows_by(&mut self, order: Vec<SortKey>) {
+        let (keys, functions) = match self {
+            Plan::Window { keys, functions, .. } => (keys, functions),
+            Plan::Filter { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => return input.sort_windows_by(order),
+            _ => unreachable!("there are window functions, and only these things come after them"),
+        };
+        let partition = keys.len();
+        keys.extend(order.into_iter().filter(|key| keys.iter().all(|own| own.expr != key.expr)).collect::<Vec<_>>());
+        // A frame is still about the whole partition if nothing else was said, and not only about the rows up to this one.
+        let has_no_frame = |function: &&mut WindowFunction| matches!(function.value, WindowValue::RowNumber | WindowValue::Ntile(_) | WindowValue::Before { .. });
+        functions.iter_mut().filter(has_no_frame).filter(|function| function.partition == partition).for_each(|function| function.order = keys.len());
     }
 
     /// Window functions, which may have a filter, together with what comes after them. `columns` are the ones of the query that they are in.

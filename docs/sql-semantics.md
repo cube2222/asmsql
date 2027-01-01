@@ -15,6 +15,7 @@ What PostgreSQL, DuckDB, DataFusion and we do where SQL leaves room, or where en
 | Rows without `ORDER BY` | Not tested | Order of the file | Any | Order of the file |
 | An alias that's also a column, in `ORDER BY x + 1` | Column | Column | Alias | Column |
 | A subquery in `FROM` with `ORDER BY` | Keeps it | Keeps it | Ignores it | Keeps it |
+| `row_number() OVER ()` over such a subquery | Goes by it | Goes by it | Ignores it | Goes by it |
 | `ORDER BY -1` | Error | Error | Ignored | Error |
 | `ORDER BY ALL` | Error | Works | Error | Works |
 | `LIMIT 1.7`, `LIMIT '1'` | Works | Works | Error | Works |

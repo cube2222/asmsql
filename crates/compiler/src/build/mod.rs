@@ -43,7 +43,7 @@ use windows::{BestRows, MOST_BEST_ROWS, WindowPlan};
 const LARGEST_ROW: usize = 4095;
 
 /// All of them have to fit into a stack frame.
-const MOST_SORT_KEYS: usize = 1000;
+pub const MOST_SORT_KEYS: usize = 1000;
 
 impl Pipelines {
     /// Only the bits in `hashing` are used of each hash. Anything but all of them is for tests.

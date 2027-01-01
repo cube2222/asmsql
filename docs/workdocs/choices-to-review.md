@@ -6,6 +6,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
+- **`row_number() OVER ()` goes by the order of a subquery, if that has one,** as in PostgreSQL and DuckDB: `SELECT x, row_number() OVER () FROM (SELECT x FROM t ORDER BY x DESC)` is a ranking. That goes a step further than your decision that such an order stays if the query around it only filters and calculates. It's the same for all window functions without an `ORDER BY` for which the order makes a difference, such as `lag(x) OVER ()`. With a `PARTITION BY`, the order stays as well, which goes further than the other two: both lost it in our test. Before, the rows were numbered as they come in the table, without any error.
 - **Tables of something that was attached have names as in PostgreSQL:** without quotes, `shop.public.Orders` is the table `orders`. For DuckDB's own tables, it never matters how the letters are written. We haven't tried what its PostgreSQL extension does with a table called `Orders`.
 - **With something attached as `shop`, `FROM shop.csv` is its table `csv`,** and `FROM 'shop.csv'` in quotes is still a file.
 - **`ATTACH` takes `TYPE` and `READ_ONLY` as in DuckDB,** although nothing needs them. There's no `DETACH`, because everything ends with the last statement anyway, and the same name twice is an error.

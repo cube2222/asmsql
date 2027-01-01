@@ -104,7 +104,8 @@ use file_table::NewFiles;
 use find::{File, Opened};
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
-use lines::{Background, LineOpener};
+pub use formats::SQL_TYPES;
+use lines::LineOpener;
 use opening::Opening;
 use parquet::{ParquetFormat, ParquetOptions};
 use program::{Execution, Notes};
@@ -477,8 +478,7 @@ impl Engine {
         let s3 = S3::new(options.s3.clone());
         let web = Web::new(options.s3.patience, options.query_memory);
         let read_buffers = Arc::<BufferPool>::default();
-        let background = Background { io: io.handle().clone(), buffers: read_buffers.clone() };
-        Engine { formats: formats::all(&options, &background), sources: vec![], options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
+        Engine { formats: formats::all(&options), sources: vec![], options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
     /// Adds a file format, such as one from another crate. If there's one with the same name already, this one takes its place. It also comes first if a file doesn't say by its name what it is.
@@ -521,18 +521,14 @@ impl Engine {
         self.open_with(format.opener(&self.new_table()), files)
     }
 
-    fn background(&self) -> Background {
-        Background { io: self.io.handle().clone(), buffers: self.read_buffers.clone() }
-    }
-
     /// One that no query says anything about.
     fn new_table(&self) -> NewTable<'static> {
-        NewTable { path: String::new(), options: &[], by_name: self.options.by_name, zone: self.options.time_zone }
+        NewTable { path: String::new(), options: &[], by_name: self.options.by_name, zone: self.options.time_zone, types: SQL_TYPES }
     }
 
     /// Opens files with JSON or CSV as a single table.
     pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
-        self.open_with(Arc::new(LineOpener::new(format, &self.options.lines, &self.new_table(), self.background())), files.into_iter().map(File::Remote).collect())
+        self.open_with(Arc::new(LineOpener::new(format, &self.options.lines, &self.new_table())), files.into_iter().map(File::Remote).collect())
     }
 
     fn open_with(&self, opener: Arc<dyn Opener>, files: Vec<File>) -> Result<Table> {
@@ -860,6 +856,7 @@ impl Engine {
                     most: self.options.memory - files.in_memory.min(self.options.memory / 2),
                     first: 0,
                     memory,
+                    buffers: &self.read_buffers,
                     progress: &progress,
                 };
                 self.prepare(files, &of_files().wanted.hints, memory, stop)?;

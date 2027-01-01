@@ -333,6 +333,7 @@ impl Engine {
             most,
             first,
             memory,
+            buffers: &self.read_buffers,
             progress,
         };
         // The first files say how far to read ahead.

@@ -11,16 +11,14 @@ use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     json::without_mark,
     options::Given,
-    reading::{GivenFormat, Reading, given_types, moment_formats},
+    reading::{GivenFormat, Reading, Types, given_types, moment_formats},
     marks::{EMPTY, is_nothing},
     sample::Sample,
     search::find,
     split::{STATES, State},
 };
-use crate::{Result, Type, kernels::compile};
 use backend::Kernel;
-use compiler::{Zone, type_named};
-use extension::ADVICE;
+use extension::{ADVICE, Result, Type, Zone, compile};
 use ::kernels::{
     cached::{lines, nulls},
     generate::lines::{Converter, Guess, NullsFn, csv::{ColumnFinder, ColumnSearch, ColumnsFn, LineSearch, MOST_COLUMNS, Marker}, ends, parse as parse_value},
@@ -57,7 +55,7 @@ pub struct Csv {
 
 impl Csv {
     /// Given the start of the first files, and how many there are. Also returns the names of the columns, and how to read them.
-    pub fn new(samples: &[Sample], files: usize, options: &Given, zone: Zone) -> Result<(Csv, Vec<(String, Reading)>)> {
+    pub fn new(samples: &[Sample], files: usize, options: &Given, types: Types) -> Result<(Csv, Vec<(String, Reading)>)> {
         let quote = options.quote.unwrap_or(Some(b'"'));
         let delimiter = options.delimiter.unwrap_or_else(|| find_delimiter(samples, quote));
         let mut csv = Csv {
@@ -72,7 +70,7 @@ impl Csv {
             types: vec![],
             nulls: options.nulls.iter().map(|null| null.clone().into_bytes()).collect(),
         };
-        let mut known = Known::new(options, zone)?;
+        let mut known = Known::new(options, types)?;
         let mut samples = samples.iter().filter(|sample| !content(sample.bytes()).is_empty());
         let Some(first) = samples.next() else {
             let columns = known.finish(vec![], &csv.nulls)?;
@@ -255,12 +253,12 @@ struct Known<'o> {
     guesses: Vec<Guesses>,
     /// The formats for dates and for timestamps, if there are any.
     formats: [Option<GivenFormat>; 2],
-    zone: Zone,
+    types: Types,
 }
 
 impl<'o> Known<'o> {
-    fn new(options: &'o Given, zone: Zone) -> Result<Self> {
-        Ok(Known { options, guesses: vec![], formats: moment_formats(options, zone)?, zone })
+    fn new(options: &'o Given, types: Types) -> Result<Self> {
+        Ok(Known { options, guesses: vec![], formats: moment_formats(options, types)?, types })
     }
 
     fn add<'a>(&mut self, row: impl Iterator<Item = Option<&'a [u8]>>) {
@@ -272,10 +270,10 @@ impl<'o> Known<'o> {
             let Some(text) = text.filter(|text| !self.options.nulls.iter().any(|null| null.as_bytes() == *text)) else { continue };
             // Whatever it is, it can also be text.
             if guesses.any != Guess::Is(Type::Text) {
-                guesses.any = guesses.any.or(Guess::new(text, self.zone));
+                guesses.any = guesses.any.or(Guess::new(text, self.types.zone));
             }
             for (has_format, format) in guesses.has_format.iter_mut().zip(&self.formats) {
-                *has_format &= format.as_ref().is_some_and(|format| format.read.read(text).is_some());
+                *has_format &= format.as_ref().is_some_and(|format| format.read.fits(text));
             }
         }
     }
@@ -284,12 +282,12 @@ impl<'o> Known<'o> {
     fn has_header(&self, first: &Row) -> bool {
         let columns = &self.options.columns;
         if columns.is_empty() {
-            return is_header(first, &self.guesses.iter().map(|guesses| guesses.any).collect::<Vec<_>>(), self.zone);
+            return is_header(first, &self.guesses.iter().map(|guesses| guesses.any).collect::<Vec<_>>(), self.types.zone);
         }
         let is_name = |(text, (name, _)): (&Option<Cow<[u8]>>, &(String, String))| text.as_deref().is_some_and(|text| text.eq_ignore_ascii_case(name.as_bytes()));
         // Or one of its values doesn't fit.
         let misfits = |(text, (_, ty)): (&Option<Cow<[u8]>>, &(String, String))| {
-            let ty = type_named(ty, self.zone).ok().and_then(Reading::parsed);
+            let ty = self.types.named(ty).ok().and_then(Reading::parsed);
             text.as_deref().zip(ty).is_some_and(|(text, ty)| parse_value(text, ty).is_none())
         };
         first.iter().zip(columns).all(is_name) || first.iter().zip(columns).any(misfits)
@@ -297,12 +295,12 @@ impl<'o> Known<'o> {
 
     /// The columns with these names in the files, and how to read them.
     fn finish(self, names: Vec<String>, nulls: &[Vec<u8>]) -> Result<Vec<(String, Reading)>> {
-        let Known { options, mut guesses, formats, zone } = self;
+        let Known { options, mut guesses, formats, types: asked } = self;
         if !options.columns.is_empty() {
-            let columns = options.columns.iter().map(|(name, ty)| Ok((name.clone(), Reading::new(type_named(ty, zone)?, nulls, &formats)?)));
+            let columns = options.columns.iter().map(|(name, ty)| Ok((name.clone(), Reading::new(asked.named(ty)?, nulls, &formats, asked)?)));
             return columns.collect();
         }
-        let types = given_types(options, &names, zone)?;
+        let types = given_types(options, &names, asked)?;
         guesses.resize_with(names.len(), Default::default);
         let column = |((name, guesses), given): ((String, Guesses), Option<Type>)| {
             let [is_date, is_timestamp] = [0, 1].map(|kind| guesses.has_format[kind] && guesses.any != Guess::Nothing && formats[kind].is_some());
@@ -310,13 +308,13 @@ impl<'o> Known<'o> {
                 Some(ty) => ty,
                 None if options.all_text => Type::Text,
                 None if is_date => Type::Date,
-                None if is_timestamp => formats[1].as_ref().expect("there's one").read.ty,
+                None if is_timestamp => formats[1].as_ref().expect("there's one").read.ty(),
                 None => guesses.any.ty(),
             };
             // Without it in the sample, dates are read in the usual way.
             let is_used = [is_date || given == Some(Type::Date), is_timestamp || given.is_some_and(|ty| ty.is_timestamp())];
             let formats = [0, 1].map(|kind| formats[kind].clone().filter(|_| is_used[kind]));
-            Ok((name, Reading { is_certain: given.is_some() || guesses.any != Guess::Nothing, ..Reading::new(ty, nulls, &formats)? }))
+            Ok((name, Reading { is_certain: given.is_some() || guesses.any != Guess::Nothing, ..Reading::new(ty, nulls, &formats, asked)? }))
         };
         names.into_iter().zip(guesses).zip(types).map(column).collect()
     }

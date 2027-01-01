@@ -1,4 +1,4 @@
-//! Simple searches in bytes. The compiler doesn't find SIMD instructions for these by itself.
+//! Simple searches in bytes. Rust doesn't find SIMD instructions for these by itself.
 
 use std::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16};
 
@@ -31,7 +31,7 @@ pub fn find_far(bytes: &[u8], mut from: usize, wanted: u8) -> Option<usize> {
 
 /// How often a byte occurs.
 pub fn count(bytes: &[u8], wanted: u8) -> usize {
-    // The compiler does this with SIMD, because the sums of short parts fit into single bytes.
+    // Rust does this with SIMD, because the sums of short parts fit into single bytes.
     let part = |part: &[u8]| part.iter().map(|byte| (*byte == wanted) as u8).sum::<u8>() as usize;
     bytes.chunks(u8::MAX as usize).map(part).sum()
 }

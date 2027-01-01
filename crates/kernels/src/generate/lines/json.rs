@@ -7,7 +7,7 @@ pub mod nested;
 pub mod tokens;
 
 pub use brackets::{BlockMarks, Brackets, BracketsFn, brackets};
-pub use escapes::{EscapedTexts, UnescapeFn, memory, unescape};
+pub use escapes::{EscapedTexts, UnescapeFn, escape, escaped, memory, unescape};
 pub use escapes::unescape_string;
 pub use finder::{JsonFindFn, JsonFinder, JsonLines, JsonSearch, Key};
 

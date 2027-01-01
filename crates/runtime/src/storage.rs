@@ -1,7 +1,7 @@
 //! Where the bytes of files come from.
 
 use crate::{Error, Result};
-pub use extension::{BoxFuture, End, FileBytes, Storage, USUAL_END};
+pub use extension::{BoxFuture, End, FileBytes, InMemory, Storage, USUAL_END};
 use futures_util::future::try_join_all;
 use std::{
     cell::Cell,
@@ -19,55 +19,6 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
-
-/// A file that was read as a whole already.
-pub struct InMemory {
-    name: String,
-    len: usize,
-    /// The file and the padding after it.
-    bytes: Arc<Vec<u8>>,
-}
-
-impl InMemory {
-    pub fn new(name: String, mut bytes: Vec<u8>, padding: usize) -> Self {
-        let len = bytes.len();
-        bytes.resize(len + padding, 0);
-        InMemory { name, len, bytes: Arc::new(bytes) }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-}
-
-impl Storage for InMemory {
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn version(&self) -> Vec<u8> {
-        let end = &self.bytes[self.len.saturating_sub(4096)..self.len];
-        [&self.len.to_le_bytes(), end].concat()
-    }
-
-    fn read_end(&self, len: usize) -> BoxFuture<io::Result<End>> {
-        let end = End { size: self.len as u64, bytes: FileBytes::Shared(self.bytes.clone(), self.len.saturating_sub(len)..self.len) };
-        Box::pin(async { Ok(end) })
-    }
-
-    fn read(&self, mut ranges: Vec<(Range<u64>, Vec<u8>)>) -> BoxFuture<io::Result<Vec<Vec<u8>>>> {
-        for (range, buffer) in &mut ranges {
-            let bytes = &self.bytes[range.start as usize..range.end as usize];
-            buffer[..bytes.len()].copy_from_slice(bytes);
-        }
-        Box::pin(async { Ok(ranges.into_iter().map(|(_, buffer)| buffer).collect()) })
-    }
-
-    fn cached(&self, range: Range<u64>, padding: usize) -> Option<FileBytes> {
-        let range = range.start as usize..range.end as usize;
-        (range.end + padding <= self.bytes.len()).then(|| FileBytes::Shared(self.bytes.clone(), range))
-    }
-}
 
 /// Another file whose end was read already.
 pub struct WithEnd {

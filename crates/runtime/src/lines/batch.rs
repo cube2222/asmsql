@@ -6,10 +6,8 @@ use super::{
     json::{locate, raw},
     reading::Check,
 };
-use crate::{Bounds, Error, Result, limit::{Counted, ReadMemory}, sink::BATCH};
-use compiler::{Bytes, ColumnBatch, ROWS_PER_STEP, Type, Zone};
-use extension::{ReadBatch, Unread, Values, Wanted};
 use ::kernels::{cached::converter, generate::lines::{Fields, has_zone, parse as parse_value}};
+use extension::{BATCH, Bounds, Bytes, ColumnBatch, Counted, Error, ROWS_PER_STEP, ReadBatch, ReadMemory, Result, Type, Unread, Values, Wanted, Zone};
 use std::ptr::null;
 
 /// Kernels can work on a few more rows than there are.
@@ -419,13 +417,13 @@ impl Origin<'_, '_> {
 }
 
 impl ReadBatch for Batch<'_, '_, '_> {
-    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<Values>> {
+    fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
         self.find(column, rows)?;
         let has_nulls = self.convert(column, rows, None)?;
         Ok(Some(Values::Rows(self.values(column, has_nulls))))
     }
 
-    fn unread(&mut self, column: usize, rows: Option<&[u32]>) -> extension::Result<Option<ColumnBatch>> {
+    fn unread(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
         if self.scan.plan.fields[column].ty != Type::Json {
             return Ok(None);
         }
@@ -434,7 +432,7 @@ impl ReadBatch for Batch<'_, '_, '_> {
         Ok(Some(self.values(column, has_nulls)))
     }
 
-    fn text_of(&self, Unread { start, .. }: Unread) -> extension::Result<&[u8]> {
+    fn text_of(&self, Unread { start, .. }: Unread) -> Result<&[u8]> {
         let place = unsafe { start.offset_from_unsigned(self.lines.bytes.as_ptr()) };
         Ok(raw(self.lines.bytes, place).map_err(|broken| self.origin.broken(broken))?)
     }
@@ -457,19 +455,56 @@ impl ReadBatch for Batch<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Engine, LineFormat, Options, Table,
-        limit::{QueryMemory, unlimited},
-        lines::State,
-        storage::InMemory,
-        reader::ScanProgress,
-        schedule::{Cancel, Stop},
-        wanted::InFiles,
-    };
-    use compiler::Pipelines;
+    use crate::lines::{LineFormat, LineOpener, LineOptions, State};
+    use extension::{Bound, BoxFuture, BufferPool, Hints, InMemory, MomentPattern, MomentTexts, Needs, NewTable, Opener, Progress, ReadAs, ReadWith, SqlTypes, Start, Unlimited, Wanted, WantedColumn};
     use ::kernels::generate::lines::LINES_SLACK;
-    use extension::{Progress, ReadWith};
     use std::sync::Arc;
+
+    /// For a table without any options about types.
+    struct NoTypes;
+
+    impl SqlTypes for NoTypes {
+        fn named(&self, _: &str, _: Zone) -> Result<Type> {
+            unreachable!("no type was given")
+        }
+
+        fn moments(&self, _: &MomentPattern, _: bool) -> Result<Arc<dyn MomentTexts>> {
+            unreachable!("no format was given")
+        }
+
+        fn check(&self, _: Type, _: &ReadAs) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A query that needs all rows.
+    struct NeedsAll;
+
+    impl Progress for NeedsAll {
+        fn is_stopped(&self) -> bool {
+            false
+        }
+
+        fn stopped(&self) -> BoxFuture<()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn needs(&self, _: usize) -> bool {
+            true
+        }
+
+        fn is_needed(&self, _: &[Start]) -> bool {
+            true
+        }
+
+        fn tighten(&self, _: usize, _: Bound) {}
+
+        fn fail_at(&self, _: usize, error: Error) {
+            panic!("{error}")
+        }
+
+        fn note(&self, _: &dyn Fn() -> String) {}
+    }
 
     /// Others may look at what's in place of a null. That's never a string from an earlier batch, which may not exist anymore,
     /// and never a number that something could fail for.
@@ -481,15 +516,14 @@ mod tests {
         for (format, file) in [(LineFormat::Csv { delimiter: None }, csv), (LineFormat::Json, json)] {
             let bytes = [file.as_bytes(), &[0; LINES_SLACK]].concat();
             let storage = Arc::new(InMemory::new("file".into(), file.clone().into_bytes(), 0));
-            let Table::Files(files) = Engine::new(Options::default()).open_lines(format, vec![storage]).unwrap() else { unreachable!("it has lines") };
-            let table: Arc<LineTable> = files.contents();
-            let query = compiler::parse("SELECT n, s FROM t", |_| Ok::<_, Error>(files.schema())).unwrap();
-            let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
-            let memory = QueryMemory::new(usize::MAX);
-            let of_files = InFiles::new(&pipelines.scan, &files.schema().facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>());
-            let progress: Arc<dyn Progress> = Arc::new(ScanProgress::new(&Stop::new(&Cancel::new())));
+            let new = NewTable { path: String::new(), options: &[], by_name: false, zone: Zone::utc(), types: &NoTypes };
+            let opener = Arc::new(LineOpener::new(format, &LineOptions::default(), &new));
+            let opened = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async { opener.clone().table(vec![opener.open(storage).await?], None).await }).unwrap();
+            let table = Arc::new(LineTable::of(&*opened).clone());
+            let columns = [Type::Int64, Type::Text].into_iter().enumerate().map(|(number, ty)| WantedColumn { number, ty, needs: Needs::ALL }).collect();
+            let (wanted, progress): (_, Arc<dyn Progress>) = (Wanted { columns, hints: Hints::default() }, Arc::new(NeedsAll));
             let with = ReadWith {
-                wanted: &of_files.wanted,
+                wanted: &wanted,
                 chosen: None,
                 finds_places: false,
                 is_sample: false,
@@ -497,7 +531,8 @@ mod tests {
                 threads: 1,
                 most: usize::MAX,
                 first: 0,
-                memory: &memory,
+                memory: &Unlimited,
+                buffers: &Arc::new(BufferPool::default()),
                 progress: &progress,
             };
             let scan = Scan::new(table.clone(), &[true], table.pieces(None, 1).0, with);
@@ -505,8 +540,8 @@ mod tests {
             let (bytes, mut marks) = (&bytes[..file.len()], Marks::default());
             table.format.mark(bytes, &scan.plan.columns, &mut marks);
             table.format.lines(bytes, State::default(), &mut marks);
-            let mut buffers = Buffers::default();
-            let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, before: 0, marks: &marks }, 0, &mut buffers, unlimited());
+            let (mut buffers, memory) = (Buffers::default(), ReadMemory::new(&Unlimited));
+            let mut batch = Batch::new(&scan, 0, &scan.plan.finders, Lines { bytes, start, before: 0, marks: &marks }, 0, &mut buffers, &memory);
             let mut row = 0;
             while let Some(rows) = batch.next().unwrap() {
                 let [numbers, texts] = [0, 1].map(|column| {

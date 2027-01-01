@@ -1,7 +1,7 @@
 //! The limit for the memory of a query.
 
 use crate::{Error, Result, broken::fail, schedule::Cancel};
-pub use extension::{Buffer, Counted, Memory, ReadMemory};
+pub use extension::{Buffer, Memory, ReadMemory};
 use std::{
     sync::{Arc, Condvar, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}},
     time::Duration,

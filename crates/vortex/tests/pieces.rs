@@ -153,7 +153,7 @@ fn open(name: &str, rows_of_piece: usize) -> Arc<dyn Table> {
 
 fn open_bytes(bytes: Vec<u8>, rows_of_piece: usize) -> Arc<dyn Table> {
     let format = VortexFormat { rows_of_piece };
-    let opener = format.opener(&NewTable { path: "x.vortex".into(), options: &[], by_name: false, zone: Zone::utc() });
+    let opener = format.opener(&NewTable { path: "x.vortex".into(), options: &[], by_name: false, zone: Zone::utc(), types: runtime::SQL_TYPES });
     let opened = block_on(opener.clone().open(Arc::new(InMemory(Arc::new(bytes))))).unwrap();
     block_on(opener.table(vec![opened], None)).unwrap()
 }
@@ -169,7 +169,7 @@ fn read_as(settings: Remembers, table: &Arc<dyn Table>, columns: &[usize], hints
     let types: Vec<Type> = columns.iter().map(|column| table.schema().facts.columns[*column].ty).collect();
     let wanted = Wanted { columns: columns.iter().zip(&types).map(|(number, ty)| WantedColumn { number: *number, ty: *ty, needs: Needs::ALL }).collect(), hints };
     let progress: Arc<dyn Progress> = Arc::new(All);
-    let with = ReadWith { wanted: &wanted, chosen: None, finds_places: false, is_sample: false, is_alone: true, threads: 1, most: 1 << 30, first: 0, memory, progress: &progress };
+    let with = ReadWith { wanted: &wanted, chosen: None, finds_places: false, is_sample: false, is_alone: true, threads: 1, most: 1 << 30, first: 0, memory, buffers: &Arc::new(BufferPool::default()), progress: &progress };
     let needed = NeededFiles { files: vec![true], pieces, best: None, is_remote: false };
     let Reading { parts, reader, .. } = table.clone().read(needed, with);
     let pool = Arc::new(BufferPool::default());
@@ -352,7 +352,7 @@ fn without_zones() {
 #[test]
 fn conditions_have_the_numbers_of_the_table() {
     let format = VortexFormat { rows_of_piece: 64 };
-    let opener = format.opener(&NewTable { path: "x.vortex".into(), options: &[], by_name: true, zone: Zone::utc() });
+    let opener = format.opener(&NewTable { path: "x.vortex".into(), options: &[], by_name: true, zone: Zone::utc(), types: runtime::SQL_TYPES });
     let opened = ["numbers", "texts"].map(|name| block_on(opener.clone().open(Arc::new(InMemory(Arc::new(file(name)))))).unwrap());
     let table = block_on(opener.table(opened.to_vec(), None)).unwrap();
     let schema = table.schema();

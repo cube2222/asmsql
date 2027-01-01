@@ -18,8 +18,8 @@
 //! thrown away, and the piece starts again, now with all it needs.
 
 use super::compressed::PieceStart;
-use crate::{broken::require, compress::deflate::Checksum, decompress::{Checks, Decompressor, LastBytes, Start, WRONG_CHECKSUM, find_start}};
-use extension::Fetched;
+use ::kernels::{compress::deflate::Checksum, decompress::{Checks, Decompressor, LastBytes, Start, WRONG_CHECKSUM, find_start}};
+use extension::{Fetched, require};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Condvar, Mutex},
@@ -311,7 +311,7 @@ impl Drop for Part {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broken::reading;
+    use extension::reading;
     use extension::{BufferPool, FileBytes};
     use random::{Folder, guard::{Side, protect_here}};
     use std::{fs, process::Command, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};

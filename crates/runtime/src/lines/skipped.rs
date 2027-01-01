@@ -1,11 +1,8 @@
 //! Files where something else comes before the first line that counts, such as a title. For everybody else, such a file starts later.
 
 use super::{LineFile, search::count};
-use crate::{
-    Error, Result,
-    decompress::Kind,
-    storage::{BoxFuture, End, FileBytes, Storage},
-};
+use extension::{BoxFuture, End, Error, FileBytes, Result, Storage};
+use ::kernels::decompress::Kind;
 use std::{io, ops::Range, sync::Arc};
 
 struct Skipped {
@@ -29,7 +26,7 @@ pub async fn without_lines(LineFile { storage, size }: LineFile, lines: usize) -
         let read = storage.read(vec![(at..end, vec![0; (end - at) as usize])]).await;
         let bytes = read.map_err(|source| Error::Io { name: storage.name(), source })?.swap_remove(0);
         if at == 0 && Kind::of(&bytes) != Kind::None {
-            return Err(Error::File(format!("{}: skipping lines of a compressed file isn't supported", storage.name())));
+            return Err(Error::Unreadable(format!("{}: skipping lines of a compressed file isn't supported", storage.name())));
         }
         let breaks = count(&bytes, b'\n');
         if breaks < left {

@@ -39,14 +39,14 @@ pub use facts::{Column, Estimate, Facts, MomentPattern, ReadAs, Schema, Unsuppor
 pub use fetch::{Budget, BufferPool, Fetch, Fetched, Reservation};
 pub use fitting::{can_convert, common_in_files, common_type, digits};
 pub use first_rows::{FirstRows, OrderedBy};
-pub use format::{FileFormat, GivenOption, Names, NewTable, OpenFile, Opener, Setting, WrongOption, without_query};
+pub use format::{FileFormat, GivenOption, MomentTexts, Names, NewTable, OpenFile, Opener, Setting, SqlTypes, WrongOption, without_query};
 pub use grouping::{Grouping, Key, Partial, Rounding, TimeUnit};
 pub use kernels::{Compiled, SharedKernels, compile, time_of_thread, working_time};
 pub use memory::{Buffer, Counted, Memory, ReadMemory, Taken, Unlimited};
 pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, START_MEMORY, Thread, grouped};
 pub use source::{Asked, Source, SourceKind, SourceNames};
 pub use statistics::{InPieces, Piece, Statistics};
-pub use storage::{BoxFuture, End, FileBytes, Storage, USUAL_END};
+pub use storage::{BoxFuture, End, FileBytes, InMemory, Storage, USUAL_END};
 pub use table::{FEW_KEYS, MOST_PLACES, Other, Pieces, Preparing, Sample, Table};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
 pub use wanted::{Hints, ListPart, ListQuestion, ListValue, Needs, TextPattern, Wanted, WantedColumn};

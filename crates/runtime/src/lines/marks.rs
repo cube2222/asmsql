@@ -1,5 +1,5 @@
 //! Marks for the ends of values and lines in a piece of a CSV file, with a bit for each byte. The kernels for them, and what
-//! they do with quotes, are in the compiler.
+//! they do with quotes, are in the crate for kernels.
 //!
 //! A piece can start in the middle of a value in quotes, which only becomes known once all pieces before it have been searched. But
 //! after a few values, it usually doesn't matter anymore. In the wrong state, a string seems to end where the next one starts. Then

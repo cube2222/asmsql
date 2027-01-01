@@ -11,15 +11,10 @@
 //!
 //! A few bytes can stand for very many. So what comes out of a piece is passed on in several **chunks** if it's a lot, and nobody has to have all of it at once.
 
-use super::{Background, LineFile, Morsel, Scan, blocks::{Links, Part}};
-use crate::{
-    Error, Result,
-    broken::reading,
-    decompress::{Decompressor, Frames, Kind},
-};
-use extension::{Budget, BufferPool, Counted, Fetch, Fetched, FileBytes, ReadMemory, Reservation, Taken};
-use ::kernels::generate::lines::LINES_SLACK;
+use super::{LineFile, Morsel, Scan, blocks::{Links, Part}};
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
+use ::kernels::{decompress::{Decompressor, Frames, Kind}, generate::lines::LINES_SLACK};
+use extension::{Budget, BufferPool, Counted, Error, Fetch, Fetched, FileBytes, ReadMemory, Reservation, Result, Taken, reading};
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -89,7 +84,7 @@ impl Decompressing {
         if let Some(part) = &part {
             part.links.count_decompressing(now.elapsed());
         }
-        let (chunk, has_more) = (chunk(output, &scan.table.background.buffers, reservation), output.len() >= most);
+        let (chunk, has_more) = (chunk(output, scan.buffers, reservation), output.len() >= most);
         // Counting can wait for memory, so everything that others wait for comes first.
         if !has_more {
             self.decompressor = match part {
@@ -231,7 +226,7 @@ impl Streams<'_, '_> {
             let len = output.len();
             let (sender, chunks) = bounded(1);
             let more = if len >= most { More::Chunks(chunks) } else { More::Nothing };
-            let first = chunk(output, &self.scan.table.background.buffers, reservation.map(|reservation| reservation.shrunk_to(len + LINES_SLACK)));
+            let first = chunk(output, self.scan.buffers, reservation.map(|reservation| reservation.shrunk_to(len + LINES_SLACK)));
             send(Morsel { file, piece, start, more }, first)?;
             start += len as u64;
             if len >= most {
@@ -267,7 +262,7 @@ impl Streams<'_, '_> {
             let len = output.len();
             if len > 0 {
                 *start += len as u64;
-                self.pass_on(sender, Ok(chunk(output, &self.scan.table.background.buffers, None)))?;
+                self.pass_on(sender, Ok(chunk(output, self.scan.buffers, None)))?;
             }
             if len < self.scan.pieces.chunk {
                 return Ok(());
@@ -325,7 +320,7 @@ impl Streams<'_, '_> {
                 len = (end - start) as usize;
             }
             self.scan.files[file].starts.lock().unwrap().push(PieceStart::Frame(start));
-            let data = chunk(&bytes[..len], &self.scan.table.background.buffers, reservation);
+            let data = chunk(&bytes[..len], self.scan.buffers, reservation);
             bytes.drain(..len);
             start += len as u64;
             // In CSV, others wait for the end of a piece if it has several chunks. So it's better to have only one.
@@ -369,7 +364,7 @@ impl Streams<'_, '_> {
             let next = held.front().map(|(data, _)| data.clone());
             let more = More::Part(self.single_chunk(own.ranges[0].len()), Box::new(Part::new(links.clone(), piece, (piece * self.scan.pieces.size) as u64, own, next, piece + 2 == input.pieces)));
             // Where it starts in the output isn't known.
-            send(Morsel { file, piece, start: (piece as u64) << super::BITS_IN_PIECE, more }, Fetched::nothing(self.scan.table.background.buffers.clone(), reservation))?;
+            send(Morsel { file, piece, start: (piece as u64) << super::BITS_IN_PIECE, more }, Fetched::nothing(self.scan.buffers.clone(), reservation))?;
         }
         Ok(true)
     }
@@ -384,7 +379,7 @@ struct Input<'a, 'q> {
     pieces: usize,
     /// The next one to read, after those that are being read.
     next: usize,
-    reads: VecDeque<(JoinHandle<extension::Result<Fetched>>, Option<Reservation>)>,
+    reads: VecDeque<(JoinHandle<Result<Fetched>>, Option<Reservation>)>,
 }
 
 impl Input<'_, '_> {
@@ -392,7 +387,6 @@ impl Input<'_, '_> {
     fn next(&mut self, has_others: bool) -> Ended<(Fetched, Option<Reservation>)> {
         let Streams { scan, budget, .. } = self.streams;
         let Scan { table, progress, pieces: Pieces { size, chunk, .. }, .. } = scan;
-        let Background { io, buffers } = &table.background;
         while self.next < self.pieces && self.reads.len() <= self.streams.scan.ahead {
             if !progress.needs(self.first + 2 * self.next) {
                 break;
@@ -407,7 +401,7 @@ impl Input<'_, '_> {
                 reservation => reservation,
             };
             let fetch = Fetch::new(0, self.file.storage.clone(), vec![range], 0);
-            self.reads.push_back((io.spawn(fetch.run(buffers.clone(), None)), reservation));
+            self.reads.push_back((table.io.spawn(fetch.run(scan.buffers.clone(), None)), reservation));
             self.next += 1;
         }
         let (read, reservation) = self.reads.pop_front().ok_or(None)?;
@@ -416,7 +410,7 @@ impl Input<'_, '_> {
     }
 
     fn wait_for<T>(&self, work: impl Future<Output = T>) -> Ended<T> {
-        self.streams.scan.table.background.io.block_on(async {
+        self.streams.scan.table.io.block_on(async {
             tokio::select! {
                 biased;
                 () = self.streams.scan.progress.stopped() => Err(None),

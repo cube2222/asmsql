@@ -45,11 +45,10 @@ Planned on 2027-01-01. Today, they're folders in `runtime`, with 9,000 and 5,800
 - **In tests,** `Engine::new` is there over 250 times. They get a function that adds all formats, which is a single replacement.
 - **Speed:** a small function in another crate isn't inlined unless it says so. So after each step, `quick_check.py` runs, and after steps 4 and 6, all four benchmarks. If something gets more than 1% slower, it gets an `#[inline]`, or stays where it was.
 - **It's done** once the engine compiles, and answers queries over CSV files, with the line for Parquet left out of `main`. That becomes a test.
-- **What `lines` still needs from the engine** in step 6, besides a few imports:
-  - **Three questions about SQL,** as a small trait in `extension` that comes with `NewTable`: the type with a name, such as `DECIMAL(10, 2)`, whether a text fits a format of dates, and whether a type can be cast to another one. Other formats can ask as well.
-  - **Buffers that are used again,** for what comes out of compressed files. Only reading needs them, and not opening a table. So they can come with `ReadWith`.
-  - **A handle of `tokio`,** to read ahead while a thread decompresses. A table is opened within the engine's runtime, so a format can take the handle there, and the engine doesn't have to pass it on.
-  - **`InMemory`,** a file that was read as a whole, which goes to `extension`.
+- **CSV and JSON don't need the engine either,** apart from imports that change with the crate. They only use `extension` and `kernels`:
+  - **Three questions about SQL** go through `SqlTypes`, a small trait that comes with `NewTable`: the type with a name, such as `DECIMAL(10, 2)`, a format of dates with the texts that fit it, and whether a type can be cast to another one. Other formats can ask as well.
+  - **Buffers that are used again,** for what comes out of compressed files, come with `ReadWith`.
+  - **The handle of `tokio`,** to read ahead while a thread decompresses, is the one of the runtime that a table is opened in. So the engine doesn't pass it on.
 
 ### A file format only knows its files
 
@@ -122,7 +121,8 @@ struct ReadWith<'s> {
 | **`Reading`** also says how many parts there are, how much memory a thread takes, how far to read ahead, and whether one thread should read all parts in their order | All of them can have defaults. Without them, the engine reads ahead as far as there's room |
 | **`Reader::feeders` and `feed`** | Threads that make more parts, for large gzip and zstd files. That's gone once the engine decompresses files for all formats (step 4) |
 | **`Reader::finish`** | Notes for the record of a statement |
-| **`ReadWith`** | Whether it's a sample, which single rows are read again, how many threads there are, and how much can be fetched ahead |
+| **`ReadWith`** | Whether it's a sample, which single rows are read again, how many threads there are, how much can be fetched ahead, and buffers for a reader that fetches or decompresses something itself |
+| **`NewTable::types`** | Answers about the types of SQL: the one with a name, formats of dates, and whether there's a cast |
 
 **What it may do** saves work, and a format that ignores all of it still returns the right result:
 

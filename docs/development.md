@@ -63,7 +63,7 @@ Before the first version, we built the archive with exactly the settings of the 
 - **A new process shouldn't make anything that few statements need,** such as a list of all characters with another case. `cargo bench` hides that, because it runs each query many times. `scripts/new_process.py` finds it: each function should take at most about 0.5 ms longer than `SELECT 1`.
 - Rust 1.95.0 crashes when it compiles `runtime` on the Mac. 1.101.0 works, such as with `cargo +1.101.0 bench`.
 - Evenly spaced numbers, such as `i * 7919 % 1000`, compress to almost nothing. DuckDB's `hash(i)` doesn't.
-- `perf stat` and `perf record` work on the remote machine since Kuba has set `kernel.perf_event_paranoid=1` on 2027-01-01, also with cycles, instructions, wrong guesses of branches and cache misses. After a restart, only Kuba can allow that again. `perf` doesn't know the names of our kernels. Without it, `local/experiments/optimizer/profile.rs` samples itself, and only its main thread. For all threads, and with a name for each kernel, there's the parked commit `bf51a125`: [how it works](research/20261228-generating-code.md#which-share-unpacking-takes).
+- `perf stat` and `perf record` work on the remote machine since Kuba has set `kernel.perf_event_paranoid=1` on 2027-01-01, also with cycles, instructions, wrong guesses of branches and cache misses. After a restart, only Kuba can allow that again. `perf` doesn't know the names of our kernels. Without it, `local/experiments/optimizer/profile.rs` samples itself, and only its main thread. For all threads, and with a name for each kernel, there's the parked commit `9a703458`: [how it works](research/20261228-generating-code.md#which-share-unpacking-takes).
 
 ## Data and tools
 

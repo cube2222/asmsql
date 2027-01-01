@@ -7,6 +7,7 @@ pub mod decompress;
 pub mod generate;
 pub mod pick;
 pub mod snappy;
+pub mod unpack;
 pub mod zstd;
 
 pub use generate::copy::TEXT_DECODE_SLACK;

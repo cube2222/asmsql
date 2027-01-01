@@ -132,6 +132,15 @@ impl Frame {
 const FURTHEST: i64 = 1 << 12;
 
 impl WindowFunction {
+    /// Whether it matters in which order rows with the same place come.
+    fn depends_on_ties(&self) -> bool {
+        match &self.value {
+            WindowValue::RowNumber | WindowValue::Ntile(_) | WindowValue::Before { .. } | WindowValue::Of { .. } => true,
+            WindowValue::Rank | WindowValue::DenseRank | WindowValue::PercentRank | WindowValue::CumeDist => false,
+            WindowValue::Aggregate(_, frame) => frame.units == FrameUnits::Rows && (&frame.start, &frame.end) != (&FrameEnd::Unbounded, &FrameEnd::Unbounded),
+        }
+    }
+
     /// How many rows before and after the current one it needs at most, apart from the first one of the partition, and those with the same place. `None` if that can be any.
     pub fn reach(&self) -> Option<[usize; 2]> {
         let to = |rows: i64| (rows.abs() <= FURTHEST).then(|| [rows.min(0).unsigned_abs() as usize, rows.max(0) as usize]);
@@ -197,4 +206,10 @@ impl WindowFunction {
         };
         WindowFunction { value, ..self.clone() }
     }
+}
+
+/// Whether these are about the order that the rows have in their table, because there's no other one after so many keys, as for `row_number() OVER ()`. Nobody promises it in SQL, but that's how people
+/// number the lines of a file.
+pub fn are_in_table_order(functions: &[WindowFunction], keys: usize) -> bool {
+    functions.iter().any(|function| function.partition == keys && function.depends_on_ties())
 }

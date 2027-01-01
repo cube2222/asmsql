@@ -29,7 +29,7 @@ use crate::{
 use backend::Kernel;
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Windows};
+use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, PLACES_IN_MORSEL, TEXT_SLACK, Windows};
 use std::{
     mem::ManuallyDrop,
     ops::Range,
@@ -616,11 +616,13 @@ pub struct Worker<'a> {
     pub writer: Writer<'a>,
     /// Row numbers, passed from one loop to the next.
     numbers: Vec<u32>,
+    /// The number of the next row, see [`GroupState::place`].
+    place: u64,
 }
 
 impl<'a> Worker<'a> {
     pub fn new(shared: &'a Results<'a>, tables: &'a [OfTable<'a, TableKernel<'a>>]) -> Self {
-        let mut worker = Worker { tables, kernel: &tables[0].kernels, batch: tables[0].batch(), writer: Writer::new(shared), numbers: vec![0; BATCH + 8] };
+        let mut worker = Worker { tables, kernel: &tables[0].kernels, batch: tables[0].batch(), writer: Writer::new(shared), numbers: vec![0; BATCH + 8], place: 0 };
         worker.start_table(0);
         worker
     }
@@ -634,7 +636,8 @@ impl Sink for Worker<'_> {
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
-        let mut needed = 0;
+        let (mut needed, place) = (0, self.place);
+        self.place += rows as u64;
         let mut run = || -> Result<()> {
             let state = GroupState { bound: self.writer.bound(), ..NO_STATE };
             let left = unsafe { self.batch.start(columns, rows, &state)? };
@@ -644,7 +647,8 @@ impl Sink for Worker<'_> {
             }
             let (state, numbers) = (self.writer.state(left)?, self.numbers.as_mut_ptr());
             // If nothing is filtered, generated code doesn't count the rows.
-            let state = |rows| GroupState { rows: numbers, buffered: rows as u64, ..state };
+            let left_rows = self.batch.left_rows().map_or(NO_STATE.left, |rows| rows.as_ptr());
+            let state = |rows| GroupState { rows: numbers, buffered: rows as u64, place, left: left_rows, ..state };
             let state = unsafe { self.batch.run_rows(columns, self.kernel, state)? };
             needed = state.buffered as usize;
             self.writer.add(&state)
@@ -662,6 +666,7 @@ impl Sink for Worker<'_> {
 
     fn start_morsel(&mut self, number: usize) {
         self.writer.start_morsel(number);
+        self.place = (self.writer.morsel as u64) << PLACES_IN_MORSEL;
     }
 
     fn ends_at_errors(&self) -> bool {

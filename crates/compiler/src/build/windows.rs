@@ -270,6 +270,7 @@ impl<'a> NumberedRows<'a> {
             searched: self.searches.iter().map(search).collect(),
             slid: self.slides.iter().map(slide).collect(),
             reach: self.reach(),
+            are_in_table_order: false,
         }
     }
 

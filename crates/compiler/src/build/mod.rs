@@ -22,7 +22,7 @@ mod totals;
 mod unnest;
 mod windows;
 
-use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, NullCondition, KeySet, Kind, Layout, Lookup, Loop, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextKeyCondition, TextFunction, Ties, Value, json_values::MOST_TOGETHER, Hashing};
+use crate::{Aggregate, BestRow, Bounds, Column, ColumnType, Comparison, Condition, Error, Expr, ExprKind, Facts, FirstOfKeys, Input, JoinedColumn, JsonFunction, JsonRecord, KeyCondition, NullCondition, KeySet, Kind, Layout, Lookup, Loop, Origin, OverTable, Pipeline, PipelineColumn, Pipelines, Plan, Result, Scan, SortKey, Step, TextCondition, TextKeyCondition, TextFunction, Ties, Value, json_values::MOST_TOGETHER, Hashing, plan::are_in_table_order};
 pub use early::EarlyStage;
 pub use joins::{Fetching, LastStage, MarkingStage, RunningStage, SampledTable, StoredStage};
 pub(crate) use links::{End, without_offset};
@@ -75,6 +75,8 @@ struct Parts<'a> {
     queries: Vec<Query>,
     ending: Ending<'a>,
     can_have_codes: bool,
+    /// Whether its rows come in the order of a table.
+    has_order: bool,
 }
 
 impl<'a> Parts<'a> {
@@ -104,7 +106,9 @@ impl<'a> Parts<'a> {
             (last_filter, input) = below_filter(rows);
         }
         queries.reverse();
-        Ok(Parts { filter: last_filter, queries, ending, can_have_codes: false })
+        // Joined rows have no order, and groups don't either.
+        let has_order = queries.is_empty() && matches!(input, Plan::Scan { origin, .. } if *origin != Origin::Joined);
+        Ok(Parts { filter: last_filter, queries, ending, can_have_codes: false, has_order })
     }
 
     /// If only the different values of the whole table matter, rows without one don't, unless the filter fails for them.
@@ -126,15 +130,21 @@ impl<'a> Parts<'a> {
 
     fn build(self, mut table: Table, hashing: Hashing, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Pipelines> {
         let is_total = self.is_total();
-        let Parts { queries, ending, can_have_codes, .. } = self;
+        let Parts { queries, ending, can_have_codes, has_order, .. } = self;
         let limit = ending.limit;
         let is_place = |aggregate: &Aggregate| aggregate.value().is_some_and(|value| value.kind == ExprKind::Place);
         let finds_places = queries.iter().flat_map(|query| &query.aggregates).any(is_place);
-        let kind = match &queries[..] {
+        let mut kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if is_total => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
             _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hashing, running, early, can_have_codes)?)),
         };
+        if let (Kind::Rows(select), Some(plan)) = (&mut kind, &ending.windows)
+            && has_order
+            && let Some(windows) = select.output.order.as_mut().and_then(|order| order.windows.as_mut())
+        {
+            windows.are_in_table_order = are_in_table_order(plan.functions, ending.sort.len());
+        }
         let output = kind.output();
         if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {
             return Err(Error::Unsupported(format!("results with rows of more than {LARGEST_ROW} numbers")));

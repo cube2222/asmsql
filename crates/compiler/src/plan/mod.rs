@@ -30,7 +30,7 @@ pub use numbers::{Arithmetic, NO_RESULT, TOO_LARGE};
 pub use ranks::{Fraction, Rank};
 pub use sql::all_to_sql;
 pub use conversions::{conversion_can_fail, converted, power_of_ten};
-pub use windows::{Excluded, Frame, FrameEnd, FrameLimit, FrameUnits, WindowFunction, WindowPlace, WindowValue};
+pub use windows::{Excluded, Frame, FrameEnd, FrameLimit, FrameUnits, WindowFunction, WindowPlace, WindowValue, are_in_table_order};
 
 use crate::Origin;
 use extension::{Bounds, Column, Comparison, Exact, Facts, Type, float_order};
@@ -160,23 +160,29 @@ impl Plan {
         }
     }
 
-    /// Sorts the rows of each group for texts that could do without. Returns whether there are any.
-    pub fn sort_texts(&mut self) -> bool {
+    /// Sorts rows by their place where they otherwise just stay in the order of the table, for texts and window functions. That takes longer, but sorted rows can go to disk. Returns whether that changes
+    /// anything.
+    pub fn sort_by_place(&mut self) -> bool {
         match self {
             Plan::Scan { .. } | Plan::Join { .. } => false,
-            Plan::Aggregate { input, aggregates, .. } => {
-                let changed = aggregates.iter_mut().map(Aggregate::sort_texts).fold(false, |any, changed| any | changed);
-                input.sort_texts() | changed
+            Plan::Window { input, keys, functions, .. } if input.is_about_table() && are_in_table_order(functions, keys.len()) => {
+                keys.push(SortKey { expr: Expr::place(), descending: false, nulls_first: false });
+                true
             }
-            Plan::Filter { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.sort_texts(),
+            Plan::Aggregate { input, aggregates, .. } => {
+                let changed = aggregates.iter_mut().map(Aggregate::sort_by_place).fold(false, |any, changed| any | changed);
+                input.sort_by_place() | changed
+            }
+            Plan::Filter { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.sort_by_place(),
         }
     }
 
-    /// Whether its rows can say where others are in a table, so that somebody looks for them there. It's only about the order within a group if a text is put together.
+    /// Whether its rows can say where others are in a table, so that somebody looks for them there. It's only about an order if a text is put together, or if window functions are sorted by it.
     pub fn finds_places(&self) -> bool {
         let has_place = |expr: &Expr| !expr.find(|expr| expr.kind == ExprKind::Place).is_empty();
         let has_own = match self {
             Plan::Aggregate { keys, aggregates, .. } => keys.iter().chain(aggregates.iter().filter(|aggregate| !matches!(aggregate, Aggregate::Concat(_))).flat_map(Aggregate::exprs)).any(has_place),
+            Plan::Window { kept, functions, .. } => kept.iter().chain(functions.iter().flat_map(WindowFunction::exprs)).any(has_place),
             _ => self.own_exprs().into_iter().any(has_place),
         };
         has_own || self.input().is_some_and(Plan::finds_places)

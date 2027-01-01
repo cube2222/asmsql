@@ -633,6 +633,8 @@ pub struct Windows {
     /// How many rows before and after its own one a function needs at most, apart from the first one of the partition, and those with the same place. Everything else is a sum up to one of these rows.
     /// `None` if it can need any row.
     pub reach: Option<[usize; 2]>,
+    /// Whether the rows have to stay in the order of the table, although no key says so. They can't go to disk then. See [`Plan::sort_by_place`](crate::Plan::sort_by_place).
+    pub are_in_table_order: bool,
 }
 
 /// Finds ends of frames for each row, see [`search`](crate::search).

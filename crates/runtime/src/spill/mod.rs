@@ -528,6 +528,11 @@ impl<'a> Spill<'a> {
     }
 
     /// Waits for the IO threads until this is true.
+    /// Waits until everything was written that is on its way.
+    pub fn wait_until_written(&self) -> Result<()> {
+        self.wait_until(|state| state.blocks.is_empty()).map(drop)
+    }
+
     fn wait_until(&self, is_enough: impl Fn(&State) -> bool) -> Result<MutexGuard<'_, State>> {
         let mut state = self.waiting.state.lock().unwrap();
         loop {

@@ -514,6 +514,19 @@ fn printed_results_that_do_not_fit() {
     }
 }
 
+/// A result can be read once the engine is gone, and with it the threads that write to the disk. What these haven't started by then is lost, and whoever reads it would wait forever. So everything is
+/// on disk once a query is done.
+#[test]
+fn results_outlive_the_engine() {
+    let fake = Arc::new(Fake { problem: Problem::Slow(Duration::from_millis(20)), ..Default::default() });
+    let engine = engine_with(2000, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), from: 0, ..Default::default() }, &table());
+    let result = engine.query("SELECT v, t FROM t").unwrap();
+    let written = fake.written.load(Relaxed);
+    drop(engine);
+    assert!(written > 0 && fake.written.load(Relaxed) == written, "the last blocks came after the result");
+    assert_eq!(result.rows.iter().count(), ROWS);
+}
+
 /// Tables that stay for all later statements of a call. These still have to get some memory.
 #[test]
 fn temporary_tables_that_do_not_fit() {

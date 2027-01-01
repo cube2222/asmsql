@@ -6,7 +6,7 @@
 //! If there's too little memory, a thread writes its full chunks to disk, the oldest ones first. Whoever reads the table then only reads the columns that it needs of these.
 
 use crate::{
-    Result, Type,
+    Result, Rows, Type,
     copy::{RowWriter, Target},
     limit::{QueryMemory, Reservation},
     memory::{Bounded, Chunk, MORSEL, MemoryTable, Stretch, wider},
@@ -119,6 +119,14 @@ impl<'a> Making<'a> {
             bytes += before - chunks[number].bytes();
         }
         Ok(bytes)
+    }
+
+    /// The rows of a whole statement. Somebody can read them once the engine is gone, and with it the threads that write to the disk. So all of them have to be there by then.
+    pub fn rows(self, cancel: &Cancel) -> Result<Rows> {
+        let spill = self.on_disk.as_ref().map(|on_disk| Spill::of(on_disk.spill.store(), self.memory, cancel));
+        let (table, _) = self.table(cancel)?;
+        spill.map_or(Ok(()), |spill| spill.wait_until_written())?;
+        Ok(Rows::of_table(table))
     }
 
     /// The table, with the memory that it takes.

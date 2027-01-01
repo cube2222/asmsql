@@ -195,7 +195,7 @@ impl<'a> Execution<'a> {
             Then::Return(columns) => {
                 let (names, types) = columns.into_iter().unzip();
                 let rows = match making {
-                    Some(making) => Rows::of_table(making.table(cancel)?.0),
+                    Some(making) => making.rows(cancel)?,
                     None => rows,
                 };
                 // For `COPY`, it's only how many rows there were.

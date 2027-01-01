@@ -6,6 +6,7 @@ use crate::{
     broken::catch,
     chosen::ChosenTable,
     copy::{Copy, Target},
+    groups_there::TablesOfGroups,
     limit::{QueryMemory, Reservation},
     made::{Making, OnDisk},
     progression::ProgressionTable,
@@ -15,8 +16,8 @@ use crate::{
     union::UnionTable,
     unnest::UnnestTable,
 };
-use compiler::{Added, AskForGroups, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, GroupsOfTable, Joins, Known, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing, seed_for_file};
-use std::{any::Any, cell::Cell, collections::HashMap, sync::{Arc, Mutex}, time::Instant};
+use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, Known, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing, seed_for_file};
+use std::{any::Any, cell::Cell, collections::HashMap, sync::Arc, time::Instant};
 
 /// One in so many bytes of the memory limit is for the chunks of a stored result that all threads fill at the same time, if these can go to disk.
 const CHUNKS_SHARE: usize = 32;
@@ -36,8 +37,8 @@ pub struct Execution<'a> {
     /// The tables of the statement, and what they are called there.
     tables: &'a [Arc<Table>],
     names: &'a [String],
-    /// More tables, which are [groups](extension::Table::grouped) that some of them make. Their numbers come after those.
-    groups: Arc<Mutex<Vec<(Arc<Table>, String)>>>,
+    /// More tables, which are groups that some of them make. Their numbers come after those.
+    groups: TablesOfGroups,
     memory: &'a QueryMemory,
     /// What it says while it runs, see [`Notes`].
     notes: Notes,
@@ -53,7 +54,7 @@ pub struct Execution<'a> {
 
 impl<'a> Execution<'a> {
     pub fn new(engine: &'a Engine, tables: &'a [Arc<Table>], memory: &'a QueryMemory, notes: Notes) -> Self {
-        Execution { engine, tables, names: &[], groups: Arc::default(), memory, notes, stored: HashMap::new(), on_disk: None, copy: None, seed: 0 }
+        Execution { engine, tables, names: &[], groups: TablesOfGroups::default(), memory, notes, stored: HashMap::new(), on_disk: None, copy: None, seed: 0 }
     }
 
     pub fn copying(self, copy: Option<&'a Copy<'a>>) -> Self {
@@ -83,7 +84,7 @@ impl<'a> Execution<'a> {
         let options = OptimizerOptions { takes_notes: self.notes != Notes::None, explains: self.notes == Notes::WithPlans, ..self.engine.options.optimizer.clone() };
         let source = |(number, table): (usize, &Arc<Table>)| {
             let name = self.names.get(number).cloned().unwrap_or_default();
-            let groups = self.ask_for_groups(table, &name, options.explains);
+            let groups = self.groups.of(table, &name, self.tables.len(), options.explains);
             let source = Source { groups, ..table.source(name) };
             if options.explains { source.with_columns(&table.schema()) } else { source }
         };
@@ -109,24 +110,6 @@ impl<'a> Execution<'a> {
                 return Ok(result);
             }
         }
-    }
-
-    /// How to ask a table for groups. Only those that aren't made of files could have any.
-    fn ask_for_groups(&self, table: &Arc<Table>, name: &str, explains: bool) -> Option<AskForGroups> {
-        if !matches!(&**table, Table::Files(table) if !table.has_files) {
-            return None;
-        }
-        let (table, name, groups, first) = (table.clone(), format!("groups of {name}"), self.groups.clone(), self.tables.len());
-        Some(AskForGroups::new(move |wanted| {
-            let Table::Files(table) = &*table else { unreachable!("it's only for these") };
-            let made: Table = table.grouped(wanted)?.into();
-            let source = made.source(name.clone());
-            let source = if explains { source.with_columns(&made.schema()) } else { source };
-            let mut groups = groups.lock().unwrap();
-            let of_table = GroupsOfTable { number: first + groups.len(), source, facts: made.facts() };
-            groups.push((Arc::new(made), name.clone()));
-            Some(of_table)
-        }))
     }
 
     /// Returns the result of the statement if that's what this part makes.
@@ -392,7 +375,7 @@ impl<'a> Execution<'a> {
     /// For the record.
     fn name(&self, origin: &Origin) -> String {
         match origin {
-            Origin::Table(number) if let Some(groups) = number.checked_sub(self.tables.len()) => self.groups.lock().unwrap()[groups].1.clone(),
+            Origin::Table(number) if let Some(groups) = number.checked_sub(self.tables.len()) => self.groups.name(groups),
             Origin::Table(number) => self.names.get(*number).cloned().unwrap_or_default(),
             Origin::Stored(part) => format!("part {part}"),
             Origin::Union { sides, .. } => sides.iter().map(|side| self.name(&side.origin)).collect::<Vec<_>>().join(" ∪ "),
@@ -407,7 +390,7 @@ impl<'a> Execution<'a> {
 
     fn table(&self, origin: &Origin, facts: &Facts) -> Arc<Table> {
         match origin {
-            Origin::Table(number) if let Some(groups) = number.checked_sub(self.tables.len()) => self.groups.lock().unwrap()[groups].0.clone(),
+            Origin::Table(number) if let Some(groups) = number.checked_sub(self.tables.len()) => self.groups.table(groups),
             Origin::Table(number) => self.tables[*number].clone(),
             Origin::Stored(part) => self.stored[part].0.clone(),
             Origin::Constants(constants) => Arc::new(constant_table(constants, facts).into()),

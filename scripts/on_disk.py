@@ -81,8 +81,11 @@ def run(job):
         test, settings = ["every_query_on_disk", "--ignored"], {"QUERIES": name, "PART": f"{part}/{PARTS[name]}", "ON_DISK": str(seed), "SEEN": ",".join(SEEN)}
     for _ in range(3):
         done = subprocess.run([heavy, "timeout", "300", program, *test, "--nocapture"], cwd=repo / "crates/runtime", env={**os.environ, **settings}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        # Two results of 2 GB can be there for each query. If that was too much, one query runs at a time.
+        if done.returncode == 143:
+            settings["AT_ONCE"] = "1"
         # It was stopped because others needed the memory.
-        if done.returncode != 75:
+        elif done.returncode != 75:
             break
     lines = done.stdout.splitlines()
     result = next((line[7:] for line in lines if line.startswith("RESULT ")), None) or f"{name} {part}: " + next((line for line in lines if line.startswith("test result")), "no result")

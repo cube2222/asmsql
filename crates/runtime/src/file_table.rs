@@ -217,6 +217,16 @@ impl FileTable {
         self.contents.most_keys()
     }
 
+    /// See [`extension::Table::different`].
+    pub fn different(&self, column: usize) -> Option<f64> {
+        self.contents.different(column)
+    }
+
+    /// See [`extension::Table::is_exact`].
+    pub fn is_exact(&self, conditions: &Hints) -> bool {
+        self.contents.is_exact(conditions)
+    }
+
     /// See [`extension::Table::grouped`]. Only for a table without files.
     pub fn grouped(&self, wanted: &Grouping) -> Option<FileTable> {
         let groups = self.contents.clone().grouped(wanted)?;

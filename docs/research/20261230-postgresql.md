@@ -185,6 +185,22 @@ With 10,000 at once, PostgreSQL goes through the whole table.
 
 ## Whole queries within PostgreSQL
 
+<a id="groups-over-a-network"></a>
+**Over a slow network, groups are up to nine times as fast** as sending all rows, and that's what matters if the server isn't on the same machine. All connections went through a proxy that lets so many bytes through in a second, and makes each round trip take 1 ms. The middle of three runs, in ms, alone on 2027-01-01:
+
+| | Groups come | Rows come | DuckDB, handing over | DuckDB without that |
+|---|---|---|---|---|
+| **1 Gbit/s:** Q1 without calculations | 379 | 3,400 | 417 | 3,361 |
+| Q1 | 498 | 4,000 | 869 | 4,014 |
+| By supplier, 10,000 groups | 332 | 1,800 | 338 | 1,788 |
+| By month | 269 | 1,400 | 358 | 1,418 |
+| **10 Gbit/s:** Q1 without calculations | 379 | 417 | 418 | 462 |
+| Q1 | 500 | 472 | 870 | 510 |
+| By supplier, 10,000 groups | 297 | 231 | 339 | 289 |
+| By month | 264 | 244 | 358 | 286 |
+
+With 10 Gbit/s, sending 185 MB takes 150 ms, but the server prepares the next rows meanwhile. So rows are still faster for some queries then. By supplier, both are about the same with 5 Gbit/s.
+
 **DuckDB 2.0.1 hands over whole queries** if its extension can translate everything in them: joins, groups, conditions and functions. Only the result comes back then, with a single `COPY`. The setting is `pg_enable_remote_pushdown`, and it's on by default. `pg_debug_show_queries` shows what it sends. If anything can't be translated, such as `approx_count_distinct`, it reads all pages in ranges, as before. A small table that's in DuckDB doesn't change that: its keys aren't passed on.
 
 | | Server, CPU time | Elapsed |
@@ -217,10 +233,33 @@ Ours don't include putting the groups of all ranges together. For 90,001 groups,
 | By order, 1.5M groups | 254 | 225 | 1,222 | 238 |
 | `orders` by customer, 100,000 groups | 67 | 69 | 274 | 71 |
 
-- **Without a network in between, it hardly makes a difference,** because the server is busy for as long in both cases. But the second query sends 332 MB as rows, and a few KB as groups. With 1 Gbit/s, sending these rows would take 2.7 s.
-- **By supplier, it takes 26% longer here.** That's 185 MB of rows, and about 6 MB as groups of each range. So it's faster with any network below 25 Gbit/s.
+- **Without a network in between, it hardly makes a difference,** because the server is busy for as long in both cases. But the second query sends 332 MB as rows, and a few KB as groups.
+- **By supplier, it takes 26% longer here.** That's 185 MB of rows, and about 6 MB as groups of each range. [Over a network](#groups-over-a-network), it depends on how fast that is.
 - **By part and by order, our scan sends rows after all.** At first, we compared the number of groups with the rows of the whole table, and these two took 469 and 353 ms. Now it's about [a single range](../workdocs/postgresql.md#groups-and-totals).
 - **`GROUP BY l_shipdate` takes DuckDB 1 ms,** because PostgreSQL uses the index on that column for `ORDER BY l_shipdate LIMIT 10`, and stops after 10 days. We make all groups. Handing over the order and the limit together with the groups would do the same for us.
+
+<a id="calculations-of-groups"></a>
+**Calculations** work with more keys: the server groups by everything that a calculation is about, such as the discount, and we calculate it for each group. On the same machine, without a network, the best of three runs in ms:
+
+| | Groups come | Rows come | DuckDB, handing over | DuckDB without that |
+|---|---|---|---|---|
+| Q1, with up to 396 groups for each range instead of 4 | 462 | 460 | 845 | 428 |
+| Q6, with 3 instead of 1 | 127 | 128 | 185 | 87 |
+| By month, with 2,526 days | 235 | 226 | 334 | 227 |
+| `WHERE l_shipmode LIKE '%AIL'` | 260 | 244 | 178 | 237 |
+| `sum(CASE WHEN l_shipmode IN (...) THEN ... END)` and a `FILTER` | 319 | 304 | 327 | 310 |
+| `sum(l_extendedprice * l_quantity)`, by the quantity | 300 | 276 | 303 | 274 |
+
+**DuckDB takes nearly twice as long for Q1 if it hands it over,** because PostgreSQL then multiplies decimals twice for each row, and that's slow. We multiply 396 times for each range.
+
+**Timestamps are rounded down there, and that takes longer on the same machine** than sending them, because `date_trunc` with a time zone is slow. 6M events of a year, mixed, in Warsaw's time, the best of three runs in ms:
+
+| | Groups come | Rows come | DuckDB, handing over | DuckDB without that |
+|---|---|---|---|---|
+| By month, so 8,785 hours for the server | 307 | 188 | 1,019 | 287 |
+| By minute, where we choose rows | 187 | 187 | 481 | 347 |
+
+These rows have about 30 bytes each, so nearly 200 MB in all. Over a network with 1 Gbit/s, it's the other way around.
 
 **It changes results.** With another order of texts than that of their bytes, such as `COLLATE "en-US-x-icu"`, `max(w)` over apple, Banana, cherry and Zebra is `Zebra` if it's handed over, and otherwise `cherry`. `w < 'a'` finds nothing or two rows. DuckDB hands over all of this without looking at the collation.
 

@@ -85,6 +85,8 @@ pub struct KeyCount {
     pub keys: BTreeSet<usize>,
     pub rows: usize,
     pub different: usize,
+    /// Otherwise, only some of the rows were counted, because others are on disk. Then there can be far more keys than this.
+    pub is_exact: bool,
 }
 
 /// What a query was before some of its tables were grouped, in case a value fails.
@@ -97,6 +99,10 @@ pub(super) struct Before {
 }
 
 impl Before {
+    pub(super) fn new(plan: Plan, outputs: Vec<usize>) -> Before {
+        Before { plan, outputs, pairs: None }
+    }
+
     /// The stored results that it reads.
     pub(super) fn results(&self) -> Vec<usize> {
         self.plan.tables().into_iter().flat_map(|(origin, _)| origin.stored()).collect()
@@ -186,7 +192,8 @@ impl Planner<'_> {
             let certain = saved(values.iter().map(|values| values.most).product(), FAR_BETTER);
             // Keys can belong together, such as an order and its customer. So there may only be as many groups as one of them has values.
             let by_guess = saved(values.iter().map(|values| values.likely).fold(1.0, f64::max), FAR_BETTER_BY_GUESS);
-            let most = (is_adaptive && certain <= 0.0).then_some((most_rows / ROWS_PER_GROUP) as usize + 1);
+            let is_certain = certain > 0.0 && state.pairs.iter().flat_map(|pairs| &pairs.counted).all(|counted| counted.is_exact);
+            let most = (is_adaptive && !is_certain).then_some((most_rows / ROWS_PER_GROUP) as usize + 1);
             all.push((certain.max(by_guess), most, own, grouped));
         }
         let (_, most, tables, grouped) = match self.options.grouping {
@@ -310,7 +317,7 @@ impl Plan {
 impl Aggregate {
     /// Whether the order of the rows can decide about the result. For texts that each count once, that's where they first come, or which one is first if their own order says that they
     /// are the same. Subqueries about a single table promise that, and can be a join here, but a join in the query itself doesn't.
-    fn depends_on_order(&self) -> bool {
+    pub(super) fn depends_on_order(&self) -> bool {
         let is_sorted = |of: &TextOfRows| of.order.iter().any(|key| key.expr == of.text || key.expr == *collected(&of.text).0);
         match self {
             Aggregate::Concat(of) if of.is_distinct => !of.is_of_join && !is_sorted(of),

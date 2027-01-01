@@ -12,7 +12,7 @@ use crate::{
     scan::{CONNECTIONS, MOST_NUMBERS, Output, PAGES_PER_CONNECTION, Plan},
     types::{Conversion, Reading, Sent, quoted},
 };
-use extension::{Bounds, Column, Estimate, Facts, Partial, Schema, Type};
+use extension::{Bounds, Column, Estimate, Facts, Key, Partial, Rounding, Schema, TimeUnit, Type, calendar::{DAY, HOUR, SECOND, days}};
 
 /// If there are more groups than this part of the rows, it's better to send the rows.
 const MOST_GROUPS: f64 = 0.1;
@@ -57,7 +57,7 @@ struct Of<'a> {
 
 impl Grouped {
     /// The columns are numbered among those that can be [read](crate::types::readable). `None` if the server can't do all of it, or if that wouldn't mean the same.
-    pub fn new(relation: &Relation, readable: &[(usize, Reading)], keys: &[usize], partial: &[Partial]) -> Option<Grouped> {
+    pub fn new(relation: &Relation, readable: &[(usize, Reading)], keys: &[Key], partial: &[Partial]) -> Option<Grouped> {
         let of = |number: usize| {
             // The one after them is the number of a row.
             let (place, reading) = readable.get(number)?;
@@ -67,10 +67,13 @@ impl Grouped {
             Some(Of { name, sql: compared(name, &reading), reading, is_never_null: *is_never_null })
         };
         let mut outputs = vec![];
-        for key in keys {
-            let Of { name, sql, reading, is_never_null } = of(*key)?;
+        for Key { column, rounding } in keys {
+            let Of { name, mut sql, reading, is_never_null } = of(*column)?;
             if !can_be_key(&reading) {
                 return None;
+            }
+            if let Some(rounding) = rounding {
+                sql = rounded(&sql, &reading, *rounding)?;
             }
             outputs.push(Output { name: name.into(), row: sql.clone(), sql, reading, is_nullable: !is_never_null, of_values: None });
         }
@@ -84,7 +87,7 @@ impl Grouped {
                 Partial::Max(column) => extreme(&of(column)?, false, has_keys)?,
             });
         }
-        let expected = ExpectedGroups::new(relation, &outputs[..keys.len()]);
+        let expected = ExpectedGroups::new(relation, &outputs[..keys.len()], keys);
         Some(Grouped { keys: outputs[..keys.len()].iter().map(|output| output.sql.clone()).collect(), outputs, expected })
     }
 
@@ -123,13 +126,17 @@ impl Grouped {
 }
 
 impl ExpectedGroups {
-    fn new(relation: &Relation, keys: &[Output]) -> Option<ExpectedGroups> {
+    fn new(relation: &Relation, outputs: &[Output], keys: &[Key]) -> Option<ExpectedGroups> {
         let rows = relation.estimated_rows?.max(1.0);
         let (mut everywhere, mut in_order) = (1.0, 1.0);
-        for key in keys {
-            let Estimates { different, order, .. } = relation.columns.iter().find(|column| column.name == key.name)?.estimates.as_ref()?;
+        for (output, key) in outputs.iter().zip(keys) {
+            let Estimates { different, order, ends, .. } = relation.columns.iter().find(|column| column.name == output.name)?.estimates.as_ref()?;
             // It's a part of the rows if it's negative.
-            let different = if *different < 0.0 { -different * rows } else { *different };
+            let mut different = if *different < 0.0 { -different * rows } else { *different };
+            if let (Some(rounding), Some([first, last])) = (key.rounding, ends) {
+                let length = moment(last)?.saturating_sub(moment(first)?);
+                different = different.min(length as f64 / rounding.unit.micros() as f64 + 1.0);
+            }
             *if order.is_some_and(|order| order.abs() > IN_ORDER) { &mut in_order } else { &mut everywhere } *= different.max(1.0);
         }
         let has_ranges = relation.pages.is_some_and(|pages| pages.all > PAGES_PER_CONNECTION);
@@ -182,6 +189,38 @@ fn compared(name: &str, reading: &Reading) -> String {
     // Only these have a collation. Enums and `name` don't, or always the right one.
     let is_text = matches!(reading.from.0, 25 | 1043);
     if is_text { format!("{sql} COLLATE \"C\"") } else { sql }
+}
+
+/// A timestamp that's rounded down. The server does that in the time zone of the session, and that's always UTC.
+fn rounded(sql: &str, reading: &Reading, Rounding { unit, from }: Rounding) -> Option<String> {
+    let is_zoned = match reading.from.0 {
+        1114 => false,
+        1184 => true,
+        _ => return None,
+    };
+    let truncated = |unit: &str| format!("date_trunc('{unit}', {sql})");
+    let rounded = match unit {
+        TimeUnit::Second => truncated("second"),
+        TimeUnit::Minute => truncated("minute"),
+        // The minute of an infinite one is null.
+        TimeUnit::QuarterHour => format!("CASE WHEN isfinite({sql}) THEN {} + floor(date_part('minute', {sql}) / 15) * interval '15 minutes' ELSE {sql} END", truncated("hour")),
+        TimeUnit::Hour => truncated("hour"),
+        TimeUnit::Day => truncated("day"),
+    };
+    if from == i64::MIN {
+        return Some(rounded);
+    }
+    let start = format!("to_timestamp({})", from.div_euclid(SECOND) + 1);
+    let start = if is_zoned { start } else { format!("({start} AT TIME ZONE 'UTC')") };
+    Some(format!("CASE WHEN {sql} >= {start} THEN {rounded} ELSE {sql} END"))
+}
+
+/// About which moment this is, in microseconds. It's from the statistics, and looks like `2024-05-01` or `2024-05-01 12:34:56.789+00`.
+fn moment(text: &str) -> Option<i64> {
+    let (date, time) = text.split_once(' ').unwrap_or((text, ""));
+    let [year, month, day] = date.split('-').map(|part| part.parse().ok()).collect::<Option<Vec<i64>>>()?[..] else { return None };
+    let hour: i64 = time.get(..2).and_then(|hour| hour.parse().ok()).unwrap_or(0);
+    (!text.ends_with("BC") && (1..=12).contains(&month)).then(|| days(year, month, day) * DAY + hour * HOUR)
 }
 
 /// Whether two values are the same for the server if they are for us, and the other way around.
@@ -260,6 +299,14 @@ mod tests {
     /// How many different values some keys of a table have: those that are everywhere, and those by which it's stored.
     fn expected(rows: f64, everywhere: f64, in_order: f64) -> ExpectedGroups {
         ExpectedGroups { rows, groups: everywhere * in_order, everywhere, in_order, rows_of_range: ROWS_OF_RANGE }
+    }
+
+    #[test]
+    fn moments_of_statistics() {
+        assert_eq!(moment("1970-01-02"), Some(DAY));
+        assert_eq!(moment("1970-01-02 05:59:59.5+00"), Some(DAY + 5 * HOUR));
+        assert_eq!(moment("12024-01-01 00:00:00"), Some(days(12024, 1, 1) * DAY));
+        assert!([moment("infinity"), moment("0044-03-15 BC"), moment("")].iter().all(Option::is_none));
     }
 
     #[test]

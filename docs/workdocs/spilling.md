@@ -8,8 +8,8 @@ Designed on 2026-12-29.
 | 2. Smaller blocks | Built, see [below](#step-2-smaller-blocks-built) |
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
 | 4. Joins | Inner, left and full joins, `EXISTS`, `NOT EXISTS` and `IN` are built, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
-| 5. Results between parts | Built, except that chunks stay until the part that reads them is over, see [below](#results-between-parts) |
-| 6. Window functions | Not started. [What's planned](#what-step-3-leaves-open) |
+| 5. Results between parts | Built, see [below](#results-between-parts) |
+| 6. Window functions | Designed, see [below](#step-6-window-functions-designed-not-started) |
 
 **To continue,** start with what's left open in [step 1](#what-step-1-leaves-open) and [step 3](#what-step-3-leaves-open). `runtime/src/spill/` knows nothing about groups or sorting, so joins can use it as it is: it writes rows with their texts, reads them again, waits for the disk, and chooses what goes there (`Chosen`).
 
@@ -205,7 +205,7 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 ### What step 3 leaves open
 
-- **Window functions** still have to fit. They sort by the keys of their partitions first. So ranges would only end between two of these, and each range is calculated on its own. A single window partition would still have to fit, and so would everything in windows without `PARTITION BY`.
+- **Window functions** still have to fit. That's [step 6](#step-6-window-functions-designed-not-started).
 - **Writing Parquet needs more than sorting.** The same 1.5M rows need 60 MB if they go to a Parquet file, because its row groups are put together in memory. Without sorting, it's 25.
 - **Printing a sorted result** could work like `COPY`, part by part. Until then, the whole result has to fit.
 - **Sorted CSV and JSON files:** their lines are made before sorting, so the lines go to disk, and not the narrow rows.
@@ -255,18 +255,17 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 - **The one with both comments works with 125 MB,** and the one with orders and suppliers with 500 MB, in 20 of 20 runs each. With 250 MB, the latter always fails, in all three. With so many combinations of parts, the blocks for waiting rows alone take half of the memory. One table after the other would help there.
 - **Between 500 and 250 MB, the chain writes 17 times as much.** Orders carry the comments of their customers once these are on disk, so everything after that is larger.
 
-**What fails** (TPC-H and TPC-DS at scale factor 5, with `--spill`). Before is without any joins on disk, on 2026-12-30.
+**What fails** (TPC-H and TPC-DS at scale factor 5, with `--spill`, one run each on 2026-12-31). The first column of ours is without any joins on disk, on 2026-12-30, and the second one without [results on disk](#results-between-parts).
 
-| | Limit | Ours, before | Ours | DuckDB |
-|---|---|---|---|---|
-| TPC-H | 200 MB | Q10 | None | Q10 and Q13 |
-| | 100 MB | Q9 and Q10 | None | 11 of 22, among them both of these |
-| | 50 MB | Q9, Q10 and Q21 | None | All but Q1 and Q6 |
-| TPC-DS | 400 MB | Q78 | Q78 | Q78 |
-| | 100 MB | Q4, Q11, Q14, Q51, Q64, Q67, Q74, Q75, Q78, Q87, Q95 and Q97 | The same without Q64, Q74 and Q95. But Q74 and Q23 did once in 10 runs each | 28 of 99, among them all of these but Q97 |
+| | Limit | Ours, before joins | Ours, before results | Ours | DuckDB |
+|---|---|---|---|---|---|
+| TPC-H | 200 MB | Q10 | None | Not tried again | Q10 and Q13 |
+| | 100 MB | Q9 and Q10 | None | None | 10 or 11 of 22, among them both of these |
+| | 50 MB | Q9, Q10 and Q21 | None | None | All but Q1 and Q6 |
+| TPC-DS | 400 MB | Q78 | Q78 | None | Q78, and Q74 in one of two runs |
+| | 100 MB | Q4, Q11, Q14, Q51, Q64, Q67, Q74, Q75, Q78, Q87, Q95 and Q97 | The same without Q64, Q74 and Q95. But Q74 and Q23 did once in 10 runs each | Q51 and Q67 | 28 to 31 of 99, among them all of these but Q97 |
 
-- **Q4 and Q11** group large results, and their groups, results and joined tables all need memory at the same time.
-- **Q51** fails because of its window functions, and Q67 in a grouping. Five others failed because of [results that are stored between parts](#results-between-parts), which is fixed.
+- **Q51** fails because of its window functions, and Q67 in a grouping. All others that failed had large [results between parts](#results-between-parts).
 
 **Without the flag, nothing got measurably slower:** 1,798 and 1,794 ms of CPU time for TPC-H, 5,964 and 5,994 for TPC-DS, 5,423 and 5,281 for ClickBench, and 1,912 and 1,914 for our own queries about groups. Memory is within 2%.
 
@@ -280,7 +279,7 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
   - The texts of rows that went to disk were only gone together with those of the rows that stay. Now the latter get copies of theirs.
   - Threads only looked at the memory once a chunk was full, which was about the size of its rows without their texts. With short rows and long texts, each thread could have several MB by then.
 - **The most matches of a key** come from counters by hash, so they're an upper limit. If that's too coarse, sums have 128 bits.
-- **What's turned off once a table is on disk:** grouping by row numbers, grouping before the lookups, and stopping at too many pairs. In memory, a query that stops starts again, and groups some tables before they're joined. One of the random queries has 1.6 trillion pairs, and takes 1.2 s in memory. With 30 MB and a disk, it didn't end within two minutes.
+- **What's turned off once a table is on disk:** grouping by row numbers, and grouping before the lookups.
 
 ### What's planned for the rest
 
@@ -289,26 +288,26 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 - **In the table that looks up,** that's no problem, because its rows are read block by block.
 - **In the stored table,** a partition that's too large is already split by more bits. If that doesn't help, it's loaded in pieces, and the rows of the other table are read again for each piece. All of these pairs have to be made anyway, so that hardly matters. It only works for inner joins.
 
-**If there are far too many pairs** (planned, next): in memory, a join counts its pairs. Once there are 33 million and far more than rows, and what's left would take four times as long as everything so far, the query [starts again](../architecture/joins-and-subqueries.md) and groups some tables first. With a table on disk, that's turned off. What's possible when:
+**If there are far too many pairs,** a query [starts again](../architecture/joins-and-subqueries.md), and groups some tables before they're joined. In memory, that's once there are 33 million pairs and far more than rows, and what's left would take four times as long as everything so far. With tables on disk:
 
 | | What's known | What can still be done |
 |---|---|---|
 | While the last table is read | The pairs of the partitions in memory. For rows that wait, only an upper limit from the counters, where about eight keys share one | Start again. All rows that were passed on are in groups or sums, because only then there's another way |
-| Before the rounds | How many rows wait | The same |
-| During the rounds | The pairs of all rounds so far, and for how many rows. Each round has other keys, so a few of them say little about the rest if some keys are very frequent | The same. The waiting rows and the partitions on disk are thrown away |
-| If nothing can be grouped first, or it was tried already | The same | Only go on. The record can say how many pairs are expected |
+| During the rounds | The pairs of all rounds so far, for how many rows, and how many rows still wait. A few rounds say little about the rest if some keys are very frequent, because each round has other keys | The same. The waiting rows and the partitions on disk are thrown away |
+| If nothing can be grouped first, or it was tried already | The same | Only go on |
 
-1. **Count in the rounds as well,** with the number of rows that wait instead of the rows of the table. That's the same rule as in memory, so nothing starts again that wouldn't in memory. It's also the only step that's needed for the query above: its first 33 million pairs come after a moment.
-2. **Say how many different keys a table has if most of it is on disk.** The planner needs that to choose what's grouped first. The partitions that were loaded give an estimate.
-3. **A note in the record** if a join has over a billion pairs and can't change course. No error, because the same query would also go on in memory.
-4. **Only if that isn't enough:** use the counters before the first round. With eight keys for each, they're too coarse to give up a query because of them.
+- **It's the same rule in both,** so nothing starts again that wouldn't in memory. In the rounds, the rows that wait count instead of those of the table.
+- **A table that carries the matches of another one** is stored with a row for each of these. In memory, it only has the number of the key, and the pairs are made at the end. So with a disk, far too many of them can also be stored, and that's counted as well. Storing takes far longer, so it already looks after 2 million.
+- **Rows are counted one by one now,** also in memory. Before, a batch of 2,048 rows counted as a whole once a thread started with it. In the query with 1.6 trillion pairs, each row has 40 million, and with a disk, only some thousand rows are left at the end. So nearly all of them counted as done after the first batch of each thread, and nothing ever stopped. Nothing stops before there are 64 rows, because one with many pairs says nothing about the others. But after 300 ms, it doesn't wait for them any longer.
+- **How many different keys a table has** is an estimate then, from the partitions that were in memory by then. The planner knows that. So the query that groups a table first has a limit, and if there are more groups, its table is joined as it is. If less than a 20th of the rows were in memory, the planner goes by what it knew before.
+- **Not done:** using the counters before the first round. With eight keys for each, they're too coarse to give up a query because of them. A note in the record if a join has over a billion pairs and can't change course is missing as well.
 
 **The other kinds of joins** can do the same, because everything about a key is in one partition. Inner joins without an equality are loaded in pieces.
 
 **What can't go to disk:** other joins without an equality, totals over ranges without pairs, recursions, and queries where the order of the last table matters, such as `string_agg` without `ORDER BY`. The error says which table has to fit.
 
 <a id="results-between-parts"></a>
-## Step 5: results between parts (three of four steps are built)
+## Step 5: results between parts (built)
 
 A result that another part reads, such as a subquery with groups or a `WITH`, has to fit into memory today.
 
@@ -318,7 +317,7 @@ A result that another part reads, such as a subquery with groups or a `WITH`, ha
 |---|---|---|
 | Q97 | 2.7M and 1.4M rows with two numbers | once |
 | Q78 | 2.4M, 1.3M and 0.7M rows with groups and sums | once |
-| Q51 | 2.3M and 0.7M rows. Its window functions also need all rows at once, which is [step 6](#what-step-3-leaves-open) | once |
+| Q51 | 2.3M and 0.7M rows. Its window functions also need all rows at once, which is [step 6](#step-6-window-functions-designed-not-started) | once |
 | Q87 | 1.4M and 0.7M rows with names, for `EXCEPT` | once, and smaller ones twice |
 | Q75 | 0.5M, 0.3M and 0.1M rows with seven columns | once |
 | Q14 | lists of items, for a `WITH` | twice |
@@ -399,7 +398,7 @@ No, but both start in the same place. [That plan](stored-results.md) would add a
 1. Chunks of different lengths in tables in memory: built.
 2. Threads make the columns: built.
 3. Chunks on disk, where only the columns that are needed are read: built.
-4. **Chunks are gone once they were read** for the last time. Today, a result is only gone before the next part starts. (`Planner::is_needed`) It isn't possible if the part that reads it may run again in another way, for example because it needed too much memory.
+4. Chunks are gone once they were read for the last time: left out. It can't save more than the third of the limit that results may have in memory. It also isn't possible if the part that reads them may run again in another way, for example because it needed too much memory. Today, a result is only gone before the next part starts. (`Planner::is_needed`)
 
 **Tests:** `uneven_joins` gets a `WITH` that's used once or twice, `UNION ALL`, `INTERSECT` and `EXCEPT`, and groups whose result is joined. The end-to-end suite runs with everything on disk already.
 
@@ -409,6 +408,26 @@ No, but both start in the same place. [That plan](stored-results.md) would add a
 SELECT count(*), sum(t1.id), min(t0.s), max(t1.t) FROM t1 FULL JOIN t0 ON t0.k = t1.k
 WHERE NOT EXISTS (SELECT * FROM t0 AS e WHERE e.j->'t' = t1.j->'t')
 ```
+
+## Step 6: window functions (designed, not started)
+
+**What happens today:** all rows are collected, sorted by the keys of `PARTITION BY` and then of `ORDER BY`, and a few passes over neighboring rows give the values. ([`windows.rs`](../../crates/runtime/src/sort/windows.rs)) The rows are there twice for that. Then the whole result is there as rows, and becomes columns if another part reads it. Q51 of TPC-DS fails with 100 MB because of that.
+
+**What others do:** DuckDB [splits rows by the hash of their partition](https://duckdb.org/2021/10/13/windowing.html) into 1,024 pieces, and sorts each of them. That article says that this also works for partitions that are larger than memory, but not how.
+
+**The plan:**
+
+1. **Rows are split by the hash of the keys in `PARTITION BY`,** with what groups and joins on disk use already (`RowsOnDisk`). So all rows of a window partition are in the same part. Ranges, as for sorts, would need another kind of splitter that never ends within a partition, and texts would make that hard. The order between partitions doesn't matter, because we don't promise any.
+2. **As always, only once memory gets scarce,** and the last parts go first. If everything fits, nothing changes.
+3. **At the end, one part after the other** is loaded, and calculated as if it was all there is. If several parts are small enough, each thread takes one.
+4. **What's calculated goes to a stored result right away,** so that it becomes columns, and can go to disk itself. Today, that isn't possible with window functions. For everybody, this saves having the result twice.
+5. **What's still too large then:** a part with several partitions is split again by more bits of the hash. A single partition has to fit.
+
+**Without `PARTITION BY`,** all rows are one partition, so they have to fit at first. Common ones could work without that later: rows are sorted in ranges on disk as for `ORDER BY`, and `row_number`, `rank` and running sums only need a few numbers from the range before. `lag` with a small distance needs a few rows. Frames with an end that depends on later rows need more.
+
+**Tests:** `windows.rs` has random queries already, and gets engines that put everything on disk, as groups and sorts have. Rows with the same place in the order can come in another order from disk, so `row_number` can differ there. That's open in SQL, but a comparison has to know it.
+
+**Measured with:** Q51 and Q67 of TPC-DS at scale factor 5, and window functions over 30M rows with less and less memory, next to DuckDB.
 
 ## Tests
 

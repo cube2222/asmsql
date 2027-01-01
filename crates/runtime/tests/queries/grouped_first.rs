@@ -1,7 +1,7 @@
 //! Tables that are grouped before they are joined, because each of their rows would come many times otherwise. Compared with DuckDB, and with the same queries without it.
 
 use crate::{common::*, memory::table, once::add_once, subqueries::{TABLES, compare_fixed, compare_rewritten}};
-use runtime::{Engine, GroupingTables, JoinOptions, ManyPairs, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, QueryResult, Type};
+use runtime::{Engine, GroupingTables, JoinOptions, ManyPairs, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, QueryResult, SpillOptions, Type};
 
 /// The fixed ones run with every way to group tables that's possible, one after the other.
 #[test]
@@ -199,9 +199,9 @@ fn random_groups() {
 }
 
 /// An engine for these tests, with little memory.
-fn engine_with(optimizer: OptimizerOptions, many_pairs: ManyPairs, tables: &[(&str, Vec<(&str, MemoryColumn)>)]) -> Engine {
+fn engine_with(optimizer: OptimizerOptions, many_pairs: ManyPairs, spill: SpillOptions, tables: &[(&str, Vec<(&str, MemoryColumn)>)]) -> Engine {
     let joins = JoinOptions { many_pairs, ..Default::default() };
-    let mut engine = Engine::new(Options { threads: 3, query_memory: 100 << 20, optimizer, joins, record: true, ..Default::default() });
+    let mut engine = Engine::new(Options { threads: 3, query_memory: 100 << 20, optimizer, joins, spill, record: true, ..Default::default() });
     for (name, columns) in tables {
         engine.add(*name, MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
     }
@@ -226,23 +226,32 @@ fn says(result: &QueryResult, what: &str) -> bool {
 #[test]
 fn far_too_many_pairs() {
     const ROWS: i64 = 200_000;
-    let tables = |name| (name, vec![("k", numbers(ROWS, |row| row % 4)), ("s", texts(ROWS, |row| row % 4)), ("x", numbers(ROWS, |row| row % 10))]);
-    let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), &[tables("a"), tables("b")]);
+    let table = |name, rows| (name, vec![("k", numbers(rows, |row| row % 4)), ("s", texts(rows, |row| row % 4)), ("x", numbers(rows, |row| row % 10))]);
     let expected: Vec<Vec<Option<i128>>> = (0..4).map(|k| {
         let (rows, sum) = (ROWS as i128 / 4, (0..ROWS).filter(|row| row % 4 == k).map(|row| row % 10).sum::<i64>() as i128);
         vec![Some(k as i128), Some(rows * rows), Some(sum * rows), Some(sum * sum)]
     }).collect();
-    let run = |sql: &str| {
-        let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert_eq!(rows(&result), expected, "{sql}");
-        assert!(says(&result, "groups some tables"), "{sql}");
-        result
-    };
-    let result = run("SELECT a.k, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.k = a.k GROUP BY a.k ORDER BY 1");
-    assert!(!says(&result, "far too many pairs"));
-    // Nobody knows how many different texts there are. So that's only found out while they are joined.
-    let result = run("SELECT right(a.s, 1)::BIGINT, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.s = a.s GROUP BY a.s ORDER BY 1");
-    assert!(says(&result, "far too many pairs"));
+    // Also if a table is on disk, where most pairs are only made once the other rows have waited for it.
+    for is_on_disk in [false, true] {
+        let spill = if is_on_disk { all_on_disk(1 << 20) } else { SpillOptions::default() };
+        let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), spill, &[table("a", ROWS), table("b", ROWS), table("few", 2000)]);
+        let run = |sql: &str, times: i128| {
+            let result = query_in_time(&engine, sql, 60).unwrap_or_else(|error| panic!("{sql}, on disk: {is_on_disk}: {error}"));
+            let expected: Vec<Vec<Option<i128>>> = expected.iter().map(|row| row.iter().enumerate().map(|(at, value)| value.map(|value| if at > 0 { value * times } else { value })).collect()).collect();
+            assert_eq!(rows(&result), expected, "{sql}");
+            assert!(says(&result, "groups some tables"), "{sql}, on disk: {is_on_disk}: {}", note_of(&result));
+            result
+        };
+        let result = run("SELECT a.k, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.k = a.k GROUP BY a.k ORDER BY 1", 1);
+        assert!(!says(&result, "far too many pairs"));
+        // Nobody knows how many different texts there are. So that's only found out while they are joined.
+        let result = run("SELECT right(a.s, 1)::BIGINT, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.s = a.s GROUP BY a.s ORDER BY 1", 1);
+        assert!(says(&result, "far too many pairs"));
+        assert_eq!(says(&result, "rows wait for the rest of other tables"), is_on_disk, "whether rows have waited");
+        // Each row of the last table has 25 million pairs, so a batch of them would take a minute.
+        let result = run("SELECT right(a.s, 1)::BIGINT, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.s = a.s JOIN few ON few.s = a.s GROUP BY a.s ORDER BY 1", 500);
+        assert!(says(&result, "far too many pairs"));
+    }
 }
 
 /// A value that fails before the join, although it doesn't matter after it.
@@ -259,7 +268,7 @@ fn values_that_only_fail_in_groups() {
     ];
     let mut others = vec![];
     for seed in 0..8 {
-        let engine = engine_with(OptimizerOptions { grouping: GroupingTables::Always(seed), ..Default::default() }, ManyPairs::default(), &tables);
+        let engine = engine_with(OptimizerOptions { grouping: GroupingTables::Always(seed), ..Default::default() }, ManyPairs::default(), SpillOptions::default(), &tables);
         for (sql, expected) in [
             ("SELECT a.k, sum(a.x), count(*) FROM a JOIN b ON b.k = a.k GROUP BY a.k ORDER BY 1", vec![[1, 0, 6], [2, 5, 1]]),
             ("SELECT a.k, sum(w.s::BIGINT), count(*) FROM a JOIN b ON b.k = a.k JOIN w ON w.k = b.k GROUP BY a.k ORDER BY 1", vec![[1, 90, 12], [2, 9, 1]]),
@@ -279,7 +288,7 @@ fn values_that_only_fail_in_groups() {
 fn too_many_groups() {
     const ROWS: i64 = 20_000;
     let table = |name, different: i64| (name, vec![("k", numbers(ROWS, |row| row % 4)), ("s", texts(ROWS, |row| row % different))]);
-    let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), &[table("few", 20), table("many", ROWS)]);
+    let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), SpillOptions::default(), &[table("few", 20), table("many", ROWS)]);
     let in_vain = [("few", "many"), ("many", "few")].map(|(a, b)| {
         let result = engine.query(&format!("SELECT count(*), sum(n), min(n), max(n) FROM (SELECT a.s, b.s AS t, count(*) AS n FROM {a} AS a JOIN {b} AS b ON b.k = a.k GROUP BY a.s, b.s)")).unwrap();
         // Each text of the many ones has 5 of the few ones, which come 1,000 times each.
@@ -295,7 +304,7 @@ fn too_many_groups() {
 fn too_many_groups_on_both_sides() {
     const ROWS: i64 = 12_000;
     let table = |name| (name, vec![("k", numbers(ROWS, |row| row % 4)), ("s", texts(ROWS, |row| row)), ("x", numbers(ROWS, |row| row))]);
-    let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), &[table("a"), table("b")]);
+    let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), SpillOptions::default(), &[table("a"), table("b")]);
     let result = engine.query("SELECT max(length(a.s || b.s)), count(*) FROM a JOIN b ON b.k = a.k").unwrap();
     assert_eq!(rows(&result)[0][1], Some((ROWS * ROWS / 4) as i128));
     let failed = result.record.iter().filter(|note| note.text.contains("has too many groups")).count();
@@ -311,7 +320,7 @@ fn keys_that_belong_together() {
     const ROWS: i64 = 200_000;
     let sales = |name| (name, vec![("customer", numbers(ROWS, |row| row % 1000)), ("ticket", numbers(ROWS, |row| row % 3000)), ("x", numbers(ROWS, |row| row % 7))]);
     let tables = [("customers", vec![("id", numbers(1001, |row| row))]), sales("online"), sales("shops")];
-    let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), &tables);
+    let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), SpillOptions::default(), &tables);
     let result = engine.query("SELECT id, count(DISTINCT o.ticket), count(DISTINCT s.ticket), count(*), sum(o.x) FROM customers LEFT JOIN online AS o ON o.customer = id LEFT JOIN shops AS s ON s.customer = id GROUP BY id ORDER BY id").unwrap();
     assert!(says(&result, "groups some tables") && !says(&result, "has too many groups"));
     let rows = rows(&result);
@@ -377,7 +386,7 @@ fn numbers_of_all_sizes() {
     for seed in 0..6 {
         for only_large_decimals in [false, true] {
             let optimizer = OptimizerOptions { grouping: GroupingTables::Always(seed), only_large_decimals, ..Default::default() };
-            let engine = engine_with(optimizer, ManyPairs::default(), &[]);
+            let engine = engine_with(optimizer, ManyPairs::default(), SpillOptions::default(), &[]);
             for (sql, expected) in sql.iter().zip(&expected) {
                 let ours = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
                 assert!(says(&ours, "groups some tables"), "{sql}");

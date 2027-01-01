@@ -983,11 +983,7 @@ fn uneven_joins() {
                 Err(Error::QueryMemory(_)) => continue,
                 result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}: {error}")),
             };
-            // In memory, it starts again in a better way then. With a table on disk, it goes through all of the pairs, which can take minutes.
-            if result.record.iter().any(|note| note.text.contains("far too many pairs")) {
-                stopped += 1;
-                continue;
-            }
+            stopped += result.record.iter().any(|note| note.text.contains("far too many pairs")) as usize;
             let expected = sorted(&result);
             // Two tables with the same uneven keys can have far too many pairs. With others on disk, that would take a minute.
             if start.elapsed() > Duration::from_secs(2) {
@@ -1058,9 +1054,9 @@ fn uneven_joins() {
             assert!(ours == expected, "seed {seed}: {sql}, {what}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}. {}{}", ours.len(), expected.len(), ours.get(differs), expected.get(differs), which(), note_of(&result));
         }
     }
-    println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}. {} of {asked} took too long, and {large} more already did in memory. {stopped} had far too many pairs. {same_as_plain} were compared without optimizations", slow.len());
+    println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}. {} of {asked} took too long, and {large} more already did in memory. {stopped} started again because of far too many pairs. {same_as_plain} were compared without optimizations", slow.len());
     // If there are more, something may hang, or got far slower.
-    assert!(large <= 1 + asked / 10 && stopped <= 1 + asked / 10, "{large} more than {asked} took too long in memory, and {stopped} had far too many pairs");
+    assert!(large <= 1 + asked / 10, "{large} more than {asked} took too long in memory");
     assert!(slow.len() <= 1 + asked / 20, "{} of {asked} took too long:\n{}", slow.len(), slow.join("\n"));
 }
 

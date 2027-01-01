@@ -216,7 +216,7 @@ Once a filtered table is finished, its keys are known, and so is about how many 
 
 ### The planner's side of groups
 
-**It's built** for plain columns as keys and in aggregates. The planner's side is in `group_there.rs` in the optimizer, and the source's in `groups.rs`. An example:
+**It's built.** The planner's side is in `group_there.rs` in the optimizer, and the source's in `groups.rs`. An example:
 
 ```text
 SELECT kind, count(*), avg(amount) FROM shop.events WHERE day >= '2026-01-01' GROUP BY kind HAVING count(*) > 5
@@ -228,9 +228,9 @@ now:    groups that the server has made of each range: kind, count(*) AS n, sum(
 
 **Where it belongs:** a rule of its own in the optimizer, `group_there`, for a query that would run next. `Planner::next` asks `group_first` at the same point, which groups tables before a join. By then, everything about the query is final: subqueries are constants, and conditions are where they belong. And if `group_first` has made groups of a single table, that's a query like any other, so it can run on the server as well. The rule looks for groups over filters over one table, and leaves everything above them as it is. An `Optimization` of its own turns it off for tests.
 
-**How it knows that all conditions mean exactly the same.** For rows, a condition may let too many through. For groups, nobody can correct that anymore. So two sides have to agree, and if either says no, nothing changes:
+**How it knows that all conditions mean exactly the same.** For rows, a condition may let too many through. For groups, nobody can correct that anymore. So two sides have to agree. If either says no, its columns become keys, and we filter the groups:
 
-1. **The planner: nothing is left over.** (done, `all_conditions` in `build/filter.rs`) For rows, it takes what it can use from a filter, such as a range that only follows from it. This one returns either all of the filter as conditions or nothing. Each part has to be a comparison of a column with a constant, a list, a single text, a range of texts such as for `LIKE 'abc%'`, `NOT` of one of these, or `IS NULL` and `IS NOT NULL`. The latter are new, and normal rows are filtered by them on the server as well. The test tries all pairs of 44 conditions and compares them with the filter for 360 rows.
+1. **The planner: nothing is left over.** (done, `exactly` in `build/filter.rs`) For rows, it takes what it can use from a filter, such as a range that only follows from it. This one looks at each part of the filter, and it has to be a comparison of a column with a constant, a list, a single text, a range of texts such as for `LIKE 'abc%'`, `NOT` of one of these, or `IS NULL` and `IS NOT NULL`. The latter are new, and normal rows are filtered by them on the server as well. The test tries all pairs of 44 conditions and compares them with the filter for 360 rows.
 2. **The source: the server means the same.** (done, `Filter::is_exact`) It's true if both sides say the same for each value that the server can have in the column. That includes constants and ends of ranges that were moved to the next possible value, because there's nothing in between. It's false for `=` with a collation that isn't deterministic, for a `char(n)` and a text with a space at the end, for decimals with more than 18 digits at the edge of 64 bits, for a server with another encoding, for something that isn't a UUID at the end of a range of these, and for everything that isn't passed on at all, such as intervals.
 
 The test is the one with random conditions for each type. No row may be missing, and wherever `is_exact` is true, there may not be one too many. With all types but the ones above, that's every filter.
@@ -242,11 +242,12 @@ trait Table {
     /// A table with groups of these rows, which are made where the rows are. The same group can come several times. `None` if it can't do exactly that, or if it isn't worth it.
     fn grouped(self: Arc<Self>, _wanted: &Grouping) -> Option<Arc<dyn Table>> { None }
 }
-struct Grouping { conditions: Hints, keys: Vec<usize>, partial: Vec<Partial> }
+/// `conditions` are checked exactly. `hints` only leave out rows that we'd filter as well.
+struct Grouping { conditions: Hints, hints: Hints, keys: Vec<usize>, partial: Vec<Partial> }
 enum Partial { Rows, Count(usize), Sum(usize), Min(usize), Max(usize) }
 ```
 
-- **It's all or nothing,** and answered right away from the catalog and the statistics. So the planner can ask without waiting.
+- **It has to say yes or no to all of it,** and right away, going by the catalog and the statistics. So the planner can ask without waiting. Before that, the planner asks for each condition whether the source can check it [exactly](#calculations), and makes keys of the columns of all others.
 - **What comes back is a normal table.** Its columns are the keys, with the types that they have in the table, and then one for each partial result. Counts are never null. Sums of whole numbers and decimals have up to 38 digits, so none of them can fail.
 - **It becomes one more table of the statement,** with a number of its own. So pipelines, scans, snapshots and `EXPLAIN` don't have to know anything about it. The planner gets a function in its `Source` for asking, because it doesn't know the tables themselves.
 
@@ -262,13 +263,11 @@ enum Partial { Rows, Count(usize), Sum(usize), Min(usize), Max(usize) }
 
 **Errors.** Whatever comes back is read like any other value. So `sum`, `avg`, `max` and a key are still an error if there's a `NaN` or a date that we can't show. If no such value comes back, there's no error anymore, but the result is right: `count(*)` includes these rows, and `min` returns the smallest of the others, because `NaN` is larger than all numbers in PostgreSQL. Conditions and calculations that can fail are never passed on. And PostgreSQL's own errors, such as a view that divides by zero, are ours as well.
 
-**What it doesn't do yet:** anything that calculates within an aggregate or a key, such as `sum(price * (1 - discount))` or `date_trunc('month', placed)`. So TPC-H Q1 and Q6 stay as they are.
-
 **The tests** are random queries with groups over a server, over files, and without the rule, also with `HAVING`, `ORDER BY ... LIMIT`, `DISTINCT`, `ROLLUP`, keys with nulls, and joins above and before the groups. Others check what the server is asked, and what happens with too many groups.
 
 ### Calculations
 
-**A design, not built yet.** The obvious way is that the server calculates the same as we would. Then each function needs a proof that it means the same there. But most of the time, **it doesn't have to calculate at all:** it groups by the columns that a calculation is about, and we calculate it for each of these groups. All of that is what the query says anyway, only with the groups as its rows.
+The obvious way is that the server calculates the same as we would. Then each function needs a proof that it means the same there. But most of the time, **it doesn't have to calculate at all:** it groups by the columns that a calculation is about, and we calculate it for each of these groups. All of that is what the query says anyway, only with the groups as its rows.
 
 | In the query | What the server is asked for | What we do with it |
 |---|---|---|
@@ -276,7 +275,14 @@ enum Partial { Rows, Count(usize), Sum(usize), Min(usize), Max(usize) }
 | `WHERE status LIKE '%x'`, or something else that it can't check exactly | One more key, `status` | Filter the groups |
 | `count(*) FILTER (WHERE status = 'paid')`, `sum(CASE WHEN status = 'paid' THEN amount END)` | One more key, `status` | Only add up these groups |
 | `sum(price * (1 - discount))` | One more key, `discount`, and `sum(price)` | Add up `sum(price) * (1 - discount)`. For decimals and whole numbers, that's exactly the same |
-| `date_trunc('month', placed)`, `extract(hour FROM placed)`, where `placed` is a timestamp | Groups by the start of the day or the hour | The same as for a date, because these functions only look at whole days or hours |
+| `date_trunc('month', placed)`, `extract(hour FROM placed)`, where `placed` is a timestamp | Groups by the start of the day or the hour, in UTC | The same as for a date, because these functions only look at whole days or hours |
+| The same in a time zone such as the one of Warsaw | Groups by the hour, but only since 1915. Older ones stay as they are | The same. All offsets of that zone have been whole hours since then, and for India, they're quarters of an hour. So the server doesn't need to know our time zone |
+
+- **Of a product, the column with the most different values is added up,** and all others are keys. That leaves the fewest groups.
+- **Something that could be null in other rows than the rest** can't be taken apart: `sum(a + b)` is only `sum(a) + sum(b)` if neither of them has nulls, or if only one of them is a column with different values. Otherwise, they're keys.
+- **Floats are never added up in another order,** so their sums and averages aren't made there.
+- **If a value doesn't fit,** which is possible for the sum of a group times a large factor, the query runs again with rows. A total that doesn't fit is an error either way.
+- **When there would be too many groups,** the source says no, and the rows come. That's also the limit of this idea: `sum(price * amount)` with thousands of different values in both only works if the server multiplies. I'd look at that if it turns out to be common.
 
 **It's also less work for the server.** One process, over `lineitem` with 6M rows, in ms, next to other jobs:
 
@@ -286,9 +292,7 @@ enum Partial { Rows, Count(usize), Sum(usize), Min(usize), Max(usize) }
 | Q6 | 467 with 1 | 422 with 3 |
 | By month | 1,460 with 84 | 910 by day, with 2,526 |
 
-**So the interface gets a single new thing:** a key can be a timestamp that's rounded down to a multiple of a second, a minute, an hour or a day. That's `date_trunc` in UTC, which means the same for all timestamps. For a time zone, it isn't enough, because its offset from UTC wasn't always a whole hour.
-
-**When it isn't worth it,** the source says no, as it does now: with one more key, there can be too many groups. The planner then tries it without what needs that key, or takes the rows. That's also the limit of this idea: `sum(price * amount)` with thousands of different values in both only works if the server multiplies. I'd look at that afterwards, if it turns out to be common.
+Whole queries are in the [measurements](../research/20261230-postgresql.md#calculations-of-groups).
 
 ## What runs there later
 
@@ -330,8 +334,8 @@ For groups and joins, a source would have to take over a part of a plan, and ret
    - Also done: samples for the order of joins, with `TABLESAMPLE SYSTEM`, and an estimate for views, with one `EXPLAIN` for all of them when they are opened.
 4. **[Groups and totals](#groups-and-totals)** for each range of pages, which includes `count(*)`.
    - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
-   - Done: [the planner](#the-planners-side-of-groups), for plain columns.
-   - Left: [calculations](#calculations) as keys and within aggregates. Grouping `orders` by customer before it's joined with `customers`, which `group_first` only does if it saves work here, and doesn't know that rows of a server also have to be sent. And `ORDER BY` with a `LIMIT` over groups, if there's an index for that order.
+   - Done: [the planner](#the-planners-side-of-groups), and [calculations](#calculations) with more keys.
+   - Left: grouping `orders` by customer before it's joined with `customers`, which `group_first` only does if it saves work here, and doesn't know that rows of a server also have to be sent. And `ORDER BY` with a `LIMIT` over groups, if there's an index for that order.
 5. **Keys from joins.**
    - Done: 1,000 at a time over an index, or as a condition for each range.
    - Done: [more than 10,000 of them](../research/20261230-postgresql.md#many-keys), depending on how large the table is.

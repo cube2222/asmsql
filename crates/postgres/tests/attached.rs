@@ -29,9 +29,10 @@ const TABLES: [(&str, &str, &str); 3] = [
         "orders",
         "SELECT i AS id, (i * 7919 % 2003)::INTEGER AS customer, CASE i % 5 WHEN 0 THEN 'open' WHEN 1 THEN 'paid' WHEN 2 THEN 'sent' WHEN 3 THEN '' END AS status, (i * 31 % 100000)::DECIMAL(10, 2) / 100 AS price_as_float,
             ((i * 31 % 100000) / 100.0)::DECIMAL(10, 2) AS price, TIMESTAMP '2024-01-01' + i * INTERVAL '97 seconds' AS placed, DATE '2024-01-01' + (i // 900)::INTEGER AS day, (i % 1000) / 8 AS ratio,
-            'order ' || i || repeat(' x', (i % 40)::INTEGER) AS note, (i * 12345678901)::DECIMAL(30, 3) AS large, i % 3 = 0 AS urgent, (i % 200)::SMALLINT AS small, CASE WHEN i % 10 > 0 THEN i * 1000000007 % 9000001 END AS number
+            'order ' || i || repeat(' x', (i % 40)::INTEGER) AS note, (i * 12345678901)::DECIMAL(30, 3) AS large, i % 3 = 0 AS urgent, (i % 200)::SMALLINT AS small, CASE WHEN i % 10 > 0 THEN i * 1000000007 % 9000001 END AS number,
+            CASE WHEN i % 5000 = 0 THEN TIMESTAMPTZ 'infinity' WHEN i % 1000 = 1 THEN TIMESTAMPTZ '1890-01-01 00:00:07+00' + i * INTERVAL '31 minutes' WHEN i % 1000 > 2 THEN TIMESTAMPTZ '2024-01-01 00:00:00+00' + i * INTERVAL '97 seconds' END AS moment
             FROM generate_series(1, 300000) AS s(i)",
-        "id bigint PRIMARY KEY, customer integer NOT NULL, status text, price_as_float float8, price numeric(10, 2), placed timestamp, day date, ratio float8, note text, large numeric(30, 3), urgent boolean, small smallint, number bigint",
+        "id bigint PRIMARY KEY, customer integer NOT NULL, status text, price_as_float float8, price numeric(10, 2), placed timestamp, day date, ratio float8, note text, large numeric(30, 3), urgent boolean, small smallint, number bigint, moment timestamptz",
     ),
     (
         "customers",
@@ -79,7 +80,13 @@ impl Data {
 
     /// Without some optimizations. It says what it decides.
     fn engine_without(&self, threads: usize, without: BTreeSet<Optimization>) -> Arc<Engine> {
-        Arc::new(Engine::new(Options { threads, record: true, optimizer: OptimizerOptions { without, ..OptimizerOptions::default() }, ..Options::default() }).with_source(Source))
+        self.engine_in("UTC", threads, without)
+    }
+
+    /// For somebody in this time zone.
+    fn engine_in(&self, zone: &str, threads: usize, without: BTreeSet<Optimization>) -> Arc<Engine> {
+        let optimizer = OptimizerOptions { without, ..OptimizerOptions::default() };
+        Arc::new(Engine::new(Options { threads, record: true, optimizer, time_zone: Zone::named(zone).unwrap(), ..Options::default() }).with_source(Source))
     }
 
     /// Replaces names such as `{orders}`, and attaches the server.
@@ -419,24 +426,113 @@ fn query(random: &mut Random) -> String {
 }
 
 /// Groups that the server makes, put together, have to be the same as if we had made them of all rows.
+/// Keys and values that are calculated. The server has no idea of these.
+const CALCULATED_KEYS: [&str; 20] = [
+    "date_trunc('month', o.day)",
+    "extract(year FROM o.day) * 100 + extract(month FROM o.day)",
+    "extract(dow FROM o.day)",
+    "o.day + 7",
+    "upper(o.status)",
+    "length(o.status) > 3",
+    "coalesce(o.status, 'none') || '-' || o.urgent",
+    "o.small // 50",
+    "o.small % 7",
+    "CASE WHEN o.urgent THEN o.status ELSE 'not urgent' END",
+    "o.customer < 1000",
+    "o.status IS NULL",
+    "date_trunc('month', o.placed)",
+    "o.placed::DATE",
+    "extract(hour FROM o.placed)",
+    "time_bucket(INTERVAL '6 hours', o.placed)",
+    "date_trunc('month', o.moment)",
+    "date_trunc('day', o.moment)",
+    "extract(hour FROM o.moment)",
+    "extract(year FROM o.moment) < 1900",
+];
+
+/// Something that `sum`, `avg`, `min` and `max` can be about.
+fn calculated(random: &mut Random, depth: usize) -> String {
+    match random.below(if depth == 0 { 4 } else { 12 }) {
+        0 => format!("o.{}", random.one_of(&["price", "price", "id", "number", "customer"])),
+        1 => format!("o.{}", random.one_of(&["small", "small", "price"])),
+        2 => random.one_of(&["1", "0", "2.5", "NULL", "-3"]).to_string(),
+        3 => format!("CASE WHEN o.urgent THEN {} END", random.one_of(&["1", "o.small", "o.price"])),
+        4..7 => format!("({}) * ({})", calculated(random, depth - 1), random.one_of(&["o.small", "1 - o.small", "2", "0.05", "length(o.status)", "o.small // 3 + 1", "o.customer"])),
+        7 | 8 => format!("({}) {} ({})", calculated(random, depth - 1), random.one_of(&["+", "-"]), calculated(random, depth - 1)),
+        9 | 10 => format!("CASE WHEN {} THEN {} ELSE {} END", random.one_of(&["o.status = 'paid'", "o.moment < TIMESTAMPTZ '2024-02-01 00:00:00+00'", "o.status LIKE '%n'", "o.small > 100 OR o.urgent", "o.status IS NULL", "o.day < DATE '2024-03-01'"]), calculated(random, depth - 1), calculated(random, depth - 1)),
+        _ => format!("abs({})", calculated(random, depth - 1)),
+    }
+}
+
+/// The same where the server gets more keys, so that everything is calculated here.
+fn query_with_calculations(random: &mut Random) -> String {
+    let orders = random.one_of(&["{orders}", "{orders}", "{by_day}", "{recent}"]);
+    let mut keys: Vec<&str> = (0..random.below(3)).map(|_| random.one_of(&CALCULATED_KEYS)).collect();
+    keys.dedup();
+    let filter: Vec<String> = (0..random.below(3)).map(|_| match random.below(4) {
+        0 => condition(random, 0),
+        1 => format!("o.status {}LIKE '{}'", random.one_of(&["", "NOT "]), random.one_of(&["%n", "p%d", "_en%"])),
+        2 => format!("o.small % {} = 1", random.one_of(&[2, 3])),
+        _ => random.one_of(&["(o.urgent OR o.status = 'paid')", "extract(month FROM o.day) IN (2, 3)", "o.small + 1 < 150", "length(o.status) = 4", "(o.day > DATE '2024-05-01') = o.urgent"]).to_string(),
+    }).collect();
+    let aggregates = (0..1 + random.below(4)).map(|_| {
+        let value = calculated(random, 2);
+        let aggregate = match random.below(10) {
+            0 => "count(*)".into(),
+            1 => format!("count({value})"),
+            2 => format!("min({})", random.one_of(&[&value, "o.moment", "date_trunc('day', o.placed)"])),
+            3 => format!("max({})", random.one_of(&[&value, "o.placed", "extract(year FROM o.moment)"])),
+            4 => format!("avg({value})"),
+            5 => format!("count({})", random.one_of(&["o.moment", "extract(month FROM o.moment)", "extract(day FROM o.placed)", "extract(month FROM o.moment) + o.small"])),
+            6 => format!("{}(DISTINCT {})", random.one_of(&["count", "sum"]), random.one_of(&["o.small % 10", "length(o.status)", "extract(month FROM o.day)"])),
+            7 => format!("bool_and({})", random.one_of(&["o.status = 'paid'", "o.small < 150", "o.urgent"])),
+            _ => format!("sum({value})"),
+        };
+        if random.below(4) == 0 { format!("{aggregate} FILTER (WHERE {})", random.one_of(&["o.urgent", "o.status LIKE '%n'", "o.small = 5", "o.status <> 'paid'"])) } else { aggregate }
+    });
+    let list = keys.iter().map(|key| key.to_string()).chain(aggregates).collect::<Vec<_>>().join(", ");
+    let filter = if filter.is_empty() { String::new() } else { format!("WHERE {}", filter.join(" AND ")) };
+    let groups = match (&keys[..], random.below(4)) {
+        ([], _) => String::new(),
+        (_, 0) => format!("GROUP BY ROLLUP ({}) HAVING count(*) > 10", keys.join(", ")),
+        _ => format!("GROUP BY {}", keys.join(", ")),
+    };
+    format!("SELECT {list} FROM {orders} AS o {filter} {groups}")
+}
+
 #[test]
 fn random_groups() {
+    compare_groups(query_with_groups, 1, 0.25, &["UTC"]);
+}
+
+#[test]
+fn random_calculations() {
+    compare_groups(query_with_calculations, 2, 0.3, &["UTC", "Europe/Warsaw", "Asia/Kolkata"]);
+}
+
+/// The server makes the groups for at least this part of the queries.
+fn compare_groups(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: &[&str]) {
     let Some(data) = &*DATA else { return };
     let _turn = data.turn();
-    let (engine, always_rows) = (data.engine(4), data.engine_without(4, BTreeSet::from([Optimization::GroupingThere])));
-    let (mut random, mut found, mut made_there) = (Random(1), 0, 0);
+    let engines: Vec<_> = zones.iter().map(|zone| (data.engine_in(zone, 4, BTreeSet::new()), data.engine_in(zone, 4, BTreeSet::from([Optimization::GroupingThere])))).collect();
+    let (mut random, mut found, mut made_there, mut impossible) = (Random(seed), 0, 0, 0);
     let count = number("QUERIES", 200) as usize;
     for number in 0..count {
-        let sql = query_with_groups(&mut random);
-        found += !data.compare(&engine, &sql).is_empty() as usize;
+        let (sql, (engine, always_rows)) = (query(&mut random), &engines[number % engines.len()]);
+        // Some of them can't be calculated anywhere, for example because a product doesn't fit in a `SMALLINT`.
+        if rows(engine, &data.in_files(&sql)).is_err() {
+            impossible += 1;
+            continue;
+        }
+        found += !data.compare(engine, &sql).is_empty() as usize;
         let is_there = engine.query(&data.on_server(&sql)).unwrap().record.iter().any(|note| note.text.contains("lets the table make its groups"));
         made_there += is_there as usize;
         if number % 10 == 0 {
-            data.compare(&always_rows, &sql);
+            data.compare(always_rows, &sql);
         }
     }
-    println!("found something in {found}, and the server made groups for {made_there} of {count} queries");
-    assert!(found > count / 2 && made_there > count / 4, "{found}, {made_there}");
+    println!("found something in {found}, and the server made groups for {made_there} of {count} queries. {impossible} aren't possible");
+    assert!(found > count / 2 && made_there as f64 > count as f64 * least && impossible < count / 10, "{found}, {made_there}");
 }
 
 #[test]
@@ -555,8 +651,8 @@ fn asks_for_little() {
 fn asks_for_groups() {
     let Some(server) = Postgres::start("ssl = off\nlog_statement = 'all'", |_| {}) else { return };
     let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
-    data.ask("CREATE COLLATION any_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false); CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text, loose text COLLATE any_case, f float8, big bigint, swing bigint, filler text)");
-    data.ask("INSERT INTO t SELECT n, n % 1000, n % 7, 'text ' || n % 50, chr(65 + n % 2 * 32), n / 4.0, n * 10000000000, CASE WHEN n <= 200000 THEN 9000000000000000000 ELSE -9000000000000000000 END, repeat('x', 100) FROM generate_series(1, 400000) AS s(n); VACUUM ANALYZE t; CREATE VIEW v AS SELECT id, b FROM t WHERE b < 5");
+    data.ask("CREATE COLLATION any_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false); CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text, loose text COLLATE any_case, f float8, big bigint, swing bigint, at timestamptz, filler text)");
+    data.ask("INSERT INTO t SELECT n, n % 1000, n % 7, 'text ' || n % 50, chr(65 + n % 2 * 32), n / 4.0, n * 10000000000, CASE WHEN n <= 200000 THEN 9000000000000000000 ELSE -9000000000000000000 END, '2024-01-01 00:00+00'::timestamptz + n * interval '1 minute', repeat('x', 100) FROM generate_series(1, 400000) AS s(n); VACUUM ANALYZE t; CREATE VIEW v AS SELECT id, b FROM t WHERE b < 5");
     data.ask("CREATE TABLE totals (x bigint, k integer); INSERT INTO totals VALUES (9223372036854775807, 1), (9223372036854775807, 2), (-9223372036854775807, 2), (NULL, 3)");
     data.ask("CREATE TABLE odd (n numeric(10, 2), at timestamp, k integer); INSERT INTO odd VALUES (1.5, '2024-01-01', 1), ('NaN', '294276-12-31', 2), (2.5, 'infinity', 1)");
     let (engine, seen) = (data.engine(4), Mutex::new(0));
@@ -590,6 +686,22 @@ fn asks_for_groups() {
         ("SELECT sum(swing) FROM pg.t", "0"),
         ("SELECT sum(big) FROM pg.t", "800002000000000000000"),
         ("SELECT count(*) FROM pg.t WHERE a = -5", "0"),
+        // There's a group for each range, also if it has no rows.
+        ("SELECT sum(-5) FROM pg.t WHERE a = -5", "null"),
+        ("SELECT max(5) FROM pg.t WHERE a = -5", "null"),
+        ("SELECT count(DISTINCT 5) FROM pg.t WHERE a = -5", "0"),
+        ("SELECT sum(-5) FROM pg.t WHERE a = 5", "-2000"),
+        // It would do something else with these conditions. So these columns are keys, and it's checked here.
+        ("SELECT count(*) FROM pg.t WHERE loose = 'a'", "200000"),
+        ("SELECT count(*) FROM pg.t WHERE c LIKE '%7'", "40000"),
+        ("SELECT count(*) FROM pg.t WHERE a % 2 = 1", "200000"),
+        // Only `a` is added up there, because that has more values than `b`.
+        ("SELECT sum(a * (b + 1)) FROM pg.t", "799201004"),
+        ("SELECT sum(CASE WHEN c = 'text 7' THEN a END) FROM pg.t", "3856000"),
+        ("SELECT count(*) FILTER (WHERE b = 3) FROM pg.t", "57143"),
+        ("SELECT max(upper(c)) FROM pg.t WHERE length(c) = 6", "TEXT 9"),
+        // The sum of a group doesn't fit in 128 bits here, but the total is 0. So this runs again with all rows.
+        ("SELECT sum(swing::DECIMAL(38, 0) * 10000000000000000) FROM pg.t", "0"),
         ("SELECT sum(a) FROM pg.t WHERE a = -5", "null"),
         ("SELECT sum(n) FROM (SELECT b, count(*) AS n FROM pg.t GROUP BY b) AS g JOIN (VALUES (1), (2)) AS k(b) ON g.b = k.b", "114286"),
     ] {
@@ -600,14 +712,31 @@ fn asks_for_groups() {
         } else {
             assert_eq!(rows.unwrap_or_else(|error| panic!("{query}: {error}")), [row(&[result])], "{query}");
         }
-        assert!(is_grouped(&sql), "{query}: {sql:?}");
+        assert!(is_grouped(&sql[..1]), "{query}: {sql:?}");
+        assert!(sql.iter().all(|sql| !["upper", "CASE", "+ 1", "* "].iter().any(|calculated| sql.contains(calculated))), "{query}: {sql:?}");
     }
-    // The server would do something else, or it isn't worth it.
+    // A constant is a key as well, so there's no group at all.
+    assert_eq!(asked("SELECT 5, sum(a) FROM pg.t WHERE a = -5 GROUP BY ALL").0, Ok(vec![]));
+    let (_, sql) = asked("SELECT avg(a * (b + 1)), sum(a) FROM pg.t WHERE a >= 10");
+    assert!(sql.iter().all(|sql| sql.starts_with("SELECT count(\"a\"), \"b\", sum(\"a\") FROM")), "{sql:?}");
+    // Of a timestamp, only the part that's needed. In Warsaw, days start at 22:00 or 23:00 in UTC, and long ago at some minute.
+    let (_, sql) = asked("SELECT date_trunc('month', at) AS m, count(*) FROM pg.t GROUP BY m");
+    assert!(sql.iter().all(|sql| sql.starts_with("SELECT count(*), date_trunc('day', \"at\") FROM") && sql.ends_with("GROUP BY date_trunc('day', \"at\")")), "{sql:?}");
+    let warsaw = data.engine_in("Europe/Warsaw", 4, BTreeSet::new());
+    let months = crate::rows(&warsaw, &format!("ATTACH '{}' AS pg; SELECT date_trunc('month', at) AS m, count(*) FROM pg.t GROUP BY m ORDER BY m LIMIT 1", data.server.url("trusted"))).unwrap();
+    assert_eq!(months, [row(&["2024-01-01 00:00:00+01", "44579"])]);
+    assert!(data.server.log().contains("GROUP BY CASE WHEN \"at\" >= to_timestamp(-"));
+    // If a value of a row doesn't fit, or a total, that's an error in any case.
+    for query in ["SELECT sum(big * 1000000) FROM pg.t", "SELECT sum(big * (b + 1)) FROM pg.t"] {
+        let error = asked(query).0.expect_err(query);
+        assert!(error.contains("out of range") || error.contains("doesn't fit"), "{query}: {error}");
+    }
+    // There would be too many groups, or the order of the rows makes a difference.
     for query in [
-        "SELECT count(*) FROM pg.t WHERE loose = 'a'",
-        "SELECT count(*) FROM pg.t WHERE c LIKE '%7'",
-        "SELECT count(*) FROM pg.t WHERE a % 2 = 1",
         "SELECT sum(f) FROM pg.t",
+        "SELECT sum(id::BIGINT * (id + 1)) FROM pg.t",
+        "SELECT sum(b::DOUBLE) FROM pg.t",
+        "SELECT count(*) FROM pg.t WHERE id % 2 = 1",
         "SELECT f, count(*) FROM pg.t GROUP BY f LIMIT 1",
         "SELECT max(f) FROM pg.t",
         "SELECT count(*) FROM (SELECT id, count(*) FROM pg.t GROUP BY id) AS s",
@@ -627,7 +756,7 @@ fn asks_for_groups() {
     assert!(of_totals("SELECT sum(x) FROM pg.totals WHERE k = 1 OR k = 1").is_ok());
     data.ask("INSERT INTO totals VALUES (1, 1)");
     let error = of_totals("SELECT sum(x) FROM pg.totals WHERE k = 1").unwrap_err();
-    assert!(error.contains("out of range"), "{error}");
+    assert!(error.contains("doesn't fit in 64 bits"), "{error}");
     for sql in ["SELECT sum(n) FROM pg.odd", "SELECT avg(n) FROM pg.odd", "SELECT max(n) FROM pg.odd", "SELECT n, count(*) FROM pg.odd GROUP BY n", "SELECT DISTINCT n FROM pg.odd", "SELECT min(at) FROM pg.odd WHERE k = 2", "SELECT count(DISTINCT at) FROM pg.odd"] {
         assert!(of_totals(sql).is_err(), "{sql}: {:?}", of_totals(sql));
     }

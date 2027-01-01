@@ -11,7 +11,7 @@
 //! another column. For a query, the last argument says what the columns are, and a `?` that one can be null. Without it, rows are only
 //! received.
 
-use extension::{Partial, Zone};
+use extension::{Key, Partial, Zone};
 use postgres::{
     Environment, Event, Query, Server, Settings,
     catalog::Name,
@@ -70,7 +70,7 @@ async fn table(server: Arc<Server>, table: &str, columns: &str, connections: usi
                     if is_number { Partial::Sum(number) } else { Partial::Max(number) }
                 }).collect();
                 let keys: Vec<usize> = totals.strip_prefix("groups:").map(|key| { wanted.push(column(key)); wanted.len() - 1 }).into_iter().collect();
-                let groups = Grouped::new(&relations[0], &wanted, &keys, &partial).expect("the server can do that");
+                let groups = Grouped::new(&relations[0], &wanted, &keys.iter().copied().map(Key::from).collect::<Vec<_>>(), &partial).expect("the server can do that");
                 groups.plan(&relations[0], &(0..keys.len() + partial.len()).collect::<Vec<_>>(), Filter::default())
             }
         });

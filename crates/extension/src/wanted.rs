@@ -41,6 +41,17 @@ pub struct Hints {
     pub can_end_early: bool,
 }
 
+impl Hints {
+    /// Rows only matter if the conditions of both are true.
+    pub fn add_conditions(&mut self, others: Hints) {
+        self.conditions.extend(others.conditions);
+        self.text_conditions.extend(others.text_conditions);
+        self.key_conditions.extend(others.key_conditions);
+        self.text_key_conditions.extend(others.text_key_conditions);
+        self.null_conditions.extend(others.null_conditions);
+    }
+}
+
 /// What a query does with a column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Needs {

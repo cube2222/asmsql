@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Postgres, ask, open, settings};
-use extension::{Comparison, Condition, Hints, Partial, Zone};
+use extension::{Comparison, Condition, Hints, Key, Partial, Zone};
 use postgres::{
     Server,
     catalog::{Name, Relation},
@@ -115,7 +115,7 @@ fn merged(rows: &[Vec<Known>], keys: usize, wanted: &[Partial]) -> BTreeMap<Vec<
 
 /// All columns of the groups.
 fn plan(relation: &Relation, columns: &[(usize, Reading)], keys: &[usize], wanted: &[Partial], filter: Filter) -> Option<Plan> {
-    let groups = Grouped::new(relation, columns, keys, wanted)?;
+    let groups = Grouped::new(relation, columns, &keys.iter().copied().map(Key::from).collect::<Vec<_>>(), wanted)?;
     Some(groups.plan(relation, &(0..keys.len() + wanted.len()).collect::<Vec<_>>(), filter))
 }
 
@@ -198,7 +198,7 @@ async fn left_out() {
     let Some(server) = &*SERVER else { return };
     let url = database(server, "left_out", &["CREATE TABLE t (a float8, b numeric, c integer[], d text, e bytea, f uuid, g json, h interval)"]).await;
     let (_, relation, columns) = snapshot(&url, "t").await;
-    let is_possible = |keys: &[usize], wanted: &[Partial]| Grouped::new(&relation, &columns, keys, wanted).is_some();
+    let is_possible = |keys: &[usize], wanted: &[Partial]| Grouped::new(&relation, &columns, &keys.iter().copied().map(Key::from).collect::<Vec<_>>(), wanted).is_some();
     assert_eq!((0..8).map(|key| is_possible(&[key], &[])).collect::<Vec<_>>(), [false, false, false, true, true, true, true, true]);
     assert!((0..8).all(|column| is_possible(&[], &[Partial::Rows, Partial::Count(column)]) && !is_possible(&[], &[Partial::Sum(column)])));
     assert_eq!((0..8).map(|column| is_possible(&[], &[Partial::Max(column)])).collect::<Vec<_>>(), [false, false, false, true, false, false, true, false]);

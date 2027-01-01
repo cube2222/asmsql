@@ -330,6 +330,13 @@ impl LargePlan {
 }
 
 impl Plan {
+    /// The same plan, but with 128 bits for all columns of its result that have them in the other one. So whoever reads one of these results can also read the other one.
+    pub(super) fn with_large_columns_of(&self, other: &Plan) -> Plan {
+        let (Plan::Project { input, columns }, Plan::Project { columns: others, .. }) = (self, other) else { unreachable!("every plan picks columns at the end") };
+        let columns = columns.iter().zip(others).map(|(column, other)| if other.ty.is_large() { column.clone().enlarged() } else { column.clone() });
+        Plan::Project { input: input.clone(), columns: columns.collect() }
+    }
+
     /// What's known about the columns of its tables.
     fn known_exactly(&self) -> Vec<Column> {
         if self.tables().iter().all(|(origin, _)| !matches!(origin, Origin::Union { .. })) {

@@ -130,6 +130,20 @@ impl Zone {
         self.0.changes.is_empty().then_some(self.0.first)
     }
 
+    /// A number of microseconds, and the moment since when all offsets and all changes have been multiples of it. That's an hour or a quarter of one, if it was ever the case. Before that, many places
+    /// went by their own sun.
+    pub fn multiple_of_offsets(self) -> Option<(i64, i64)> {
+        let Changes { first, changes, .. } = self.0;
+        // The offset before all changes counts from the start.
+        let all: Vec<(i64, i64)> = [(i64::MIN, *first)].into_iter().chain(changes.iter().copied()).collect();
+        let is_multiple = |(start, offset): &(i64, i64), of: i64| offset % of == 0 && (*start == i64::MIN || start % of == 0);
+        [HOUR, HOUR / 4].into_iter().find_map(|of| {
+            let regular = all.iter().rev().take_while(|change| is_multiple(change, of)).last()?;
+            // If it's not like that for most of the time that anybody has timestamps of, a smaller one is better.
+            (regular.0 <= 0).then_some((of, regular.0))
+        })
+    }
+
     /// The offset before all changes, when these are, each with the offset from then on, and from which time on they repeat after each [`CYCLE`].
     pub fn changes(self, is_local: bool) -> (i64, Vec<(i64, i64)>, Option<i64>) {
         let Changes { first, changes, repeats_from, .. } = self.0;

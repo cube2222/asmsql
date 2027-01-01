@@ -75,9 +75,21 @@ impl<'a> SortOnDisk<'a> {
         Ok(self.ranges.get())
     }
 
-    /// Whether any thread has moved its rows to ranges, or all have to.
-    pub fn is_in_use(&self) -> bool {
-        self.ranges.get().is_some() || self.rows.options.spill.from == 0
+    /// Once all rows are there: whether they're in ranges, or have to be, because sorting all of them at once needs a copy, and there's too little memory for that. Ranges that fit stay in memory, and
+    /// then only one of them needs a copy at a time.
+    pub fn has_ranges(&self, chunks: &[&Chunk]) -> Result<bool> {
+        if self.ranges.get().is_some() || self.rows.options.spill.from == 0 {
+            return Ok(true);
+        }
+        let needed = chunks.iter().map(|chunk| chunk.numbers.len() * 8).sum::<usize>();
+        // A bit more, for what's only there for a moment.
+        if needed + needed / 16 <= self.rows.memory.left() {
+            return Ok(false);
+        }
+        let rows: Vec<&[i64]> = chunks.iter().map(|chunk| &chunk.numbers[..]).filter(|rows| !rows.is_empty()).collect();
+        let ranges = self.split(&rows, self.rows.most_parts(), self.rows.options.spill.from)?;
+        self.ranges.set(ranges).ok().expect("no thread has made any");
+        Ok(true)
     }
 
     /// Ranges for rows like these.

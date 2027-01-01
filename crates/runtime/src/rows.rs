@@ -689,7 +689,9 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
             return Err(error);
         }
     }
-    if let Some(on_disk) = shared.on_disk.filter(|on_disk| on_disk.is_in_use()) {
+    if let Some(on_disk) = shared.on_disk
+        && on_disk.has_ranges(&writers.iter().flat_map(|writer| &writer.chunks).collect::<Vec<_>>())?
+    {
         return sorted_on_disk(shared, on_disk, writers, options, cancel);
     }
     let (mut chunks, mut pieces, mut texts) = (vec![], vec![], vec![]);

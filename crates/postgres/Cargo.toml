@@ -17,6 +17,7 @@ webpki-roots = "1.0.12"
 tokio = { version = "1.55.0", features = ["rt", "macros", "time", "net", "io-util"] }
 
 [dev-dependencies]
+lines = { path = "../lines" }
 parquet = { path = "../parquet" }
 random = { path = "../random" }
 runtime = { path = "../runtime" }

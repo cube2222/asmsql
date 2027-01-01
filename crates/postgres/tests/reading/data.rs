@@ -45,7 +45,7 @@ pub const TABLES: [(&str, &str, &str); 3] = [
 pub static DATA: LazyLock<Option<Data>> = LazyLock::new(|| {
     let server = Postgres::start("ssl = off", |_| {})?;
     let runtime = Runtime::new().unwrap();
-    let engine = Engine::new(Options::default()).with_format(parquet::ParquetFormat::default());
+    let engine = Engine::new(Options::default()).with_format(lines::CsvFormat::default()).with_format(parquet::ParquetFormat::default());
     let mut sql = vec![];
     for (name, query, columns) in TABLES {
         let path = |format: &str| server.folder.join(format!("{name}.{format}")).display().to_string();
@@ -81,7 +81,7 @@ impl Data {
     /// For somebody in this time zone.
     pub fn engine_in(&self, zone: &str, threads: usize, without: BTreeSet<Optimization>) -> Arc<Engine> {
         let optimizer = OptimizerOptions { without, ..OptimizerOptions::default() };
-        Arc::new(Engine::new(Options { threads, record: true, optimizer, time_zone: Zone::named(zone).unwrap(), ..Options::default() }).with_format(parquet::ParquetFormat::default()).with_source(Source))
+        Arc::new(Engine::new(Options { threads, record: true, optimizer, time_zone: Zone::named(zone).unwrap(), ..Options::default() }).with_format(lines::CsvFormat::default()).with_format(parquet::ParquetFormat::default()).with_source(Source))
     }
 
     /// Replaces names such as `{orders}`, and attaches the server.

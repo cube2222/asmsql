@@ -6,7 +6,7 @@ use crate::{
     json_values::{Data, KEYS, value},
     lines,
 };
-use runtime::{Engine, Filtering, LineFormat, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{Engine, Filtering, MemoryColumn, MemoryTable, Options, Type};
 
 /// Items, tags and `of` for each event. In a file, `None` is a field that isn't there.
 const EVENTS: [[Option<&str>; 3]; 5] = [

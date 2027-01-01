@@ -1421,8 +1421,8 @@ fn joins_over_all_sources() {
                 match ending {
                     "memory" => engine.add(*name, table(columns)),
                     "parquet" => engine.add(*name, engine.open(&[path(name, ending)]).unwrap()),
-                    "csv" => engine.add(*name, engine.open_lines(runtime::LineFormat::Csv { delimiter: Some(b',') }, vec![file()]).unwrap()),
-                    _ => engine.add(*name, engine.open_lines(runtime::LineFormat::Json, vec![file()]).unwrap()),
+                    "csv" => engine.add(*name, open_lines(&engine, LineFormat::Csv { delimiter: Some(b',') }, vec![file()]).unwrap()),
+                    _ => engine.add(*name, open_lines(&engine, LineFormat::Json, vec![file()]).unwrap()),
                 }
             }
         }

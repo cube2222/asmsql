@@ -2,7 +2,7 @@
 
 use super::{LineFile, search::count};
 use extension::{BoxFuture, End, Error, FileBytes, Result, Storage};
-use ::kernels::decompress::Kind;
+use kernels::decompress::Kind;
 use std::{io, ops::Range, sync::Arc};
 
 struct Skipped {

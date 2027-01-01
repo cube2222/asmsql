@@ -2,7 +2,7 @@
 //! for orders.
 
 use crate::{common::*, memory::table, orders::with_last};
-use runtime::{Engine, Estimates, Finished, JoinOptions, JoinRule, Joins, Left, LineFormat, LocalFile, MemoryColumn, MemoryTable, Options, Stage, Storage, Table, Type};
+use runtime::{Engine, Estimates, Finished, JoinOptions, JoinRule, Joins, Left, LocalFile, MemoryColumn, MemoryTable, Options, Stage, Storage, Table, Type};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -159,11 +159,11 @@ fn estimates_are_close() {
         let mut engine = engine_with(rule, 0);
         for (name, columns) in &tables {
             let file = |path: String| Arc::new(LocalFile::open(path).unwrap()) as Arc<dyn Storage>;
-            let csv = |files| engine.open_lines(LineFormat::Csv { delimiter: None }, files).unwrap();
+            let csv = |files| open_lines(&engine, LineFormat::Csv { delimiter: None }, files).unwrap();
             let table: Table = match ending {
                 "memory" => table(columns).into(),
                 "parquet" => engine.open(&[path(name, ending)]).unwrap().into(),
-                "json" => engine.open_lines(LineFormat::Json, vec![file(path(name, ending))]).unwrap().into(),
+                "json" => open_lines(&engine, LineFormat::Json, vec![file(path(name, ending))]).unwrap().into(),
                 "two of csv" if *name == "large" => csv(vec![file(path("large_1", "csv")), file(path("large_2", "csv"))]).into(),
                 _ => csv(vec![file(path(name, "csv"))]).into(),
             };

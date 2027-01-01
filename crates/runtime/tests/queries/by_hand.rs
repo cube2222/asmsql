@@ -9,12 +9,11 @@
 //! - If we differ from DuckDB on purpose, a line before the query says how to write the same for DuckDB: `-- DuckDB: btrim(x, '-') → trim(x, '-')`. If that's not possible,
 //!   the query belongs into one of the other tests, with the result that we expect.
 
-use crate::common::make_engine;
 use super::{
-    common::{all_on_disk, check_any_order, options, query_in_time},
+    common::{LineFormat, all_on_disk, check_any_order, make_engine, open_lines, options, query_in_time},
     stored::{stored_files, stored_results},
 };
-use runtime::{Engine, Folder, GroupOptions, JoinOptions, LineFormat, LocalFile, Options, Place, SpillOptions, Zone};
+use runtime::{Engine, Folder, GroupOptions, JoinOptions, LocalFile, Options, Place, SpillOptions, Zone};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -155,7 +154,7 @@ fn open(tables: &str, options: Options) -> (Engine, String, Vec<PathBuf>) {
     for file in &files {
         let name = if tables == "hits" { "hits" } else { file.file_stem().unwrap().to_str().unwrap() };
         if name == "events" {
-            engine.add(name, engine.open_lines(LineFormat::Json, vec![Arc::new(LocalFile::open(file).unwrap())]).unwrap());
+            engine.add(name, open_lines(&engine, LineFormat::Json, vec![Arc::new(LocalFile::open(file).unwrap())]).unwrap());
             let columns = "id: 'BIGINT', moment: 'TIMESTAMP', customer: 'JSON', items: 'JSON', tags: 'JSON', note: 'VARCHAR'";
             setup += &format!("CREATE VIEW {name} AS SELECT * FROM read_json('{}', format = 'newline_delimited', columns = {{{columns}}});\n", file.display());
             continue;

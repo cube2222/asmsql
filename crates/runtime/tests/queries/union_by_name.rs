@@ -1,7 +1,8 @@
 //! Files with different columns, where all of them say together what the columns are. Compared with DuckDB, which has the same option.
 
 use crate::{common::*, s3_server::{Answer, Server}};
-use runtime::{Engine, LineOptions, Options, QueryResult, S3Options};
+use runtime::{Engine, Options, QueryResult, S3Options};
+use ::lines::LineOptions;
 use std::time::Duration;
 
 /// Files in folders, on this machine and on S3.
@@ -37,7 +38,7 @@ impl Files {
 
     fn engine(&self, starts_early: bool) -> Engine {
         let s3 = S3Options { endpoint: Some(self.server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
-        make_engine(Options { starts_early, s3, lines: LineOptions { piece: 1000, remote_piece: 1000, ..Default::default() }, ..options() })
+        with_lines(Options { starts_early, s3, ..options() }, LineOptions { piece: 1000, remote_piece: 1000, ..Default::default() })
     }
 
     /// Compares the results of queries with DuckDB. There, `FROM t` is about these files, such as `a/*.csv`.

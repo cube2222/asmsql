@@ -1,8 +1,13 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
+use ::lines::{CsvFormat, JsonFormat, LineOptions};
+use extension::{GivenOption, Setting};
 use parquet::{ParquetFormat, ParquetOptions};
-use runtime::{ByCode, Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value, Zone};
+use runtime::{
+    ByCode, Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Storage, Strategy, Table,
+    Type, UseZstd, Value, Zone,
+};
 use std::{
     io::Write,
     ops::{Deref, DerefMut},
@@ -18,14 +23,41 @@ pub fn options() -> Options {
     Options { threads: 3, time_zone: Zone::utc(), ..Default::default() }
 }
 
-/// All tests get their engines from here, so that only this has to know how one is made.
+/// All tests get their engines from here, so that only this has to know how one is made, and with which formats.
 pub fn make_engine(options: Options) -> Engine {
-    with_parquet(options, ParquetOptions::default())
+    with_formats(options, ParquetOptions::default(), LineOptions::default())
 }
 
 /// The same with options for Parquet files.
 pub fn with_parquet(options: Options, parquet: ParquetOptions) -> Engine {
-    Engine::new(options).with_format(ParquetFormat { options: parquet })
+    with_formats(options, parquet, LineOptions::default())
+}
+
+/// The same with options for CSV and JSON.
+pub fn with_lines(options: Options, lines: LineOptions) -> Engine {
+    with_formats(options, ParquetOptions::default(), lines)
+}
+
+fn with_formats(options: Options, parquet: ParquetOptions, lines: LineOptions) -> Engine {
+    Engine::new(options).with_format(CsvFormat { options: lines.clone() }).with_format(JsonFormat { options: lines }).with_format(ParquetFormat { options: parquet })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineFormat {
+    Json,
+    /// With something between the values. If it's not known what, that's found out from the first rows.
+    Csv { delimiter: Option<u8> },
+}
+
+/// Files with JSON or CSV as a single table.
+pub fn open_lines(engine: &Engine, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> runtime::Result<Table> {
+    match format {
+        LineFormat::Json => engine.open_storage("json", &[], files),
+        LineFormat::Csv { delimiter } => {
+            let options = delimiter.map(|delimiter| GivenOption { name: "delim", setting: Setting::Text((delimiter as char).to_string()) });
+            engine.open_storage("csv", options.as_slice(), files)
+        }
+    }
 }
 
 pub fn engine() -> Engine {

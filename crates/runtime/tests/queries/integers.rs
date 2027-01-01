@@ -2,7 +2,7 @@
 
 use crate::{common::*, expressions::check_rows_and_batches, lines::open};
 use compiler::Error::{NoResult, NotConverted, OutOfRange, Unsupported};
-use runtime::{Engine, Error::Compiler, LineFormat, MemoryColumn, Type};
+use runtime::{Engine, Error::Compiler, MemoryColumn, Type};
 
 /// Columns with numbers of very different sizes, for both widths.
 fn numbers(random: &mut Random, bits: usize, rows: usize) -> Vec<i64> {

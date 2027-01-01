@@ -132,7 +132,7 @@ fn check_table(seed: u64) {
     chosen.groups.by_code = [ByCode::Always, ByCode::Always, ByCode::Adaptive, ByCode::Never][seed as usize / 2 % 4];
     let mut engine = with_parquet(chosen, of_parquet);
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
-    let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage("parquet", table.files.iter().map(in_memory).collect()) }.unwrap();
+    let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage("parquet", &[], table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());
     engine.add("t", opened);
     let rows = all_rows(columns, table.rows());
@@ -242,7 +242,7 @@ fn random_intervals() {
         let path = directory.0.join("file.parquet");
         std::fs::write(&path, &file.bytes).unwrap();
         let mut engine = make_engine(Options { filtering: *random.pick(&[Filtering::Adaptive, Filtering::First, Filtering::Together]), ..options() });
-        let opened = if seed.is_multiple_of(2) { engine.open(&[&path]) } else { engine.open_storage("parquet", vec![Arc::new(InMemory(Arc::new(file.bytes.clone())))]) };
+        let opened = if seed.is_multiple_of(2) { engine.open(&[&path]) } else { engine.open_storage("parquet", &[], vec![Arc::new(InMemory(Arc::new(file.bytes.clone())))]) };
         engine.add("t", opened.unwrap());
         let (a, b) = (random.below(rows + 1), random.below(rows + 1));
         let queries: Vec<String> = [

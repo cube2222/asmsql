@@ -1,0 +1,15 @@
+[package]
+name = "lines"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+backend = { path = "../backend" }
+crossbeam-channel = "0.5.17"
+extension = { path = "../extension" }
+futures-util = "0.3.34"
+kernels = { path = "../kernels" }
+tokio = { version = "1.55.0", features = ["rt", "macros"] }
+
+[dev-dependencies]
+random = { path = "../random" }

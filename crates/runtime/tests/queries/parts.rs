@@ -37,7 +37,7 @@ fn same_as_with_one_thread() {
         let filtering = *random.pick(&[Filtering::Adaptive, Filtering::First, Filtering::Together]);
         let engine = |threads: usize, parts: PartOptions, always: bool| {
             let mut engine = with_parquet(Options { threads, filtering, enough_known: 0, record: true, ..options() }, ParquetOptions { parts, skip: SkipOptions { always, ..Default::default() } });
-            let table = engine.open_storage("parquet", files.iter().map(|file| Arc::new(InMemory(file.clone())) as _).collect()).unwrap();
+            let table = engine.open_storage("parquet", &[], files.iter().map(|file| Arc::new(InMemory(file.clone())) as _).collect()).unwrap();
             engine.add("t", table);
             engine
         };

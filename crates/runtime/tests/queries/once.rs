@@ -80,7 +80,7 @@ impl Storage for Shared {
 pub fn add_once(engine: &mut Engine, name: &str, columns: &[TestColumn], is_remote: bool, random: &mut Random) -> Arc<OnceFile> {
     let bytes = write(columns, 0..columns[0].values.len(), Contents::Same, random).bytes;
     let file = Arc::new(OnceFile { bytes, is_remote, read: Default::default(), requests: Default::default() });
-    let table = engine.open_storage("parquet", vec![Arc::new(Shared(file.clone()))]).unwrap();
+    let table = engine.open_storage("parquet", &[], vec![Arc::new(Shared(file.clone()))]).unwrap();
     engine.add(name, table);
     file.start();
     file

@@ -7,7 +7,7 @@ use crate::{
     random_files::InMemory,
 };
 use compiler::Comparison;
-use runtime::{Engine, Error, LineFormat, MemoryColumn, MemoryTable, Options, Type, Zone};
+use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, Type, Zone};
 use std::{collections::BTreeSet, sync::Arc};
 
 const DAY: i64 = compiler::DAY;
@@ -352,7 +352,7 @@ fn filters_around_changes() {
                 Arc::new(InMemory(Arc::new(file.bytes))) as Arc<dyn runtime::Storage>
             }).collect();
             let mut engine = make_engine(Options { time_zone: zone, enough_known: if part == 0 { 0 } else { 500_000 }, ..options() });
-            engine.add("t", engine.open_storage("parquet", files).unwrap());
+            engine.add("t", engine.open_storage("parquet", &[], files).unwrap());
             engines.push(engine);
         }
         let (times, locals) = (&times, &locals);
@@ -513,7 +513,7 @@ fn lines_with_zones() {
         for (format, text) in [(LineFormat::Csv { delimiter: None }, &csv), (LineFormat::Json, &json)] {
             let mut engine = engine_in(zone(name));
             let file = InMemory(Arc::new(text.as_bytes().to_vec()));
-            engine.add("t", engine.open_lines(format, vec![Arc::new(file)]).unwrap());
+            engine.add("t", open_lines(&engine, format, vec![Arc::new(file)]).unwrap());
             for (query, expected) in queries.iter().zip(&expected) {
                 check_any_order(&format!("{query} -- in {name}, {format:?}"), &engine.query(query).unwrap(), expected);
             }

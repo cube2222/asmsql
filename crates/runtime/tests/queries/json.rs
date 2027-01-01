@@ -1,7 +1,8 @@
 //! JSON files, usually with an object in each line.
 
 use crate::{common::*, lines::*};
-use runtime::{Error, Filtering, LineFormat, LineOptions, Options, Type, Value, Zone};
+use runtime::{Error, Filtering, Options, Type, Value, Zone};
+use ::lines::LineOptions;
 
 /// How the objects of a file are written.
 #[derive(Clone, Copy, PartialEq)]
@@ -219,7 +220,7 @@ fn unusual_lines() {
     }
     // What comes after the last field that's needed isn't looked at.
     let broken = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"b\": }\n{\"a\": 3, oops\n";
-    let mut engine = make_engine(Options { threads: 1, lines: LineOptions { sample: 1, ..Default::default() }, ..Default::default() });
+    let mut engine = with_lines(Options { threads: 1, ..Default::default() }, LineOptions { sample: 1, ..Default::default() });
     engine.add("t", open(&engine, LineFormat::Json, &[&broken], false).unwrap());
     assert_eq!(crate::common::rows(&engine.query("SELECT sum(a), count(*) FROM t").unwrap()), [[Some(8), Some(5)]]);
     assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 4 (byte 65): there should be a value");
@@ -253,7 +254,7 @@ fn keys_that_are_written_differently_later() {
     for (first, later) in [("a", "\\u0061"), ("a/b", "a\\/b"), ("a\\/b", "a/b"), ("é", "\\u00e9"), ("\\u00e9", "é"), ("\\u00e9", "\\u00E9"), ("a\\nb", "a\\u000ab"), ("\\\"", "\\u0022")] {
         let line = |key: &str, value: usize| format!("{{\"x\": \"\\n\", \"{key}\": {value}, \"y\": [{value}]}}\n");
         let file = line(first, 1).repeat(5) + &line(later, 10) + "{\"x\": \"\", \"y\": 0}\n" + &line(first, 100);
-        let mut engine = make_engine(Options { lines: LineOptions { sample: 2, ..Default::default() }, ..Default::default() });
+        let mut engine = with_lines(Options { ..Default::default() }, LineOptions { sample: 2, ..Default::default() });
         let table = open(&engine, LineFormat::Json, &[&file], false).unwrap();
         let name = table.schema().names[1].replace('"', "\"\"");
         engine.add("t", table);
@@ -303,7 +304,7 @@ fn after_good_lines(good: &str, lines: &str, sql: &str) -> runtime::Result<Vec<V
     let mut results = vec![];
     for (piece, filtering) in [(1 << 20, Filtering::Together), (1 << 20, Filtering::First), (1, Filtering::Adaptive)] {
         let lines_options = LineOptions { sample: good.lines().count(), piece, remote_piece: piece };
-        let mut engine = make_engine(Options { threads: 1, filtering, lines: lines_options, ..Default::default() });
+        let mut engine = with_lines(Options { threads: 1, filtering, ..Default::default() }, lines_options);
         engine.add("t", open(&engine, LineFormat::Json, &[&format!("{good}{lines}")], false).unwrap());
         results.push(engine.query(sql).map(|result| texts(cells(&result))));
     }
@@ -399,7 +400,7 @@ fn broken_lines_with_filters() {
         let file: String = (0..rows).map(|id| line(id, if id == broken { "\"x\" 1" } else { "\"x\": 1" })).collect();
         for filtering in [Filtering::Adaptive, Filtering::First, Filtering::Together] {
             for piece in [10_000, 1 << 20] {
-                let mut engine = make_engine(Options { threads: 2, filtering, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..Default::default() });
+                let mut engine = with_lines(Options { threads: 2, filtering, ..Default::default() }, LineOptions { sample: 1, piece, remote_piece: piece });
                 let good = line(7, "\"x\": 1");
                 // The order of the join depends on how many rows are expected, and only one of them doesn't need the broken value.
                 engine.add("t", open_as_they_are(&engine, LineFormat::Json, vec![(good + &file).into_bytes()], false).unwrap());

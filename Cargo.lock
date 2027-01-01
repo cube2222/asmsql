@@ -104,6 +104,7 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "lines",
  "parquet",
  "postgres",
  "runtime",
@@ -478,6 +479,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "lines"
+version = "0.1.0"
+dependencies = [
+ "backend",
+ "crossbeam-channel",
+ "extension",
+ "futures-util",
+ "kernels",
+ "random",
+ "tokio",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -582,6 +596,7 @@ dependencies = [
  "extension",
  "futures-util",
  "libc",
+ "lines",
  "parquet",
  "random",
  "runtime",
@@ -778,6 +793,7 @@ dependencies = [
  "httparse",
  "kernels",
  "libc",
+ "lines",
  "parquet",
  "percent-encoding",
  "quick-xml",

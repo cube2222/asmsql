@@ -1,10 +1,10 @@
 //! The column `filename` of tables that are made of files, also for filters that keep some files closed.
 
 use crate::{
-    common::{Cell, Directory, cells, check, duckdb, expected, make_engine, query_in_time},
+    common::{Cell, Directory, LineFormat, cells, check, duckdb, expected, make_engine, query_in_time},
     lines::{engine_with, open},
 };
-use runtime::{Cancel, Engine, Filtering, LineFormat, Options};
+use runtime::{Cancel, Engine, Filtering, Options};
 
 /// Four files in each format, with 3,000 rows each. The last one isn't any of these formats, whatever its name says.
 fn files(name: &str) -> Directory {

@@ -340,7 +340,7 @@ fn groups_find_the_same_rows_as_sorting() {
             if seed % 2 == 0 {
                 engine.add("t", table(&columns));
             } else {
-                let files = engine.open_storage("parquet", files.iter().map(|file| Arc::new(InMemory(file.clone())) as Arc<dyn Storage>).collect()).unwrap();
+                let files = engine.open_storage("parquet", &[], files.iter().map(|file| Arc::new(InMemory(file.clone())) as Arc<dyn Storage>).collect()).unwrap();
                 engine.add("t", files);
             }
             engine

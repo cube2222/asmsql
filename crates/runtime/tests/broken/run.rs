@@ -161,7 +161,7 @@ fn run(files: &[Arc<Vec<u8>>], before: &[String], queries: &[String], filtering:
     let mut engine = with_parquet(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, ..Default::default() }, ParquetOptions { skip, parts: PartOptions { rows: 640, ..Default::default() } });
     let mut queries = queries.to_vec();
     for (number, file) in files.iter().enumerate() {
-        match outcome(|| engine.open_storage("parquet", vec![Arc::new(InMemory(file.clone()))])) {
+        match outcome(|| engine.open_storage("parquet", &[], vec![Arc::new(InMemory(file.clone()))])) {
             Ok(table) => {
                 let schema = table.schema();
                 if queries.is_empty() {

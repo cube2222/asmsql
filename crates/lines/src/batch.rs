@@ -6,7 +6,7 @@ use super::{
     json::{locate, raw},
     reading::Check,
 };
-use ::kernels::{cached::converter, generate::lines::{Fields, has_zone, parse as parse_value}};
+use kernels::{cached::converter, generate::lines::{Fields, has_zone, parse as parse_value}};
 use extension::{BATCH, Bounds, Bytes, ColumnBatch, Counted, Error, ROWS_PER_STEP, ReadBatch, ReadMemory, Result, Type, Unread, Values, Wanted, Zone};
 use std::ptr::null;
 
@@ -455,9 +455,9 @@ impl ReadBatch for Batch<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lines::{LineFormat, LineOpener, LineOptions, State};
+    use crate::{LineFormat, LineOpener, LineOptions, State};
     use extension::{Bound, BoxFuture, BufferPool, Hints, InMemory, MomentPattern, MomentTexts, Needs, NewTable, Opener, Progress, ReadAs, ReadWith, SqlTypes, Start, Unlimited, Wanted, WantedColumn};
-    use ::kernels::generate::lines::LINES_SLACK;
+    use kernels::generate::lines::LINES_SLACK;
     use std::sync::Arc;
 
     /// For a table without any options about types.

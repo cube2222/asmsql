@@ -29,7 +29,6 @@ mod helping;
 mod joins;
 mod kernels;
 mod limit;
-mod lines;
 mod made;
 mod memory;
 mod opening;
@@ -71,7 +70,6 @@ pub use recursion::RoundOptions;
 pub use joins::{ByCode, RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
 pub use file_table::FileTable;
-pub use lines::{LineFormat, LineOptions};
 pub use made::ResultOptions;
 pub use memory::{MemoryColumn, MemoryTable};
 /// For tests that write files.
@@ -90,7 +88,7 @@ pub use storage::{BoxFuture, End, FileBytes, LocalFile, Storage};
 static ALLOCATOR: random::guard::Guard = random::guard::Guard;
 
 // Everything in here finds them as its own modules.
-use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading, SourceKind};
+use extension::{Budget, BufferPool, Detailed, FileFormat, GivenOption, Hints, NewTable, Opener, Own, Part as PartOfTable, ReadWith, Reading, SourceKind};
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
@@ -103,7 +101,6 @@ use find::{File, Opened};
 use growing::GrowingTable;
 use limit::{QueryMemory, ReadMemory};
 pub use formats::SQL_TYPES;
-use lines::LineOpener;
 use opening::Opening;
 use program::{Execution, Notes};
 use progression::ProgressionTable;
@@ -387,7 +384,6 @@ pub struct Options {
     /// Whether results say what was decided while the query ran.
     pub record: bool,
     pub s3: S3Options,
-    pub lines: LineOptions,
     pub copy: CopyOptions,
     pub spill: SpillOptions,
     /// Whether folders such as `year=2024` are columns, see [`file_columns`].
@@ -421,7 +417,6 @@ impl Default for Options {
             optimizer: OptimizerOptions::default(),
             record: false,
             s3: S3Options::default(),
-            lines: LineOptions::default(),
             copy: CopyOptions::default(),
             spill: SpillOptions::default(),
             folders: true,
@@ -471,10 +466,11 @@ impl Engine {
         let s3 = S3::new(options.s3.clone());
         let web = Web::new(options.s3.patience, options.query_memory);
         let read_buffers = Arc::<BufferPool>::default();
-        Engine { formats: formats::all(&options), sources: vec![], options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
+        Engine { formats: vec![], sources: vec![], options, io, s3, web, tables: HashMap::new(), read_buffers, pipes: Default::default(), column_buffers: Default::default(), most_needed: Default::default() }
     }
 
-    /// Adds a file format, such as one from another crate. If there's one with the same name already, this one takes its place. It also comes first if a file doesn't say by its name what it is.
+    /// Adds a file format. Without any, the engine can't read files. If there's one with the same name already, this one takes its place. It also comes first if a file doesn't say by its name what it
+    /// is, so CSV has to be added before all others, because it takes any text.
     pub fn with_format(mut self, format: impl FileFormat + 'static) -> Self {
         self.formats.insert(0, Arc::new(format));
         self
@@ -509,20 +505,15 @@ impl Engine {
         self.open_with(format.opener(&self.new_table()), paths.iter().map(|path| File::Local(path.as_ref().into())).collect())
     }
 
-    /// The same for files from somewhere else, given the name of their format.
-    pub fn open_storage(&self, format: &str, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
+    /// The same for files from somewhere else, given the name of their format, and what a query could say about them.
+    pub fn open_storage(&self, format: &str, options: &[GivenOption], files: Vec<Arc<dyn Storage>>) -> Result<Table> {
         let format = self.formats.iter().find(|other| other.names().name == format).ok_or_else(|| Error::File(format!("there's no format `{format}`")))?;
-        self.open_with(format.opener(&self.new_table()), files.into_iter().map(File::Remote).collect())
+        self.open_with(format.opener(&NewTable { options, ..self.new_table() }), files.into_iter().map(File::Remote).collect())
     }
 
     /// One that no query says anything about.
     fn new_table(&self) -> NewTable<'static> {
         NewTable { path: String::new(), options: &[], by_name: self.options.by_name, zone: self.options.time_zone, types: SQL_TYPES }
-    }
-
-    /// Opens files with JSON or CSV as a single table.
-    pub fn open_lines(&self, format: LineFormat, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
-        self.open_with(Arc::new(LineOpener::new(format, &self.options.lines, &self.new_table())), files.into_iter().map(File::Remote).collect())
     }
 
     fn open_with(&self, opener: Arc<dyn Opener>, files: Vec<File>) -> Result<Table> {

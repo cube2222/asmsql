@@ -39,12 +39,12 @@ Planned on 2027-01-01. Today, they're folders in `runtime`, with 9,000 and 5,800
 | 3. **Parquet without the engine** (done) | Picked values go to `kernels`, and a few constants to `extension`. Which texts of a list a query asks for is found out by a small loop in `item_texts.rs`, in place of `Outputs` and `SameTexts` | Within `runtime` |
 | 4. **The crate `parquet`** (done) | `runtime/src/parquet`. The engine starts without it, and `main` adds it with `with_format` | `runtime` |
 | 5. **`kernels`: numbers and dates in texts,** which `CAST` needs as well (done) | All kernels for CSV and JSON, reading dates in plain Rust, and the tables of time zones | `compiler/src/lines`, and a part of `front_end/dates.rs`, `zones.rs`, `generate/offsets.rs` and `runtime/src/kernels.rs` |
-| 6. **The crate `lines`** | `runtime/src/lines`, in the same way as Parquet | `runtime` |
+| 6. **The crate `lines`** (done) | `runtime/src/lines`, in the same way as Parquet. An engine has no formats at all now until somebody adds them | `runtime` |
 
 - **What stays in `runtime`:** writing files with `COPY`, folders and `filename`, many files, S3 and pipes, dictionaries of texts with their functions, and everything that plans. It only knows formats by their names.
 - **In tests,** `Engine::new` is there over 250 times. They get a function that adds all formats, which is a single replacement.
 - **Speed:** a small function in another crate isn't inlined unless it says so. So after each step, `quick_check.py` runs, and after steps 4 and 6, all four benchmarks. If something gets more than 1% slower, it gets an `#[inline]`, or stays where it was.
-- **The engine works without Parquet.** That's what we had set as the goal, and it's a test (`tests/queries/without_parquet.rs`). On 2027-01-01, we also tried it with the program itself, by leaving out the line for Parquet in `main`:
+- **The engine works without Parquet, or without any format.** That's what we had set as the goal, and it's a test (`tests/queries/without_formats.rs`). On 2027-01-01, we also tried it with the program itself, by leaving out the line for Parquet in `main`:
   - It compiles, and is 1 MB smaller. Queries over CSV, JSON and Vortex return the same.
   - **`COPY` still writes Parquet files,** because writing is a part of the engine.
   - **Reading one** is an error: `orders.parquet` is a file, but there's no format for its ending. There are some for .vortex, .json, and so on.
@@ -156,7 +156,7 @@ struct ReadWith<'s> {
 **What somebody has to do to connect a format:**
 
 1. Implement `FileFormat`, `Opener`, `Table` and `Reader`, in this order. The tiny format has all of them, with comments.
-2. Give it to the engine with `Engine::new(options).with_format(MyFormat)`. So the engine doesn't have to know its crate. That's also how our own program adds Parquet and Vortex. CSV and JSON are still in a list in `runtime/src/formats.rs`, and will be added in the same way.
+2. Give it to the engine with `Engine::new(options).with_format(MyFormat)`. So the engine doesn't have to know its crate. That's also how our own program adds Parquet, CSV, JSON and Vortex. CSV has to be first, because it takes any text that has no name.
 3. Compare queries over it with the same rows in CSV, as in `runtime/src/formats/tests.rs`. After that, add what saves work, one function at a time: `Table::pieces` usually helps most.
 
 ### A source, such as a server
@@ -370,16 +370,9 @@ How it works now is in [Vortex files](../architecture/vortex.md).
 | 5. A number for each dictionary | It's a part of the [dictionary](#dictionaries) | Step 3 |
 | 6. A single value for a whole batch | One of the [three kinds of columns](#dictionaries). Folders need it already | Step 3 |
 
-## What's in the way today
-
-- **`Table` is an enum** that 20 files know about. Most of them ask the same few questions. Since step 3.2, all formats are a single kind there, `Files`, and only `Contents` in `file_table.rs` has one for each.
-- **The engine starts each kind of scan itself:** `scan_one` in `lib.rs` has 100 lines about how Parquet and lines are fetched. That moves to their `parts`.
-- **Starting with a few of many files** opens Parquet and lines in different ways (`growing.rs`). With `parts` as a stream, a table can just get more of them. This is the hardest part.
-- **`find.rs` mixes where bytes come from and what they are.** These have to be separate.
-- **The kernels that read numbers and dates in CSV and JSON are also those of `CAST`,** so they can't become a part of the crate for these formats.
-- **What queries use inside stays an enum:** stored results, `UNION ALL`, `unnest`, series and chosen rows. They aren't sources.
-
 ## Steps
+
+Steps 1 to 3 are done, and so are 6 and 7. What's left are 4 and 5, which nobody has needed yet.
 
 Each commit can be merged on its own. After those that touch what runs for each batch or file, ClickBench, TPC-H, TPC-DS and the Join Order Benchmark take at most 1% more CPU time, and opening 1,000 small files takes no longer.
 

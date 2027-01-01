@@ -1,4 +1,4 @@
-//! What the engine needs to know about file formats, and which ones there are.
+//! What the engine needs to know about file formats, and what they can ask it.
 
 #[cfg(test)]
 mod patterns;
@@ -8,20 +8,11 @@ pub(crate) mod tests;
 mod tiny;
 
 use crate::{
-    Engine, Error, Options, decompress,
-    lines::{CsvFormat, JsonFormat},
+    Engine, Error, decompress,
 };
 use compiler::{Expr, FileSource, MomentFormat, moment_format, type_named, value_read_as};
-use extension::{FileFormat, MomentPattern, MomentTexts, NewTable, Opener, ReadAs, SqlTypes, Type, Zone};
+use extension::{MomentPattern, MomentTexts, NewTable, Opener, ReadAs, SqlTypes, Type, Zone};
 use std::sync::Arc;
-
-/// The file formats that are always there. The first one that recognizes a file gets it. All others come [on top](Engine::with_format), also Parquet.
-pub fn all(options: &Options) -> Vec<Arc<dyn FileFormat>> {
-    vec![
-        Arc::new(JsonFormat { options: options.lines.clone() }),
-        Arc::new(CsvFormat { options: options.lines.clone() }),
-    ]
-}
 
 impl Engine {
     /// The name of the format of a file that starts like this. It can be compressed.

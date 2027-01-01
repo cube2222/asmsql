@@ -6,6 +6,7 @@
 //! asmsql "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
+use lines::{CsvFormat, JsonFormat, LineOptions};
 use parquet::{ParquetFormat, ParquetOptions, SkipOptions};
 use runtime::{Cancel, Engine, Folder, GroupsFirst, Init, Optimization, Options, QueryResult, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
@@ -65,7 +66,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let timing = args.iter().position(|a| a == "--timing").map(|i| args.remove(i)).is_some();
-    let (mut options, mut of_parquet) = (Options::default(), ParquetOptions::default());
+    let (mut options, mut of_parquet, mut of_lines) = (Options::default(), ParquetOptions::default(), LineOptions::default());
     if let Some(megabytes) = take_number(&mut args, "--query-memory") {
         options.query_memory = megabytes << 20;
     }
@@ -73,7 +74,7 @@ fn main() -> ExitCode {
         options.spill.to = Some(Arc::new(Folder(folder.into())));
     }
     if let Some(rows) = take_number(&mut args, "--sample") {
-        options.lines.sample = rows;
+        of_lines.sample = rows;
     }
     options.folders = args.iter().position(|a| a == "--no-folders").map(|i| args.remove(i)).is_none();
     options.by_name = args.iter().position(|a| a == "--union-by-name").map(|i| args.remove(i)).is_some();
@@ -120,6 +121,8 @@ fn main() -> ExitCode {
     let can_spill = options.spill.to.is_some();
     // The engine works without any of these.
     let engine = Engine::new(options)
+        .with_format(CsvFormat { options: of_lines.clone() })
+        .with_format(JsonFormat { options: of_lines })
         .with_format(ParquetFormat { options: of_parquet })
         .with_format(vortex::VortexFormat::default())
         .with_source(postgres::Postgres);

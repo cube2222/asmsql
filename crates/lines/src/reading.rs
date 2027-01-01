@@ -4,7 +4,7 @@
 
 use super::options::{ColumnTypes, Given};
 use extension::{Bounds, Error, MomentPattern, MomentTexts, ReadAs, Result, SqlTypes, Type, Zone};
-use ::kernels::generate::lines::parse as parse_value;
+use kernels::generate::lines::parse as parse_value;
 use std::sync::Arc;
 
 /// What a table asks the engine about types.

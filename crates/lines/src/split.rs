@@ -17,7 +17,7 @@
 //! work in the same way, see `objects.rs`.
 
 use super::{Format, compressed::More, marks::Marks, objects::{self, Nesting, Seen}};
-use ::kernels::generate::lines::LINES_SLACK;
+use kernels::generate::lines::LINES_SLACK;
 use extension::{BufferPool, Fetched, Memory, ReadMemory, Result, Taken};
 use std::{
     collections::BTreeMap,

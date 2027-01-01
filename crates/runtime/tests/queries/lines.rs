@@ -2,7 +2,8 @@
 //! any size. `json.rs` and `csv.rs` write the files, and have the tests that are only about one of the two.
 
 use crate::{common::*, csv, json};
-use runtime::{BoxFuture, End, Engine, Error, Filtering, LineFormat, LineOptions, Options, Storage, Table, Type, Zone};
+use runtime::{BoxFuture, End, Engine, Error, Filtering, Options, Storage, Table, Type, Zone};
+use ::lines::LineOptions;
 use std::{
     io,
     ops::Range,
@@ -89,7 +90,7 @@ fn sometimes_compressed(files: &[impl AsRef<[u8]>]) -> Vec<Vec<u8>> {
 
 /// An engine that uses pieces of this size.
 pub fn engine_with(piece: usize, filtering: Filtering) -> Engine {
-    make_engine(Options { threads: 3, filtering, lines: LineOptions { sample: usize::MAX, piece, remote_piece: piece }, ..options() })
+    with_lines(Options { threads: 3, filtering, ..options() }, LineOptions { sample: usize::MAX, piece, remote_piece: piece })
 }
 
 pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_slow: bool) -> runtime::Result<Table> {
@@ -99,7 +100,7 @@ pub fn open(engine: &Engine, format: LineFormat, files: &[impl AsRef<[u8]>], is_
 /// The same without compressing any of them, for tests that depend on how many rows are expected.
 pub fn open_as_they_are(engine: &Engine, format: LineFormat, files: Vec<Vec<u8>>, is_slow: bool) -> runtime::Result<Table> {
     let file = |(i, bytes): (usize, _)| -> Arc<dyn Storage> { Arc::new(File { name: format!("file {i:03}"), bytes, is_slow, read: Arc::default() }) };
-    engine.open_lines(format, files.into_iter().enumerate().map(file).collect())
+    open_lines(&engine, format, files.into_iter().enumerate().map(file).collect())
 }
 
 /// Runs a query over a table `t` with a single file.
@@ -365,7 +366,7 @@ fn first_rows() {
     let csv = |from| format!("x,i\n{}", numbers(from, &|i| format!("\"{}\n\",{i}\n", "x".repeat(i % 50))));
     for (format, files) in [(LineFormat::Json, [json(0), json(5000)]), (LineFormat::Json, [in_array(&json(0)), in_array(&json(5000))]), (LineFormat::Csv { delimiter: Some(b',') }, [csv(0), csv(5000)])] {
         for is_slow in [false, true] {
-            let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample: 100, ..Default::default() }, ..options() });
+            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 100, ..Default::default() });
             engine.add("t", open(&engine, format, &files, is_slow).unwrap());
             for limit in [1, 10, 1000, 5001, 7000] {
                 let rows = in_order(&engine.query(&format!("SELECT i FROM t LIMIT {limit}")).unwrap());
@@ -408,9 +409,9 @@ fn a_limit_stops_reading() {
         let bytes = if is_array { in_array(&bytes) } else { bytes }.into_bytes();
         for piece in [300, 100_000] {
             let (size, read) = (bytes.len(), Arc::new(AtomicUsize::new(0)));
-            let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample: 10, piece, remote_piece: piece }, ..Default::default() });
+            let mut engine = with_lines(Options { threads: 3, ..Default::default() }, LineOptions { sample: 10, piece, remote_piece: piece });
             let file = File { name: "file".into(), bytes: bytes.clone(), is_slow: false, read: read.clone() };
-            engine.add("t", engine.open_lines(format, vec![Arc::new(file)]).unwrap());
+            engine.add("t", open_lines(&engine, format, vec![Arc::new(file)]).unwrap());
             for (sql, first, count) in [("LIMIT 10", 0, 10), ("LIMIT 100 OFFSET 300", 300, 100), ("WHERE i >= 400 LIMIT 5", 400, 5)] {
                 read.store(0, Relaxed);
                 let result = engine.query(&format!("SELECT i FROM t {sql}")).unwrap();
@@ -443,7 +444,7 @@ fn errors_after_a_limit() {
         let file = if format == csv { "n,i\n" } else { "" }.to_string() + &(0..10_000).map(line).collect::<String>();
         let file = if is_array { in_array(&file) } else { file };
         for (piece, filtering) in [(100, Filtering::First), (5000, Filtering::Together), (1 << 20, Filtering::Adaptive)] {
-            let mut engine = make_engine(Options { threads: 3, filtering, lines: LineOptions { sample: 100, piece, ..Default::default() }, ..options() });
+            let mut engine = with_lines(Options { threads: 3, filtering, ..options() }, LineOptions { sample: 100, piece, ..Default::default() });
             engine.add("t", open(&engine, format, &[&file], false).unwrap());
             for (sql, first) in [("SELECT i FROM t", 0), ("SELECT i FROM t WHERE n >= 10", 10), ("SELECT i FROM t WHERE i >= 10", 10)] {
                 for limit in [1, 2048, BAD - 10, BAD - first] {
@@ -476,7 +477,7 @@ fn the_first_error_counts() {
         let expected = format!("line {} ", FIRST + if format == csv { 2 } else { 1 });
         for file in [file.clone(), compressed(&file, true, 1), compressed(&file, false, 1), compressed(&file, false, 50)] {
             for piece in [100, 3000] {
-                let mut engine = make_engine(Options { threads: 8, lines: LineOptions { sample: 100, piece, ..Default::default() }, ..options() });
+                let mut engine = with_lines(Options { threads: 8, ..options() }, LineOptions { sample: 100, piece, ..Default::default() });
                 engine.add("t", open_as_they_are(&engine, format, vec![file.clone()], false).unwrap());
                 for sql in ["SELECT sum(i) FROM t", "SELECT n % 10 AS k, sum(i) FROM t GROUP BY k", "SELECT i FROM t ORDER BY i"].iter().cycle().take(12) {
                     let error = error_of(engine.query(sql));
@@ -495,7 +496,7 @@ fn values_that_come_later() {
         let line = |value: &str| if format == LineFormat::Json { format!("{{\"i\": 1, \"x\": {value}}}\n") } else { format!("1,{value}\n") };
         let start = if format == LineFormat::Json { "" } else { "i,x\n" };
         let file = [start, &line(first).repeat(10), &line(later), &line(first)].concat();
-        let mut engine = make_engine(Options { threads: 2, lines: small.clone(), ..options() });
+        let mut engine = with_lines(Options { threads: 2, ..options() }, small.clone());
         engine.add("t", open(&engine, format, &[file], false).unwrap());
         // Fields that aren't needed don't matter.
         assert_eq!(rows(&engine.query("SELECT count(*), sum(i) FROM t").unwrap()), [[Some(12), Some(12)]]);
@@ -559,7 +560,7 @@ fn wrong_estimates() {
         let csv: String = values.iter().enumerate().map(|(row, value)| format!("{value},{row},{}\n", text(row))).collect();
         for (format, file) in [(LineFormat::Json, json), (LineFormat::Csv { delimiter: Some(b',') }, format!("v,row,s\n{csv}"))] {
             let engine = |sample: usize| {
-                let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample, piece: 100_000, ..Default::default() }, ..options() });
+                let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample, piece: 100_000, ..Default::default() });
                 let table = open(&engine, format, &[&file], false).unwrap();
                 let facts = table.schema().facts;
                 assert!(facts.most_rows >= ROWS && facts.estimated_rows.0 <= facts.most_rows);

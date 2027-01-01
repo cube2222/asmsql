@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// The most seconds that all queries over a file may take.
+/// How many seconds of CPU time all queries over a file may take.
 const TIME_LIMIT: u32 = if cfg!(debug_assertions) { 60 } else { 10 };
 
 /// What starts the lines that are for the parent.
@@ -84,14 +84,14 @@ fn check(name: &str, files: &[Vec<u8>], before: &[String], queries: &[String], i
             files.iter().zip(&paths).for_each(|(bytes, path)| std::fs::write(path, bytes).unwrap());
         }
         let files: Vec<Arc<Vec<u8>>> = files.into_iter().map(Arc::new).collect();
-        unsafe { libc::alarm(TIME_LIMIT) };
+        guard::limit_time(TIME_LIMIT);
         // They only go into the report.
         set_hook(Box::new(|info| *PANIC.lock().unwrap() = info.to_string()));
         guard::protect(side, pattern);
         let run = if is_mapped { run_mapped(&paths, queries) } else { run(&files, before, queries, filtering) };
         guard::stop_protecting();
         _ = take_hook();
-        unsafe { libc::alarm(0) };
+        guard::limit_time(0);
         run
     };
     let runs = KINDS_OF_MEMORY.map(run_all);
@@ -298,8 +298,7 @@ pub fn parent(job: &str) -> Vec<Report> {
     }
     let errors = String::from_utf8_lossy(&output.stderr);
     let problem = match (output.status.signal(), output.status.code()) {
-        (Some(libc::SIGALRM), _) => Some(format!("it doesn't end: {last}")),
-        (Some(signal), _) => Some(format!("signal {signal}: {last}. {}", errors.trim())),
+        (Some(signal), _) => Some(guard::without_end(signal).map_or_else(|| format!("signal {signal}: {last}. {}", errors.trim()), |reason| format!("{reason}: {last}"))),
         (_, Some(TOO_MUCH_MEMORY)) => Some(format!("it needs too much memory: {last}")),
         (_, Some(0)) => None,
         (_, code) => Some(format!("it ends with {code:?}. {}", errors.trim())),

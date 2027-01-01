@@ -104,6 +104,27 @@ fn page_size() -> usize {
     SIZE.load(Relaxed)
 }
 
+/// How many seconds a process may wait for something, see [`limit_time`].
+const MOST_WAITING: u32 = 300;
+
+/// From now on, the process may use this many seconds of CPU time. Waiting doesn't count, because it depends on what else the machine does. In one long
+/// run, nothing got anywhere for half a minute. But a process that waits for very long ends as well. 0 takes both limits away.
+pub fn limit_time(seconds: u32) {
+    let none = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    let limit = libc::itimerval { it_interval: none, it_value: libc::timeval { tv_sec: seconds as _, tv_usec: 0 } };
+    assert_eq!(unsafe { libc::setitimer(libc::ITIMER_PROF, &limit, null_mut()) }, 0);
+    unsafe { libc::alarm(if seconds > 0 { MOST_WAITING } else { 0 }) };
+}
+
+/// What's wrong if this signal has ended a process with such a limit.
+pub fn without_end(signal: i32) -> Option<&'static str> {
+    match signal {
+        libc::SIGPROF => Some("it doesn't end"),
+        libc::SIGALRM => Some("it waits forever"),
+        _ => None,
+    }
+}
+
 /// Ends the process, because something is wrong with the test itself.
 pub fn end(reason: &str) -> ! {
     stop_protecting();

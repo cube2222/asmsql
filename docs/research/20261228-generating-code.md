@@ -36,6 +36,39 @@ With that, 2,000 columns work, which is the most that `UNPIVOT` allows.
 
 **For Parquet files, our pipelines are the small part.** For a filter with two sums over 20M rows, all threads together needed 93 ms for decompressing, 2.5 for decoding and 12 for the pipeline. With delta-packed numbers, it was 13, 16 and 4. (M4, 2026-12-23, before Snappy got faster)
 
+<a id="which-share-unpacking-takes"></a>
+### Which share unpacking takes
+
+Values could be unpacked and used in the same loop, without writing them to memory in between. That saves at most a part of the time for unpacking. So first, we measured how much that is, in all queries of four benchmarks. Graviton5 with 8 cores, 2027-01-01, Parquet files with Snappy, next to other jobs:
+
+| | TPC-H | ClickBench, 10 files | Join Order Benchmark | TPC-DS | TPC-H, factor 5 | TPC-DS, factor 5 |
+|---|---|---|---|---|---|---|
+| Queries | 22 | 43 | 113 | 99 | 22 | 99 |
+| **Unpacking whole batches,** the median | 2.9% | 4.3% | 2.9% | 9.6% | 2.1% | 10.7% |
+| Queries with at least 10% | 3 | 12 | 0 | 48 | 3 | 57 |
+| Queries with at least 20% | 1 | 3 | 0 | 4 | 2 | 13 |
+
+And as a share of the CPU time of all queries together:
+
+| | TPC-H | ClickBench | Join Order Benchmark | TPC-DS | TPC-H, factor 5 | TPC-DS, factor 5 |
+|---|---|---|---|---|---|---|
+| Whole batches: kernels that unpack codes, and look them up | 4.0% | 1.0% | 1.3% | 2.6% | 3.3% | 2.1% |
+| Whole batches: moving values to rows that aren't null | 0.0% | 0.0% | 0.4% | 2.8% | 0.0% | 3.3% |
+| Whole batches: runs of codes, in Rust | 0.7% | 1.8% | 1.1% | 6.1% | 0.6% | 7.9% |
+| Single rows that are left after a filter | 4.0% | 2.7% | 2.5% | 10.3% | 3.8% | 13.3% |
+| Finding texts in a page | 0.6% | 6.2% | 6.7% | 0.1% | 0.5% | 0.1% |
+| Decompressing | 48% | 35% | 38% | 12% | 57% | 22% |
+| All other kernels, such as filters, groups and joins | 20% | 40% | 23% | 19% | 21% | 23% |
+| Everything else in Rust, and the system | 22% | 13% | 27% | 47% | 14% | 29% |
+
+- **In 214 of the 277 queries at the usual size, unpacking takes less than 10%,** and only 8 have at least 20%. Merging loops can't make the others 10% faster. So we don't try it.
+- **TPC-DS is the exception,** with about half of its queries above 10%. But most of that is in Rust, and not in the kernels: its columns have short runs of equal codes and nulls in between. For kernels alone, it would be 4 queries.
+- **The largest shares** are in TPC-DS Q9 and Q28 (53 and 43%), ClickBench Q3, Q4 and Q30 (43, 36 and 32%), which mostly add up one or a few columns, and TPC-H Q1 and Q12 (21 and 20%).
+- **If the files weren't compressed,** 79 of the 277 would have at least 10%. That's calculated, by leaving out the time for decompressing.
+- **What the numbers show instead:** going through runs (such as `Codes::read`) and picking single rows (`Codes::pick`, `find_present`) are loops in Rust, which take 14% of the CPU time of TPC-DS, and 17% with five times the data. In ClickBench Q4, `Codes::read` alone takes 25%. [Writing 8 values at once](20261228-reading-files.md) already made short runs 15% faster, but there's no kernel for them. That could bring more than merging loops, and nobody has tried it.
+
+**How it was measured:** a timer interrupts the process after every 8 ms of CPU time, in whichever thread that is, and the handler writes down the address. Each kernel has a name, and all other addresses are functions of our program or a library. Each query ran for 4 s of CPU time, which gives 360 to 606 samples, so a share of 10% can be off by about 1.5 points. Two functions that take 30 and 70% of the time came out as 28 to 32 and 68 to 72%, with one thread and with eight. With a sample after each millisecond, up to 30% got lost while many threads were busy, because Linux only looks once for each millisecond. The program is in the parked commit `bf51a125`.
+
 ## The shape of loops
 
 On the M4, on 2026-12-23, with queries written by hand before there was a compiler. (`jj file show -r 427fb42f poc/README.md`)

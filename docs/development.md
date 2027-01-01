@@ -53,7 +53,7 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 - **A new process shouldn't make anything that few statements need,** such as a list of all characters with another case. `cargo bench` hides that, because it runs each query many times. `scripts/new_process.py` finds it: each function should take at most about 0.5 ms longer than `SELECT 1`.
 - Rust 1.95.0 crashes when it compiles `runtime` on the Mac. 1.101.0 works, such as with `cargo +1.101.0 bench`.
 - Evenly spaced numbers, such as `i * 7919 % 1000`, compress to almost nothing. DuckDB's `hash(i)` doesn't.
-- `perf` isn't allowed on the remote machine. `local/experiments/optimizer/profile.rs` samples itself instead.
+- `perf` isn't allowed on the remote machine. `local/experiments/optimizer/profile.rs` samples itself instead, and only its main thread. For all threads, and with a name for each kernel, there's the parked commit `bf51a125`: [how it works](research/20261228-generating-code.md#which-share-unpacking-takes).
 
 ## Data and tools
 

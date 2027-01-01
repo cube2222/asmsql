@@ -1124,7 +1124,8 @@ pub fn note_of(result: &runtime::QueryResult) -> String {
     result.record.iter().map(|note| format!("\n{}", note.text)).collect()
 }
 
-/// Compares rows in any order.
+/// Compares rows in any order. Floats in columns that are called `about...` are differences of larger numbers, and only have to be [about](about) the same. Rounding them wouldn't help, because what's left
+/// of the difference can be right where it goes up or down.
 pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row]) {
     let result = ours;
     let rows: Vec<Vec<Option<Value>>> = ours.rows.iter().map(|row| row.collect()).collect();
@@ -1139,7 +1140,9 @@ pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row
         rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
         rows
     });
-    let same = |(a, b): &(&SplitRow, &SplitRow)| a.0 == b.0 && a.1.iter().zip(&b.1).all(close);
+    let comparing = |(name, _): (&String, _)| -> fn((&Float, &Float)) -> bool { if name.starts_with("about") { about } else { close } };
+    let comparing: Vec<_> = ours.names.iter().zip(&floats).filter(|(_, float)| float.is_some()).map(comparing).collect();
+    let same = |(a, b): &(&SplitRow, &SplitRow)| a.0 == b.0 && a.1.iter().zip(&b.1).zip(&comparing).all(|(pair, are_close)| are_close(pair));
     let differs = rows.iter().zip(&expected).position(|pair| !same(&pair));
     if let Some(differs) = differs.or((rows.len() != expected.len()).then_some(rows.len().min(expected.len()))) {
         let (ours, theirs) = (rows.get(differs), expected.get(differs));
@@ -1158,9 +1161,19 @@ fn split(row: Row, floats: &[Option<bool>]) -> SplitRow {
 }
 
 /// Floats may be rounded differently, and even more so if many of them are added up in another order.
-fn close((a, b): (&Float, &Float)) -> bool {
+fn close(pair: (&Float, &Float)) -> bool {
+    differ_by(pair, |largest| 1e-12 * largest)
+}
+
+/// See [`check_any_order`].
+fn about(pair: (&Float, &Float)) -> bool {
+    differ_by(pair, |largest| 1e-6 * largest.max(1.0))
+}
+
+/// Whether the difference isn't larger than what's allowed for numbers like these.
+fn differ_by((a, b): (&Float, &Float), most: impl Fn(f64) -> f64) -> bool {
     match (a, b) {
-        (Some((a_is_nan, a)), Some((b_is_nan, b))) => a_is_nan == b_is_nan && (a == b || (a - b).abs() <= 1e-12 * a.abs().max(b.abs())),
+        (Some((a_is_nan, a)), Some((b_is_nan, b))) => a_is_nan == b_is_nan && (a == b || (a - b).abs() <= most(a.abs().max(b.abs()))),
         (a, b) => a.is_none() && b.is_none(),
     }
 }

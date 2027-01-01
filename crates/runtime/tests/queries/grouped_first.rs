@@ -41,7 +41,7 @@ fn of_all_kinds() {
         "SELECT a.m, max(b.x), min(c.s) FROM a JOIN b ON b.k = a.k JOIN c ON c.m = b.m GROUP BY a.m",
         // It does for these, so nothing is grouped.
         "SELECT a.k, median(b.x), sum(a.x) FROM a JOIN b ON b.k = a.k GROUP BY a.k",
-        "SELECT a.k, bit_xor(b.m), round(var_pop(a.x), 6), count(*) FROM a JOIN b ON b.k = a.k GROUP BY a.k",
+        "SELECT a.k, bit_xor(b.m), var_pop(a.x) AS about1, count(*) FROM a JOIN b ON b.k = a.k GROUP BY a.k",
         // Texts that are converted, of which only the number can be a key, and numbers in another form.
         "SELECT a.k, count(*), sum(b.x) FROM a JOIN b ON (b.k || '')::INT = a.k GROUP BY a.k",
         "SELECT a.k, count(*), sum((b.x || '')::INT), sum((a.x || '')::INT * b.m) FROM a LEFT JOIN b ON b.k = a.k GROUP BY a.k",

@@ -631,17 +631,23 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    /// Whether there's a way for a part that could need less memory.
-    pub fn can_need_less_memory(&self, part: usize) -> bool {
-        self.query_of(&self.running[&part].of).is_some_and(|query| self.with_groups(query).is_some())
+    /// Whether there's a way for a part that could need less memory. `has_disk` says whether sorted rows can go there.
+    pub fn can_need_less_memory(&self, part: usize, has_disk: bool) -> bool {
+        let of = &self.running[&part].of;
+        let sorts_texts = |query: usize| has_disk && !matches!(of, For::Attempt(_) | For::Rounds(_)) && self.program.queries[query].plan.clone().sort_texts();
+        self.query_of(of).is_some_and(|query| self.with_groups(query).is_some() || sorts_texts(query))
     }
 
     /// If it needed too much, that's how it runs then.
     pub fn needs_less_memory(&mut self, part: usize) {
         let query = self.query_of(&self.running[&part].of).expect("there's another way for it");
         self.running.remove(&part);
-        self.join_without_groups(query);
-        self.note(|_| format!("part {part} needs too much memory, so it runs without groups before the joins"));
+        if self.join_without_groups(query) {
+            self.note(|_| format!("part {part} needs too much memory, so it runs without groups before the joins"));
+        } else {
+            self.program.queries[query].plan.sort_texts();
+            self.note(|_| format!("part {part} needs too much memory, so it sorts the rows for the texts of each group"));
+        }
     }
 
     /// Runs a subquery again, only for the rows for which the query around it needs a value.

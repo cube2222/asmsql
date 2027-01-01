@@ -235,6 +235,9 @@ fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usi
         (40, "SELECT count(*), sum(n) FROM (SELECT v, t, count(*) AS n FROM t GROUP BY v, t)".into()),
         (40, format!("SELECT count(*), sum(a.v % 1000 * (b.v % 1000)), max(b.t) {joined}")),
         (60, "WITH g AS (SELECT v % 700000 AS x, count(*) AS n, max(t) AS t FROM t GROUP BY 1) SELECT count(*), sum(g.n), max(h.t) FROM g JOIN g AS h ON h.x = g.x + 1".into()),
+        (24, "SELECT count(*), sum(n) FROM (SELECT row_number() OVER (PARTITION BY k ORDER BY v) AS n FROM t)".into()),
+        (24, "SELECT count(*), sum(m)::BIGINT FROM (SELECT k, median(v) AS m FROM t GROUP BY k)".into()),
+        (60, "SELECT count(*), max(l) FROM (SELECT lag(t) OVER (PARTITION BY k ORDER BY v) AS l FROM t)".into()),
         (80, format!("SELECT b.k, count(*) AS n, max(a.t) AS m {joined} GROUP BY b.k ORDER BY n, b.k DESC LIMIT 1 OFFSET 400000")),
     ] {
         let expected = sorted(&engine_with(2000, SpillOptions::default(), &table).query(&sql).unwrap());
@@ -263,6 +266,30 @@ fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usi
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Texts of many groups still need too much memory now and then, and not only with little of it. Then that has to be the error, and otherwise, all of them have to be right. How
+/// often that happens is in the workdoc about spilling.
+#[test]
+fn texts_of_many_groups() {
+    let table = table();
+    for sql in ["SELECT count(*), sum(length(s)) FROM (SELECT k, string_agg(t, ',') AS s FROM t GROUP BY k)", "SELECT count(*), sum(length(s)), sum(n) FROM (SELECT k, string_agg(t, ',') AS s, count(*) AS n FROM t GROUP BY k)"] {
+        let expected = sorted(&engine_with(2000, SpillOptions::default(), &table).query(sql).unwrap());
+        let (mut works, mut fails) = (vec![], vec![]);
+        for megabytes in [40, 50, 60, 70, 80, 100, 130, 170, 200, 250] {
+            let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
+            match query_in_time(&engine_with(megabytes, spill, &table), sql, 60) {
+                Err(Error::QueryMemory(_)) => fails.push(megabytes),
+                Err(error) => panic!("{sql} with {megabytes} MB: {error}"),
+                Ok(result) => {
+                    assert_eq!(sorted(&result), expected, "{sql} with {megabytes} MB");
+                    works.push(megabytes);
+                }
+            }
+        }
+        println!("{sql}: works with {works:?} MB, and fails with {fails:?}");
+        assert!(works.len() > 1, "{sql}: works with {works:?} MB, and fails with {fails:?}");
+    }
+}
+
 #[test]
 fn some_limits() {
     every_limit_is_enough([16, 20, 24, 30, 40, 50, 60, 70, 80, 100, 130, 170, 300].into_iter(), 1);
@@ -273,6 +300,84 @@ fn some_limits() {
 #[ignore]
 fn all_limits() {
     every_limit_is_enough((12..100).step_by(4).chain((100..=300).step_by(10)), 3);
+}
+
+/// Medians, texts and lists of whole groups sort the rows by group, one part after the other.
+#[test]
+fn sorted_groups_that_do_not_fit() {
+    let table = table();
+    let all = ROWS as i64;
+    // The rows of a key are the same number apart, and so the one in the middle is the average.
+    let sum = (0..all).sum::<i64>();
+    let largest_two: i64 = (0..KEYS as i64).map(|key| 2 * key + 3 * KEYS as i64).sum();
+    for (megabytes, sql, expected) in [
+        (80, "SELECT count(*), sum(m)::BIGINT FROM (SELECT t, median(v) AS m FROM t GROUP BY t)", vec![KEYS as i64, sum / 3]),
+        (80, "SELECT count(*), sum(a[1] + a[2]), sum(array_length(a)) FROM (SELECT t, max(v, 2) AS a FROM t GROUP BY t)", vec![KEYS as i64, largest_two, 2 * KEYS as i64]),
+        // Without an order, they're in the one of the table.
+        (40, "SELECT count(*), sum(a[1] + a[3] - 2 * a[2]), sum(array_length(a)) FROM (SELECT k, array_agg(v) AS a FROM t GROUP BY k)", vec![KEYS as i64, 0, all]),
+    ] {
+        assert!(matches!(engine_with(megabytes, SpillOptions::default(), &table).query(sql), Err(Error::QueryMemory(_))), "{sql}");
+        let fake = Arc::new(Fake::default());
+        let spill = SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() };
+        let result = query_in_time(&engine_with(megabytes, spill, &table), sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(numbers(&result), expected, "{sql}");
+        assert!(result.record.iter().any(|note| note.text.contains("rows that are sorted for groups went to disk")), "{sql}: {}", note_of(&result));
+        fake.is_closed_soon(sql);
+    }
+}
+
+/// After a join, several rows have the same place in the table, so the texts of a group can have any order. They still have to be the same ones.
+#[test]
+fn texts_of_joined_rows_that_do_not_fit() {
+    let table = table();
+    // The keys in the first, third and last text of a group, once its texts are sorted.
+    let number = |place: usize| format!("split_part(split_part(parts, ',', {place}), ' ', 6)::BIGINT");
+    let sql = "SELECT count(*), sum(length(s)), sum(number(1) * 7 + number(3) + number(5) * (k % 1000)), count(*) FILTER (WHERE c = 'a text of the query') FROM (
+        SELECT *, array_to_string(list_sort(string_split(s, ',')), ',') AS parts FROM (
+            SELECT a.k, CASE WHEN count(*) > 4 THEN 'a text of the query' ELSE 'another text of the query' END AS c, string_agg(b.t, ',') AS s FROM t AS a JOIN (SELECT v % 20000 AS x, t FROM t WHERE v < 100000) AS b ON b.x = a.v % 20000 WHERE a.v < 500000 GROUP BY a.k))".replace("number(1)", &number(1)).replace("number(3)", &number(3)).replace("number(5)", &number(5));
+    let sql = &sql;
+    let expected = engine_with(2000, SpillOptions::default(), &table).query(sql).unwrap();
+    assert!(matches!(engine_with(130, SpillOptions::default(), &table).query(sql), Err(Error::QueryMemory(_))));
+    let fake = Arc::new(Fake::default());
+    let result = query_in_time(&engine_with(130, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap();
+    assert_eq!(sorted(&result), sorted(&expected));
+    let notes = note_of(&result);
+    assert!(notes.contains("sorts the rows for the texts of each group") && notes.contains("rows that are sorted for groups went to disk"), "{notes}");
+    fake.is_closed_soon(sql);
+}
+
+/// Window functions calculate one part of the rows after the other, and what they return can go to disk as well.
+#[test]
+fn windows_that_do_not_fit() {
+    let table = table();
+    let folder = Directory::new("spilling-windows");
+    // The rows of each key, in their order.
+    let mut of_key: Vec<Vec<i64>> = vec![vec![]; KEYS];
+    (0..ROWS).for_each(|row| of_key[row * 7919 % KEYS].push(row as i64));
+    let sum = |of: &dyn Fn(&[i64]) -> i64| of_key.iter().map(|rows| of(rows)).sum::<i64>();
+    let running = sum(&|rows| rows.iter().scan(0, |all, row| { *all += row; Some(*all) }).sum());
+    let all = ROWS as i64;
+    for (megabytes, sql, expected) in [
+        (60, "SELECT count(*), sum(n), sum(s), max(length(t)) FROM (SELECT t, row_number() OVER w AS n, sum(v) OVER w AS s FROM t WINDOW w AS (PARTITION BY k ORDER BY v))", vec![all, 6 * KEYS as i64, running, 29]),
+        (80, "SELECT count(*), sum(n), count(l), min(length(l)) FROM (SELECT count(*) OVER (PARTITION BY t) AS n, lag(t) OVER (PARTITION BY t ORDER BY v DESC) AS l FROM t)", vec![all, 9 * KEYS as i64, all - KEYS as i64, 24]),
+        // The result is read twice, and has all columns.
+        (80, "WITH w AS (SELECT *, row_number() OVER (PARTITION BY k ORDER BY v) AS m FROM t) SELECT count(*), sum(a.m), max(length(b.t)) FROM w AS a JOIN w AS b ON b.v = a.v", vec![all, 6 * KEYS as i64, 29]),
+        // Threads leave out rows that can't be among the best ones, as long as they know those.
+        (80, "SELECT count(*), sum(v), max(length(t)) FROM (SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY k ORDER BY v DESC) <= 2)", vec![2 * KEYS as i64, sum(&|rows| rows[1] + rows[2]), 29]),
+        // Each of these partitions has to fit, but not all of them together.
+        (80, "SELECT count(*), max(n), sum(n) FROM (SELECT row_number() OVER (PARTITION BY v % 20 ORDER BY t, v) AS n FROM t)", vec![all, all / 20, all / 20 * (all / 20 + 1) / 2 * 20]),
+    ] {
+        assert!(matches!(engine_with(megabytes, SpillOptions::default(), &table).query(sql), Err(Error::QueryMemory(_))), "{sql}");
+        let fake = Arc::new(Fake::default());
+        let places: [Arc<dyn Place>; 2] = [Arc::new(Shared(fake.clone())), Arc::new(Folder(folder.0.clone()))];
+        for to in places {
+            let result = query_in_time(&engine_with(megabytes, SpillOptions { to: Some(to), ..Default::default() }, &table), sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(numbers(&result), expected, "{sql}");
+            assert!(result.record.iter().any(|note| note.text.contains("rows for window functions went to disk")), "{sql}: {}", note_of(&result));
+        }
+        fake.is_closed_soon(sql);
+        assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
 }
 
 /// Results that other parts of the statement read, with too little memory for them. They have to be the same as with enough of it.

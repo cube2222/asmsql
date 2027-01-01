@@ -792,7 +792,8 @@ impl Engine {
                 let tables: Vec<OfTable<_>> = of_tables.collect();
                 let spill = self.spill(memory, cancel);
                 let numbered = input.running().last().map_or(0, |groups| *groups as usize);
-                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), spill.as_ref());
+                let sorted: Vec<Option<SortOnDisk>> = grouped.sorted.iter().map(|sorted| SortOnDisk::of_groups(spill.as_ref()?, sorted, &self.options, memory)).collect();
+                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), (spill.as_ref(), &sorted));
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;
                 let on_disk = self.sort_on_disk(&grouped.output, spill.as_ref(), memory);
                 groups::finish(&shared, workers, input.running(), (to, on_disk.as_ref()), cancel)

@@ -1958,7 +1958,7 @@ fn failures_in_sides_with_limits() {
         ("x, k FROM u ORDER BY k DESC, side LIMIT 2", false),
         ("x, k FROM u ORDER BY k DESC, side LIMIT 2 OFFSET 2", false),
         ("x, k FROM u WHERE side > 1 ORDER BY k DESC, side LIMIT 2", true),
-        ("k, x FROM u WHERE k BETWEEN 900 AND 1500 QUALIFY row_number() OVER (PARTITION BY side ORDER BY k) = 3", true),
+        ("k, x FROM u WHERE k BETWEEN 900 AND 1500 QUALIFY row_number() OVER (PARTITION BY side ORDER BY k) = 3 ORDER BY side", true),
         ("k, y || x FROM u WHERE k BETWEEN 999 AND 1500 QUALIFY row_number() OVER (PARTITION BY side ORDER BY k) = 3", false),
         ("side, sum(x) OVER (ORDER BY k, side) FROM u ORDER BY k, side LIMIT 2 OFFSET 20", false),
         ("k, x FROM u WHERE x > 5 ORDER BY k, side LIMIT 5", false),

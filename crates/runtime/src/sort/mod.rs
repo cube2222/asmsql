@@ -13,6 +13,7 @@
 //!
 //! If some keys are strings, pairs with the same word go on with the next bytes of their strings, see `texts.rs`.
 
+pub mod by_hash;
 mod firsts;
 mod frame_values;
 mod groups;
@@ -35,7 +36,7 @@ use compiler::{GroupState, Order, Place, SortState, Sorter};
 pub use firsts::firsts;
 pub use ranks::{Quantiles, ranks};
 pub use text_groups::text_groups;
-pub use windows::windows;
+pub use windows::{Calculation, windows, windows_in_parts};
 use part::{Sorted, Sorting};
 use parts::{Part, split};
 use std::{ops::Range, ptr::{null, null_mut}, sync::atomic::{AtomicUsize, Ordering::Relaxed}};

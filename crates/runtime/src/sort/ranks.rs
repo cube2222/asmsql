@@ -75,8 +75,8 @@ enum Needed<T> {
     At(usize),
 }
 
-/// One row for each group, in no particular order.
-pub fn ranks<'a>(shared: &Results<'a>, order: &Order, of: &Quantiles, options: &SortOptions, chunks: Vec<Chunk<'a>>, threads: usize, cancel: &Cancel) -> Result<Vec<Chunk<'a>>> {
+/// One row for each group, in no particular order. See [`with_tasks`] for `chunks`.
+pub fn ranks<'a>(shared: &Results<'a>, order: &Order, of: &Quantiles, options: &SortOptions, (chunks, keep): (Vec<Chunk<'a>>, Option<&mut Vec<Chunk<'a>>>), threads: usize, cancel: &Cancel) -> Result<Vec<Chunk<'a>>> {
     let values: Vec<Rank> = of.ranks.iter().copied().filter(|rank| rank.is_value()).collect();
     let in_small = (0..SMALL).flat_map(|count| values.iter().map(move |rank| if count == 0 { 0 } else { rank.row(count) })).collect();
     let finder = Finder { of, shared, order, options, kernel: GroupKernel::new(&order.output), values, in_small, threads, cancel };
@@ -91,7 +91,7 @@ pub fn ranks<'a>(shared: &Results<'a>, order: &Order, of: &Quantiles, options: &
             return found.iter().map(|found| finder.finish(found, false)).collect();
         }
     }
-    with_tasks(shared, order, options, (chunks, None), threads, cancel, |tasks| finder.find(tasks))
+    with_tasks(shared, order, options, (chunks, keep), threads, cancel, |tasks| finder.find(tasks))
 }
 
 impl<'m> Finder<'_, 'm> {

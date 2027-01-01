@@ -9,7 +9,7 @@ Designed on 2026-12-29.
 | 3. Sorts | Built, see [below](#step-3-sorts-built). [How it works](../architecture/grouping-and-sorting.md#sorted-rows-on-disk) is in the architecture |
 | 4. Joins | Inner, left and full joins, `EXISTS`, `NOT EXISTS` and `IN` are built, see [below](#step-4-joins). [How it works](../architecture/joins-and-subqueries.md#stored-tables-on-disk) is in the architecture |
 | 5. Results between parts | Built, see [below](#results-between-parts) |
-| 6. Window functions | Designed, see [below](#step-6-window-functions-designed-not-started) |
+| 6. Window functions, medians, and texts and lists of groups | Built, apart from windows without `PARTITION BY`, see [below](#step-6-rows-that-are-sorted-by-group). [How it works](../architecture/grouping-and-sorting.md#sorted-groups-on-disk) is in the architecture |
 
 **To continue,** start with what's left open in [step 1](#what-step-1-leaves-open) and [step 3](#what-step-3-leaves-open). `runtime/src/spill/` knows nothing about groups or sorting, so joins can use it as it is: it writes rows with their texts, reads them again, waits for the disk, and chooses what goes there (`Chosen`).
 
@@ -205,7 +205,7 @@ CPU time grows from 2.5 to 3.0 s for the numbers, and from 7.7 to 10.0 s for the
 
 ### What step 3 leaves open
 
-- **Window functions** still have to fit. That's [step 6](#step-6-window-functions-designed-not-started).
+- **Window functions** still have to fit. That's [step 6](#step-6-rows-that-are-sorted-by-group).
 - **Writing Parquet needs more than sorting.** The same 1.5M rows need 60 MB if they go to a Parquet file, because its row groups are put together in memory. Without sorting, it's 25.
 - **Printing a sorted result** could work like `COPY`, part by part. Until then, the whole result has to fit.
 - **Sorted CSV and JSON files:** their lines are made before sorting, so the lines go to disk, and not the narrow rows.
@@ -317,7 +317,7 @@ A result that another part reads, such as a subquery with groups or a `WITH`, ha
 |---|---|---|
 | Q97 | 2.7M and 1.4M rows with two numbers | once |
 | Q78 | 2.4M, 1.3M and 0.7M rows with groups and sums | once |
-| Q51 | 2.3M and 0.7M rows. Its window functions also need all rows at once, which is [step 6](#step-6-window-functions-designed-not-started) | once |
+| Q51 | 2.3M and 0.7M rows. Its window functions also need all rows at once, which is [step 6](#step-6-rows-that-are-sorted-by-group) | once |
 | Q87 | 1.4M and 0.7M rows with names, for `EXCEPT` | once, and smaller ones twice |
 | Q75 | 0.5M, 0.3M and 0.1M rows with seven columns | once |
 | Q14 | lists of items, for a `WITH` | twice |
@@ -409,7 +409,29 @@ SELECT count(*), sum(t1.id), min(t0.s), max(t1.t) FROM t1 FULL JOIN t0 ON t0.k =
 WHERE NOT EXISTS (SELECT * FROM t0 AS e WHERE e.j->'t' = t1.j->'t')
 ```
 
-## Step 6: window functions (designed, not started)
+## Step 6: rows that are sorted by group
+
+**Window functions, medians, `string_agg`, `array_agg`, `max(x, 3)` and `rank() <= 3`** all sort rows only to have those of each group next to each other. So they share one way to go to disk: rows are split by the hash of their group, and each part is calculated alone. ([`by_hash.rs`](../../crates/runtime/src/sort/by_hash.rs))
+
+**30M rows with little memory** (TPC-H at scale factor 5, 8 threads, 2027-01-01). Times are in ms, from a single run, while other jobs ran. Our folder was in memory, and DuckDB's on the real disk.
+
+| | Ours, 100 MB | 400 MB | 1,000 MB | DuckDB, 100 MB | 400 MB | 1,000 MB |
+|---|---|---|---|---|---|---|
+| `row_number() ... <= 3` | 1,740 | 1,043 | 942 | fails | 18,859 | 7,122 |
+| `string_agg` | 4,651 | 1,450 | 1,244 | 31,794 | 8,266 | 5,704 |
+| `array_agg` | 1,603 | 1,096 | 1,203 | fails | 1,317 | 742 |
+| `max(x, 3)` | 1,501 | 753 | 696 | fails | fails | 753 |
+| `median` with 7.5M groups | 2,244 | 469 | 254 | fails | fails | fails |
+
+**Without an `ORDER BY`, `string_agg` and `array_agg` don't sort in memory.** They collect pieces, which is faster, but can't go to disk. So if there's too little memory, the part runs again and sorts.
+
+**What's still wrong: `string_agg` with many groups fails now and then, also with more memory than it needs.** With 1.5M rows, 500,000 groups and 3 threads, 12 of 99 runs with 52 to 300 MB failed, the last ones with 190. Such a query has always failed before, and it never returns anything wrong. What becomes of each group is another grouping, which needs memory while the rows are still there, and threads only notice that once their tables are full. Who has the memory at that moment isn't measured yet. The test `texts_of_many_groups` accepts this error, and no other one.
+
+**If the texts of groups go to another grouping,** as in `SELECT max(s) FROM (SELECT k, string_agg(t, ',') AS s ... GROUP BY k)`, all of them have to fit. The next grouping has the addresses of these texts, so they're copied once they were on disk, and then they stay. That's so for all groups with texts since step 1, and not only for `string_agg`.
+
+**What's left:** windows without `PARTITION BY`, and a single group that's too large. What follows is the design from before.
+
+### The design for window functions
 
 **What happens today:** all rows are collected, sorted by the keys of `PARTITION BY` and then of `ORDER BY`, and a few passes over neighboring rows give the values. ([`windows.rs`](../../crates/runtime/src/sort/windows.rs)) The rows are there twice for that. Then the whole result is there as rows, and becomes columns if another part reads it. Q51 of TPC-DS fails with 100 MB because of that.
 

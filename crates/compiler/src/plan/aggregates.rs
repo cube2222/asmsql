@@ -168,6 +168,16 @@ pub fn with_sorted_texts(aggregates: &[Aggregate], sets: &[KeySet]) -> Vec<Aggre
 }
 
 impl Aggregate {
+    /// Sorts the rows of each group for a text that only needs the order of the table, or none. That takes longer, but such rows can go to disk. Returns whether that changes anything.
+    pub(super) fn sort_texts(&mut self) -> bool {
+        let Aggregate::Concat(of) = self else { return false };
+        let changes = !of.needs_sorting();
+        if changes {
+            of.order.push(SortKey { expr: Expr::place(), descending: false, nulls_first: false });
+        }
+        changes
+    }
+
     pub fn ty(&self) -> Type {
         match self {
             Aggregate::Distinct(of) => of.ty(),

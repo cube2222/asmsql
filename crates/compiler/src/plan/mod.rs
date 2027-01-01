@@ -158,6 +158,28 @@ impl Plan {
         }
     }
 
+    /// Sorts the rows of each group for texts that could do without. Returns whether there are any.
+    pub fn sort_texts(&mut self) -> bool {
+        match self {
+            Plan::Scan { .. } | Plan::Join { .. } => false,
+            Plan::Aggregate { input, aggregates, .. } => {
+                let changed = aggregates.iter_mut().map(Aggregate::sort_texts).fold(false, |any, changed| any | changed);
+                input.sort_texts() | changed
+            }
+            Plan::Filter { input, .. } | Plan::Window { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Project { input, .. } => input.sort_texts(),
+        }
+    }
+
+    /// Whether its rows can say where others are in a table, so that somebody looks for them there. It's only about the order within a group if a text is put together.
+    pub fn finds_places(&self) -> bool {
+        let has_place = |expr: &Expr| !expr.find(|expr| expr.kind == ExprKind::Place).is_empty();
+        let has_own = match self {
+            Plan::Aggregate { keys, aggregates, .. } => keys.iter().chain(aggregates.iter().filter(|aggregate| !matches!(aggregate, Aggregate::Concat(_))).flat_map(Aggregate::exprs)).any(has_place),
+            _ => self.own_exprs().into_iter().any(has_place),
+        };
+        has_own || self.input().is_some_and(Plan::finds_places)
+    }
+
     /// The expressions of all operators, including the conditions of joins.
     pub fn exprs(&self) -> Vec<&Expr> {
         [self.own_exprs(), self.input().map_or(vec![], Plan::exprs)].concat()

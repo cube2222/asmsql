@@ -47,7 +47,7 @@ static ALLOCATOR: guard::Guard = guard::Guard;
 /// How many processes run at the same time.
 const PROCESSES: usize = 3;
 
-/// The most seconds that reading a file twice may take.
+/// How many seconds of CPU time reading a file once may take, together with all queries over it.
 const TIME_LIMIT: u32 = if cfg!(debug_assertions) { 60 } else { 10 };
 
 /// The most memory that reading a file may take.
@@ -179,7 +179,7 @@ fn check(number: usize, name: &str, bytes: Vec<u8>, with_queries: bool) -> Vec<O
     println!("{MARK}start {number} {name}");
     let runs = [(Side::After, 0xc9), (Side::Before, 0x9c)].map(|(side, pattern)| {
         let bytes = bytes.clone();
-        unsafe { libc::alarm(TIME_LIMIT) };
+        guard::limit_time(TIME_LIMIT);
         // Those that are caught only go into the error, and others are found here.
         set_hook(Box::new(|_| {}));
         guard::protect(side, pattern);
@@ -189,7 +189,7 @@ fn check(number: usize, name: &str, bytes: Vec<u8>, with_queries: bool) -> Vec<O
         }));
         guard::stop_protecting();
         _ = take_hook();
-        unsafe { libc::alarm(0) };
+        guard::limit_time(0);
         run.unwrap_or_else(|panic| {
             println!("{MARK}problem it panics: {:?}", panic.downcast_ref::<String>().cloned().or(panic.downcast_ref::<&str>().map(|text| text.to_string())));
             vec![]
@@ -421,8 +421,7 @@ fn run(kind: &str, name: &str, range: std::ops::Range<usize>, step: usize, found
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(!last.is_empty(), "{kind} {name} {next}: {errors}");
         found.problems.push(match (output.status.signal(), output.status.code()) {
-            (Some(libc::SIGALRM), _) => format!("{last}: it doesn't end"),
-            (Some(signal), _) => format!("{last}: signal {signal}. {}", errors.trim()),
+            (Some(signal), _) => format!("{last}: {}", guard::without_end(signal).map_or_else(|| format!("signal {signal}. {}", errors.trim()), String::from)),
             (_, Some(TOO_MUCH_MEMORY)) => format!("{last}: it needs too much memory"),
             (_, code) => format!("{last}: it ends with {code:?}. {}", errors.trim()),
         });

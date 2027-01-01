@@ -59,6 +59,8 @@ Kuba hasn't decided on any of these.
 - Without statistics, as in JSON and CSV, calculate with 32 bits first, and fall back if that fails.
 - Decompress pages in pieces, to save memory.
 - Snappy for columns with many long copies from close by, and faster tables for zstd.
+- Vortex: search compressed texts for patterns with several parts as well, such as `'%special%requests%'` and `'fur%'`. Today, that's only for [`'%x%'`](research/20261230-vortex.md#patterns).
+- Vortex: search texts with FSST for patterns, as those with OnPair.
 
 **SQL:**
 

@@ -343,11 +343,11 @@ The whole design is in [reading from PostgreSQL](postgresql.md).
 2. **Parts:** ranges of rows. Those without a possible match are left out.
 3. **Reading:** each encoding is a kernel, and nested ones become a single one. For example, a dictionary whose codes are packed with 6 bits. Columns with dictionaries pass them on as such.
 
-The whole design is in [reading Vortex files](vortex.md).
+How it works now is in [Vortex files](../architecture/vortex.md).
 
 **What this has shown:** both fit into `Table` and `Reader`. PostgreSQL needs `takes` most, and Vortex kernels, dictionaries and reading only some rows.
 
-**The two designs have added 13 things.** The reasons are in [PostgreSQL](postgresql.md#does-it-fit-into-the-interface) and [Vortex](vortex.md#does-it-fit-into-the-interface). What only one of them needs comes with it:
+**The two designs have added 13 things.** The reasons for the first seven are in [PostgreSQL](postgresql.md#does-it-fit-into-the-interface). What only one of them needs comes with it:
 
 | | Where it goes | When |
 |---|---|---|

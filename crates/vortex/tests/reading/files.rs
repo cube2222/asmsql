@@ -1,10 +1,7 @@
 //! Reads files from others: from three versions of the official library, and from DuckDB's extension. Each has a Parquet file with the values that the official library reads from it, so our two
 //! readers have to return the same.
 
-#[allow(dead_code)]
-mod common;
-
-use common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed, some_rows};
+use crate::common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed, some_rows};
 use extension::{Column, TextPattern, Type, Zone, float_order};
 use runtime::{Engine, Options, Value};
 use std::{

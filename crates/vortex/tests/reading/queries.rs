@@ -1,9 +1,6 @@
 //! Queries of the engine over Vortex files, which have to return the same as over Parquet files with the same rows.
 
-#[allow(dead_code)]
-mod common;
-
-use common::{file, files, folder};
+use crate::common::{file, files, folder};
 use runtime::{ByCode, Engine, GroupOptions, JoinOptions, Options, rows_by_code};
 use std::{fs, path::PathBuf};
 use vortex::VortexFormat;
@@ -203,7 +200,7 @@ fn several_files() {
         let folder = to.join(format!("part={}", number / 2));
         fs::create_dir_all(&folder).unwrap();
         for ending in ["vortex", "parquet"] {
-            fs::copy(PathBuf::from(common::folder()).join(format!("{name}.{ending}")), folder.join(format!("{number}.{ending}"))).unwrap();
+            fs::copy(PathBuf::from(crate::common::folder()).join(format!("{name}.{ending}")), folder.join(format!("{number}.{ending}"))).unwrap();
         }
     }
     let [vortex, parquet] = ["vortex", "parquet"].map(|ending| format!("'{}/*/*.{ending}'", to.display()));

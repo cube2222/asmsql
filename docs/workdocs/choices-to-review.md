@@ -163,13 +163,23 @@ These are from the [design](postgresql.md). Queries can read tables and views wi
 <a id="reading-vortex-files"></a>
 ## Reading Vortex files
 
-These are from the [design](vortex.md). Its first two steps are built, but no query can use them yet.
+All of them are built. How it works is in [Vortex files](../architecture/vortex.md).
 
 - **Our own reader without the official library.** I'd do that, because our kernels need the encoded values, and because nobody can check 221 crates for broken files. The price: whenever an edition is frozen, somebody has to add what's new.
 - **Only frozen editions.** I'd refuse everything else, also `preview`, because an encoding could still change under the same name, and then we'd return wrong results without noticing. The error says so.
 - **Statistics are trusted as in Parquet.** So `min`, `max` and `count` can come from the footer, and a file with wrong ones gives wrong results. I'd do the same with sums of whole numbers, which Parquet doesn't have. Sums of floats are left out, because ours would differ in the last digits.
 - **Compact files come second.** I'd do zstd in step 6, and `pco` only if somebody has such files. It's a format of its own, and a lot of work.
 - **No writing at first.** Later, `COPY TO 'x.vortex'` could be worth it, because the files are smaller and faster to read than Parquet. Then we'd also decide how they look.
+
+<a id="arrays-with-a-fixed-length"></a>
+## Arrays with a fixed length
+
+From the [design](fixed-arrays.md). Nothing of it is built yet.
+
+- **Arrays such as `FLOAT[768]` can't have nulls in them,** as in pgvector. DuckDB allows them, but then every distance is an error.
+- **Next to a `FLOAT[]`, the numbers of a constant list are `FLOAT`s,** also if they're written as `1.2e-05`. In DuckDB, that makes all of it a `DOUBLE`. With us, that takes 4.5 times as long today, for digits that the vectors in the file don't have.
+- **`INTEGER[3]` and `TEXT[2]` stay an error** that says they aren't supported. PostgreSQL ignores the number, which would hide mistakes, and DuckDB has all of them.
+- **The cosine distance from a vector of zeros is `NaN`,** as today, and as in DuckDB and pgvector. In DataFusion, it's null.
 
 ## Waiting for Kuba
 

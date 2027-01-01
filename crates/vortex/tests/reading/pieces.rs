@@ -1,18 +1,9 @@
 //! What the engine gets from a table of the format, one step after the other: what's known about its pieces, which rows of them come, and what stays in memory.
 
-#[allow(dead_code)]
-mod common;
-#[path = "../src/flat.rs"]
-#[allow(dead_code)]
-mod flat;
-#[path = "broken/handmade.rs"]
-#[allow(dead_code)]
-mod handmade;
-#[path = "broken/model.rs"]
-#[allow(dead_code)]
-mod model;
-
-use common::{InMemory, Limited, block_on, file, in_rows, printed};
+use crate::{
+    common::{InMemory, Limited, block_on, file, in_rows, printed},
+    handmade,
+};
 use extension::{
     BufferPool, ColumnBatch, Comparison, Condition, Error, FileFormat, Helping, Hints, NeededFiles, Needs, NewTable, NumberDictionary, Own, Part, PassOn, Progress, ReadBatch, ReadMemory, ReadWith, Reading, Result, Start, Table, TextCondition, TextRange, Thread,
     Type, Values, Wanted, WantedColumn, Zone,

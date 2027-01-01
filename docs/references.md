@@ -157,7 +157,7 @@ Papers, articles and documentation that we read and that influenced our thinking
 - [Extending Caddy](https://caddyserver.com/docs/extending-caddy) and [`xcaddy`](https://github.com/caddyserver/xcaddy), by an agent. Plugins that are compiled in, and a tool for custom builds.
 - DuckDB on [versions of extensions](https://duckdb.org/docs/2.0/extensions/versioning_of_extensions.html), and its [template for Rust](https://github.com/duckdb/extension-template-rs), by an agent. Shared libraries for exactly one version.
 - [`datafusion-ffi`](https://github.com/apache/datafusion/blob/main/datafusion/ffi/README.md), by an agent. Shared libraries in Rust, for the same major version.
-- Vortex's [specification](https://docs.vortex.dev/specs/file-format), its [editions](https://docs.vortex.dev/specs/versioning/editions) and [how to use them](https://docs.vortex.dev/specs/versioning/using-editions) (all of these), and the [source](https://github.com/vortex-data/vortex) of version 0.99 (the writer, how each encoding is stored, and parts of the reader and the random tests). For our [notes](research/20261230-vortex.md) and the [design](workdocs/vortex.md) of a reader. The specification leaves out how encodings are stored, so only the source says that.
+- Vortex's [specification](https://docs.vortex.dev/specs/file-format), its [editions](https://docs.vortex.dev/specs/versioning/editions) and [how to use them](https://docs.vortex.dev/specs/versioning/using-editions) (all of these), and the [source](https://github.com/vortex-data/vortex) of version 0.99 (the writer, how each encoding is stored, and parts of the reader and the random tests). For our [notes](research/20261230-vortex.md) and our own [reader](architecture/vortex.md). The specification leaves out how encodings are stored, so only the source says that.
 - [Announcing Vortex Support in DuckDB](https://duckdb.org/2026/01/23/duckdb-vortex-extension) (2026, by an agent). Its measurements with TPC-H.
 - [How Vortex picks encodings](https://vortex.dev/blog/btrblocks-compressor), by an agent. It tries them on about 1% of the data, up to three nested ones.
 - [`fastlanes`](https://github.com/spiraldb/fastlanes) 0.8.3, [`onpair`](https://github.com/spiraldb/onpair) 0.4.1 and [`fsst`](https://github.com/spiraldb/fsst) 0.7.0, parts of their source. The order of packed numbers, and searching for a pattern in compressed texts without decoding them.
@@ -172,6 +172,18 @@ Papers, articles and documentation that we read and that influenced our thinking
 - Trino's [connector for PostgreSQL](https://trino.io/docs/current/connector/postgresql.html), read by an agent. It passes on the keys of a join, up to 256.
 - PgBouncer's [features](https://www.pgbouncer.org/features.html), read by an agent. What a client can't do if connections are shared.
 - `tokio-postgres` 0.7 and its [settings](https://docs.rs/tokio-postgres/latest/tokio_postgres/config/struct.Config.html), read by an agent, and measured.
+
+## Vectors
+
+All of these are for our notes about [vectors](research/20270101-vectors.md). Most were read through a tool that sums them up.
+
+- [PDX: A Data Layout for Vector Similarity Search](https://arxiv.org/html/2503.04422v1) (Kuffo, Krippner and Boncz, 2025, most of it). Storing vectors by number and not by vector makes it easy to drop them early. For embeddings that fit into no cache, reading limits everything, which is why we start there.
+- [pgvector](https://github.com/pgvector/pgvector/blob/master/README.md) (its README). The operators and types that people know, and what they write.
+- DuckDB's [array functions](https://duckdb.org/docs/2.0/sql/functions/array.html), [arrays](https://duckdb.org/docs/2.0/sql/data_types/array.html), its [index for vectors](https://duckdb.org/docs/2.0/core_extensions/vss.html) and [what's new in it](https://duckdb.org/2024/10/23/whats-new-in-the-vss-extension.html). We take its names for functions and types.
+- [A fast path for fixed-length lists in Parquet](https://www.morling.dev/blog/fast-path-for-fixed-length-lists-in-parquet/) (Morling, 2026). The reader Hardwood looks at the runs of levels, and not at each level. We want to do the same.
+- [A type for lists with a fixed length in Parquet](https://mail-archive.com/dev@parquet.apache.org/msg27118.html) (Parquet's mailing list, March 2026, one message of a longer discussion). Nothing is decided yet.
+- [Vector search with `QBit`](https://clickhouse.com/blog/qbit-vector-search) (ClickHouse). Reading only the first bits of each number.
+- LanceDB on [vector search](https://docs.lancedb.com/search/vector-search). Without an index, it also looks at all rows, and filters first.
 
 ## Memory and safety
 

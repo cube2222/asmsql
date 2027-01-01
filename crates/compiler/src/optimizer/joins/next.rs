@@ -130,10 +130,9 @@ impl Joins {
         (*rows as f64 / possible).min(1.0)
     }
 
-    /// A table can't have more different values of a key than there are numbers between the smallest and the largest.
+    /// About how many [different values](Expr::most_different) of a key a table can have at most.
     pub fn different_numbers(&self, table: usize, key: usize) -> f64 {
-        let bounds = self.keys[key].of[&table].bounds(&|column| self.tables[table].facts.of(column));
-        (bounds.max as f64 - bounds.min as f64 + 1.0).max(1.0)
+        self.keys[key].of[&table].most_different(&|column| self.tables[table].facts.of(column)) as f64
     }
 }
 

@@ -2,7 +2,7 @@
 //! can be.
 
 use crate::{common::*, joins::{compare_real, tpch_query}, memory::table, once::{OnceFile, add_once}, orders::random_rule};
-use runtime::{Engine, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, ResultOptions, RoundOptions, SortOptions, SpillOptions, Strategy, SubqueryFilters, Type};
+use runtime::{AddedFilters, Engine, Filtering, GroupOptions, GroupingTables, GroupsFirst, JoinOptions, JoinRule, Linking, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Options, ResultOptions, RoundOptions, SortOptions, SpillOptions, Strategy, SubqueryFilters, Type};
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -675,7 +675,7 @@ fn all_ways(seed: u64, tables: &[Vec<TestColumn>]) -> Ways {
     let options = [
         ("usual".to_string(), default.clone(), JoinOptions::default()),
         ("filters never".into(), OptimizerOptions { filters: SubqueryFilters::Never, first_rounds: Some(1), ..default.clone() }, JoinOptions::default()),
-        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), first_rounds: Some(2), ..default.clone() }, random(seed)),
+        ("filters always".into(), OptimizerOptions { filters: SubqueryFilters::Always, between: Linking::Always, grouping: GroupingTables::Always(seed), first_rounds: Some(2), ..default.clone() }, JoinOptions { added_filters: if seed % 2 == 0 { AddedFilters::NeverKept } else { AddedFilters::AlwaysKept }, ..random(seed) }),
         ("only outer values".into(), OptimizerOptions { only_outer_values: true, between: Linking::Always, grouping: GroupingTables::Always(seed + 1), ..default.clone() }, random(seed + 1)),
         (format!("without {one:?}"), without(&[one]), JoinOptions::default()),
         ("groups first now and then".into(), default.clone(), JoinOptions { groups_first: GroupsFirst::Random(seed), ..random(seed + 2) }),

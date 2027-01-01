@@ -8,13 +8,6 @@
 
 **Confirmed, and open:**
 
-- **A filter that removes nothing makes common dashboards up to three times as slow.** If several groupings by month are joined, the first one only has 80 months, so the planner filters the tables of the others by these months. (`narrow_by_results` in `optimizer/outer_first.rs`) But every row has one of them. So a simple grouping becomes a join with a lookup for each row. Without that rule, three such groupings at scale factor 5 take 153 ms of CPU time instead of 534. **To fix it,** it could notice while it runs that all rows of the first batches pass, or not even try if the key can't have many more values than the filter. It also happens with two of them:
-
-  ```sql
-  WITH o AS (SELECT date_trunc('month', o_orderdate) AS m, sum(o_totalprice) AS total FROM orders GROUP BY m),
-       l AS (SELECT date_trunc('month', l_shipdate) AS m, sum(l_quantity) AS shipped FROM lineitem GROUP BY m)
-  SELECT o.m, total, shipped FROM o LEFT JOIN l ON o.m = l.m ORDER BY o.m
-  ```
 - **`json_strip_nulls` and `json_merge_patch` take very long for values that are nested extremely deeply,** over 40 s for 300,000 levels, because each level is copied again for the one around it. Nobody has such values by chance.
 
 **What Parquet files can have, and we can't read** (Kuba agreed to these on 2026-12-30, and to bytes with a fixed length, which are done). They come once Parquet has a crate of its own (step 14), most useful first:

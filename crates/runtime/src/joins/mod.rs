@@ -78,7 +78,7 @@ use crate::{
 use across::JoinedColumns;
 use check::Check;
 use compiler::{
-    AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, LinkKind,
+    AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Estimates, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Left, Pipelines, LinkKind,
     MarkingStage, PairFilter, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage,
 };
 use extension::grouped;
@@ -129,6 +129,7 @@ pub struct JoinOptions {
     pub groups_first: GroupsFirst,
     /// When a join [stops](compiler::Outcome::ManyPairs) because it makes far too many pairs.
     pub many_pairs: ManyPairs,
+    pub added_filters: AddedFilters,
     /// How many percent of the memory limit all stored tables together may take, if they can go to disk.
     pub most_stored: usize,
     /// The most bytes of a stored table that are loaded from disk at once. It's always less if there's too little memory.
@@ -157,12 +158,23 @@ impl Default for JoinOptions {
             by_row: ByRows::default(),
             groups_first: GroupsFirst::default(),
             many_pairs: ManyPairs::default(),
+            added_filters: AddedFilters::default(),
             most_stored: 50,
             largest_round: usize::MAX,
             on_disk: None,
             hash_mask: u64::MAX,
         }
     }
+}
+
+/// Whether filters that the planner has added are [left out](compiler::Outcome::InVain) again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AddedFilters {
+    /// If they cost more than they save.
+    #[default]
+    Adaptive,
+    AlwaysKept,
+    NeverKept,
 }
 
 /// How many rows were stored, and how often rows were looked up in stored tables, by queries with joins. That's what an order costs,
@@ -227,7 +239,13 @@ impl Engine {
         loop {
             // Rows of tables on disk don't have the same numbers all the time.
             let choosing = Choosing { rule, at_once: *at_once, by_row: if run.is_split() { ByRows::Never } else { *by_row } };
-            let step = run.joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
+            let asked = Asked { run: &run, samples: &samples };
+            let step = run.joins.next_step(&run.finished, choosing, &asked);
+            if let Some(JoinStep::Last(stage) | JoinStep::ByRow(stage, _)) = &step
+                && !run.is_filter_worth_it(stage, &asked)
+            {
+                return Err(Error::InVain);
+            }
             if let Some(JoinStep::Last(stage) | JoinStep::ByRow(stage, _)) = &step
                 && with_large.get().is_none()
                 && let Some(large) = large(run.joins.most_rows(stage, &run.finished))?
@@ -467,6 +485,36 @@ impl Run<'_> {
         let tables = [OfTable::new(scan, TableKernel::new(&select.rows), [&select.rows], options.filtering, self.memory)];
         rows.feed(&last.scan, &select.output, &stop, &|| Ok(copies::Worker::new(&copies, Batch::new(&filters, &last.scan.columns), &stop, rows::Worker::new(&results, &tables))))?;
         Ok(true)
+    }
+
+    /// Whether this stage should go on, if its lookups are only a filter that could be left out.
+    fn is_filter_worth_it(&self, stage: &Stage, asked: &Asked) -> bool {
+        let Some(filter) = self.joins.filter else { return true };
+        match self.engine.options.joins.added_filters {
+            AddedFilters::AlwaysKept => return true,
+            AddedFilters::NeverKept => return false,
+            AddedFilters::Adaptive => {}
+        }
+        // There, a lookup takes far less time than getting the rows. A server may even look for the matches itself, and then it only sends these.
+        if asked.is_remote(stage.table) {
+            return true;
+        }
+        let filtered = Left { table: stage.table, checked: [&stage.lookups[..], &stage.filters].concat() };
+        let all = asked.most(&Left { checked: vec![], ..filtered }) as f64;
+        // The footers can say that other parts of the table don't even have to be read.
+        let read = asked.most(&filtered) as f64;
+        let is_worth_it = |left: f64| filter.is_worth_it(all, read, left);
+        if is_worth_it(read) || !is_worth_it(0.0) {
+            return is_worth_it(read);
+        }
+        if filter.is_too_small(read, asked.price(std::slice::from_ref(&filtered))) {
+            return true;
+        }
+        let left = asked.about(&[filtered])[0];
+        // If it's grouped by what's looked up, these rows also say whether there are few groups.
+        let keys = self.joins.keys_of(stage.table);
+        let groups = if keys.len() == filter.keys { asked.different_keys(stage.table, &keys) } else { None };
+        groups.map_or(filter, |groups| filter.with_groups(groups)).is_worth_it(all, read, left)
     }
 
     /// Whether nothing can have a match.

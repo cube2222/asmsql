@@ -60,7 +60,7 @@ pub(super) use tree::simplified;
 pub(crate) use split::plan_over;
 pub(super) use tree::flat;
 
-use crate::{Hashing, Bounds, Expr, Facts, Pipelines, Plan, SortKey, StoredEnd, StoredOrder, TextRange};
+use crate::{AddedFilter, Hashing, Bounds, Expr, Facts, Pipelines, Plan, SortKey, StoredEnd, StoredOrder, TextRange};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -107,6 +107,8 @@ pub struct Joins {
     pub filters_early: bool,
     /// Whether to [stop](crate::Outcome::ManyPairs) if there will be far too many pairs.
     pub counts_pairs: bool,
+    /// See [`Part::filter`](crate::Part::filter).
+    pub filter: Option<AddedFilter>,
     pub(crate) hashing: Hashing,
 }
 
@@ -304,6 +306,10 @@ pub type JoinRule = Arc<dyn Fn(&Joins, &[Finished], &dyn Estimates) -> Vec<Stage
 impl Joins {
     pub fn counting(self, counts_pairs: bool) -> Self {
         Joins { counts_pairs, ..self }
+    }
+
+    pub fn with_filter(self, filter: Option<AddedFilter>) -> Self {
+        Joins { filter, ..self }
     }
 
     /// The numbers of the keys that a table has.

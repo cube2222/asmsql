@@ -284,8 +284,12 @@ impl Planner<'_> {
         let position = |column: usize| query.outputs.binary_search(&column).expect("it's needed");
         let keys: Vec<(Expr, Expr)> = keys.map(|(outer, own)| (outer.clone(), own.map_columns(&position))).collect();
         let Some(plan) = query.plan.with_matches(Origin::Stored(part), self.results[&part].stored.facts.clone(), &keys, is_null_same) else { return false };
-        self.set_plan(number, plan);
+        let before = std::mem::replace(&mut self.program.queries[number].plan, plan);
+        self.states[number].connections = None;
         self.states[number].narrowed_by.push(part);
+        if !is_null_same {
+            self.remember_filter(number, part, &before);
+        }
         true
     }
 

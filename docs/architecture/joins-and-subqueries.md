@@ -139,7 +139,9 @@ Those in `FROM` also become tables in the join, or one of their own.
 
 **A statement is then several queries** that read each other's results. The planner picks one whose inputs are all there, called a **part**. Its result is stored in memory, and the rest is planned again. If it's a constant, the front end starts over, as if somebody had typed the value.
 
-**Outer tables can filter a subquery.** If one has a condition and shares a key with the subquery, it's read first, but only up to a limit. If few rows are left, their keys filter the subquery's tables before grouping.
+**Outer tables can filter a subquery.** If one has a condition and shares a key with the subquery, it's read first, but only up to a limit. If few rows are left, their keys filter the subquery's tables before grouping. The same goes for a result that's there already, such as the first of several groupings that are joined.
+
+**If such a filter costs more than it saves, it's left out again.** That's only known once the small result is there: right before the large table is read, its footers and a sample say how many rows would be left. If adding all rows to their groups is faster, the part [stops](../../crates/compiler/src/optimizer/in_vain.rs), and the same query runs without the filter. That's the case for most dashboards: with groupings by month, nearly all rows have a match, and a group costs less than a lookup. Remote tables always keep it, because getting their rows takes far longer, and a server may look for the matches itself.
 
 ## What's decided while the query runs, and from what
 
@@ -149,6 +151,7 @@ Those in `FROM` also become tables in the join, or one of their own.
 - **Looking up entries of a dictionary, or rows:** how many rows and entries there are, then measured time
 - **Bloom filter before a hash table:** share of keys found, then measured time
 - **Grouping before the lookups:** measured time
+- **Leaving out a filter that the planner has added:** footers, a sample, and how much work each group is
 - **Grouping some tables before the joins:** exact sizes, and how many pairs there are after the first 32 million
 - **Grouping by a stored row instead of its texts:** number of rows left
 - **Where to search for the best match:** measured time

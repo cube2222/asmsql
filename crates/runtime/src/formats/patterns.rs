@@ -29,8 +29,8 @@ enum When {
     SomeRows,
 }
 
-/// How often it was asked, and answered for all rows of a batch, answered for some of them, or didn't answer.
-type Asked = Arc<[AtomicUsize; 3]>;
+/// How often it was asked, and answered for all rows of a batch, answered for some of them, or didn't answer. Then, how often it had to read a column with a pattern in all rows.
+type Asked = Arc<[AtomicUsize; 4]>;
 
 /// Parquet's format, and everything that it makes.
 struct Answering<T> {
@@ -214,7 +214,10 @@ impl ReadBatch for OneBatch<'_> {
             // Then somebody asks for all of them.
             Some(_) if rows.is_some() => Ok(None),
             Some(values) => Ok(Some(values)),
-            None => self.of.read(column, rows),
+            None => {
+                self.asked[3].fetch_add((rows.is_none() && !self.patterns[column].is_empty()) as usize, Relaxed);
+                self.of.read(column, rows)
+            }
         }
     }
 
@@ -326,6 +329,31 @@ impl Random {
     }
 }
 
+fn with_format(options: Options, when: When) -> (Asked, Engine) {
+    let asked = Asked::default();
+    let of = ParquetFormat { options: ParquetOptions { parts: options.parts, skip: options.skip } };
+    (asked.clone(), Engine::new(options).with_format(Answering { of, when, asked }))
+}
+
+/// If a text is needed for a pattern and for the result, but another filter has already left out most rows, nobody reads it in all of them. That's not possible if a filter needs it again.
+#[test]
+fn only_rows_that_are_left() {
+    let path = std::env::temp_dir().join(format!("rows-left-{}.parquet", std::process::id()));
+    let (asked, engine) = with_format(Options { threads: 1, filtering: Filtering::First, ..Options::default() }, When::Never);
+    engine.query(&format!("COPY (SELECT i AS id, 'https://shop/' || (i * 31) % 9001 AS t FROM range(8000) AS r(i)) TO '{}'", path.display())).unwrap();
+    let whole = |sql: &str| {
+        let [own, expected] = ["read_answering", "read_parquet"].map(|function| rows_of(&engine, &sql.replace("{t}", &format!("{function}('{}')", path.display()))));
+        assert!(own == expected && !own.is_empty(), "{sql}: {own:?} instead of {expected:?}");
+        asked[3].swap(0, Relaxed)
+    };
+    assert_eq!(whole("SELECT id, t FROM {t} WHERE id % 50 = 7 AND t LIKE '%7%'"), 0);
+    assert_eq!(whole("SELECT min(t), count(*) FROM {t} WHERE id % 50 = 7 AND t LIKE '%7%'"), 0);
+    assert_eq!(whole("SELECT id, upper(t), t FROM {t} WHERE id % 50 = 7 AND t NOT LIKE '%7%' AND t NOT LIKE '%9%'"), 0);
+    // The first filter needs all of them.
+    assert!(whole("SELECT id, t FROM {t} WHERE t LIKE '%7%'") > 0);
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn a_format_that_answers_patterns() {
     let path = std::env::temp_dir().join(format!("patterns-{}.parquet", std::process::id()));
@@ -341,9 +369,8 @@ fn a_format_that_answers_patterns() {
         (When::SomeRows, Filtering::First),
     ]
     .map(|(when, filtering)| {
-        let (options, asked) = (Options { threads: 2, filtering, ..Options::default() }, Asked::default());
-        let of = ParquetFormat { options: ParquetOptions { parts: options.parts, skip: options.skip } };
-        (when, filtering, asked.clone(), Engine::new(options).with_format(Answering { of, when, asked }))
+        let (asked, engine) = with_format(Options { threads: 2, filtering, ..Options::default() }, when);
+        (when, filtering, asked, engine)
     })
     .into();
     let mut found = 0;

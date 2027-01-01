@@ -259,7 +259,9 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **The engine asks the format which rows match,** with `ReadBatch::matching`. The answer is exact and only for the rows that were asked for, and can be another one for each batch. If there's none, the engine reads the texts and compares them, as for all other formats.
 - **Only `LIKE '%x%'` so far.** Patterns with several parts, `ILIKE` and `_` go the usual way.
 - **Looking for a pattern is only worth it for enough rows.** For few, the texts are decoded. For a dictionary, that's added up over all threads, so that its entries are searched once it pays off.
-- **It showed a mistake of the engine:** the first batch of each part opens the pages, and that time counted for whichever filter came first. Once `LIKE` was cheap, it went first for 11% of all batches, although another filter was far better. Now that batch isn't measured, for all formats.
+- **It showed two things in the engine that other formats have as well:**
+  - **The first batch of each part opens the pages,** and that time counted for whichever filter came first. Once `LIKE` was cheap, it went first for 11% of all batches, although another filter was far better. Now that batch isn't measured.
+  - **If a filter and the result need the same text,** it was read in whole batches, also if another filter had left out most rows already. Then the whole dictionary was decoded after all. Now only the rows that are left are read, unless something reads the same column again later. With Vortex files, that took another 30% off ClickBench's Q22 and Q23. With Parquet, both take as long as before.
 - **Tests:** a format in place of Parquet that answers always, never, for every second batch, or only for some rows, with random queries. Texts and tokens of only two letters, where a token fits in several ways. And queries with `NOT LIKE`, `OR` and `CASE` over the latest row of each key.
 - **Whole pages in Parquet** aren't searched that way, because it would save too little, see the [notes](../research/20261230-vortex.md#whole-pages).
 

@@ -43,6 +43,11 @@ pub trait Table: Any + Send + Sync {
         vec![]
     }
 
+    /// Whether it returns the same rows if it's read again. If not, the engine stores them once it needs them twice. Files answer that [themselves](crate::Storage::is_repeatable).
+    fn is_repeatable(&self) -> bool {
+        true
+    }
+
     /// Whether it can read decimals of 38 digits as numbers of 128 bits.
     fn has_large_decimals(&self) -> bool {
         false

@@ -4,8 +4,8 @@
 mod tests;
 
 use crate::{Cancel, Engine, Result, find::Opened};
-use compiler::{Attach, Error};
-use extension::{GivenOption, Setting, Source, SourceKind, WrongOption};
+use compiler::{Attach, Error, InSource};
+use extension::{Asked, GivenOption, Setting, Source, SourceKind, SourceNames, WrongOption};
 use futures_util::future::join_all;
 use std::{
     collections::HashMap,
@@ -65,6 +65,39 @@ pub(crate) fn finish_all() {
     drop(CHANGED.wait_timeout_while(calls, 2 * PATIENCE, |calls| !calls.cancels.is_empty()).unwrap());
 }
 
+/// Something that was attached, and what its kind is called.
+pub(crate) struct Attached {
+    pub source: Arc<dyn Source>,
+    names: &'static SourceNames,
+}
+
+impl Attached {
+    /// Whether it has the function that a query was given to.
+    pub fn check(&self, InSource { source, asked, function, .. }: &InSource) -> Result<()> {
+        match self.names.query {
+            _ if let Asked::Table(_) = asked => Ok(()),
+            Some(own) if own == function => Ok(()),
+            Some(own) => unsupported(format!("`{function}` for `{source}`. Its function is `{own}`")),
+            None => unsupported(format!("`{function}` for `{source}`, because that takes no queries")),
+        }
+    }
+}
+
+/// What a table or a query is called in errors and plans.
+pub(crate) fn shown(InSource { source, asked, function, .. }: &InSource) -> String {
+    match asked {
+        Asked::Table(name) => [source].into_iter().chain(name).cloned().collect::<Vec<_>>().join("."),
+        Asked::Query(query) => {
+            let words: Vec<&str> = query.split_whitespace().collect();
+            let (start, is_long) = (words.join(" ").chars().take(LONGEST_SHOWN).collect::<String>(), words.join(" ").chars().count() > LONGEST_SHOWN);
+            format!("{function}('{source}', '{start}{}')", if is_long { "..." } else { "" })
+        }
+    }
+}
+
+/// So many characters of a query are enough to recognize it.
+const LONGEST_SHOWN: usize = 40;
+
 fn unsupported<T>(what: String) -> Result<T> {
     Err(Error::Unsupported(what).into())
 }
@@ -104,15 +137,15 @@ impl Engine {
         if let Err(WrongOption { number, why }) = kind.check(&given) {
             return unsupported(format!("this value for `{}` of `ATTACH`. {why}", given[number].name));
         }
-        opened.attached.insert(name, kind.attach(&url, &given)?);
+        opened.attached.insert(name, Attached { source: kind.attach(&url, &given)?, names: kind.names() });
         opened.call.get_or_insert_with(|| Call::new(cancel));
         Ok(())
     }
 
     /// Nothing that they have opened is there anymore.
-    pub(crate) fn finish_sources(&self, attached: HashMap<String, Arc<dyn Source>>) {
+    pub(crate) fn finish_sources(&self, attached: HashMap<String, Attached>) {
         if !attached.is_empty() {
-            _ = self.io.block_on(async { timeout(PATIENCE, join_all(attached.into_values().map(|source| source.finish()))).await });
+            _ = self.io.block_on(async { timeout(PATIENCE, join_all(attached.into_values().map(|attached| attached.source.finish()))).await });
         }
     }
 }

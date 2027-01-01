@@ -49,7 +49,7 @@ pub use chance::random_bits;
 pub use finder::{BUCKET, CopyFn, CopyState, KEYS_IN_BUCKET, KeyBucket, KeyFindFn, KeyFinder, KeyShape, KeyState, copy_matches, filter_bits, hash_key};
 pub use floats::FloatFunction;
 pub use math::Trigonometric;
-pub use front_end::{Attach, Command, Entry, Init, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, FileOptions, FileSource, Formats, commands, different_names, moment_format, parts_of_name, type_named, value_read_as, without_query, with_levels};
+pub use front_end::{Attach, Command, Entry, Init, Compression, CopyFormat, CopyTo, CsvOptions, ParquetOptions, PartitionBy, Statement, FileOptions, FileSource, Formats, commands, different_names, moment_format, InSource, type_named, value_read_as, without_query, with_levels};
 pub use generate::{
     CONCAT_SLACK, DIVISION_BY_ZERO, DONE, GroupState, NOT_FULL, NewText, NumberSet, NumberTable, OUT_OF_RANGE, OffsetTable, PartitionRoom, PipelineFn, SUM_OVERFLOW, TextRoom, constants,
 };

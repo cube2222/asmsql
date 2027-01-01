@@ -4,7 +4,7 @@ mod common;
 
 use common::{Postgres, ask, open, value};
 use random::number;
-use extension::{Facts, SourceKind, Zone};
+use extension::{Asked, Facts, SourceKind, Zone};
 use postgres::Postgres as Source;
 use runtime::{Cancel, Engine, Optimization, OptimizerOptions, Options};
 use std::{collections::BTreeSet, fs, sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc::channel}, thread::{self, available_parallelism}, time::Duration};
@@ -278,7 +278,7 @@ fn estimates() {
     let names = ["orders", "customers", "nothing", "recent", "by_day"].map(|name| vec!["public".to_string(), name.to_string()]);
     let source = Source.attach(&data.server.url("trusted"), &[]).unwrap();
     let facts: Vec<Facts> = data.runtime.block_on(async {
-        let tables = source.clone().open(names.into(), Zone::utc()).await.unwrap();
+        let tables = source.clone().open(names.map(Asked::Table).into(), Zone::utc()).await.unwrap();
         let facts = tables.iter().map(|table| table.schema().facts).collect();
         drop(tables);
         source.finish().await;
@@ -510,6 +510,53 @@ fn random_calculations() {
     compare_groups(query_with_calculations, 2, 0.3, &["UTC", "Europe/Warsaw", "Asia/Kolkata"]);
 }
 
+/// A table that's grouped before it's joined. Its rows can have no match, one or several.
+fn query_with_joins(random: &mut Random) -> String {
+    let orders = random.one_of(&["{orders}", "{orders}", "{by_day}", "{recent}"]);
+    let on = random.one_of(&["o.customer = c.id", "o.customer = c.id", "o.customer = c.id", "o.small = c.id % 300", "o.customer = c.id AND c.country = 'PL'", "o.customer = c.id AND o.urgent", "o.customer = c.id AND o.small < 50", "o.customer = c.id AND o.status LIKE '%n'", "o.customer = c.id AND o.small < c.id"]);
+    let from = match random.below(8) {
+        0..3 => format!("{orders} AS o JOIN {{customers}} AS c ON {on}"),
+        3 => format!("{orders} AS o LEFT JOIN {{customers}} AS c ON {on}"),
+        4 => format!("{{customers}} AS c LEFT JOIN {orders} AS o ON {on}"),
+        5 => format!("{orders} AS o FULL JOIN {{customers}} AS c ON {on}"),
+        6 => format!("{{customers}} AS c JOIN {orders} AS o ON {on} JOIN {{customers}} AS d ON d.id = c.id // 2"),
+        _ => format!("{{customers}} AS d LEFT JOIN ({orders} AS o JOIN {{customers}} AS c ON {on}) ON d.id = o.customer"),
+    };
+    let mut keys: Vec<&str> = (0..random.below(3)).map(|_| random.one_of(&["c.country", "c.country", "o.status", "o.urgent", "c.id % 10", "date_trunc('month', c.since)", "c.id + o.customer", "upper(o.status) || c.country"])).collect();
+    keys.dedup();
+    let values = ["o.price", "o.small", "o.price * length(c.country)", "CASE WHEN c.country = 'PL' THEN o.price END", "CASE WHEN o.urgent THEN c.id ELSE o.number END", "o.small + c.id", "c.id", "5", "o.id - c.id", "o.price * (1 - o.small) * c.id", "o.large", "coalesce(o.small, 7)"];
+    let aggregates = (0..1 + random.below(4)).map(|_| {
+        let value = random.one_of(&values);
+        match random.below(11) {
+            0 | 1 => "count(*)".into(),
+            2 => format!("count({value})"),
+            3 => format!("min({value})"),
+            4 => format!("max({value})"),
+            5 => format!("avg({value})"),
+            6 => format!("count(DISTINCT {})", random.one_of(&["c.country", "o.status", "o.customer", "c.id % 20"])),
+            7 => format!("count({})", random.one_of(&["c.country", "o.id", "o.moment", "o.status || c.country"])),
+            _ => format!("sum({value})"),
+        }
+    });
+    let list = keys.iter().map(|key| key.to_string()).chain(aggregates).collect::<Vec<_>>().join(", ");
+    let filter = match random.below(8) {
+        0 => format!("WHERE {}", condition(random, 0)),
+        1 => "WHERE c.country = 'DE'".into(),
+        2 => "WHERE c.id < 20 AND o.small > 3".into(),
+        3 => "WHERE o.status <> 'paid' OR c.country = 'DE'".into(),
+        4 => "WHERE o.id IS NULL OR o.small = 7".into(),
+        5 => format!("WHERE o.customer {}IN (SELECT id FROM {{customers}} WHERE country = 'PL')", random.one_of(&["", "NOT "])),
+        _ => String::new(),
+    };
+    let groups = if keys.is_empty() { String::new() } else { format!("GROUP BY {}", keys.join(", ")) };
+    format!("SELECT {list} FROM {from} {filter} {groups}")
+}
+
+#[test]
+fn random_joins_with_groups() {
+    compare_groups(query_with_joins, 3, 0.3, &["UTC"]);
+}
+
 /// The server makes the groups for at least this part of the queries.
 fn compare_groups(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: &[&str]) {
     let Some(data) = &*DATA else { return };
@@ -726,6 +773,14 @@ fn asks_for_groups() {
     let months = crate::rows(&warsaw, &format!("ATTACH '{}' AS pg; SELECT date_trunc('month', at) AS m, count(*) FROM pg.t GROUP BY m ORDER BY m LIMIT 1", data.server.url("trusted"))).unwrap();
     assert_eq!(months, [row(&["2024-01-01 00:00:00+01", "44579"])]);
     assert!(data.server.log().contains("GROUP BY CASE WHEN \"at\" >= to_timestamp(-"));
+    // In a join, its rows are replaced by groups that have the key of the join. If few of these keys are needed, the server gets to know that as well.
+    data.ask("CREATE TABLE names (id integer PRIMARY KEY, name text, rate integer); INSERT INTO names SELECT n, 'name ' || n % 10, n % 3 FROM generate_series(0, 999) AS s(n); ANALYZE names");
+    for (filter, keys, count) in [("", "\"a\" = ANY ($1)", 10), ("WHERE n.id < 20", "\"a\" = ANY ($1)", 10), ("WHERE n.id = 7 AND t.b < 3", "\"a\" = $", 1)] {
+        let (rows, sql) = asked(&format!("SELECT n.name, count(*), sum(t.id * n.rate) FROM pg.t JOIN pg.names AS n ON t.a = n.id {filter} GROUP BY n.name"));
+        assert_eq!(rows.unwrap().len(), count);
+        let of_t: Vec<&String> = sql.iter().filter(|sql| sql.contains("\"t\"")).collect();
+        assert!(!of_t.is_empty() && of_t.iter().all(|sql| sql.contains(keys) && sql.contains("sum(\"id\")") && sql.ends_with("GROUP BY \"a\"")), "{filter}: {of_t:?}");
+    }
     // If a value of a row doesn't fit, or a total, that's an error in any case.
     for query in ["SELECT sum(big * 1000000) FROM pg.t", "SELECT sum(big * (b + 1)) FROM pg.t"] {
         let error = asked(query).0.expect_err(query);

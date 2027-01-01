@@ -223,6 +223,58 @@ fn sorted_rows_that_do_not_fit() {
     }
 }
 
+/// If a query works with little memory, because most of it goes to disk, it also has to work with more. Just before everything fits, something can still need a lot of memory at once, when all rows are
+/// there already: a copy for sorting, or the index of a stored table. `least` says from which limit on each query has to work.
+fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usize) {
+    let table = table();
+    let joined = "FROM t AS a JOIN t AS b ON b.v = a.v + 1";
+    let mut wrong = vec![];
+    for (least, sql) in [
+        (16, "SELECT v, k FROM t ORDER BY v DESC LIMIT 1 OFFSET 1400000".to_string()),
+        (40, "SELECT v, t FROM t ORDER BY t, v LIMIT 1 OFFSET 1400000".into()),
+        (40, "SELECT count(*), sum(n) FROM (SELECT v, t, count(*) AS n FROM t GROUP BY v, t)".into()),
+        (40, format!("SELECT count(*), sum(a.v % 1000 * (b.v % 1000)), max(b.t) {joined}")),
+        (60, "WITH g AS (SELECT v % 700000 AS x, count(*) AS n, max(t) AS t FROM t GROUP BY 1) SELECT count(*), sum(g.n), max(h.t) FROM g JOIN g AS h ON h.x = g.x + 1".into()),
+        (80, format!("SELECT b.k, count(*) AS n, max(a.t) AS m {joined} GROUP BY b.k ORDER BY n, b.k DESC LIMIT 1 OFFSET 400000")),
+    ] {
+        let expected = sorted(&engine_with(2000, SpillOptions::default(), &table).query(&sql).unwrap());
+        let (mut on_disk, mut failed) = (vec![], vec![]);
+        for megabytes in limits.clone().filter(|megabytes| *megabytes >= least) {
+            for _ in 0..times {
+                let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
+                match query_in_time(&engine_with(megabytes, spill, &table), &sql, 60) {
+                    Err(Error::QueryMemory(_)) => failed.push(megabytes),
+                    result => {
+                        let result = result.unwrap_or_else(|error| panic!("{sql} with {megabytes} MB: {error}"));
+                        assert_eq!(sorted(&result), expected, "{sql} with {megabytes} MB");
+                        on_disk.push(result.record.iter().any(|note| note.text.contains("went to disk")));
+                    }
+                }
+            }
+        }
+        if !failed.is_empty() {
+            wrong.push(format!("{sql} needs more than {failed:?} MB"));
+        }
+        // Otherwise, the limits are about something else.
+        if !on_disk.first().is_some_and(|first| *first) || on_disk.last().is_some_and(|last| *last) {
+            wrong.push(format!("{sql}: whether something is on disk: {on_disk:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn some_limits() {
+    every_limit_is_enough([16, 20, 24, 30, 40, 50, 60, 70, 80, 100, 130, 170, 300].into_iter(), 1);
+}
+
+/// The same for far more of them, which takes some minutes.
+#[test]
+#[ignore]
+fn all_limits() {
+    every_limit_is_enough((12..100).step_by(4).chain((100..=300).step_by(10)), 3);
+}
+
 /// Results that other parts of the statement read, with too little memory for them. They have to be the same as with enough of it.
 #[test]
 fn stored_results_that_do_not_fit() {

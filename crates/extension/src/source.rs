@@ -21,6 +21,18 @@ pub struct SourceNames {
     pub schemes: &'static [&'static str],
     /// Its options, each with other names for the same.
     pub options: &'static [(&'static str, &'static [&'static str])],
+    /// The function in `FROM` that sends it a whole query, such as `postgres_query('shop', 'SELECT ...')`. It ends with `_query`. `None` if it has no queries of its own.
+    pub query: Option<&'static str>,
+}
+
+/// What a statement reads from a source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// For `shop.public.orders`, it's `["public", "orders"]`. As in PostgreSQL, names are in lowercase unless they are in quotes.
+    Table(Vec<String>),
+    /// The text of a query in the source's own language. Nobody has looked at it yet, so it can be anything, and the source makes sure that it only reads. Its table should say whether it
+    /// returns [the same again](Table::is_repeatable).
+    Query(String),
 }
 
 /// Something that was attached. It lasts until the last statement of a call.
@@ -28,9 +40,9 @@ pub struct SourceNames {
 /// All of its functions, and what they return, run on the same `tokio` runtime, which lives until [`finish`](Self::finish) has returned. So it can start tasks of its own at any time, also when
 /// something is dropped.
 pub trait Source: Send + Sync {
-    /// All of its tables that a statement needs, in this order, and each of them once. They come together, so that they can be from the same snapshot, and it's called again for the next
-    /// statement. For `shop.public.orders`, the name is `["public", "orders"]`. As in PostgreSQL, names are in lowercase unless they are in quotes. Moments are shown in this time zone.
-    fn open(self: Arc<Self>, names: Vec<Vec<String>>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>>;
+    /// Everything that a statement needs of it, in this order. It comes together, so that it can be from the same snapshot, and it's called again for the next statement. Each table is there
+    /// once, but the same query can be there several times if the statement has it in several places. Moments are shown in this time zone.
+    fn open(self: Arc<Self>, asked: Vec<Asked>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>>;
 
     /// Waits for what still has to be done, such as cancelling on a server. That's always called at the end, also after an error or if somebody has cancelled the statement, and nothing that
     /// `open` has returned is there anymore. But it only gets a few seconds.

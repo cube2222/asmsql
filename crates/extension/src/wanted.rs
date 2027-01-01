@@ -42,6 +42,18 @@ pub struct Hints {
 }
 
 impl Hints {
+    /// Only the conditions of some columns, which have another number in another table.
+    pub fn about(&self, column: &dyn Fn(usize) -> Option<usize>) -> Hints {
+        Hints {
+            conditions: self.conditions.iter().filter_map(|condition| Some(Condition { column: column(condition.column)?, ..*condition })).collect(),
+            text_conditions: self.text_conditions.iter().filter_map(|condition| Some(TextCondition { column: column(condition.column)?, ..condition.clone() })).collect(),
+            key_conditions: self.key_conditions.iter().filter_map(|condition| Some(KeyCondition { column: column(condition.column)?, ..condition.clone() })).collect(),
+            text_key_conditions: self.text_key_conditions.iter().filter_map(|condition| Some(TextKeyCondition { column: column(condition.column)?, ..condition.clone() })).collect(),
+            null_conditions: self.null_conditions.iter().filter_map(|condition| Some(NullCondition { column: column(condition.column)?, ..*condition })).collect(),
+            ..Hints::default()
+        }
+    }
+
     /// Rows only matter if the conditions of both are true.
     pub fn add_conditions(&mut self, others: Hints) {
         self.conditions.extend(others.conditions);

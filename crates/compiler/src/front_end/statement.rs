@@ -44,6 +44,7 @@ impl Statement {
         let levels = depth::depth(&query)?;
         let mut only_selects = OnlySelects::default();
         file_options::as_tables(&mut query, formats)?;
+        attached::number_queries(&mut query);
         other_names::replace(&mut query, false);
         samples::samples_as_subqueries(&mut query, &mut || only_selects.new_place())?;
         change_each(&mut query, &mut |query| {
@@ -408,7 +409,7 @@ pub(super) fn with_attached(tokens: Vec<TokenWithSpan>, attached: &HashSet<Strin
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
     let mut statements = depth::while_parsing(nodes, || parser(tokens).parse_statements()).map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
     let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
-    attached::join_names(&mut query, attached);
+    attached::join_names(&mut query, attached)?;
     file_names::join_parts(&mut query);
     Ok(query)
 }

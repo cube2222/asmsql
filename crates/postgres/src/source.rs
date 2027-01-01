@@ -1,7 +1,7 @@
 //! PostgreSQL as a [kind of source](SourceKind) of the engine: `ATTACH 'postgres://...' AS shop`.
 
 use crate::{Environment, Error, RemoteTable, Server, Settings, catalog::Name, scan::{CONNECTIONS, Snapshot}};
-use extension::{BoxFuture, GivenOption, Result, Setting, Source, SourceKind, SourceNames, Table, WrongOption, Zone};
+use extension::{Asked, BoxFuture, GivenOption, Result, Setting, Source, SourceKind, SourceNames, Table, WrongOption, Zone};
 use std::sync::Arc;
 
 /// How many connections somebody can ask for. PostgreSQL itself allows 100 for everybody, unless it's told otherwise.
@@ -23,7 +23,7 @@ fn connections(option: &GivenOption) -> Option<usize> {
 
 impl SourceKind for Postgres {
     fn names(&self) -> &'static SourceNames {
-        &SourceNames { schemes: &["postgres", "postgresql"], options: &[("connections", &[])] }
+        &SourceNames { schemes: &["postgres", "postgresql"], options: &[("connections", &[])], query: Some("postgres_query") }
     }
 
     fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
@@ -58,9 +58,13 @@ fn name(parts: Vec<String>) -> Result<Name> {
 }
 
 impl Source for Database {
-    fn open(self: Arc<Self>, names: Vec<Vec<String>>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
+    fn open(self: Arc<Self>, asked: Vec<Asked>, zone: Zone) -> BoxFuture<Result<Vec<Arc<dyn Table>>>> {
         Box::pin(async move {
-            let names = names.into_iter().map(name).collect::<Result<Vec<Name>>>()?;
+            let of_table = |asked: Asked| match asked {
+                Asked::Table(parts) => name(parts),
+                Asked::Query(_) => Err(Error::Table("`postgres_query` isn't possible yet".into()).into()),
+            };
+            let names = asked.into_iter().map(of_table).collect::<Result<Vec<Name>>>()?;
             let (snapshot, relations) = Snapshot::open(self.server.clone(), &names, self.connections).await?;
             let mut tables: Vec<RemoteTable> = relations.into_iter().map(|relation| RemoteTable::new(snapshot.clone(), relation, zone)).collect();
             RemoteTable::estimate(&snapshot, &mut tables).await;

@@ -8,7 +8,7 @@
 
 use crate::{
     Cancel, Engine, Error, Result, Table,
-    attach::Call,
+    attach::{Attached, Call, shown},
     decompress::START,
     file_columns::{self, Folders},
     growing::GrowingTable,
@@ -19,8 +19,8 @@ use crate::{
     opening::Opening,
     storage::Storage,
 };
-use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, filters_of_files, grouped, parts_of_name, without_query};
-use extension::{OpenFile, Opener, Source};
+use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, InSource, filters_of_files, grouped, without_query};
+use extension::{OpenFile, Opener};
 use futures_util::future::try_join_all;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -40,7 +40,7 @@ pub struct Opened {
     /// The tables that later statements need.
     pub later: HashSet<String>,
     /// By their names in lowercase.
-    pub attached: HashMap<String, Arc<dyn Source>>,
+    pub attached: HashMap<String, Attached>,
     /// If anything was.
     pub call: Option<Call>,
 }
@@ -61,8 +61,8 @@ impl Opened {
 enum Found {
     Table(Arc<Table>),
     Files(Arc<Files>),
-    /// A table of something that was attached: the name of that, and its own one.
-    InSource(String, Vec<String>),
+    /// A table of something that was attached, or a query for it.
+    InSource(InSource),
 }
 
 #[derive(Clone)]
@@ -501,17 +501,16 @@ impl Engine {
     }
 
     /// Opens the tables that are in something that was attached, by their numbers. Each source gets all of its own ones at once, and all sources at the same time.
-    async fn open_in_sources(&self, found: &[Found], attached: &HashMap<String, Arc<dyn Source>>) -> Result<Vec<(usize, Arc<Table>)>> {
-        let mut by_source = BTreeMap::<&String, Vec<(usize, &Vec<String>)>>::new();
+    async fn open_in_sources(&self, found: &[Found], attached: &HashMap<String, Attached>) -> Result<Vec<(usize, Arc<Table>)>> {
+        let mut by_source = BTreeMap::<&String, Vec<(usize, &InSource)>>::new();
         for (number, found) in found.iter().enumerate() {
-            if let Found::InSource(source, name) = found {
-                by_source.entry(source).or_default().push((number, name));
+            if let Found::InSource(of) = found {
+                by_source.entry(&of.source).or_default().push((number, of));
             }
         }
-        let open = |(source, tables): (&String, Vec<(usize, &Vec<String>)>)| {
-            let opening = attached[source].clone().open(tables.iter().map(|(_, name)| (*name).clone()).collect(), self.options.time_zone);
-            let name = |own: &[String]| [&[source.clone()], own].concat().join(".");
-            let tables: Vec<(usize, String)> = tables.into_iter().map(|(number, own)| (number, name(own))).collect();
+        let open = |(source, tables): (&String, Vec<(usize, &InSource)>)| {
+            let opening = attached[source].source.clone().open(tables.iter().map(|(_, of)| of.asked.clone()).collect(), self.options.time_zone);
+            let tables: Vec<(usize, String)> = tables.into_iter().map(|(number, of)| (number, shown(of))).collect();
             async move {
                 let opened = opening.await?;
                 assert_eq!(opened.len(), tables.len(), "a source opens all of its tables, or none");
@@ -646,10 +645,11 @@ impl Engine {
     }
 
     fn find(&self, name: &str, opened: &mut Opened, cancel: &Cancel) -> Result<Found> {
-        if let [source, table @ ..] = &parts_of_name(name)[..]
-            && opened.attached.contains_key(source)
+        if let Some(of) = InSource::of(name)
+            && let Some(attached) = opened.attached.get(&of.source)
         {
-            return Ok(Found::InSource(source.clone(), table.to_vec()));
+            attached.check(&of)?;
+            return Ok(Found::InSource(of));
         }
         let temporary = opened.temporary.get(&name.to_lowercase()).map(|(table, _)| table);
         if let Some(table) = temporary.or_else(|| self.added(name)) {

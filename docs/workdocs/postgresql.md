@@ -294,6 +294,20 @@ The obvious way is that the server calculates the same as we would. Then each fu
 
 Whole queries are in the [measurements](../research/20261230-postgresql.md#calculations-of-groups).
 
+### Groups before a join
+
+```text
+SELECT c.country, sum(o.price * c.rate) FROM pg.orders AS o JOIN pg.customers AS c ON o.customer = c.id WHERE c.country <> 'PL' GROUP BY c.country
+        →  SELECT c.country, sum(o.s * c.rate) FROM (groups by customer, with sum(price) AS s) AS o JOIN pg.customers AS c ON o.customer = c.id ...
+```
+
+**The table is replaced by its groups,** and nothing else about the join changes. Its keys are everything that the joins, the conditions and the aggregates need of it. So each row of a group has the same matches, and what comes from other tables is known for a whole group. That also works the other way around: how many rows a group stands for is just one more column, so a key that isn't unique on the other side multiplies it.
+
+- **Nothing is stored in between.** The join reads the groups like any other table. If the table with customers is smaller, it's stored first, and its keys go to the server as always: `WHERE customer = ANY (...) GROUP BY customer`.
+- **Outer joins work,** on both sides. A row without a match counts as one row, and all else about the missing side is null. For conditions, it depends on where they are: those that decide which rows of the table there are go to the server, and all others make their columns keys.
+- **Left out:** the right side of `EXISTS` and `IN`, where only one match counts, and as-of joins. And joins without any condition.
+- **`group_first` still comes before that.** It groups tables whose rows would come several times, and what it makes of a single table can run on the server.
+
 ## What runs there later
 
 In this order, each only if everything about it means the same:
@@ -335,7 +349,8 @@ For groups and joins, a source would have to take over a part of a plan, and ret
 4. **[Groups and totals](#groups-and-totals)** for each range of pages, which includes `count(*)`.
    - Done: SQL for each range, what has to be merged, and changing to rows if there are too many groups (`groups.rs`).
    - Done: [the planner](#the-planners-side-of-groups), and [calculations](#calculations) with more keys.
-   - Left: grouping `orders` by customer before it's joined with `customers`, which `group_first` only does if it saves work here, and doesn't know that rows of a server also have to be sent. And `ORDER BY` with a `LIMIT` over groups, if there's an index for that order.
+   - Done: [groups before a join](#groups-before-a-join).
+   - Left: `ORDER BY` with a `LIMIT` over groups, if there's an index for that order. And groups are [slower than rows](../research/20261230-postgresql.md#calculations-of-groups) if the server is on the same machine, above all with timestamps (307 ms instead of 188). An address doesn't say that, because a tunnel looks the same. So it would have to be measured, going by how fast the first ranges come.
 5. **Keys from joins.**
    - Done: 1,000 at a time over an index, or as a condition for each range.
    - Done: [more than 10,000 of them](../research/20261230-postgresql.md#many-keys), depending on how large the table is.

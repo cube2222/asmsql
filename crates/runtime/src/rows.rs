@@ -14,7 +14,7 @@ use crate::{
     best::Best,
     broken::fail,
     bound::{Bound, of_text},
-    copy::{RowWriter, Target},
+    copy::{InTurns, RowWriter, Target},
     first::FirstRows,
     kernels::compile,
     limit::{QueryMemory, Reservation},
@@ -29,7 +29,7 @@ use crate::{
 use backend::Kernel;
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, OutputColumn, TEXT_SLACK, Windows};
+use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Windows};
 use std::{
     mem::ManuallyDrop,
     ops::Range,
@@ -735,7 +735,7 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
         let texts: Vec<Vec<u8>> = texts.into_iter().flat_map(Texts::into_chunks).collect();
         if let Some(to) = shared.windows_to {
             let count = pieces.iter().map(|piece| piece.numbers.len()).sum::<usize>() / width;
-            pass_on(to, (chunks, pieces), (columns, *width), options.threads, cancel)?;
+            PassingOn::new(shared, Some(to), cancel).add(chunks, pieces, true, options.threads)?;
             to.keep_texts(count, texts)?;
             return Ok(Rows::new(columns.clone(), *width, vec![], vec![]));
         }
@@ -768,29 +768,52 @@ pub fn to_ranges<'a>(writers: Vec<Writer<'a>>, threads: usize, cancel: &Cancel) 
 /// How many numbers a thread passes on as one part, unless it's the last one.
 const PART: usize = 1 << 17;
 
-/// Passes on rows that are there already, in this order. Their texts stay.
-fn pass_on(to: &dyn Target, (chunks, pieces): (Vec<Chunk>, Vec<Piece>), (columns, width): (&[OutputColumn], usize), threads: usize, cancel: &Cancel) -> Result<()> {
-    // Each chunk is gone once all of its pieces were passed on.
-    let chunks: Vec<Arc<Chunk>> = chunks.into_iter().map(Arc::new).collect();
-    let mut parts: Vec<Vec<(Arc<Chunk>, Range<usize>)>> = vec![];
-    let mut room = 0;
-    for Piece { part, numbers } in pieces {
-        if room == 0 {
-            parts.push(vec![]);
-            room = PART;
-        }
-        room = room.saturating_sub(numbers.len());
-        parts.last_mut().expect("there's one").push((chunks[part].clone(), numbers));
+/// Passes on rows of the result that are there already, some of them at a time. They go somewhere else, or they stay here, with copies of their texts.
+pub struct PassingOn<'t, 'a> {
+    shared: &'t Results<'a>,
+    file: Option<InTurns<'t>>,
+    rows: Vec<Chunk<'a>>,
+    texts: Texts<'a>,
+}
+
+impl<'t, 'a> PassingOn<'t, 'a> {
+    pub fn new(shared: &'t Results<'a>, to: Option<&'t dyn Target>, cancel: &'t Cancel) -> Self {
+        PassingOn { shared, file: to.map(|to| InTurns::new(to, cancel)), rows: vec![], texts: Texts::new(shared.memory) }
     }
-    drop(chunks);
-    in_parallel(threads.min(parts.len()).max(1), parts.into_iter().enumerate(), cancel, || Ok(to.writer(Stop::new(cancel), false)), |writer, (number, pieces)| {
-        writer.start_part(number);
-        for (chunk, numbers) in pieces {
-            unsafe { writer.add(&chunk.numbers[numbers], width, columns, true)? };
+
+    /// The next rows, in the order of these pieces. `texts_stay` is about theirs, see [`Target::keep_texts`].
+    pub fn add(&mut self, chunks: Vec<Chunk<'a>>, pieces: Vec<Piece>, texts_stay: bool, threads: usize) -> Result<()> {
+        let Output { columns, width, .. } = self.shared.query;
+        let Some(file) = &self.file else {
+            let mut all = Chunk::new(pieces.iter().map(|piece| piece.numbers.len()).sum(), self.shared.memory)?;
+            pieces.into_iter().for_each(|Piece { part, numbers }| all.numbers.extend_from_slice(&chunks[part].numbers[numbers]));
+            columns.iter().filter(|column| column.ty.is_text()).try_for_each(|column| unsafe { self.texts.keep_all(&mut all.numbers, *width, column.value) })?;
+            self.rows.push(all);
+            return Ok(());
+        };
+        // Each chunk is gone once all of its pieces were passed on.
+        let chunks: Vec<Arc<Chunk>> = chunks.into_iter().map(Arc::new).collect();
+        let mut parts: Vec<Vec<(Arc<Chunk>, Range<usize>)>> = vec![];
+        let mut room = 0;
+        for Piece { part, numbers } in pieces {
+            if room == 0 {
+                parts.push(vec![]);
+                room = PART;
+            }
+            room = room.saturating_sub(numbers.len());
+            parts.last_mut().expect("there's one").push((chunks[part].clone(), numbers));
         }
-        writer.end_part()
-    })?;
-    Ok(())
+        drop(chunks);
+        file.add(threads, parts, || Ok(()), |(), writer, pieces| {
+            pieces.into_iter().try_for_each(|(chunk, numbers)| unsafe { writer.add(&chunk.numbers[numbers], *width, columns, texts_stay) })
+        })
+    }
+
+    /// The rows that stayed here, and their texts.
+    pub fn finish(self) -> (Vec<Vec<i64>>, Vec<Texts<'a>>) {
+        // Only now, because they count towards the limit while there are more.
+        (self.rows.into_iter().map(Chunk::into_numbers).collect(), vec![self.texts])
+    }
 }
 
 /// The same if some rows are on disk.
@@ -798,7 +821,10 @@ fn sorted_on_disk<'a>(shared: &Results<'a>, on_disk: &'a SortOnDisk<'a>, writers
     // The rows in memory have the addresses of these.
     let (ranges, _texts) = to_ranges(writers, options.threads, cancel)?;
     let (parts, texts) = match shared.windows() {
-        Some((order, windows)) => sort::windows_in_parts(sort::Calculation::new(shared, order, windows), on_disk, ranges, cancel)?,
+        Some((order, windows)) => {
+            let calculation = sort::Calculation::new(shared, order, windows);
+            if on_disk.group.is_some() { sort::windows_in_parts(calculation, on_disk, ranges, cancel)? } else { sort::windows_in_ranges(&calculation, on_disk, ranges, cancel)? }
+        }
         None => sorted(shared, on_disk, ranges, cancel)?,
     };
     let rows = Rows::new(shared.query.columns.clone(), shared.query.width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect());

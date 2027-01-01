@@ -630,6 +630,9 @@ pub struct Windows {
     pub searched: Vec<Searched>,
     /// Frames that slide over the rows.
     pub slid: Vec<Slid>,
+    /// How many rows before and after its own one a function needs at most, apart from the first one of the partition, and those with the same place. Everything else is a sum up to one of these rows.
+    /// `None` if it can need any row.
+    pub reach: Option<[usize; 2]>,
 }
 
 /// Finds ends of frames for each row, see [`search`](crate::search).

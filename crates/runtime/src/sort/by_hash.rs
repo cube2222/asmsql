@@ -5,12 +5,12 @@
 //! 2. At the end, one part after the other is read, and calculated as if it was all there is. If they are small, each thread takes one.
 //! 3. If a part is too large for that, its rows are written once more, to smaller ones by other bits of the hash. A single group has to fit, so there's nothing for rows without any keys.
 
-use super::{groups::Groups, on_disk::{SortOnDisk, numbers_of}};
+use super::{groups::Groups, on_disk::{SortOnDisk, numbers_of, read_together}};
 use crate::{
     Result,
     rows::Chunk,
     schedule::{Cancel, in_parallel},
-    spill::{Rows, parts::{MOST_PARTS, OfPart, PartWriter, Split, by_part, split_all}},
+    spill::{parts::{MOST_PARTS, OfPart, PartWriter, Split, by_part, split_all}},
     text::Texts,
 };
 use compiler::Bytes;
@@ -172,11 +172,7 @@ impl<'a, C: Calculate<'a>> Parts<'_, 'a, C> {
     /// All threads read a part together, calculate it, and pass it on.
     fn together(&self, part: OfPart<'a>) -> Result<()> {
         let threads = self.on_disk.rows.options.threads;
-        let read = in_parallel(threads.min(part.blocks.len()).max(1), part.blocks.into_iter(), self.cancel, || Ok(vec![]), |all: &mut Vec<Rows>, block| {
-            all.push(self.on_disk.rows.rows_of(Err(block))?);
-            Ok(())
-        })?;
-        let rows = part.rows.into_iter().chain(read.into_iter().flatten()).map(Chunk::from_disk).collect();
+        let rows = read_together(self.on_disk, part, self.cancel)?;
         let Calculated { rows, kept: _kept } = self.calculate.calculate(rows, threads, self.cancel)?;
         self.run(rows, |thread, rows| self.calculate.pass_on(thread, rows))
     }

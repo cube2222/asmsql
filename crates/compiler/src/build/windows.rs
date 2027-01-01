@@ -269,7 +269,20 @@ impl<'a> NumberedRows<'a> {
             lists: self.lists.iter().map(list).collect(),
             searched: self.searches.iter().map(search).collect(),
             slid: self.slides.iter().map(slide).collect(),
+            reach: self.reach(),
         }
+    }
+
+    /// See [`Windows::reach`].
+    fn reach(&self) -> Option<[usize; 2]> {
+        let has_texts = self.stored.layout.fields.iter().any(|field| matches!(field.merge, Merge::Text { .. }));
+        if has_texts || !(self.lists.is_empty() && self.searches.is_empty() && self.slides.is_empty()) {
+            return None;
+        }
+        self.plan.functions.iter().try_fold([0; 2], |[before, after], function| {
+            let own = function.reach()?;
+            Some([before.max(own[0]), after.max(own[1])])
+        })
     }
 
     /// Only the rows that pass the filter.

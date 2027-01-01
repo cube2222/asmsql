@@ -37,7 +37,7 @@ use compiler::{GroupState, Order, Place, SortState, Sorter};
 pub use firsts::firsts;
 pub use ranks::{Quantiles, ranks};
 pub use text_groups::text_groups;
-pub use windows::{Calculation, windows, windows_in_parts};
+pub use windows::{Calculation, windows, windows_in_parts, windows_in_ranges};
 use part::{Sorted, Sorting};
 use parts::{Part, split};
 use std::{ops::Range, ptr::{null, null_mut}};
@@ -178,12 +178,15 @@ fn with_tasks<'a, T>(
     let piece_size = options.part_size.next_multiple_of(words);
     let mut pieces: Vec<&mut [i64]> = chunks.iter_mut().flat_map(|chunk| chunk.pieces(piece_size)).collect();
     // If the table is in this order already, or in the opposite one, then so are the parts.
-    if order.texts.is_empty() {
+    let has_no_key = order.key_bits == 0 && order.texts.is_empty();
+    if has_no_key {
+        // Such as for `row_number() OVER ()`. They stay as they are.
+    } else if order.texts.is_empty() {
         pieces.sort_unstable_by_key(|piece| piece[0] as u64);
     } else {
         pieces.sort_unstable_by(|a, b| unsafe { order.compare(Place::START, a, b) });
     }
-    let known = if_apart(&pieces.iter().map(|piece| &**piece).collect::<Vec<_>>(), order, threads, cancel)?;
+    let known = if has_no_key { Some(vec![Known::Constant; pieces.len()]) } else { if_apart(&pieces.iter().map(|piece| &**piece).collect::<Vec<_>>(), order, threads, cancel)? };
     let largest_first = |mut tasks: Vec<Task>| {
         tasks.sort_by_key(|task| std::cmp::Reverse(task.rows.len()));
         run(tasks)

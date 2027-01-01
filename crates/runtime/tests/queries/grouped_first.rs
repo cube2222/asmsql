@@ -283,6 +283,32 @@ fn values_that_only_fail_in_groups() {
     assert!(others.contains(&true));
 }
 
+/// A query that groups two tables is filtered by a third one. Then it's the same as the query that it's for, and without anything that stops it, its tables would be grouped again, and so on.
+#[test]
+fn the_same_tables_only_once() {
+    crate::subqueries::compare_fixed("grouped-again", &[
+        "SELECT DISTINCT l.k, a.x FROM (SELECT k, max(m) AS m FROM b GROUP BY k) AS l LEFT JOIN a ON a.k = l.k AND a.m = l.m JOIN (SELECT k, max(x) AS x FROM c GROUP BY k) AS f ON f.k = l.k AND f.x = coalesce(a.x, 0)",
+        "SELECT DISTINCT l.k, a.x, a.money FROM (SELECT k, max(m) AS m FROM b GROUP BY k) AS l LEFT JOIN a ON a.k = l.k JOIN (SELECT m, max(k) AS k FROM c GROUP BY m) AS f ON f.k = l.k AND f.m = coalesce(a.m, 0)",
+        "SELECT l.k, a.x, count(*) FROM (SELECT k, max(m) AS m FROM b GROUP BY k) AS l JOIN a ON a.k = l.k JOIN (SELECT k, max(x) AS x FROM c GROUP BY k) AS f ON f.k = l.k GROUP BY l.k, a.x",
+    ]);
+}
+
+/// Whatever the reason is why tables are grouped again and again, the query runs without that in the end.
+#[test]
+fn at_most_so_often() {
+    let table = |name, different: i64| (name, vec![("k", numbers(300, |row| row % 4)), ("x", numbers(300, |row| row % different))]);
+    let tables = [table("a", 7), table("b", 11), table("c", 13)];
+    let sql = "SELECT count(*), sum(n), min(n), max(n) FROM (SELECT a.x, b.x AS y, c.x AS z, count(*) AS n FROM a JOIN b ON b.k = a.k JOIN c ON c.k = a.k GROUP BY a.x, b.x, c.x)";
+    let run = |optimizer: OptimizerOptions| engine_with(optimizer, ManyPairs::default(), SpillOptions::default(), &tables).query(sql).unwrap();
+    let expected = rows(&run(OptimizerOptions { without: [Optimization::GroupingFirst].into(), ..Default::default() }));
+    let stopped = (0..8).flat_map(|seed| [1, 2].map(|most| (seed, most))).map(|(seed, most)| {
+        let result = run(OptimizerOptions { grouping: GroupingTables::Always(seed), most_grouped: Some(most), ..Default::default() });
+        assert_eq!(rows(&result), expected, "{most} times with {seed}");
+        says(&result, "were grouped too often")
+    });
+    assert!(stopped.collect::<Vec<bool>>().contains(&true));
+}
+
 /// Every row of a table would be a group of its own, which nobody knows before. Then the other one is grouped instead.
 #[test]
 fn too_many_groups() {

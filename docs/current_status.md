@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** calculations over the groups of [PostgreSQL](workdocs/postgresql.md), and `postgres_query` (step 14). For [Vortex](workdocs/vortex.md), `LIKE '%x%'` on compressed texts, and then a trial of the same idea with Parquet. Window functions [on disk](workdocs/spilling.md), with SQLStorm next to it. And builds that take less time and disk.
 
-**The whole suite** passed on 2027-01-01, with 1,466 tests, after groups by the codes of their keys.
+**The whole suite** passed on 2027-01-01, with 1,469 tests, after calculations over the groups of PostgreSQL.
 
 **Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
 

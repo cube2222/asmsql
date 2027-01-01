@@ -4,3 +4,4 @@ target/
 __pycache__/
 .tmp/
 scripts/vortex_encodings/Cargo.lock
+/.claude/settings.local.json

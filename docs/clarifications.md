@@ -46,7 +46,7 @@ The last section is different: it has [choices that Kuba doesn't oppose](#choice
 - How many rows there can be at most, and how many we expect, are two separate things.
 - Only the fields that a query uses are read, in every source. The optimizer has to make sure of that for all queries.
 - A `LIMIT` stops the work below it.
-- One call of `asmsql` can have several statements, such as `CREATE VIEW ...; SELECT ...`. Views only exist within that call, and nothing is stored between calls.
+- One call of `asmsql` can have several statements, such as `CREATE VIEW ...; SELECT ...`. Views only exist within that call, and nothing is stored between calls, except how a PostgreSQL server lets us in: which address answers, whether it encrypts, and which way of logging in it wants. Never a password or a key, and the URL alone says how safe a connection has to be.
 - Later, there may be sources such as a remote PostgreSQL. So decisions must not assume that reading a table again is cheap, or returns the same. If such a table is too large to read, looking up single rows should be possible.
 - Groups, sorts and joins have to fit in memory for now, or the query fails. Spilling to disk comes later, behind a flag that's off by default.
 - The memory that reading a Parquet file takes counts towards the limit of a query.

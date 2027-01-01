@@ -20,7 +20,16 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **The last long run of the random tests** was on 2027-01-01, the third one of that day, with 4,064 runs of 582 tests. It found no mistake in the engine. The next one comes after a few more merges.
 
-**Order:** the rest of step 13, then steps 6 and 8, and step 15 at the end.
+**Order,** agreed with Kuba on 2027-01-01, for a week with a limited number of tokens:
+
+1. What's running now.
+2. Grouping on many cores, while Kuba's machine with 32 cores is up.
+3. A Homebrew tap that builds from source, and then [the interactive mode](#step-15-an-interactive-mode). After that, remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
+4. The full benchmark of step 6, and one with data that's larger than memory.
+5. The type `FLOAT[768]`.
+6. The experiments, which can wait until the limit is reset on January 7: step 8, all filters in one kernel, and the approach of the FNV project.
+
+**At most two agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used.
 
 **Steps 1 to 5, 7, 9 to 12 and 14 are done:** the features that were missing for everyday queries, all types, files in and out, long runs of random tests, and [extensions](architecture/extensions.md), with [PostgreSQL](architecture/postgresql.md) and [Vortex](architecture/vortex.md) as the first ones. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for numbers and intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
 

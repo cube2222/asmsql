@@ -1,14 +1,12 @@
 //! Compares the kernels that store intervals with all of their parts, and read them again, with simple versions.
 
-mod kernels;
-
+use crate::common::{Random, Row, Views, check, check_rows};
 use backend::{Kernel, Pool};
 use compiler::{
     Bytes, DAY, IntervalKind, RowFunction, TextFn, TextFunction, TextWork, Type,
     intervals::{IntervalPart, MONTH, is_cut, length_of, simple_pack, simple_pack_large, unpacked},
     write_interval,
 };
-use kernels::{Random, Row, Views, check, check_rows};
 use std::ptr::null_mut;
 
 /// The months, days and microseconds of one, where the length still fits.

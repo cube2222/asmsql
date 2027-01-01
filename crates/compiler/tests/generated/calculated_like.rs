@@ -1,9 +1,7 @@
 //! `LIKE` with patterns that are calculated for each row: the kernels, and how the pattern is taken apart. The same pattern as a constant has to match the same texts.
 
-mod kernels;
-
+use crate::common::{Random, Row, check_rows};
 use compiler::{CalculatedLike, Expr, ExprKind, Pattern, RowFunction, Type, Wildcards};
-use kernels::{Random, Row, check_rows};
 
 const LETTERS: [&str; 26] =
     ["7", "42", "a", "a", "b", "ab", "B", "%", "%", "_", "_", "\\", "\\", "é", "É", "€", "😀", "k", "K", "\u{212a}", "İ", ",", "aaaa", "12345", "x\\", "longer than 16 bytes"];

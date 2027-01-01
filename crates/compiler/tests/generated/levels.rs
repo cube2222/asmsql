@@ -1,10 +1,8 @@
 //! Compares the kernels for the levels of nested columns with simple versions.
 
-mod kernels;
-
+use crate::common::{Random, range};
 use backend::{Function, Kernel, Pool};
 use compiler::levels::{LEVELS_AT_ONCE, MOST_LEVEL_BITS, PACKED_SLACK, POSITIONS_SLACK, ReachedFn, RowsFn, StartsFn, UnpackFn, reached, rows, starts, unpack};
-use kernels::{Random, range};
 use std::ops::Range;
 
 fn ints<T>(numbers: &[T]) -> Range<usize> {

@@ -61,7 +61,7 @@ fn offsets() {
 
 /// Given zones, the first and last hour since 1970, and the hours between two times. Returns how many changes there were.
 fn compare(asked: &[&(String, i64, i64, i64)]) -> usize {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/zones.py");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/generated/zones.py");
     let mut python = Command::new("python3").arg("-I").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let input: String = asked.iter().map(|(zone, first, last, step)| format!("{zone} {first} {last} {step}\n")).collect();
     let mut stdin = python.stdin.take().unwrap();

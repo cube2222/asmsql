@@ -1,10 +1,8 @@
 //! Compares the kernels that split rows into their bytes with simple versions.
 
-mod kernels;
-
+use crate::common::{Random, range};
 use backend::{Function, Kernel, Pool};
 use compiler::planes::{DifferencesFn, PLANE_ROWS, PLANES, PlaneKernel, Planes, PlanesFn, differences};
-use kernels::{Random, range};
 
 fn compiled(function: &Function) -> Kernel {
     Kernel::new(&function.allocate(Pool::ALL))

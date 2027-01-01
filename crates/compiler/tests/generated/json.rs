@@ -852,7 +852,7 @@ fn marks_of_brackets() {
     }
 }
 
-/// `cargo test --release -p compiler --test json brackets_speed -- --ignored --nocapture`, with a file in `FILE`.
+/// `cargo test --workspace --release --test generated -- json::brackets_speed --ignored --nocapture`, with a file in `FILE`.
 #[test]
 #[ignore]
 fn brackets_speed() {

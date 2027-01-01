@@ -1,14 +1,12 @@
 //! Writes random moments in random formats, and reads them again.
 
-mod kernels;
-
+use crate::common::{Random, Views};
 use backend::{Kernel, Pool};
 use compiler::{
     DAY, Error, MomentFormat, TextFn, TextFunction, TextWork, Type, Zone, civil, days, error_at,
     moments::{MONTHS, Part, Unit, WEEKDAYS},
     run_text,
 };
-use kernels::{Random, Views};
 use std::{ptr::null_mut, sync::Arc};
 
 const HOUR: i64 = DAY / 24;

@@ -1,7 +1,6 @@
 //! Compares the kernels for functions of lists with simple versions, and checks the order of lists.
 
-mod kernels;
-
+use crate::common::{Random, Row, Views, applied, check, check_rows, range, text};
 use backend::{Kernel, Pool};
 use compiler::{
     Bytes, ColumnType, Comparison, ConstantText, DAY, ListFunction, RowFunction, TextFn, TextFunction, TextWork, Type, Zone, float_order,
@@ -9,7 +8,6 @@ use compiler::{
     run_rows,
     unnest::{MonthStep, SeriesFn, SeriesState, UNNEST_SLACK, UnnestFn, UnnestState, months, series, unnest},
 };
-use kernels::{Random, Row, Views, applied, check, check_rows, range, text};
 use std::{cmp::Ordering, ptr::null_mut};
 
 const COMPARISONS: [Comparison; 6] = [Comparison::Eq, Comparison::Ne, Comparison::Lt, Comparison::Le, Comparison::Gt, Comparison::Ge];

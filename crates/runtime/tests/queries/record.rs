@@ -279,10 +279,10 @@ fn totals_without_pairs() {
     }
 }
 
-/// The same goes for the values of lists from the outer rows. Looking for a match would hash the whole list for each of its values.
+/// The same goes for the values of lists from the outer rows. Looking for a match would hash the whole list for each of its values. A median isn't a function of the list, so that's still a join.
 #[test]
 fn values_of_outer_lists_are_not_filtered() {
-    let sql = "SELECT g.y, (SELECT max(v) FROM unnest(g.l) AS u(v)) FROM (SELECT k % 5 AS y, array_agg(x) AS l FROM few GROUP BY y) AS g";
+    let sql = "SELECT g.y, (SELECT median(v) FROM unnest(g.l) AS u(v)) FROM (SELECT k % 5 AS y, array_agg(x) AS l FROM few GROUP BY y) AS g";
     let (parts, others) = parts(&engine(|_| {}), sql);
     assert!(parts.iter().any(|part| part.contains("values of lists")) && parts.iter().all(|part| !part.contains("semi")), "{parts:#?} {others}");
 }

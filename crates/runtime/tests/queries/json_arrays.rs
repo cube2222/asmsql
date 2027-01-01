@@ -412,8 +412,9 @@ fn lateral_subqueries() {
         // These have to stay null without a value.
         ("SELECT id, x.c, x.s FROM t LEFT JOIN LATERAL (SELECT 1 AS c, coalesce(i->>'sku', '?') AS s FROM unnest(items) AS u(i)) x ON true WHERE id IN (1, 2)", "1 1 a; 1 1 b; 1 1 ?; 2 NULL NULL", false),
         ("SELECT id, x.s FROM t LEFT JOIN LATERAL (SELECT i->>'sku' AS s FROM unnest(items) AS u(i) WHERE i->>'sku' = 'a') x ON true WHERE id IN (1, 2)", "1 a; 2 NULL", false),
+        // A function of the list.
+        ("SELECT id, x.c FROM t, LATERAL (SELECT count(*) AS c FROM unnest(items) AS u(i)) x WHERE id < 4", "1 3; 2 0; 3 0", true),
         // Something is in the way.
-        ("SELECT id, x.c FROM t, LATERAL (SELECT count(*) AS c FROM unnest(items) AS u(i)) x WHERE id < 4", "1 3; 2 0; 3 0", false),
         ("SELECT id, x.i FROM t, LATERAL (SELECT i FROM unnest(items) AS u(i) LIMIT 1) x WHERE id = 1", "1 {\"sku\": \"a\", \"n\": 2}", false),
         ("SELECT t.id, x.id FROM t, LATERAL (SELECT id FROM unnest(t.tags) AS u(id)) x WHERE t.id = 5", "5 \"x\"", false),
         ("SELECT u.id, x.e FROM t u, LATERAL (SELECT u.e FROM unnest(u.tags) AS u(e)) x WHERE u.id = 5", "5 \"x\"", false),

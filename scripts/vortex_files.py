@@ -243,10 +243,14 @@ def many_rows(pa, count):
 
 
 def many_texts(pa, count):
-    """So many different ones that it's worth it to decode only some of them."""
+    """So many different ones that it's worth it to decode only some of them. And keys that can be null, because these get dictionaries: one with runs, and one without."""
     r = Random(10)
     pages = [f"https://{WORDS[r.below(18)]}.example.com/{WORDS[r.below(18)]}/{WORDS[r.below(18)]}?page={r.below(1000)}" for _ in range(count // 5)]
-    return {"page": pa.array(with_nulls([pages[r.below(len(pages))] for _ in range(count)], r, 30))}
+    page = with_nulls([pages[r.below(len(pages))] for _ in range(count)], r, 30)
+    store = runs(count, r, 12, lambda: None if r.below(20) == 0 else 1 + 3 * r.below(40))
+    numbers = [r.below(2**50) for _ in range(200)]
+    account = with_nulls([numbers[r.below(len(numbers))] for _ in range(count)], r, 25)
+    return {"page": pa.array(page), "store": pa.array(store, pa.int64()), "account": pa.array(account, pa.int64())}
 
 
 # Which files there are: for each version, the name, the number of rows, and the columns. Files with the same name before the dot have the same values.

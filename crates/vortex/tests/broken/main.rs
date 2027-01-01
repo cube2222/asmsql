@@ -233,6 +233,17 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
                 let count = batch.rows().len();
                 look_at(common::in_rows(batch.read(0, None)?.unwrap(), count).batch, count, ty, &mut hash);
                 let some: Vec<u32> = (0..count as u32).step_by(3).collect();
+                if let Some(dictionary) = batch.dictionary(0)? {
+                    // Nobody reads anything after the last one.
+                    let size = if ty.stored() == ColumnType::Int32 { 4 } else { 8 };
+                    let mut entries = unsafe { std::slice::from_raw_parts(dictionary.entries, dictionary.count * size) }.to_vec();
+                    entries.resize(entries.len() + extension::ROWS_PER_STEP * size, 0);
+                    look_at(ColumnBatch { values: entries.as_ptr(), valid: std::ptr::null() }, dictionary.count, ty, &mut hash);
+                    let numbers: Vec<u32> = (0..dictionary.codes as u32).collect();
+                    for (rows, numbers) in [(None, None), (None, Some(&numbers[..])), (Some(&some[..]), None), (Some(&some[..]), Some(&numbers[..]))] {
+                        look_at(batch.read_as(0, rows, numbers)?, rows.map_or(count, |rows| rows.len()), Type::Int32, &mut hash);
+                    }
+                }
                 for (pattern, rows) in (0..4).flat_map(|pattern| [(pattern, None), (pattern, Some(&some[..]))]).filter(|_| ty == Type::Text) {
                     if let Some(matches) = batch.matching(0, pattern, rows)? {
                         look_at(matches, rows.map_or(count, |rows| rows.len()), Type::Int32, &mut hash);

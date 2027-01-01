@@ -14,13 +14,15 @@ mod model;
 
 use common::{InMemory, Limited, block_on, file, in_rows, printed};
 use extension::{
-    BufferPool, Comparison, Condition, Error, FileFormat, Helping, Hints, NeededFiles, Needs, NewTable, Own, Part, PassOn, Progress, ReadBatch, ReadMemory, ReadWith, Reading, Result, Start, Table, TextCondition, TextRange, Thread,
+    BufferPool, ColumnBatch, Comparison, Condition, Error, FileFormat, Helping, Hints, NeededFiles, Needs, NewTable, NumberDictionary, Own, Part, PassOn, Progress, ReadBatch, ReadMemory, ReadWith, Reading, Result, Start, Table, TextCondition, TextRange, Thread,
     Type, Values, Wanted, WantedColumn, Zone,
 };
 use futures_util::StreamExt;
 use std::{
+    collections::BTreeSet,
     future::ready,
     ops::Range,
+    ptr::null,
     sync::{Arc, atomic::Ordering::Relaxed},
 };
 use vortex::VortexFormat;
@@ -67,8 +69,8 @@ impl Helping for Nobody {
 }
 
 /// Remembers which rows came, by the numbers of their morsels, and their values.
-struct Remembers<'t> {
-    types: &'t [Type],
+struct Remembers {
+    types: Vec<Type>,
     morsel: usize,
     rows: Vec<(usize, Range<usize>)>,
     values: Vec<Vec<String>>,
@@ -76,9 +78,19 @@ struct Remembers<'t> {
     every: usize,
     /// How many batches had codes.
     with_codes: usize,
+    /// Whether numbers are read by code, if they have a dictionary. Then their codes wait for the end of the part, with `None` for nulls, because their entries have to stay until then.
+    by_code: bool,
+    waiting: Vec<(usize, NumberDictionary, Vec<Option<usize>>)>,
+    dictionaries: BTreeSet<u64>,
 }
 
-impl PassOn for Remembers<'_> {
+impl Default for Remembers {
+    fn default() -> Self {
+        Remembers { types: vec![], morsel: 0, rows: vec![], values: vec![], every: 1, with_codes: 0, by_code: false, waiting: vec![], dictionaries: BTreeSet::new() }
+    }
+}
+
+impl PassOn for Remembers {
     fn start_file(&mut self, _: usize) {}
 
     fn start_morsel(&mut self, number: usize) {
@@ -88,12 +100,30 @@ impl PassOn for Remembers<'_> {
     fn end_morsel(&mut self) {}
 
     fn end_dictionaries(&mut self) -> Result<()> {
+        for (number, dictionary, codes) in self.waiting.drain(..) {
+            let entries = ColumnBatch { values: dictionary.entries, valid: null() };
+            self.values[number].extend(codes.iter().map(|code| code.map_or("NULL".into(), |code| printed(entries, code, self.types[number]))));
+        }
         Ok(())
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn ReadBatch, rows: Range<usize>) -> Result<()> {
         let some: Vec<u32> = (0..rows.len() as u32).step_by(self.every).collect();
-        for (number, ty) in self.types.iter().enumerate() {
+        for (number, ty) in self.types.clone().iter().enumerate() {
+            if self.by_code
+                && let Some(dictionary) = columns.dictionary(number)?
+            {
+                let only = (self.every > 1).then_some(&some[..]);
+                let codes = columns.read_as(number, only, None)?;
+                let codes: Vec<String> = (0..some.len()).map(|i| printed(codes, i, Type::Int32)).collect();
+                let codes: Vec<Option<usize>> = codes.iter().map(|code| (code != "NULL").then(|| code.parse().unwrap())).collect();
+                let numbers: Vec<u32> = (0..dictionary.codes as u32).map(|code| 3 * code + 1).collect();
+                let others = ColumnBatch { valid: null(), ..columns.read_as(number, only, Some(&numbers))? };
+                codes.iter().enumerate().for_each(|(i, code)| assert_eq!(printed(others, i, Type::Int32), code.map_or(0, |code| 3 * code + 1).to_string()));
+                self.dictionaries.insert(dictionary.number);
+                self.waiting.push((number, dictionary, codes));
+                continue;
+            }
             let few = if self.every > 1 { columns.read(number, Some(&some))? } else { None };
             let are_all = few.is_none();
             let values = if let Some(values) = few { values } else { columns.read(number, None)?.unwrap() };
@@ -130,12 +160,12 @@ fn open_bytes(bytes: Vec<u8>, rows_of_piece: usize) -> Arc<dyn Table> {
 
 /// Reads some pieces of a table, and returns which rows came, and their values.
 fn read(table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usize>, memory: &Limited) -> (Vec<(usize, Range<usize>)>, Vec<Vec<String>>) {
-    let (rows, values, _) = read_every(1, table, columns, hints, pieces, memory);
+    let Remembers { rows, values, .. } = read_as(Remembers::default(), table, columns, hints, pieces, memory);
     (rows, values)
 }
 
-/// The same with only one value in so many. Also returns how many batches had codes.
-fn read_every(every: usize, table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usize>, memory: &Limited) -> (Vec<(usize, Range<usize>)>, Vec<Vec<String>>, usize) {
+/// The same with other settings.
+fn read_as(settings: Remembers, table: &Arc<dyn Table>, columns: &[usize], hints: Hints, pieces: Vec<usize>, memory: &Limited) -> Remembers {
     let types: Vec<Type> = columns.iter().map(|column| table.schema().facts.columns[*column].ty).collect();
     let wanted = Wanted { columns: columns.iter().zip(&types).map(|(number, ty)| WantedColumn { number: *number, ty: *ty, needs: Needs::ALL }).collect(), hints };
     let progress: Arc<dyn Progress> = Arc::new(All);
@@ -143,7 +173,7 @@ fn read_every(every: usize, table: &Arc<dyn Table>, columns: &[usize], hints: Hi
     let needed = NeededFiles { files: vec![true], pieces, best: None, is_remote: false };
     let Reading { parts, reader, .. } = table.clone().read(needed, with);
     let pool = Arc::new(BufferPool::default());
-    let mut to = Remembers { types: &types, morsel: 0, rows: vec![], values: vec![vec![]; columns.len()], every, with_codes: 0 };
+    let mut to = Remembers { types, values: vec![vec![]; columns.len()], ..settings };
     let (mut own, of_thread, mut used) = (Own::default(), ReadMemory::new(memory), vec![]);
     block_on(parts.for_each(|part| {
         let (mut part, fetch) = part.unwrap();
@@ -161,7 +191,7 @@ fn read_every(every: usize, table: &Arc<dyn Table>, columns: &[usize], hints: Hi
         }
         ready(())
     }));
-    (to.rows, to.values, to.with_codes)
+    to
 }
 
 #[test]
@@ -224,11 +254,26 @@ fn few_rows_of_a_shared_dictionary() {
     let memory = Limited::new(1 << 20);
     let (_, all) = read(&open("many_texts", 65_536), &[0], Hints::default(), vec![0], &memory);
     for (every, are_single) in [(200, true), (20, false)] {
-        let (_, few, with_codes) = read_every(every, &open("many_texts", 500), &[0], Hints::default(), (0..8).collect(), &memory);
+        let Remembers { values: few, with_codes, .. } = read_as(Remembers { every, ..Remembers::default() }, &open("many_texts", 500), &[0], Hints::default(), (0..8).collect(), &memory);
         // 8 pieces have 500 rows each.
         let expected: Vec<String> = all[0].chunks(500).flat_map(|piece| piece.iter().step_by(every).cloned()).collect();
         assert_eq!(few[0], expected);
         assert_eq!((with_codes == 0, with_codes < 8), (are_single, true), "{with_codes} batches with codes");
+        assert_eq!(memory.used.load(Relaxed), 0);
+    }
+}
+
+/// The engine can get the entries of a dictionary once, and then a number of its own for each row. They stay there until the end of a part, and the next part has the same ones.
+#[test]
+fn numbers_in_place_of_entries() {
+    let memory = Limited::new(1 << 20);
+    for every in [1, 7] {
+        let table = open("many_texts", 500);
+        let read = |by_code: bool| read_as(Remembers { every, by_code, ..Remembers::default() }, &table, &[1, 2], Hints::default(), (0..8).collect(), &memory);
+        let (by_value, by_code) = (read(false), read(true));
+        assert_eq!((by_code.dictionaries.len(), by_value.dictionaries.len()), (2, 0), "all parts share the dictionary of each column");
+        assert_eq!(by_code.values, by_value.values, "one of {every} rows");
+        assert!(by_value.values.iter().all(|values| values.iter().any(|value| value == "NULL") && values.len() > 500));
         assert_eq!(memory.used.load(Relaxed), 0);
     }
 }

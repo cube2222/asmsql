@@ -29,9 +29,12 @@ pub const TABLES: [(&str, &str, &str); 3] = [
         "SELECT i AS id, (i * 7919 % 2003)::INTEGER AS customer, CASE i % 5 WHEN 0 THEN 'open' WHEN 1 THEN 'paid' WHEN 2 THEN 'sent' WHEN 3 THEN '' END AS status, (i * 31 % 100000)::DECIMAL(10, 2) / 100 AS price_as_float,
             ((i * 31 % 100000) / 100.0)::DECIMAL(10, 2) AS price, TIMESTAMP '2024-01-01' + i * INTERVAL '97 seconds' AS placed, DATE '2024-01-01' + (i // 900)::INTEGER AS day, (i % 1000) / 8 AS ratio,
             'order ' || i || repeat(' x', (i % 40)::INTEGER) AS note, (i * 12345678901)::DECIMAL(30, 3) AS large, i % 3 = 0 AS urgent, (i % 200)::SMALLINT AS small, CASE WHEN i % 10 > 0 THEN i * 1000000007 % 9000001 END AS number,
-            CASE WHEN i % 5000 = 0 THEN TIMESTAMPTZ 'infinity' WHEN i % 1000 = 1 THEN TIMESTAMPTZ '1890-01-01 00:00:07+00' + i * INTERVAL '31 minutes' WHEN i % 1000 > 2 THEN TIMESTAMPTZ '2024-01-01 00:00:00+00' + i * INTERVAL '97 seconds' END AS moment
+            CASE WHEN i % 5000 = 0 THEN TIMESTAMPTZ 'infinity' WHEN i % 1000 = 1 THEN TIMESTAMPTZ '1890-01-01 00:00:07+00' + i * INTERVAL '31 minutes' WHEN i % 1000 > 2 THEN TIMESTAMPTZ '2024-01-01 00:00:00+00' + i * INTERVAL '97 seconds' END AS moment,
+            CASE i % 8 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -(0.0::DOUBLE) WHEN 2 THEN 0.0 WHEN 3 THEN 'infinity'::DOUBLE WHEN 4 THEN '-infinity'::DOUBLE WHEN 6 THEN i % 5 WHEN 7 THEN -(i % 3) END AS odd,
+            CASE i % 6 WHEN 0 THEN DATE 'infinity' WHEN 1 THEN DATE '-infinity' WHEN 2 THEN NULL ELSE DATE '2024-01-01' + (i % 400)::INTEGER END AS due,
+            CASE i % 5 WHEN 0 THEN INTERVAL '24 hours' WHEN 1 THEN INTERVAL '1 day' WHEN 2 THEN INTERVAL '1 month' WHEN 3 THEN INTERVAL '30 days' END AS lasts
             FROM generate_series(1, 300000) AS s(i)",
-        "id bigint PRIMARY KEY, customer integer NOT NULL, status text, price_as_float float8, price numeric(10, 2), placed timestamp, day date, ratio float8, note text, large numeric(30, 3), urgent boolean, small smallint, number bigint, moment timestamptz",
+        "id bigint PRIMARY KEY, customer integer NOT NULL, status text, price_as_float float8, price numeric(10, 2), placed timestamp, day date, ratio float8, note text, large numeric(30, 3), urgent boolean, small smallint, number bigint, moment timestamptz, odd float8, due date, lasts interval",
     ),
     (
         "customers",

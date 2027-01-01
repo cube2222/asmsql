@@ -196,10 +196,11 @@ fn random_joins_with_groups() {
 /// The first rows in some order. Either the last key is different for all rows, or nothing else than the keys is in the result, because the same ones can come in any order.
 fn query_with_first_rows(random: &mut Random) -> String {
     let orders = random.one_of(&["{orders}", "{orders}", "{orders}", "{by_day}", "{recent}"]);
-    let columns = ["o.placed", "o.placed", "o.customer", "o.status", "o.moment", "o.number", "o.price", "o.large", "o.small", "o.urgent", "o.day", "o.ratio", "o.note"];
+    let columns = ["o.placed", "o.placed", "o.customer", "o.status", "o.moment", "o.number", "o.price", "o.large", "o.small", "o.urgent", "o.day", "o.ratio", "o.note", "o.odd", "o.odd", "o.due", "o.lasts"];
     let mut keys: Vec<&str> = (0..1 + random.below(2)).map(|_| random.one_of(&columns)).collect();
     keys.dedup();
-    let is_unique = random.below(3) > 0;
+    // Equal ones of these can look different, such as `1 month` and `30 days`, or 0 and -0.
+    let is_unique = random.below(3) > 0 || keys.contains(&"o.odd") || keys.contains(&"o.lasts");
     keys.extend(is_unique.then_some("o.id"));
     let order: Vec<String> = keys.iter().map(|key| format!("{key}{}{}", random.one_of(&["", " DESC", " DESC"]), random.one_of(&["", "", " NULLS FIRST", " NULLS LAST"]))).collect();
     let filter = match random.below(5) {
@@ -252,6 +253,11 @@ fn asks_for_first_rows() {
         assert_eq!(rows.len(), 5);
         assert!(sql.len() > 3 && sql.iter().all(|sql| sql.contains("WHERE ctid = ANY (ARRAY(SELECT ctid FROM") && sql.contains("ctid >=") && sql.contains(" ORDER BY ") && sql.ends_with("LIMIT 5))")), "{order}: {sql:?}");
     }
+    // A `NaN` is the largest number there. We can't show it, so it's only an error if it's among the first rows.
+    data.ask("CREATE TABLE odd (n numeric(10, 2)); INSERT INTO odd VALUES (2.5), ('NaN'), (NULL), (1.5)");
+    assert_eq!(asked("SELECT n FROM pg.odd ORDER BY n LIMIT 2").0, [[Some("1.50".to_string())], [Some("2.50".to_string())]]);
+    let largest = crate::rows(&engine, &format!("ATTACH '{}' AS pg; SELECT n FROM pg.odd ORDER BY n DESC LIMIT 1", data.server.url("trusted")));
+    assert!(largest.is_err_and(|error| error.contains("NaN")));
     // Conditions have to be the same there, or some of the first rows could be missing.
     let (rows, sql) = asked("SELECT id FROM pg.t WHERE b = 3 ORDER BY id DESC LIMIT 2");
     assert_eq!((first(&rows), sql.len()), ("399997".into(), 1));

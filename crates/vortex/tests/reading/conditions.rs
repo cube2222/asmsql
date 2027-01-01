@@ -1,9 +1,6 @@
 //! Conditions of a query only leave out rows that can't match. For each column of all files, random ones are compared with looking at every row.
 
-#[allow(dead_code)]
-mod common;
-
-use common::{InMemory, Limited, block_on, file, files, in_rows};
+use crate::common::{InMemory, Limited, block_on, file, files, in_rows};
 use extension::{Bytes, Column, ColumnType, Comparison, Condition, KeyCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, float_order};
 use std::{ops::Range, sync::Arc};
 use vortex::{Conditions, VortexFile};

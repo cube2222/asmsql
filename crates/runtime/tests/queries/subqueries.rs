@@ -619,10 +619,23 @@ impl Generator<'_> {
         if self.below(5) > 0 {
             return self.rows(&[], depth).0;
         }
-        let (named, kinds) = self.rows(&[], depth);
-        let list = (0..kinds.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
-        let around = match self.below(4) {
+        // Often with a text, which can have its bytes somewhere else. Somebody has to read these as well, and not only count rows.
+        let mut kinds = vec![Kind::Number];
+        kinds.extend((0..self.below(3)).map(|_| self.kind()));
+        kinds.extend((self.below(3) > 0).then_some(Kind::Text));
+        let mut named = self.rows_of(&kinds, &[], depth);
+        let mut list = (0..kinds.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+        if self.below(4) == 0 {
+            // Values of other types, which are only calculated at the end.
+            let value = self.pick(&["[c0, NULL, c0 + 1]", "['some text of a list', c0::VARCHAR]", "(c0 % 1000)::DECIMAL(38, 4) * 1234567890123456789", "INTERVAL 1 DAY * (c0 % 1000)::INTEGER", "{'a': c0, 'b': 'some text of a struct'}"]);
+            named = format!("SELECT *, {value} FROM ({named}) AS n ({list})");
+            list += ", more";
+        }
+        let around = match self.below(7) {
             0 => format!("SELECT * FROM q WHERE c0 >= (SELECT {}(c0) FROM q)", self.pick(&["min", "avg", "max"])),
+            4 => "SELECT * FROM q WHERE (SELECT count(*) FROM q) > 1".into(),
+            5 => "SELECT r.* FROM q JOIN q AS r ON q.c0 = r.c0 WHERE q.c0 > (SELECT min(c0) FROM q)".into(),
+            6 => format!("SELECT c0, count(*), max(c{}) FROM q WHERE c0 IN (SELECT max(c0) FROM q UNION ALL SELECT c0 FROM q) GROUP BY c0", kinds.len() - 1),
             1 => "SELECT q.c0, count(*) FROM q JOIN q AS r ON q.c0 = r.c0 GROUP BY q.c0".into(),
             2 => "WITH r AS (SELECT c0, count(*) AS n FROM q GROUP BY c0) SELECT * FROM r WHERE n = (SELECT max(n) FROM r)".into(),
             _ => "SELECT count(*), sum(c0) FROM q WHERE EXISTS (SELECT * FROM q WHERE c0 > 3)".into(),

@@ -23,12 +23,15 @@ mod flat;
 mod format;
 mod kernels;
 mod layout;
+mod list_columns;
 mod numbers;
 mod packed;
 mod patterns;
 mod proto;
 #[cfg(test)]
 mod random_chains;
+#[cfg(test)]
+mod random_lists;
 #[cfg(test)]
 mod random_texts;
 mod scan;

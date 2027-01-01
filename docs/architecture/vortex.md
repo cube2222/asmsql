@@ -4,7 +4,7 @@ How `FROM 'orders.vortex'` is read. What's in these files, and all measurements,
 
 **It's a reader of our own,** because our kernels need the encoded values. And the official library would bring 221 more crates, which nobody can check for broken files. When new encodings are frozen, somebody has to add them.
 
-**It's an extension:** `crates/vortex` only uses the crate `extension`, and `crates/cli/src/main.rs` is the only place that names it. Finding files, skipping pieces, fetching bytes, casts and `filename` come from the [engine](reading-files.md#what-formats-do-and-what-the-engine-does).
+**It's an extension:** `crates/vortex` only uses the crates `extension` and `kernels`, and `crates/cli/src/main.rs` is the only place that names it. Finding files, skipping pieces, fetching bytes, casts and `filename` come from the [engine](reading-files.md#what-formats-do-and-what-the-engine-does).
 
 ## The main idea
 
@@ -24,7 +24,7 @@ batch    2,048 rows. A column is only read once something asks for it
 1. **Opening** (`file.rs`, `layout.rs`, `statistics.rs`). The facts of the footer can answer `min`, `max` and `count(*)`.
 2. **Zones** are only read for columns with a condition, and for those that decide which rows are the best ones, in `prepare`. Then the engine leaves out pieces, and the format zones within them (`conditions.rs`). If they can't be read, or if there's no memory, all rows come.
 3. **Parts** (`format.rs`) are made one after the other, because a small file can say that it has billions of rows. All columns have segments of other sizes, so several parts can need the same one.
-4. **Opening a piece of a column** (`layout.rs`): the tree of a segment (`array.rs`) becomes a `Column` of numbers (`numbers.rs`) or a `TextColumn` (`text_columns.rs`). That's where dictionaries, ends of runs and tokens are decoded, once. Lengths, starts and codes of texts are `Column`s again.
+4. **Opening a piece of a column** (`layout.rs`): the tree of a segment (`array.rs`) becomes a `Column` of numbers (`numbers.rs`), a `TextColumn` (`text_columns.rs`), or a `ListColumn` with one of these for its values (`list_columns.rs`). That's where dictionaries, ends of runs and tokens are decoded, once. Lengths, starts and codes of texts are `Column`s again.
 5. **Leaving out batches** (`scan.rs`): none of the entries of a dictionary can match, or no text has the right length. A batch can have rows of several pieces, and then that has to be true for all of them.
 6. **Reading** (`batch.rs`): a kernel writes the values of a batch. Then come the few that are stored apart, the patches, and a bit for each row that isn't null.
 
@@ -35,6 +35,7 @@ batch    2,048 rows. A column is only read once something asks for it
 | Only some rows | Up to a 20th of them are unpacked one by one. For more, reading all is as fast |
 | Texts with a dictionary, runs, or few different values | Codes with entries, so a function only runs once for each entry. For a few rows, only their entries are decoded |
 | Which texts match `LIKE '%x%'` | A search in the codes, see [the notes](../research/20261230-vortex.md#patterns) (`patterns.rs`) |
+| Only how many values each list has, or the first or last ones | For the count, no value is read at all |
 | A number for each entry, in joins and groups by code | The number takes the place of the value, once for each run |
 
 ## What threads share
@@ -56,6 +57,7 @@ All kernels are in `src/kernels/`. They don't depend on the values of a file, so
 | Runs, and moments in three parts | Size of the result |
 | OnPair: decoding, and searching | Number of bits of a code |
 | FSST, and finding each text after decoding | One for all |
+| Lists of numbers, the same kernel as for Parquet | Type of the values, and whether they can be null |
 
 **Everything else goes through a simple decoder** in plain Rust (`array.rs`). Tests compare all kernels with it.
 
@@ -77,4 +79,4 @@ Only a query that needs such a column fails, with an error that says what's in i
 
 - **Encodings that aren't frozen,** because they could still change under the same name.
 - **`pco` and `zstd`,** which only files have that are made to be compact, `variant`, tensors, geographic types and unions.
-- **Without a fast way,** so through the simple decoder: lists, structs with nulls, `f16`, and decimals that are stored with 128 bits.
+- **Without a fast way,** so through the simple decoder: structs with nulls, `f16`, UUIDs, decimals that are stored with 128 bits, and lists of any of these. That's far slower: before lists had a fast way, a query over them took about 75 times as long as over Parquet.

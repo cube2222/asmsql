@@ -154,6 +154,19 @@ impl<T: Stored> Space<T> {
         parts
     }
 
+    /// For more numbers than a batch has.
+    pub fn make_room(&mut self, count: usize) {
+        let len = BEFORE + count.next_multiple_of(BLOCK) + BLOCK + MORE;
+        if self.numbers.len() < len {
+            self.numbers.resize(len, T::default());
+        }
+    }
+
+    /// How many numbers can be written.
+    fn room(&self) -> usize {
+        self.numbers.len() - BEFORE - BLOCK - MORE
+    }
+
     /// From the first number on.
     pub fn numbers(&self) -> &[T] {
         &self.numbers[BEFORE..]
@@ -268,6 +281,13 @@ impl Target<'_> {
 // ---- From arrays ----
 
 impl Column {
+    /// 1 for each struct that's there, and null for the others.
+    pub fn of_structs(array: &Array, segment: &[u8], room: &Room) -> Option<Self> {
+        let Encoding::Struct { field: None, valid } = &array.encoding else { return None };
+        let valid = Bits::of_valid(valid, segment, room)?;
+        Some(Column { len: array.len, bits: 32, numbers: Numbers::Same(1), others: vec![], times: 1, limits: None, valid, known: Known::Nothing, dictionary: None })
+    }
+
     /// `None` if there's no fast way.
     pub fn of(array: &Array, target: Target, segment: &[u8], room: &Room) -> Option<Self> {
         let simple = |numbers: Numbers, valid: Bits| Column { len: array.len, bits: target.bits(), numbers, others: vec![], times: 1, limits: None, valid, known: Known::Nothing, dictionary: None };
@@ -769,10 +789,10 @@ impl Column {
         can_match_mostly || self.others.iter().any(|others| any(&others.values))
     }
 
-    /// Writes the numbers of some rows from this place on. Those before it stay as they are, and there can be anything after them. At most [`BATCH`] can be there after that, and one more, for where
-    /// the last text ends.
+    /// Writes the numbers of some rows from this place on. Those before it stay as they are, and there can be anything after them. At most [`BATCH`] can be there after that, unless somebody has
+    /// [made more room](Space::make_room), and one more, for where the last text ends.
     pub fn write<T: Stored>(&self, segment: &[u8], rows: Range<usize>, space: &mut Space<T>, at: usize) {
-        assert!(rows.end <= self.len && at + rows.len() <= BATCH + 1 && 8 * size_of::<T>() == self.bits, "a piece only has its own rows");
+        assert!(rows.end <= self.len && rows.len() <= BATCH + 1 && at + rows.len() <= space.room() + 1 && 8 * size_of::<T>() == self.bits, "a piece only has its own rows");
         if rows.is_empty() {
             return;
         }

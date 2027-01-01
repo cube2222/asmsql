@@ -157,7 +157,7 @@ pub struct TextSpace {
 
 /// What texts refer to, for each piece that they come from.
 #[derive(Default)]
-struct Buffers {
+pub struct Buffers {
     all: Vec<Vec<u8>>,
     /// Only the first ones are in use.
     used: usize,
@@ -166,7 +166,7 @@ struct Buffers {
 }
 
 /// Larger buffers aren't kept for the next query.
-const MOST_KEPT: usize = 4 << 20;
+pub const MOST_KEPT: usize = 4 << 20;
 
 /// Looking at texts of the right length first is worth it if there's at most one in so many. If one of them matches, they are decoded a second time.
 pub const WORTH_IT: usize = 4;
@@ -197,7 +197,7 @@ impl Rows<'_> {
     }
 
     /// Writes the numbers of these rows. If there are only few, the others aren't unpacked.
-    fn write<T: Stored>(&self, column: &Column, segment: &[u8], out: &mut Space<T>) {
+    pub fn write<T: Stored>(&self, column: &Column, segment: &[u8], out: &mut Space<T>) {
         let is_done = self.some.is_some_and(|some| are_few(some.len(), self.all.len()) && column.write_some(segment, self.all.start, some, out));
         if !is_done {
             column.write(segment, self.all.clone(), out, 0);
@@ -206,7 +206,7 @@ impl Rows<'_> {
     }
 
     /// Calls this with each of them, counted from the first one.
-    fn each(&self, mut then: impl FnMut(usize)) {
+    pub fn each(&self, mut then: impl FnMut(usize)) {
         match self.some {
             Some(some) => some.iter().for_each(|row| then(*row as usize)),
             None => (0..self.all.len()).for_each(then),
@@ -433,7 +433,7 @@ impl TextEntries {
 }
 
 /// Calls this with the bytes of a text, which are in one of these buffers if it isn't a short one.
-fn with_bytes<R>(text: &Bytes, buffers: &[&[u8]], then: impl FnOnce(&[u8]) -> R) -> R {
+pub fn with_bytes<R>(text: &Bytes, buffers: &[&[u8]], then: impl FnOnce(&[u8]) -> R) -> R {
     if !text.has_address() {
         let bytes = [text.first.to_le_bytes(), text.rest.to_le_bytes()].concat();
         return then(&bytes[4..4 + text.len()]);
@@ -451,15 +451,23 @@ impl TextSpace {
     /// For other rows. What was written before can't be used anymore.
     pub fn clear(&mut self) {
         self.texts.clear();
-        self.buffers.used = 0;
+        self.buffers.clear();
         self.loaded = 0..0;
+    }
+
+    /// From now on, all texts refer to [these buffers](Self::buffers), also those that could stay in the file.
+    pub fn keep_copies(&mut self) {
+        self.copies = true;
+    }
+
+    pub fn buffers(&self) -> &[Vec<u8>] {
+        self.buffers.used()
     }
 
     /// For whoever needs it next, who has to count the memory again.
     pub fn pass_on(&mut self) {
         self.clear();
-        self.buffers.all.retain(|buffer| buffer.len() <= MOST_KEPT);
-        self.buffers.counted = vec![0; self.buffers.all.len()];
+        self.buffers.pass_on();
         self.counted = 0;
         if self.searched.capacity() * size_of::<u16>() > MOST_KEPT {
             (self.searched, self.found) = Default::default();
@@ -474,7 +482,7 @@ impl Buffers {
     }
 
     /// The number of another one, with anything in it.
-    fn next(&mut self, len: usize, room: &Room) -> usize {
+    pub fn next(&mut self, len: usize, room: &Room) -> usize {
         if self.used == self.all.len() {
             self.all.push(vec![]);
             self.counted.push(0);
@@ -490,6 +498,23 @@ impl Buffers {
             *buffer = vec![0; more];
         }
         self.used - 1
+    }
+
+    pub fn all_mut(&mut self, number: usize) -> &mut [u8] {
+        &mut self.all[number]
+    }
+
+    pub fn used(&self) -> &[Vec<u8>] {
+        &self.all[..self.used]
+    }
+
+    pub fn clear(&mut self) {
+        self.used = 0;
+    }
+
+    pub fn pass_on(&mut self) {
+        self.all.retain(|buffer| buffer.len() <= MOST_KEPT);
+        self.counted = vec![0; self.all.len()];
     }
 }
 

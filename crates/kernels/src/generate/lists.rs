@@ -16,6 +16,9 @@ use std::{array::from_fn, mem::offset_of};
 /// If it's set, there are nulls.
 pub const HAS_NULLS: u32 = 1 << 31;
 
+/// What kernels can write after the last list.
+pub const NEW_LIST_SLACK: usize = NEW_TEXT_SLACK;
+
 /// Before the entries.
 pub const START: usize = 4;
 

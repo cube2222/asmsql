@@ -6,8 +6,9 @@
 
 use super::{Chain, Source, Step, generate::generate, moments, runs, texts};
 use crate::packed::BLOCK;
-use extension::{Bytes, SharedKernels, require};
-use std::{ops::Range, sync::Arc};
+use extension::{Bytes, SharedKernels, Type, require};
+use ::kernels::{cached::{make_lists, number_like}, generate::lists::{RANGES_SLACK, RangesKind, RangesState, ranges_size}};
+use std::{ops::Range, ptr::null, sync::Arc};
 
 type Function = unsafe extern "C" fn(input: *const u8, times: usize, arguments: *const u64, out: *mut u8) -> u64;
 
@@ -455,6 +456,65 @@ pub fn find_texts(lengths: &[i32], bytes: &[u8], out: &mut [Bytes]) {
 
 /// How many numbers can come after the last one of [`Kernel::convert`].
 pub const MORE: usize = 128;
+
+/// Up to which number lists start that are made together, apart from the first one.
+pub const TOGETHER: usize = 4096;
+
+/// Where some lists are among numbers that are next to each other.
+#[derive(Default)]
+pub struct Ranges {
+    from: Vec<u32>,
+    to: Vec<u32>,
+    levels: Vec<u8>,
+}
+
+impl Ranges {
+    pub fn clear(&mut self) {
+        self.from.clear();
+        self.to.clear();
+    }
+
+    pub fn push(&mut self, place: Range<usize>) {
+        self.from.push(place.start.try_into().expect("a list has fewer values"));
+        self.to.push(place.end.try_into().expect("a list has fewer values"));
+    }
+
+    /// Makes them, and adds them to others. They refer to `strings`, unless they're very short. `valid` is only there if any number is null, with a bit for each one that isn't. Nulls are 0.
+    pub fn make_lists<T: Stored>(&mut self, of: Type, numbers: &[T], valid: Option<&[u64]>, strings: &mut [u8], lists: &mut Vec<Bytes>) {
+        /// In Parquet files, these say which lists are null. Here, all of them are there.
+        static LEVELS: [u8; TOGETHER + 1] = [1; TOGETHER + 1];
+        let Ranges { from, to, levels } = self;
+        let count = from.len();
+        let (mut values, mut end) = (0, 0);
+        for (from, to) in from.iter().zip(&*to) {
+            assert!(from <= to && *from as usize <= TOGETHER, "a list ends before it starts, or comes too late");
+            (values, end) = (values + (to - from) as usize, end.max(*to as usize));
+        }
+        assert!(!of.is_text() && of.stored().width() == size_of::<T>() && end * size_of::<T>() + RANGES_SLACK <= size_of_val(numbers), "all of them have to be there");
+        assert!(valid.is_none_or(|valid| valid.len() >= end / 64 + 2) && strings.len() >= ranges_size(of, count, values, 0), "there's too little room");
+        levels.resize(count, 0);
+        // One more is written after the last one.
+        lists.reserve(count + 1);
+        let kind = RangesKind::Lists { of: number_like(of), can_have_nulls: valid.is_some() };
+        let mut state = RangesState {
+            values: numbers.as_ptr().cast(),
+            valid: valid.map_or(null(), |valid| valid.as_ptr().cast()),
+            levels: LEVELS.as_ptr(),
+            from: from.as_ptr(),
+            to: to.as_ptr(),
+            count,
+            present: 1,
+            filled: 1,
+            lists: lists.spare_capacity_mut().as_mut_ptr().cast(),
+            list_levels: levels.as_mut_ptr(),
+            strings: strings.as_mut_ptr(),
+        };
+        unsafe {
+            let written = make_lists(kind)(&mut state);
+            lists.set_len(lists.len() + written);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

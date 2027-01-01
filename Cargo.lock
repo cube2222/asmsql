@@ -1129,6 +1129,7 @@ dependencies = [
  "backend",
  "extension",
  "futures-util",
+ "kernels",
  "libc",
  "parquet",
  "random",

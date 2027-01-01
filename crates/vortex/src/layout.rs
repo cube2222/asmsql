@@ -4,6 +4,7 @@ use crate::{
     array::{Array, MOST_NESTED, Node, SMALLEST_TABLE, pieces, some_of},
     file::Fetched,
     flat::Table,
+    list_columns::ListColumn,
     numbers::{Column, Entries, Target},
     text_columns::{Given, TextColumn, TextEntries},
     proto::Message,
@@ -11,7 +12,7 @@ use crate::{
     types::{DType, Kind, Number, Path, Step},
     values::{Room, Values},
 };
-use extension::{Error, MOST_PLACES, Memory, broken, fail, require};
+use extension::{Error, MOST_PLACES, Memory, Type, broken, fail, require};
 use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc, sync::Arc};
 
 pub struct Layout {
@@ -194,6 +195,7 @@ pub struct Piece {
 pub enum PieceValues {
     Numbers(Column),
     Texts(TextColumn),
+    Lists(ListColumn),
 }
 
 /// A dictionary that several pieces share.
@@ -208,6 +210,8 @@ pub enum SharedEntries {
 pub enum For<'t> {
     Numbers(Target<'t>),
     Texts,
+    /// What's in them, the path from there to what's needed of it, and its type.
+    Lists(&'t DType, &'t [Step], Type),
 }
 
 impl SharedEntries {
@@ -226,6 +230,7 @@ impl Piece {
         match &self.values {
             PieceValues::Numbers(column) => column.len,
             PieceValues::Texts(column) => column.len,
+            PieceValues::Lists(column) => column.len,
         }
     }
 
@@ -235,6 +240,10 @@ impl Piece {
 
     pub fn texts(&self) -> &TextColumn {
         if let PieceValues::Texts(column) = &self.values { column } else { unreachable!("nobody asks for texts of a column with numbers") }
+    }
+
+    pub fn lists(&self) -> &ListColumn {
+        if let PieceValues::Lists(column) = &self.values { column } else { unreachable!("nobody asks for lists of a column with something else") }
     }
 }
 
@@ -285,6 +294,10 @@ impl Layout {
                             let can_match = column.can_match();
                             (PieceValues::Texts(column), can_match)
                         }
+                        For::Lists(of, path, ty) => {
+                            let column = scan.with_wanted_texts(wanted.column, |texts| ListColumn::of(&array, (of, path), ty, Given { segment: bytes, room, wanted: texts, lasts: is_shared }))?;
+                            (PieceValues::Lists(column), true)
+                        }
                     };
                     Some(Piece { values, segment: *segment, of_entries, can_match })
                 };
@@ -299,7 +312,8 @@ impl Layout {
                 chunks[number].search(before + starts[number], ty, path, wanted, scan)
             }
             LayoutKind::Dictionary { codes_type, codes, values } => {
-                (wanted.entries.is_none() && Entries::are_worth_it(values.rows, self.rows)).then_some(())?;
+                let has_fast_way = wanted.entries.is_none() && !matches!(wanted.target, For::Lists(..));
+                (has_fast_way && Entries::are_worth_it(values.rows, self.rows)).then_some(())?;
                 let entries = scan.entries(wanted.column, self, |room| {
                     let (_, piece) = values.search(0, ty, path, Search { row: 0, entries: None, for_entries: Some(room), ..wanted }, scan)?;
                     let piece = Arc::into_inner(piece).expect("nobody has kept it");
@@ -313,6 +327,7 @@ impl Layout {
                             let given = Given { segment, room, wanted: texts, lasts: true };
                             SharedEntries::Texts(Arc::new(TextEntries::new(None, column, self.rows, Some(piece.segment), given)))
                         }),
+                        PieceValues::Lists(_) => unreachable!("they have no dictionary"),
                     })
                 });
                 wanted.entries = Some(entries?);

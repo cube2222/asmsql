@@ -120,6 +120,7 @@ The planner can hand out several parts at once, but `run_program` only runs one.
 - **Many queries only have one part,** because joins, filters and one grouping are a single one: all of the Join Order Benchmark, 15 of 22 in TPC-H, and 34 of 99 in TPC-DS. In the other seven of TPC-H, each part needs the one before. In TPC-DS, 33 queries would get at least 5% faster.
 - **It's an estimate.** Parts that share the cache and the memory are slower than on their own, which isn't in there. And parts that run early can't be planned with the exact results of others. That seems to cost little: handing out all of them early, but still running one after the other, took 1% longer in TPC-DS, at both scale factors.
 - **They also need more memory,** because several results exist at once.
+- **Measured again on 2027-01-01,** after several changes that made other things faster: 11.8% in TPC-DS, and 5.4% at scale factor 10. Storing tables of a join at the same time could save 8% in the Join Order Benchmark by now. All of it is in the [design](../workdocs/independent-parts.md).
 
 ### More tables of a join at the same time
 

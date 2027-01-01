@@ -42,7 +42,7 @@ impl Table<'_> {
         let nullable = expr.bounds(&known).nullable;
         let item = self.item(expr, &known);
         let made = Some(Arc::new(Made { expr: expr.clone(), pipeline, how, item }));
-        self.columns.push(PipelineColumn { number, function: None, of: None, comparison: None, made, ty: expr.ty.stored(), nullable });
+        self.columns.push(PipelineColumn { number, function: None, of: None, comparison: None, made, codes_of: None, ty: expr.ty.stored(), nullable });
         self.columns.len() - 1
     }
 

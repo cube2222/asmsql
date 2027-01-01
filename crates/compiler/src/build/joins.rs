@@ -508,6 +508,6 @@ impl Table<'_> {
         let PipelineColumn { number, ref function, of, ty, .. } = columns[position];
         let (number, of) = (number - first, of.map(|of| self.same_column(columns, of, first)));
         let nullable = self.all.of(number).nullable;
-        self.find_or_add(PipelineColumn { number, function: function.clone(), of, comparison: None, made: None, ty, nullable })
+        self.find_or_add(PipelineColumn { number, function: function.clone(), of, comparison: None, made: None, codes_of: None, ty, nullable })
     }
 }

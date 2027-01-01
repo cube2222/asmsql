@@ -76,7 +76,7 @@ mod zstd;
 pub use batch::Filtering;
 pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, Finished, Init, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
 pub use copy::CopyOptions;
-pub use groups::{GroupOptions, MergeEarly, Strategy};
+pub use groups::{GroupOptions, MergeEarly, Strategy, rows_by_code};
 pub use recursion::RoundOptions;
 pub use joins::{ByCode, RangeSearch, GroupsFirst, JoinOptions, JoinedRows, KeyFilters, ManyPairs, Tables};
 pub use kernels::Compiled;
@@ -795,7 +795,7 @@ impl Engine {
                 let of_tables = tables.iter().map(|(Pipelines { scan, kind }, filtering)| {
                     let Kind::Groups(grouped) = kind else { unreachable!("they are all of the same kind") };
                     let groupings = grouped.scan.iter().flat_map(|ways| [&ways.aggregate, &ways.partition_rows]);
-                    OfTable::new(scan, groups::Kernels::new(grouped), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
+                    OfTable::new(scan, groups::Kernels::new(grouped, &self.options, memory), groupings.chain(grouped.sorted.iter().filter_map(SortedGroups::rows_of_table)), *filtering, memory)
                 });
                 let tables: Vec<OfTable<_>> = of_tables.collect();
                 let spill = self.spill(memory, cancel);

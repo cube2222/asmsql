@@ -87,6 +87,10 @@ impl PassOn for Remembers<'_> {
 
     fn end_morsel(&mut self) {}
 
+    fn end_dictionaries(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn ReadBatch, rows: Range<usize>) -> Result<()> {
         let some: Vec<u32> = (0..rows.len() as u32).step_by(self.every).collect();
         for (number, ty) in self.types.iter().enumerate() {

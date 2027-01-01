@@ -3,7 +3,7 @@
 use crate::{Result, batch::Columns, kernels::compile};
 use backend::Kernel;
 pub use extension::BATCH;
-use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, NOT_FULL, OUT_OF_RANGE, PLACES_IN_MORSEL, Pipeline, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, error_at};
+use compiler::{ColumnBatch, DIVISION_BY_ZERO, DONE, Error, GroupState, MOST_CODES, NOT_FULL, OUT_OF_RANGE, PLACES_IN_MORSEL, Pipeline, PipelineFn, ROWS_PER_STEP, SUM_OVERFLOW, error_at};
 use std::{ptr::{null, null_mut}, sync::OnceLock};
 
 /// A thread's end of a scan.
@@ -33,6 +33,11 @@ pub trait Sink {
 
     /// Called after the last batch of a morsel.
     fn end_morsel(&mut self) {}
+
+    /// Called before the entries of all [dictionaries](Columns::dictionary) so far go away. Whoever passes on batches with these also has to pass this on.
+    fn end_dictionaries(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<S: Sink + ?Sized> Sink for &mut S {
@@ -58,6 +63,10 @@ impl<S: Sink + ?Sized> Sink for &mut S {
 
     fn end_morsel(&mut self) {
         (**self).end_morsel();
+    }
+
+    fn end_dictionaries(&mut self) -> Result<()> {
+        (**self).end_dictionaries()
     }
 }
 
@@ -127,6 +136,7 @@ pub const NO_STATE: GroupState = GroupState {
     shift: 0,
     mask: 0,
     used: 0,
+    strides: [0; MOST_CODES - 1],
     partitions: null_mut(),
     partition_shift: 0,
     partition_mask: 0,

@@ -52,6 +52,11 @@ pub trait Columns {
         unreachable!("it has no dictionary")
     }
 
+    /// The same with the codes themselves, in 32 bits.
+    fn codes(&mut self, _column: usize, _rows: Option<&[u32]>) -> Result<ColumnBatch> {
+        unreachable!("it has no dictionary")
+    }
+
     /// Whether all rows can be read. If not, that's only an error if one of those that can't is left after filtering.
     fn can_read_all(&mut self) -> bool {
         true
@@ -411,6 +416,8 @@ pub struct Filters<'a> {
     /// These come after all columns and lookups.
     joined: &'a [Joined],
     filtering: Filtering,
+    /// Whether filters only come first because the scan has texts, which are expensive to read.
+    is_first_for_texts: bool,
     /// How many batches had few rows left so far, on all threads.
     few_left: AtomicUsize,
 }
@@ -516,8 +523,9 @@ impl<'a> Filters<'a> {
         let has_text = scan.columns.iter().any(|column| column.function.is_some() || column.ty == ColumnType::Text);
         // These columns are made before a pipeline runs, so only a filter that has run before can keep them from failing.
         let can_fail = scan.columns.iter().filter_map(|column| column.made.as_ref()).any(|made| made.can_fail());
-        let filtering = if can_fail && filtering == Filtering::Together || has_text && filtering == Filtering::Adaptive { Filtering::First } else { filtering };
-        Filters::with_lookups(scan, vec![], &[], needed, filtering, memory)
+        let is_first_for_texts = has_text && filtering == Filtering::Adaptive;
+        let filtering = if can_fail && filtering == Filtering::Together || is_first_for_texts { Filtering::First } else { filtering };
+        Filters { is_first_for_texts: is_first_for_texts && !can_fail, ..Filters::with_lookups(scan, vec![], &[], needed, filtering, memory) }
     }
 
     /// `needed_after` are the columns that something needs after all filters, and the matches of lookups, which are numbered
@@ -654,6 +662,7 @@ impl<'a> Filters<'a> {
             sources,
             joined,
             filtering,
+            is_first_for_texts: false,
             few_left: Default::default(),
         }
     }
@@ -905,6 +914,8 @@ pub struct Batch<'a> {
     is_new_order: bool,
     /// Whether to filter the next batch first.
     filter_first: bool,
+    /// See [`Self::expect_numbers`].
+    expects_numbers: bool,
     /// Whether any column of this batch was read for only some of the rows, and whether that was so when it was last tried.
     has_read_some: bool,
     can_read_some: bool,
@@ -983,6 +994,7 @@ impl<'a> Batch<'a> {
             bound: BoundFilters::new(),
             is_new_order: false,
             filter_first: false,
+            expects_numbers: false,
             has_read_some: false,
             can_read_some: true,
             few_pass: vec![false; filters.filters.len() + 1],
@@ -1056,6 +1068,7 @@ impl<'a> Batch<'a> {
         self.works = usize::MAX;
         self.is_filtered = match self.filters.filtering {
             Filtering::Adaptive => self.filter_first,
+            Filtering::First if self.filters.is_first_for_texts && self.expects_numbers => self.filter_first,
             Filtering::First | Filtering::AnyOrder => true,
             Filtering::Together => false,
         };
@@ -1091,6 +1104,20 @@ impl<'a> Batch<'a> {
         Ok(self.count())
     }
 
+    /// The dictionary of a column in the rows that are left after all filters, if they have codes for it.
+    pub fn dictionary(&self, source: &mut dyn Columns, column: usize) -> Result<Option<NumberDictionary>> {
+        // Numbers can't be read twice.
+        let is_known = self.types[column] != ColumnType::Text && (self.is_loaded[column] || self.is_partial[column] || self.whole[column].is_some());
+        if is_known { Ok(None) } else { source.dictionary(column, self.left.as_deref()) }
+    }
+
+    /// Loads its codes for the pipeline that runs after that, as another column.
+    pub fn load_codes(&mut self, source: &mut dyn Columns, (column, codes): (usize, usize)) -> Result<()> {
+        self.columns[codes] = source.codes(column, self.left.as_deref())?;
+        self.is_loaded[codes] = true;
+        Ok(())
+    }
+
     /// The rows that are left, by their numbers in the batch. `None` if it's all of them.
     pub fn left_rows(&self) -> Option<&[u32]> {
         self.left.as_deref()
@@ -1098,6 +1125,11 @@ impl<'a> Batch<'a> {
 
     fn count(&self) -> usize {
         self.left.as_ref().map_or(self.rows, |left| left.len())
+    }
+
+    /// Tells whether nothing will need any text of the next batch, although the scan has some. Then it doesn't have to be filtered first because of them.
+    pub fn expect_numbers(&mut self, are_enough: bool) {
+        self.expects_numbers = are_enough;
     }
 
     /// Tells how many rows of the batch were needed in the end.

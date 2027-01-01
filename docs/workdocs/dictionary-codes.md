@@ -5,7 +5,7 @@ Designed on 2026-12-31.
 | Step | State |
 |---|---|
 | 1. [Joins](#joins) | Built. TPC-DS takes 3.5% less CPU time, and 31 of 99 queries at least 5% less |
-| 2. [Groups](#groups) | Not started |
+| 2. [Groups](#groups) | Built. ClickBench Q5, Q16 and Q36 take 32 to 43% less CPU time, and TPC-H Q1 34% |
 | 3. Conditions | Not planned for now |
 
 **Goal:** if a column only has codes for the entries of a dictionary, do expensive things once for each entry, and not for each row. ([Step 13](../current_status.md) of the action plan, which Kuba wants)
@@ -13,7 +13,7 @@ Designed on 2026-12-31.
 **In short:**
 
 - **Joins gain the most:** looking up a key once for each entry could save 4 to 7% of TPC-DS, and up to a quarter in single queries. That wasn't on our list so far, and DuckDB does it already.
-- **Groups come second:** about 1% of ClickBench and TPC-H, and hardly anything elsewhere. But it's 6 to 20% in six of 277 queries, such as `count(DISTINCT SearchPhrase)` and TPC-H Q1.
+- **Groups come second:** they hardly matter for a whole benchmark, but six of 277 queries take 7 to 43% less time, such as `count(DISTINCT UserID)` and TPC-H Q1.
 - **Conditions are third.** They get five times as fast, but hardly any query spends much time there.
 - **Counting codes for a sum isn't faster,** so it's out.
 
@@ -99,7 +99,7 @@ SELECT d_year, sum(ss_net_paid) FROM store_sales JOIN date_dim ON ss_sold_date_s
 
 | | All queries | At least 5% less | Most |
 |---|---|---|---|
-| TPC-DS | **-3.5%** | 31 of 99 | Q96 -17%, Q88, Q70 and Q3 -11% |
+| TPC-DS | **-3.5%**, and -3.0% when it was measured again | 31 of 99 | Q96 -17%, Q88, Q70 and Q3 -11% |
 | Join Order Benchmark | -1.4% | 6 of 113 | 17c -30%, 17d -29%, 17b -14% |
 | TPC-H | -0.6% | 1 of 22 | Q5 -6% |
 | ClickBench | -0.2% | 0 of 43 | It has no joins |
@@ -120,31 +120,50 @@ SELECT l_returnflag, l_linestatus, sum(l_quantity), count(*) FROM lineitem GROUP
 SELECT count(DISTINCT SearchPhrase) FROM hits                                                -- about 11,600 entries
 ```
 
-**The code is the number of a group.** Each thread has an array with a state for each entry, and a row only changes the one at its code. Nothing is hashed or compared. When the dictionary ends, each state becomes a row for the usual groups, with the text and the numbers so far. Two parts of that exist already: groups that go by a number instead of a hash (`Numbered` in `build/states.rs`), and grouping rows before something expensive (`EarlyStage`).
+**The code is the place of a group.** Each thread has an array with what groups keep, such as a count and a sum, and a row only changes the numbers at the place of its code. Nothing is hashed or compared. When the dictionary ends, each place with rows becomes a single row for the usual groups, with the entry as its key.
 
-The cases where that isn't enough:
+**How the places become groups** needed hardly anything new: they're the rows of another table. Its columns are the entries of the dictionaries, and the numbers so far. Rows that were [grouped before a join](../architecture/joins-and-subqueries.md) go to the final groups in the same way. So a key can also be calculated, such as `date_trunc('month', day)`, and that happens once for each place.
 
 | | |
 |---|---|
-| **Several keys** | Codes are put together: `a + b * entries of a`. That works if all of them have codes, and there are at most 65,536 combinations. With `GROUP BY UserID, SearchPhrase`, there are too many, so it stays as it is |
-| **A new dictionary with each row group** | The states move to the usual groups then. That costs as much for each entry as a row does today. So there have to be at least twice as many rows as entries |
-| **More groups than fit into the cache** | The array can take 1 MB, like the tables of threads today. `UserID` in ClickBench has up to 124,000 entries, so a count fits. For wider states, it's the usual way. And today, such rows go to partitions one by one. Then only each entry does, which also makes merging them cheaper |
-| **Entries without any row,** because of a filter, or because the file has them for no reason | Each state counts its rows. If that's 0, it never becomes a group |
-| **Nulls** | They get a code of their own, after all others |
-| **`count(DISTINCT x)`** | Groups without a state. A byte for each entry says whether there was a row |
-| **Aggregates that can't be put together from parts,** such as `string_agg` and medians | As today |
+| **Several keys** | Up to four columns share an array, with a place for each combination: `a + b * codes of a`. All of them need codes. With `GROUP BY UserID, SearchPhrase`, there are too many, so it stays as it is |
+| **Nulls** | They have the first place, before all entries |
+| **Entries without any row** | Each place counts its rows. If that's 0, it never becomes a group |
+| **`count(DISTINCT x)`** | The same: groups by `x`, which only count their rows |
+| **A dictionary goes away** | Whoever reads the file says that before, with the new function `end_dictionaries`. Entries stay where they are until then |
+| **The codes** | `read_as` without any numbers returns them as they are. With a list of all numbers from 0 on, it took 2 to 3% longer in ClickBench, and up to 29% in a grouping of `lineitem` with 10,000 suppliers |
 
-**What we expect,** from the time that their groups take today:
+**When it's used** (`runtime/src/groups/by_code.rs`):
 
-| | Today, in ms | Less |
-|---|---|---|
-| ClickBench Q6, `count(DISTINCT SearchPhrase)` | 112 | 20% |
-| ClickBench Q5, `count(DISTINCT UserID)` | 70 | 19% |
-| ClickBench Q16 and Q36, a count for each `UserID` or `ClientIP` | 76, 63 | 14%, 13% |
-| TPC-H Q1 | 85 | 10 to 20% |
-| TPC-DS Q28, six times `count(DISTINCT ss_list_price)` | 114 | 6% |
+- **If at least 1.25 rows come for each combination of entries,** going by how many rows the dictionaries before had. The first time, a thread waits until it has seen as many rows as combinations. It doesn't have to measure anything, because a row by code is always less work than a row by value.
+- **If the array has at most 1 MB,** like the table of a thread.
+- **It stops asking** until the next dictionaries if there are too many places, or no codes in 8 batches. In a first version, it stopped for 64 batches and more. Then ClickBench Q6 only gained 6% instead of 11%, because 16 of 28 row groups go on without codes in the last pages of `SearchPhrase`, and then parts of the next ones were missed as well.
 
-Merging gets cheaper as well for the first four, which isn't in there. All other queries have several keys with too many combinations, keys from a joined table, or hardly any rows in groups.
+**Filters don't have to come first anymore,** just because a key is a text. If only its codes are needed, the filter is in the same loop. In TPC-H Q1, that's another 16%, because nearly all rows pass.
+
+**What stays as it is:**
+
+- **Numbers that a filter or an aggregate also needs,** because they can only be read once, as values or as codes. That's why TPC-DS Q28 doesn't gain anything: `ss_list_price` is in the filter, in `avg` and in `count(DISTINCT ...)`. The same goes for `count(DISTINCT x)` if `x` is a number that can be null, because that's a filter as well.
+- **`min` and `max` of texts, `string_agg`, the best row of each group,** and medians.
+- **Two different `count(DISTINCT ...)`** in one query, and rows of a join.
+
+**What it brings,** in CPU time on one core, compared with the joins by code alone. All results are the same:
+
+| | Before, in ms | By code | |
+|---|---|---|---|
+| ClickBench Q5, `count(DISTINCT UserID)` | 70 | 40 | **-43%** |
+| ClickBench Q16, a count for each `UserID` | 77 | 45 | **-41%** |
+| TPC-H Q1 | 86 | 57 | **-34%** |
+| ClickBench Q36, a count for each `ClientIP` | 62 | 42 | **-32%** |
+| ClickBench Q6, `count(DISTINCT SearchPhrase)` | 112 | 100 | **-11%** |
+| ClickBench Q13, a count for each `SearchPhrase` | 80 | 75 | -7% |
+| TPC-DS Q28 | 111 | 111 | |
+
+- **Everything else stays the same:** TPC-DS and the Join Order Benchmark change by 0.1%, and the queries that looked slower weren't when they ran again.
+- **With all 8 cores,** Q5 takes 22 ms on the clock instead of 31, and 155 MB of memory instead of 193. Other programs ran meanwhile.
+- **It's more than expected,** which was 13 to 20%. Merging also gets much cheaper: a thread sends one row for each entry of a row group to the partitions, and not each row.
+
+**What's left there:** reading a number once, and using it as a code and as a value. With the codes, the engine could look up the values itself. That would help Q28, and also joins whose key something else needs later.
 
 ## Step 3: conditions, if at all
 
@@ -175,4 +194,4 @@ So we'd only look at it again after the first two steps, with the time that's le
 
 ## Open questions
 
-None. Joins came first, because they help far more queries than groups, and the interface got two functions for it.
+None. The interface has three new functions for all of this: `dictionary`, `read_as` and `end_dictionaries`.

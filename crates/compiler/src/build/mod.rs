@@ -51,6 +51,14 @@ impl Pipelines {
         Pipelines::with_running(plan, hashing, None)
     }
 
+    /// The same if the rows really come from a table, so that their columns can have codes, see [`ByCode`](crate::ByCode).
+    pub fn of_table(plan: &Plan, hashing: Hashing) -> Result<Pipelines> {
+        let Plan::Scan { facts, .. } = plan.source() else { unreachable!("the front end starts with a table") };
+        let parts = Parts { can_have_codes: true, ..Parts::of(plan)? };
+        let table = parts.table(facts);
+        parts.build(table, hashing, None, None)
+    }
+
     /// The same if each group that's made from the table also needs everything in those before it.
     pub(crate) fn with_running(plan: &Plan, hashing: Hashing, running: Option<RunningKey>) -> Result<Pipelines> {
         let Plan::Scan { facts, .. } = plan.source() else { unreachable!("the front end starts with a table") };
@@ -66,6 +74,7 @@ struct Parts<'a> {
     /// The first one is about the table, and each of the others about the groups of the one before.
     queries: Vec<Query>,
     ending: Ending<'a>,
+    can_have_codes: bool,
 }
 
 impl<'a> Parts<'a> {
@@ -95,7 +104,7 @@ impl<'a> Parts<'a> {
             (last_filter, input) = below_filter(rows);
         }
         queries.reverse();
-        Ok(Parts { filter: last_filter, queries, ending })
+        Ok(Parts { filter: last_filter, queries, ending, can_have_codes: false })
     }
 
     /// If only the different values of the whole table matter, rows without one don't, unless the filter fails for them.
@@ -117,14 +126,14 @@ impl<'a> Parts<'a> {
 
     fn build(self, mut table: Table, hashing: Hashing, running: Option<RunningKey>, early: Option<&EarlyStates>) -> Result<Pipelines> {
         let is_total = self.is_total();
-        let Parts { queries, ending, .. } = self;
+        let Parts { queries, ending, can_have_codes, .. } = self;
         let limit = ending.limit;
         let is_place = |aggregate: &Aggregate| aggregate.value().is_some_and(|value| value.kind == ExprKind::Place);
         let finds_places = queries.iter().flat_map(|query| &query.aggregates).any(is_place);
         let kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if is_total => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),
-            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hashing, running, early)?)),
+            _ => Kind::Groups(Box::new(groups::build(queries, &ending, &mut table, hashing, running, early, can_have_codes)?)),
         };
         let output = kind.output();
         if output.width.max(output.order.as_ref().map_or(0, |order| order.words)) > LARGEST_ROW {
@@ -427,11 +436,11 @@ impl Table<'_> {
             let of = (!matches!(value.kind, ExprKind::Column(_))).then(|| self.column(value));
             let number = of.map_or_else(|| value.column_number(), |of| self.columns[of].number);
             let nullable = of.map_or_else(|| self.all.of(number).nullable, |of| self.columns[of].nullable);
-            return self.find_or_add(PipelineColumn { number, function: Some(function.clone()), of, comparison: None, made: None, ty: function.stored(), nullable });
+            return self.find_or_add(PipelineColumn { number, function: Some(function.clone()), of, comparison: None, made: None, codes_of: None, ty: function.stored(), nullable });
         }
         let number = column.column_number();
         let column = &self.all.columns[number];
-        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: None, made: None, ty: column.ty.stored(), nullable: column.bounds.nullable })
+        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: None, made: None, codes_of: None, ty: column.ty.stored(), nullable: column.bounds.nullable })
     }
 
     /// The same for comparing two columns with text.
@@ -439,7 +448,7 @@ impl Table<'_> {
         let sides = [left, right].map(|side| self.column(side));
         let nullable = sides.iter().any(|side| self.columns[*side].nullable);
         let number = self.columns[sides[0]].number;
-        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: Some((op, sides)), made: None, ty: ColumnType::Int32, nullable })
+        self.find_or_add(PipelineColumn { number, function: None, of: None, comparison: Some((op, sides)), made: None, codes_of: None, ty: ColumnType::Int32, nullable })
     }
 
     fn find_or_add(&mut self, column: PipelineColumn) -> usize {

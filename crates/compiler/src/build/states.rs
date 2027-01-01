@@ -183,6 +183,14 @@ impl Stored {
         Ok(Stored { layout: Layout { fields, keys: first, texts, marker, size }, hash, tags, keys, derived, states, numbered: None })
     }
 
+    /// For groups that are found by their place, so that they don't need their keys.
+    pub fn at_places(states: Vec<State>, facts: &Facts) -> Stored {
+        let mut types = vec![];
+        let states = keep(states, facts, &mut types);
+        let (fields, size) = place(types);
+        Stored { layout: Layout { fields, keys: 0, texts: vec![], marker: 0, size }, hash: None, tags: 0..0, keys: vec![], derived: vec![], states, numbered: None }
+    }
+
     /// For records of single rows, whose fields all have 64 bits. There are no keys, and nothing says whether there's a row.
     pub fn recorded(states: Vec<State>, facts: &Facts) -> Stored {
         let mut types = vec![];

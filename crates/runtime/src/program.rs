@@ -334,7 +334,7 @@ impl<'a> Execution<'a> {
                 match engine.run_over_extremes(&table, plan, hashing, memory, cancel)? {
                     Some(rows) => rows,
                     None => {
-                        let mut pipelines = Pipelines::new(plan, hashing)?;
+                        let mut pipelines = Pipelines::of_table(plan, hashing)?;
                         pipelines.scan.only_if_few = only_if_few;
                         engine.run_table(&table, &pipelines, to, memory, cancel)?
                     }

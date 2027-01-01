@@ -947,6 +947,7 @@ impl ParquetTable {
                 }
                 to.end_morsel();
             }
+            to.end_dictionaries()?;
         }
         Ok(())
     }
@@ -1212,7 +1213,7 @@ impl ReadBatch for RowGroupBatch<'_> {
         Ok(reading(|| place.to_string(), find)?)
     }
 
-    fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: &[u32]) -> extension::Result<ColumnBatch> {
+    fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: Option<&[u32]>) -> extension::Result<ColumnBatch> {
         let (start, all) = (self.start, self.rows);
         let OpenColumn { kind, next, place } = &mut self.readers[column];
         let ReaderKind::Numbers(reader) = kind else { unreachable!("only numbers have a dictionary") };

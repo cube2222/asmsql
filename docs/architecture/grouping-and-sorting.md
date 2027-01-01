@@ -37,6 +37,13 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 - **Sums take 64 bits** if the statistics prove that they fit. Otherwise, the low and the high halves of the values have a sum each, so only the final total [can overflow](../clarifications.md#numbers). For decimals, that total has [128 bits](../../crates/compiler/src/large.rs) unless it's proven that 64 are enough. The planner decides that right before a query runs (`optimizer/large_decimals.rs`), and a join [before its last step](joins-and-subqueries.md#how-many-bits-sums-have).
 - **Text keys have a hash next to them,** which is compared first. They're copied when a group is added, and then only their address moves.
 
+**If the keys have dictionaries,** rows find their group by their codes, before all of this. ([`groups/by_code.rs`](../../crates/runtime/src/groups/by_code.rs))
+
+- **The code is the place of a group in an array,** which only has what groups keep, and nothing about their keys. Nothing is hashed or compared. Several keys share one array, with a place for each combination of codes.
+- **At the end of the dictionaries,** which is usually the end of a row group, each place with rows becomes a single row, with its entries as the key. It goes to the table of the thread or its partitions, like any other row. So keys can also be calculated from such columns, and that only happens once for each place.
+- **It's used if there are about twice as many rows as combinations of entries.** The first time, a thread waits until it has seen as many rows as combinations. After that, it goes by how many rows the dictionaries before had. An array has at most 1 MB.
+- **It isn't used** for numbers that a filter or an aggregate needs as well, because they can only be read once, as values or as codes. The same goes for the largest text, `string_agg`, the best row of each group, and rows of a join.
+
 **Some queries need more:**
 
 - **`count(DISTINCT x)`** groups by the keys and `x`, and then these groups by the keys.
@@ -118,6 +125,7 @@ With `--spill <folder>`, they can also take more memory than a query may have. (
 
 ## What's decided while the query runs, and from what
 
+- **By code or by value:** how many rows there are for each combination of entries
 - **Own table, or straight to the partitions:** groups per 100 rows, and whether one partition gets over a third of the rows
 - **Merging partitions early:** whether over half of the memory limit is used
 - **What goes to disk:** whether over three quarters of it are used, and how large each partition or range is
@@ -133,6 +141,8 @@ With `--spill <folder>`, they can also take more memory than a query may have. (
 | `aggregate` | Adds rows to a thread's table |
 | `aggregate_new` | The same, once a table was full. Always stores the key, as the CPU can't predict if it's new |
 | `partition_rows` | Appends rows to partitions |
+| `by_code.rows` | Adds rows to the places for their codes |
+| `by_code.places` | Adds what's at each place to the thread's table, or its partitions |
 | `partition_groups` | Moves groups to partitions |
 | `merge` | Adds groups to the table of a partition |
 | `next` | Adds complete groups to another grouping |
@@ -165,6 +175,7 @@ Mistakes here silently give wrong results, or worse:
 - **Generated code doesn't check for room** in tables and in the output. The runtime makes sure that any batch fits. Only partitions can be full: then the loop stops and says for which one and at which row, the runtime adds a chunk, and the same call goes on from there. So whatever comes before that in the loop may happen twice for this row.
 - **Texts stay as long as any group has their address.** Groups that were passed on to a smaller grouping set still have the ones of the larger set.
 - **Nobody waits in a circle.** Threads with a partition from disk may wait until those in memory are merged. The threads that merge these only wait for the disk, and IO tasks for nothing.
+- **Readers say before the entries of a dictionary go away.** Until then, groups at the places of their codes don't have their keys.
 - **Places are exact,** also after filtering. Otherwise, other rows would be read for the best ones.
 - **Both versions of the hash agree,** with and without SIMD. Otherwise, a group ends up in two partitions.
 - **Every grouping has [hashes of its own](../../crates/compiler/src/hash.rs).** Groups come in the order of their hashes. A second grouping with the same hashes would then fill neighboring slots of its table one after the other, and need quadratic time: 27 s instead of 0.1 for 6 million groups. So a grouping gets its seed from its number, and the types don't allow anything else.
@@ -179,7 +190,7 @@ Mistakes here silently give wrong results, or worse:
 
 ## Where things are
 
-- `crates/compiler/src/build/`: `groups.rs`, `states.rs`, `best.rs`, `order.rs`, `windows.rs`
+- `crates/compiler/src/build/`: `groups.rs`, `groups/by_code.rs`, `states.rs`, `best.rs`, `order.rs`, `windows.rs`
 - `crates/compiler/src/`: `sort.rs`, `windows.rs`, `best.rs`, `pieces.rs`
 - `crates/runtime/src/`: `groups.rs`, `groups/`, `spill/`, `sort/`, `totals.rs`, `rows.rs` (`LIMIT`)
 - `crates/runtime/tests/queries/`: `grouping_sets.rs`, `windows.rs`, `string_agg.rs`, `best_rows.rs`, `spilling.rs`, `slow_storage.rs`

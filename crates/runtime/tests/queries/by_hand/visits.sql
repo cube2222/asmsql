@@ -66,3 +66,14 @@ SELECT DISTINCT ON (RegionID, OS) RegionID, OS, UserID, Title FROM hits WHERE Ti
 SELECT UserID, URL, Title, lower(SearchPhrase) AS phrase FROM (SELECT * FROM hits QUALIFY row_number() OVER (PARTITION BY UserID ORDER BY EventTime DESC, WatchID) = 1) AS latest WHERE length(URL) > 100 AND SearchPhrase <> ''
 ;
 SELECT split_part(URL, '/', 3) AS domain, count(*), max(length(URL)), min(URL) FROM (SELECT DISTINCT ON (UserID) * FROM hits ORDER BY UserID, EventTime, WatchID) AS first WHERE lower(URL) LIKE '%.ru/%' AND Title <> '' GROUP BY domain HAVING count(*) > 20
+;
+-- Visitors and their addresses have dictionaries with up to 124,000 entries
+SELECT UserID, count(*) AS n, sum(ResolutionWidth), max(EventTime) FROM hits GROUP BY UserID HAVING count(*) > 1500
+;
+SELECT count(DISTINCT ClientIP), count(DISTINCT SearchPhrase) FROM hits
+;
+SELECT count(DISTINCT SearchPhrase) FROM hits WHERE RegionID = 229
+;
+SELECT OS, MobilePhoneModel, IsMobile, count(*), avg(ResolutionWidth) FROM hits WHERE MobilePhoneModel <> '' GROUP BY ALL
+;
+SELECT length(SearchPhrase) AS len, count(*), max(UserID) FROM hits GROUP BY len

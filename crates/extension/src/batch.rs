@@ -54,6 +54,7 @@ pub enum TextValues {
 /// The engine only calculates a function once for each entry, unless few rows are left.
 #[derive(Clone, Copy, Debug)]
 pub struct Dictionary {
+    /// They stay there until [`end_dictionaries`](crate::PassOn::end_dictionaries).
     pub entries: *const Bytes,
     /// At least one, because the zeros after the codes are looked up as well. After the last entry, [`TEXT_SLACK`] more bytes can be read.
     pub count: usize,
@@ -64,6 +65,7 @@ pub struct Dictionary {
 /// The same for a column with numbers.
 #[derive(Clone, Copy, Debug)]
 pub struct NumberDictionary {
+    /// They stay there until [`end_dictionaries`](crate::PassOn::end_dictionaries).
     pub entries: *const u8,
     pub count: usize,
     /// See [`Dictionary::number`].
@@ -97,8 +99,8 @@ pub trait ReadBatch {
     }
 
     /// The same as [`read`](Self::read) for a column with a [dictionary](Self::dictionary), but each row gets the number of its entry in place of the value, and 0 if it's null. The engine has made
-    /// these numbers up, and there are as many as the dictionary [asks for](NumberDictionary::codes). That's as fast as looking up the value.
-    fn read_as(&mut self, _column: usize, _rows: Option<&[u32]>, _numbers: &[u32]) -> Result<ColumnBatch> {
+    /// these numbers up, and there are as many as the dictionary [asks for](NumberDictionary::codes). That's as fast as looking up the value. Without any numbers, it's the code itself.
+    fn read_as(&mut self, _column: usize, _rows: Option<&[u32]>, _numbers: Option<&[u32]>) -> Result<ColumnBatch> {
         unreachable!("it has no dictionary")
     }
 

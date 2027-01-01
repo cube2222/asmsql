@@ -8,7 +8,7 @@
 //! So a field that's only needed in the result is only converted for the rows that are left after filtering, and one that
 //! isn't needed at all costs nothing but skipping it.
 //!
-//! The kernels for both are in the compiler. What's different between the two formats is behind the traits [`Format`]
+//! The kernels for both are in the crate for kernels. What's different between the two formats is behind the traits [`Format`]
 //! and [`Finder`], in `json.rs` and `csv.rs`. The names and types of columns come from a sample (`sample.rs`).
 //!
 //! Compressed files are decompressed on the way, in several threads if there are many files (`compressed.rs`).
@@ -27,24 +27,23 @@ mod search;
 mod skipped;
 mod split;
 
-use crate::{Column, Error, Estimate, Facts, Result, Schema, Zone, broken::catch, decompress::{self, Decompressor}};
 pub use batch::Buffers;
 use batch::{Batch, Finders};
 use options::Given;
 pub use compressed::Pieces;
 use compressed::{More, PieceStart, Streams, StreamsDone};
-use compiler::{Bytes, ReadAs};
-use ::kernels::generate::lines::{Converter, LINES_SLACK, NullsFn};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
-use reading::Check;
+use reading::{Check, Types};
 use sample::Density;
 use search::count;
 use split::{After, Before, Joined, Piece, STATES, Split, State};
 use futures_util::{StreamExt, stream};
+use ::kernels::{decompress::{self, Decompressor}, generate::lines::{Converter, LINES_SLACK, NullsFn}};
 use extension::{
-    BoxFuture, Budget, BufferPool, Counted, Detailed, Fetch, Fetched, FileFormat, GivenOption, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn,
-    Progress, ReadMemory, ReadWith, Reader, Reading, START_MEMORY, Sample, Storage, Table, Thread, Wanted, WrongOption, grouped,
+    BoxFuture, Budget, BufferPool, Bytes, Column, Counted, Detailed, Error, Estimate, Facts, Fetch, Fetched, FileFormat, GivenOption, Memory, Names, NeededFiles,
+    NewTable, OpenFile, Opener, Part, PassOn, Progress, ReadAs, ReadMemory, ReadWith, Reader, Reading, Result, START_MEMORY, Sample, Schema, Storage, Table, Thread,
+    Wanted, WrongOption, catch, grouped,
 };
 use std::{
     any::Any,
@@ -55,14 +54,6 @@ use std::{
     time::Instant,
 };
 use tokio::runtime::Handle;
-
-/// What threads need that read compressed files on their own, and only pass on what comes out of them.
-#[derive(Clone)]
-pub struct Background {
-    pub io: Handle,
-    /// The same as for everything else that's read.
-    pub buffers: Arc<BufferPool>,
-}
 
 /// How to read files with lines.
 #[derive(Clone)]
@@ -185,10 +176,10 @@ impl BrokenLine {
     async fn with_number(self) -> extension::Error {
         if let Some(from) = self.from {
             let found = self.breaks_in_compressed(from).await;
-            return extension::Error::Unreadable(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
+            return Error::Unreadable(found.map_or_else(|| self.to_string(), |(breaks, at)| in_line(&self.file.name(), self.file.before(), breaks, at, &self.what)));
         }
         let breaks = self.breaks_before().await;
-        extension::Error::Unreadable(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
+        Error::Unreadable(breaks.map_or_else(|| self.to_string(), |breaks| in_line(&self.file.name(), self.file.before(), breaks, self.at, &self.what)))
     }
 
     /// The same for a compressed file, together with its place.
@@ -256,7 +247,7 @@ fn in_line(name: &str, (lines, bytes): (usize, u64), breaks: usize, at: u64, wha
 }
 
 impl Detailed for BrokenLine {
-    fn with_details(self: Box<Self>) -> BoxFuture<extension::Error> {
+    fn with_details(self: Box<Self>) -> BoxFuture<Error> {
         Box::pin(self.with_number())
     }
 }
@@ -345,7 +336,7 @@ pub trait Format: Send + Sync {
     /// The value of a column at a place. This is for those that kernels leave out. There must be [`TEXT_SLACK`] readable bytes
     /// after the text, which is the case for both the lines and the memory.
     ///
-    /// [`TEXT_SLACK`]: compiler::TEXT_SLACK
+    /// [`TEXT_SLACK`]: extension::TEXT_SLACK
     fn value<'a>(&self, column: usize, lines: Lines<'a>, place: usize, memory: &'a mut Unescaped) -> Read<Value<'a>>;
 }
 
@@ -428,7 +419,6 @@ impl LineFile {
 
 pub struct CsvFormat {
     pub options: LineOptions,
-    pub background: Background,
 }
 
 impl FileFormat for CsvFormat {
@@ -447,13 +437,12 @@ impl FileFormat for CsvFormat {
 
     fn opener(&self, table: &NewTable) -> Arc<dyn Opener> {
         let delimiter = table.path.ends_with(".tsv").then_some(b'\t');
-        Arc::new(LineOpener::new(LineFormat::Csv { delimiter }, &self.options, table, self.background.clone()))
+        Arc::new(LineOpener::new(LineFormat::Csv { delimiter }, &self.options, table))
     }
 }
 
 pub struct JsonFormat {
     pub options: LineOptions,
-    pub background: Background,
 }
 
 impl FileFormat for JsonFormat {
@@ -470,7 +459,7 @@ impl FileFormat for JsonFormat {
     }
 
     fn opener(&self, table: &NewTable) -> Arc<dyn Opener> {
-        Arc::new(LineOpener::new(LineFormat::Json, &self.options, table, self.background.clone()))
+        Arc::new(LineOpener::new(LineFormat::Json, &self.options, table))
     }
 }
 
@@ -479,13 +468,11 @@ pub struct LineOpener {
     format: LineFormat,
     given: Given,
     options: LineOptions,
-    /// The moments in the table are shown in this one.
-    zone: Zone,
-    background: Background,
+    types: Types,
 }
 
 impl Opener for LineOpener {
-    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
+    fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>> {
         Box::pin(async move {
             let size = file.size().await.map_err(|source| Error::Io { name: file.name(), source })?;
             let LineFile { storage: file, size } = skipped::without_lines(LineFile { storage: file, size }, self.given.skip).await?;
@@ -497,18 +484,18 @@ impl Opener for LineOpener {
         false
     }
 
-    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Arc<dyn Table>>) -> BoxFuture<extension::Result<Arc<dyn Table>>> {
+    fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Arc<dyn Table>>) -> BoxFuture<Result<Arc<dyn Table>>> {
         let files = files.into_iter().map(LineFile::from).collect();
         Box::pin(async move {
             let table = match &like {
                 Some(like) => LineTable::of(&**like).with_files(files),
-                None => LineTable::of_files(files, self.format, &self.options, &self.given, self.zone, self.background.clone()).await?,
+                None => LineTable::of_files(files, self.format, &self.options, &self.given, self.types).await?,
             };
             Ok(Arc::new(table) as _)
         })
     }
 
-    fn more(&self, files: Vec<OpenFile>, first: &dyn Table, _: &BTreeSet<usize>) -> extension::Result<Option<Arc<dyn Table>>> {
+    fn more(&self, files: Vec<OpenFile>, first: &dyn Table, _: &BTreeSet<usize>) -> Result<Option<Arc<dyn Table>>> {
         let table = LineTable::of(first).with_files(files.into_iter().map(LineFile::from).collect());
         // If all files say together what the columns are, only some of them have been asked. Then a value that doesn't fit means that it needs the others.
         Ok(Some(Arc::new(LineTable { is_exact: table.is_exact || self.given.by_name, ..table })))
@@ -516,9 +503,9 @@ impl Opener for LineOpener {
 }
 
 impl LineOpener {
-    pub fn new(format: LineFormat, options: &LineOptions, table: &NewTable, background: Background) -> LineOpener {
+    pub fn new(format: LineFormat, options: &LineOptions, table: &NewTable) -> LineOpener {
         let given = Given { by_name: table.by_name, ..Given::new(table.options).expect("they were checked") };
-        LineOpener { format, given, options: options.clone(), zone: table.zone, background }
+        LineOpener { format, given, options: options.clone(), types: Types { of: table.types, zone: table.zone } }
     }
 }
 
@@ -555,7 +542,8 @@ pub struct LineTable {
     uncertain: Arc<[String]>,
     /// Whether a number with a fraction doesn't fit into a column of whole numbers. Otherwise, it's rounded.
     is_exact: bool,
-    background: Background,
+    /// For reading large compressed files ahead.
+    io: Handle,
 }
 
 /// A piece of a file.
@@ -645,7 +633,7 @@ impl Table for LineTable {
         self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| pieces.count(file.size)).sum::<usize>() <= 1
     }
 
-    fn sample(self: Arc<Self>) -> BoxFuture<extension::Result<Option<Sample>>> {
+    fn sample(self: Arc<Self>) -> BoxFuture<Result<Option<Sample>>> {
         Box::pin(async move {
             let files = sample::lines(&self.files, self.density, &self.format, self.ratio.is_some(), self.are_apart).await?;
             let storages = files.iter().map(|file| file.storage.clone()).collect();
@@ -665,7 +653,7 @@ impl LineTable {
     }
 
     /// With their rows in this order. There has to be at least one. `given` is what a query says about them.
-    async fn of_files(mut files: Vec<LineFile>, format: LineFormat, options: &LineOptions, given: &Given, zone: Zone, background: Background) -> Result<Self> {
+    async fn of_files(mut files: Vec<LineFile>, format: LineFormat, options: &LineOptions, given: &Given, types: Types) -> Result<Self> {
         let is_remote = files.iter().any(|file| file.storage.is_remote());
         let is_compressed = files.iter().any(|file| decompress::is_compressed(&file.storage.name()));
         let mut sample = sample::read(&mut files, given.sample.unwrap_or(options.sample), given.by_name, is_compressed, format == LineFormat::Json).await?;
@@ -677,12 +665,12 @@ impl LineTable {
                 if are_apart {
                     separate(&mut sample);
                 }
-                let made = match json::Json::new(&sample, are_apart, given, zone) {
+                let made = match json::Json::new(&sample, are_apart, given, types) {
                     // Maybe only the first object has a line of its own.
                     Err(error) if !are_apart => {
                         separate(&mut sample);
                         are_apart = true;
-                        json::Json::new(&sample, true, given, zone).map_err(|_| error)
+                        json::Json::new(&sample, true, given, types).map_err(|_| error)
                     }
                     made => made,
                 };
@@ -692,19 +680,19 @@ impl LineTable {
             }
             LineFormat::Csv { delimiter } => {
                 let given = Given { delimiter: given.delimiter.or(delimiter), ..given.clone() };
-                let (csv, columns) = csv::Csv::new(&sample, files.len(), &given, zone)?;
+                let (csv, columns) = csv::Csv::new(&sample, files.len(), &given, types)?;
                 (Arc::new(csv), columns, csv::SHORTEST_LINE)
             }
         };
         let density = Density::new(&sample);
-        let checks = given.ignores_errors.then(|| columns.iter().map(|(name, reading)| reading.check(name, &given.nulls)).collect::<Result<_>>()).transpose()?;
+        let checks = given.ignores_errors.then(|| columns.iter().map(|(name, reading)| reading.check(name, &given.nulls, types)).collect::<Result<_>>()).transpose()?;
         let uncertain = columns.iter().filter(|(_, reading)| !reading.is_certain).map(|(name, _)| name.clone()).collect();
         let read_as = columns.iter().enumerate().filter_map(|(number, (_, reading))| Some((number, reading.read_as.clone()?))).collect();
         let (names, columns): (Vec<String>, Vec<Column>) = columns.into_iter().map(|(name, reading)| (name, Column::any(reading.stored, true))).unzip();
         let facts = facts_of(&files, columns, density, ratio, shortest);
         let piece = if is_remote { options.remote_piece } else { options.piece };
         let in_memory = sample.iter().map(|sample| sample.bytes().len()).sum();
-        Ok(LineTable { first: files[0].name().into(), files: files.into(), format, names: names.into(), facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart, read_as, checks, uncertain, is_exact: false, background })
+        Ok(LineTable { first: files[0].name().into(), files: files.into(), format, names: names.into(), facts, density, shortest, piece: piece.clamp(1, 1 << 30), in_memory, ratio, are_apart, read_as, checks, uncertain, is_exact: false, io: Handle::current() })
     }
 
     /// A table with other files that are probably like these.
@@ -798,6 +786,7 @@ pub struct Scan<'a> {
     /// How many pieces of each of them to read ahead.
     ahead: usize,
     memory: &'a dyn Memory,
+    buffers: &'a Arc<BufferPool>,
     progress: &'a Arc<dyn Progress>,
     /// Pieces that nobody works on yet, but that were in the queue already.
     ready: Mutex<Vec<(Piece, Option<Before>)>>,
@@ -825,7 +814,7 @@ impl From<Morsel> for Part {
 }
 
 impl Reader for Scan<'_> {
-    fn run(&self, Part { own: morsel, data, .. }: Part, Thread { own, memory, .. }: Thread, to: &mut dyn PassOn) -> extension::Result<()> {
+    fn run(&self, Part { own: morsel, data, .. }: Part, Thread { own, memory, .. }: Thread, to: &mut dyn PassOn) -> Result<()> {
         Ok(self.go_through(*morsel.downcast().expect("it's one of its own"), data.expect("it was fetched"), own.get(), memory, to)?)
     }
 
@@ -833,18 +822,18 @@ impl Reader for Scan<'_> {
         self.streamed.len()
     }
 
-    fn feed(&self, budget: &Arc<Budget>, threads: usize, pass_on: &dyn Fn(extension::Result<Part>) -> bool) {
+    fn feed(&self, budget: &Arc<Budget>, threads: usize, pass_on: &dyn Fn(Result<Part>) -> bool) {
         let streams = Streams { scan: self, threads, budget: budget.clone() };
         streams.run(&|piece| pass_on(piece.map(|(morsel, data)| Part { data: Some(data), ..morsel.into() }).map_err(Into::into)));
     }
 }
 
 impl<'a> Scan<'a> {
-    pub fn new(table: Arc<LineTable>, needed: &[bool], pieces: Pieces, ReadWith { wanted, first, memory, progress, .. }: ReadWith<'a>) -> Self {
+    pub fn new(table: Arc<LineTable>, needed: &[bool], pieces: Pieces, ReadWith { wanted, first, memory, buffers, progress, .. }: ReadWith<'a>) -> Self {
         let first = first_morsels(&table.files, needed, pieces, first).into_iter();
         let file = |(file, first): (&LineFile, usize)| FileScan { split: Split::new(pieces.count(file.size), table.format.needs_first_line(), memory), first, starts: Mutex::default(), finders: OnceLock::new() };
         let files = table.files.iter().zip(first).map(file).collect();
-        Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, streamed: vec![], streams_done: StreamsDone::default(), ahead: 0, memory, progress, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
+        Scan { pieces, plan: batch::ScanPlan::new(&table, wanted), table, files, streamed: vec![], streams_done: StreamsDone::default(), ahead: 0, memory, buffers, progress, ready: Mutex::default(), spare: Mutex::default(), adapted: Mutex::default() }
     }
 
     /// Processes a piece, unless it has to wait for those before it. The thread that processes the last one of these also
@@ -864,7 +853,7 @@ impl<'a> Scan<'a> {
         };
         let now = Instant::now();
         let piece = Piece { file, number: piece, start, data, marks: self.spare_marks(), after: None, more };
-        let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns, &self.table.background.buffers, memory, |line| self.see_first_line(file, line))?.into_iter();
+        let mut done = split.arrange(piece, &*self.table.format, &self.plan.columns, self.buffers, memory, |line| self.see_first_line(file, line))?.into_iter();
         let mut next = done.next();
         self.ready.lock().unwrap().extend(done.rev());
         while let Some((mut piece, before)) = next.take().or_else(|| self.ready.lock().unwrap().pop()) {
@@ -917,7 +906,7 @@ impl<'a> Scan<'a> {
             return Ok(());
         }
         if let Some(before) = before {
-            self.table.format.separate(&mut piece.data, before, &mut piece.marks, &self.table.background.buffers);
+            self.table.format.separate(&mut piece.data, before, &mut piece.marks, self.buffers);
         }
         let lines = self.table.format.lines(&piece.data.ranges[0], before.unwrap_or_default().state, &mut piece.marks);
         for joined in split.join(piece, &lines)? {
@@ -954,7 +943,7 @@ impl<'a> Scan<'a> {
                 return Ok(vec![]);
             }
             if let Some(before) = state {
-                format.separate(&mut piece.data, before, &mut piece.marks, &self.table.background.buffers);
+                format.separate(&mut piece.data, before, &mut piece.marks, self.buffers);
             }
             let bytes = &piece.data.ranges[0];
             let lines = format.lines(bytes, state.unwrap_or_default().state, &mut piece.marks);
@@ -994,7 +983,7 @@ impl<'a> Scan<'a> {
             let Some(next) = piece.more.next(self, file, &mut buffers.decompressing, memory)? else { break };
             piece.data = next;
             let before = piece.marks.size();
-            piece.after = format.explore(&mut piece.data, &self.plan.columns, &mut piece.marks, &self.table.background.buffers);
+            piece.after = format.explore(&mut piece.data, &self.plan.columns, &mut piece.marks, self.buffers);
             memory.add(piece.marks.size().saturating_sub(before));
         }
         let joined = if has_line {
@@ -1079,7 +1068,7 @@ impl<'a> Scan<'a> {
                     continue;
                 }
                 match unsafe { to.batch(&mut batch, 0..rows) } {
-                    Err(extension::Error::Detailed(_)) if rows > 1 && to.ends_at_errors() => batch.repeat_carefully(),
+                    Err(Error::Detailed(_)) if rows > 1 && to.ends_at_errors() => batch.repeat_carefully(),
                     result => result?,
                 }
             }

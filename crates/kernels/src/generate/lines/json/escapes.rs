@@ -490,3 +490,23 @@ pub fn unescape(has_many: bool) -> Function {
     f.jump(advance);
     f.finish()
 }
+
+/// A text as it's written in a string, without the quotes.
+pub fn escaped(text: &[u8]) -> Vec<u8> {
+    text.iter().flat_map(|byte| escape(*byte).unwrap_or_else(|| vec![*byte])).collect()
+}
+
+/// `None` if the byte stays as it is.
+pub fn escape(byte: u8) -> Option<Vec<u8>> {
+    let short = match byte {
+        b'"' | b'\\' => byte,
+        b'\n' => b'n',
+        b'\r' => b'r',
+        b'\t' => b't',
+        8 => b'b',
+        12 => b'f',
+        ..b' ' => return Some(format!("\\u{byte:04x}").into_bytes()),
+        _ => return None,
+    };
+    Some(vec![b'\\', short])
+}

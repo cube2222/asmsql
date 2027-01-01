@@ -4,7 +4,7 @@
 //! parts (a stream) → fetching, as far ahead as there's room → threads: Reader::run → PassOn → the query
 //! ```
 
-use crate::{Bound, BoxFuture, Budget, Error, Fetch, Fetched, Memory, ReadBatch, ReadMemory, Result, Start, Wanted, WantedColumn};
+use crate::{Bound, BoxFuture, Budget, BufferPool, Error, Fetch, Fetched, Memory, ReadBatch, ReadMemory, Result, Start, Wanted, WantedColumn};
 use futures_core::stream::BoxStream;
 use std::{any::Any, ops::Range, sync::Arc};
 
@@ -67,6 +67,8 @@ pub struct ReadWith<'s> {
     /// The number of the first morsel, if others come before these files.
     pub first: usize,
     pub memory: &'s dyn Memory,
+    /// For reading or decompressing something in threads of its own. Everything else is fetched by the engine.
+    pub buffers: &'s Arc<BufferPool>,
     pub progress: &'s Arc<dyn Progress>,
 }
 

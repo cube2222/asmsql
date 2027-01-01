@@ -1,6 +1,6 @@
 //! What a file format has to do.
 
-use crate::{BoxFuture, Storage, Table, Zone};
+use crate::{BoxFuture, MomentPattern, ReadAs, Storage, Table, Type, Zone};
 use std::{any::Any, collections::BTreeSet, sync::Arc};
 
 /// A file format, which is the same for all queries.
@@ -18,6 +18,26 @@ pub trait FileFormat: Send + Sync {
     fn opener(&self, table: &NewTable) -> Arc<dyn Opener>;
 }
 
+/// What a format can ask about the types of SQL. The engine has the answers.
+pub trait SqlTypes: Send + Sync {
+    /// The type with this name, such as `DECIMAL(10, 2)`. A timestamp with a time zone is shown in this one.
+    fn named(&self, name: &str, zone: Zone) -> crate::Result<Type>;
+
+    /// A format of dates, or otherwise of timestamps. It's an error if something is wrong with the format itself.
+    fn moments(&self, format: &MomentPattern, are_dates: bool) -> crate::Result<Arc<dyn MomentTexts>>;
+
+    /// It's an error if the query can't make what it wants of values with this type, for example because there's no such cast.
+    fn check(&self, stored: Type, read_as: &ReadAs) -> crate::Result<()>;
+}
+
+/// Dates or timestamps that are all written in the same way, such as `31.12.2026`.
+pub trait MomentTexts: Send + Sync {
+    /// What they are.
+    fn ty(&self) -> Type;
+
+    fn fits(&self, text: &[u8]) -> bool;
+}
+
 /// What a query says about a table of files.
 pub struct NewTable<'a> {
     /// The first path, which can have wildcards. It's in lowercase, and without what says how the file is compressed.
@@ -28,6 +48,8 @@ pub struct NewTable<'a> {
     pub by_name: bool,
     /// Moments are shown in this one.
     pub zone: Zone,
+    /// For questions about the types of SQL, such as the one that an option names.
+    pub types: &'static dyn SqlTypes,
 }
 
 /// What a format and everything about it is called in a query, in lowercase.

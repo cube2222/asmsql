@@ -7,15 +7,13 @@ use super::{
     Broken, Finder, Format, Found, Lines, Marks, Read, Unescaped, Value,
     objects::{AFTER_ARRAY, NO_COMMA},
     options::Given,
-    reading::{GivenFormat, Reading, given_types, moment_formats},
+    reading::{GivenFormat, Reading, Types, given_types, moment_formats},
     sample::Sample,
     search::{count, find, find_far},
     split::{After, Before, STATES, State},
 };
-use crate::{Result, Type};
-use compiler::{Bytes, ReadAs, Zone, type_named};
-use ::kernels::{cached, generate::lines::{Converter, Fields, Guess, NullsFn, ends, json::{EscapedTexts, JsonLines, JsonSearch, Key}}};
-use extension::{BufferPool, Fetched, Unread};
+use ::kernels::{cached, generate::{self, lines::{Converter, Fields, Guess, NullsFn, ends, json::{EscapedTexts, JsonLines, JsonSearch, Key}}}};
+use extension::{BufferPool, Bytes, Fetched, ReadAs, Result, Type, Unread, Zone};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -124,10 +122,10 @@ const EXCERPT: usize = 4 << 10;
 
 impl Json {
     /// Also returns the names of the columns, and how to read them.
-    pub fn new(samples: &[Sample], are_apart: bool, options: &Given, zone: Zone) -> Result<(Json, Vec<(String, Reading)>)> {
-        let mut known = Known { formats: moment_formats(options, zone)?, ..Known::default() };
+    pub fn new(samples: &[Sample], are_apart: bool, options: &Given, asked: Types) -> Result<(Json, Vec<(String, Reading)>)> {
+        let mut known = Known { formats: moment_formats(options, asked)?, ..Known::default() };
         for sample in samples {
-            known.read(sample, zone).map_err(|Broken { at, what }| sample.error(at, what))?;
+            known.read(sample, asked.zone).map_err(|Broken { at, what }| sample.error(at, what))?;
         }
         // Without any date next to it, nobody knows what this is about.
         known.columns.iter_mut().filter(|column| column.kind == Kind::Strings(Guess::Infinite)).for_each(|column| column.kind = Kind::Strings(Guess::Is(Type::Text)));
@@ -138,20 +136,20 @@ impl Json {
         let bytes = samples[0].bytes();
         let excerpts = (0..EXCERPTS).map(|i| i * (bytes.len() / EXCERPTS)).flat_map(|at| &bytes[at..bytes.len().min(at + EXCERPT)]);
         let names: Vec<String> = known.columns.iter().map(|column| column.name.clone()).collect();
-        let types = if options.columns.is_empty() { given_types(options, &names, zone)? } else { options.columns.iter().map(|(_, ty)| type_named(ty, zone).map(Some)).collect::<compiler::Result<_>>()? };
-        let columns = known.columns.iter_mut().zip(names).zip(types).map(|((column, name), ty)| Ok((name, Reading { is_certain: ty.is_some() || column.kind != Kind::Nothing, ..column.reading(ty, &known.formats)? }))).collect::<Result<_>>()?;
+        let types = if options.columns.is_empty() { given_types(options, &names, asked)? } else { options.columns.iter().map(|(_, ty)| asked.named(ty).map(Some)).collect::<Result<_>>()? };
+        let columns = known.columns.iter_mut().zip(names).zip(types).map(|((column, name), ty)| Ok((name, Reading { is_certain: ty.is_some() || column.kind != Kind::Nothing, ..column.reading(ty, &known.formats, asked)? }))).collect::<Result<_>>()?;
         Ok((Json { columns: known.columns, rows: known.lines, order, excerpt: excerpts.copied().collect(), are_apart }, columns))
     }
 }
 
 impl Column {
     /// How to read it, if the query wants this type. That can change what's looked for in the file.
-    fn reading(&mut self, given: Option<Type>, formats: &[Option<GivenFormat>; 2]) -> Result<Reading> {
+    fn reading(&mut self, given: Option<Type>, formats: &[Option<GivenFormat>; 2], types: Types) -> Result<Reading> {
         let has_format = [0, 1].map(|kind| matches!(self.kind, Kind::Strings(_)) && self.has_format[kind] && formats[kind].is_some());
         let ty = match given {
             Some(ty) => ty,
             None if has_format[0] => Type::Date,
-            None if has_format[1] => formats[1].as_ref().expect("there's one").read.ty,
+            None if has_format[1] => formats[1].as_ref().expect("there's one").read.ty(),
             None => return Ok(Reading::plain(self.kind.ty())),
         };
         let format = if ty == Type::Date { &formats[0] } else if ty.is_timestamp() { &formats[1] } else { &None };
@@ -164,7 +162,7 @@ impl Column {
             _ => Kind::Raw,
         };
         let format = format.as_ref().filter(|_| self.kind != Kind::Raw).map(|format| format.written.clone());
-        Reading::of(self.kind.ty(), ReadAs { nulls: vec![], format, ty })
+        Reading::of(self.kind.ty(), ReadAs { nulls: vec![], format, ty }, types)
     }
 }
 
@@ -223,7 +221,7 @@ impl Known {
                     memory.start(string_end(bytes, place + 1)?.0 - place);
                     let text = string(bytes, place, &mut memory)?;
                     for (has_format, format) in column.has_format.iter_mut().zip(&self.formats) {
-                        *has_format &= format.as_ref().is_some_and(|format| format.read.read(text).is_some());
+                        *has_format &= format.as_ref().is_some_and(|format| format.read.fits(text));
                     }
                 }
             }
@@ -245,7 +243,7 @@ impl Known {
             }
             let missing = || {
                 // The way it's probably written.
-                let key = compiler::json_values::escaped(name.as_bytes());
+                let key = generate::lines::json::escaped(name.as_bytes());
                 Column { name: name.into(), kind: Kind::Nothing, keys: vec![key], last: 0, bytes: 0, next: None, has_format: [true; 2] }
             };
             let column = number.and_then(|number| all[number].take()).unwrap_or_else(missing);

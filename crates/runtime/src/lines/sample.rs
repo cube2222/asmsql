@@ -1,15 +1,9 @@
 //! Reads the first rows of a table, to find out its columns. And some lines from many places, to find out what the rows are like.
 
 use super::{Format, LineFile, Marks, in_line, marks, objects::{self, Objects, are_apart}, search::count, split::Before};
-use crate::{
-    Error, Result,
-    broken::{reading, require},
-    decompress::{Decompressor, Kind},
-    storage::{BoxFuture, End, FileBytes, InMemory, Storage},
-};
-use extension::{Fetched, sample::{PLACES, pick}};
 use futures_util::future::try_join_all;
-use ::kernels::generate::lines::LINES_SLACK;
+use ::kernels::{decompress::{Decompressor, Kind}, generate::lines::LINES_SLACK};
+use extension::{BoxFuture, End, Error, Fetched, FileBytes, InMemory, Result, Storage, reading, require, sample::{PLACES, pick}};
 use std::{io, ops::Range, sync::Arc};
 use tokio::task::JoinSet;
 
@@ -61,7 +55,7 @@ impl Sample {
             None => (&self.bytes, at),
             Some(Apart { file, added, .. }) => (file, at - added.partition_point(|added| *added < at)),
         };
-        Error::File(in_line(&self.name, self.before, count(&bytes[..at], b'\n'), at as u64, what))
+        Error::Unreadable(in_line(&self.name, self.before, count(&bytes[..at], b'\n'), at as u64, what))
     }
 }
 

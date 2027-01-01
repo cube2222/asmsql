@@ -115,9 +115,10 @@ impl<'a> SortOnDisk<'a> {
         if self.is_in_use() {
             return Ok(true);
         }
-        let needed = chunks.clone().map(|chunk| chunk.numbers.len() * 8).sum::<usize>() + more;
-        // A bit more, for what's only there for a moment.
-        if needed + needed / 16 <= self.rows.memory.left() {
+        let of_rows = chunks.clone().map(|chunk| chunk.numbers.len() * 8).sum::<usize>();
+        let needed = of_rows + more;
+        // Each row also gets the number of a part before it moves there. And a bit more, for what's only there for a moment.
+        if needed + of_rows / self.rows.size * size_of::<u16>() + needed / 16 <= self.rows.memory.left() {
             return Ok(false);
         }
         let rows: Vec<&[i64]> = chunks.map(|chunk| &chunk.numbers[..]).filter(|rows| !rows.is_empty()).collect();

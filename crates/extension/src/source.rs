@@ -21,7 +21,7 @@ pub struct SourceNames {
     pub schemes: &'static [&'static str],
     /// Its options, each with other names for the same.
     pub options: &'static [(&'static str, &'static [&'static str])],
-    /// The function in `FROM` that sends it a whole query, such as `postgres_query('shop', 'SELECT ...')`. It ends with `_query`. `None` if it has no queries of its own.
+    /// The function in `FROM` that sends it a whole query, such as `postgres_query('shop', 'SELECT ...')`. No other function may have the same name. `None` if it has no queries of its own.
     pub query: Option<&'static str>,
 }
 

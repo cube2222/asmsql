@@ -613,7 +613,8 @@ impl Engine {
     }
 
     fn entries(&self, sql: &str) -> Result<Vec<Entry>> {
-        Ok(compiler::commands(sql, self.options.init.as_ref(), self.options.time_zone, &self.formats)?)
+        let functions: Vec<&str> = self.sources.iter().filter_map(|kind| kind.names().query).collect();
+        Ok(compiler::commands(sql, self.options.init.as_ref(), self.options.time_zone, &self.formats, &functions)?)
     }
 
     fn run_entries(&self, entries: Vec<Entry>, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {

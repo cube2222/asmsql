@@ -31,7 +31,7 @@ pub struct Statement {
 impl Statement {
     /// For a script that is a single query.
     pub fn new(sql: &str, zone: Zone, formats: Formats) -> Result<Statement> {
-        let mut commands: Vec<_> = commands(sql, None, zone, formats)?.into_iter().map(|entry| entry.command).filter(Command::returns_rows).collect();
+        let mut commands: Vec<_> = commands(sql, None, zone, formats, &[])?.into_iter().map(|entry| entry.command).filter(Command::returns_rows).collect();
         match (commands.pop(), &commands[..]) {
             (Some(Command::Query(statement)), []) => Ok(statement),
             _ => unsupported("anything but a single query here"),
@@ -395,11 +395,11 @@ pub(super) fn tokenized(sql: &str) -> Result<Vec<TokenWithSpan>> {
 
 /// Parses a query.
 pub(super) fn with_syntax(tokens: Vec<TokenWithSpan>) -> Result<Box<ast::Query>> {
-    with_attached(tokens, &HashSet::new())
+    with_attached(tokens, &HashSet::new(), &[])
 }
 
-/// The same if something was attached with these names.
-pub(super) fn with_attached(tokens: Vec<TokenWithSpan>, attached: &HashSet<String>) -> Result<Box<ast::Query>> {
+/// The same if something was attached with these names, and there are these functions for its queries.
+pub(super) fn with_attached(tokens: Vec<TokenWithSpan>, attached: &HashSet<String>, functions: &[&str]) -> Result<Box<ast::Query>> {
     // The parser only knows `TABLE t` within a query.
     let is_table = tokens.iter().find(|token| !matches!(token.token, Token::Whitespace(_))).is_some_and(|token| matches!(&token.token, Token::Word(word) if word.keyword == Keyword::TABLE));
     let tokens = if is_table { [&[TokenWithSpan::wrap(Token::LParen)][..], &tokens, &[TokenWithSpan::wrap(Token::RParen)]].concat() } else { tokens };
@@ -409,7 +409,7 @@ pub(super) fn with_attached(tokens: Vec<TokenWithSpan>, attached: &HashSet<Strin
     let is_too_deep = |error: &ParserError| *error == ParserError::RecursionLimitExceeded || brackets > DEEPEST;
     let mut statements = depth::while_parsing(nodes, || parser(tokens).parse_statements()).map_err(|error| if is_too_deep(&error) { Error::TooDeep } else { error.into() })?;
     let (Some(ast::Statement::Query(mut query)), None) = (statements.pop(), statements.pop()) else { return unsupported("anything but a query here") };
-    attached::join_names(&mut query, attached)?;
+    attached::join_names(&mut query, attached, functions)?;
     file_names::join_parts(&mut query);
     Ok(query)
 }

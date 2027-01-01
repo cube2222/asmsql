@@ -85,8 +85,8 @@ fn has_filters(tokens: &[TokenWithSpan]) -> bool {
     tokens.iter().any(|token| matches!(&token.token, Token::Word(word) if words.iter().any(|other| word.value.eq_ignore_ascii_case(other))))
 }
 
-/// Everything in a script that something has to run for. The time zone is the one of the session.
-pub fn commands(sql: &str, init: Option<&Init>, zone: Zone, formats: Formats) -> Result<Vec<Entry>> {
+/// Everything in a script that something has to run for. The time zone is the one of the session, and `functions` are those in `FROM` that send a whole query to a source, in lowercase.
+pub fn commands(sql: &str, init: Option<&Init>, zone: Zone, formats: Formats, functions: &[&str]) -> Result<Vec<Entry>> {
     let about_quotes = |sql: &str, error: Error| if let Error::Syntax(_) = error { file_names::without_quotes(sql, formats).unwrap_or(error) } else { error };
     let in_init = |Init { name, sql }: &Init, error: Error| Error::InFile { name: name.clone(), error: Box::new(about_quotes(sql, error)) };
     let first = init.map_or(Ok(vec![]), |init| tokenized(&init.sql).map_err(|error| in_init(init, error)))?;
@@ -96,7 +96,7 @@ pub fn commands(sql: &str, init: Option<&Init>, zone: Zone, formats: Formats) ->
     // Whatever goes through a syntax tree calls itself, also when it's copied or dropped. Only the ones that this returns can't be too deep.
     depth::while_parsing(nodes, || {
         let seed = Cell::new(random::any_seed());
-        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), attached: HashSet::new(), unchecked: vec![], used: vec![], entries: vec![], init, is_first: true, zone, formats, seed };
+        let mut script = Script { views: HashMap::new(), tables: HashSet::new(), attached: HashSet::new(), unchecked: vec![], used: vec![], entries: vec![], init, is_first: true, zone, formats, functions, seed };
         if let Some(init) = init {
             first.into_iter().try_for_each(|tokens| script.add_first(tokens)).map_err(|error| in_init(init, error))?;
         }
@@ -124,6 +124,7 @@ struct Script<'a> {
     is_first: bool,
     zone: Zone,
     formats: Formats<'a>,
+    functions: &'a [&'a str],
     /// The one of the last statement, see [`random`].
     seed: Cell<i64>,
 }
@@ -266,7 +267,7 @@ impl Script<'_> {
             self.tables.insert(key);
             return Ok(());
         }
-        let (has_filters, query) = (has_filters(tokens.0), with_attached(tokens.0.to_vec(), &self.attached)?);
+        let (has_filters, query) = (has_filters(tokens.0), with_attached(tokens.0.to_vec(), &self.attached, self.functions)?);
         // The others are about what had this name before.
         if is_there || self.unchecked.iter().any(|name| self.views[name].tables.contains(&key)) {
             self.check_views()?;
@@ -302,7 +303,7 @@ impl Script<'_> {
     /// A query with all views that it needs.
     fn statement(&mut self, tokens: Vec<TokenWithSpan>) -> Result<Statement> {
         let mut has_filters = has_filters(&tokens);
-        let mut query = with_attached(tokens, &self.attached)?;
+        let mut query = with_attached(tokens, &self.attached, self.functions)?;
         let needed = self.needed(&names_of_tables(&query))?;
         self.used = needed.iter().filter(|name| self.views[*name].is_first).cloned().collect();
         if !needed.is_empty() {

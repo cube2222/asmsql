@@ -469,6 +469,21 @@ CPU time in ms for 600,000 objects with 100 bytes each, or as many arrays of ite
 - **16 parts for `runtime`** could only make its tests faster, and a change there takes 291 s instead of 122.
 - **LLD saves up to 52 s for everything together after a change,** and hardly anything for a build from nothing.
 
+**What it adds up to,** for `cargo test --workspace --no-run` with two compilers at once (2027-01-01). The CPU time is more reliable than the clock, because other jobs ran meanwhile:
+
+| | Before | After |
+|---|---|---|
+| Everything from nothing, CPU time | 1,272 s | 1,026 s |
+| On the clock | 648 s | 543 s |
+| A line in `compiler`, CPU time | 308 s | 37 to 61 s |
+| A line in `runtime` | 465 s | 122 s |
+| A line in a test of `compiler` | 10 s | 14 s, because all of them are one program |
+| Size of `target` | 11.7 GB | 6.3 GB |
+
+- **The 22 test programs of `compiler` had 2.2 GB.** As a single one, they have 131 MB.
+- **Compressing debug information saves another 2.2 GB.** After a line in `compiler`, a build took 77 and 76 s instead of 115 and 88, because much of it was waiting for the disk. It has to be zlib: with zstd, backtraces lose their line numbers.
+- **One program each for `postgres` and `vortex`** would save about 0.8 GB more, and up to 25 s of linking after a change. They have 12 and 5 programs.
+
 **Would splitting the `compiler` crate help?** After changing a constant in `joins/`, building it takes 44 s of CPU time with incremental builds, and all tests 60 s. Without them, it's 70 and 378 s. (Quiet Graviton5 with 4 cores, 2026-12-26)
 
 - **Incremental builds gain most,** but need several GB more for each workspace.

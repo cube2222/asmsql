@@ -1,5 +1,5 @@
 //! Reads [Vortex](https://docs.vortex.dev/specs/file-format) files. What's in them is in our [notes](../../../docs/research/20261230-vortex.md), and how they are read in the
-//! [design](../../../docs/workdocs/vortex.md).
+//! [page about it](../../../docs/architecture/vortex.md).
 //!
 //! ```text
 //! VortexFormat        everything that the engine asks: opening files, tables, parts for threads, and batches

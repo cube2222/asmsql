@@ -453,6 +453,22 @@ CPU time in ms for 600,000 objects with 100 bytes each, or as many arrays of ite
 
 **What helped,** in CPU time for the `compiler` library (2026-12-25): compiling the walk over the syntax tree only once took it from 139 to 109 s. Before, each of our visitors had its own copy, together 63% of the machine code. Less debug info and only 4 parts for each crate took it to 65 s.
 
+**How many parts a crate is compiled in matters most after a small change.** By default, Rust optimizes the parts of a crate together (ThinLTO), and we had 4 of them. So after one changed line, nearly everything was compiled again. CPU time for the `compiler` crate with its unit tests, after one line in `text/blobs.rs` and one in `front_end/expression.rs` (2026-12-31, Graviton5, single runs next to other jobs):
+
+| Parts | Optimized together | From nothing | After a change | Its unit tests |
+|---|---|---|---|---|
+| 4 | Yes | 140 s | 117 and 135 s | 20 s |
+| 16 | Yes | 174 | 101 and 134 | 20 |
+| 4 | No | 111 | 97 and 96 | 23 |
+| 16 | No | 119 | 10 and 65 | 25 |
+| 64 | No | 143 | 27 and 46 | 26 |
+| **256, the default** | **No** | 152 | **5 and 21** | 26 |
+
+- **In return, tests get slower,** whole queries by about 8%. Generic functions get a part of their own, so small ones such as `fill` aren't inlined anymore.
+- **`opt-level = 1` didn't help.** It saved 15% for this crate alone, but hardly anything for all of them together, and programs got larger.
+- **16 parts for `runtime`** could only make its tests faster, and a change there takes 291 s instead of 122.
+- **LLD saves up to 52 s for everything together after a change,** and hardly anything for a build from nothing.
+
 **Would splitting the `compiler` crate help?** After changing a constant in `joins/`, building it takes 44 s of CPU time with incremental builds, and all tests 60 s. Without them, it's 70 and 378 s. (Quiet Graviton5 with 4 cores, 2026-12-26)
 
 - **Incremental builds gain most,** but need several GB more for each workspace.

@@ -55,6 +55,15 @@ until flock 8; starts; do flock -u 8; sleep 1 8>&- 9>&-; done
 exec 8>&-
 while [ "$(memory MemAvailable)" -lt $needed ]; do sleep 2 9>&-; done
 
+# With other settings for builds, cargo makes everything again, and what's there would stay next to it, about 10 GB.
+if [ "$1" = cargo ] && [ -e .cargo/config.toml ]; then
+  settings=$(cat .cargo/config.toml <(sed -n '/^\[profile/,$p' Cargo.toml) | grep -v '^#' | sha256sum)
+  if [ -e target/debug ] && [ "$(cat target/settings 2> /dev/null)" != "$settings" ]; then
+    echo "heavy.sh: the settings for builds have changed, so everything in target/debug is built again" >&2
+    rm -rf target/debug
+  fi
+  mkdir -p target && echo "$settings" > target/settings
+fi
 # Cargo never removes what it keeps for building a crate again faster. Whenever something that the crate depends on changes, there's a new set of several hundred MB, and mostly, nobody
 # needs the old one anymore.
 [ "$1" = cargo ] && find target/*/incremental -mindepth 1 -maxdepth 1 -mmin +75 -exec rm -rf {} + 2> /dev/null

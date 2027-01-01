@@ -1,13 +1,11 @@
 //! Compares the kernels for functions of strings with simple versions.
 
-mod kernels;
-
+use crate::common::{Random, Row, Views, applied, check, check_rows, text};
 use backend::{Builder, Kernel, P, Pool};
 use compiler::{
     Bytes, CalculatedRegex, Case, blobs, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad, Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_DECODE_SLACK, TEXT_SLACK, TextDecodeFn, TextDecoder, TextEnd, TextFn,
     TextForms, TextFunction, TextInput, TextList, TextNumbers, TextRange, TextWork, Translate, Trim, Type, WorkSize, Zone, compare_columns, compare_texts, error_at, parse_text, run_text,
 };
-use kernels::{Random, Row, Views, applied, check, check_rows, text};
 use std::{ops::Range, ptr::{null, null_mut}};
 
 /// Strings that often only differ in a single place. Some are the same as an earlier one.

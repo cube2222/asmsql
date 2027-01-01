@@ -1,5 +1,6 @@
 //! Compares the kernels for values in JSON with what the texts were made from, and with simple versions.
 
+use crate::common::{self, Row, applied, check_rows};
 use backend::{Function, Kernel, Pool};
 use compiler::{
     Bytes, JsonFunction, JsonRecord, RowFunction, TEXT_SLACK, TextFn, TextFunction, TextWork, Type, Zone, error_bytes,
@@ -8,10 +9,7 @@ use compiler::{
     run_text,
 };
 use extension::Unread;
-use kernels::{Row, applied, check_rows};
 use std::{ffi::c_void, fmt::Debug, ops::Range, ptr::{null, null_mut}};
-
-mod kernels;
 
 struct Random(u64);
 
@@ -658,7 +656,7 @@ fn changes() {
             Row { texts: [vec![text.into_bytes()], others].concat(), ..Row::default() }
         }).collect();
         let function = RowFunction::Json(change);
-        let mut others = kernels::Random(random.next());
+        let mut others = common::Random(random.next());
         let interpreted = round % 3 == 0;
         let left_out = check_rows(function, &rows, interpreted, &mut others, &|row| Some(applied(function, row)));
         if interpreted && !escapes {
@@ -674,7 +672,7 @@ fn changes() {
             texts[number] = damage(&texts[number], &mut random);
             Row { texts, ..Row::default() }
         }).collect();
-        kernels::interpret_rows(function, &broken, &mut others);
+        common::interpret_rows(function, &broken, &mut others);
     }
     // Each with how many the kernel left out, how many were changed, and how many there were.
     assert!(counts.values().all(|[left_out, changed, all]| left_out * 3 < all * 2 && changed * 20 > *all), "{counts:?}");

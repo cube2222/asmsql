@@ -1,10 +1,8 @@
 //! Compares the kernels for large decimals with plain Rust.
 
-mod kernels;
-
+use crate::common::{self, Random, Row, Views, applied, check_rows};
 use backend::{Kernel, Pool};
 use compiler::{Arithmetic, Bytes, RowFunction, TextFn, TextFunction, TextWork, large::{LARGEST, LONGEST, LargeFunction, LargeKind, is_short, to_bytes}};
-use kernels::{Random, Row, Views, applied, check_rows};
 use std::ptr::null_mut;
 
 const CALCULATIONS: [Arithmetic; 3] = [Arithmetic::Add, Arithmetic::Subtract, Arithmetic::Multiply];
@@ -156,7 +154,7 @@ fn from_texts() {
         let function = TextFunction::LargeDecimal { digits, scale: random.below(digits as usize + 1) as u8 };
         let texts: Vec<Vec<u8>> = (0..200).map(|_| written(random)).collect();
         let views = Views::new(&texts, random);
-        kernels::check(&function, &texts, &views, round % 10 == 0, |_| true);
+        common::check(&function, &texts, &views, round % 10 == 0, |_| true);
     }
 }
 

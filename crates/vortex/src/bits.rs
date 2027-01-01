@@ -99,10 +99,14 @@ impl Bits {
                 words.iter_mut().zip(second).for_each(|(word, second)| *word &= second);
             }
             Bits::Runs { ends, offset, each } => {
+                // Most runs have a value, and they can be short, so only the others are written one by one.
+                fill(words, at..at + rows.len(), true);
                 let (mut row, mut run) = (rows.start, ends.partition_point(|end| *end as usize <= rows.start + offset));
                 while row < rows.end {
                     let end = (ends[run] as usize - offset).min(rows.end);
-                    fill(words, at + row - rows.start..at + end - rows.start, each[run]);
+                    if !each[run] {
+                        fill(words, at + row - rows.start..at + end - rows.start, false);
+                    }
                     (row, run) = (end, run + 1);
                 }
             }

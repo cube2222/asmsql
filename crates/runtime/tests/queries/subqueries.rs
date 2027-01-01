@@ -595,6 +595,15 @@ impl Generator<'_> {
         if depth > 0 && self.below(4) == 0 {
             return self.scalar(kind, &Self::names_of_groups(groups), depth - 1);
         }
+        if kind == Kind::Text && self.below(2) == 0 {
+            // A text that's a part of the query, and only chosen once the group is complete.
+            let (number, limit) = (self.of_groups(Kind::Number, groups, 0), self.constant(Kind::Number));
+            return match self.below(3) {
+                0 => format!("CASE WHEN {number} > {limit} THEN 'a longer text with 2' ELSE 'this one is for all others' END"),
+                1 => format!("substring('some words that are a part of the query', (1 + abs({number}) % 9)::BIGINT)"),
+                _ => format!("coalesce({}, 'instead of nothing, a longer text')", self.column(kind, groups).unwrap_or_else(|| format!("CASE WHEN {number} > {limit} THEN 'a longer text with 1' END"))),
+            };
+        }
         self.column(kind, groups).unwrap_or_else(|| self.constant(kind))
     }
 

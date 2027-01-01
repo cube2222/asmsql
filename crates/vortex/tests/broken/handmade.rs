@@ -48,6 +48,7 @@ pub const HANDMADE: &[(&str, bool, fn() -> Vec<u8>)] = &[
     ("very many rows with a dictionary of very many equal texts", true, || single_of(Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &[("vortex.dict", vec![(1, 1 << 38), (2, 3)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], vec![0x3a, 1, b'a'])], 1 << 39, &[])),
     ("a dictionary of plain texts", true, || plain_texts(200)),
     ("several pieces of these", true, || pieces_of_texts(5, 700)),
+    ("several pieces of numbers with a dictionary", true, || pieces_of_numbers(5, 5000)),
     ("an empty dictionary, and only nulls", true, || single(&[("vortex.dict", vec![(1, 0), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x08, 0]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
     ("a code that isn't in its dictionary", false, || single(&[("vortex.dict", vec![(1, 5), (2, 0)], vec![1, 2], vec![]), (CONSTANT, vec![], vec![], vec![0x20, 9]), (CONSTANT, vec![], vec![], NUMBER.to_vec())], 100, &[])),
 ];
@@ -104,9 +105,30 @@ pub fn pieces_of_texts(pieces: usize, rows: u64) -> Vec<u8> {
         ("vortex.primitive", vec![], vec![], ends.flat_map(u32::to_le_bytes).collect()),
     ];
     let (segment, names) = array_of(&nodes, &[]);
-    let piece = || Flat::Table(vec![Some(Flat::Number(0, 2)), Some(Flat::Number(rows, 8)), None, None, Some(Flat::Numbers(vec![0], 4))]);
-    let layout = if pieces == 1 { piece() } else { Flat::Table(vec![Some(Flat::Number(1, 2)), Some(Flat::Number(rows * pieces as u64, 8)), None, Some(Flat::Several((0..pieces).map(|_| piece()).collect()))]) };
-    file_with(&Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &layout.write(), Some(segment), &names, &["vortex.flat", "vortex.chunked"])
+    in_pieces(&Flat::Table(vec![Some(Flat::Number(5, 1)), Some(Flat::Table(vec![]))]).write(), &vec![0; pieces], rows, &[segment], &names)
+}
+
+/// Several pieces of numbers with so many rows each, and a dictionary of their own. In piece 2, it has 200, 201 and 202, which come in turns.
+pub fn pieces_of_numbers(pieces: usize, rows: u64) -> Vec<u8> {
+    let (segments, names): (Vec<_>, Vec<_>) = (0..pieces as i64)
+        .map(|piece| {
+            let nodes: Vec<Node> = vec![
+                ("vortex.dict", vec![(1, 3), (2, 0)], vec![1, 2], vec![]),
+                ("vortex.primitive", vec![], vec![], (0..rows).map(|row| (row % 3) as u8).collect()),
+                ("vortex.primitive", vec![], vec![], (0..3).flat_map(|code| (100 * piece + code).to_le_bytes()).collect()),
+            ];
+            array_of(&nodes, &[])
+        })
+        .unzip();
+    in_pieces(&number_type(), &(0..pieces as u64).collect::<Vec<_>>(), rows, &segments, &names[0])
+}
+
+/// A file with a column in several pieces. `of_pieces` are the numbers of their segments.
+fn in_pieces(ty: &[u8], of_pieces: &[u64], rows: u64, segments: &[Vec<u8>], names: &[&str]) -> Vec<u8> {
+    let piece = |segment: &u64| Flat::Table(vec![Some(Flat::Number(0, 2)), Some(Flat::Number(rows, 8)), None, None, Some(Flat::Numbers(vec![*segment], 4))]);
+    let all = || Flat::Table(vec![Some(Flat::Number(1, 2)), Some(Flat::Number(rows * of_pieces.len() as u64, 8)), None, Some(Flat::Several(of_pieces.iter().map(piece).collect()))]);
+    let layout = if let [only] = of_pieces { piece(only) } else { all() };
+    file_with(ty, &layout.write(), segments, names, &["vortex.flat", "vortex.chunked"])
 }
 
 pub const PLAIN: [&str; 3] = ["a text that's too long for sixteen bytes", "short", "another one that has to be somewhere else"];
@@ -152,10 +174,10 @@ fn whole_number() -> Flat {
 
 /// Puts a file together.
 fn file(ty: &[u8], layout: &[u8], segment: Option<Vec<u8>>, encodings: &[&str]) -> Vec<u8> {
-    file_with(ty, layout, segment, encodings, &["vortex.flat"])
+    file_with(ty, layout, &[segment.unwrap_or_default()], encodings, &["vortex.flat"])
 }
 
-fn file_with(ty: &[u8], layout: &[u8], segment: Option<Vec<u8>>, encodings: &[&str], layouts: &[&str]) -> Vec<u8> {
+fn file_with(ty: &[u8], layout: &[u8], segments: &[Vec<u8>], encodings: &[&str], layouts: &[&str]) -> Vec<u8> {
     let names = |names: &[&str]| Some(Flat::Several(names.iter().map(|name| Flat::Table(vec![Some(Flat::Bytes(name.as_bytes().to_vec(), None))])).collect()));
     let mut out = b"VTXF".to_vec();
     let mut add = |bytes: &[u8]| {
@@ -163,8 +185,8 @@ fn file_with(ty: &[u8], layout: &[u8], segment: Option<Vec<u8>>, encodings: &[&s
         out.extend(bytes);
         (start, bytes.len() as u64)
     };
-    let (start, len) = add(&segment.unwrap_or_default());
-    let footer = Flat::Table(vec![names(encodings), names(layouts), Some(Flat::Structs(vec![vec![(start, 8), (len, 4), (0, 4)]]))]).write();
+    let segments = segments.iter().map(|segment| add(segment)).map(|(start, len)| vec![(start, 8), (len, 4), (0, 4)]).collect();
+    let footer = Flat::Table(vec![names(encodings), names(layouts), Some(Flat::Structs(segments))]).write();
     let places = [add(ty), add(layout), (0, 0), add(&footer)];
     let place = |(start, len): (u64, u64)| (len > 0).then(|| Flat::Table(vec![Some(Flat::Number(start, 8)), Some(Flat::Number(len, 4))]));
     let postscript = Flat::Table(places.into_iter().map(place).collect()).write();
@@ -189,11 +211,11 @@ pub fn with_types(types: &[(&str, u64, &[u64])]) -> Vec<u8> {
 }
 
 fn with_layout(layout: Vec<u8>) -> Vec<u8> {
-    file_with(&number_type(), &layout, None, &[], &["vortex.chunked"])
+    file_with(&number_type(), &layout, &[vec![]], &[], &["vortex.chunked"])
 }
 
 fn with_type(ty: Vec<u8>) -> Vec<u8> {
-    file_with(&ty, &Flat::Table(vec![None]).write(), None, &[], &["vortex.chunked"])
+    file_with(&ty, &Flat::Table(vec![None]).write(), &[vec![]], &[], &["vortex.chunked"])
 }
 
 fn with_array(array: Vec<u8>) -> Vec<u8> {

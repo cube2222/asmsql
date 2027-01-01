@@ -9,7 +9,7 @@ use crate::{
     types::{DType, Kind, Meaning, Number, Shape, Step, Unit},
     values::{Content, Decoded, Elements, Room, Values},
 };
-use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, broken, require};
+use extension::{BATCH, Bytes, ColumnBatch, ColumnType, NumberDictionary, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, broken, require};
 use std::{cell::RefCell, collections::HashMap, ops::Range, ptr::null, sync::Arc};
 
 /// Some rows that follow each other, of which any column can be read. What was read is valid as long as this exists, and the entries of dictionaries as long as all [batches](Batches).
@@ -103,6 +103,44 @@ impl<'b, 'a> Batch<'b, 'a> {
             }
         };
         Ok(Some(extension::Values::Rows(self.keep(stored))))
+    }
+
+    /// The dictionary of a column with numbers, if it's the same one for all rows. Its entries stay where they are for as long as the batches.
+    pub fn dictionary(&mut self, column: usize) -> Result<Option<NumberDictionary>> {
+        if self.from.stored_as(column) == ColumnType::Text {
+            return Ok(None);
+        }
+        let (mut entries, mut is_same) = (None, true);
+        let is_fast = self.from.pieces(column, self.rows.clone(), |piece, _, _| {
+            let Some(of_piece) = piece.numbers().entries().filter(|_| is_same) else { return is_same = false };
+            is_same = Arc::ptr_eq(entries.get_or_insert_with(|| of_piece.clone()), of_piece);
+            self.from.keep_dictionary(piece);
+        })?;
+        Ok(entries.filter(|_| is_fast && is_same).and_then(|entries| entries.dictionary()))
+    }
+
+    /// A column with a [dictionary](Self::dictionary), with one of these numbers for each entry in place of its value, and 0 for nulls. Or its codes, and then it also says which rows are null.
+    pub fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: Option<&[u32]>) -> Result<ColumnBatch> {
+        let mut space = self.from.spaces.int32.borrow_mut().pop().unwrap_or_default();
+        let mut valid = None;
+        self.from.pieces(column, self.rows.clone(), |piece, of_piece, at| {
+            let (column, segment) = (piece.numbers(), self.from.segment(piece.segment));
+            if let Some(numbers) = numbers {
+                return column.write_as(segment, of_piece, numbers, &mut space, at);
+            }
+            column.write_codes(segment, of_piece.clone(), &mut space, at);
+            self.add_valid(&column.valid, segment, of_piece, at, &mut valid);
+        })?;
+        let mut count = self.rows.len();
+        if let Some(rows) = rows {
+            Rows { all: 0..count, some: Some(rows) }.pick(space.numbers_mut());
+            (valid, count) = (only_some(valid, rows), rows.len());
+        }
+        if let Some(valid) = &valid {
+            let all = space.numbers_mut()[..count].chunks_mut(64).zip(valid).filter(|(_, valid)| **valid != u64::MAX);
+            all.for_each(|(codes, valid)| codes.iter_mut().enumerate().for_each(|(i, code)| *code &= -((valid >> i & 1) as i32)));
+        }
+        Ok(self.keep(Stored { values: Numbers::Int32(space), valid, _bytes: vec![] }))
     }
 
     /// Which rows match a pattern of a column with texts, see [`extension::ReadBatch::matching`].

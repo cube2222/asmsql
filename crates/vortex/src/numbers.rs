@@ -15,10 +15,13 @@ use crate::{
     types::{DType, Kind, Meaning, Number, Unit},
     values::Room,
 };
-use extension::{BATCH, ColumnType, Type, broken, require};
+use extension::{NumberDictionary, BATCH, ColumnType, Type, broken, require};
 use std::{
     ops::Range,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 
 /// A piece of a column, from a single segment.
@@ -36,6 +39,8 @@ pub struct Column {
     pub valid: Bits,
     /// What's known about numbers that are unpacked.
     known: Known,
+    /// The dictionary that its numbers are from, and the codes with 32 bits. Those of nulls have an entry as well, which means nothing.
+    dictionary: Option<(Arc<Entries>, Box<Column>)>,
 }
 
 /// About numbers that nobody has looked at yet, apart from the [others](Others).
@@ -158,6 +163,8 @@ impl<T: Stored> Space<T> {
 
 /// The values of a dictionary.
 pub struct Entries {
+    /// No others have the same one.
+    number: u64,
     /// As in a batch.
     values: Vec<i64>,
     valid: Option<Arc<Vec<bool>>>,
@@ -260,7 +267,7 @@ impl Target<'_> {
 impl Column {
     /// `None` if there's no fast way.
     pub fn of(array: &Array, target: Target, segment: &[u8], room: &Room) -> Option<Self> {
-        let simple = |numbers: Numbers, valid: Bits| Column { len: array.len, bits: target.bits(), numbers, others: vec![], times: 1, limits: None, valid, known: Known::Nothing };
+        let simple = |numbers: Numbers, valid: Bits| Column { len: array.len, bits: target.bits(), numbers, others: vec![], times: 1, limits: None, valid, known: Known::Nothing, dictionary: None };
         let valid = |valid| Bits::of_valid(valid, segment, room);
         Some(match &array.encoding {
             Encoding::Nulls => simple(Numbers::Same(0), Bits::All(false)),
@@ -344,6 +351,11 @@ impl Column {
         })
     }
 
+    /// The entries that its numbers are from, if they are from a dictionary.
+    pub fn entries(&self) -> Option<&Arc<Entries>> {
+        self.dictionary.as_ref().map(|(entries, _)| entries)
+    }
+
     /// Numbers that belong to the entries of a dictionary.
     pub fn of_codes(codes: &Array, entries: Arc<Entries>, segment: &[u8], room: &Room) -> Option<Self> {
         let (len, count) = (codes.len, entries.values.len());
@@ -381,36 +393,44 @@ impl Column {
             });
             let others = others.collect();
             let numbers = building.numbers(steps, arguments, Some(Dictionary { table, first }));
-            Some(Column { len, bits: entries.bits, numbers, others, times: 1, limits: None, valid: building.valid, known: Known::Among(entries.clone()) })
+            Some(Column { len, bits: entries.bits, numbers, others, times: 1, limits: None, valid: building.valid, known: Known::Among(entries.clone()), dictionary: None })
         });
         let of_entries = |codes: Column| Bits::OfEntries { codes: Arc::new(codes), each: entries.valid.clone().expect("only if there are nulls") };
-        Some(match fast {
-            Some(column) if entries.valid.is_none() => column,
-            Some(column) => column.and_valid(of_entries(Column::of(codes, Target::Places, segment, room)?)),
-            None => {
-                let codes_of = || Column::of(codes, Target::Places, segment, room);
-                let codes = codes_of()?;
-                let mut valid = codes.valid.clone();
-                if entries.valid.is_some() {
-                    valid = valid.and(of_entries(codes_of()?));
-                }
-                // Every run has a single value.
-                let of_runs = if let Column { numbers: Numbers::Runs { values, .. }, others, .. } = &codes && others.is_empty() { values.iter().map(|code| entries.values.get(*code as usize).copied()).collect() } else { None };
-                let numbers = match (of_runs, codes) {
-                    (Some(values), Column { numbers: Numbers::Runs { ends, offset, .. }, .. }) => Numbers::Runs { ends, offset, values },
-                    (_, codes) => {
-                        let chain = Chain { source: Source::Plain { word: 64 }, steps: vec![Step::LookUp { to: entries.bits }] };
-                        let kernel = Kernel::new(chain, vec![0], Some(Dictionary { table: entries.table.clone(), first: 0 }));
-                        Numbers::Codes { codes: Box::new(codes), values: entries.clone(), kernel }
-                    }
-                };
-                Column { len, bits: entries.bits, numbers, others: vec![], times: 1, limits: None, valid, known: Known::Nothing }
+        if let Some(mut column) = fast {
+            if entries.valid.is_some() {
+                column = column.and_valid(of_entries(Column::of(codes, Target::Places, segment, room)?));
             }
-        })
+            let codes = Column::of(codes, Target::Codes(count), segment, room);
+            return Some(Column { dictionary: codes.map(|codes| (entries, Box::new(codes))), ..column });
+        }
+        let codes_of = || Column::of(codes, Target::Places, segment, room);
+        let codes = codes_of()?;
+        let column = |numbers: Numbers, valid: Bits, dictionary| Column { len, bits: entries.bits, numbers, others: vec![], times: 1, limits: None, valid, known: Known::Nothing, dictionary };
+        // Every run has a single value.
+        if let Column { numbers: Numbers::Runs { ends, offset, values: codes_of_runs }, others, valid, .. } = &codes
+            && others.is_empty()
+            && let Some(values) = codes_of_runs.iter().map(|code| entries.values.get(*code as usize).copied()).collect()
+        {
+            let (ends, offset, mut valid) = (ends.clone(), *offset, valid.clone());
+            if let Some(each) = &entries.valid {
+                valid = valid.and(Bits::Runs { ends: ends.clone(), offset, each: codes_of_runs.iter().map(|code| each[*code as usize]).collect() });
+            }
+            let only_codes = Column::codes(Numbers::Runs { ends: ends.clone(), offset, values: codes_of_runs.clone() }, vec![], len);
+            return Some(column(Numbers::Runs { ends, offset, values }, valid, Some((entries.clone(), Box::new(only_codes)))));
+        }
+        let mut valid = codes.valid.clone();
+        if entries.valid.is_some() {
+            valid = valid.and(of_entries(codes_of()?));
+        }
+        let chain = Chain { source: Source::Plain { word: 64 }, steps: vec![Step::LookUp { to: entries.bits }] };
+        let kernel = Kernel::new(chain, vec![0], Some(Dictionary { table: entries.table.clone(), first: 0 }));
+        Some(column(Numbers::Codes { codes: Box::new(codes), values: entries.clone(), kernel }, valid, None))
     }
 
+    /// Only these rows aren't null, and that's the same for its codes.
     fn and_valid(self, valid: Bits) -> Self {
-        Column { valid: self.valid.and(valid), ..self }
+        let dictionary = self.dictionary.map(|(entries, codes)| (entries, Box::new(codes.and_valid(valid.clone()))));
+        Column { valid: self.valid.and(valid), dictionary, ..self }
     }
 
     /// Which run each row belongs to, as a code.
@@ -426,7 +446,7 @@ impl Column {
     }
 
     fn codes(numbers: Numbers, others: Vec<Others>, len: usize) -> Self {
-        Column { len, bits: 32, numbers, others, times: 1, limits: None, valid: Bits::All(true), known: Known::Nothing }
+        Column { len, bits: 32, numbers, others, times: 1, limits: None, valid: Bits::All(true), known: Known::Nothing, dictionary: None }
     }
 
     /// Where runs end, all of them at once.
@@ -473,9 +493,31 @@ impl Entries {
             ..=64 if bytes <= 2 => Some((64, bytes, added)),
             _ => None,
         };
-        let mut entries = Entries { values, valid, table: Arc::new(Table::Int32(vec![])), small, bits };
+        static NUMBER: AtomicU64 = AtomicU64::new(1);
+        let mut entries = Entries { number: NUMBER.fetch_add(1, Relaxed), values, valid, table: Arc::new(Table::Int32(vec![])), small, bits };
         entries.table = Arc::new(entries.table_with(entries.values.len().next_power_of_two()));
         entries
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, code: usize) -> i64 {
+        match &*self.table {
+            Table::Int32(values) => values[code] as i64,
+            Table::Int64(values) => values[code],
+            Table::Bytes { .. } => unreachable!("that's only for a kernel"),
+        }
+    }
+
+    /// For the engine. `None` if there are no entries.
+    pub fn dictionary(&self) -> Option<NumberDictionary> {
+        let entries = match &*self.table {
+            Table::Int32(values) => values.as_ptr().cast(),
+            Table::Int64(values) => values.as_ptr().cast(),
+            Table::Bytes { .. } => unreachable!("that's only for a kernel"),
+        };
+        let count = self.values.len();
+        // Each code is compared with the number of entries.
+        (count > 0).then_some(NumberDictionary { entries, count, number: self.number, codes: count })
     }
 
     /// Up to which code the table has an entry.
@@ -647,7 +689,7 @@ impl Building {
         let valid = std::mem::replace(&mut self.valid, Bits::All(true));
         if let Some(value) = self.same {
             let (value, limits) = target.of_most(value);
-            return Some(Column { len, bits, numbers: Numbers::Same(value), others, times: 1, limits, valid, known: Known::Nothing });
+            return Some(Column { len, bits, numbers: Numbers::Same(value), others, times: 1, limits, valid, known: Known::Nothing, dictionary: None });
         }
         let [low, high] = self.range;
         self.pending += added;
@@ -662,7 +704,7 @@ impl Building {
         (self.steps.len() <= MOST_STEPS).then_some(())?;
         let numbers = self.numbers(self.steps.clone(), self.arguments.clone(), None);
         let known = if self.is_float || !is_inside { Known::Nothing } else { Known::Between([(low * times as i128) as i64, (high * times as i128) as i64]) };
-        Some(Column { len, bits, numbers, others, times, limits, valid, known })
+        Some(Column { len, bits, numbers, others, times, limits, valid, known, dictionary: None })
     }
 }
 
@@ -813,6 +855,35 @@ impl Column {
             self.write(segment, row..row + 1, space, 0);
         }
         space.numbers()[0].to_i64()
+    }
+
+    /// The codes of a column with a [dictionary](Self::entries). Those of nulls mean nothing.
+    pub fn write_codes(&self, segment: &[u8], rows: Range<usize>, space: &mut Space<i32>, at: usize) {
+        self.dictionary.as_ref().expect("it has one").1.write(segment, rows, space, at);
+    }
+
+    /// The same with one of these numbers in place of each code, and 0 for nulls.
+    pub fn write_as(&self, segment: &[u8], rows: Range<usize>, numbers: &[u32], space: &mut Space<i32>, at: usize) {
+        let (entries, codes) = self.dictionary.as_ref().expect("it has one");
+        if rows.is_empty() {
+            return;
+        }
+        let number = |code: usize| if entries.valid.as_ref().is_none_or(|valid| valid[code]) { numbers[code] as i32 } else { 0 };
+        if let Numbers::Runs { ends, offset, values } = &codes.numbers {
+            // Once for each run.
+            let rows = rows.start + offset..rows.end + offset;
+            let [first, last] = [rows.start + 1, rows.end].map(|end| ends.partition_point(|other| *other < end as i64));
+            let values: Vec<i64> = values[first..(last + 1).min(values.len())].iter().map(|code| number(*code as usize) as i64).collect();
+            repeat_runs(&ends[first..first + values.len()], &values, rows, &mut space.numbers_mut()[at..]);
+        } else {
+            codes.write(segment, rows.clone(), space, at);
+            space.numbers_mut()[at..at + rows.len()].iter_mut().for_each(|code| *code = number(*code as usize));
+        }
+        if !codes.valid.is_all() {
+            let mut words = [0; BATCH / 64 + 1];
+            codes.valid.write(segment, rows.clone(), &mut words, 0);
+            space.numbers_mut()[at..].iter_mut().zip(0..rows.len()).filter(|(_, i)| words[i / 64] >> (i % 64) & 1 == 0).for_each(|(number, _)| *number = 0);
+        }
     }
 
     /// Writes the numbers of a few rows that are in order, counted from this one, but only if that's faster than going through all of them. Returns whether it did that.

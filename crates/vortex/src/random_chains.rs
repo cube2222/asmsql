@@ -456,6 +456,27 @@ fn check(seed: u64) -> Vec<&'static str> {
             assert_eq!(found, *expected, "seed {seed}, row {} of {len} in a batch from {start}, {:?}", start + i, writer.names);
         }
     }
+    // The codes of its dictionary, and other numbers in place of its entries.
+    if let Some(dictionary) = column.entries().and_then(|entries| entries.dictionary()) {
+        writer.names.push("codes");
+        let numbers: Vec<u32> = (0..dictionary.codes as u32).map(|code| 3 * code + 1).collect();
+        for _ in 0..3 {
+            let start = writer.below(len + 1);
+            let count = [BATCH, writer.below(BATCH)][writer.below(2)].min(len - start);
+            let at = if count < BATCH { writer.below(BATCH - count) } else { 0 };
+            let (mut codes, mut others) = (Space::<i32>::default(), Space::<i32>::default());
+            column.write_codes(&segment, start..start + count, &mut codes, at);
+            column.write_as(&segment, start..start + count, &numbers, &mut others, at);
+            for (i, row) in (at..).zip(start..start + count) {
+                let (code, other) = (codes.numbers()[i], others.numbers()[i]);
+                assert!((code as usize) < dictionary.count, "seed {seed}, row {row} has code {code} of {}, {:?}", dictionary.count, writer.names);
+                assert_eq!(other, if is_valid[row] { 3 * code + 1 } else { 0 }, "seed {seed}, another number in row {row}, {:?}", writer.names);
+                // The entries have the address that the engine gets.
+                let entry = column.entries().expect("it has a dictionary").get(code as usize);
+                assert!(!is_valid[row] || Some(entry) == expected[row], "seed {seed}, row {row} is {entry} by its code, {:?}", writer.names);
+            }
+        }
+    }
     // A few rows on their own, if there's a way.
     for _ in 0..3 {
         let start = writer.below(len + 1);
@@ -495,7 +516,7 @@ fn random_chains() {
     println!("{} have no fast way", count("no fast way"));
     names.sort_unstable();
     names.dedup();
-    let expected = ["a few", "added", "block codes", "chunked", "constant", "dictionary", "entries that are floats", "halves", "moments", "no fast way", "packed", "runs", "scaled", "sparse", "zigzag"];
+    let expected = ["a few", "added", "block codes", "chunked", "codes", "constant", "dictionary", "entries that are floats", "halves", "moments", "no fast way", "packed", "runs", "scaled", "sparse", "zigzag"];
     assert_eq!(names, expected);
 }
 

@@ -96,7 +96,7 @@ use extension::{Budget, BufferPool, Detailed, FileFormat, Hints, NewTable, Opene
 use batch::{OfTable, TableKernel, TextKernels};
 use broken::catch;
 use chosen::ChosenTable;
-use compiler::{Command, CopyTo, Entry, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
+use compiler::{Command, ConstantText, CopyTo, Entry, Kind, Output, Pipelines, Scan, SortedGroups, Statement, with_levels};
 use converted::Casts;
 use copy::{Copy, Remote, Target};
 use file_columns::Folders;
@@ -741,8 +741,10 @@ impl Engine {
     /// file right away, and aren't part of the result.
     fn run(&self, input: &impl Input, tables: &[(&Pipelines, Filtering)], to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
         let rows = self.run_kind(input, tables, to, memory, cancel)?;
-        // What's calculated after sorting isn't copied anymore.
-        Ok(rows.with_constants(tables.iter().flat_map(|(pipelines, _)| pipelines.constant_texts()).collect()))
+        // What's calculated last isn't copied anymore, such as after sorting or grouping.
+        let constants: Vec<ConstantText> = tables.iter().flat_map(|(pipelines, _)| pipelines.constant_texts()).collect();
+        to.into_iter().for_each(|to| to.keep_constants(constants.clone()));
+        Ok(rows.with_constants(constants))
     }
 
     /// For what doesn't fit into memory, if there's a place for it.

@@ -4,7 +4,7 @@
 mod common;
 
 use common::{file, files, folder};
-use runtime::{ByCode, Engine, GroupOptions, Options, rows_by_code};
+use runtime::{ByCode, Engine, GroupOptions, JoinOptions, Options, rows_by_code};
 use std::{fs, path::PathBuf};
 use vortex::VortexFormat;
 
@@ -120,6 +120,31 @@ fn groups_by_codes() {
         }
     }
     assert!(found > 100_000, "only {found} rows were grouped by code");
+}
+
+/// The same for numbers, which are also looked up by code as the key of a join. Nulls have an entry in these dictionaries.
+#[test]
+fn joins_and_groups_by_codes_of_numbers() {
+    let (vortex, parquet) = (path("many_texts.vortex"), path("many_texts.parquet"));
+    for (by_code, threads, rows_of_piece) in [(ByCode::Always, 1, ROWS_OF_PIECE), (ByCode::Always, 3, ROWS_OF_PIECE), (ByCode::Always, 1, 1 << 20), (ByCode::Adaptive, 1, 1 << 20), (ByCode::Never, 1, 1 << 20)] {
+        let options = Options { threads, groups: GroupOptions { by_code, ..GroupOptions::default() }, joins: JoinOptions { by_code, ..JoinOptions::default() }, ..Options::default() };
+        let engine = Engine::new(options).with_format(VortexFormat { rows_of_piece });
+        for (key, other) in [("store", "account"), ("account", "store")] {
+            let some = format!("(SELECT DISTINCT {key} AS k, {key} % 5 AS v FROM t WHERE {key} % 3 = 1)").replace("FROM t", &format!("FROM {parquet}"));
+            for sql in [
+                format!("SELECT {key}, count(*), sum({other}), min(page) FROM t GROUP BY 1 ORDER BY 1"),
+                format!("SELECT {key}, {other}, count(*) FROM t GROUP BY 1, 2 ORDER BY 1, 2"),
+                format!("SELECT {key}, count(*) FROM t WHERE {other} > 50 AND page LIKE '%fox%' GROUP BY 1 ORDER BY 1"),
+                format!("SELECT count(*), sum(v), sum({other}), count({key}) FROM t JOIN {some} AS s ON {key} = k"),
+                format!("SELECT v, count(*), sum({other}) FROM t LEFT JOIN {some} AS s ON {key} = k GROUP BY 1 ORDER BY 1"),
+                format!("SELECT count(*), sum({other}) FROM t WHERE {key} NOT IN (SELECT k FROM {some} AS s WHERE k IS NOT NULL)"),
+                format!("SELECT count(*), sum({key}), max(page) FROM t WHERE EXISTS (SELECT 1 FROM {some} AS s WHERE k = {key}) AND {other} % 2 = 0"),
+                format!("SELECT {key}, page FROM t JOIN {some} AS s ON {key} = k WHERE {other} % 7 = 3 ORDER BY ALL"),
+            ] {
+                assert!(compare(&engine, &sql, &vortex, &parquet), "{sql} has to work");
+            }
+        }
+    }
 }
 
 /// Conditions with `LIKE '%x%'`, which are searched for in the codes of texts, about every column with texts. `x` is a part of one of them.

@@ -13,7 +13,7 @@ use crate::{
     scan::{PART, SharedPieces},
 };
 use extension::{
-    BestPieces, BoxFuture, ColumnBatch, ColumnType, Condition, Facts, Fetch, FileColumn, FileFormat, GivenOption, Hints, InFile, KeyCondition, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Other, Part, PassOn, Piece, Pieces, Preparing, ReadBatch,
+    BestPieces, BoxFuture, ColumnBatch, ColumnType, Condition, Facts, Fetch, FileColumn, FileFormat, GivenOption, Hints, InFile, KeyCondition, Memory, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, Part, PassOn, Piece, Pieces, Preparing, ReadBatch,
     ReadWith, Reader, Reading, Result, Schema, SeveralFiles, Start, Statistics, Storage, StoredColumn, Table, TableColumns, TextCondition, TextKeyCondition, Thread, Type, Values, WrongOption, Zone, sample,
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -421,6 +421,14 @@ struct OneBatch<'b, 'a>(Batch<'b, 'a>);
 impl ReadBatch for OneBatch<'_, '_> {
     fn read(&mut self, column: usize, rows: Option<&[u32]>) -> Result<Option<Values>> {
         self.0.read(column, rows)
+    }
+
+    fn dictionary(&mut self, column: usize) -> Result<Option<NumberDictionary>> {
+        self.0.dictionary(column)
+    }
+
+    fn read_as(&mut self, column: usize, rows: Option<&[u32]>, numbers: Option<&[u32]>) -> Result<ColumnBatch> {
+        self.0.read_as(column, rows, numbers)
     }
 
     fn matching(&mut self, column: usize, pattern: usize, rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {

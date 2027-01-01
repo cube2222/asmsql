@@ -11,6 +11,7 @@ mod calculated_regex;
 mod changes;
 mod common;
 mod compressed;
+mod constants;
 mod conveniences;
 mod copy;
 mod counts;

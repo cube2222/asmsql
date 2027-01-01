@@ -21,7 +21,7 @@ pub use file::remove_unfinished;
 pub use uploads::Remote;
 
 use crate::{Error, Result, Rows, limit::QueryMemory, schedule::{Cancel, Stop, in_order}, web::files::is_url};
-use compiler::{Compression, CopyFormat, CopyTo, OutputColumn, PartitionBy, Type};
+use compiler::{Compression, ConstantText, CopyFormat, CopyTo, OutputColumn, PartitionBy, Type};
 use file::NewFiles;
 use lines::Lines;
 use parquet::RowGroups;
@@ -69,10 +69,14 @@ pub trait Target: Sync {
     /// A thread's end of it.
     fn writer(&self, stop: Stop, are_some: bool) -> Box<dyn RowWriter + Send + '_>;
 
-    /// All strings that were said to stay. They are from so many groups. If nobody needs them anymore, nothing has to be done.
+    /// All strings that were said to stay, apart from [constants](Target::keep_constants). They are from so many groups. If nobody needs them anymore, nothing has to be done.
     fn keep_texts(&self, _groups: usize, _texts: Vec<Vec<u8>>) -> Result<()> {
         Ok(())
     }
+
+    /// The strings that are a part of the code. Rows can have the addresses of these as well if theirs were said to stay, and the code is gone soon after that. It's called once the rows are there, and
+    /// again if they're made in another way.
+    fn keep_constants(&self, _constants: Vec<ConstantText>) {}
 
     /// Writes the rest. Returns how many rows there are.
     fn finish(self: Box<Self>, cancel: &Cancel) -> Result<usize>;
@@ -85,7 +89,7 @@ pub trait RowWriter {
     /// Adds some rows. Each has `width` numbers. This waits if there are too many already, unless the query stops.
     ///
     /// # Safety
-    /// Their strings must be there. They aren't needed anymore afterwards, unless they stay until [`Target::keep_texts`] anyway.
+    /// Their strings must be there. They aren't needed anymore afterwards, unless they stay until [`Target::keep_texts`] and [`Target::keep_constants`] anyway.
     unsafe fn add(&mut self, rows: &[i64], width: usize, columns: &[OutputColumn], strings_stay: bool) -> Result<()>;
 
     fn end_part(&mut self) -> Result<()>;

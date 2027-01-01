@@ -324,6 +324,11 @@ fn random_window(columns: &[TestColumn], windows: &[String], random: &mut Random
     }
 }
 
+/// The same rows, but now and then, they're a stored result first, because something reads them twice.
+fn sometimes_stored(sql: String, random: &mut Random) -> String {
+    if random.below(3) > 0 { sql } else { format!("WITH w AS ({sql}) SELECT * FROM w WHERE (SELECT count(*) FROM w) >= 0") }
+}
+
 fn random_query(columns: &[TestColumn], random: &mut Random) -> String {
     let some: Vec<TestColumn> = (0..3 + random.below(4)).map(|_| random.pick(columns).clone()).collect();
     let keys = |count: usize, random: &mut Random| -> Vec<String> { (0..count).map(|_| random.pick(columns).name.clone()).collect() };
@@ -333,7 +338,11 @@ fn random_query(columns: &[TestColumn], random: &mut Random) -> String {
         let part = |words: &str, keys: Vec<String>| if keys.is_empty() { String::new() } else { format!("{words} {} ", keys.join(", ")) };
         format!("{}{}", part("PARTITION BY", partition), part("ORDER BY", order)).trim_end().to_string()
     }).collect();
-    let functions: Vec<String> = (0..1 + random.below(4)).map(|i| format!("{} AS f{i}", random_window(&some, &windows, random))).collect();
+    let mut functions: Vec<String> = (0..1 + random.below(4)).map(|i| format!("{} AS f{i}", random_window(&some, &windows, random))).collect();
+    if random.below(3) == 0 {
+        // Texts that are a part of the query.
+        functions.push(format!("CASE WHEN row_number() OVER (PARTITION BY {} ORDER BY id) < 3 THEN 'one of the first two' ELSE 'it comes after others' END AS t", random.pick(columns).name));
+    }
     let kept: Vec<String> = some.iter().take(random.below(4)).enumerate().map(|(i, column)| format!("{} AS c{i}", column.name)).collect();
     let mut sql = format!("SELECT {} FROM t", ["id".to_string()].into_iter().chain(kept).chain(functions.iter().cloned()).collect::<Vec<_>>().join(", "));
     if random.below(4) == 0 {
@@ -344,7 +353,7 @@ fn random_query(columns: &[TestColumn], random: &mut Random) -> String {
         let filters = ["row_number() OVER (PARTITION BY repeated32_never ORDER BY id) = 1", "f0 IS NOT NULL", "f0 IS NULL OR id % 2 = 0"];
         sql += &format!(" QUALIFY {}", random.pick(&filters[..if functions.iter().any(|function| function.starts_with("sum")) { 1 } else { 3 }]));
     }
-    sql
+    sometimes_stored(sql, random)
 }
 
 /// Random windows over all kinds of columns. With tiny parts, most partitions go over many of these.
@@ -502,11 +511,13 @@ fn over_rollups() {
             let functions: Vec<&str> = (0..1 + random.below(3)).map(|_| *random.pick(&[
                 "rank() OVER (P ORDER BY sum(x) DESC)", "dense_rank() OVER (P ORDER BY count(*), grouping(b))", "row_number() OVER (P ORDER BY sum(x), L)", "sum(sum(x)) OVER (P ORDER BY L)",
                 "sum(count(*)) OVER (P ORDER BY L ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING)", "max(sum(x)) OVER (P)", "lag(count(*)) OVER (P ORDER BY L)", "100.0 * sum(x) / sum(sum(x)) OVER (P)",
+                "CASE WHEN rank() OVER (P ORDER BY sum(x) DESC) < 3 THEN 'one of the largest two' ELSE 'others are larger' END",
             ])).collect();
             let having = random.pick(&["", "", " HAVING count(*) > 2", " HAVING grouping(a) = 0"]);
             let filter = random.pick(&["", "", " QUALIFY rank() OVER (P ORDER BY sum(x) DESC) <= 3", " QUALIFY row_number() OVER (P ORDER BY L) = 1"]);
             let sql = format!("SELECT a, b, grouping(a, b), sum(x), {} FROM (SELECT {a} AS a, {b} AS b, {x} AS x FROM t) AS t GROUP BY {sets}{having}{filter}", functions.join(", "));
-            sql.replace("(P ORDER", &format!("({partition} ORDER")).replace("(P)", &format!("({partition})")).replace("BY L", &format!("BY {last}")).replace(", L)", &format!(", {last})"))
+            let sql = sql.replace("(P ORDER", &format!("({partition} ORDER")).replace("(P)", &format!("({partition})")).replace("BY L", &format!("BY {last}")).replace(", L)", &format!(", {last})"));
+            sometimes_stored(sql, &mut random)
         }).collect();
         let expected = expected(&setup, &queries);
         for (name, mut engine) in sorting_engines() {

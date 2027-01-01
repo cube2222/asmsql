@@ -6,7 +6,7 @@ use crate::{
 };
 use backend::Kernel;
 use compiler::{Comparison, PipelineColumn, Scan, TextFunction, Type, lists::{ConstantItem, ListKind}};
-use extension::{Hints, ListPart, ListQuestion, ListValue, Needs, Wanted, WantedColumn};
+use extension::{Hints, ListPart, ListQuestion, ListValue, Needs, TextPattern, Wanted, WantedColumn};
 use std::sync::OnceLock;
 
 pub struct InFiles {
@@ -15,6 +15,8 @@ pub struct InFiles {
     pub outputs: Vec<Vec<usize>>,
     /// Which of the wanted columns each column of the query is made of, and which of its outputs it is. The others aren't in the files, or are calculated from others.
     pub places: Vec<Option<(usize, usize)>>,
+    /// Which of its [patterns](Needs::patterns) a column of the query is about, if it only says whether a text of the files matches one.
+    pub patterns: Vec<Option<usize>>,
     /// The kernels for functions of JSON that's still [unread](extension::Unread), by column of the query.
     pub of_unread: Vec<OnceLock<Kernel>>,
 }
@@ -50,7 +52,16 @@ impl InFiles {
             best: scan.best_first.as_ref().map(|best| best_rows(best, scan.is_filtered)),
             can_end_early: scan.can_end_early,
         };
-        InFiles { wanted: Wanted { columns, hints }, outputs: all, places, of_unread: scan.columns.iter().map(|_| OnceLock::new()).collect() }
+        let mut patterns = vec![None; scan.columns.len()];
+        for (column, outputs) in columns.iter_mut().zip(&all) {
+            for output in outputs {
+                if let Some(pattern) = pattern(&scan.columns[*output]) {
+                    patterns[*output] = Some(column.needs.patterns.len());
+                    column.needs.patterns.push(pattern);
+                }
+            }
+        }
+        InFiles { wanted: Wanted { columns, hints }, outputs: all, places, patterns, of_unread: scan.columns.iter().map(|_| OnceLock::new()).collect() }
     }
 
     /// Whether a column is needed as it is in the file, and nothing else is calculated from the same one. `columns` are those of the query.
@@ -79,7 +90,14 @@ fn needs<'c>(outputs: impl Iterator<Item = &'c PipelineColumn> + Clone) -> Needs
     let lists = outputs.clone().map(part).reduce(ListPart::and).expect("something reads the column");
     // The others are functions of these.
     let questions = outputs.filter(|column| column.of.is_none()).map(question).collect::<Option<_>>().unwrap_or_default();
-    Needs { is_for_filters: false, only_parts, lists, questions }
+    Needs { only_parts, lists, questions, ..Needs::ALL }
+}
+
+/// The pattern that a column of the query compares a text of the files with, if a format can do that as well.
+fn pattern(column: &PipelineColumn) -> Option<TextPattern> {
+    let Some(TextFunction::Like(pattern)) = column.function.as_ref().filter(|_| column.of.is_none()) else { return None };
+    let parts = pattern.texts()?.into_iter().map(Into::into).collect();
+    Some(TextPattern { parts })
 }
 
 /// What a column of the query asks about lists, if that's all.
@@ -132,6 +150,21 @@ mod tests {
         // Functions of answers aren't questions of their own, and others need the whole list.
         assert!(of("SELECT upper(t[1]) FROM t").1.contains(&At(1)));
         assert_eq!(of("SELECT list_sort(a), a[1] FROM t"), (ListPart::All, vec![]));
+    }
+
+    #[test]
+    fn patterns_for_the_format() {
+        let of = |sql: &str| {
+            let columns = InFiles::new(&Pipelines::new(&compiler::parse(sql, |_| Ok::<_, Error>(Schema::unknown([("s".to_string(), Type::Text)]))).unwrap().plan, compiler::Hashing::default()).unwrap().scan, &[Type::Text]).wanted.columns;
+            let [WantedColumn { needs, .. }] = &columns[..] else { panic!("{sql} is about one column") };
+            let mut patterns: Vec<String> = needs.patterns.iter().map(|TextPattern { parts }| parts.iter().map(|part| String::from_utf8_lossy(part)).collect::<Vec<_>>().join("|")).collect();
+            patterns.sort();
+            patterns
+        };
+        assert_eq!(of("SELECT s FROM t WHERE s LIKE '%x%' OR s NOT LIKE 'a%b%%c'"), ["a|b|c", "|x|"]);
+        assert_eq!(of("SELECT s LIKE '%x\\%%', contains(s, 'y'), starts_with(s, 'z') FROM t"), ["z|", "|x%|", "|y|"]);
+        // Comparisons, what only the engine knows, and functions of other functions.
+        assert_eq!(of("SELECT s LIKE 'x', s LIKE '%_x%', s ILIKE '%x%', upper(s) LIKE '%X%' FROM t"), Vec::<String>::new());
     }
 
     #[test]

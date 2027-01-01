@@ -1,7 +1,7 @@
 //! Decodes texts whose codes stand for several bytes each, and finds the texts among them.
 
-use super::generate::advance;
-use backend::{BitRange, Builder, Cond, Function, P, Val, Var, X};
+use super::generate::{advance, repeat};
+use backend::{B16, BitRange, Builder, Cond, Function, P, Q, Val, Var, X};
 use extension::{Bytes, SHORT_TEXT};
 
 /// The most bytes that a code of OnPair stands for. So many are always written, and what's too much is overwritten by the next code.
@@ -126,6 +126,47 @@ pub fn codes() -> Function {
     f.place(done);
     return_place(f, out);
     f.place(failed);
+    let nothing = f.mov_x_imm(0);
+    f.ret(nothing);
+    builder.finish()
+}
+
+/// How many codes [`search`] looks at in each round.
+pub const SEARCHED_AT_ONCE: usize = 16;
+
+/// How many groups of codes it can tell apart.
+pub const GROUPS: usize = 16;
+
+/// Looks for certain codes: takes codes with 16 bits, how many times to look at [`SEARCHED_AT_ONCE`] of them (at least once), tables, and where the results go. For each round, that's four bits for each
+/// code, which are set if it can be one of these.
+///
+/// The wanted codes are in [`GROUPS`]. For each four bits of a code there are two tables with 16 bytes, which say for each value which of the groups have a code with it. A code is found if one group has
+/// all of its parts. So others can be found as well, if a group has several codes. With three parts, codes with more than 12 bits are never found.
+pub fn search(parts: usize) -> Function {
+    let mut builder = Builder::new();
+    let f = &mut builder;
+    let (codes, times, tables, out) = (f.parameter::<P>(), f.parameter::<X>(), f.parameter::<P>(), f.parameter::<P>());
+    let tables: Vec<Var<B16>> = (0..2 * parts).map(|table| { let bytes = f.ldr_q(tables, 16 * table); f.variable(bytes.cast()) }).collect();
+    let fifteen = f.mov_x_imm(15);
+    let fifteen = f.dup_16b(fifteen);
+    let fifteen = f.variable(fifteen.cast::<Q>());
+    repeat(f, times, |f| {
+        let (first, second) = (f.ldr_q(codes, 0), f.ldr_q(codes, 16));
+        let (low, high) = (f.uzp1_16b(first.cast(), second.cast()), f.uzp2_16b(first.cast(), second.cast()));
+        let mut values: Vec<Val<B16>> = vec![f.and_q(low.cast::<Q>(), fifteen).cast(), f.ushr_16b(low, 4)];
+        values.extend(if parts == 3 { vec![high] } else { vec![f.and_q(high.cast::<Q>(), fifteen).cast(), f.ushr_16b(high, 4)] });
+        let of_groups = |f: &mut Builder, first: usize| {
+            let found: Vec<Val<B16>> = values.iter().enumerate().map(|(part, value)| f.tbl_16b(tables[2 * part + first], *value)).collect();
+            found.into_iter().map(|found| found.cast::<Q>()).reduce(|all, found| f.and_q(all, found)).expect("there are several parts")
+        };
+        let (some, others) = (of_groups(f, 0), of_groups(f, 1));
+        let any: Val<B16> = f.orr_q(some, others).cast();
+        let is_found = f.cmtst_16b(any, any);
+        let bits = f.nibbles_16b(is_found);
+        f.str_d(bits, out, 0);
+        advance(f, codes, 2 * SEARCHED_AT_ONCE);
+        advance(f, out, 8);
+    });
     let nothing = f.mov_x_imm(0);
     f.ret(nothing);
     builder.finish()

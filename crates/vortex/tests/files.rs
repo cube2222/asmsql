@@ -5,13 +5,13 @@
 mod common;
 
 use common::{InMemory, Limited, block_on, file, files, folder, in_rows, printed, some_rows};
-use extension::{Column, Type, Zone, float_order};
+use extension::{Column, TextPattern, Type, Zone, float_order};
 use runtime::{Engine, Options, Value};
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
-use vortex::{LimitValue, VortexFile};
+use vortex::{LimitValue, Pattern, VortexFile};
 
 /// The columns that nothing else can read, because Parquet doesn't have their types.
 const WITHOUT_PARQUET: [&str; 2] = ["float16", "nothing"];
@@ -299,6 +299,36 @@ fn statistics_are_right() {
     }
     // Otherwise, this would test nothing.
     assert!(limits > 200 && zones_with_limits > 200 && exact > 100, "{limits}, {zones_with_limits} and {exact}");
+}
+
+/// As long as a query only needs a pattern for few rows, it's better to decode their entries. Once that were many, all entries are searched instead.
+#[test]
+fn patterns_in_few_rows() {
+    let file = InMemory::open(file("many_texts")).unwrap();
+    let ty = file.schema().facts.columns[0].ty;
+    let all = read(&file, 0, ty);
+    let (memory, patterns) = (Limited::new(1 << 20), [Pattern::new(TextPattern { parts: vec![b""[..].into(), b"brown"[..].into(), b""[..].into()] })]);
+    let fetched = block_on(file.read(&[0], 0..file.rows())).unwrap();
+    let scan = file.scan(&fetched, &memory).with_patterns(vec![(0, &patterns)]);
+    let mut batches = scan.batches(&[(0, ty)], 0..file.rows());
+    let mut batch = batches.next().unwrap();
+    let mut without_answer = 0;
+    // Up to 5 times 5 rows, for about 800 entries.
+    let matches = (0..5).find_map(|round| {
+        let rows: Vec<u32> = (0..5).map(|i| 400 * i + round).collect();
+        let Some(matches) = batch.matching(0, 0, Some(&rows)).unwrap() else {
+            without_answer += 1;
+            assert_eq!(some_rows(&mut batch, 0, &rows, ty).unwrap(), rows.iter().map(|row| all[*row as usize].clone()).collect::<Vec<_>>());
+            return None;
+        };
+        Some((rows, matches))
+    });
+    let (rows, matches) = matches.expect("there's an answer once it's worth it");
+    assert!((1..4).contains(&without_answer), "{without_answer} times without an answer");
+    for (i, row) in rows.iter().enumerate() {
+        let (text, found) = (&all[*row as usize], printed(matches, i, Type::Int32));
+        assert_eq!(found, if text == "NULL" { text.clone() } else { (text.contains("brown") as i32).to_string() }, "row {row}: {text}");
+    }
 }
 
 /// What only a query over one of these columns would notice.

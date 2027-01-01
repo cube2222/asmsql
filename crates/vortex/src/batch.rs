@@ -105,6 +105,33 @@ impl<'b, 'a> Batch<'b, 'a> {
         Ok(Some(extension::Values::Rows(self.keep(stored))))
     }
 
+    /// Which rows match a pattern of a column with texts, see [`extension::ReadBatch::matching`].
+    pub fn matching(&mut self, column: usize, number: usize, rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
+        let pattern = (number, self.from.pattern(column, number));
+        // Decoding the texts of these is faster than looking at the codes of all of them.
+        let few = rows.map(|rows| rows.len()).filter(|rows| rows * SEARCHED < self.rows.len());
+        let spaces = &self.from.spaces;
+        let mut space = spaces.int32.borrow_mut().pop().unwrap_or_default();
+        let (mut valid, mut is_done) = (None, true);
+        let is_fast = self.from.pieces(column, self.rows.clone(), |piece, of_piece, at| {
+            let sources = Sources { segment: self.from.segment(piece.segment), of_entries: self.from.segment(piece.of_entries) };
+            let out = &mut space.numbers_mut()[at..at + of_piece.len()];
+            is_done = is_done && spaces.for_texts(|texts| piece.texts().find_matches(sources, of_piece.clone(), pattern, few, texts, &self.from.room, out));
+            if is_done {
+                self.add_valid(&piece.texts().valid, sources.segment, of_piece, at, &mut valid);
+            }
+        })?;
+        if !is_fast || !is_done {
+            spaces.int32.borrow_mut().push(space);
+            return Ok(None);
+        }
+        if let Some(rows) = rows {
+            Rows { all: 0..self.rows.len(), some: Some(rows) }.pick(space.numbers_mut());
+            valid = only_some(valid, rows);
+        }
+        Ok(Some(self.keep(Stored { values: Numbers::Int32(space), valid, _bytes: vec![] })))
+    }
+
     fn keep(&self, stored: Stored<'a>) -> ColumnBatch {
         let batch = stored.batch();
         self.from.stored.borrow_mut().push(stored);
@@ -217,6 +244,9 @@ impl<'b, 'a> Batch<'b, 'a> {
         bits.write(segment, rows, words, at);
     }
 }
+
+/// If fewer than one row in so many is needed, their texts are decoded instead of searching the codes of all rows.
+const SEARCHED: usize = 8;
 
 /// What was found of a column.
 enum Found {

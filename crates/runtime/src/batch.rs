@@ -63,8 +63,8 @@ pub trait Columns {
     }
 
     /// Only in some of its rows, which are next to each other in the result. `None` if it isn't faster than reading all of
-    /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, no other column of the batch is
-    /// needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
+    /// them. After the numbers of the rows come 7 more that are 0. If they are the last ones, nothing else
+    /// that's made of the same column is needed in more rows. Rows that weren't among those of an earlier call for the same batch never come back.
     fn some(&mut self, column: usize, rows: &[u32], are_last: bool) -> Result<Option<ColumnBatch>>;
 
     /// Whether the values of the lists in a column can be read without making the lists.
@@ -395,6 +395,8 @@ pub struct Filters<'a> {
     waits: Option<Waits<'a>>,
     /// Which columns are needed after all filters.
     needed_after: Vec<bool>,
+    /// For each column, whether everything else that's calculated from the same one of the table is only read once. Then nothing needs it in more rows than there are left at any time.
+    others_once: Vec<bool>,
     /// For each lookup, whether something needs to know which keys match. For others, it's enough that there is one.
     needs_matches: Vec<bool>,
     /// For each lookup, the only column that its key needs, if that's one of the table itself.
@@ -565,7 +567,7 @@ impl<'a> Filters<'a> {
         let of_filters = scan.filters.iter().flat_map(Pipeline::reads).chain(lookups.iter().flat_map(|lookup| lookup.reads().to_vec()));
         needed_after.iter().copied().chain(of_joined).chain(of_columns).chain(of_filters).for_each(|column| is_read[column] = true);
         let items = Items::all(&scan.columns, &|column| is_read[column]);
-        let items_of = (0..scan.columns.len()).map(|column| items.iter().position(|items| items.wanted.iter().any(|wanted| wanted.values.contains(&column) || wanted.flags.contains(&column)))).collect();
+        let items_of: Vec<Option<usize>> = (0..scan.columns.len()).map(|column| items.iter().position(|items| items.wanted.iter().any(|wanted| wanted.values.contains(&column) || wanted.flags.contains(&column)))).collect();
         let mut needed = vec![false; sources.len()];
         for column in needed_after {
             needed[column] = true;
@@ -645,10 +647,23 @@ impl<'a> Filters<'a> {
         let order = Shared::new(filters[..any_order].iter().map(time));
         let of_joined = |joined: &Joined| if let Joined::Comparison(op, columns) = joined { Some((*op, *columns)) } else { None };
         let comparisons = scan.columns.iter().map(|column| column.comparison).chain((0..count).map(|_| None)).chain(joined.iter().map(of_joined));
+        let mut readers: Vec<usize> = needed.iter().map(|needed| *needed as usize).collect();
+        for filter in &filters {
+            let reads: BTreeSet<usize> = filter.reads().iter().flat_map(|column| sources[*column].iter().chain([column])).copied().collect();
+            reads.into_iter().for_each(|column| readers[column] += 1);
+        }
+        let mut others_once = vec![false; readers.len()];
+        for (_, outputs) in stored_columns(&scan.columns) {
+            // Single values of a list can be read in other ways.
+            if outputs.iter().all(|output| items_of.get(*output).is_none_or(|list| list.is_none())) {
+                outputs.iter().for_each(|column| others_once[*column] = outputs.iter().all(|other| other == column || readers[*other] <= 1));
+            }
+        }
         Filters {
             filters,
             waits: waits_at,
             needed_after: needed,
+            others_once,
             needs_matches,
             only_columns,
             any_order,
@@ -1329,7 +1344,7 @@ impl<'a> Batch<'a> {
                 Some(rows) => {
                     // If a later filter leaves even fewer, these are picked from all values again.
                     let is_last = self.last[column] <= position;
-                    let are_last = position == self.order.len();
+                    let are_last = position == self.order.len() || self.filters.others_once[column];
                     let some = if is_last && self.whole[column].is_none() { source.some(column, rows, are_last)? } else { None };
                     self.is_partial[column] = some.is_some();
                     self.has_read_some |= some.is_some();

@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** calculations over the groups of [PostgreSQL](workdocs/postgresql.md), and `postgres_query` (step 14). For [Vortex](workdocs/vortex.md), `LIKE '%x%'` on compressed texts, and then a trial of the same idea with Parquet. Window functions [on disk](workdocs/spilling.md), with SQLStorm next to it. And builds that take less time and disk.
+**Running now:** groups before a join that [PostgreSQL](workdocs/postgresql.md) calculates, and `postgres_query` (step 14). Joins by dictionary codes over [Vortex](workdocs/vortex.md). Window functions [on disk](workdocs/spilling.md), with SQLStorm next to it, and then a design for independent parts at the same time (step 13). And builds that take less time and disk.
 
 **The whole suite** passed on 2027-01-01, with 1,469 tests, after calculations over the groups of PostgreSQL.
 
@@ -63,7 +63,7 @@ They are [compiled in](clarifications.md#extensions). (Kuba, 2026-12-30) What ot
 
 1. **[The interface](workdocs/extensions.md)** is done for file formats: all of them are read in the same way, `runtime/src/formats/tiny.rs` is the example of a whole one, and others come from outside with `Engine::with_format`. For sources, there's `ATTACH` with `Engine::with_source`. `~/.config/asmsql/init.sql` runs before each call. Taking Parquet, CSV and JSON apart as crates comes after PostgreSQL and Vortex. The test for it: the engine still compiles and runs without Parquet, by leaving out one line in `main`.
 2. **[PostgreSQL](workdocs/postgresql.md):** `crates/postgres` reads tables over several connections in the same snapshot, and queries only ask for the rows and columns that they need. Connections are kept between statements, and joins can ask for up to a million keys. The server also makes groups. It never has to calculate anything, because we do that over its groups, such as by month. Next are groups before a join, `postgres_query`, and `ORDER BY ... LIMIT` with an index. [Measurements](research/20261230-postgresql.md)
-3. **[Vortex](workdocs/vortex.md):** queries only read what can match, with kernels for numbers and texts. On 8 cores, we're the fastest in all of TPC-H and in 39 of 41 queries of ClickBench, compared with DuckDB and DataFusion over the same files. Next is `LIKE '%x%'` on compressed texts. [Measurements](research/20261230-vortex.md)
+3. **[Vortex](workdocs/vortex.md):** queries only read what can match, with kernels for numbers and texts, and `LIKE '%x%'` searches compressed texts without decoding them. On 8 cores, we're the fastest in all of TPC-H and in 39 of 41 queries of ClickBench, compared with DuckDB and DataFusion over the same files. Next is looking up each entry of a dictionary only once in joins. [Measurements](research/20261230-vortex.md)
 
 ### Step 15: An interactive mode
 

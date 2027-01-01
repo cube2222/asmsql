@@ -184,6 +184,12 @@ impl FileBatch<'_, '_> {
         if self.columns.answers(number) {
             return self.answer(number, output, rows, are_last).map(Some);
         }
+        if self.stored[number].loaded.is_none()
+            && let Some(pattern) = self.in_files.patterns[column]
+            && let Some(matches) = self.columns.matching(number, pattern, rows)?
+        {
+            return Ok(Some(matches));
+        }
         let StoredColumn { outputs, buffers, loaded, only: read_rows, positions } = &mut self.stored[number];
         let (values, read) = match *loaded {
             Some(loaded) => loaded,

@@ -104,7 +104,15 @@ pub trait ReadBatch {
         unreachable!("it has no dictionary")
     }
 
-    /// The same for JSON, if the query only needs some values within it: an [`Unread`] for each of these rows, so that nobody has to go through the rest. `None` if the column isn't JSON, or if
+    /// Which rows match one of the [patterns](crate::Needs::patterns) of a column with texts: 1 or 0 with 32 bits for each of these rows, and no more than these. Nulls are the same as when the
+    /// column is read. `None` if that isn't faster than reading the texts, and then the engine compares them itself. It can be another answer for each batch, and for few rows.
+    ///
+    /// The texts of the same rows, or of some of them, can still be read later.
+    fn matching(&mut self, _column: usize, _pattern: usize, _rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
+        Ok(None)
+    }
+
+    /// The same as [`read`](Self::read) for JSON, if the query only needs some values within it: an [`Unread`] for each of these rows, so that nobody has to go through the rest. `None` if the column isn't JSON, or if
     /// the format doesn't have it as text. Then it's read like any other.
     fn unread(&mut self, _column: usize, _rows: Option<&[u32]>) -> Result<Option<ColumnBatch>> {
         Ok(None)

@@ -72,7 +72,7 @@ runend(ends: bitpacked, values: bitpacked)   →  Runs of two chains
 - **OnPair and FSST** decode into a buffer for each batch, and then become our 16 bytes with the packed lengths. One check for 1,024 codes makes sure that there's room.
 - **Only some rows** can be decoded on their own, because the offsets say where each one starts.
 - **Shared dictionaries** are passed on as such, and only decoded when something needs the texts.
-- **`=`, `<>`, `IN`, `LIKE 'x%'` and `LIKE '%x%'` run on the codes** of OnPair. Everything else, and FSST at first, decodes the batch and uses our normal functions.
+- **`LIKE '%x%'` runs on the codes** of OnPair, and `=` and `IN` look at the lengths first. Everything else, and FSST at first, decodes the batch and uses our normal functions.
 
 ### Conditions
 
@@ -254,7 +254,18 @@ After step 1, everything works, but slowly. **The goal for step 7:** faster than
 - **Memory** for all entries counts from the start, also as long as they're compressed. So a query can't run out of it later, only because more rows were needed than expected.
 - **The tests needed two more files:** one made by hand, with several pieces in a batch, and `many_texts`, whose dictionary is large enough. Without these, two mistakes on purpose weren't noticed.
 
-**What's next:** `LIKE '%x%'` on codes of OnPair. DataFusion takes 31 ms for `'%express%'` and 16 for `'%google%'`, and we take 52 and 35. Our test kernel for it took 19 for the first one, including finding the rows. The engine asks the format which rows match, and does it itself if the format can't say. Then the same for plain pages in Parquet.
+**Patterns without texts.** How it works and the numbers are in the [notes](../research/20261230-vortex.md#patterns).
+
+- **The engine asks the format which rows match,** with `ReadBatch::matching`. The answer is exact and only for the rows that were asked for, and can be another one for each batch. If there's none, the engine reads the texts and compares them, as for all other formats.
+- **Only `LIKE '%x%'` so far.** Patterns with several parts, `ILIKE` and `_` go the usual way.
+- **Looking for a pattern is only worth it for enough rows.** For few, the texts are decoded. For a dictionary, that's added up over all threads, so that its entries are searched once it pays off.
+- **It showed two things in the engine that other formats have as well:**
+  - **The first batch of each part opens the pages,** and that time counted for whichever filter came first. Once `LIKE` was cheap, it went first for 11% of all batches, although another filter was far better. Now that batch isn't measured.
+  - **If a filter and the result need the same text,** it was read in whole batches, also if another filter had left out most rows already. Then the whole dictionary was decoded after all. Now only the rows that are left are read, unless something reads the same column again later. With Vortex files, that took another 30% off ClickBench's Q22 and Q23. With Parquet, both take as long as before.
+- **Tests:** a format in place of Parquet that answers always, never, for every second batch, or only for some rows, with random queries. Texts and tokens of only two letters, where a token fits in several ways. And queries with `NOT LIKE`, `OR` and `CASE` over the latest row of each key.
+- **Whole pages in Parquet** aren't searched that way, because it would save too little, see the [notes](../research/20261230-vortex.md#whole-pages).
+
+**What's next:** joins and groups that look up each entry of a dictionary once, for numbers as well. Then patterns with several parts, and FSST.
 
 ## Choices
 

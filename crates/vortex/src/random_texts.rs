@@ -5,13 +5,14 @@ use crate::{
     conditions::Conditions,
     numbers::Space,
     packed::Patches,
+    patterns::Pattern,
     random_chains::{Unlimited, Writer},
     text_columns::{Given, Rows, Sources, TextColumn, TextEntries, TextSpace, WORTH_IT, WantedTexts},
     texts::{Codes, Pairs, Plain, Views},
     types::{DType, Kind, Number},
     values::{Content, Room, Text, Values},
 };
-use extension::{BATCH, Bytes, TextCondition, TextRange, reading};
+use extension::{BATCH, Bytes, TextCondition, TextPattern, TextRange, reading};
 use std::collections::HashMap;
 
 /// `None` is null.
@@ -239,17 +240,27 @@ fn check(seed: u64) -> Vec<&'static str> {
 
     // Conditions can only look at texts that are there once for many rows.
     let wanted = texts[writer.below(len)].clone();
+    // Parts of texts that are there, which can be a bit different, and all of them can be anywhere in a text.
+    let patterns: Vec<Pattern> = (0..3).map(|_| {
+        let text = texts[writer.below(len)].clone().unwrap_or_default();
+        let start = writer.below(text.len() + 1);
+        let mut part = text[start..(start + 1 + writer.below(12)).min(text.len())].to_vec();
+        if part.is_empty() || writer.one_in(4) {
+            part.push(b"ab"[writer.below(2)]);
+        }
+        Pattern::new(TextPattern { parts: vec![b""[..].into(), part.into(), b""[..].into()] })
+    }).collect();
     let is_wanted = |text: &[u8]| Some(text) == wanted.as_deref();
     let conditions = wanted.as_ref().map(|text| TextCondition { column: 0, range: TextRange::only(text), negated: false });
     let lengths = Conditions { texts: conditions.as_slice(), ..Conditions::default() }.lengths(0);
-    let wanted_texts = WantedTexts { can_match: &is_wanted, lengths: lengths.as_ref() };
+    let wanted_texts = WantedTexts { can_match: &is_wanted, lengths: lengths.as_ref(), patterns: patterns.len() };
     let Some(column) = TextColumn::of(&array, Given { segment: &segment, room: &room, wanted: wanted_texts, lasts: false }) else {
         writer.names.push("no fast way");
         return writer.names;
     };
     assert!(wanted.is_none() || column.can_match(), "seed {seed}, there's a row that matches, {:?}", writer.names);
     // As the entries of a dictionary that's needed for longer than the bytes of the segment: they have their own copy of everything.
-    let given = Given { segment: &segment, room: &room, wanted: WantedTexts { can_match: &|_| true, lengths: None }, lasts: true };
+    let given = Given { segment: &segment, room: &room, wanted: WantedTexts { can_match: &|_| true, lengths: None, patterns: patterns.len() }, lasts: true };
     let entries = TextEntries::new(None, TextColumn::of(&array, given).expect("it had a fast way before"), len, None, given);
     let of_segment = segment.as_ptr_range();
     for (row, text) in texts.iter().enumerate() {
@@ -265,6 +276,19 @@ fn check(seed: u64) -> Vec<&'static str> {
         // Nulls can be among them.
         let found: Vec<usize> = found.into_iter().map(|row| start + row as usize).filter(|row| texts[*row].is_some()).collect();
         assert_eq!(found, rows.filter(|row| texts[*row] == wanted).collect::<Vec<_>>(), "seed {seed}, texts that match, {:?}", writer.names);
+    }
+    for (number, pattern) in patterns.iter().enumerate() {
+        for start in (0..len).step_by(BATCH - 700) {
+            let rows = start..len.min(start + BATCH);
+            let mut out = vec![7; rows.len()];
+            if column.find_matches(Sources { segment: &segment, of_entries: &segment }, rows.clone(), (number, pattern), None, &mut space, &room, &mut out) {
+                writer.names.push(if column.has_codes() { "patterns in entries" } else { "patterns" });
+                for (row, found) in rows.zip(out).filter(|(row, _)| texts[*row].is_some()) {
+                    let text = texts[row].as_ref().expect("it isn't null");
+                    assert_eq!(found, pattern.of.matches(text) as i32, "seed {seed}, row {row}: {:?} in {:?}, {:?}", pattern.within(), String::from_utf8_lossy(text), writer.names);
+                }
+            }
+        }
     }
     for _ in 0..4 {
         // Two parts of a batch from anywhere, all of their rows or only some.
@@ -309,6 +333,6 @@ fn texts_with_random_encodings() {
     println!("{} have no fast way", names.iter().filter(|name| **name == "no fast way").count());
     names.sort_unstable();
     names.dedup();
-    names.retain(|name| ["codes", "dictionary", "fsst", "lengths", "one by one", "onpair", "plain", "runs", "sparse", "views"].contains(name));
-    assert_eq!(names.len(), 10, "{names:?}");
+    names.retain(|name| ["codes", "dictionary", "fsst", "lengths", "one by one", "onpair", "patterns", "patterns in entries", "plain", "runs", "sparse", "views"].contains(name));
+    assert_eq!(names.len(), 12, "{names:?}");
 }

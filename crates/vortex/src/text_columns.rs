@@ -12,6 +12,7 @@ use crate::{
     kernels::{AFTER_LIMIT, LONGEST_SYMBOL, LONGEST_TOKEN, Stored, Symbols, Tokens, find_texts},
     numbers::{Column, Entries, Space, Target, place},
     packed::BLOCK,
+    patterns::{Pattern, Search, SearchSpace},
     texts::{MISSING_CODES, OTHER_LENGTH, UNUSUAL_TOKENS, tokens_are_fine},
     values::{Content, Room, Values},
 };
@@ -39,8 +40,15 @@ enum Texts {
     /// See [`Views`](crate::texts::Views).
     Views { views: Range<usize>, buffers: Vec<Range<usize>> },
     /// Right after each other, but compressed. The starts are about the codes, and the lengths about the texts.
-    Compressed { codes: Codes, starts: Column, lengths: Column },
+    Compressed { codes: Codes, starts: Column, lengths: Column, searches: ByPattern<Search> },
     OfEntries { codes: Column, entries: Arc<TextEntries> },
+}
+
+/// What's made once for each pattern of the query, by its number. `None` if it's better to decode the texts.
+type ByPattern<T> = Vec<OnceLock<Option<T>>>;
+
+fn for_patterns<T>(count: usize) -> ByPattern<T> {
+    (0..count).map(|_| OnceLock::new()).collect()
 }
 
 /// What compressed texts are made of.
@@ -69,6 +77,8 @@ pub struct TextEntries {
     texts: OnceLock<EntryTexts>,
     /// For how many rows entries were decoded [one by one](Self::one_by_one).
     asked: AtomicUsize,
+    /// 1 for each entry that matches.
+    matches: ByPattern<Vec<i32>>,
 }
 
 struct EntryTexts {
@@ -113,6 +123,8 @@ pub struct WantedTexts<'g> {
     pub can_match: &'g dyn Fn(&[u8]) -> bool,
     /// The lengths of all that can, if these are known.
     pub lengths: Option<&'g Lengths>,
+    /// How many patterns the query compares them with.
+    pub patterns: usize,
 }
 
 /// Which rows somebody wants.
@@ -137,6 +149,10 @@ pub struct TextSpace {
     starts: Space<i64>,
     /// Where the codes of all wanted texts are.
     ranges: Vec<Range<usize>>,
+    /// The codes of a batch that's searched, and how many bytes of them count.
+    searched: Vec<u16>,
+    counted: usize,
+    found: SearchSpace,
 }
 
 /// What texts refer to, for each piece that they come from.
@@ -157,6 +173,9 @@ pub const WORTH_IT: usize = 4;
 
 /// Entries are decoded one by one for up to one row in so many entries, and then all of them.
 const ONE_BY_ONE: usize = 16;
+
+/// The same for comparing them with a pattern, because searching all of them takes less time than decoding.
+const SEARCHED: usize = 64;
 
 /// How many codes of OnPair are decoded at once. With more, there would have to be more room after the last text, because each of them can have 16 bytes.
 const AT_ONCE: usize = 256;
@@ -231,13 +250,14 @@ impl TextColumn {
                 let bytes = pairs.tokens.bytes;
                 let starts: Vec<usize> = without_nulls(&pairs.tokens.starts.array, Target::Places)?.all(segment, room).into_iter().map(|start| start as usize).collect();
                 require(starts.is_sorted() && tokens_are_fine(&starts) && starts.last().is_none_or(|end| *end <= bytes.len()), UNUSUAL_TOKENS);
-                room.take(Tokens::size(starts.len().saturating_sub(1)), 1);
+                let count = starts.len().saturating_sub(1);
+                room.take(Tokens::size(count) + wanted.patterns * Search::size(count), 1);
                 let codes = Codes::OnPair { tokens: Tokens::new(bytes, &starts), codes: without_nulls(&pairs.codes, Target::Codes(1 << 16))? };
-                column(Texts::Compressed { codes, starts: without_nulls(&pairs.starts.array, Target::Places)?, lengths: Column::of(lengths, Target::Lengths, segment, room)? }, valid(of_all)?)
+                column(Texts::Compressed { codes, starts: without_nulls(&pairs.starts.array, Target::Places)?, lengths: Column::of(lengths, Target::Lengths, segment, room)?, searches: for_patterns(wanted.patterns) }, valid(of_all)?)
             }
             Encoding::Codes { codes: of_texts, lengths, valid: of_all } => {
                 let codes = Codes::Fsst { place: place(of_texts.codes.bytes, segment), symbols: Symbols::new(of_texts.symbols.iter().copied()) };
-                column(Texts::Compressed { codes, starts: without_nulls(&of_texts.codes.starts.array, Target::Places)?, lengths: Column::of(lengths, Target::Lengths, segment, room)? }, valid(of_all)?)
+                column(Texts::Compressed { codes, starts: without_nulls(&of_texts.codes.starts.array, Target::Places)?, lengths: Column::of(lengths, Target::Lengths, segment, room)?, searches: for_patterns(wanted.patterns) }, valid(of_all)?)
             }
             Encoding::Dictionary { codes, values } => TextColumn::of_codes(codes, of_entries(values, None)?, segment, room)?,
             Encoding::Runs { ends, offset, values } => {
@@ -303,8 +323,9 @@ impl TextEntries {
         });
         let first = first.map(|first| with_slack(first, room));
         let is_compressed = values.are_compressed();
-        let mut entries = TextEntries { count, valid, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: true, first, values, segment: segment_number, lasts, texts: OnceLock::new(), asked: AtomicUsize::new(0) };
+        let mut entries = TextEntries { count, valid, number: NUMBER.fetch_add(1, Ordering::Relaxed), can_match: true, first, values, segment: segment_number, lasts, texts: OnceLock::new(), asked: AtomicUsize::new(0), matches: for_patterns(wanted.patterns) };
         if is_compressed {
+            room.take(count * wanted.patterns, size_of::<i32>());
             entries.values.count_all(segment, room);
         } else {
             let _ = entries.texts.set(entries.decode(segment, room));
@@ -329,6 +350,28 @@ impl TextEntries {
     /// Whether so many rows should get their entries [one by one](TextColumn::write_few), because so few were needed so far that decoding all of them isn't worth it. Whoever asks has to do that then.
     pub fn one_by_one(&self, rows: usize) -> bool {
         self.texts.get().is_none() && self.asked.fetch_add(rows, Ordering::Relaxed) + rows <= self.count / ONE_BY_ONE
+    }
+
+    /// Which of them match a pattern: 1 or 0 for each entry, with anything for nulls. `None` if that isn't faster than decoding them, or if it isn't known yet, and so few rows were needed so far that
+    /// their entries are better decoded [one by one](Self::one_by_one).
+    fn matching(&self, (number, pattern): (usize, &Pattern), few: Option<usize>, segment: &[u8]) -> Option<&[i32]> {
+        let are_few = few.is_some_and(|rows| self.asked.load(Ordering::Relaxed) + rows <= self.count / SEARCHED);
+        if !self.values.are_compressed() || are_few && self.matches[number].get().is_none() {
+            return None;
+        }
+        let find = || {
+            let mut all: Vec<i32> = self.first.iter().map(|first| pattern.of.matches(&first[..first.len() - TEXT_SLACK]) as i32).collect();
+            let before = all.len();
+            all.resize(self.count, 0);
+            let (mut space, room) = (TextSpace::default(), Room::new(&Counted));
+            for start in (0..self.values.len).step_by(BATCH) {
+                let rows = start..self.values.len.min(start + BATCH);
+                let out = &mut all[before + start..][..rows.len()];
+                self.values.find_matches(Sources { segment, of_entries: segment }, rows, (number, pattern), None, &mut space, &room, out).then_some(())?;
+            }
+            Some(all)
+        };
+        self.matches[number].get_or_init(find).as_deref()
     }
 
     fn is_valid(&self, number: usize) -> bool {
@@ -417,6 +460,10 @@ impl TextSpace {
         self.clear();
         self.buffers.all.retain(|buffer| buffer.len() <= MOST_KEPT);
         self.buffers.counted = vec![0; self.buffers.all.len()];
+        self.counted = 0;
+        if self.searched.capacity() * size_of::<u16>() > MOST_KEPT {
+            (self.searched, self.found) = Default::default();
+        }
     }
 }
 
@@ -506,6 +553,48 @@ impl TextColumn {
         Some(found)
     }
 
+    /// Writes 1 for each of some rows whose text matches a pattern, and 0 for the others, without decoding them. There can be anything in place of nulls. Returns false if that isn't faster than decoding
+    /// them, which can depend on how many of these rows are needed, if that's few.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_matches(&self, Sources { segment, of_entries }: Sources, rows: Range<usize>, (number, pattern): (usize, &Pattern), few: Option<usize>, space: &mut TextSpace, room: &Room, out: &mut [i32]) -> bool {
+        match &self.texts {
+            Texts::OfEntries { codes, entries } => {
+                let Some(matches) = entries.matching((number, pattern), few, of_entries) else { return false };
+                codes.write(segment, rows.clone(), &mut space.codes, 0);
+                space.loaded = 0..0;
+                out.iter_mut().zip(&space.codes.numbers()[..rows.len()]).for_each(|(out, code)| *out = matches[*code as usize]);
+                true
+            }
+            Texts::Compressed { codes: Codes::OnPair { codes, tokens }, starts, searches, .. } => {
+                if few.is_some() || pattern.within().is_none() || matches!(searches[number].get(), Some(None)) {
+                    return false;
+                }
+                let [first, end] = [rows.start, rows.end].map(|row| starts.one(segment, row, &mut space.starts) as usize);
+                require(first <= end && end <= codes.len, MISSING_CODES);
+                let more = ((end - first) * size_of::<u16>()).saturating_sub(space.counted);
+                room.take(more, 1);
+                space.counted += more;
+                space.searched.clear();
+                for start in (first / BLOCK * BLOCK..end).step_by(BATCH) {
+                    let part = start..codes.len.min(start + BATCH);
+                    codes.write(segment, part.clone(), &mut space.codes, 0);
+                    let wanted = &space.codes.numbers()[first.max(start) - start..end.min(part.end) - start];
+                    space.searched.extend(wanted.iter().map(|code| *code as u16));
+                }
+                space.loaded = 0..0;
+                let Some(search) = searches[number].get_or_init(|| Search::new(pattern, tokens, &space.searched)) else { return false };
+                if !search.look(&mut space.searched, &mut space.found) {
+                    out.fill(0);
+                    return true;
+                }
+                starts.write(segment, rows.start..rows.end + 1, &mut space.starts, 0);
+                search.find(tokens, &space.searched, &space.starts.numbers()[..rows.len() + 1], &space.found, out);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Counts the memory that all of its texts take, if they are compressed.
     fn count_all(&self, segment: &[u8], room: &Room) {
         let Texts::Compressed { codes, lengths, .. } = &self.texts else { return };
@@ -566,7 +655,7 @@ impl TextColumn {
                 let buffers: Vec<&[u8]> = buffers.iter().map(|buffer| &segment[buffer.clone()]).collect();
                 space.copy(first, &buffers, room);
             }
-            Texts::Compressed { codes, starts, lengths } => {
+            Texts::Compressed { codes, starts, lengths, .. } => {
                 rows.write(lengths, segment, &mut space.lengths);
                 space.find_codes(segment, starts, rows);
                 let bytes = codes.write(segment, count, space, room);

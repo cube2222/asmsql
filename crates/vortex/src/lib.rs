@@ -25,6 +25,7 @@ mod kernels;
 mod layout;
 mod numbers;
 mod packed;
+mod patterns;
 mod proto;
 #[cfg(test)]
 mod random_chains;
@@ -41,5 +42,6 @@ pub use batch::{Batch, Spaces};
 pub use conditions::Conditions;
 pub use file::{Fetched, Needed, VortexFile};
 pub use format::VortexFormat;
+pub use patterns::Pattern;
 pub use scan::{Batches, PART, Scan, SharedPieces};
 pub use statistics::{Limit, LimitValue, Statistics};

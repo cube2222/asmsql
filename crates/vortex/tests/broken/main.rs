@@ -25,7 +25,7 @@ mod handmade;
 mod model;
 
 use common::{Limited, block_on, file, files};
-use extension::{Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Error, KeyCondition, TEXT_SLACK, TextCondition, TextKeyCondition, TextRange, Type, Zone};
+use extension::{Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Error, KeyCondition, TEXT_SLACK, TextCondition, TextKeyCondition, TextPattern, TextRange, Type, Zone};
 use guard::{Side, TOO_MUCH_MEMORY};
 use handmade::HANDMADE;
 use model::Model;
@@ -42,7 +42,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
 };
-use vortex::{Conditions, VortexFile, VortexFormat};
+use vortex::{Conditions, Pattern, VortexFile, VortexFormat};
 
 #[global_allocator]
 static ALLOCATOR: guard::Guard = guard::Guard;
@@ -226,11 +226,18 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
         let read = |rows: std::ops::Range<usize>| -> Result<u64, Error> {
             let fetched = block_on(file.read(&[number], rows.clone()))?;
             let mut hash = DefaultHasher::new();
-            let scan = file.scan(&fetched, &memory);
+            let patterns = ["a", "1", "tt", "example"].map(|part| Pattern::new(TextPattern { parts: vec![b""[..].into(), part.as_bytes().into(), b""[..].into()] }));
+            let scan = file.scan(&fetched, &memory).with_patterns(vec![(number, &patterns)]);
             let mut batches = scan.batches(&[(number, ty)], rows);
             while let Some(mut batch) = batches.next() {
                 let count = batch.rows().len();
                 look_at(common::in_rows(batch.read(0, None)?.unwrap(), count).batch, count, ty, &mut hash);
+                let some: Vec<u32> = (0..count as u32).step_by(3).collect();
+                for (pattern, rows) in (0..4).flat_map(|pattern| [(pattern, None), (pattern, Some(&some[..]))]).filter(|_| ty == Type::Text) {
+                    if let Some(matches) = batch.matching(0, pattern, rows)? {
+                        look_at(matches, rows.map_or(count, |rows| rows.len()), Type::Int32, &mut hash);
+                    }
+                }
                 // Very few rows can go another way.
                 for step in [5, 50] {
                     let some: Vec<u32> = (0..count as u32).filter(|row| row % step == 1).collect();
@@ -261,11 +268,11 @@ fn read_all(bytes: Vec<u8>) -> Vec<Outcome> {
 fn run_queries(bytes: &[u8]) -> Vec<Outcome> {
     let path = std::env::temp_dir().join(format!("broken-{}.vortex", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
-    // With a single thread, the results don't depend on time.
+    // With a single thread, the results don't depend on time. But a file can have another error in each of its pieces, and which of them comes first does.
     let engine = Engine::new(Options { threads: 1, query_memory: MEMORY, ..Options::default() }).with_format(VortexFormat { rows_of_piece: 640 });
     // A small file can have any number of rows.
     let outcomes = ["SELECT * FROM t LIMIT 5000", "SELECT count(*) FROM (SELECT DISTINCT * FROM (SELECT * FROM t LIMIT 5000))"].map(|sql| {
-        let result = engine.query(&sql.replace("FROM t", &format!("FROM '{}'", path.display()))).map_err(|error| error.to_string().replace(&path.display().to_string(), "x.vortex"))?;
+        let result = engine.query(&sql.replace("FROM t", &format!("FROM '{}'", path.display()))).map_err(|_| "a query over it fails".to_string())?;
         let mut hash = DefaultHasher::new();
         result.rows.iter().for_each(|row| row.for_each(|value| value.map(|value| value.to_string()).hash(&mut hash)));
         Ok(hash.finish())

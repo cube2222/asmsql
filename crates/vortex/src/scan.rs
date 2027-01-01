@@ -12,6 +12,7 @@ use crate::{
     file::{Fetched, VortexFile},
     layout::{For, Layout, Piece, PieceValues, Segments, SharedEntries},
     numbers::{Column, Target},
+    patterns::Pattern,
     text_columns::{WORTH_IT, WantedTexts},
     types::{DType, Kind, Shape, Step},
     values::{Room, Values},
@@ -42,6 +43,8 @@ pub struct Scan<'a> {
     conditions: Conditions<'a>,
     /// How long the texts of some columns have to be for these.
     lengths: Vec<(usize, Lengths)>,
+    /// What the query compares the texts of some columns with.
+    patterns: Vec<(usize, &'a [Pattern])>,
     /// How much memory these take.
     room: Mutex<usize>,
 }
@@ -131,7 +134,7 @@ pub const PART: usize = 65_536;
 
 impl<'a> Scan<'a> {
     pub(crate) fn new(file: &'a VortexFile, fetched: &'a Fetched<'a>, memory: &'a dyn Memory) -> Self {
-        Scan { file, fetched, memory, pieces: Once::default(), own: SharedPieces::default(), shared: None, conditions: Conditions::default(), lengths: vec![], room: Mutex::default() }
+        Scan { file, fetched, memory, pieces: Once::default(), own: SharedPieces::default(), shared: None, conditions: Conditions::default(), lengths: vec![], patterns: vec![], room: Mutex::default() }
     }
 
     /// Only for these rows. What others need as well is used together with other scans of the same file, which have the same [conditions](Self::only).
@@ -145,6 +148,16 @@ impl<'a> Scan<'a> {
         self.conditions = conditions;
         self.lengths = conditions.columns().into_iter().filter_map(|column| Some((column, conditions.lengths(column)?))).collect();
         self
+    }
+
+    /// With the patterns that [batches](Batch::matching) are asked about, for some columns.
+    pub fn with_patterns(mut self, patterns: Vec<(usize, &'a [Pattern])>) -> Self {
+        self.patterns = patterns;
+        self
+    }
+
+    fn patterns_of(&self, column: usize) -> &'a [Pattern] {
+        self.patterns.iter().find(|(of, _)| *of == column).map_or(&[], |(_, patterns)| patterns)
     }
 
     /// Goes through some rows of these columns. Each one comes with its type from the schema. Only a decimal that [can be large](Type::can_be_large) can have a [`Type::LargeDecimal`] instead.
@@ -199,7 +212,7 @@ impl<'a> Scan<'a> {
     /// Calls this with what the conditions say about the texts of a column.
     pub(crate) fn with_wanted_texts<T>(&self, number: usize, then: impl FnOnce(WantedTexts) -> T) -> T {
         let lengths = self.lengths.iter().find(|(column, _)| *column == number).map(|(_, lengths)| lengths);
-        then(WantedTexts { can_match: &|text| self.conditions.can_match_text(number, text), lengths })
+        then(WantedTexts { can_match: &|text| self.conditions.can_match_text(number, text), lengths, patterns: self.patterns_of(number).len() })
     }
 
     fn keep<T>(&self, open: impl FnOnce(&Room) -> Option<T>) -> Option<T> {
@@ -334,6 +347,10 @@ impl<'s> Batches<'s> {
             *last = Some(self.scan.file.layout().piece(row, ty, path, target, column.number, self.scan)?);
         }
         last.clone()
+    }
+
+    pub(crate) fn pattern(&self, column: usize, number: usize) -> &'s Pattern {
+        &self.scan.patterns_of(self.columns[column].number)[number]
     }
 
     pub(crate) fn stored_as(&self, column: usize) -> ColumnType {

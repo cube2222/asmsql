@@ -16,9 +16,11 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** [PostgreSQL](workdocs/postgresql.md) behind PgBouncer (step 14). What's still missing [on disk](workdocs/spilling.md): a gap with `string_agg`, temporary tables, and windows without `PARTITION BY`. Distances between vectors without copying them, as the second step of [arrays with a fixed length](workdocs/fixed-arrays.md). Designs for several threads for a single `.zst` file, and for reading a table only once for several subqueries. And measuring how much time unpacking takes (all step 13).
 
-**The whole suite** passed on 2027-01-01, with 1,500 tests, after Parquet became a crate of its own.
+**The whole suite** passed on 2027-01-01, with 1,509 tests, after CSV and JSON became a crate of their own.
 
-**The last long run of the random tests** was on 2027-01-01, with 5,171 runs. It found a wrong result (the `FULL JOIN`) and two casts that fail although a condition protects them, which are being fixed. The next one comes after a few more merges.
+**A wrong result that isn't fixed yet:** if a `WITH` or a view uses one of its own aliases in `WHERE`, and is then used in a subquery of a query that has a column with that name, the alias becomes that column. The fix comes before everything else.
+
+**The last long run of the random tests** was on 2027-01-01, the second one of that day, with 3,508 runs. It found the alias above, and a query over lists that takes more memory than its limit, which isn't explained yet. The first one had found a wrong result of a `FULL JOIN` and two casts that weren't protected, which are fixed. The next one comes after a few more merges.
 
 **Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
 
@@ -52,10 +54,10 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 - **Read a table only once** for several subqueries.
 - **Subqueries over `unnest(a)` as functions of the list,** such as `ARRAY(SELECT x + 1 FROM unnest(a) AS u(x))`. They're 4 to 10 times as fast as in DuckDB, but `list_transform` takes a tenth of that with short lists.
 - **[Arrays with a fixed length](workdocs/fixed-arrays.md),** such as `FLOAT[768]`, and distances between them, as for embeddings. (Kuba) We're 12 times as fast as DuckDB already, but still 8 times as slow as the memory allows. First come lists in Vortex files, which are very slow, then distances without copying from Parquet, and then the type.
-- **Several threads for zstd files** that only have a single frame.
+- **[Several threads for zstd files](workdocs/zstd-threads.md)** that only have a single frame. By the design, a large CSV file could take 200 instead of 600 ms.
 - **All filters in one kernel.** Try whether that helps.
 - **The approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project)** for a kernel that waits for its own results, once profiling shows which one.
-- **An experiment: does it pay off to unpack values and use them in the same loop?** Only if many queries get 10 to 20% faster, because it adds a lot of complexity. One or two queries aren't enough. (Kuba, 2026-12-31) First measure which share of the CPU time the kernels for unpacking take, in all queries of our benchmarks. If it's below 10% in most, that's the end of it. Only otherwise, write a few loops by hand, for TPC-H Q1 and Q6. The numbers go into the [notes](research/20261228-generating-code.md) either way.
+- **Kernels for runs of codes, and for picking the rows that are left after a filter.** They're loops in Rust today, which take 14% of the CPU time of TPC-DS and 25% of ClickBench Q4. Worth it if TPC-DS takes at least 5% less. Unpacking values and using them in the same loop is [off the table](research/20261228-generating-code.md#which-share-unpacking-takes): in 214 of 277 queries, all unpacking takes less than 10%. (Kuba's rule)
 
 <a id="extensions"></a>
 ### Step 14: Extensions
@@ -81,7 +83,7 @@ As in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-3
 
 **The history was rewritten on 2026-12-30,** because three papers had to be removed. So all commits from before have other IDs now. `local/rewrite-20261230/ids.tsv` has the old and the new ones, and there is a backup on the remote machine.
 
-**Parked commits,** which nobody may abandon: `bbd5c6a8` (counters that say what each thread does and when, for measuring), `e3260aa1` (when each part of a statement could start, and how many threads are busy, also for measuring), `dd215d18` (the trial of running up to three parts at the same time), `b74b4d57` (reading stored results in batches, for step 8), `60f8744c` (moving conditions into queries that are used several times), and `5f3a4afd` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
+**Parked commits,** which nobody may abandon: `bbd5c6a8` (counters that say what each thread does and when, for measuring), `e3260aa1` (when each part of a statement could start, and how many threads are busy, also for measuring), `dd215d18` (the trial of running up to three parts at the same time), `bf51a125` (which kernel or function each thread spends its time in, for measuring), `b74b4d57` (reading stored results in batches, for step 8), `60f8744c` (moving conditions into queries that are used several times), and `5f3a4afd` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

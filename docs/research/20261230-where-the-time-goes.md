@@ -120,7 +120,8 @@ The planner can hand out several parts at once, but `run_program` only runs one.
 - **Many queries only have one part,** because joins, filters and one grouping are a single one: all of the Join Order Benchmark, 15 of 22 in TPC-H, and 34 of 99 in TPC-DS. In the other seven of TPC-H, each part needs the one before. In TPC-DS, 33 queries would get at least 5% faster.
 - **It's an estimate.** Parts that share the cache and the memory are slower than on their own, which isn't in there. And parts that run early can't be planned with the exact results of others. That seems to cost little: handing out all of them early, but still running one after the other, took 1% longer in TPC-DS, at both scale factors.
 - **They also need more memory,** because several results exist at once.
-- **Measured again on 2027-01-01,** after several changes that made other things faster: 11.8% in TPC-DS, and 5.4% at scale factor 10. Storing tables of a join at the same time could save 8% in the Join Order Benchmark by now. All of it is in the [design](../workdocs/independent-parts.md).
+- **Measured again on 2027-01-01,** after several changes that made other things faster: 11.8% in TPC-DS, and 5.4% at scale factor 10. Storing tables of a join at the same time could save 8% in the Join Order Benchmark by now.
+- **A trial only got about half to two thirds of that:** 7.8% in TPC-DS, and 2.4% at scale factor 10. So we left it out. It isn't the cache, because the same parts need only 3 to 3.5% more CPU time next to others. Large groupings at the same time get slower, because they can't use each other's memory again. All of it is in the [design](../workdocs/independent-parts.md#what-the-trial-has-shown).
 
 ### More tables of a join at the same time
 
@@ -132,7 +133,7 @@ In the order of how much it would help, compared with the work. The first two an
 
 1. **Give pages back in all threads.** Done, which made whole benchmarks [1 to 8% faster](20261228-reading-files.md#who-unmaps-a-file), and queries that read much of large files up to 15%.
 2. **Only parse the other name that a statement uses.** Done, and it's 9% in TPC-H and 8% in TPC-DS. There were more lists like that: the first `lower` or `upper` in a process took 9 ms, to find out which characters have another case.
-3. **Independent parts at the same time.** 12% in TPC-DS. It's the largest piece of work here, because memory, errors and cancelling have to work for several parts. It would also help for statements with many small subqueries, as people write them for dashboards.
+3. **Independent parts at the same time.** Tried, and left out: 7.8% in TPC-DS, and 2.4% with ten times as much data. We had calculated 12%. It's the largest piece of work here, because memory, errors and cancelling have to work for several parts. It would also help for statements with many small subqueries, as people write them for dashboards.
 4. **Samples with several threads, or while the first tables are stored.** 1 to 6%.
 5. **Larger tables of a join at the same time.** 1 to 6%, and up to a third. The same scheduler as for parts could do both.
 6. **Conditions about a table with a `LEFT JOIN` as soon as all of their tables are there.** Done: `tpch/30216` stops after 3 ms, before it reads any of the large tables. It's rare in benchmarks, but `LEFT JOIN blocked b ... WHERE b.id IS NULL OR b.until < o.day` is an ordinary thing to write, and it can be the difference between everything and nothing.

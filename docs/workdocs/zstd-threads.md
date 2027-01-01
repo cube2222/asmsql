@@ -1,6 +1,6 @@
 # Several threads for one frame of zstd
 
-For step 13 of the [action plan](../current_status.md). Designed on 2027-01-01, and nothing is built yet.
+For step 13 of the [action plan](../current_status.md). Designed on 2027-01-01. [Step 1](#step-1-built) is built, but no query uses it yet.
 
 **Goal:** a large `.csv.zst` or `.json.zst` at least twice as fast. `zstd` writes a single frame unless it's asked for something else, so nearly all such files have only one. A single thread decompresses it today, and all others wait for that.
 
@@ -80,6 +80,30 @@ loop         load a small copy · copy 16 bytes of literals · copy 16 bytes of 
 - **Both together take about as long as today,** or less. So several threads hardly cost anything, where gzip takes 40% more CPU time. Only level 1 takes longer, by about 1 ns for each sequence, which is 15% of its time.
 - **Getting the data from other cores costs little.** With one or two threads that write it, and others that take the output away, copying ran at 6.0 to 6.9 GB per second, and at 6.6 on its own. With more of them, it was slower, but other programs ran at the same time, and these threads were waiting in loops.
 
+<a id="step-1-built"></a>
+## Step 1, as it's built
+
+The numbers above were for copies of up to 16 bytes, and there, the threads that decode already knew all distances. The real kernels showed that two things matter more:
+
+- **What nobody can guess is what costs the most.** If 5 to 15% of the sequences are longer than a copy, making small copies takes 2.7 to 3.1 ns for each. With up to 32 bytes, hardly any is longer, except at level 19. Copying two vectors each time takes 0.3 ns more.
+- **Each sequence depends on the last three distances,** so a single thread waits for itself. That's why the sequences of a block are cut into four parts, which go on at the same time in vectors. At the start of a part, nobody knows these distances. But after three to four sequences, all of them are its own, and the few before that are done once the part before is.
+
+**In ns for each sequence,** on one thread of a Graviton5 that others used as well, in the whole decoder:
+
+| | Level 1 | Level 3 | Level 9 | Level 19 | Reviews |
+|---|---|---|---|---|---|
+| Making small copies | 1.7 | 1.7 | 1.9 | 2.4 | 1.9 |
+| **Copying them** | 1.5 | **1.8** | 2.0 | 3.6 | 1.8 |
+| All of decompressing, compared with today | +17% | **+3%** | -11% | -9% | +8% |
+| In frames of 1 MB, like Parquet's pages | | +15% | +16% | +16% | |
+
+- **Both bars are reached:** at most 2.2 ns for copying at level 3, and at most 10% more CPU time.
+- **For Parquet, it isn't worth it.** Within 1 MB, everything is in the cache, so today's way only takes about 2 ns for each sequence, and both halves together take 3. That's also the case at levels 9 and 19.
+- **With large windows, one thread gets faster as well,** because copies are fetched 64 ahead. That's 5 to 11% at levels 9 and 19.
+- **How far ahead to fetch** is an argument of `small_copies` in `generate/zstd/small.rs`, and `AHEAD` is what we use. It has to be measured again on the M4.
+
+**What's where:** `kernels/src/zstd/prepared.rs` has both halves, `generate/zstd/split.rs` the kernel that makes small copies, and `small.rs` the one that copies them. `Earlier` knows which tables the next blocks need.
+
 ## The design
 
 ```
@@ -107,7 +131,7 @@ lines                        checksum · take the bytes out · lines and rows
 
 ## Steps
 
-1. **Decoding and copying apart, in `kernels`:** a group of blocks is decoded without knowing the output before it, and a kernel copies the small copies. All tests of zstd also run this way, with random frames and with broken ones. No query uses it yet.
+1. **Done: decoding and copying apart, in `kernels`.** A group of blocks is decoded without knowing the output before it, and a kernel copies the small copies. All tests of zstd also run this way, with random frames and with broken ones. No query uses it yet.
    **The bar:** copying takes at most 2.2 ns for each sequence at level 3, and everything together at most 10% more CPU time than today.
 2. **Threads for it, in `lines`** (`compressed.rs`), always three.
    **The bar: `lineitem.csv.zst` takes at most 300 ms on 8 cores instead of 590 to 690,** and CPU time grows by at most 10%. If it isn't twice as fast, all of it stays out of `main`.
@@ -118,6 +142,7 @@ lines                        checksum · take the bytes out · lines and rows
 
 ## Not planned
 
-- **Parquet:** its pages are decompressed by many threads already, one page each. Maybe small copies are also worth it there, for levels above 9. That's a question for after step 1. One thread would have to do both halves there, and at level 3, that isn't much faster than today.
+- **Parquet:** its pages are decompressed by many threads already, one page each, and [for that, small copies are slower](#step-1-built).
+- **Windows of more than 128 MB,** which only `--long` makes. They stay an error, as today.
 - **Two threads that copy:** not possible, as above.
 - **Our own files** from `COPY ... TO 'x.csv.zst'` don't need any of this. They already have a frame for each MB, and our reader uses that.

@@ -3,7 +3,7 @@
 
 use backend::{Function, Kernel, Pool};
 use kernels::{
-    generate::zstd::{COPY_SLACK, Copier, CopyFn, CopyState, Entry, Huffman, HuffmanFn, LANES, Lane, MOST_IN_ROUND, PAIR_BITS, PairHuffman, PairHuffmanFn, PairStream, STRIDE, SYMBOLS, Sequence, SequencesFn, Stream, huffman, pair, pair_huffman, sequences},
+    generate::zstd::{COPY_SLACK, Copier, CopyFn, CopyState, Entry, Huffman, HuffmanFn, LANES, LEAST_DISTANCE, Lane, MOST_IN_COPY, MOST_IN_ROUND, PAIR_BITS, PARTS, PairHuffman, PairHuffmanFn, PairStream, SMALL_SLACK, STRIDE, SYMBOLS, Sequence, SequencesFn, SmallCopiesFn, SmallCopy, SplitFn, SplitState, Stream, huffman, pair, pair_huffman, sequences, small_copies, split},
 };
 use std::{array::from_fn, ops::Range};
 
@@ -143,6 +143,135 @@ fn copying() {
                     assert_eq!(state.output as usize - first as usize, expected.len(), "{name}");
                     assert_eq!(state.literals as usize - input.as_ptr() as usize, literals.len(), "{name}");
                 }
+            }
+        }
+    }
+}
+
+/// Copies that have been prepared, with and without fetching ahead.
+#[test]
+fn small_copies_of_any_kind() {
+    for ahead in [0, 1, 5, 64] {
+        for run in Run::both(|| small_copies(ahead)) {
+            for seed in 0..run.tests() / 3 {
+                let random = &mut Random(seed);
+                let before = LEAST_DISTANCE + random.below(100);
+                let (mut expected, mut literals, mut copies) = (random.bytes(before), vec![], vec![]);
+                for _ in 0..1 + random.below(200) {
+                    let bytes = random.below(MOST_IN_COPY + 1);
+                    let bytes = random.bytes(bytes);
+                    expected.extend(&bytes);
+                    // It may never need what it writes itself.
+                    let distance = 1 + random.below(expected.len());
+                    let len = random.below(distance.min(MOST_IN_COPY) + 1);
+                    expected.extend_from_within(expected.len() - distance..expected.len() - distance + len);
+                    copies.push(SmallCopy::new(bytes.len() as u32, len as u32, distance as u32));
+                    literals.extend(bytes);
+                }
+                literals.extend(random.bytes(SMALL_SLACK));
+                const GUARD: usize = 100;
+                let mut output = vec![0xee; expected.len() + SMALL_SLACK + GUARD];
+                output[..before].copy_from_slice(&expected[..before]);
+                let to = output[before..].as_mut_ptr();
+                match &run {
+                    Run::Machine(kernel) => unsafe { kernel.function::<SmallCopiesFn>()(copies.as_ptr(), copies.len(), literals.as_ptr(), to) },
+                    Run::Interpreter(function) => {
+                        let allowed = range(&output[..expected.len() + SMALL_SLACK]);
+                        unsafe { function.interpret(&[copies.as_ptr() as u64, copies.len() as u64, literals.as_ptr() as u64, to as u64], &[range(&copies), range(&literals), allowed]) };
+                    }
+                }
+                assert!(output[..expected.len()] == expected, "{ahead} ahead, seed {seed}");
+                assert!(output[expected.len() + SMALL_SLACK..].iter().all(|byte| *byte == 0xee), "{ahead} ahead, seed {seed} wrote too much");
+            }
+        }
+    }
+}
+
+/// Sequences of four parts, which become one copy or several. What these do is the same.
+#[test]
+fn splitting_sequences() {
+    for run in Run::both(split) {
+        for seed in 0..run.tests() {
+            let random = &mut Random(seed);
+            let (count, rare) = (1 + random.below(40), [0, 0, 100, 1000][random.below(4)]);
+            let mut recent: [[u32; PARTS]; 3] = from_fn(|_| from_fn(|_| (1 + random.below(100)) as u32));
+            let (mut at, mut reach): ([i32; PARTS], [i32; PARTS]) = (from_fn(|_| random.below(500_000) as i32), from_fn(|_| random.below(1000) as i32));
+            // One more at the end, because the kernel loads a bit more.
+            let mut parts = vec![vec![Sequence::default(); count + 1]; PARTS];
+            let mut state = SplitState { sequences: [std::ptr::null(); PARTS], copies: [std::ptr::null_mut(); PARTS], recent, at, reach, distances: [0; PARTS] };
+            // The places that each part copies its bytes from, one after the other. Literals count from a million on.
+            let mut expected = [const { vec![] }; PARTS];
+            for (i, part) in parts.iter_mut().enumerate() {
+                let (mut literal, mut place) = (1_000_000, at[i] as i64);
+                for sequence in &mut part[..count] {
+                    let is_rare = random.below(1000) < rare;
+                    let [literals, len] = [0, 3].map(|least| least + random.below(if is_rare { 100 } else { MOST_IN_COPY - 2 }) as u32);
+                    let last = recent.map(|recent| recent[i]);
+                    let which = random.below(3) + (literals == 0) as usize;
+                    let (distance, offset) = if random.below(4) == 0 && (which < 3 || last[0] > 1) {
+                        (if which < 3 { last[which] } else { last[0] - 1 }, which as u32 + (literals > 0) as u32)
+                    } else {
+                        let distance = if is_rare && random.below(2) == 0 { 1 + random.below(LEAST_DISTANCE) } else { LEAST_DISTANCE + random.below(100_000) } as u32;
+                        (distance, distance + 3)
+                    };
+                    let next = match offset as usize - (literals > 0) as usize {
+                        _ if offset > 3 => [distance, last[0], last[1]],
+                        0 => last,
+                        1 => [distance, last[0], last[2]],
+                        _ => [distance, last[0], last[1]],
+                    };
+                    (0..3).for_each(|n| recent[n][i] = next[n]);
+                    *sequence = Sequence { literals, len, offset };
+                    for _ in 0..literals {
+                        expected[i].push(literal);
+                        (literal, place) = (literal + 1, place + 1);
+                    }
+                    reach[i] = reach[i].max((distance as i64 - place) as i32);
+                    for n in 0..len as i64 {
+                        // Bytes that it has written itself come from where these are from.
+                        expected[i].push(place - distance as i64 + n % distance as i64);
+                    }
+                    place += len as i64;
+                }
+                at[i] = place as i32;
+            }
+
+            let mut copies: Vec<Vec<SmallCopy>> = expected.iter().map(|bytes| vec![SmallCopy(0); bytes.len() / MOST_IN_COPY + 7 * count]).collect();
+            state.sequences = from_fn(|i| parts[i].as_ptr());
+            state.copies = from_fn(|i| copies[i].as_mut_ptr());
+            let start = state;
+            let result = match &run {
+                Run::Machine(kernel) => unsafe { kernel.function::<SplitFn>()(&mut state, count) },
+                Run::Interpreter(function) => {
+                    let own = &raw const state as usize..(&raw const state).wrapping_add(1) as usize;
+                    let memory: Vec<Range<usize>> = parts.iter().map(|part| range(part)).chain(copies.iter().map(|part| range(part))).chain([own]).collect();
+                    unsafe { function.interpret(&[&raw mut state as u64, count as u64], &memory) }
+                }
+            };
+            assert_eq!((result, state.recent, state.at, state.reach), (0, recent, at, reach), "seed {seed}");
+            for i in 0..PARTS {
+                let made = unsafe { state.copies[i].offset_from_unsigned(copies[i].as_ptr()) };
+                let (mut actual, first) = (vec![], start.at[i] as i64);
+                let mut literal = 1_000_000;
+                for SmallCopy(copy) in &copies[i][..made] {
+                    let [literals, len, distance] = [copy & 0xff, copy >> 8 & 0xff, copy >> 32].map(|n| n as i64);
+                    assert!(literals <= MOST_IN_COPY as i64 && len <= distance.min(MOST_IN_COPY as i64), "seed {seed}");
+                    actual.extend(literal..literal + literals);
+                    literal += literals;
+                    let from = first + actual.len() as i64 - distance;
+                    (from..from + len).for_each(|place| actual.push(if place < first { place } else { actual[(place - first) as usize] }));
+                }
+                // Both ways to say where a byte is from, followed to its source.
+                let source = |bytes: &[i64], mut place: i64| {
+                    while (first..1_000_000).contains(&place) {
+                        place = bytes[(place - first) as usize];
+                    }
+                    place
+                };
+                let expected: Vec<i64> = expected[i].iter().map(|place| source(&expected[i], *place)).collect();
+                let actual: Vec<i64> = actual.iter().map(|place| source(&actual, *place)).collect();
+                assert_eq!(actual, expected, "seed {seed}, part {i}");
+                assert_eq!(state.sequences[i], parts[i][count..].as_ptr(), "seed {seed}, part {i}");
             }
         }
     }

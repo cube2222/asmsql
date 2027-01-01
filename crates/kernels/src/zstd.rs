@@ -2,12 +2,13 @@
 
 mod decoder;
 mod format;
+mod prepared;
 mod tables;
 
 use crate::{PADDING, Piece, generate::zstd::{self, LANES}};
-use decoder::Decoder;
-pub use decoder::Task;
+pub use decoder::{Decoder, Task};
 pub use format::{Blocks, FrameHeader};
+pub use prepared::{Earlier, Prepared};
 use extension::require;
 use format::{Block, BlockKind};
 use std::{cell::RefCell, ops::Range, slice::from_raw_parts};
@@ -159,11 +160,57 @@ impl<'a> Iterator for Pieces<'a> {
 mod tests {
     use super::*;
     use crate::FIRST_STEP;
+    use extension::{Error, reading};
     use random::{Random, guard::Guarded, samples::numbers as samples, zstd::{compress, sequence, with_matches}};
 
     /// A page with this many readable bytes before it. Nothing after its padding is readable.
     pub fn around(data: &[u8], before: usize) -> Around<'_> {
         Around { data, before, after: 0 }
+    }
+
+    /// Decompresses a page by preparing some blocks at once, the last ones first, and copying all of them after that. There's room for so many bytes.
+    fn in_two_halves(page: &[u8], out: *mut u8, room: usize, groups: &mut Random) -> usize {
+        let (mut at, mut len, mut decoder) = (0, 0, Decoder::new());
+        while at < page.len() {
+            let has_checksum = match FrameHeader::read(&page[at..]).expect("it's complete") {
+                FrameHeader::Skipped { len } => {
+                    at += len;
+                    require(at <= page.len(), BROKEN);
+                    continue;
+                }
+                FrameHeader::Frame { len, has_checksum, .. } => {
+                    at += len;
+                    has_checksum
+                }
+            };
+            let (mut earlier, mut parts, mut is_last) = (Earlier::default(), vec![], false);
+            // Whether the last block says that it's the last one doesn't matter for a page.
+            while !is_last && at < page.len() {
+                let size;
+                (size, is_last) = Blocks::in_frame(&page[at..]).complete(1 + groups.below(LANES));
+                require(size > 0, BROKEN);
+                let blocks = &page[at..at + size];
+                parts.push((Around { data: blocks, before: at, after: page.len() - at - size }, earlier.clone()));
+                earlier.go_past(blocks);
+                at += size;
+            }
+            at += if has_checksum { 4 } else { 0 };
+            require(at <= page.len(), BROKEN);
+            let prepare = |(number, (around, earlier)): (usize, (Around, Earlier))| {
+                let mut prepared = Prepared::default();
+                prepared.start(number == 0);
+                unsafe { decoder.prepare_all(around, &earlier, &mut prepared) };
+                prepared
+            };
+            let prepared: Vec<Prepared> = parts.into_iter().enumerate().rev().map(prepare).collect();
+            let mut recent = [0; 3];
+            for part in prepared.iter().rev() {
+                require(part.len() <= room - len, BROKEN);
+                // For a page, it isn't checked whether a broken copy takes something from an earlier frame.
+                len += unsafe { part.copy(out.add(len), len, &mut recent, groups.below(2) == 0) };
+            }
+        }
+        len
     }
 
     /// Decompresses a page in all ways. Returns the sizes of its pieces.
@@ -176,6 +223,12 @@ mod tests {
             out.write_bytes(0xee, expected.len());
             decompress(around(page, 0), out, expected.len());
             assert!(from_raw_parts(out, expected.len()) == expected, "{name}");
+        }
+        let mut groups = Random(data.len() as u64);
+        unsafe {
+            out.write_bytes(0xee, expected.len());
+            assert_eq!(in_two_halves(page, out, expected.len(), &mut groups), expected.len(), "{name}, in two halves");
+            assert!(from_raw_parts(out, expected.len()) == expected, "{name}, in two halves");
         }
         // The same for what comes before them. The smallest header of a page has more than this.
         const BEFORE: usize = 16;
@@ -285,6 +338,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Both ways may return anything or fail, but the same. And neither may use memory that isn't there.
+    #[test]
+    fn broken_pages() {
+        let mut random = Random(7);
+        let mut fine = 0;
+        for i in 0..3000 {
+            // No block can have more than all of them together, so it doesn't matter that only one of the two ways checks each of them.
+            let len = 1 + random.below(100_000);
+            let sample = samples(len).swap_remove(random.below(7));
+            let mut page = compress(&sample, &mut |n| random.below(n));
+            for _ in 0..1 + random.below(3) {
+                // Most of what's interesting is at the start of a block.
+                let at = if random.below(2) == 0 { random.below(page.len().min(200)) } else { random.below(page.len()) };
+                page[at] = if random.below(2) == 0 { random.below(256) as u8 } else { page[at] ^ 1 << random.below(8) };
+            }
+            let (_guard, page) = Guarded::at_end(&page, 64);
+            let mut run = |two_halves: bool| {
+                let out = Guarded::new(len + SLACK);
+                let size = reading(
+                    || "x".into(),
+                    || {
+                        unsafe { out.start().write_bytes(0, len) };
+                        if two_halves { Ok(in_two_halves(page, out.start(), len, &mut random)) } else { unsafe { decompress(around(page, 0), out.start(), len) }; Ok(len) }
+                    },
+                );
+                size.and_then(|size| if size == len { Ok(unsafe { from_raw_parts(out.start(), len) }.to_vec()) } else { Err(Error::Unreadable("it's too short".into())) })
+            };
+            let (expected, actual) = (run(false), run(true));
+            let is_same = match (&expected, &actual) {
+                (Ok(expected), Ok(actual)) => expected == actual,
+                (expected, actual) => expected.is_ok() == actual.is_ok(),
+            };
+            assert!(is_same, "page {i}: {:?} and {:?}", expected.map(|bytes| bytes.len()), actual.map(|bytes| bytes.len()));
+            fine += actual.is_ok() as usize;
+        }
+        assert!((100..2900).contains(&fine), "{fine} are fine");
     }
 
     /// If someone only needs the start of a page, the rest isn't decompressed. After that, the steps are larger, so there are few.

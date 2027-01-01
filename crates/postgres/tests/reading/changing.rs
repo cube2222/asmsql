@@ -1,8 +1,6 @@
 //! Queries while something happens on the server: tables change, connections break, and the server stops.
 
-mod common;
-
-use common::{Postgres, ask, open, until, value};
+use crate::common::{Postgres, ask, open, until, value};
 use postgres::Postgres as Source;
 use random::next;
 use runtime::{Cancel, Engine, Options};

@@ -1,11 +1,7 @@
 //! What a server does itself for a query: groups, also before joins, and the first rows in some order. The results have to be the same as over files.
 
-mod common;
-#[path = "common/data.rs"]
-mod data;
-
-use common::Postgres;
-use data::{COLUMNS, DATA, Data, Random, Rows, condition, rows};
+use crate::common::Postgres;
+use crate::data::{COLUMNS, DATA, Data, Random, Rows, condition, rows};
 use random::number;
 use runtime::Optimization;
 use std::{collections::BTreeSet, sync::Mutex};
@@ -222,7 +218,7 @@ fn random_first_rows() {
 #[test]
 fn asks_for_first_rows() {
     let Some(server) = Postgres::start("ssl = off\nlog_statement = 'all'", |_| {}) else { return };
-    let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
+    let data = Data { server, runtime: Runtime::new().unwrap() };
     data.ask("CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, n integer, c text, filler text)");
     data.ask("INSERT INTO t SELECT i, i * 7919::int8 % 400009, i % 7, CASE WHEN i % 100000 > 5 THEN i END, 'text ' || i % 1000, repeat('x', 100) FROM generate_series(1, 400000) AS s(i); CREATE INDEX ON t (n); CREATE INDEX ON t (c); VACUUM ANALYZE t");
     let (engine, seen) = (data.engine(4), Mutex::new(0));
@@ -256,7 +252,7 @@ fn asks_for_first_rows() {
     // A `NaN` is the largest number there. We can't show it, so it's only an error if it's among the first rows.
     data.ask("CREATE TABLE odd (n numeric(10, 2)); INSERT INTO odd VALUES (2.5), ('NaN'), (NULL), (1.5)");
     assert_eq!(asked("SELECT n FROM pg.odd ORDER BY n LIMIT 2").0, [[Some("1.50".to_string())], [Some("2.50".to_string())]]);
-    let largest = crate::rows(&engine, &format!("ATTACH '{}' AS pg; SELECT n FROM pg.odd ORDER BY n DESC LIMIT 1", data.server.url("trusted")));
+    let largest = crate::data::rows(&engine, &format!("ATTACH '{}' AS pg; SELECT n FROM pg.odd ORDER BY n DESC LIMIT 1", data.server.url("trusted")));
     assert!(largest.is_err_and(|error| error.contains("NaN")));
     // Conditions have to be the same there, or some of the first rows could be missing.
     let (rows, sql) = asked("SELECT id FROM pg.t WHERE b = 3 ORDER BY id DESC LIMIT 2");
@@ -301,7 +297,7 @@ fn compare_made(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: 
 #[test]
 fn asks_for_groups() {
     let Some(server) = Postgres::start("ssl = off\nlog_statement = 'all'", |_| {}) else { return };
-    let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
+    let data = Data { server, runtime: Runtime::new().unwrap() };
     data.ask("CREATE COLLATION any_case (provider = icu, locale = 'und-u-ks-level2', deterministic = false); CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text, loose text COLLATE any_case, f float8, big bigint, swing bigint, at timestamptz, filler text)");
     data.ask("INSERT INTO t SELECT n, n % 1000, n % 7, 'text ' || n % 50, chr(65 + n % 2 * 32), n / 4.0, n * 10000000000, CASE WHEN n <= 200000 THEN 9000000000000000000 ELSE -9000000000000000000 END, '2024-01-01 00:00+00'::timestamptz + n * interval '1 minute', repeat('x', 100) FROM generate_series(1, 400000) AS s(n); VACUUM ANALYZE t; CREATE VIEW v AS SELECT id, b FROM t WHERE b < 5");
     data.ask("CREATE TABLE totals (x bigint, k integer); INSERT INTO totals VALUES (9223372036854775807, 1), (9223372036854775807, 2), (-9223372036854775807, 2), (NULL, 3)");
@@ -374,7 +370,7 @@ fn asks_for_groups() {
     let (_, sql) = asked("SELECT date_trunc('month', at) AS m, count(*) FROM pg.t GROUP BY m");
     assert!(sql.iter().all(|sql| sql.starts_with("SELECT count(*), date_trunc('day', \"at\") FROM") && sql.ends_with("GROUP BY date_trunc('day', \"at\")")), "{sql:?}");
     let warsaw = data.engine_in("Europe/Warsaw", 4, BTreeSet::new());
-    let months = crate::rows(&warsaw, &format!("ATTACH '{}' AS pg; SELECT date_trunc('month', at) AS m, count(*) FROM pg.t GROUP BY m ORDER BY m LIMIT 1", data.server.url("trusted"))).unwrap();
+    let months = crate::data::rows(&warsaw, &format!("ATTACH '{}' AS pg; SELECT date_trunc('month', at) AS m, count(*) FROM pg.t GROUP BY m ORDER BY m LIMIT 1", data.server.url("trusted"))).unwrap();
     assert_eq!(months, [row(&["2024-01-01 00:00:00+01", "44579"])]);
     assert!(data.server.log().contains("GROUP BY CASE WHEN \"at\" >= to_timestamp(-"));
     // In a join, its rows are replaced by groups that have the key of the join. If few of these keys are needed, the server gets to know that as well.

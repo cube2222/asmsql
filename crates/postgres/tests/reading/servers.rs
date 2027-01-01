@@ -1,8 +1,6 @@
 //! Everything with a real server.
 
-mod common;
-
-use common::{ENCODED, PASSWORD, Postgres, Proxy, ask, connect, open, settings, trips, until, value};
+use crate::common::{ENCODED, PASSWORD, Postgres, Proxy, ask, connect, open, settings, trips, until, value};
 use postgres::{Connection, Error, Event, Format, Parameter, Query, Server, Transaction};
 use std::{fs, sync::LazyLock, time::{Duration, Instant}};
 use tokio::time::{sleep, timeout};

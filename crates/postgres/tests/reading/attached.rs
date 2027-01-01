@@ -1,11 +1,7 @@
 //! Queries of the engine over tables in PostgreSQL, which have to return the same as over Parquet files with the same rows.
 
-mod common;
-#[path = "common/data.rs"]
-mod data;
-
-use common::Postgres;
-use data::{COLUMNS, DATA, Data, ORDERS, Random, Rows, condition, rows};
+use crate::common::Postgres;
+use crate::data::{COLUMNS, DATA, Data, ORDERS, Random, Rows, condition, rows};
 use extension::{Asked, Facts, SourceKind, Zone};
 use postgres::Postgres as Source;
 use random::number;
@@ -16,7 +12,6 @@ use tokio::runtime::Runtime;
 #[test]
 fn same_as_files() {
     let Some(data) = &*DATA else { return };
-    let _turn = data.turn();
     let mut empty = 0;
     for threads in [1, available_parallelism().unwrap().get().min(4)] {
         let engine = data.engine(threads);
@@ -34,7 +29,7 @@ fn same_as_files() {
 #[test]
 fn errors() {
     let Some(data) = &*DATA else { return };
-    let (_turn, engine) = (data.turn(), data.engine(2));
+    let engine = data.engine(2);
     let error = |sql: &str| rows(&engine, &data.on_server(sql)).expect_err(sql);
     assert_eq!(error("SELECT * FROM {missing}"), "there's no table `public.missing` in PostgreSQL");
     assert_eq!(error("SELECT * FROM pg.a.b.c"), "`a.b.c` isn't a table in PostgreSQL. After the name of the database, there's a schema and a table");
@@ -52,16 +47,16 @@ fn errors() {
     assert_eq!(data.server.log().lines().filter(|line| line.contains("unexpected EOF")).collect::<Vec<_>>(), [""; 0]);
     let one = format!("ATTACH '{}' AS pg (CONNECTIONS 1); SELECT count(*) FROM pg.orders", data.server.url("trusted"));
     assert_eq!(rows(&engine, &one).unwrap(), [[Some(ORDERS.to_string())]]);
+    assert_eq!(data.connections(), 0);
     // Nothing is wrong as long as nobody needs it.
     assert_eq!(rows(&engine, "ATTACH 'postgres://nobody@127.0.0.1:1/x' AS pg; SELECT 5").unwrap(), [[Some("5".to_string())]]);
-    assert_eq!(data.connections(), 0);
 }
 
 /// Our lists only have one dimension. A column of PostgreSQL can be declared with several, but any array can have them.
 #[test]
 fn arrays_with_several_dimensions() {
     let Some(data) = &*DATA else { return };
-    let (_turn, engine) = (data.turn(), data.engine(4));
+    let engine = data.engine(4);
     data.ask("CREATE TABLE squares (id integer, declared integer[][], other integer[])");
     data.ask("INSERT INTO squares VALUES (1, '{{1,2},{3,4}}', '{1,2}'), (2, '{{5,6}}', '{{7,8}}'), (3, NULL, NULL)");
     for (sql, expected) in [
@@ -71,7 +66,8 @@ fn arrays_with_several_dimensions() {
         ("SELECT id, o FROM postgres_query('pg', 'SELECT id, other::text AS o FROM squares') WHERE id < 3 ORDER BY id", Ok(vec![["1", "{1,2}"], ["2", "{{7,8}}"]])),
         ("SELECT id, other FROM pg.squares", Err("the column `other` in PostgreSQL has an array with several dimensions")),
     ] {
-        let found = rows(&engine, &data.on_server(sql));
+        // In `on_server`, braces are about names.
+        let found = rows(&engine, &format!("ATTACH '{}' AS pg; {sql}", data.server.url("trusted")));
         match expected {
             Ok(expected) => assert_eq!(found, Ok(expected.iter().map(|row| row.iter().map(|value| (*value != "NULL").then(|| value.to_string())).collect()).collect()), "{sql}"),
             Err(why) => assert!(found.as_ref().is_err_and(|error| error.contains(why)), "{sql}: {found:?}"),
@@ -84,7 +80,7 @@ fn arrays_with_several_dimensions() {
 #[test]
 fn whole_queries() {
     let Some(data) = &*DATA else { return };
-    let (_turn, engine) = (data.turn(), data.engine(4));
+    let engine = data.engine(4);
     let on_server = |sql: &str| rows(&engine, &data.on_server(sql)).map(|mut rows| { rows.sort(); rows });
     // The same as over the files.
     for (query, of_result, in_files) in [
@@ -129,6 +125,7 @@ fn whole_queries() {
         // A function could write something, and it's the transaction that doesn't allow that.
         ("SELECT lo_create(0)", "read-only transaction"),
         ("SELECT lo_create(0) FROM orders WHERE id = 5", "read-only transaction"),
+        ("SELECT set_config(''transaction_read_only'', ''off'', true), lo_create(0)", "cannot set transaction read-write mode"),
     ] {
         let error = on_server(&format!("SELECT * FROM postgres_query('pg', '{query}')")).expect_err(query);
         assert!(error.starts_with("postgres_query: PostgreSQL says: ") && error.contains(why), "{query}: {error}");
@@ -145,7 +142,7 @@ fn passwords_stay_hidden() {
         fs::write(&path, fs::read_to_string(&path).unwrap().replace("reject", "scram-sha-256")).unwrap();
     };
     let Some(server) = Postgres::start("ssl = off", let_in) else { return };
-    let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
+    let data = Data { server, runtime: Runtime::new().unwrap() };
     let (engine, port) = (data.engine(1), data.server.port);
     data.ask("CREATE USER hidden PASSWORD 'other'; CREATE USER hidden2 PASSWORD 'hunter2'; CREATE TABLE orders (id integer); CREATE TABLE numbers AS SELECT 5 AS n; GRANT SELECT ON numbers TO hidden2");
     let right = format!("postgres://hidden2:hunter2@127.0.0.1:{port}/postgres");
@@ -213,7 +210,6 @@ fn passwords_stay_hidden() {
 #[test]
 fn estimates() {
     let Some(data) = &*DATA else { return };
-    let _turn = data.turn();
     let names = ["orders", "customers", "nothing", "recent", "by_day"].map(|name| vec!["public".to_string(), name.to_string()]);
     let source = Source.attach(&data.server.url("trusted"), &[]).unwrap();
     let facts: Vec<Facts> = data.runtime.block_on(async {
@@ -263,7 +259,6 @@ fn query(random: &mut Random) -> String {
 #[test]
 fn random_queries() {
     let Some(data) = &*DATA else { return };
-    let _turn = data.turn();
     let (mut random, mut found) = (Random(1), 0);
     let engines = [1, 4].map(|threads| data.engine(threads));
     for _ in 0..number("QUERIES", 100) {
@@ -279,7 +274,7 @@ fn random_queries() {
 #[test]
 fn asks_for_little() {
     let Some(server) = Postgres::start("ssl = off\nlog_statement = 'all'", |_| {}) else { return };
-    let data = Data { server, runtime: Runtime::new().unwrap(), turn: Mutex::default() };
+    let data = Data { server, runtime: Runtime::new().unwrap() };
     data.ask("CREATE TABLE t (id integer PRIMARY KEY, a integer, b integer, c text COLLATE \"en-US-x-icu\", filler text)");
     data.ask("INSERT INTO t SELECT n, n % 1000, n % 7, 'text ' || n, repeat('x', 100) FROM generate_series(1, 400000) AS s(n); CREATE INDEX ON t (a); CREATE INDEX ON t (c); VACUUM ANALYZE t; CREATE VIEW v AS SELECT id, b FROM t WHERE b < 5");
     // This is about rows. For groups, there's another test.

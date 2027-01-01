@@ -6,7 +6,7 @@ use crate::common::{Postgres, ask, open, value};
 use extension::Zone;
 use postgres::Postgres as Source;
 use runtime::{Cancel, Engine, Optimization, OptimizerOptions, Options};
-use std::{collections::BTreeSet, sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc::channel}, thread, time::Duration};
+use std::{collections::BTreeSet, sync::{Arc, LazyLock, mpsc::channel}, thread, time::Duration};
 use tokio::runtime::Runtime;
 
 pub type Rows = Vec<Vec<Option<String>>>;
@@ -18,8 +18,6 @@ pub const ORDERS: usize = 300_000;
 pub struct Data {
     pub server: Postgres,
     pub runtime: Runtime,
-    /// Only one test at a time, because some of them count connections.
-    pub turn: Mutex<()>,
 }
 
 /// The name of a table, our query that makes its rows, and what it is on the server. Sums of these floats are exact.
@@ -67,15 +65,10 @@ pub static DATA: LazyLock<Option<Data>> = LazyLock::new(|| {
             ask(&mut connection, &sql).await.unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
     });
-    Some(Data { server, runtime, turn: Mutex::default() })
+    Some(Data { server, runtime })
 });
 
 impl Data {
-    /// Another test that has failed makes no difference.
-    pub fn turn(&self) -> MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
     pub fn engine(&self, threads: usize) -> Arc<Engine> {
         self.engine_without(threads, BTreeSet::new())
     }
@@ -93,7 +86,7 @@ impl Data {
 
     /// Replaces names such as `{orders}`, and attaches the server.
     pub fn on_server(&self, sql: &str) -> String {
-        format!("ATTACH '{}' AS pg; {}", self.server.url("trusted"), sql.replace('{', "pg.public.").replace('}', ""))
+        format!("ATTACH '{}?application_name={}' AS pg; {}", self.server.url("trusted"), test(), sql.replace('{', "pg.public.").replace('}', ""))
     }
 
     /// The same with files. A view and partitions are just orders there.
@@ -140,10 +133,16 @@ impl Data {
         });
     }
 
-    /// How many connections the server has for us.
+    /// How many connections this test has at the moment.
     pub fn connections(&self) -> usize {
-        self.runtime.block_on(async { value(&mut open(&self.server.url("trusted")).await, "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'asmsql'").await }).parse().unwrap()
+        let sql = format!("SELECT count(*) FROM pg_stat_activity WHERE application_name = '{}'", test());
+        self.runtime.block_on(async { value(&mut open(&self.server.url("trusted")).await, &sql).await }).parse().unwrap()
     }
+}
+
+/// The test that runs on this thread. The server knows its connections by that name, because others use it at the same time.
+fn test() -> String {
+    thread::current().name().unwrap_or("asmsql").replace("::", "-")
 }
 
 /// On a thread that nobody waits for, so a query that never ends is a test that fails.

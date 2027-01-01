@@ -1,8 +1,6 @@
 //! Groups that the server makes for each range of pages, put together again, and compared with the ones that we make of all rows.
 
-mod common;
-
-use common::{Postgres, ask, open, settings};
+use crate::common::{Postgres, ask, open, settings};
 use extension::{Comparison, Condition, Hints, Key, Partial, Zone};
 use postgres::{
     Server,

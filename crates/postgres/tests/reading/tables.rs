@@ -1,8 +1,6 @@
 //! What we find out about tables, and reading them, with a real server.
 
-mod common;
-
-use common::{Postgres, Proxy, ask, open, settings, until, value};
+use crate::common::{Postgres, Proxy, ask, open, settings, until, value};
 use extension::{ReadBatch, SmallInt, Type, Zone};
 use postgres::{
     Connection, Error, Result, Server,
@@ -161,7 +159,7 @@ async fn catalog() {
         let error = relations(&url, &["recent", table]).await.unwrap_err();
         assert!(matches!(&error, Error::Table(text) if text.contains(expected)), "{error}");
     }
-    let other = url.replace("trusted@", &format!("scram:{}@", common::ENCODED));
+    let other = url.replace("trusted@", &format!("scram:{}@", crate::common::ENCODED));
     for table in ["shop.orders", "secret.x", "never_analyzed"] {
         let error = relations(&other, &[table]).await.unwrap_err().to_string();
         assert!(error.contains("we may not read `") && error.contains("GRANT SELECT"), "{error}");

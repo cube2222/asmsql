@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, attached, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, attached, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, Names, ScriptOptions, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -31,7 +31,7 @@ pub struct Statement {
 impl Statement {
     /// For a script that is a single query.
     pub fn new(sql: &str, zone: Zone, formats: Formats) -> Result<Statement> {
-        let mut commands: Vec<_> = commands(sql, None, zone, formats, &[])?.into_iter().map(|entry| entry.command).filter(Command::returns_rows).collect();
+        let mut commands: Vec<_> = commands(sql, &Names::default(), ScriptOptions { zone, formats, functions: &[], is_session: false })?.into_iter().map(|entry| entry.command).filter(Command::returns_rows).collect();
         match (commands.pop(), &commands[..]) {
             (Some(Command::Query(statement)), []) => Ok(statement),
             _ => unsupported("anything but a single query here"),

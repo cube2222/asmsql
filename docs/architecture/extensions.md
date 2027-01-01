@@ -66,6 +66,7 @@ It has the same `Table` and `Reader`. Only finding tables is different (`source.
 
 - **`SourceKind`** says what its URLs start with, and which options `ATTACH` has. Attaching doesn't connect yet, because maybe no statement needs it.
 - **`Source::open`** gets all tables and queries of a statement at once, so that they can be from the same snapshot.
+- **`Source::tables`** names all of its tables for `SHOW TABLES`.
 - **`Source::finish`** waits for what's left at the end, such as cancelling a query on the server.
 - **A part brings its rows along** (`Fetch::brought`), and says how many bytes they are. The engine only asks for the next one if there's room.
 

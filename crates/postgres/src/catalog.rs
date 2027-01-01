@@ -4,6 +4,7 @@
 //! what's in the result.
 
 use crate::{Column, Connection, Error, Format, Parameter, Query, Result, Table, types::quoted};
+use extension::Listed;
 use std::collections::BTreeMap;
 
 /// How a table is called in a query.
@@ -119,6 +120,29 @@ pub struct Index {
     pub is_primary: bool,
     /// Whether some of the rows aren't in it.
     pub is_partial: bool,
+}
+
+/// Everything that somebody can read, apart from what belongs to the server. Partitions are read with the table that they're a part of.
+pub const LISTED: &str = "
+SELECT n.nspname, c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'm', 'v', 'f') AND NOT c.relispartition AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+    AND has_schema_privilege(n.oid, 'USAGE') AND has_any_column_privilege(c.oid, 'SELECT')
+ORDER BY n.nspname, c.relname";
+
+/// The answer to that.
+pub fn listed(answer: &Table) -> Result<Vec<Listed>> {
+    let row = |row: &Vec<Option<Vec<u8>>>| {
+        let mut row = Row(row.iter());
+        let name = vec![row.text()?.to_string(), row.text()?.to_string()];
+        let kind = match kind_of(row.text()?)? {
+            RelationKind::View => "view",
+            RelationKind::MaterializedView => "materialized view",
+            RelationKind::Foreign => "foreign table",
+            RelationKind::Table | RelationKind::Partitioned | RelationKind::Query => "table",
+        };
+        Ok(Listed { name, kind })
+    };
+    answer.rows.iter().map(row).collect()
 }
 
 /// Finds the tables. If there's none with the same capital letters, one with small letters is fine as well, because that's what the server makes of names without quotes. `children` are all partitions, and the
@@ -321,19 +345,23 @@ fn missing(name: &Name) -> Error {
     })
 }
 
-fn relation(row: &mut Row, columns: Vec<Row>, indexes: Vec<Row>) -> Result<Relation> {
-    let (schema, name, kind, can_read) = (row.text()?.to_string(), row.text()?.to_string(), row.text()?, row.is_true()?);
-    if !can_read {
-        return Err(Error::Table(format!("we may not read `{schema}.{name}` in PostgreSQL. `GRANT SELECT` on the table, and `GRANT USAGE` on its schema, would allow it")));
-    }
-    let kind = match kind {
+fn kind_of(letter: &str) -> Result<RelationKind> {
+    Ok(match letter {
         "r" => RelationKind::Table,
         "p" => RelationKind::Partitioned,
         "m" => RelationKind::MaterializedView,
         "v" => RelationKind::View,
         "f" => RelationKind::Foreign,
         _ => return Err(unexpected()),
-    };
+    })
+}
+
+fn relation(row: &mut Row, columns: Vec<Row>, indexes: Vec<Row>) -> Result<Relation> {
+    let (schema, name, kind, can_read) = (row.text()?.to_string(), row.text()?.to_string(), row.text()?, row.is_true()?);
+    if !can_read {
+        return Err(Error::Table(format!("we may not read `{schema}.{name}` in PostgreSQL. `GRANT SELECT` on the table, and `GRANT USAGE` on its schema, would allow it")));
+    }
+    let kind = kind_of(kind)?;
     let has_pages = row.is_true()?;
     let (most, all, rows) = (row.optional_number()?, row.optional_number()?, row.number()?);
     // Without any partitions, there's nothing to read.

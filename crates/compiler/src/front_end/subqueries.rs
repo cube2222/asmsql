@@ -1043,7 +1043,7 @@ pub struct SoFar {
 }
 
 /// Goes by the place of a `SELECT`, which stays the same if a part of the statement is copied. For `UNION` and so on, it's the one after
-/// that, with a line that doesn't exist.
+/// that, with a column that doesn't exist.
 pub fn id(query: &ast::Query) -> SubqueryId {
     let mut body = &*query.body;
     let mut operations = 0;
@@ -1051,7 +1051,7 @@ pub fn id(query: &ast::Query) -> SubqueryId {
         body = match body {
             SetExpr::Select(select) => {
                 let Location { line, column } = select.select_token.0.span.start;
-                return ((operations << 32) + line as usize, column as usize);
+                return (line as usize, (operations << 32) + column as usize);
             }
             SetExpr::SetOperation { right, .. } => {
                 operations += 1;

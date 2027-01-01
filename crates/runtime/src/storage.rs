@@ -199,6 +199,12 @@ impl LocalFile {
     }
 }
 
+impl LocalFile {
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+}
+
 fn end_of(file: &File, len: usize) -> io::Result<End> {
     let metadata = file.metadata()?;
     // Others say that they're empty.

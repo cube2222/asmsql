@@ -32,15 +32,17 @@ From using them, so check what matters with the versions in `local/tools`:
 
 ### 1. A session in the engine
 
-`Engine::session()` returns a `Session`, and `Session::run(sql, cancel, pass_on)` does what `run_all` does today. So a single call is a session with one script, and there's only one way.
+**Done,** in `runtime/src/session.rs`. `Engine::session()` returns a `Session`, and `Session::run(sql, cancel, pass_on)` runs a script in it. `Engine::single_call()` returns one for a single script, which keeps nothing of files and doesn't allow `CREATE TABLE` without `TEMP`. Everything else is the same.
 
-- **The names that the parser knows** (`views`, `tables`, `attached` in `compiler/src/front_end/script.rs`) move out of `Script` into something that lasts. A statement only changes them for good if it worked. So after a mistake in the middle of several statements, those before it count, and nothing of the others is left.
-- **What was opened** (`Opened` in `runtime/src/find.rs`) stays as well. It's the largest gain: a second query over the same files doesn't read their footers again.
-- **Files can change between two statements.** Before each one, look at the size and the time of the last change of local files, and at the `ETag` for files on S3 and the web, if that's cheaper than opening them. Otherwise they're opened again. A list of files such as `'x/*.parquet'` has to be made again each time. Within a single call, nothing changes.
-- **Memory:** what's kept of files counts, and has a limit, such as a sixteenth of the memory. What was used longest ago goes first.
-- **Connections to PostgreSQL** already stay for ten seconds. In a session, that's a minute, as in DuckDB. Each statement still gets its own snapshot.
-- **`init.sql`** runs once at the start. If it's broken, the session says so and starts without it.
-- **`SHOW TABLES`** lists views, temporary tables, and the tables of attached databases, each with its kind. `DROP VIEW`, `DROP TABLE` and `CREATE OR REPLACE` have to work across statements, and `DETACH` makes sense now.
+- **The names that the parser knows** are `Names` in `compiler/src/front_end/script.rs`. A statement only changes them once it has worked. So after a mistake in the middle of several statements, those before it count, and nothing of the others is left.
+- **What was found in files stays,** and not the tables that are made of them, as it was planned first. Tables would keep local files open, so that deleting one doesn't free its place on the disk. They also don't help queries that only need some files, or that start before all were found. The [page about reading files](../architecture/reading-files.md) says how it works. Footers of Vortex files on this machine are the exception: what's known about them includes the open file, so they're read again.
+- **Files can change between two scripts, but not within one.** So whoever types several statements at once gets the same files for all of them.
+- **A local file that was changed less than two seconds before isn't kept,** because it could change again without getting another time.
+- **Memory:** what's kept of files has its own limit, a sixteenth of the memory. It doesn't count for a query, because a query shouldn't fail in a session that works on its own.
+- **Connections to PostgreSQL** stay for a minute, as in DuckDB. Each statement still gets its own snapshot.
+- **`init.sql`** is `Session::start`. It fails as a whole if there's a mistake in the syntax, and otherwise, statements before the one that failed count.
+- **`SHOW TABLES`** lists views, temporary tables, and the tables of attached databases, each with its kind, and `SHOW TABLES FROM shop` only those of one. If a server doesn't answer, a row says so, and the others are still there.
+- **`CREATE TABLE x AS ...`** is the same as `CREATE TEMP TABLE` in a session. (Kuba, 2027-01-01)
 
 ### 2. Printing tables
 

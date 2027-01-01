@@ -6,6 +6,7 @@
 use crate::{
     Result,
     find::File,
+    kept::KeptOf,
     storage::{BoxFuture, End, FileBytes, InMemory, LocalFile, Storage, WithEnd, in_background, may_wait},
 };
 use extension::{OpenFile, Opener};
@@ -30,6 +31,8 @@ const SLACK: usize = 256;
 pub struct Opening {
     opener: Arc<dyn Opener>,
     room: Arc<Room>,
+    /// Files that were opened before.
+    kept: KeptOf,
 }
 
 /// How many bytes of small files, and of the ends of others, can still be kept in memory.
@@ -47,8 +50,8 @@ impl Room {
 
 impl Opening {
     /// `memory` is for files that aren't on this machine.
-    pub fn new(opener: Arc<dyn Opener>, memory: usize) -> Opening {
-        Opening { opener, room: Arc::new(Room(AtomicUsize::new(memory))) }
+    pub fn new(opener: Arc<dyn Opener>, memory: usize, kept: KeptOf) -> Opening {
+        Opening { opener, room: Arc::new(Room(AtomicUsize::new(memory))), kept }
     }
 
     /// How much of the memory nobody has taken.
@@ -65,16 +68,40 @@ impl Opening {
 
     /// Only for threads that [may wait](may_wait).
     fn open_local(&self, path: &Path) -> Result<OpenFile> {
-        let mut open = self.opener.clone().open(Arc::new(LocalFile::open(path)?));
+        let file = Arc::new(LocalFile::open(path)?);
+        if !self.opener.knows_columns() {
+            // Then it takes no time.
+            return self.open_now(file);
+        }
+        if let Some(known) = self.kept.local(&file) {
+            return Ok(known(file));
+        }
+        let opened = self.open_now(file.clone())?;
+        // If the format needs the file itself for what it knows, keeping that would keep the file open.
+        if Arc::strong_count(&file) == 2 {
+            self.kept.add_local(&file, &opened);
+        }
+        Ok(opened)
+    }
+
+    fn open_now(&self, file: Arc<LocalFile>) -> Result<OpenFile> {
+        let mut open = self.opener.clone().open(file);
         // Then nothing is left to wait for, unless the format does something else as well.
         Ok(open.as_mut().now_or_never().unwrap_or_else(|| Handle::current().block_on(open))?)
     }
 
     async fn open_remote(&self, file: Arc<dyn Storage>) -> Result<OpenFile> {
-        let reading = Arc::new(FirstRead { file, room: self.room.clone(), end: Arc::default() });
+        if let Some((known, taken)) = self.kept.remote(&file).await
+            && self.room.take(taken)
+        {
+            return Ok(known);
+        }
+        let reading = Arc::new(FirstRead { file: file.clone(), room: self.room.clone(), end: Arc::default() });
         let mut opened = self.opener.clone().open(reading.clone()).await?;
         if std::ptr::addr_eq(Arc::as_ptr(&opened.file), Arc::as_ptr(&reading)) {
-            opened.file = reading.after_opening(opened.again);
+            let taken;
+            (opened.file, taken) = reading.after_opening(opened.again);
+            self.kept.add_remote(&file, &opened, taken);
         }
         Ok(opened)
     }
@@ -164,19 +191,23 @@ impl ReadEnd {
 }
 
 impl FirstRead {
-    /// The file with what's worth keeping of its end.
-    fn after_opening(&self, again: Option<u64>) -> Arc<dyn Storage> {
-        let Some(end) = self.end.lock().unwrap().take() else { return self.file.clone() };
+    /// The file with what's worth keeping of its end, and how much memory that takes.
+    fn after_opening(&self, again: Option<u64>) -> (Arc<dyn Storage>, usize) {
+        let Some(end) = self.end.lock().unwrap().take() else { return (self.file.clone(), 0) };
         self.room.give_back(end.taken);
         if end.is_whole() && end.taken > 0 && self.room.take(end.bytes.len()) {
-            return Arc::new(InMemory::new(self.file.name(), Arc::unwrap_or_clone(end.bytes), SLACK));
+            let len = end.bytes.len();
+            return (Arc::new(InMemory::new(self.file.name(), Arc::unwrap_or_clone(end.bytes), SLACK)), len);
         }
         // That saves another request later.
         let start = end.size - end.bytes.len() as u64;
         let kept = again.filter(|again| self.file.is_remote() && *again >= start).map(|again| (again, end.bytes[(again - start) as usize..].to_vec()));
         match kept.filter(|(_, bytes)| self.room.take(bytes.len())) {
-            Some((start, bytes)) => Arc::new(WithEnd { storage: self.file.clone(), start, end: Arc::new(bytes) }),
-            None => self.file.clone(),
+            Some((start, bytes)) => {
+                let len = bytes.len();
+                (Arc::new(WithEnd { storage: self.file.clone(), start, end: Arc::new(bytes) }), len)
+            }
+            None => (self.file.clone(), 0),
         }
     }
 }
@@ -309,7 +340,7 @@ mod tests {
     /// The ends that were read, how much memory is left, and whether these ranges are in memory.
     fn check(size: usize, first_read: usize, memory: usize, (lens, again): (&[usize], Option<u64>), expected: (&[usize], usize, &[(Range<u64>, bool)])) {
         let file = Arc::new(Remote { bytes: bytes(size), first_read, ends: Mutex::default() });
-        let opening = Opening::new(Arc::new(Asking { lens: lens.to_vec(), again }), memory);
+        let opening = Opening::new(Arc::new(Asking { lens: lens.to_vec(), again }), memory, KeptOf::nothing());
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let opened = runtime.block_on(opening.clone().open(File::Remote(file.clone()))).unwrap();
         let (ends, left, ranges) = expected;
@@ -360,12 +391,12 @@ mod tests {
         };
         let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         for threads in [1, 3, 20] {
-            let opening = Opening::new(Arc::new(Asking { lens: vec![100, 1000], again: None }), 0);
+            let opening = Opening::new(Arc::new(Asking { lens: vec![100, 1000], again: None }), 0, KeptOf::nothing());
             let opened = runtime.block_on(opening.open_all(sizes.iter().enumerate().map(file).collect(), threads)).unwrap();
             assert_eq!(opened.iter().map(|file| file.size as usize).collect::<Vec<_>>(), sizes);
         }
         // An error in one of them is one for all.
-        let opening = Opening::new(Arc::new(Asking { lens: vec![1], again: None }), 0);
+        let opening = Opening::new(Arc::new(Asking { lens: vec![1], again: None }), 0, KeptOf::nothing());
         let missing = File::Local(folder.join("missing"));
         assert!(matches!(runtime.block_on(opening.open_all(vec![File::Local(folder.join("0")), missing], 2)), Err(crate::Error::Io { .. })));
         std::fs::remove_dir_all(folder).unwrap();

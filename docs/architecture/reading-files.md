@@ -59,6 +59,8 @@ with help:     ────────────►  ───────►
 - **Only if it's worth it.** The thread looks every 4 batches how long it takes for its rows, and takes the faster one of the last two, because one of them may have opened a large page. A helper needs at least 200 µs of work, and twice as much as it takes to decompress the pages that its first row is in. Dictionaries also count.
 - **For `ORDER BY t LIMIT 10`,** the parts with the best rows come first, if the file has a page index.
 
+**In a session, a file is only opened again if it has changed** (`runtime/src/kept.rs`). Each script finds its files again, and compares their versions: for local ones, that's the size, the times and the number of the file, and for S3, what the listing says. What stays is what a format has found out, such as a footer, and of files on S3 also the small ones as a whole. That's limited to a sixteenth of the machine's memory. Local files themselves are never kept open, because then deleting one wouldn't free its place on the disk.
+
 **Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types, or of those in folders that a filter needs.
 
 **Each row also has a number that no other one has:** the file together with its place in a Parquet file, or with the byte where its line starts. That's a column as well, but without a name, and it's only made if a query has [random numbers](../../crates/compiler/src/front_end/random.rs).

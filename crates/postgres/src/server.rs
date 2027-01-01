@@ -1,5 +1,5 @@
 use crate::{
-    Connection, Error, Query, Result, Settings,
+    Connection, Error, Query, Result, Settings, Table,
     connection::{Early, Expected, encode},
     login::{Haste, Login, log_in},
     route::{Address, Link, Route},
@@ -40,7 +40,7 @@ pub struct Server {
 }
 
 /// How long a connection stays open without any use. A statement can take long for other reasons, and a server only has so many of them.
-const KEPT: Duration = Duration::from_secs(10);
+const KEPT: Duration = Duration::from_secs(60);
 
 /// A server is nearby if a round trip doesn't take longer than this, and it has let us in within the other time. With a tunnel in between, only the second one says something. How long to wait for its last
 /// answers then, which usually takes less than a millisecond.
@@ -125,7 +125,7 @@ impl Server {
         self.is_over.load(Relaxed)
     }
 
-    /// Closes connections that nobody has used for so long, instead of after ten seconds.
+    /// Closes connections that nobody has used for so long, instead of after a minute.
     pub fn keeping_for(self, time: Duration) -> Server {
         Server { keeps_for: time, ..self }
     }
@@ -167,6 +167,19 @@ impl Server {
             }
         }
         Ok(None)
+    }
+
+    /// Connects, and returns the answers to these queries, which are small.
+    pub async fn ask(&self, queries: &[Query<'_>]) -> Result<(Connection, Result<Vec<Table>>)> {
+        loop {
+            let mut connection = self.connect(queries).await?;
+            // Thousands of columns with their statistics have a few MB.
+            let results = connection.tables(256 << 20).await;
+            // Somebody may have ended it since the last statement. There are only a few of those, and then it's a new one.
+            if results.is_ok() || !connection.is_used || !connection.is_over() {
+                return Ok((connection, results));
+            }
+        }
     }
 
     /// How long to wait for something that usually takes this long. After that, something is wrong.

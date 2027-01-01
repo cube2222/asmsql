@@ -89,6 +89,32 @@ fn newest_data_over_one_connection() {
 }
 
 /// Whoever only wants the first rows usually has nothing to stop, and the next statement can use the connection.
+/// In a session, the connection stays for the next script, which also sees the newest data.
+#[test]
+fn several_scripts() {
+    let Some((server, on_server)) = start() else { return };
+    on_server("CREATE SCHEMA \"Other\"");
+    on_server("CREATE VIEW \"Other\".\"Some\" AS SELECT id FROM few");
+    on_server("CREATE TABLE parts (id int) PARTITION BY RANGE (id)");
+    on_server("CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM (1) TO (10)");
+    let engine = Engine::new(Options { threads: 4, ..Options::default() }).with_source(Source);
+    let mut session = engine.session();
+    let mut rows = |sql: &str| {
+        let result = session.query_with(sql, &Cancel::new()).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        result.rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
+    };
+    let before = connected(&server);
+    assert_eq!(rows(&format!("ATTACH '{}' AS pg; SELECT count(*) FROM pg.few", server.url("trusted"))), ["100"]);
+    on_server("INSERT INTO few VALUES (1000)");
+    assert_eq!(rows("SELECT count(*) FROM pg.few"), ["101"]);
+    assert_eq!(rows("SHOW TABLES"), ["pg.\"Other\".\"Some\" view", "pg.public.few table", "pg.public.parts table", "pg.public.t table"]);
+    assert_eq!(rows("SELECT count(*) FROM pg.\"Other\".\"Some\""), ["101"]);
+    assert_eq!(connected(&server), before + 1);
+    drop(session);
+    goes_away(&on_server);
+    assert_eq!(complaints(&server), [""; 0]);
+}
+
 /// Whoever runs a server gets to know about everything that it calls fatal. So nothing of that may be left after a call.
 #[test]
 fn goodbye() {

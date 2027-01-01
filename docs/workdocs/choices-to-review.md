@@ -8,7 +8,9 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 
 ## New
 
-Nothing at the moment. Kuba went through the important ones on 2027-01-01, and the other 110 were removed.
+Kuba went through the important ones on 2027-01-01, and the other 110 were removed.
+
+- **In a session, a file isn't read again completely if it looks the same as before:** a local one if its size, its times and its number are the same, and one on S3 or the web if its `ETag` or date is. So only a file that changes without changing any of these would give an old result, such as on some network drives. If a local file was changed less than two seconds ago, or if a web server says neither, it's always read again. Opening every file again each time would be safer, but on S3, that's a request for each file and query.
 
 ## Waiting for Kuba
 

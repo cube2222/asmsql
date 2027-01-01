@@ -1,6 +1,6 @@
 //! What happens to a source at Ctrl-C. This needs a process of its own, whose first thread calls [`clean_up_at_signals`], so it isn't one of the usual tests.
 
-use extension::{Asked, BoxFuture, GivenOption, NeededFiles, PassOn, Part, ReadWith, Reader, Reading, Result, Schema, Source, SourceKind, SourceNames, Table, Thread, Type, WrongOption, Zone};
+use extension::{Asked, BoxFuture, GivenOption, Listed, NeededFiles, PassOn, Part, ReadWith, Reader, Reading, Result, Schema, Source, SourceKind, SourceNames, Table, Thread, Type, WrongOption, Zone};
 use futures_util::{StreamExt, stream};
 use runtime::{Cancel, Engine, Options, clean_up_at_signals};
 use std::{
@@ -37,6 +37,10 @@ impl Source for Silent {
         Box::pin(async move { Ok(asked.iter().map(|_| Arc::new(Silent) as _).collect()) })
     }
 
+    fn tables(self: Arc<Self>) -> BoxFuture<Result<Vec<Listed>>> {
+        unreachable!("nobody asks for them")
+    }
+
     fn finish(self: Arc<Self>) -> BoxFuture<()> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -65,11 +69,15 @@ impl Reader for Silent {
 fn main() {
     if std::env::args().nth(1).is_some_and(|arg| arg == "query") {
         clean_up_at_signals();
-        let result = Engine::new(Options::default()).with_source(Silent).run_all("ATTACH 'silent://x' AS s; SELECT sum(a) FROM s.t", &Cancel::new(), |_| {});
+        let engine = Engine::new(Options::default()).with_source(Silent);
+        let mut session = engine.session();
+        let scripts = if std::env::args().nth(2).is_some() { vec!["ATTACH 'silent://x' AS s", "SELECT sum(a) FROM s.t"] } else { vec!["ATTACH 'silent://x' AS s; SELECT sum(a) FROM s.t"] };
+        let result = scripts.into_iter().try_for_each(|sql| session.run(sql, &Cancel::new(), |_| {}));
         println!("went on after the query: {:?}", result.map_err(|error| error.to_string()));
         return;
     }
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    // The second time, something was attached by a script before.
+    for (signal, args) in [(libc::SIGINT, &["query"][..]), (libc::SIGTERM, &["query", "later"])] {
         let mut command = Command::new(std::env::current_exe().unwrap());
         // If a shell has started this test in the background, Ctrl-C is ignored, and `clean_up_at_signals` leaves it like that.
         unsafe {
@@ -78,7 +86,7 @@ fn main() {
                 Ok(())
             })
         };
-        let mut child = command.arg("query").stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = command.args(args).stdout(Stdio::piped()).spawn().unwrap();
         let id = child.id() as i32;
         let (done, is_done) = mpsc::channel::<()>();
         let limit = thread::spawn(move || {

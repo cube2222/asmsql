@@ -18,11 +18,11 @@
 //! With `read`, it also gets hints, such as conditions. A format can ignore them, and this one ignores all of them.
 
 use extension::{
-    BATCH, BoxFuture, ColumnBatch, Error, Fetch, FileFormat, GivenOption, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, ROWS_PER_STEP, ReadBatch, ReadWith, Reader, Reading, Result, Schema, Storage, Table, Thread, Type, Values,
+    BATCH, BoxFuture, ColumnBatch, Content, Error, Fetch, FileFormat, GivenOption, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, ROWS_PER_STEP, ReadBatch, ReadWith, Reader, Reading, Result, Schema, Storage, Table, Thread, Type, Values,
     WrongOption,
 };
 use futures_util::{StreamExt, stream};
-use std::{future::ready, ops::Range, ptr::null, sync::Arc};
+use std::{any::Any, future::ready, ops::Range, ptr::null, sync::Arc};
 
 /// The format has nothing to remember, so this is also what opens files.
 pub struct Tiny;
@@ -70,6 +70,12 @@ impl Header {
     }
 }
 
+impl Content for Header {
+    fn memory(&self) -> usize {
+        self.len
+    }
+}
+
 impl Opener for Tiny {
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<Result<OpenFile>> {
         Box::pin(async move {
@@ -114,7 +120,7 @@ struct TinyTable {
 
 impl TinyTable {
     fn header(&self, file: usize) -> &Header {
-        self.files[file].content.downcast_ref().expect("`Tiny` has opened it")
+        (&*self.files[file].content as &dyn Any).downcast_ref().expect("`Tiny` has opened it")
     }
 }
 

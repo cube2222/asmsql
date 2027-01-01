@@ -2,10 +2,10 @@
 //! `changing` if it returns something else each time, or `twins` for two columns with the same name.
 
 use crate::{
-    Cancel, Engine, Init, Options, Zone,
+    Cancel, Engine, Init, Options, Session, Zone,
     formats::tests::{FromServer, NUMBERS, rows_of, with_lines},
 };
-use extension::{Asked, BoxFuture, Error, GivenOption, NeededFiles, ReadWith, Reading, Result, Schema, Setting, Source, SourceKind, SourceNames, Table, Type, WrongOption};
+use extension::{Asked, BoxFuture, Error, GivenOption, Listed, NeededFiles, ReadWith, Reading, Result, Schema, Setting, Source, SourceKind, SourceNames, Table, Type, WrongOption};
 use std::{
     fs,
     sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::SeqCst}},
@@ -62,12 +62,7 @@ impl Server {
     }
 
     fn engine(&self) -> Engine {
-        self.engine_with(None)
-    }
-
-    fn engine_with(&self, init: Option<&str>) -> Engine {
-        let init = init.map(|sql| Init { name: "init.sql".into(), sql: sql.into() });
-        with_lines(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), init, ..Options::default() }).with_source(self.clone())
+        with_lines(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), ..Options::default() }).with_source(self.clone())
     }
 }
 
@@ -110,6 +105,17 @@ impl Source for Attached {
         })
     }
 
+    fn tables(self: Arc<Self>) -> BoxFuture<Result<Vec<Listed>>> {
+        Box::pin(async move {
+            self.0.log(format!("{}: list", self.1));
+            if self.1 == "away" {
+                return Err(Error::Unreadable("nobody answers".into()));
+            }
+            let all = [("public", "2", "table"), ("public", "orders", "view"), ("Main", "order", "table"), ("public", "a\"b", "table")];
+            Ok(all.map(|(schema, name, kind)| Listed { name: vec![schema.into(), name.into()], kind }).into())
+        })
+    }
+
     fn finish(self: Arc<Self>) -> BoxFuture<()> {
         Box::pin(async move {
             // It still runs on the runtime of the engine.
@@ -123,9 +129,13 @@ const ATTACH: &str = "ATTACH 'server://me:secret@there/one' AS one; ";
 
 /// The first value of the last result, or the error.
 fn run(engine: &Engine, sql: &str) -> std::result::Result<String, String> {
+    run_in(&mut engine.single_call(), sql)
+}
+
+fn run_in(session: &mut Session, sql: &str) -> std::result::Result<String, String> {
     let mut last = String::new();
     let first = |result: crate::QueryResult| last = result.rows.iter().next().map_or("nothing".into(), |mut row| row.next().unwrap().map_or("NULL".into(), |value| value.to_string()));
-    engine.run_all(sql, &Cancel::new(), first).map(|()| last).map_err(|error| error.to_string())
+    session.run(sql, &Cancel::new(), first).map(|()| last).map_err(|error| error.to_string())
 }
 
 #[test]
@@ -195,7 +205,7 @@ fn what_goes_wrong() {
         ("ATTACH 'server://x' AS o (THREADS 1, CONNECTIONS 2)", "`ATTACH` with `connections` twice"),
         ("ATTACH 'server://x' AS o (READ_ONLY false)", "writing to something that was attached"),
         ("ATTACH 'server://x' AS o (TYPE other)", "this `TYPE` of `ATTACH`, because its URL is of another one"),
-        ("ATTACH 'server://x' AS o; ATTACH 'server://y' AS O", "`ATTACH` with the same name twice"),
+        ("ATTACH 'server://x' AS o; ATTACH 'server://y' AS O", "`ATTACH` with the same name twice. `DETACH` makes room for another one"),
         ("ATTACH 'server://x'", "`ATTACH` without `AS` after the URL. It's written as `ATTACH 'postgres://...' AS shop`"),
     ] {
         assert_eq!(with_error(&format!("{sql}; SELECT 1")), format!("not supported: {expected}"), "{sql}");
@@ -209,18 +219,24 @@ fn what_goes_wrong() {
     assert_eq!(rows_of(&engine, "SELECT 1"), [[Some("1".to_string())]]);
 }
 
-/// What's attached before each call only opens something once a query needs it, also with views of it.
+/// What's attached before everything else only opens something once a query needs it, also with views of it.
 #[test]
-fn before_each_call() {
+fn before_everything_else() {
     let server = Server::default();
     let views = "CREATE VIEW few AS SELECT a FROM one.\"2\" WHERE a < 10; CREATE VIEW wrong AS SELECT b FROM one.\"1\"; CREATE VIEW both AS SELECT * FROM few, wrong";
-    let engine = server.engine_with(Some(&format!("{ATTACH}{views}")));
+    let engine = server.engine();
+    let with = |init: &str, sql: &str| {
+        let mut session = engine.session();
+        session.start(&Init { name: "init.sql".into(), sql: init.into() }).map_err(|error| error.to_string())?;
+        run_in(&mut session, sql)
+    };
+    let run = |sql: &str| with(&format!("{ATTACH}{views}"), sql);
     let opened = || server.take().into_iter().filter(|line| line.contains(": open")).collect::<Vec<_>>();
-    assert_eq!(run(&engine, "SELECT 5"), Ok("5".into()));
+    assert_eq!(run("SELECT 5"), Ok("5".into()));
     assert_eq!(server.take(), ["attach server://me:secret@there/one", "one: finish, 0 open"]);
-    assert_eq!(run(&engine, "SELECT count(*) FROM few"), Ok("10".into()));
+    assert_eq!(run("SELECT count(*) FROM few"), Ok("10".into()));
     assert_eq!(opened(), ["one: open 2"]);
-    assert_eq!(run(&engine, "SELECT count(*) FROM one.\"3\" WHERE a < 7"), Ok("7".into()));
+    assert_eq!(run("SELECT count(*) FROM one.\"3\" WHERE a < 7"), Ok("7".into()));
     // Errors say where the mistake is, but only if it's there.
     for (sql, expected) in [
         ("SELECT * FROM wrong", "in the view `wrong` of init.sql: there is no column `b`"),
@@ -228,15 +244,15 @@ fn before_each_call() {
         ("CREATE TEMP TABLE t AS SELECT * FROM wrong", "in the view `wrong` of init.sql: there is no column `b`"),
         ("CREATE VIEW v AS SELECT * FROM wrong", "in the view `v` or one that it uses: there is no column `b`"),
         ("SELECT nope FROM few", "there is no column `nope`"),
-        ("ATTACH 'server://x' AS one", "not supported: `ATTACH` with the same name twice"),
+        ("ATTACH 'server://x' AS one", "not supported: `ATTACH` with the same name twice. `DETACH` makes room for another one"),
     ] {
-        assert_eq!(run(&engine, sql), Err(expected.into()), "{sql}");
+        assert_eq!(run(sql), Err(expected.into()), "{sql}");
     }
     for (init, expected) in [
         ("ATTACH 'other://me:secret@x' AS one", "not supported: `ATTACH` of this kind of URL. There's `server://`, `srv://`"),
         ("ATTACH \"server://me:secret@x\" AS one", "not supported: `ATTACH` without single quotes around the URL. Double quotes are for names. It's written as `ATTACH 'postgres://...' AS shop`"),
     ] {
-        assert_eq!(run(&server.engine_with(Some(init)), "SELECT 5"), Err(format!("in init.sql: {expected}")));
+        assert_eq!(with(init, "SELECT 5"), Err(format!("in init.sql: {expected}")));
     }
 }
 
@@ -331,7 +347,7 @@ fn passwords_stay_secret() {
         ("ATTACH 'server://x' AS o (TYPE 'secret')", "this `TYPE` of `ATTACH`, because its URL is of another one"),
         ("ATTACH 'server://x' AS o (READ_ONLY 'secret')", "writing to something that was attached"),
         ("ATTACH 'server://x' AS o (CONNECTIONS 'secret')", "this value for `connections` of `ATTACH`. There has to be at least one"),
-        ("ATTACH 'server://x' AS \"a secret\"; ATTACH 'server://x' AS \"a secret\"", "`ATTACH` with the same name twice"),
+        ("ATTACH 'server://x' AS \"a secret\"; ATTACH 'server://x' AS \"a secret\"", "`ATTACH` with the same name twice. `DETACH` makes room for another one"),
         // Without a semicolon, it belongs to the statement before.
         ("SELECT 1\nATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
         ("SELECT * FROM x.csv ATTACH DATABASE \"server://me:secret@x\" AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
@@ -383,4 +399,63 @@ fn cancelling() {
     cancel.cancel();
     assert!(engine.run_all(&format!("{ATTACH}SELECT sum(a) FROM one.\"1000\""), &cancel, |_| {}).is_err());
     assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
+}
+
+/// What's attached stays for all scripts of a session, until somebody detaches it.
+#[test]
+fn in_a_session() {
+    let server = Server::default();
+    let engine = server.engine();
+    let mut session = engine.session();
+    assert_eq!(run_in(&mut session, ATTACH), Ok("".into()));
+    assert_eq!(run_in(&mut session, "SELECT count(*) FROM one.\"2\" WHERE a < 5"), Ok("5".into()));
+    assert!(run_in(&mut session, "SELECT nope FROM one.\"2\"").is_err());
+    assert!(run_in(&mut session, "SELECT a FROM one.fails_3").is_err());
+    assert_eq!(run_in(&mut session, "CREATE VIEW v AS SELECT a FROM one.\"2\"; CREATE TEMP TABLE few AS SELECT a FROM v WHERE a < 3"), Ok("".into()));
+    assert_eq!(server.take(), ["attach server://me:secret@there/one", "one: open 2", "one: open 2", "one: open fails_3", "one: open 2", "one: open 2"]);
+    assert_eq!(run_in(&mut session, "DETACH ONE"), Ok("".into()));
+    assert_eq!(server.take(), ["one: finish, 0 open"]);
+    assert_eq!(run_in(&mut session, "SELECT count(*) FROM few"), Ok("3".into()));
+    assert_eq!(run_in(&mut session, "SELECT count(*) FROM v"), Err("there is no table `one.2`".into()));
+    for (sql, expected) in [
+        ("DETACH one", "not supported: `DETACH` of `one`, because nothing was attached with that name"),
+        ("DETACH DATABASE IF EXISTS one; SELECT a FROM one.\"2\"", "there is no table `one.2`"),
+        // If one statement fails, nothing after it was done.
+        ("ATTACH 'server://x/one' AS one; SELECT 1 // 0; ATTACH 'server://x/two' AS two", "divided by 0"),
+        ("DETACH two", "nothing was attached with that name"),
+    ] {
+        let error = run_in(&mut session, sql).unwrap_err();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    assert_eq!(server.take(), ["attach server://x/one"]);
+    // The view is about whatever has that name.
+    assert_eq!(run_in(&mut session, "SELECT min(a) FROM v; DETACH one; ATTACH 'server://x/other' AS one; SELECT min(a) FROM v"), Ok("0".into()));
+    assert_eq!(server.take(), ["one: open 2", "one: finish, 0 open", "attach server://x/other", "other: open 2"]);
+    // Nobody has to wait for a statement that was cancelled, and the session goes on.
+    let cancel = Cancel::new();
+    cancel.cancel();
+    assert!(session.run("SELECT sum(a) FROM v", &cancel, |_| {}).is_err());
+    assert_eq!(run_in(&mut session, "SELECT min(a) FROM v"), Ok("0".into()));
+    server.take();
+    drop(session);
+    assert_eq!(server.take(), ["other: finish, 0 open"]);
+}
+
+#[test]
+fn showing_tables() {
+    let server = Server::default();
+    let engine = server.engine();
+    let mut session = engine.session();
+    let mut rows = |sql: &str| {
+        let result = session.query_with(sql, &Cancel::new()).map_err(|error| error.to_string())?;
+        assert_eq!(result.names, ["name", "kind"]);
+        Ok::<_, String>(result.rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect::<Vec<_>>().join(": ")).collect::<Vec<_>>())
+    };
+    let tables = ["one.public.\"2\": table", "one.public.orders: view", "one.\"Main\".order: table", "one.public.\"a\"\"b\": table"];
+    assert_eq!(rows(&format!("{ATTACH}SHOW TABLES")).unwrap(), tables);
+    let away = ["away: can't be read: nobody answers"];
+    assert_eq!(rows("ATTACH 'server://x/away' AS away; CREATE VIEW v AS SELECT 1 AS a; SHOW TABLES").unwrap(), [&["v: view"][..], &away, &tables].concat());
+    assert_eq!(rows("SHOW TABLES FROM one").unwrap(), tables);
+    assert_eq!(rows("SHOW TABLES FROM away").unwrap_err(), "nobody answers");
+    assert_eq!(rows("SHOW TABLES FROM two").unwrap_err(), "not supported: `SHOW TABLES` of `two`, because nothing was attached with that name");
 }

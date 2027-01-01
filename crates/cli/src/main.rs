@@ -109,15 +109,6 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    if !leaves_out_init {
-        options.init = match init() {
-            Ok(init) => init,
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-    }
     let can_spill = options.spill.to.is_some();
     // The engine works without any of these.
     let engine = Engine::new(options)
@@ -126,8 +117,13 @@ fn main() -> ExitCode {
         .with_format(ParquetFormat { options: of_parquet })
         .with_format(vortex::VortexFormat::default())
         .with_source(postgres::Postgres);
+    let mut session = engine.single_call();
+    if !leaves_out_init && let Err(error) = init().and_then(|init| init.map_or(Ok(()), |init| session.start(&init).map_err(|error| error.to_string()))) {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     let (mut start, mut is_first, mut is_broken) = (Instant::now(), true, false);
-    let done = engine.run_all(sql, &Cancel::new(), |result| {
+    let done = session.run(sql, &Cancel::new(), |result| {
         let total = start.elapsed();
         if let Err(Unprinted::Broken(error)) = print(&result, is_first) {
             eprintln!("error: {error}");
@@ -151,7 +147,9 @@ fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
-    // Nobody has to wait for closing connections and files, or for freeing memory.
+    // Something that was attached may still have to stop a query on its server.
+    drop(session);
+    // Nobody has to wait for closing files, or for freeing memory.
     std::process::exit(is_broken as i32)
 }
 

@@ -1,4 +1,4 @@
-//! `ATTACH`, which makes the tables of a [source](Source) available until the last statement of a call.
+//! `ATTACH`, which makes the tables of a [source](Source) available until the end of the session, or until `DETACH`.
 
 #[cfg(test)]
 mod tests;
@@ -18,7 +18,7 @@ use tokio::time::timeout;
 /// How long sources can take at the end.
 const PATIENCE: Duration = Duration::from_secs(3);
 
-/// Calls that have attached something and aren't over yet.
+/// Scripts that run while something is attached.
 #[derive(Default)]
 struct Calls {
     cancels: Vec<(usize, Cancel)>,
@@ -30,15 +30,20 @@ struct Calls {
 static CALLS: Mutex<Calls> = Mutex::new(Calls { cancels: vec![], next: 0, is_ending: false });
 static CHANGED: Condvar = Condvar::new();
 
-/// One of these calls. It's over once this is dropped.
+/// One of these. It's over once this is dropped.
 pub struct Call(usize);
 
 impl Call {
-    fn new(cancel: &Cancel) -> Call {
+    pub fn new(cancel: &Cancel) -> Call {
         let calls = &mut *CALLS.lock().unwrap();
         calls.next += 1;
         calls.cancels.push((calls.next, cancel.clone()));
         Call(calls.next)
+    }
+
+    /// Whether the process ends after it.
+    pub fn is_last(&self) -> bool {
+        CALLS.lock().unwrap().is_ending
     }
 }
 
@@ -56,7 +61,7 @@ impl Drop for Call {
     }
 }
 
-/// For a signal that ends the process: cancels all calls that have attached something, and waits until their sources have finished. Otherwise, a server could go on with a query for a long time.
+/// For a signal that ends the process: cancels all of these scripts, and waits until their sources have finished. Otherwise, a server could go on with a query for a long time.
 pub(crate) fn finish_all() {
     let mut calls = CALLS.lock().unwrap();
     calls.is_ending = true;
@@ -104,7 +109,7 @@ fn unsupported<T>(what: String) -> Result<T> {
 
 impl Engine {
     /// The errors never have anything from the statement in them except for the names of options, because the URL and other options can have a password.
-    pub(crate) fn attach(&self, Attach { url, name, options }: Attach, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
+    pub(crate) fn attach(&self, Attach { url, name, options }: &Attach, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
         let all: Vec<&str> = self.sources.iter().flat_map(|kind| kind.names().schemes).copied().collect();
         let there_are = if all.is_empty() { "nothing that can be attached".to_string() } else { format!("`{}://`", all.join("://`, `")) };
         let Some(scheme) = url.split_once("://").map(|(scheme, _)| scheme.to_lowercase()) else {
@@ -116,7 +121,7 @@ impl Engine {
         };
         let mut given: Vec<GivenOption> = vec![];
         for (option, setting) in options {
-            match (&option[..], &setting) {
+            match (&option[..], setting) {
                 // As in DuckDB, where it isn't always clear from the rest.
                 ("type", Setting::Text(ty)) if has_scheme(&kind, &ty.to_lowercase()) => continue,
                 ("type", _) => return unsupported("this `TYPE` of `ATTACH`, because its URL is of another one".into()),
@@ -125,19 +130,19 @@ impl Engine {
                 _ => {}
             }
             let known = kind.names().options;
-            let Some((own, _)) = known.iter().find(|(own, others)| *own == option || others.contains(&&option[..])) else {
+            let Some((own, _)) = known.iter().find(|(own, others)| own == option || others.contains(&&option[..])) else {
                 let known: Vec<&str> = known.iter().map(|(own, _)| *own).chain(["read_only", "type"]).collect();
                 return unsupported(format!("the option `{option}` of `ATTACH`. There are {}", known.join(", ")));
             };
             if given.iter().any(|other| other.name == *own) {
                 return unsupported(format!("`ATTACH` with `{own}` twice"));
             }
-            given.push(GivenOption { name: own, setting });
+            given.push(GivenOption { name: own, setting: setting.clone() });
         }
         if let Err(WrongOption { number, why }) = kind.check(&given) {
             return unsupported(format!("this value for `{}` of `ATTACH`. {why}", given[number].name));
         }
-        opened.attached.insert(name, Attached { source: kind.attach(&url, &given)?, names: kind.names() });
+        opened.attached.insert(name.clone(), Attached { source: kind.attach(url, &given)?, names: kind.names() });
         opened.call.get_or_insert_with(|| Call::new(cancel));
         Ok(())
     }

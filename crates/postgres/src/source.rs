@@ -1,8 +1,9 @@
 //! PostgreSQL as a [kind of source](SourceKind) of the engine: `ATTACH 'postgres://...' AS shop`.
 
-use crate::{Environment, Error, RemoteTable, Server, Settings, catalog::Name, scan::{CONNECTIONS, Snapshot}};
-use extension::{Asked, BoxFuture, GivenOption, Result, Setting, Source, SourceKind, SourceNames, Table, WrongOption, Zone};
+use crate::{Environment, Error, Query, RemoteTable, Server, Settings, catalog::{self, LISTED, Name}, scan::{BEGIN, CONNECTIONS, Snapshot}};
+use extension::{Asked, BoxFuture, GivenOption, Listed, Result, Setting, Source, SourceKind, SourceNames, Table, WrongOption, Zone};
 use std::sync::Arc;
+use tokio::runtime::Handle;
 
 /// How many connections somebody can ask for. PostgreSQL itself allows 100 for everybody, unless it's told otherwise.
 const MOST_CONNECTIONS: i64 = 64;
@@ -72,6 +73,16 @@ impl Source for Database {
             }
             RemoteTable::estimate(&snapshot, &mut tables).await;
             Ok(tables.into_iter().map(|table| Arc::new(table) as _).collect())
+        })
+    }
+
+    fn tables(self: Arc<Self>) -> BoxFuture<Result<Vec<Listed>>> {
+        Box::pin(async move {
+            let (connection, answers) = self.server.ask(&[BEGIN, LISTED].map(|sql| Query::new(sql).as_text())).await?;
+            self.server.take_back(connection, &Handle::current());
+            let answers = answers?;
+            let [_, listed] = &answers[..] else { return Err(Error::Broken("some answers are missing".into()).into()) };
+            Ok(catalog::listed(listed)?)
         })
     }
 

@@ -2,9 +2,9 @@
 
 use crate::common::make_engine;
 use crate::conveniences::{check_errors_of, rows};
-use runtime::{Cancel, Engine, Init, MemoryColumn, MemoryTable, Options};
+use runtime::{Cancel, Engine, Init, MemoryColumn, MemoryTable, Options, Session};
 
-fn engine() -> Engine {
+pub fn engine() -> Engine {
     let mut engine = make_engine(Options { threads: 2, ..Default::default() });
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&[1, 2, 3])), ("s".into(), MemoryColumn::text(&[Some("x"), None, Some("y")]))]));
     engine.add("u", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&[2, 3, 4])), ("b".into(), MemoryColumn::int64(&[20, 30, 40]))]));
@@ -13,19 +13,30 @@ fn engine() -> Engine {
 
 /// All results of a script, each as its names and rows, and the error at the end if there is one.
 fn results(engine: &Engine, sql: &str) -> (Vec<String>, Option<String>) {
+    results_in(&mut engine.single_call(), sql)
+}
+
+pub fn results_in(session: &mut Session, sql: &str) -> (Vec<String>, Option<String>) {
     let mut all = vec![];
-    let done = engine.run_all(sql, &Cancel::new(), |result| {
+    let done = session.run(sql, &Cancel::new(), |result| {
         let rows: Vec<String> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" ")).collect();
         all.push(format!("{}: {}", result.names.join(" "), rows.join(", ")));
     });
     (all, done.err().map(|error| error.to_string()))
 }
 
-/// Views of a file that runs before each call.
+/// Views of a file that runs before everything else.
 #[test]
-fn before_each_call() {
-    let with = |sql: &str| make_engine(Options { threads: 2, init: Some(Init { name: "init.sql".into(), sql: sql.into() }), ..Default::default() });
-    let engine = with("CREATE VIEW v AS SELECT (SELECT 1) AS a, random() AS r;\n-- It uses the one before.\nCREATE VIEW u AS SELECT a + 6 AS b FROM v;");
+fn before_everything_else() {
+    let engine = make_engine(Options { threads: 2, ..Default::default() });
+    let with = |init: &str, sql: &str| {
+        let mut session = engine.single_call();
+        match session.start(&Init { name: "init.sql".into(), sql: init.into() }) {
+            Ok(()) => results_in(&mut session, sql),
+            Err(error) => (vec![], Some(error.to_string())),
+        }
+    };
+    let views = "CREATE VIEW v AS SELECT (SELECT 1) AS a, random() AS r;\n-- It uses the one before.\nCREATE VIEW u AS SELECT a + 6 AS b FROM v;";
     for (sql, expected) in [
         ("SELECT a, b FROM v, u", "a b: 1 7"),
         // They have the same place in their files.
@@ -36,14 +47,14 @@ fn before_each_call() {
         ("CREATE OR REPLACE VIEW v AS SELECT 5 AS a; SELECT b FROM u", "b: 11"),
         ("CREATE TEMP TABLE t AS SELECT * FROM u; SELECT b FROM t", "b: 7"),
     ] {
-        // Nothing is left from the call before.
-        assert_eq!(results(&engine, sql), (vec![expected.to_string()], None), "{sql}");
+        // Nothing is left from the session before.
+        assert_eq!(with(views, sql), (vec![expected.to_string()], None), "{sql}");
     }
-    let error = |init: &str, sql: &str| results(&with(init), sql).1.unwrap();
+    let error = |init: &str, sql: &str| with(init, sql).1.unwrap();
     for (init, expected) in [
-        ("SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs before each call"),
-        ("CREATE VIEW v AS SELECT 1; COPY v TO 'x.csv'", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs before each call"),
-        ("CREATE TEMP TABLE t AS SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs before each call"),
+        ("SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
+        ("CREATE VIEW v AS SELECT 1; COPY v TO 'x.csv'", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
+        ("CREATE TEMP TABLE t AS SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
         ("CREATE VIEW v AS SELECT * FROM my-file.csv", "in init.sql: `my-file.csv` needs quotes, as in `FROM 'my-file.csv'`"),
         ("DROP VIEW v", "in init.sql: there is no view `v`"),
     ] {
@@ -128,8 +139,8 @@ fn views() {
         ("CREATE VIEW v AS SELECT * FROM w; SELECT 5", "there is no table `w`"),
         ("CREATE VIEW w AS SELECT * FROM v; CREATE VIEW v AS SELECT * FROM t; SELECT * FROM w", "there is no table `v`"),
         ("CREATE VIEW v AS SELECT b FROM t; SELECT 5", "in the view `v`: there is no column `b`"),
-        ("CREATE VIEW v AS SELECT a FROM t; CREATE VIEW w AS SELECT a, s FROM v; SELECT 5", "in the view `w` or one that it uses: there is no column `s`"),
-        ("CREATE VIEW v AS SELECT s FROM u; CREATE VIEW w AS SELECT * FROM v; SELECT 5", "in the view `w` or one that it uses: there is no column `s`"),
+        ("CREATE VIEW v AS SELECT a FROM t; CREATE VIEW w AS SELECT a, s FROM v; SELECT 5", "in the view `w`: there is no column `s`"),
+        ("CREATE VIEW v AS SELECT s FROM u; CREATE VIEW w AS SELECT * FROM v; SELECT 5", "in the view `v`: there is no column `s`"),
         ("CREATE VIEW v AS SELECT s FROM u; CREATE OR REPLACE VIEW v AS SELECT a FROM u; SELECT 5", "in the view `v`: there is no column `s`"),
         ("CREATE VIEW v AS SELECT s FROM u; DROP VIEW v; SELECT 5", "in the view `v`: there is no column `s`"),
         ("CREATE VIEW v(x, y) AS SELECT a FROM t; SELECT 5", "in the view `v`: "),

@@ -7,31 +7,32 @@ use crate::{
     program::{Execution, Notes},
     record::{Record, in_ms},
 };
-use compiler::{CopyTo, Entry, Known, Program, Statement, with_levels};
+use compiler::{ViewCheck, CopyTo, Entry, Known, Program, Statement, as_written, with_levels};
 use extension::grouped;
+use futures_util::future::join_all;
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 impl Engine {
-    /// Looks for mistakes in a view, such as columns that aren't there, without running anything. `later` are the statements after it. See [`Command::View`].
-    pub(crate) fn check_view(&self, place: String, statement: &Statement, later: &VecDeque<Entry>, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
+    /// Looks for mistakes in a view, such as columns that aren't there, without running anything. `later` are the statements after it.
+    pub(crate) fn check_view(&self, ViewCheck { place, statement }: &ViewCheck, later: &VecDeque<Entry>, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
         let mut check = || {
             let schemas: Vec<_> = self.tables_of_view(statement, later, opened, cancel)?.iter().map(|table| table.schema()).collect();
             statement.program(&schemas, &Known::default())?;
             Ok(())
         };
-        check().map_err(|error| if let Error::Cancelled = error { error } else { Error::In { place, error: Box::new(error) } })
+        check().map_err(|error| if let Error::Cancelled = error { error } else { Error::In { place: place.clone(), error: Box::new(error) } })
     }
 
     /// The error of a statement that has failed, with where the mistake is if that's in the [`Init`](compiler::Init). See [`Entry`].
-    pub(crate) fn with_place(&self, error: Error, views: Vec<(String, Statement)>, is_first: bool, opened: &mut Opened, cancel: &Cancel) -> Error {
+    pub(crate) fn with_place(&self, error: Error, views: Vec<ViewCheck>, file: Option<String>, opened: &mut Opened, cancel: &Cancel) -> Error {
         if let Error::Cancelled = error {
             return error;
         }
-        let mut mistake = |(place, statement): (String, Statement)| with_levels(statement.levels(), || self.check_view(place, &statement, &VecDeque::new(), opened, cancel)).err();
-        match (views.into_iter().find_map(&mut mistake), &self.options.init) {
+        let mut mistake = |check: ViewCheck| with_levels(check.statement.levels(), || self.check_view(&check, &VecDeque::new(), opened, cancel)).err();
+        match (views.into_iter().find_map(&mut mistake), file) {
             (Some(mistake), _) => mistake,
-            (None, Some(init)) if is_first => Error::In { place: init.name.clone(), error: Box::new(error) },
-            _ => error,
+            (None, Some(place)) => Error::In { place, error: Box::new(error) },
+            (None, None) => error,
         }
     }
 
@@ -46,8 +47,36 @@ impl Engine {
         self.texts(&["column_name", "column_type"], rows, cancel)
     }
 
+    /// The names of all views and tables, as they have to be written in a query, and what they are. With `of`, it's only about something that was attached.
+    pub(crate) fn show_tables(&self, views: &[String], of: Option<&str>, opened: &Opened, cancel: &Cancel) -> Result<QueryResult> {
+        let mut rows: Vec<[String; 2]> = vec![];
+        if of.is_none() {
+            let [mut temporary, mut own] = [opened.temporary.keys().collect::<Vec<_>>(), self.tables.keys().collect()];
+            temporary.sort();
+            own.sort();
+            for (names, kind) in [(views.iter().collect(), "view"), (temporary, "temporary table"), (own, "table")] {
+                rows.extend(names.into_iter().map(|name| [as_written(name, true), kind.into()]));
+            }
+        }
+        let mut attached: Vec<_> = opened.attached.iter().filter(|(name, _)| of.is_none_or(|of| of == *name)).collect();
+        attached.sort_by_key(|(name, _)| *name);
+        let found = self.wait_for(async { Ok(join_all(attached.iter().map(|(_, attached)| attached.source.clone().tables())).await) }, cancel)?;
+        for ((source, _), tables) in attached.into_iter().zip(found) {
+            match tables {
+                Ok(tables) => rows.extend(tables.into_iter().map(|table| {
+                    let names = [as_written(source, true)].into_iter().chain(table.name.iter().map(|name| as_written(name, false)));
+                    [names.collect::<Vec<_>>().join("."), table.kind.into()]
+                })),
+                // Nobody should have to wait for a server to see everything else.
+                Err(error) if of.is_none() => rows.push([as_written(source, true), format!("can't be read: {error}")]),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.texts(&["name", "kind"], rows.into_iter().map(Vec::from).collect(), cancel)
+    }
+
     /// Says how a statement runs. If it `runs` for that, with the time of everything, and otherwise only what's planned.
-    pub(crate) fn explain(&self, statement: Statement, to: Option<&CopyTo>, runs: bool, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+    pub(crate) fn explain(&self, statement: &Statement, to: Option<&CopyTo>, runs: bool, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let lines = if runs {
             let start = Instant::now();
             let result = self.run_statement(statement, to, to.is_none() && self.can_spill(), Notes::WithPlans, opened, cancel)?;
@@ -62,7 +91,7 @@ impl Engine {
             [total, String::new()].into_iter().chain(result.record.into_iter().flat_map(of_note)).collect()
         } else {
             let record = Arc::new(Record::new());
-            let tables = self.tables_of(&statement, opened, &cancel.recording(record.clone()))?;
+            let tables = self.tables_of(statement, opened, &cancel.recording(record.clone()))?;
             let schemas: Vec<_> = tables.iter().map(|table| table.schema()).collect();
             let sources = tables.iter().zip(&schemas).zip(statement.tables()).map(|((table, schema), name)| table.source(name.clone()).with_columns(schema)).collect();
             let program = |known: &Known| {

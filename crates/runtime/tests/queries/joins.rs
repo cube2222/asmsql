@@ -1854,6 +1854,11 @@ fn special_joins() {
         "SELECT s.l, z FROM c FULL JOIN (SELECT * FROM a WHERE l - i > 8) AS s ON c.i = s.i",
         "SELECT a.l, b.k, z FROM a JOIN b ON a.i = b.i AND a.l - b.i > 5 FULL JOIN c ON c.i = a.i",
         "SELECT a.l, b.k, c.z, d.z FROM a LEFT JOIN b ON a.i = b.i JOIN c ON coalesce(b.i, 3) = c.i FULL JOIN c AS d ON a.i = d.i",
+        // Without a match, everything that a subquery calculates is null, also if it's a constant. Here, it's known before the join runs that there's none.
+        "SELECT a.l, one, one IS NULL FROM a LEFT JOIN (SELECT i, 1 AS one FROM b) AS s ON a.i = s.i WHERE s.i IS NULL",
+        "SELECT a.l, seven, len(two)::INTEGER FROM a LEFT JOIN (SELECT i, coalesce(k, 7) AS seven, [i, 5] AS two FROM b) AS s ON a.i = s.i AND a.l > 10 WHERE s.i IS NULL",
+        "SELECT c.z, one, len(two)::INTEGER FROM (SELECT i, 1 AS one, [i, 5] AS two FROM a) AS s RIGHT JOIN c ON c.i = s.i WHERE s.i IS NULL",
+        "SELECT a.l, count(one), max(name) FROM a LEFT JOIN (SELECT i, 1 AS one, 'a name that is always there' AS name FROM b) AS s ON a.i = s.i LEFT JOIN c ON c.i = a.i WHERE s.i IS NULL GROUP BY a.l",
         // Rows that a condition leaves out after all joins still count as a match before that.
         "SELECT a.l, b.k, z FROM a LEFT JOIN b ON a.i = b.i FULL JOIN c ON c.i = a.i WHERE b.i IS NULL",
         "SELECT a.l, b.k, z FROM c FULL JOIN (a LEFT JOIN b ON a.i = b.i) ON c.i = a.i WHERE b.i IS NULL",

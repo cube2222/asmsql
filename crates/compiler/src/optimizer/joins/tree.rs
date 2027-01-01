@@ -87,12 +87,17 @@ impl Simplifier<'_> {
         condition.bounds(&|column| Bounds { nullable: self.is_nullable(column) || self.missing.contains(&column), ..Bounds::ANY }).nullable
     }
 
+    /// The columns that say whether there's a row of the tables with these columns.
+    fn present(&self, columns: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let present = self.inputs.iter().enumerate().filter(|(_, input)| matches!(input, JoinInput::Present(table) if columns.contains(&self.first(*table))));
+        present.map(|(input, _)| self.first(input)).collect()
+    }
+
     /// Whether rows without a side of a join never pass these conditions.
     fn is_needed(&self, side: &JoinTree, conditions: &[Expr]) -> bool {
         let missing = self.columns(side);
         // Whether there's a row says the same.
-        let present = self.inputs.iter().enumerate().filter(|(_, input)| matches!(input, JoinInput::Present(table) if missing.contains(&self.first(*table))));
-        let present: BTreeSet<usize> = present.map(|(input, _)| self.first(input)).collect();
+        let present = self.present(&missing);
         conditions.iter().any(|condition| condition.needs(&|column| missing.contains(&column), &|column| present.contains(&column)))
     }
 
@@ -144,6 +149,8 @@ impl Simplifier<'_> {
         let left = if kind.keeps_right() { left } else { Box::new(self.decided(*left, conditions)) };
         if kind == JoinKind::Left && self.has_no_match(&right, &on, conditions) {
             let columns = self.columns(&right);
+            // What a subquery calculates is null without its row as well, even if it's a constant.
+            self.known.extend(self.present(&columns).into_iter().map(|column| (column, Known::Match(false))));
             self.known.extend(columns.into_iter().map(|column| (column, Known::Null)));
             return JoinTree::Other { kind: JoinKind::Anti, left, right, on };
         }
@@ -198,7 +205,7 @@ impl Simplifier<'_> {
                 // what's in there.
                 let own = self.columns(&right);
                 let has_no_match = own.iter().all(|column| self.known.get(column) == Some(&Known::Null));
-                let within = if has_no_match { &own | except } else { except.clone() };
+                let within = if has_no_match { &(&own | &self.present(&own)) | except } else { except.clone() };
                 let kind = kind.changed(&|input| input, &|value| change(value.clone(), &within));
                 let right = Box::new(self.with_constants(*right, &within));
                 JoinTree::Other { kind, left: Box::new(self.with_constants(*left, except)), right, on: on.map(|on| change(on, &within)) }

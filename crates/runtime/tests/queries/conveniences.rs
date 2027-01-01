@@ -1,5 +1,6 @@
 //! What makes writing queries by hand comfortable: `*` with options, `COLUMNS`, names from the same `SELECT`, `GROUP BY ALL`, `FROM` first, and small functions.
 
+use crate::common::make_engine;
 use crate::subqueries::{compare_fixed, compare_rewritten};
 use runtime::{Engine, Error, Options};
 
@@ -11,7 +12,7 @@ pub fn rows(engine: &Engine, sql: &str) -> Result<(String, Vec<String>), Error> 
 }
 
 fn engine() -> Engine {
-    Engine::new(Options { threads: 2, ..Default::default() })
+    make_engine(Options { threads: 2, ..Default::default() })
 }
 
 /// Checks the names and the only row of these.

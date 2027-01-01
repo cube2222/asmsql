@@ -219,7 +219,7 @@ fn unsigned_integers() {
 /// The result is only a large number if it has to be, so the usual case is as fast as for others.
 #[test]
 fn unsigned_integers_only_need_128_bits_if_they_are_large() {
-    let mut engine = Engine::new(runtime::Options { record: true, ..options() });
+    let mut engine = make_engine(runtime::Options { record: true, ..options() });
     // Given what's stored, which is 2^63 smaller.
     let column = |of: fn(i64) -> i64| MemoryColumn::typed(Type::UInt64, &(0..5000).map(of).collect::<Vec<_>>());
     engine.add("t", runtime::MemoryTable::new(vec![("small".into(), column(|row| i64::MIN + row * 1000)), ("large".into(), column(|row| i64::MAX - row))]));

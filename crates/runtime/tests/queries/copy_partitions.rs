@@ -118,7 +118,7 @@ fn mistakes() {
 #[test]
 fn cancelling() {
     let directory = Directory::new("copy-partitions-cancelling");
-    let mut engine = Engine::new(Options { copy: CopyOptions { block: 100, piece: 10, waiting: 1000, ..Default::default() }, ..options() });
+    let mut engine = make_engine(Options { copy: CopyOptions { block: 100, piece: 10, waiting: 1000, ..Default::default() }, ..options() });
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
     for (micros, format) in [(0, "csv"), (1000, "parquet"), (5000, "csv"), (20_000, "parquet"), (50_000, "csv")] {
         let cancel = Cancel::new();
@@ -149,7 +149,7 @@ fn random_partitions() {
         let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), piece: *random.pick(&[1, 1000, 1 << 14]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
         let query_memory = *random.pick(&[200 << 20, 16 << 30]);
         // The files are also read one by one, and then only what's really in them counts.
-        let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, query_memory, folders: false, ..options() });
+        let mut engine = make_engine(Options { threads: 1 + random.below(6), copy, query_memory, folders: false, ..options() });
         engine.add("t", table(&columns));
         let names: Vec<&str> = columns[2..].iter().map(|column| &column.name[..]).collect();
         let some = random.below(rows + 1);

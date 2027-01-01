@@ -327,10 +327,10 @@ fn errors_in_later_rounds() {
 #[test]
 fn memory_and_cancelling() {
     let grows = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r UNION ALL SELECT n + 2 FROM r) SELECT count(*) FROM r";
-    let engine = Engine::new(Options { threads: 2, query_memory: 10 << 20, ..Default::default() });
+    let engine = make_engine(Options { threads: 2, query_memory: 10 << 20, ..Default::default() });
     assert!(matches!(run(&engine, grows), Err(runtime::Error::QueryMemory(_))));
     // Generated code goes from round to round in the first one, and all rounds run at once in the second one. Each round of the last one is planned.
-    let engine = Engine::new(Options { threads: 2, query_memory: 4 << 30, ..Default::default() });
+    let engine = make_engine(Options { threads: 2, query_memory: 4 << 30, ..Default::default() });
     for stays in ["SELECT 1 UNION ALL SELECT 1 - n FROM r WHERE n < 5", "SELECT 'a' UNION ALL SELECT reverse(n) FROM r WHERE n < 'b'", "SELECT 1 UNION ALL SELECT max(n) OVER () FROM r"] {
         let cancel = Cancel::new();
         let start = Instant::now();
@@ -467,7 +467,7 @@ fn all_rounds_at_once() {
     let expected = expected(&setup, &queries);
     for (threads, first_rounds, without) in [(1, Some(0), vec![]), (4, Some(0), vec![]), (4, Some(3), vec![]), (3, None, vec![Optimization::RoundsAtOnce])] {
         let optimizer = OptimizerOptions { without: without.iter().copied().collect(), first_rounds, ..Default::default() };
-        let mut engine = Engine::new(Options { threads, optimizer, query_memory: 1 << 30, record: true, ..Default::default() });
+        let mut engine = make_engine(Options { threads, optimizer, query_memory: 1 << 30, record: true, ..Default::default() });
         tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
         for (query, expected) in queries.iter().zip(&expected) {
             // Planning thousands of rounds takes too long.
@@ -514,7 +514,7 @@ fn many_rows_at_the_start() {
 fn rounds_are_in_order() {
     let sql = "WITH RECURSIVE r (id, n) AS (SELECT * FROM (VALUES (10, 0), (20, 0), (30, 0)) UNION ALL SELECT id + 1, n + 1 FROM r WHERE n < 3 AND id <> 21) SELECT id FROM r";
     for without in [vec![], vec![Optimization::RoundsAtOnce]] {
-        let engine = Engine::new(Options { optimizer: OptimizerOptions { without: without.into_iter().collect(), ..Default::default() }, ..Default::default() });
+        let engine = make_engine(Options { optimizer: OptimizerOptions { without: without.into_iter().collect(), ..Default::default() }, ..Default::default() });
         let ids: Vec<i64> = cells(&run(&engine, sql).unwrap()).into_iter().map(|row| row[0].as_ref().unwrap().number()).collect();
         assert_eq!(ids, [10, 20, 30, 11, 21, 31, 12, 32, 13, 33]);
     }
@@ -525,7 +525,7 @@ fn rounds_are_in_order() {
 fn single_values() {
     let recursions = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5), e (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM e), v (x) AS (VALUES (1), (2))";
     for first_rounds in [None, Some(1), Some(3)] {
-        let engine = Engine::new(Options { threads: 2, optimizer: OptimizerOptions { first_rounds, ..Default::default() }, ..Default::default() });
+        let engine = make_engine(Options { threads: 2, optimizer: OptimizerOptions { first_rounds, ..Default::default() }, ..Default::default() });
         let run = |select: &str| run(&engine, &format!("{recursions} {select}"));
         for (select, expected) in [
             ("SELECT (SELECT n FROM r LIMIT 1)", vec![1]),
@@ -608,7 +608,7 @@ fn ways_to_run_rounds(query_memory: usize) -> Vec<Engine> {
     let engine = |(first_rounds, is_planned): (Option<usize>, bool)| {
         let without = is_planned.then_some(Optimization::RoundsAtOnce).into_iter().collect();
         let results = ResultOptions { chunk: 64, gathered: 0, ..Default::default() };
-        Engine::new(Options { threads: 2, query_memory, results, optimizer: OptimizerOptions { first_rounds, without, ..Default::default() }, ..Default::default() })
+        make_engine(Options { threads: 2, query_memory, results, optimizer: OptimizerOptions { first_rounds, without, ..Default::default() }, ..Default::default() })
     };
     ways.into_iter().map(engine).collect()
 }
@@ -685,7 +685,7 @@ fn rounds_that_do_not_go_on() {
 fn memory_of_strings() {
     let numbers: Vec<i64> = (0..100_000).collect();
     let fits = |megabytes: usize, sql: &str| {
-        let mut engine = Engine::new(Options { threads: 2, query_memory: megabytes << 20, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 2, query_memory: megabytes << 20, ..Default::default() });
         engine.add("numbers", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&numbers))]));
         match run(&engine, sql) {
             Ok(_) => true,
@@ -740,7 +740,7 @@ fn different_rows_with_the_same_hash() {
 fn threads_keep_the_order() {
     let tables = large_tables();
     let engine = |threads: usize| {
-        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        let mut engine = make_engine(Options { threads, ..Default::default() });
         tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
         engine
     };
@@ -766,7 +766,7 @@ fn threads_keep_the_order() {
 /// Storing a large table for all rounds can need more memory than joining it with each of them. Then the query still works.
 #[test]
 fn tables_that_are_too_large_to_store() {
-    let mut engine = Engine::new(Options { threads: 2, query_memory: 2 << 20, record: true, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 2, query_memory: 2 << 20, record: true, ..Default::default() });
     const ROWS: i64 = 400_000;
     let ids: Vec<i64> = (0..ROWS).map(|row| row * 7919 % ROWS).collect();
     let next: Vec<i64> = ids.iter().map(|id| id + ROWS / 4).collect();
@@ -932,7 +932,7 @@ fn as_text(result: &runtime::QueryResult) -> String {
 #[test]
 fn endless_but_not_needed() {
     for first_rounds in [None, Some(2)] {
-        let engine = Engine::new(Options { threads: 2, query_memory: 100 << 20, optimizer: OptimizerOptions { first_rounds, ..Default::default() }, ..Default::default() });
+        let engine = make_engine(Options { threads: 2, query_memory: 100 << 20, optimizer: OptimizerOptions { first_rounds, ..Default::default() }, ..Default::default() });
         for (select, expected) in NOT_NEEDED {
             let result = run(&engine, &format!("{ENDLESS} {select}")).unwrap_or_else(|error| panic!("{select}: {error}"));
             assert_eq!(as_text(&result), expected, "{select}");
@@ -947,7 +947,7 @@ fn endless_but_not_needed() {
 /// A value that needs all rows isn't null, and it isn't anything else either, wherever it's used.
 #[test]
 fn values_without_an_end() {
-    let engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let engine = make_engine(Options { threads: 2, ..Default::default() });
     for (value, other) in [("count(*)", "5"), ("count(*)::INTEGER", "5"), ("avg(1)", "5.5::DOUBLE"), ("sum(1.5)", "5.5"), ("count(*) > 5", "true"), ("DATE '2020-01-01' + count(*)::INTEGER", "DATE '2021-01-01'"),
         ("'text ' || count(*)", "'text 5'"), ("array_agg(1)", "[1]")] {
         let value = format!("(SELECT {value} FROM r)");
@@ -1039,7 +1039,7 @@ fn random_and_endless() {
     for seed in random::seeds("SUBQUERY_SEED", "SUBQUERY_SETS", 4) {
         let mut random = Random(seed);
         let tables = random_tables(&mut random);
-        let mut engine = Engine::new(Options { threads: 2, query_memory: 4 << 20, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 2, query_memory: 4 << 20, ..Default::default() });
         TABLES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
         engine.add("many", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..100).collect::<Vec<_>>()))]));
         for _ in 0..150 {

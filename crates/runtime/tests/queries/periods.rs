@@ -17,7 +17,7 @@ fn engines(seed: u64) -> Vec<(String, Engine)> {
     ];
     options.extend((0..3).map(|last| (format!("table {last} comes last"), JoinOptions { rule: with_last(last), always_sorts: last < 2, ..default.clone() }, Filtering::Together)));
     options.extend((1..4).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), always_sorts: i < 3, ..default.clone() }, Filtering::First)));
-    options.into_iter().map(|(name, joins, filtering)| (name, Engine::new(Options { threads: 3, joins, filtering, time_zone: Zone::utc(), ..Default::default() }))).collect()
+    options.into_iter().map(|(name, joins, filtering)| (name, make_engine(Options { threads: 3, joins, filtering, time_zone: Zone::utc(), ..Default::default() }))).collect()
 }
 
 /// What can be compared with each other: when something starts, when it ends, and others.
@@ -264,7 +264,7 @@ fn many_periods() {
     let column = |value: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..rows).map(value).collect::<Vec<_>>());
     // Each period of a key is 10 long, and the next one starts 5 after it has ended. Only the first one never ends.
     let from = |row: i64| (mixed(row) % rows) * 15;
-    let mut engine = Engine::new(Options { threads: 4, ..Options::default() });
+    let mut engine = make_engine(Options { threads: 4, ..Options::default() });
     let ids: Vec<i64> = (0..rows).collect();
     let mut order: Vec<i64> = ids.clone();
     order.sort_by_key(|row| mixed(*row));

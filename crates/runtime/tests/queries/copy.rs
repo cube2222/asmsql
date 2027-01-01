@@ -268,7 +268,7 @@ fn groups_have_another_order_each_time() {
 #[test]
 fn pipes() {
     let directory = Directory::new("copy-pipes");
-    let mut engine = Engine::new(Options { copy: CopyOptions { block: 1, piece: 1, compressed: 1, waiting: 0, ..Default::default() }, ..options() });
+    let mut engine = make_engine(Options { copy: CopyOptions { block: 1, piece: 1, compressed: 1, waiting: 0, ..Default::default() }, ..options() });
     let numbers: Vec<i64> = (0..100_000).collect();
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&numbers))]));
     engine.add("u", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&numbers[..99_990]))]));
@@ -302,7 +302,7 @@ fn pipes() {
 #[test]
 fn cancelling() {
     let directory = Directory::new("copy-cancelling");
-    let mut engine = Engine::new(Options { copy: CopyOptions { block: 100, waiting: 1000, ..Default::default() }, ..options() });
+    let mut engine = make_engine(Options { copy: CopyOptions { block: 100, waiting: 1000, ..Default::default() }, ..options() });
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
     for micros in [0, 10, 100, 1000, 5000, 20_000] {
         let cancel = Cancel::new();
@@ -325,7 +325,7 @@ fn sorted_rows_never_are_there_as_a_whole() {
     // All three fit into a single number for sorting. The result has eight, which are 192 MB.
     let table = format!("(SELECT x * 7919 % 1009 AS a, x * 104729 % 1009 AS b, x * 31 % 1009 AS c FROM generate_series(1, {ROWS}) AS s(x))");
     let sql = format!("SELECT a, b, c, a + b AS d, a + c AS e, b + c AS f, a - b AS g, a - c AS h FROM {table} ORDER BY a DESC, b");
-    let small = Engine::new(Options { query_memory: 150 << 20, ..options() });
+    let small = make_engine(Options { query_memory: 150 << 20, ..options() });
     assert!(matches!(small.query(&sql), Err(Error::QueryMemory(_))));
     small.query(&format!("COPY ({sql}) TO '{}'", path.display())).unwrap();
     let result = engine().query(&format!("SELECT * FROM '{}'", path.display())).unwrap();
@@ -351,7 +351,7 @@ fn random_queries() {
         let mut columns = vec![TestColumn::new("id", Type::Int64, (0..rows as i64).map(Some).collect(), false)];
         columns.extend((0..1 + random.below(5)).map(|number| random_small_column(number, rows, random)));
         let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
-        let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, ..options() });
+        let mut engine = make_engine(Options { threads: 1 + random.below(6), copy, ..options() });
         engine.add("t", table(&columns));
         let names: Vec<&str> = columns[1..].iter().map(|column| &column.name[..]).collect();
         let (all, one) = (names.join(", "), *random.pick(&names));

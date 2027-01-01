@@ -18,7 +18,7 @@ const ROWS: i64 = 20_000;
 
 fn engine(url: &str, options: Options) -> Engine {
     let s3 = S3Options { endpoint: Some(url.into()), region: Some("here".into()), sign: false, patience: Duration::from_secs(2) };
-    let mut engine = Engine::new(Options { s3, ..options });
+    let mut engine = make_engine(Options { s3, ..options });
     engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&(0..ROWS).collect::<Vec<_>>()))]));
     engine
 }

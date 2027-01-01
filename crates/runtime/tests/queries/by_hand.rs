@@ -9,6 +9,7 @@
 //! - If we differ from DuckDB on purpose, a line before the query says how to write the same for DuckDB: `-- DuckDB: btrim(x, '-') → trim(x, '-')`. If that's not possible,
 //!   the query belongs into one of the other tests, with the result that we expect.
 
+use crate::common::make_engine;
 use super::{
     common::{all_on_disk, check_any_order, options, query_in_time},
     stored::{stored_files, stored_results},
@@ -149,7 +150,7 @@ fn open(tables: &str, options: Options) -> (Engine, String, Vec<PathBuf>) {
     files.sort();
     // Far enough from UTC to notice if somebody mixes them up.
     let zone = "Europe/Warsaw";
-    let mut engine = Engine::new(Options { time_zone: Zone::named(zone).unwrap(), ..options });
+    let mut engine = make_engine(Options { time_zone: Zone::named(zone).unwrap(), ..options });
     let mut setup = format!("SET TimeZone = '{zone}';\n");
     for file in &files {
         let name = if tables == "hits" { "hits" } else { file.file_stem().unwrap().to_str().unwrap() };

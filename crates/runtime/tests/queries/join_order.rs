@@ -25,7 +25,7 @@ fn remembered(rule: JoinRule) -> (JoinRule, Order) {
 }
 
 fn engine_with(rule: JoinRule, sample_price: usize) -> Engine {
-    Engine::new(Options { threads: 3, joins: JoinOptions { rule, sample_price, ..Default::default() }, ..Default::default() })
+    make_engine(Options { threads: 3, joins: JoinOptions { rule, sample_price, ..Default::default() }, ..Default::default() })
 }
 
 /// An engine with the usual rule, and the orders that it chooses.

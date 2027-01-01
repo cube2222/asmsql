@@ -12,7 +12,7 @@ use crate::{
     random_columns::random_column,
 };
 use compiler::IntervalKind;
-use runtime::{BoxFuture, ByCode, End, Engine, Filtering, Options, PartOptions, Schema, SkipOptions, Storage, Table, Type};
+use runtime::{BoxFuture, ByCode, End, Filtering, Options, PartOptions, Schema, SkipOptions, Storage, Table, Type};
 use std::{
     io,
     ops::Range,
@@ -129,7 +129,7 @@ fn check_table(seed: u64) {
     let mut chosen = Options { threads, filtering, enough_known: 0, skip, parts, ..options() };
     chosen.optimizer.only_large_decimals = seed % 5 == 0;
     chosen.groups.by_code = [ByCode::Always, ByCode::Always, ByCode::Adaptive, ByCode::Never][seed as usize / 2 % 4];
-    let mut engine = Engine::new(chosen);
+    let mut engine = make_engine(chosen);
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
     let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());
@@ -240,7 +240,7 @@ fn random_intervals() {
         let directory = Directory::new(&format!("random-intervals-{seed}"));
         let path = directory.0.join("file.parquet");
         std::fs::write(&path, &file.bytes).unwrap();
-        let mut engine = Engine::new(Options { filtering: *random.pick(&[Filtering::Adaptive, Filtering::First, Filtering::Together]), ..options() });
+        let mut engine = make_engine(Options { filtering: *random.pick(&[Filtering::Adaptive, Filtering::First, Filtering::Together]), ..options() });
         let opened = if seed.is_multiple_of(2) { engine.open(&[&path]) } else { engine.open_storage(vec![Arc::new(InMemory(Arc::new(file.bytes.clone())))]) };
         engine.add("t", opened.unwrap());
         let (a, b) = (random.below(rows + 1), random.below(rows + 1));

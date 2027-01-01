@@ -1,7 +1,8 @@
 //! TPC-DS: 99 queries over 24 tables, most of which have subqueries in all kinds of places.
 
+use crate::common::make_engine;
 use super::common::{check, results};
-use runtime::{Engine, Options};
+use runtime::Options;
 use std::path::PathBuf;
 
 fn queries() -> Vec<(usize, &'static str)> {
@@ -14,7 +15,7 @@ fn queries() -> Vec<(usize, &'static str)> {
 fn tpcds() {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/data/tpcds/export").canonicalize().unwrap();
     let files = std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet"));
-    let mut engine = Engine::new(Options::default());
+    let mut engine = make_engine(Options::default());
     let mut setup = String::new();
     for file in files {
         let name = file.file_stem().unwrap().to_str().unwrap();

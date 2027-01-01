@@ -83,7 +83,7 @@ fn values(engine: &Engine, sql: &str) -> Result<String, String> {
 /// Constants are known while planning, and here, the engines don't all agree.
 #[test]
 fn constants() {
-    let engine = Engine::new(Options { time_zone: Zone::named("Europe/Warsaw").unwrap(), ..options() });
+    let engine = make_engine(Options { time_zone: Zone::named("Europe/Warsaw").unwrap(), ..options() });
     for (exprs, expected) in [
         ("'infinity'::DATE, '-infinity'::DATE, ' Infinity '::TIMESTAMP, '-INFINITY'::TIMESTAMPTZ, '+infinity'::DATE, 'infinity'::TIMESTAMP_NS, DATE 'infinity', TIMESTAMP '-infinity'", "infinity|-infinity|infinity|-infinity|infinity|infinity|infinity|-infinity"),
         ("DATE 'infinity' + 1, DATE '-infinity' - 5, DATE 'infinity' + INTERVAL '1 month', TIMESTAMP '-infinity' + INTERVAL '1 month 3 hours', TIMESTAMPTZ 'infinity' - INTERVAL '1 day', DATE 'infinity' + INTERVAL '300000 years'", "infinity|-infinity|infinity|-infinity|infinity|infinity"),

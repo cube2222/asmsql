@@ -917,7 +917,7 @@ fn single_lists() {
 /// Null in a list is a value like any other, so whatever fails in one can't count as a list that's null.
 #[test]
 fn keys_that_fail() {
-    let mut engine = Engine::new(Options::default());
+    let mut engine = make_engine(Options::default());
     let table = |values: &[Option<i64>], texts: &[Option<&str>]| {
         let large = values.iter().map(|value| value.map(|value| if value == i32::MAX as i64 { i64::MAX } else { value })).collect::<Vec<_>>();
         MemoryTable::new(vec![("x".into(), MemoryColumn::nullable(Type::Int32, values)), ("y".into(), MemoryColumn::nullable(Type::Int64, &large)), ("s".into(), MemoryColumn::text(texts))])
@@ -942,7 +942,7 @@ fn keys_that_fail() {
 fn memory_of_lists() {
     const ROWS: i64 = 100_000;
     let fits = |megabytes: usize, sql: &str| {
-        let mut engine = Engine::new(Options { threads: 2, query_memory: megabytes << 20, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 2, query_memory: megabytes << 20, ..Default::default() });
         engine.add("numbers", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&(0..ROWS).collect::<Vec<_>>()))]));
         match engine.query(sql) {
             Ok(result) => {

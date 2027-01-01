@@ -1,11 +1,11 @@
 //! `generate_series` and `range`: as tables of their own, whose values are calculated, next to the rows of other tables, and as lists.
 
-use crate::{common::query_in_time, conveniences::{check_errors, rows}, subqueries::{compare_fixed, compare_rewritten}};
+use crate::{common::{make_engine, query_in_time}, conveniences::{check_errors, rows}, subqueries::{compare_fixed, compare_rewritten}};
 use compiler::Zone;
 use runtime::{Engine, Options};
 
 fn engine() -> Engine {
-    Engine::new(Options { threads: 2, ..Default::default() })
+    make_engine(Options { threads: 2, ..Default::default() })
 }
 
 /// Checks all rows.
@@ -98,7 +98,7 @@ fn of_dates() {
 /// Clocks are set forward on 2024-03-31 at 2:00, and back on 2024-10-27 at 3:00.
 #[test]
 fn in_a_time_zone() {
-    let engine = Engine::new(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), ..Default::default() });
+    let engine = make_engine(Options { threads: 2, time_zone: Zone::named("Europe/Warsaw").unwrap(), ..Default::default() });
     let of_each_row = "FROM (VALUES (1, TIMESTAMPTZ '2024-08-31'), (2, NULL), (3, TIMESTAMPTZ '2024-10-26 12:00:00')) t(id, m)";
     check_in(&engine, &[
         // By the local time, as in PostgreSQL and DuckDB.
@@ -121,7 +121,7 @@ fn in_a_time_zone() {
         ("SELECT count(*) FROM generate_series(TIMESTAMPTZ '2024-01-01', TIMESTAMPTZ '2025-01-01', INTERVAL '1 hour') t(x) WHERE x < TIMESTAMPTZ '2024-01-03'", "48"),
     ]);
     // Going down, the day also comes before the hours, as in PostgreSQL. DuckDB subtracts the hours first, and returns 17:30 on the 13th.
-    let engine_there = Engine::new(Options { threads: 2, time_zone: Zone::named("America/Sao_Paulo").unwrap(), ..Default::default() });
+    let engine_there = make_engine(Options { threads: 2, time_zone: Zone::named("America/Sao_Paulo").unwrap(), ..Default::default() });
     check_in(&engine_there, &[
         ("SELECT * FROM generate_series(TIMESTAMPTZ '2017-10-15 01:30:00-02', TIMESTAMPTZ '2017-10-12', INTERVAL '-1 day -7 hours')", "2017-10-15 01:30:00-02, 2017-10-13 18:30:00-03, 2017-10-12 11:30:00-03"),
     ]);

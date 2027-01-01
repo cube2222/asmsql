@@ -45,7 +45,7 @@ fn types() {
 /// What decides how a column is stored.
 #[test]
 fn encodings() {
-    let (mut engine, directory) = (Engine::new(Options { copy: CopyOptions { piece: 1000, ..Default::default() }, ..options() }), Directory::new("copy-parquet-encodings"));
+    let (mut engine, directory) = (make_engine(Options { copy: CopyOptions { piece: 1000, ..Default::default() }, ..options() }), Directory::new("copy-parquet-encodings"));
     let rows = 50_000;
     engine.add("t", MemoryTable::new(vec![("i".into(), MemoryColumn::int64(&(0..rows).collect::<Vec<_>>()))]));
     let path = directory.0.join("file.parquet");
@@ -136,7 +136,7 @@ fn bloom_filters() {
 
 /// The rows of a query, and what it could leave out.
 fn ruled_out(skip: SkipOptions, sql: &str) -> (Vec<Row>, String) {
-    let result = Engine::new(Options { record: true, skip, ..options() }).query(sql).unwrap();
+    let result = make_engine(Options { record: true, skip, ..options() }).query(sql).unwrap();
     let record: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("ruled out")).collect();
     (cells(&result), record.join(", "))
 }
@@ -256,7 +256,7 @@ fn random_files_from_copy() {
         let mut unsigned = |row: usize| if few { row as i64 / 100 } else { random.next() as i64 >> bits };
         columns.push(TestColumn::new("random_unsigned", Type::UInt64, (0..rows).map(|row| (row % 9 != 4).then(|| unsigned(row))).collect(), true));
         let copying = CopyOptions { piece: *random.pick(&[1, 1000, 1 << 14]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
-        let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy: copying, ..options() });
+        let mut engine = make_engine(Options { threads: 1 + random.below(6), copy: copying, ..options() });
         let lists = if rows > 30_000 { vec![] } else { (0..random.below(3)).map(|number| random_lists(number, rows, random)).collect() };
         let of_lists: Vec<(String, MemoryColumn)> = lists.iter().map(|list| (list.values.name.clone(), MemoryColumn::text_as(list.ty(), &(0..rows).map(|row| list.list(row)).collect::<Vec<_>>()))).collect();
         engine.add("t", table(&columns));
@@ -300,7 +300,7 @@ fn random_files_from_copy() {
         let queries = [queries(&columns, "t", 2, seed), searching_queries(&columns, "t", 3, seed), extreme_queries(&columns, "t", 1, seed)].concat();
         let setup = format!("SET TimeZone = 'UTC';\nCREATE VIEW t AS SELECT * FROM '{}';\n", path.display());
         let theirs = crate::common::expected(&setup, &queries);
-        let mut reader = Engine::new(Options { enough_known: 0, ..crate::common::options() });
+        let mut reader = make_engine(Options { enough_known: 0, ..crate::common::options() });
         reader.add("t", reader.open(&[&path]).unwrap());
         for (query, expected) in queries.iter().zip(&theirs) {
             check(&format!("COPY_SEED={seed}, in memory: {query}"), engine.query(query), expected);

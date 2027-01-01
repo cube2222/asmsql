@@ -201,7 +201,7 @@ fn random_groups() {
 /// An engine for these tests, with little memory.
 fn engine_with(optimizer: OptimizerOptions, many_pairs: ManyPairs, spill: SpillOptions, tables: &[(&str, Vec<(&str, MemoryColumn)>)]) -> Engine {
     let joins = JoinOptions { many_pairs, ..Default::default() };
-    let mut engine = Engine::new(Options { threads: 3, query_memory: 100 << 20, optimizer, joins, spill, record: true, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, query_memory: 100 << 20, optimizer, joins, spill, record: true, ..Default::default() });
     for (name, columns) in tables {
         engine.add(*name, MemoryTable::new(columns.iter().map(|(name, column)| (name.to_string(), column.clone())).collect()));
     }
@@ -341,7 +341,7 @@ fn stopping_and_starting_again() {
     let many_pairs = ManyPairs { enough: 100_000, far_more: 8, far_longer: 0.0 };
     let engine = |without: &[Optimization]| {
         let optimizer = OptimizerOptions { without: without.iter().copied().collect(), ..Default::default() };
-        Engine::new(Options { threads: 3, optimizer, joins: JoinOptions { many_pairs, ..Default::default() }, record: true, ..Default::default() })
+        make_engine(Options { threads: 3, optimizer, joins: JoinOptions { many_pairs, ..Default::default() }, record: true, ..Default::default() })
     };
     let [mut once, mut usual, mut without] = [engine(&[]), engine(&[]), engine(&[Optimization::GroupingFirst])];
     let files = ["a", "b"].map(|name| {

@@ -2,7 +2,7 @@
 
 use crate::common::*;
 use compiler::OptimizerOptions;
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, Value, Zone};
+use runtime::{MemoryColumn, MemoryTable, Options, Type, Value, Zone};
 
 const DAY: i64 = compiler::DAY;
 const HOUR: i64 = DAY / 24;
@@ -54,7 +54,7 @@ fn check_queries(queries: &[String], ours_instead: &[(&str, &str)], seed: u64, z
         let all: Vec<String> = [INTERVALS, &stored].iter().flat_map(|of| queries.iter().map(move |query| query.replace("{}", &format!("({of}) AS s")))).collect();
         let engines = [false, true].map(|only_large_intervals| {
             let optimizer = OptimizerOptions { only_large_intervals, ..options().optimizer };
-            let mut engine = Engine::new(Options { time_zone: Zone::named(zone).unwrap(), optimizer, ..options() });
+            let mut engine = make_engine(Options { time_zone: Zone::named(zone).unwrap(), optimizer, ..options() });
             engine.add("t", crate::memory::table(&columns));
             engine
         });

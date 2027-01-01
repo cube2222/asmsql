@@ -1,7 +1,7 @@
 //! Runs queries over broken files in a process of its own, and finds out how that went.
 
 use crate::{
-    common::{Row, cells},
+    common::{Row, cells, make_engine},
     places::{PLACES, Place, SECRET},
     random,
 };
@@ -157,7 +157,7 @@ fn outcome<T>(run: impl FnOnce() -> Result<T, Error>) -> Result<T, Outcome> {
 fn run(files: &[Arc<Vec<u8>>], before: &[String], queries: &[String], filtering: Filtering) -> Vec<(String, Outcome)> {
     // With a single thread, the results mostly don't depend on time.
     let skip = SkipOptions { always: true, ..Default::default() };
-    let mut engine = Engine::new(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, skip, parts: PartOptions { rows: 640, ..Default::default() }, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, skip, parts: PartOptions { rows: 640, ..Default::default() }, ..Default::default() });
     let mut queries = queries.to_vec();
     for (number, file) in files.iter().enumerate() {
         match outcome(|| engine.open_storage(vec![Arc::new(InMemory(file.clone()))])) {
@@ -183,7 +183,7 @@ fn run(files: &[Arc<Vec<u8>>], before: &[String], queries: &[String], filtering:
 
 /// The last file is mapped so often that it's also right before the first one.
 fn run_mapped(paths: &[PathBuf], queries: &[String]) -> Vec<(String, Outcome)> {
-    let mut engine = Engine::new(Options { threads: 1, enough_known: 0, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 1, enough_known: 0, ..Default::default() });
     let map_others = || paths.iter().skip(1).for_each(|path| (0..20).for_each(|_| std::mem::forget(runtime::LocalFile::open(path))));
     // The memory of the engine's own threads would also be there, so they have to exist already.
     _ = outcome(|| engine.open(&paths[1..]));

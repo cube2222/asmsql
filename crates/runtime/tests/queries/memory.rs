@@ -2,7 +2,7 @@
 
 use crate::common::*;
 use compiler::DAY;
-use runtime::{Cancel, Engine, Error, MemoryColumn, MemoryTable, Options, SortOptions, Type};
+use runtime::{Cancel, Error, MemoryColumn, MemoryTable, Options, SortOptions, Type};
 use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::Instant,
@@ -152,7 +152,7 @@ fn large_sorts() {
     let engines = [SortOptions::default(), SortOptions { part_size: 64, ..Default::default() }].map(|sort| {
         let mut columns: Vec<(String, MemoryColumn)> = kinds.iter().map(|(name, values)| (name.to_string(), MemoryColumn::int64(values))).collect();
         columns.push(("n".into(), MemoryColumn::int64(&numbers)));
-        let mut engine = Engine::new(Options { sort, ..Default::default() });
+        let mut engine = make_engine(Options { sort, ..Default::default() });
         engine.add("t", MemoryTable::new(columns));
         engine
     });
@@ -206,7 +206,7 @@ fn large_sorts_of_strings() {
         let text = |values: &Vec<String>| MemoryColumn::text(&values.iter().map(Some).collect::<Vec<_>>());
         let mut columns: Vec<(String, MemoryColumn)> = kinds.iter().map(|(name, values)| (name.to_string(), text(values))).collect();
         columns.push(("n".into(), MemoryColumn::int64(&numbers)));
-        let mut engine = Engine::new(Options { threads: 3, sort, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, sort, ..Default::default() });
         engine.add("t", MemoryTable::new(columns));
         engine
     });
@@ -240,7 +240,7 @@ fn best_rows_with_large_keys() {
     let second: Vec<i64> = first.iter().map(|first| (random.next() >> 1) as i64 | if *first < 0 { 1 << 62 } else { i64::MIN }).collect();
     let mut expected = second[half..].to_vec();
     expected.sort();
-    let mut engine = Engine::new(Options { threads: 6, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 6, ..Default::default() });
     let columns = vec![("a".into(), MemoryColumn::int64(&first)), ("b".into(), MemoryColumn::int64(&second))];
     engine.add("t", MemoryTable::new(columns));
     for limit in [1000, 500, 100_000].into_iter().cycle().take(30) {
@@ -251,7 +251,7 @@ fn best_rows_with_large_keys() {
 }
 
 fn query(columns: Vec<(&str, MemoryColumn)>, options: Options, sql: &str) -> runtime::Result<runtime::QueryResult> {
-    let mut engine = Engine::new(options);
+    let mut engine = make_engine(options);
     engine.add("t", MemoryTable::new(columns.into_iter().map(|(name, column)| (name.into(), column)).collect()));
     engine.query(sql)
 }
@@ -614,7 +614,7 @@ fn types_and_outputs() {
 #[test]
 fn rows_come_in_the_order_of_the_table() {
     const ROWS: i64 = 1_000_000;
-    let mut engine = Engine::new(Options { threads: 4, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 4, ..Default::default() });
     engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&(0..ROWS).collect::<Vec<_>>()))]));
     for (filter, step) in [("", 1), ("WHERE k % 7 = 0", 7), ("WHERE k % 100000 = 0", 100_000)] {
         for (limit, offset) in [(ROWS, 0), (1, 0), (10, 5), (5000, 0), (3, 140_000), (100_000, 100)] {
@@ -652,7 +652,7 @@ fn freed_memory_is_given_back() {
         threads.into_iter().map(|thread| thread.join().unwrap()).collect()
     });
     let after = |kept_memory: usize| {
-        Engine::new(Options { threads: 2, kept_memory, ..Default::default() }).query("SELECT 7").unwrap();
+        make_engine(Options { threads: 2, kept_memory, ..Default::default() }).query("SELECT 7").unwrap();
         taken()
     };
     let kept = after(1 << 30);

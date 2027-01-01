@@ -1,7 +1,7 @@
 //! `LIKE ANY`, `LIKE ALL` and `GLOB`, and some other syntax that few have: `WITH TIES`, `POSITIONAL JOIN`, `try` and `HUGEINT`. Compared with DuckDB, or with a longer query for the same.
 
 use crate::{common::*, conveniences::check_errors_of, memory::table, subqueries::{compare_fixed, compare_rewritten}};
-use runtime::{Engine, Options, Type};
+use runtime::{Options, Type};
 
 fn text_column(name: &str, texts: &[Option<String>]) -> TestColumn {
     let values = texts.iter().enumerate().map(|(number, text)| text.as_ref().map(|_| number as i64)).collect();
@@ -51,7 +51,7 @@ fn random_globs() {
         let directory = Directory::new(&format!("globs-{seed}"));
         let queries: Vec<String> = patterns.iter().map(|pattern| format!("SELECT s, s GLOB '{pattern}' FROM t")).collect();
         let expected = expected(&create_table(&columns, &directory.0), &queries);
-        let mut engine = Engine::new(Options { threads: 2, ..options() });
+        let mut engine = make_engine(Options { threads: 2, ..options() });
         engine.add("t", table(&columns));
         for (query, expected) in queries.iter().zip(&expected) {
             check(&format!("seed {seed}: {query}"), engine.query(query), expected);
@@ -116,7 +116,7 @@ fn tries_and_large_numbers() {
 
 #[test]
 fn what_does_not_work() {
-    let mut engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Default::default() });
     engine.add("t", table(&[TestColumn::new("x", Type::Int64, vec![Some(1)], false), text_column("s", &[Some("a".into())])]));
     check_errors_of(&engine, &[
         ("SELECT s LIKE ANY (SELECT 'a%') FROM t", "`EXISTS (SELECT 1 FROM ... WHERE text LIKE pattern)` works"),

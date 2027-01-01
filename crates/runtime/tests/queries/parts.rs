@@ -12,7 +12,7 @@ use crate::{
     random_files::InMemory,
     s3_server::Server,
 };
-use runtime::{Engine, Filtering, Options, PartOptions, QueryResult, S3Options, SkipOptions, Type};
+use runtime::{Filtering, Options, PartOptions, QueryResult, S3Options, SkipOptions, Type};
 use std::{sync::Arc, time::Duration};
 
 #[test]
@@ -35,7 +35,7 @@ fn same_as_with_one_thread() {
 
         let filtering = *random.pick(&[Filtering::Adaptive, Filtering::First, Filtering::Together]);
         let engine = |threads: usize, parts: PartOptions, always: bool| {
-            let mut engine = Engine::new(Options { threads, parts, filtering, enough_known: 0, record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
+            let mut engine = make_engine(Options { threads, parts, filtering, enough_known: 0, record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
             let table = engine.open_storage(files.iter().map(|file| Arc::new(InMemory(file.clone())) as _).collect()).unwrap();
             engine.add("t", table);
             engine
@@ -92,7 +92,7 @@ fn while_files_are_being_opened() {
         let server = Server::start(files.collect::<Vec<_>>().into_iter(), 10);
         let engine = |threads: usize, parts: PartOptions, starts_early: bool| {
             let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
-            Engine::new(Options { threads, parts, starts_early, s3, record: true, ..options() })
+            make_engine(Options { threads, parts, starts_early, s3, record: true, ..options() })
         };
         let one = engine(1, PartOptions::default(), false);
         let several = engine(4, PartOptions { rows: 64 * *random.pick(&[1, 10, 32]), least: Duration::ZERO }, true);

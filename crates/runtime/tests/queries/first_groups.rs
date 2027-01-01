@@ -151,7 +151,7 @@ fn sorted_tables_are_not_read_to_the_end() {
     // Each of the 50 row groups has about four days.
     let rows = "SELECT DATE '2024-01-01' + (range // 500)::INTEGER AS day, range AS id, range % 7 AS shop, 'shop ' || (range % 7) AS name FROM range(50 * 2048)";
     duckdb(&format!("COPY ({rows}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
-    let mut engine = Engine::new(Options { threads: 1, record: true, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
+    let mut engine = make_engine(Options { threads: 1, record: true, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
     engine.add("t", engine.open(&[&path]).unwrap());
     let setup = format!("CREATE VIEW t AS SELECT * FROM read_parquet('{}');\n", path.display());
     for (sql, order, most) in [
@@ -195,7 +195,7 @@ fn incomplete_groups_do_not_fail() {
     let columns: [(&str, &dyn Fn(i64) -> i64); 4] = [("k", &key), ("large", &last([i64::MAX, 1, -1])), ("zero", &last([5, -5, 1])), ("few", &|row| row % 100)];
     let columns = || columns.iter().map(|(name, value)| (name.to_string(), MemoryColumn::int64(&(0..100_000).map(value).collect::<Vec<_>>()))).collect();
     for threads in [1, 4] {
-        let mut engine = Engine::new(Options { threads, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
+        let mut engine = make_engine(Options { threads, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
         engine.add("t", MemoryTable::new(columns()));
         let all = values(&engine, "SELECT k, sum(large), 100 // sum(zero), upper(sum(zero)::TEXT || 'x'), count(DISTINCT few) FROM t GROUP BY k ORDER BY k");
         assert_eq!(all.len(), 1001);
@@ -211,7 +211,7 @@ fn incomplete_groups_do_not_fail() {
 /// Types that the random tables don't have, and special values. `HAVING` turns all of this off.
 #[test]
 fn keys_of_rare_types() {
-    let engine = Engine::new(Options { threads: 2, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
+    let engine = make_engine(Options { threads: 2, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
     for key in [
         "INTERVAL '1 hour' * n", "INTERVAL '1 month' * (n % 7) + INTERVAL '10 days' * n", "TIME '00:00:00' + INTERVAL '7 seconds' * n", "[n % 11, n]", "[n::TEXT]", "('{\"a\": ' || n || '}')::JSON",
         "CASE WHEN n % 3 = 0 THEN 'NaN' WHEN n % 3 = 1 THEN '-Infinity' ELSE '-0' END::DOUBLE", "CASE WHEN n % 5 = 0 THEN 'NaN'::DOUBLE WHEN n % 5 = 1 THEN NULL ELSE n - 500.5 END",
@@ -237,7 +237,7 @@ fn orders_by_calculated_texts() {
         TestColumn { texts, ..TestColumn::new("s", Type::Text, numbers(&|row| (row % 11 > 0).then_some(row * 7919 % 400)), true) },
         TestColumn::new("n", Type::Int64, numbers(&|row| Some(row * 31 % 1000)), false),
     ];
-    let mut engine = Engine::new(Options { threads: 2, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
+    let mut engine = make_engine(Options { threads: 2, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
     engine.add("t", table(&columns));
     let orders = [
         "upper(substring(s, 1, 3)) DESC, s, n", "lpad(s, 5, '*'), s, n", "length(s) DESC, s, n", "s || 'x', n", "s LIKE '%7%', s, n", "coalesce(s, 'b'), n", "upper(s) NULLS FIRST, s, n", "-n, s", "n // 10, s, n",
@@ -258,7 +258,7 @@ fn orders_by_calculated_texts() {
 #[test]
 fn parts_of_groups_do_not_count_as_groups() {
     let (rows, keys) = (30_000i64, |row: i64| if row < 20_000 { 5 } else { row % 4 });
-    let mut engine = Engine::new(Options { threads: 1, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
+    let mut engine = make_engine(Options { threads: 1, groups: GroupOptions { look_at_slots: 0, ..Default::default() }, ..Options::default() });
     let column = |value: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..rows).map(value).collect::<Vec<_>>());
     engine.add("t", MemoryTable::new(vec![("k".into(), column(&keys)), ("x".into(), column(&|row| row % 1000))]));
     let of = |sql: &str| values(&engine, sql).into_iter().map(|row| row.join(" ")).collect::<Vec<_>>();

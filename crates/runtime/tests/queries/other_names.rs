@@ -4,7 +4,7 @@ use crate::{common::*, conveniences::{check_errors_of, rows}};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, Zone};
 
 fn tables() -> Engine {
-    let mut engine = Engine::new(Options { time_zone: Zone::utc(), ..options() });
+    let mut engine = make_engine(Options { time_zone: Zone::utc(), ..options() });
     engine.add("t", MemoryTable::new(vec![
         ("n".into(), MemoryColumn::nullable(Type::Int32, &[Some(1), None, Some(0), Some(3)])),
         ("s".into(), MemoryColumn::text(&[Some("a,b"), Some(""), None, Some("banana")])),

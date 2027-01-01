@@ -118,7 +118,7 @@ fn setup(delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
 }
 
 fn setup_with(rows: &str, delay: Duration, fails: Fails, memory: usize) -> (Engine, Shared) {
-    let mut engine = Engine::new(Options { threads: 3, memory, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, memory, ..Default::default() });
     let slow = add_file(&mut engine, "t", rows, delay, fails);
     (engine, slow)
 }
@@ -748,7 +748,7 @@ fn finished_tables_skip_row_groups() {
 #[test]
 fn whole_tables_skip_row_groups() {
     let joins = JoinOptions { rule: with_last(1), ..Default::default() };
-    let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, joins, ..Default::default() });
     let rows = format!("SELECT range::INTEGER i, (range + 0.5)::DOUBLE f, -range::BIGINT n FROM range({ROWS})");
     let sorted = add_file(&mut engine, "sorted", &rows, Duration::ZERO, Fails::Never);
     add_file(&mut engine, "middle", "SELECT (5000 + range)::BIGINT k, range::DOUBLE f, NULL::INTEGER e FROM range(1000)", Duration::ZERO, Fails::Never);
@@ -772,7 +772,7 @@ fn samples_of_remote_tables() {
     let sql = "SELECT count(*) FROM t JOIN other ON t.a = other.a WHERE t.v % 7 = 1 AND other.v % 1000 = 1";
     let run = |sample_price: usize, fails: Fails| {
         let joins = JoinOptions { sample_price, ..Default::default() };
-        let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, joins, ..Default::default() });
         let files = ["t", "other"].map(|name| add_file(&mut engine, name, &table(), Duration::from_millis(5), fails));
         let reads = || files.each_ref().map(|file| file.0.started.load(SeqCst));
         let before = reads();
@@ -795,7 +795,7 @@ fn samples_of_remote_tables() {
 #[test]
 fn samples_can_be_cancelled() {
     let joins = JoinOptions { sample_price: 0, ..Default::default() };
-    let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, joins, ..Default::default() });
     let files = ["t", "other"].map(|name| add_file(&mut engine, name, &table(), Duration::from_millis(500), Fails::Never));
     let cancel = Cancel::new();
     let result = std::thread::scope(|scope| {
@@ -855,7 +855,7 @@ fn joins_can_be_cancelled_and_fail() {
 /// A large table without a delay, and three small ones where each read takes this many milliseconds. The first of them can fail.
 fn with_small_tables(delays: [u64; 3], fails: Fails, threads: usize, at_once: AtOnce) -> (Engine, [Shared; 3]) {
     let joins = JoinOptions { at_once, ..Default::default() };
-    let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+    let mut engine = make_engine(Options { threads, joins, ..Default::default() });
     let mut add = |name: &str, rows: usize, delay: u64, fails: Fails| {
         let columns = if name == "large" { "range::INTEGER a, range::INTEGER b, range::INTEGER c" } else { "range::INTEGER id, range::INTEGER x, range::INTEGER y" };
         add_file_with(&mut engine, name, &format!("SELECT {columns} FROM range({rows})"), [delay, delay].map(Duration::from_millis), fails)

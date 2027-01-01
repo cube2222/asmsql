@@ -1,7 +1,7 @@
 //! Conditions on text and functions of it, compared with DuckDB.
 
 use crate::{common::*, memory::table};
-use runtime::{Engine, Filtering, Options, Type};
+use runtime::{Filtering, Options, Type};
 use std::path::PathBuf;
 
 /// Texts of a certain kind.
@@ -496,7 +496,7 @@ fn conditions_that_can_fail() {
     let file = directory.0.join("t.parquet");
     duckdb(&format!("{}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", create_table(&columns, &directory.0), file.display()));
     for filtering in [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder] {
-        let mut engine = Engine::new(Options { threads: 3, filtering, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, filtering, ..Default::default() });
         engine.add("memory", table(&columns));
         engine.add("file", engine.open(&[&file]).unwrap());
         for table in ["memory", "file"] {

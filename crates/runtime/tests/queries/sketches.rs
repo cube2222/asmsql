@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 /// Engines that count with sketches, no matter how few rows there are.
 fn engines() -> Vec<Engine> {
-    let engine = |threads: usize, filtering| Engine::new(Options { threads, filtering, optimizer: OptimizerOptions { sketch_from: Some(0), ..Default::default() }, ..Default::default() });
+    let engine = |threads: usize, filtering| make_engine(Options { threads, filtering, optimizer: OptimizerOptions { sketch_from: Some(0), ..Default::default() }, ..Default::default() });
     vec![engine(1, Filtering::Adaptive), engine(3, Filtering::First), engine(4, Filtering::Together)]
 }
 

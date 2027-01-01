@@ -91,7 +91,7 @@ pub fn add_once(engine: &mut Engine, name: &str, columns: &[TestColumn], is_remo
 fn tables_are_only_read_once() {
     let numbers = |factor: i64| (0..5000).map(|i| Some(i * factor % 5003)).collect();
     let columns = [("k", 7), ("x", 11), ("y", 13)].map(|(name, factor)| TestColumn::new(name, runtime::Type::Int64, numbers(factor), false));
-    let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, ..Default::default() });
     let files = ["t", "u"].map(|name| add_once(&mut engine, name, &columns, true, &mut Random(5)));
     let read = |sql: &str| {
         files.iter().for_each(|file| file.start());

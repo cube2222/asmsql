@@ -1,7 +1,7 @@
 //! Regular expressions that are calculated, compared with DuckDB and with the same pattern as a constant.
 
 use crate::{common::*, memory::table};
-use runtime::{Engine, Options, Type};
+use runtime::{Options, Type};
 
 /// All of them are valid, and mean the same in DuckDB as long as there's only ASCII.
 const PATTERNS: [&str; 26] = [
@@ -54,7 +54,7 @@ fn a_pattern_for_each_row() {
 #[test]
 fn patterns_of_another_table() {
     let mut random = Random(2);
-    let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, ..Default::default() });
     let of_texts = columns(3000, 5, &mut random);
     let patterns = TestColumn { texts: PATTERNS.map(String::from).to_vec(), ..TestColumn::new("p", Type::Text, (0..PATTERNS.len() as i64).map(Some).collect(), false) };
     let of_patterns = [TestColumn::new("k", Type::Int32, (0..PATTERNS.len() as i64).map(Some).collect(), false), patterns];
@@ -86,7 +86,7 @@ fn patterns_of_another_table() {
 /// A broken pattern is an error, but only for rows that the query gets to.
 #[test]
 fn broken_patterns() {
-    let mut engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Default::default() });
     let text = |name: &str, texts: &[Option<&str>]| {
         let values = texts.iter().enumerate().map(|(number, text)| text.map(|_| number as i64)).collect();
         TestColumn { texts: texts.iter().map(|text| text.unwrap_or("").to_string()).collect(), ..TestColumn::new(name, Type::Text, values, true) }

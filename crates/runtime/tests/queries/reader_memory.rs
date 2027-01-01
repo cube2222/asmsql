@@ -5,7 +5,7 @@ use crate::{
     handmade::{Chunk, Page, ZSTD, chunk, data_page, delta, dictionary, file, levels, list_page, numbers, repeated, texts, zstd},
     parquet_writer::{BYTE_ARRAY, DELTA_BYTE_ARRAY, INT64, PLAIN, RLE_DICTIONARY},
 };
-use runtime::{Engine, Error, Options};
+use runtime::{Error, Options};
 
 /// The same page, but with this many zeros in it. In zstd, 128 KB of them take 4 bytes.
 fn with_zeros(page: Page, len: usize) -> Page {
@@ -56,7 +56,7 @@ fn small_files_that_need_much() {
         assert!(bytes.len() < 100_000, "{name}: {} bytes", bytes.len());
         std::fs::write(&path, bytes).unwrap();
         let run = |query_memory: usize| {
-            let mut engine = Engine::new(Options { threads: 2, query_memory, ..Default::default() });
+            let mut engine = make_engine(Options { threads: 2, query_memory, ..Default::default() });
             engine.add("t", engine.open(&[&path]).unwrap());
             engine.query(sql)
         };
@@ -78,7 +78,7 @@ fn buffers_of_other_queries() {
     let large = with_zeros(data_page(len / 8, PLAIN, vec![]), len as usize);
     let small = data_page(1000, PLAIN, numbers(0..1000));
     let directory = Directory::new("reader-memory-left");
-    let mut engine = Engine::new(Options { threads: 1, query_memory: 100 << 20, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 1, query_memory: 100 << 20, ..Default::default() });
     for (name, rows, chunk) in [("large", len / 8, Chunk { codec: ZSTD, ..chunk(INT64, vec![large]) }), ("small", 1000, chunk(INT64, vec![small]))] {
         let path = directory.0.join(format!("{name}.parquet"));
         std::fs::write(&path, file(vec![(rows, vec![chunk])])).unwrap();
@@ -98,7 +98,7 @@ fn many_columns_with_a_small_limit() {
     let file = |number: usize| format!("{}/../../local/data/hits/hits_{}.parquet", env!("CARGO_MANIFEST_DIR"), number * 10);
     let files: Vec<String> = (0..4).map(file).collect();
     let run = |megabytes: usize, columns: Option<&str>| {
-        let mut engine = Engine::new(Options { threads: 4, query_memory: megabytes << 20, record: true, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 4, query_memory: megabytes << 20, record: true, ..Default::default() });
         let table = engine.open(&files.iter().map(|file| &file[..]).collect::<Vec<_>>()).unwrap();
         let of_all = table.schema().names.iter().map(|name| format!("min(\"{name}\"), count(\"{name}\")")).collect::<Vec<_>>().join(", ");
         engine.add("t", table);
@@ -137,7 +137,7 @@ fn long_lines() {
         let path = directory.0.join(name);
         std::fs::write(&path, content).unwrap();
         let run = |query_memory: usize| {
-            let engine = Engine::new(Options { threads: 2, query_memory, ..Default::default() });
+            let engine = make_engine(Options { threads: 2, query_memory, ..Default::default() });
             let sql = format!("SELECT sum(a), count(*) FROM '{}' WHERE s <> 'y'", path.display());
             (0..3).map(|_| engine.query(&sql).map(|result| rows(&result))).collect::<Result<Vec<_>, _>>()
         };
@@ -159,7 +159,7 @@ fn many_fields_with_a_small_limit() {
     std::fs::write(&path, [names.join(",")].into_iter().chain((0..20_000).map(row)).collect::<Vec<_>>().join("\n")).unwrap();
     let sql = format!("SELECT {} FROM", names.iter().map(|name| format!("sum({name})")).collect::<Vec<_>>().join(", "));
     let run = |megabytes: usize, sql: &str| {
-        let engine = Engine::new(Options { threads: 4, query_memory: megabytes << 20, record: true, ..Default::default() });
+        let engine = make_engine(Options { threads: 4, query_memory: megabytes << 20, record: true, ..Default::default() });
         let result = engine.query(&format!("{sql} '{}'", path.display())).unwrap();
         (rows(&result), result.record.iter().filter(|note| note.text.contains("threads read")).count())
     };

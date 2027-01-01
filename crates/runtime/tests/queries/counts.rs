@@ -1,10 +1,11 @@
 //! Aggregates about how often values come, and other rare ones, mostly compared with DuckDB.
 
+use crate::common::make_engine;
 use crate::{conveniences::{check_errors_of, rows}, subqueries::compare_fixed};
-use runtime::{Engine, Options};
+use runtime::Options;
 
 fn run(sql: &str) -> String {
-    let engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let engine = make_engine(Options { threads: 2, ..Default::default() });
     rows(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}")).1.join("|")
 }
 
@@ -67,7 +68,7 @@ fn moments_and_entropy() {
     // Exactly 0 for a single value, however many there are.
     assert_eq!(run("SELECT entropy(5), entropy('a'), entropy(i // 100) FROM generate_series(1, 77) AS t (i)"), "0.0 0.0 0.0");
     assert_eq!(run("SELECT round(geomean(x) FILTER (WHERE x > 1), 9), round(geomean(x) OVER (), 9) FROM (VALUES (2), (8), (1)) AS t (x) GROUP BY x HAVING x = 8"), "8.0 8.0");
-    check_errors_of(&Engine::new(Options { threads: 1, ..Default::default() }), &[
+    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[
         ("SELECT approx_top_k(x, 0) FROM (VALUES (1)) AS t (x)", "a constant from 1 to 999,999"),
         ("SELECT histogram([x]) FROM (VALUES (1)) AS t (x)", "it's of INTEGER[]"),
         ("SELECT entropy(x) OVER (ORDER BY x) FROM (VALUES (1)) AS t (x)", "only possible for whole partitions"),

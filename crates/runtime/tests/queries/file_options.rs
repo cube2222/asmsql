@@ -1,7 +1,7 @@
 //! Files with options, such as `read_csv('x.txt', delim = ';')`. All results are compared with DuckDB, unless we differ on purpose.
 
 use crate::{common::*, s3_server::Server};
-use runtime::{Engine, LineOptions, Options, QueryResult, S3Options};
+use runtime::{LineOptions, Options, QueryResult, S3Options};
 
 /// The names and types of the columns, and all rows, as text.
 fn shown(result: &QueryResult) -> Vec<Vec<String>> {
@@ -25,7 +25,7 @@ fn same_as_duckdb(name: &str, files: &[(&str, &str)], queries: &[&str]) {
     for (query, (rows, columns)) in queries.iter().zip(expected) {
         // Pieces of any size have to give the same.
         for piece in [7, 1 << 20] {
-            let engine = Engine::new(Options { lines: LineOptions { piece, ..Default::default() }, ..options() });
+            let engine = make_engine(Options { lines: LineOptions { piece, ..Default::default() }, ..options() });
             let result = engine.query(query).unwrap_or_else(|error| panic!("{query}: {error}"));
             check_any_order(query, &result, &rows);
             let types = engine.query(&format!("DESCRIBE {query}")).unwrap();
@@ -184,7 +184,7 @@ fn many_files() {
     let files = (0..300).map(|i| (format!("logs/{i:04}.txt"), format!("title {i}\nid;v\n{i};{}\n{};NA\n", i * 2, i + 1000).into_bytes()));
     let server = Server::start(files, 50);
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
-    let engine = Engine::new(Options { s3, ..options() });
+    let engine = make_engine(Options { s3, ..options() });
     let source = "read_csv('s3://bucket/logs/*.txt', delim = ';', nullstr = 'NA', skip = 1, filename = true)";
     for (sql, expected) in [
         (format!("SELECT count(*), count(v), sum(v), max(id) FROM {source}"), "600 300 89700 1299"),
@@ -213,7 +213,7 @@ fn files_from_everywhere() {
         (format!("read_parquet(['{root}/a.parquet', 's3://bucket/b.parquet', '{root}/a.parquet'])"), [40, 480]),
         (format!("read_csv(['{root}/c.csv', 's3://bucket/d.csv'])"), [2, 10]),
     ] {
-        let engine = Engine::new(Options { s3: s3.clone(), ..options() });
+        let engine = make_engine(Options { s3: s3.clone(), ..options() });
         assert_eq!(rows(&engine.query(&format!("SELECT count(*), sum(a) FROM {source}")).unwrap()), [expected.map(Some)], "{source}");
         assert_eq!(rows(&engine.query(&format!("SELECT count(*) FROM (SELECT * FROM {source})")).unwrap()), [[Some(expected[0])]], "{source}");
     }
@@ -266,7 +266,7 @@ fn pipes() {
     writer.join().unwrap();
     // It counts towards the memory of a query.
     let (path, writer) = pipe("large", csv.into_bytes());
-    let small = Engine::new(Options { query_memory: 100 << 10, ..options() });
+    let small = make_engine(Options { query_memory: 100 << 10, ..options() });
     let error = small.query(&format!("SELECT count(*) FROM '{path}'")).unwrap_err().to_string();
     assert!(error.contains("memory"), "{error}");
     // Nobody reads the rest of it.

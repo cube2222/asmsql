@@ -31,7 +31,7 @@ fn engines_with(record: bool) -> Vec<Engine> {
     // A null in a file is one in SQL.
     let column = |field: usize| MemoryColumn::text_as(Type::Json, &EVENTS.map(|fields| fields[field].filter(|text| *text != "null")));
     let memory = [("id".into(), MemoryColumn::int64(&[1, 2, 3, 4, 5]))].into_iter().chain((0..3).map(|field| (names[field].into(), column(field))));
-    let [mut from_file, mut from_memory] = [(); 2].map(|()| Engine::new(Options { record, ..options() }));
+    let [mut from_file, mut from_memory] = [(); 2].map(|()| make_engine(Options { record, ..options() }));
     from_file.add("t", lines::open(&from_file, LineFormat::Json, &[&lines.collect::<String>()], false).unwrap());
     from_memory.add("t", MemoryTable::new(memory.collect()));
     vec![from_file, from_memory]

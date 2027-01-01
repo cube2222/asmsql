@@ -2,7 +2,7 @@
 //! some of theirs.
 
 use crate::{common::*, conveniences::check_errors_of, lines};
-use runtime::{Engine, LineFormat, LineOptions, Options};
+use runtime::{LineFormat, LineOptions, Options};
 use std::{fmt::Write, fs, path::Path, process::Command, sync::mpsc::{RecvTimeoutError, channel}, time::Duration};
 
 /// Rows with a number, some text, sometimes with a line break, and a float.
@@ -42,7 +42,7 @@ fn files_of_other_tools() {
             fs::write(&path, rows_of(format, 0..rows)).unwrap();
             let compressed = compress(&path, tool);
             for (threads, piece) in [(1, 1 << 20), (4, 1 << 20), (3, 50_000 + number * 1000), (2, 1 << 30)] {
-                let engine = Engine::new(Options { threads, lines: LineOptions { piece, ..Default::default() }, ..options() });
+                let engine = make_engine(Options { threads, lines: LineOptions { piece, ..Default::default() }, ..options() });
                 let same = |sql: &str| {
                     let [ours, theirs] = [&compressed, &path.display().to_string()].map(|file| engine.query(&sql.replace("t.file", &format!("'{file}'"))).map(|result| cells(&result)));
                     match (ours, theirs) {
@@ -87,7 +87,7 @@ fn many_files() {
     }
     assert!(bytes > 1_000_000);
     for threads in [1, 4] {
-        let engine = Engine::new(Options { threads, ..options() });
+        let engine = make_engine(Options { threads, ..options() });
         for sql in ["SELECT count(*), sum(id), sum(length(s)) FROM t", "SELECT id, s, x FROM t", "SELECT id FROM t LIMIT 1500 OFFSET 20000", "SELECT split_part(split_part(filename, '/', -1), '.', 1) AS f, count(*) FROM t GROUP BY f ORDER BY f"] {
             let run = |pattern: &str| cells(&engine.query(&sql.replace("FROM t", &format!("FROM '{}/{pattern}'", directory.0.display()))).unwrap());
             assert!(run("*.csv.gz") == run("*.csv"), "{sql}");
@@ -139,7 +139,7 @@ fn errors() {
     let whole = lines::compressed(good.as_bytes(), false, 1);
     write("short.csv.zst", &whole[..whole.len() * 2 / 3]);
     write("text.csv.gz", good.as_bytes());
-    for engine in [engine(), Engine::new(Options { threads: 2, lines: LineOptions { piece: 30_000, ..Default::default() }, ..options() })] {
+    for engine in [engine(), make_engine(Options { threads: 2, lines: LineOptions { piece: 30_000, ..Default::default() }, ..options() })] {
         for name in ["bad.csv.gz", "files.csv.gz", "bad.csv.zst", "frames.csv.zst"] {
             check_errors_of(&engine, &[(&format!("SELECT sum(x) FROM '{folder}/{name}'"), &format!("{name}, {place}"))]);
         }
@@ -173,7 +173,7 @@ fn far_too_many_bytes() {
     }
     for name in ["gz", "zst"] {
         for threads in [1, 4] {
-            let engine = Engine::new(Options { threads, query_memory: 150 << 20, ..options() });
+            let engine = make_engine(Options { threads, query_memory: 150 << 20, ..options() });
             let result = engine.query(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("lines.csv.{name}")))).unwrap();
             assert_eq!(rows(&result), [[Some(150_000_000), Some(1_050_000_000)]]);
             check_errors_of(&engine, &[(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("line.csv.{name}"))), "needs more than the limit of 150 MB")]);
@@ -194,7 +194,7 @@ fn a_limit_within_a_piece() {
     let file = lines::compressed(rows.as_bytes(), true, 1);
     let (sender, done) = channel();
     std::thread::spawn(move || {
-        let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000 }, ..options() });
+        let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000 }, ..options() });
         engine.add("t", lines::open_as_they_are(&engine, LineFormat::Csv { delimiter: Some(b',') }, vec![file], false).unwrap());
         // With fewer rows, there's only one piece at a time.
         for limit in (100_000..190_000).step_by(263) {

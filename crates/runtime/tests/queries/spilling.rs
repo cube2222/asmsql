@@ -129,7 +129,7 @@ fn table() -> Vec<(String, MemoryColumn)> {
 }
 
 fn engine_with(megabytes: usize, spill: SpillOptions, table: &[(String, MemoryColumn)]) -> InTime {
-    let mut engine = Engine::new(Options { query_memory: megabytes << 20, spill, record: true, ..options() });
+    let mut engine = make_engine(Options { query_memory: megabytes << 20, spill, record: true, ..options() });
     engine.add("t", MemoryTable::new(table.to_vec()));
     engine.into()
 }
@@ -315,7 +315,7 @@ fn stored_results_with_large_sums() {
     let sum = |x: i128| 15 * (900_000_000_000_000_000 + x) + 100_000 * (0..15).sum::<i128>();
     for (from, results) in [(75, ResultOptions::default()), (75, ResultOptions { chunk: 64, gathered: 0, ..Default::default() }), (0, ResultOptions::default())] {
         let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from, ..Default::default() };
-        let mut engine = Engine::new(Options { query_memory: 1 << 30, spill, results, record: true, ..options() });
+        let mut engine = make_engine(Options { query_memory: 1 << 30, spill, results, record: true, ..options() });
         engine.add("t", MemoryTable::new(table.clone()));
         let result = InTime::from(engine).query(&sql).unwrap();
         assert!(result.record.iter().any(|note| note.text.contains("decimals have 128 bits")), "{}", note_of(&result));
@@ -425,7 +425,7 @@ fn far_too_little_memory() {
     let table = table();
     for bytes in [1 << 10, 200 << 10, 2 << 20] {
         let fake = Arc::new(Fake::default());
-        let mut engine: InTime = Engine::new(Options { query_memory: bytes, spill: SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, ..options() }).into();
+        let mut engine: InTime = make_engine(Options { query_memory: bytes, spill: SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, ..options() }).into();
         engine.add("t", MemoryTable::new(table.to_vec()));
         for sql in ["SELECT count(*), sum(n) FROM (SELECT t, k, v, count(*) AS n FROM t GROUP BY t, k, v)", "SELECT v, k, t FROM t ORDER BY t, v"] {
             let start = Instant::now();
@@ -527,7 +527,7 @@ fn uneven_tables() {
             };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 100, 1000]));
             let what = format!("{threads} threads, {megabytes} MB, {groups:?}, from {}, at least {}, blocks of {:?}, zstd {:?}", spill.from, spill.least, spill.block, spill.zstd);
-            let mut engine: InTime = Engine::new(Options { threads, query_memory: megabytes << 20, groups, spill, record: true, ..options() }).into();
+            let mut engine: InTime = make_engine(Options { threads, query_memory: megabytes << 20, groups, spill, record: true, ..options() }).into();
             engine.add("t", MemoryTable::new(columns.clone()));
             let which = random.below(3);
             let keys = ["k", "t", "k, t"][which];
@@ -619,7 +619,7 @@ fn uneven_sorts() {
             let sort = SortOptions { part_size: *random.pick(&[100, 1 << 12, 1 << 16]), largest_range: *random.pick(&[usize::MAX, usize::MAX, 300_000, 5000]), ..Default::default() };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 100, 1000]));
             let what = format!("{threads} threads, {megabytes} MB, {sort:?}, from {}, at least {}, blocks of {:?}, zstd {:?}", spill.from, spill.least, spill.block, spill.zstd);
-            let mut engine: InTime = Engine::new(Options { threads, query_memory: megabytes << 20, sort, spill, record: true, ..options() }).into();
+            let mut engine: InTime = make_engine(Options { threads, query_memory: megabytes << 20, sort, spill, record: true, ..options() }).into();
             engine.add("t", MemoryTable::new(columns.clone()));
 
             let mut keys: Vec<(SortKey, bool)> = vec![];
@@ -680,7 +680,7 @@ fn texts_of_files_that_wait() {
     let texts: Vec<Option<String>> = (0..ROWS).map(|row| Some(long(row))).collect();
     let json: Vec<Option<String>> = (0..ROWS).map(|row| Some(format!("{{\"n\":{row},\"t\":\"{}\",\"list\":[\"{}\",{row}]}}", long(row), long(row)))).collect();
     let columns = vec![("n".to_string(), ints((0..ROWS).collect())), ("t".into(), MemoryColumn::text(&texts)), ("j".into(), MemoryColumn::text_as(Type::Json, &json))];
-    let mut engine = Engine::new(Options { spill: SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() }, record: true, ..options() });
+    let mut engine = make_engine(Options { spill: SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() }, record: true, ..options() });
     engine.add("t", MemoryTable::new(columns.clone()));
     // There's a second table on disk, which is found by another key.
     engine.add("u", MemoryTable::new(columns));
@@ -723,7 +723,7 @@ fn rows_that_are_marked_twice() {
         // Every second row has a match in one, and every third one in the other.
         ("even", vec![("k".to_string(), ints(10 * ROWS, &|row| row % ROWS / 2 * 2))]), ("third", vec![("k".to_string(), ints(10 * ROWS, &|row| row % ROWS / 3 * 3))]),
     ];
-    let mut engine = Engine::new(Options { spill: SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() }, record: true, ..options() });
+    let mut engine = make_engine(Options { spill: SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() }, record: true, ..options() });
     tables.drain(..).for_each(|(name, columns)| engine.add(name, MemoryTable::new(columns)));
     for ending in ["json", "parquet"] {
         engine.query(&format!("COPY l TO '{}'", folder.0.join(format!("l.{ending}")).display())).unwrap();
@@ -755,7 +755,7 @@ fn parts_of_two_tables_that_are_needed_again() {
     for largest_round in [usize::MAX, 20_000] {
         let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
         let joins = JoinOptions { largest_round, ..Default::default() };
-        let mut engine = Engine::new(Options { spill, joins, record: true, ..options() });
+        let mut engine = make_engine(Options { spill, joins, record: true, ..options() });
         for (name, columns) in [("l", &left), ("r", &right), ("o", &other)] {
             engine.add(name, MemoryTable::new(columns.clone()));
         }
@@ -780,7 +780,7 @@ fn no_match_in_tables_that_were_carried() {
     ];
     // Only the table with the long texts doesn't fit.
     let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
-    let mut engine = Engine::new(Options { query_memory: 16 << 20, spill, record: true, ..options() });
+    let mut engine = make_engine(Options { query_memory: 16 << 20, spill, record: true, ..options() });
     tables.into_iter().for_each(|(name, columns)| engine.add(name, MemoryTable::new(columns)));
     let result = engine.query("SELECT count(*), count(v), sum(v), count(t) FROM all_rows LEFT JOIN (matched JOIN long ON long.l = matched.l JOIN few ON few.m = long.m) ON matched.k = all_rows.k").unwrap();
     assert_eq!(numbers(&result), [3 * ROWS as i64, ROWS as i64, 102 * ROWS as i64, ROWS as i64], "{}", note_of(&result));
@@ -793,7 +793,7 @@ fn values_with_several_rows_on_disk() {
     let ints = |rows: usize, value: &dyn Fn(usize) -> usize| MemoryColumn::int64(&(0..rows).map(|row| value(row) as i64).collect::<Vec<_>>());
     for on_disk in [None, Some(1), Some(2), Some(3)] {
         let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
-        let mut engine = Engine::new(Options { spill, joins: JoinOptions { on_disk, ..Default::default() }, record: true, ..options() });
+        let mut engine = make_engine(Options { spill, joins: JoinOptions { on_disk, ..Default::default() }, record: true, ..options() });
         engine.add("t", MemoryTable::new(vec![("id".into(), ints(30_000, &|row| row))]));
         engine.add("v", MemoryTable::new(vec![("id".into(), ints(20_000, &|row| row)), ("k".into(), ints(20_000, &|row| row * 7 % 5000))]));
         // Each key has three rows.
@@ -821,7 +821,7 @@ fn functions_with_many_parts() {
     let sql = "SELECT t.s, regexp_replace(a.s, '[^a-z ]', '', 'g'), replace(t.s, ' ', '  '), upper(substring(b.s, 1, 10)), concat('A: ', a.s, ', B: ', b.s, ', T: ', t.s)
         FROM t JOIN a ON a.a = t.a JOIN b ON b.b = t.b ORDER BY length(concat(t.s, a.s, b.s)) DESC, t.s LIMIT 100";
     let query = |options: Options| {
-        let mut engine = Engine::new(Options { record: true, ..options });
+        let mut engine = make_engine(Options { record: true, ..options });
         tables.iter().for_each(|(name, columns)| engine.add(*name, MemoryTable::new(columns.clone())));
         engine.query(sql).unwrap()
     };
@@ -850,7 +850,7 @@ fn joins_that_are_cancelled() {
             let cancel = Cancel::new();
             let fake = Arc::new(Fake { cancels: Some((at, cancel.clone())), ..Default::default() });
             let spill = SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), from: 0, ..Default::default() };
-            let mut engine = Engine::new(Options { spill, joins: JoinOptions { largest_round: 20_000, ..Default::default() }, ..options() });
+            let mut engine = make_engine(Options { spill, joins: JoinOptions { largest_round: 20_000, ..Default::default() }, ..options() });
             for (name, columns) in [("small", &small), ("even", &even), ("third", &third)] {
                 engine.add(name, MemoryTable::new(columns.clone()));
             }
@@ -911,11 +911,11 @@ fn uneven_joins() {
         }).collect();
         let add = |engine: &mut Engine| tables.iter().enumerate().for_each(|(number, columns)| engine.add(&format!("t{number}"), MemoryTable::new(columns.clone())));
         // Most queries need far less. With more, all tests at once could need too much.
-        let mut enough = Engine::new(Options { query_memory: 2 << 30, record: true, ..options() });
+        let mut enough = make_engine(Options { query_memory: 2 << 30, record: true, ..options() });
         add(&mut enough);
         // Two plans can be wrong in the same way, or the one in memory can be. This one does everything as it's written.
         let everything = Optimization::ALL.into_iter().collect();
-        let mut plain = Engine::new(Options { query_memory: 2 << 30, optimizer: OptimizerOptions { without: everything, ..Default::default() }, ..options() });
+        let mut plain = make_engine(Options { query_memory: 2 << 30, optimizer: OptimizerOptions { without: everything, ..Default::default() }, ..options() });
         add(&mut plain);
         // Some of them are read from a file, where texts are soon gone after they were read.
         let folder = Directory::new(&format!("uneven-joins-{seed}"));
@@ -1067,7 +1067,7 @@ fn uneven_joins() {
                 println!("{} rows, {threads} threads, {megabytes} MB", expected.len());
             }
             let what = format!("{threads} threads, {megabytes} MB, rounds of {}, hashes with {:x}, from {}, at least {}, blocks of {:?}, zstd {:?}, tables {:?}, {results:?}", joins.largest_round, joins.hash_mask, spill.from, spill.least, spill.block, spill.zstd, joins.on_disk);
-            let mut engine = Engine::new(Options { threads, query_memory: megabytes << 20, joins: joins.clone(), spill, results, record: true, ..options() });
+            let mut engine = make_engine(Options { threads, query_memory: megabytes << 20, joins: joins.clone(), spill, results, record: true, ..options() });
             add(&mut engine);
             let engine: InTime = engine.into();
             let of_size = all.entry(megabytes).or_default();
@@ -1084,7 +1084,7 @@ fn uneven_joins() {
                 Err(Error::QueryMemory(_) | Error::JoinMemory { .. }) => {
                     // Going to disk never needs more than staying in memory. With tiny limits, there may be too little for the blocks.
                     if megabytes >= 1000 {
-                        let mut in_memory = Engine::new(Options { threads, query_memory: megabytes << 20, joins, ..options() });
+                        let mut in_memory = make_engine(Options { threads, query_memory: megabytes << 20, joins, ..options() });
                         add(&mut in_memory);
                         assert!(matches!(in_memory.query(&sql), Err(Error::QueryMemory(_))), "seed {seed}: {sql}, {what}: it only needs too much memory with tables on disk");
                     }
@@ -1117,7 +1117,7 @@ fn uneven_joins() {
 fn few_rows_with_very_long_texts() {
     let texts: Vec<Option<String>> = (0..6).map(|row| Some(format!("{}{}", row * 5 % 6, "a long text ".repeat(200_000)))).collect();
     let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), from: 0, ..Default::default() };
-    let mut engine = Engine::new(Options { query_memory: 100 << 20, spill, ..options() });
+    let mut engine = make_engine(Options { query_memory: 100 << 20, spill, ..options() });
     engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[3, 1, 2, 6, 5, 4])), ("t".into(), MemoryColumn::text(&texts))]));
     for (sql, expected) in [("SELECT k, t FROM t ORDER BY k", [1, 2, 3, 4, 5, 6]), ("SELECT k, t FROM t ORDER BY t", [3, 4, 5, 6, 2, 1])] {
         let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -1140,7 +1140,7 @@ fn rows_that_carry_long_texts() {
     let items = vec![("o".to_string(), ints(&mut (0..3 * ORDERS).map(|item| item * 7919 % ORDERS)))];
     let engine = |megabytes: usize| {
         let spill = SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() };
-        let mut engine = Engine::new(Options { query_memory: megabytes << 20, spill, record: true, ..options() });
+        let mut engine = make_engine(Options { query_memory: megabytes << 20, spill, record: true, ..options() });
         for (name, columns) in [("customers", &customers), ("orders", &orders), ("items", &items)] {
             engine.add(name, MemoryTable::new(columns.clone()));
         }

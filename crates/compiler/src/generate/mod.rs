@@ -178,6 +178,16 @@ impl Pipeline {
     /// `few_pass` is only about speed. If hardly any row passes the filter, it's faster to look whether that
     /// happened before going on with the other columns. Otherwise, the CPU would often guess wrong.
     pub fn generate(&self, nulls: bool, few_pass: bool) -> Function {
+        self.generate_with(nulls, few_pass, false)
+    }
+
+    /// The same for a pipeline that makes groups of other groups, if the strings of these are gone soon. As for a batch of a table, it writes down where new strings are, so that they can be copied.
+    /// Otherwise, the new groups have the same strings.
+    pub fn generate_copying(&self) -> Function {
+        self.generate_with(false, false, true)
+    }
+
+    fn generate_with(&self, nulls: bool, few_pass: bool, copies: bool) -> Function {
         let mut f = Builder::new();
         let parameters = Parameters { input: f.parameter(), rows: f.parameter(), state: f.parameter() };
         let parses = self.loops.iter().flat_map(|l| &l.steps).any(|step| matches!(step, Step::Parsed { .. }));
@@ -200,7 +210,7 @@ impl Pipeline {
             match l.input {
                 Input::Batch => batch::generate(&mut f, self, l, nulls, few_pass, parameters, failures),
                 Input::NewTexts => texts::copy_all(&mut f, parameters.state),
-                _ => rows::generate(&mut f, self, l, nulls, parameters, failures),
+                _ => rows::generate(&mut f, self, l, (nulls, copies), parameters, failures),
             }
         }
         let done = f.mov_x_imm(DONE as usize);

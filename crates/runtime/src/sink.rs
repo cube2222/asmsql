@@ -128,6 +128,8 @@ fn check(status: u64) -> Result<()> {
 pub struct GroupKernel<'a> {
     pipeline: &'a Pipeline,
     kernel: OnceLock<Kernel>,
+    /// See [`Self::run_copying`].
+    copying: OnceLock<Kernel>,
 }
 
 pub const NO_STATE: GroupState = GroupState {
@@ -170,13 +172,22 @@ pub const NO_STATE: GroupState = GroupState {
 
 impl<'a> GroupKernel<'a> {
     pub fn new(pipeline: &'a Pipeline) -> Self {
-        GroupKernel { pipeline, kernel: OnceLock::new() }
+        GroupKernel { pipeline, kernel: OnceLock::new(), copying: OnceLock::new() }
     }
 
     /// # Safety
     /// There must be this many groups or slots, and the state has to be what the pipeline needs.
     pub unsafe fn run(&self, groups: *const u8, count: usize, state: &mut GroupState) -> Result<()> {
         let kernel = self.kernel.get_or_init(|| compile(|| self.pipeline.generate(false, false)));
+        check(unsafe { kernel.function::<PipelineFn>()(groups, count, (&raw mut *state).cast()) })
+    }
+
+    /// The same if the strings of the groups are gone soon. Then the state says which ones have to be [copied](crate::text::GroupTexts::finish).
+    ///
+    /// # Safety
+    /// As for [`Self::run`].
+    pub unsafe fn run_copying(&self, groups: *const u8, count: usize, state: &mut GroupState) -> Result<()> {
+        let kernel = self.copying.get_or_init(|| compile(|| self.pipeline.generate_copying()));
         check(unsafe { kernel.function::<PipelineFn>()(groups, count, (&raw mut *state).cast()) })
     }
 }

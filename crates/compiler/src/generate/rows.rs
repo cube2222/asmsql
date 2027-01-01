@@ -205,6 +205,8 @@ struct Generator<'a> {
     new_texts: Option<NewTexts>,
     /// The end of the list with texts that groups copy to a room of their own.
     better_texts: Option<Var<P>>,
+    /// Whether these are from groups whose strings are gone soon.
+    copies: bool,
     output: Option<Var<P>>,
     /// Where the numbers of rows go, and how many there are so far.
     buffer: Option<(Var<P>, Var<X>)>,
@@ -236,7 +238,8 @@ struct Generator<'a> {
 
 const LOW_HALF: Mask = Mask(BitRange { start: 0, len: 32 });
 
-pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, parameters: Parameters, failures: Failures) {
+/// `copies` says whether strings of groups in the input are gone afterwards.
+pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, (nulls, copies): (bool, bool), parameters: Parameters, failures: Failures) {
     let Parameters { input, rows, state } = parameters;
     let steps = &body.steps;
     let uses = |wanted: fn(&Step) -> bool| steps.iter().any(wanted);
@@ -283,13 +286,13 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         .then(|| (number(f, offset_of!(GroupState, partition)), number(f, offset_of!(GroupState, partition_shift))));
     let output = uses(|s| matches!(s, Step::Output { .. } | Step::Concat { .. })).then(|| pointer(f, offset_of!(GroupState, output)));
     let is_batch = matches!(body.input, Input::Buffer { .. });
-    let adds_texts = is_batch && !pipeline.made().texts.is_empty() && uses(|s| matches!(s, Step::FindGroup { .. } | Step::Push { .. }));
+    let adds_texts = (is_batch || copies) && !pipeline.made().texts.is_empty() && uses(|s| matches!(s, Step::FindGroup { .. } | Step::Push { .. }));
     let new_texts = adds_texts.then(|| NewTexts {
         end: pointer(f, offset_of!(GroupState, new_texts)),
         rooms: pointer(f, offset_of!(GroupState, text_rooms)),
         shift: number(f, offset_of!(GroupState, text_shift)),
     });
-    let better_texts = (is_batch && uses(|s| matches!(s, Step::RaiseText { .. } | Step::SetText { .. }))).then(|| pointer(f, offset_of!(GroupState, better_texts)));
+    let better_texts = ((is_batch || copies) && uses(|s| matches!(s, Step::RaiseText { .. } | Step::SetText { .. }))).then(|| pointer(f, offset_of!(GroupState, better_texts)));
 
     let buffer = uses(|s| matches!(s, Step::Buffer { .. })).then(|| {
         let none = f.mov_x_imm(0);
@@ -416,7 +419,7 @@ pub fn generate(f: &mut Builder, pipeline: &Pipeline, body: &Loop, nulls: bool, 
         }
     }
     let mut g = Generator {
-        f, steps, bounds, layout, made, state, columns, input, position, numbered, table, search, partitions, partition, new_texts, better_texts, output, buffer, place, left: rows_left, pieces, strings, valid, bound, cells, values,
+        f, steps, bounds, layout, made, state, columns, input, position, numbered, table, search, partitions, partition, new_texts, better_texts, copies, output, buffer, place, left: rows_left, pieces, strings, valid, bound, cells, values,
         vectors: HashMap::new(), dates: HashMap::new(), next, after_if: None, failures,
     };
     let last_filter = steps.iter().rposition(|s| matches!(s, Step::Keep(_) | Step::KeepBest { .. } | Step::KeepFirst(_) | Step::KeepPartition { .. }));
@@ -1051,6 +1054,12 @@ impl Generator<'_> {
                 f.branch_zero(left, full);
                 for (value, field) in fields.iter().zip(&self.made.fields) {
                     store(f, end, *field, get(value).number);
+                }
+                // If it's a group, a string that a better one can replace may have room, but that belongs to the other group. 1 stands for none.
+                for &at in self.made.texts.iter().filter(|at| self.copies && self.made.fields[**at].merge.has_room()) {
+                    let (room, one) = (get(&fields[at + 2]).number, f.constant::<X>(1));
+                    let room = f.select_x(room, Cond::Above, one, one, room);
+                    store(f, end, self.made.fields[at + 2], room);
                 }
                 for (list, &at) in self.new_texts.iter().flat_map(|list| self.made.texts.iter().map(move |at| (*list, at))) {
                     let text = f.add_bytes(end, self.made.fields[at].offset);

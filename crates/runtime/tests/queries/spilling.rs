@@ -350,6 +350,26 @@ fn texts_of_joined_rows_that_do_not_fit() {
     fake.is_closed_soon(sql);
 }
 
+/// Groups of other groups only keep the texts that they need themselves. All of the others were on disk, and are too many for the memory. With everything there, they'd share them.
+#[test]
+fn texts_of_groups_in_groups() {
+    let table = table();
+    let all = ROWS as i64;
+    for (megabytes, sql, expected) in [
+        // The key of all of them, and one that gets better all the time.
+        (60, "SELECT count(*), sum(n), sum(length(t)) FROM (SELECT t, count(DISTINCT v) AS n FROM t GROUP BY t)", vec![KEYS as i64, all, (0..KEYS).map(|key| format!("the text of key number {key}").len() as i64).sum()]),
+        (60, "SELECT count(*), max(length(s)), sum(n) FROM (SELECT k % 1000 AS k, max(t) AS s, count(*) AS n FROM (SELECT k, v, max(t) AS t FROM t GROUP BY k, v) GROUP BY 1)", vec![1000, 28, all]),
+        (60, "SELECT (max(t) = 'the text of key number 99999')::INTEGER, (min(t) = 'the text of key number 0')::INTEGER, count(*) FROM (SELECT k, v, max(t) AS t FROM t GROUP BY k, v)", vec![1, 1, all]),
+        (130, "SELECT max(length(s)), (max(s) > 'the text of key number 99999')::INTEGER, count(*) FROM (SELECT k, string_agg(t, ',') AS s FROM t GROUP BY k)", vec![89, 1, KEYS as i64]),
+    ] {
+        let fake = Arc::new(Fake::default());
+        let result = query_in_time(&engine_with(megabytes, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(numbers(&result), expected, "{sql}");
+        assert!(result.record.iter().any(|note| note.text.contains("partitions went to disk")), "{sql}: {}", note_of(&result));
+        fake.is_closed_soon(sql);
+    }
+}
+
 /// Window functions calculate one part of the rows after the other, and what they return can go to disk as well.
 #[test]
 fn windows_that_do_not_fit() {

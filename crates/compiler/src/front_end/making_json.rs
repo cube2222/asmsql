@@ -32,7 +32,7 @@ pub fn to_json(value: Expr) -> Result<Expr> {
             lists::joined(values, joined).as_text(Type::Json)
         }
         Type::Struct(_) => structs::to_json(value)?,
-        Type::Small(_) => to_json(value.without_small())?,
+        Type::Small(_) | Type::Array(_) => to_json(value.without_small())?,
         Type::Map(_) => maps::to_json(value)?,
         Type::Boolean | Type::Int32 | Type::Int64 | Type::UInt64 | Type::Decimal { .. } | Type::LargeDecimal { .. } => types::cast(value, Type::Text)?.as_text(Type::Json),
     })

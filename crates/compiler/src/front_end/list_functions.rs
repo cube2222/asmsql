@@ -2,6 +2,7 @@
 //! What looks into a list, or makes one, is in [`lists`].
 
 use super::{
+    arrays,
     expression::{Scope, constant_text, exact, is_null, whole_number},
     intervals, json,
     lists::{self, values_of},
@@ -19,9 +20,12 @@ use sqlparser::ast;
 pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Option<Result<Expr>> {
     let short = match name {
         "flatten" => name,
-        "cosine_distance" | "inner_product" => name,
+        "cosine_distance" | "inner_product" | "l1_distance" | "l2_distance" => name,
         _ => name.strip_prefix("list_").or_else(|| name.strip_prefix("array_"))?,
     };
+    if let [left, right] = arguments && let Some(function) = of_vectors(short) {
+        return Some(how_far(expr, [left, right], function, scope));
+    }
     let mut list = |number: usize| list(expr, &arguments[number], scope);
     // These return some of the values, or a list of them.
     let has_values = ["reverse", "distinct", "sort", "reverse_sort", "flatten", "slice", "extract", "element", "pop_back", "pop_front", "min", "max", "first", "last", "any_value", "mode"];
@@ -58,7 +62,6 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             let name = name.to_lowercase();
             of_one(&name, list(0), &|list| aggregate(expr, &name, list, &arguments[2..])?.map_or_else(|| unsupported(expr), Ok))
         }
-        (_, 2) if let Some((function, is_rest)) = of_vectors(short) => list(0).and_then(|first| vectors(expr, arguments, function, is_rest, [first, list(1)?].map(Expr::without_small))),
         (_, 1..) => {
             let mut is_known = true;
             let result = list(0).and_then(|list| {
@@ -75,9 +78,13 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
     })
 }
 
-/// An argument that has to be a list. A null that has no type is one as well.
+/// An argument that has to be a list. A null that has no type is one as well. Of an array, it's only the list, because others can have any length.
 pub fn list(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let value = exact(value, scope)?;
+    as_list(expr, exact(value, scope)?)
+}
+
+fn as_list(expr: &ast::Expr, value: Expr) -> Result<Expr> {
+    let value = arrays::as_list(value);
     match values_of(value.ty) {
         Some(_) => Ok(value),
         None if types::is_null(&value) => Ok(Expr::null(Type::list(Type::Int32))),
@@ -213,7 +220,7 @@ pub fn flat(expr: &ast::Expr, list: Expr) -> Result<Expr> {
 
 /// `a && b`: whether two lists have a value in common.
 pub fn overlap(expr: &ast::Expr, left: &ast::Expr, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let [left, right] = [exact(left, scope)?, exact(right, scope)?];
+    let [left, right] = [exact(left, scope)?, exact(right, scope)?].map(arrays::as_list);
     if let Some(other) = [&left, &right].into_iter().find(|side| !types::is_null(side) && values_of(side.ty).is_none()) {
         return unsupported(format!("`{expr}`, because it's about {} and not a list", other.ty));
     }
@@ -222,7 +229,7 @@ pub fn overlap(expr: &ast::Expr, left: &ast::Expr, right: &ast::Expr, scope: &mu
 
 /// `a @> b`: whether a list has all values of another one. As in PostgreSQL and DataFusion, it never has a null. For anything else, it's about JSON.
 pub fn contains(expr: &ast::Expr, list: &ast::Expr, wanted: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let [first, second] = [exact(list, scope), exact(wanted, scope)];
+    let [first, second] = [exact(list, scope), exact(wanted, scope)].map(|side| side.map(arrays::as_list));
     let (Ok(first), Ok(second)) = (first, second) else { return json::contains_at_top(expr, list, wanted, scope) };
     let is_list = |side: &Expr| values_of(side.ty).is_some();
     if !(is_list(&first) && (is_list(&second) || types::is_null(&second)) || is_list(&second) && types::is_null(&first)) {
@@ -409,15 +416,19 @@ fn of_vectors(name: &str) -> Option<(OfVectors, bool)> {
     Some(match name {
         "dot_product" | "inner_product" => (OfVectors::Dot, false),
         "negative_dot_product" | "negative_inner_product" => (OfVectors::Dot, true),
-        "distance" => (OfVectors::SquaredDistance, false),
+        "distance" | "l2_distance" => (OfVectors::SquaredDistance, false),
+        "l1_distance" => (OfVectors::Differences, false),
         "cosine_similarity" => (OfVectors::Cosine, false),
         "cosine_distance" => (OfVectors::Cosine, true),
         _ => return None,
     })
 }
 
-/// Whether it's a list of numbers that are written in the query, such as `[0.5, -1.2e-05]`, and each of them fits into a `REAL`.
+/// Whether it's a list of numbers that are written in the query, such as `[0.5, -1.2e-05]` or `'[0.5, -1.2e-05]'`, and each of them fits into a `REAL`.
 fn are_small_floats(expr: &ast::Expr) -> bool {
+    if let Some(text) = constant_text(expr) {
+        return text.trim_matches([' ', '[', ']']).split(',').all(|number| number.trim().parse().is_ok_and(f32::is_finite));
+    }
     fn is_small(expr: &ast::Expr) -> bool {
         match expr {
             ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => is_small(expr),
@@ -432,13 +443,35 @@ fn are_small_floats(expr: &ast::Expr) -> bool {
     }
 }
 
-fn vectors(expr: &ast::Expr, arguments: &[ast::Expr], function: OfVectors, is_opposite: bool, lists: [Expr; 2]) -> Result<Expr> {
+/// How many bytes the [numbers](ListKind::Numbers) of a list have.
+pub fn bytes_of_numbers(list: Expr) -> Expr {
+    Expr::of_text(TextFunction::Length, of_list(ListKind::Numbers, list))
+}
+
+/// How far two vectors are from each other, or something like that. Next to one, a text that's written in the query is a vector as well, such as `'[1, 2.5]'`.
+pub fn how_far(expr: &ast::Expr, sides: [&ast::Expr; 2], (function, is_opposite): (OfVectors, bool), scope: &mut dyn Scope) -> Result<Expr> {
+    let texts = sides.map(constant_text);
+    let is_next_to_text = texts.iter().flatten().count() == 1;
+    let mut vector = |side: usize| match &texts[side] {
+        Some(text) if is_next_to_text => types::cast(Expr::text(text.as_bytes()), Type::list(Type::Float64)),
+        _ => exact(sides[side], scope),
+    };
+    let [first, second] = [vector(0)?, vector(1)?];
+    if let (Type::Array((_, length)), Type::Array((_, other))) = (first.ty, second.ty)
+        && length != other
+    {
+        return unsupported(format!("`{expr}` of {} and {}, because both vectors need the same length", first.ty, second.ty));
+    }
+    vectors(expr, sides, function, is_opposite, [as_list(expr, first)?.without_small(), as_list(expr, second)?.without_small()])
+}
+
+fn vectors(expr: &ast::Expr, sides: [&ast::Expr; 2], function: OfVectors, is_opposite: bool, lists: [Expr; 2]) -> Result<Expr> {
     let types = [&lists[0], &lists[1]].map(|list| values_of(list.ty).expect("it's a list"));
     if types.iter().any(|of| !types::is_number(*of) && !of.is_float()) {
         return unsupported(format!("`{expr}` of {} and {}", lists[0].ty, lists[1].ty));
     }
     // Next to a `REAL`, constants don't need more digits either. That also goes for `1.2e-05`, which is a `DOUBLE` elsewhere.
-    let needs_more = types.iter().zip(arguments).any(|(of, argument)| *of == Type::Float64 && !are_small_floats(argument));
+    let needs_more = types.iter().zip(sides).any(|(of, side)| *of == Type::Float64 && !are_small_floats(side));
     let to = if types.contains(&Type::Float32) && !needs_more { Type::Float32 } else { Type::Float64 };
     let [first, second] = lists.map(|list| if values_of(list.ty) == Some(to) { Ok(list) } else { lists::cast(list, to, false) });
     let (first, second) = (first?, second?);
@@ -459,9 +492,9 @@ fn vectors(expr: &ast::Expr, arguments: &[ast::Expr], function: OfVectors, is_op
     let [first_nulls, second_nulls] = has_nulls;
     let nulls = first_nulls.or(second_nulls);
     let without_nulls = |result: Expr| unless(nulls.clone(), "a vector can't have nulls in it", result);
-    // With a null, there's a byte more, which would look like another length. So nulls count first, as in DuckDB. For rows, that's the check around the other one. But what's wrong with constants is
-    // an error as soon as somebody checks it.
+    // With a null, there's a byte more, which looks like another length. So for constants, nulls are checked first, as in DuckDB. For rows, either of the two checks can be the first one, and that's why
+    // the other one is about nulls as well.
     without_nulls(result.clone())?;
-    let result = unless(Expr::compare(Comparison::Ne, first_length, second_length), "both vectors need the same length", result)?;
+    let result = unless(Expr::compare(Comparison::Ne, first_length, second_length), "both vectors need the same length, and no nulls", result)?;
     without_nulls(result)
 }

@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, attached, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, Names, ScriptOptions, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, arrays, as_of, attached, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, Names, ScriptOptions, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -201,6 +201,10 @@ impl Dialect for QueryDialect {
         if patterns::is_glob_next(parser) {
             return Some(Ok(self.prec_value(Precedence::Like)));
         }
+        // As in PostgreSQL, where all operators of extensions are like `||`.
+        if arrays::next_operator(parser).is_some() {
+            return Some(Ok(self.of_bits() - 1));
+        }
         match parser.peek_token_ref().token {
             Token::Arrow | Token::LongArrow | Token::HashArrow | Token::HashLongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon) + 1)),
             Token::Caret => Some(Ok(of_sign)),
@@ -229,6 +233,10 @@ impl Dialect for QueryDialect {
     fn parse_infix(&self, parser: &mut Parser, left: &ast::Expr, precedence: u8) -> Option<std::result::Result<ast::Expr, ParserError>> {
         if let Some(glob) = patterns::parse_glob(parser, left, precedence) {
             return Some(glob);
+        }
+        if let Some((op, tokens)) = arrays::next_operator(parser) {
+            (0..tokens).for_each(|_| parser.advance_token());
+            return Some(parser.parse_subexpr(precedence).map(|right| ast::Expr::BinaryOp { left: Box::new(left.clone()), op, right: Box::new(right) }));
         }
         let operators = [(Token::Sharp, ast::BinaryOperator::PGBitwiseXor), (Token::CaretAt, ast::BinaryOperator::PGStartsWith), (Token::Overlap, ast::BinaryOperator::PGOverlap)];
         let (_, op) = operators.into_iter().find(|(token, _)| parser.consume_token(token))?;

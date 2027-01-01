@@ -187,6 +187,7 @@ All of these are for our notes about [vectors](research/20270101-vectors.md). Mo
 - DuckDB's [array functions](https://duckdb.org/docs/2.0/sql/functions/array.html), [arrays](https://duckdb.org/docs/2.0/sql/data_types/array.html), its [index for vectors](https://duckdb.org/docs/2.0/core_extensions/vss.html) and [what's new in it](https://duckdb.org/2024/10/23/whats-new-in-the-vss-extension.html). We take its names for functions and types.
 - [A fast path for fixed-length lists in Parquet](https://www.morling.dev/blog/fast-path-for-fixed-length-lists-in-parquet/) (Morling, 2026). The reader Hardwood looks at the runs of levels, and not at each level. We want to do the same.
 - [A type for lists with a fixed length in Parquet](https://mail-archive.com/dev@parquet.apache.org/msg27118.html) (Parquet's mailing list, March 2026, one message of a longer discussion). Nothing is decided yet.
+- [Arrow's schema](https://github.com/apache/arrow/blob/main/format/Schema.fbs) (types and fields). How Parquet files from PyArrow and Polars say that all lists of a column [have the same length](research/20270101-vectors.md#in-the-schema-of-arrow). We read and write the same.
 - [Vector search with `QBit`](https://clickhouse.com/blog/qbit-vector-search) (ClickHouse). Reading only the first bits of each number.
 - LanceDB on [vector search](https://docs.lancedb.com/search/vector-search). Without an index, it also looks at all rows, and filters first.
 

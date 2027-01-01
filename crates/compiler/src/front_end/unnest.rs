@@ -7,6 +7,7 @@
 //! ```
 
 use super::{
+    arrays,
     Clauses, Columns,
     expression::{Scope, exact, expression, unnamed_arguments},
     json,
@@ -302,13 +303,16 @@ impl Clauses<'_> {
             },
             _ => {
                 let (value, levels) = levels_of(call)?;
-                let list = exact(value, scope)?;
+                let list = arrays::as_list(exact(value, scope)?);
                 if structs::fields_of(list.ty).is_some() {
                     return Ok(list);
                 }
                 let mut list = checked(value, list)?;
                 // Lists in lists become a single one first.
                 for _ in 1..levels {
+                    if let Some(Type::Array(_)) = lists::values_of(list.ty) {
+                        list = list.without_small();
+                    }
                     if lists::values_of(list.ty).and_then(lists::values_of).is_none() {
                         break;
                     }

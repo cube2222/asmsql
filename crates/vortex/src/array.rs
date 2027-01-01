@@ -10,14 +10,13 @@
 //! This is the simple way to read them, one value at a time. It's what generated code is compared with, and what reads everything that has none.
 
 use crate::{
-    flat::{Table, Vector, array, u32_at},
     packed::{Packed, Patches},
     proto::{Message, Scalar, decimal},
     texts::{Codes, Pairs, Plain, Views},
     types::{DType, Kind, Meaning, Number, Shape, Step},
     values::{Content, ELEMENT, Elements, Room, Values},
 };
-use extension::{Error, broken, fail, require};
+use extension::{Error, broken, fail, flat::{Table, Vector, array, u32_at}, require};
 use std::{cell::OnceCell, collections::BTreeSet, sync::Arc};
 
 /// How a segment describes an array.

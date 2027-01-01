@@ -106,12 +106,18 @@ fn vectors() {
                 format!("SELECT count(*) FROM t WHERE list_dot_product({v}, {v}) IS NULL"),
                 // Not all of them have the same length.
                 format!("SELECT list_distance({v}, [1, 2.5, 3]) FROM t"),
+                format!("SELECT {v}::FLOAT[3] <-> [1, 2.5, 3], {v} <#> '[1, 2, 3]', TRY_CAST({v} AS DOUBLE[2]) FROM t WHERE len({v}) = 3"),
                 format!("SELECT max(list_distance({v}, (SELECT {v} FROM t WHERE len({v}) = 3 LIMIT 1))) FROM t WHERE len({v}) = 3"),
             ];
             worked += queries.iter().filter(|sql| compare(&engine, sql, &vortex, &parquet)).count();
         }
     }
-    assert!(worked > 45, "only {worked} queries have no error");
+    assert!(worked > 50, "only {worked} queries have no error");
+    // The file says that one of them has a fixed length.
+    for name in ["nested.vortex", "nested.parquet"] {
+        let types = result_of(&engine, &format!("SELECT typeof(three), typeof(floats), typeof({{'v': three}}) FROM {} LIMIT 1", path(name))).unwrap();
+        assert_eq!(types[0].iter().flatten().collect::<Vec<_>>(), ["FLOAT[3]", "DOUBLE[]", "STRUCT(v FLOAT[3])"], "{name}");
+    }
 }
 
 /// Texts come as codes, and each piece of a column can have another dictionary. Groups need their entries until the end of a part, also if the next piece is open already.

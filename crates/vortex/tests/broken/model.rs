@@ -1,8 +1,8 @@
 //! A file as a tree of everything that it says about itself, which can be changed and written again.
 
-use crate::flat::{Table, Vector, u32_at};
+use extension::flat::{Table, Vector, u32_at};
 
-/// A value in a [FlatBuffer](crate::flat).
+/// A value in a [FlatBuffer](extension::flat).
 #[derive(Clone, Debug)]
 pub enum Flat {
     /// With its size in bytes.

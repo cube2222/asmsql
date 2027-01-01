@@ -1,6 +1,6 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, constant_text, exact, expression, integer, one_of_constants, string}, lists, making_json, maps, structs, types, unsupported, walk::walk};
+use super::{arrays, expression::{Scope, constant_text, exact, expression, integer, one_of_constants, string}, lists, making_json, maps, structs, types, unsupported, walk::walk};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, TextFunction, Type,
     json_values::{self, Contains, Filter, Form, Step, path, position, string::simple},
@@ -56,7 +56,7 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
     let (mut value, mut chain) = (exact(&root, scope)?, chain);
     while let Some((part, rest)) = chain.split_first() {
         value = match (value.ty, part) {
-            (Type::List(_), AccessExpr::Subscript(part)) => lists::part(expr, value, part, scope)?,
+            (Type::List(_) | Type::Array(_), AccessExpr::Subscript(part)) => lists::part(expr, arrays::as_list(value), part, scope)?,
             (Type::Struct(_), AccessExpr::Subscript(Subscript::Index { index })) => structs::at(expr, value, index)?,
             (Type::Map(_), AccessExpr::Subscript(Subscript::Index { index })) => maps::at(value, index, scope)?,
             (Type::Map(_), AccessExpr::Dot(ast::Expr::Identifier(name))) if let Some(value) = structs::field(&value, &name.value) => value?,

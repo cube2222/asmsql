@@ -2,13 +2,12 @@
 
 use crate::{
     batch::number,
-    flat::Table,
     layout::ZoneColumn,
     proto::{Message, Scalar, split, varint},
     types::{DType, Kind, Path, Step},
     values::{Content, Values},
 };
-use extension::{Type, float_order};
+use extension::{Type, flat::Table, float_order};
 
 /// About some rows of a column.
 #[derive(Clone, Debug, Default, PartialEq)]

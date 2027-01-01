@@ -1,7 +1,6 @@
 //! What types Vortex has, and which of ours these are.
 
-use crate::flat::Table;
-use extension::{SmallInt, StructFields, Type, Zone, broken, require};
+use extension::{SmallInt, StructFields, Type, Zone, broken, flat::Table, require};
 use std::sync::Arc;
 
 /// The type of a column, or of an array within a segment.
@@ -245,7 +244,11 @@ impl DType {
             Kind::Decimal { digits, scale } => return unknown(&format!("DECIMAL({digits}, {scale})")),
             Kind::Text => Type::Text,
             Kind::Binary => Type::Blob,
-            Kind::List(of) | Kind::FixedList(of, _) => list(of)?,
+            Kind::List(of) => list(of)?,
+            Kind::FixedList(of, len) => match list(of)? {
+                Type::List(of) => Type::list_of_length(*of, *len),
+                other => other,
+            },
             Kind::Map(entry) => {
                 let Kind::Struct(fields) = &entry.kind else { unreachable!("an entry has two fields") };
                 let [key, value] = [0, 1].map(|field| list(&fields[field].1));

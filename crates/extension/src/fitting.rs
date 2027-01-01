@@ -34,6 +34,9 @@ pub fn common_type(left: Type, right: Type) -> Option<Type> {
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Type::Text,
         (Type::Text, Type::Blob) | (Type::Blob, Type::Text) => Type::Blob,
         (Type::List(left), Type::List(right)) => return common_type(*left, *right).map(Type::list),
+        (Type::Array((left, len)), Type::Array((right, other))) if len == other => return common_type(*left, *right).map(|of| Type::array(of, *len)),
+        // With different lengths, or next to a list, it can have any. That's as with `vector(768)` in PostgreSQL.
+        (Type::Array(_), Type::Array(_) | Type::List(_)) | (Type::List(_), Type::Array(_)) => return common_type(left.without_small(), right.without_small()),
         (Type::Interval(left), Type::Interval(right)) => Type::Interval(if [left, right].contains(&IntervalKind::Large) { IntervalKind::Large } else { IntervalKind::Parts }),
         _ => {
             let (left, right) = (digits(left)?, digits(right)?);
@@ -89,10 +92,16 @@ pub fn common_in_files(left: Type, right: Type) -> Option<Type> {
 
 /// Whether the values of a column in a file can become those of another type, if they fit. The compiler has a cast for each of these, and a test that there's none for the others.
 pub fn can_convert(from: Type, to: Type) -> bool {
-    let within = |ty: Type| successors(Some(ty), |ty| if let Type::List(of) = ty { Some(**of) } else { None });
+    let within = |ty: Type| successors(Some(ty), |ty| match ty {
+        Type::List(of) => Some(**of),
+        Type::Array((of, _)) => Some(*of),
+        _ => None,
+    });
     let is_simple = |ty: &Type| !matches!(ty, Type::Struct(_) | Type::Map(_) | Type::Interval(_)) && !ty.can_be_large();
     let last = |ty: Type| within(ty).last().filter(is_simple).map(Type::without_small);
-    within(from).count() == within(to).count() && last(from).zip(last(to)).is_some_and(|(from, to)| can_cast(from, to))
+    // No list with one length can have another one.
+    let fits = |(from, to): (Type, Type)| !matches!((from, to), (Type::Array((_, from)), Type::Array((_, to))) if from != to);
+    within(from).count() == within(to).count() && within(from).zip(within(to)).all(fits) && last(from).zip(last(to)).is_some_and(|(from, to)| can_cast(from, to))
 }
 
 /// The same for single values. Small numbers are larger ones here.

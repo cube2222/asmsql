@@ -755,7 +755,7 @@ fn values_of_two_lists() {
                 let numbers = (0..len).map(|_| random.below(1000) as f64 / 500.0 - 1.0).map(|float| if of == Type::Float32 { (float as f32).to_bits() as i32 as i64 } else { float.to_bits() as i64 });
                 list_of(of, &numbers.map(|number| Some(Item::Number(number))).collect::<Vec<_>>())
             };
-            for function in [OfVectors::Dot, OfVectors::SquaredDistance, OfVectors::Cosine] {
+            for function in [OfVectors::Dot, OfVectors::SquaredDistance, OfVectors::Differences, OfVectors::Cosine] {
                 // Only the numbers, without what comes before them in a list.
                 let vectors = [vector(&mut random), vector(&mut random)].map(|list| ListFunction { of, kind: ListKind::Numbers }.apply_text(&list));
                 let views = Views::new(&vectors, &mut random);

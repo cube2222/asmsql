@@ -876,6 +876,10 @@ instructions! { cpu;
         "fsub v{d}.4s, v{n}.4s, v{m}.4s" [0x4ea0d400 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n - m) }
     fsub_2d(n: D2, m: D2) -> (d: D2)
         "fsub v{d}.2d, v{n}.2d, v{m}.2d" [0x4ee0d400 | m << 16 | n << 5 | d] { floats64(n, m, |n, m| n - m) }
+    fabd_4s(n: S4, m: S4) -> (d: S4)
+        "fabd v{d}.4s, v{n}.4s, v{m}.4s" [0x6ea0d400 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n - m).map(|d| d & !(1 << 31)) }
+    fabd_2d(n: D2, m: D2) -> (d: D2)
+        "fabd v{d}.2d, v{n}.2d, v{m}.2d" [0x6ee0d400 | m << 16 | n << 5 | d] { floats64(n, m, |n, m| n - m).map(|d| d & !(1 << 63)) }
     fmul_4s(n: S4, m: S4) -> (d: S4)
         "fmul v{d}.4s, v{n}.4s, v{m}.4s" [0x6e20dc00 | m << 16 | n << 5 | d] { floats32(n, m, |n, m| n * m) }
     fmul_2d(n: D2, m: D2) -> (d: D2)

@@ -15,9 +15,6 @@
 #[path = "../common/mod.rs"]
 #[allow(dead_code)]
 mod common;
-#[path = "../../src/flat.rs"]
-#[allow(dead_code)]
-mod flat;
 mod handmade;
 mod model;
 

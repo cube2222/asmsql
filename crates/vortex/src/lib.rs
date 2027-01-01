@@ -19,7 +19,6 @@ mod batch;
 mod bits;
 mod conditions;
 mod file;
-mod flat;
 mod format;
 mod kernels;
 mod layout;

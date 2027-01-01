@@ -1,6 +1,7 @@
 //! Tables in Parquet files.
 
 mod answers;
+mod arrow;
 mod column;
 mod content;
 mod index;

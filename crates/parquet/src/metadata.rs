@@ -1,6 +1,6 @@
 //! Footers and page headers.
 
-use super::thrift::{Field, Reader};
+use super::{arrow, thrift::{Field, Reader}};
 use kernels::{generate::{decode::{Conversion, TimeUnit}, intervals::IN_FILE, large::to_bytes, uuid}, zstd::Around};
 use extension::{ColumnType, Content, Counted, Error, IntervalKind, LARGEST, ReadMemory, Result, SmallInt, Statistics, Type, Zone, broken, float_order, require};
 use std::{
@@ -31,6 +31,8 @@ pub struct FileSchema {
     leaves: usize,
     /// As it's written.
     bytes: Vec<u8>,
+    /// Which columns with values are arrays, or have some in them, and how. That isn't in there, see [`arrow`].
+    arrays: Vec<(usize, Type)>,
 }
 
 /// All schemas of the files of a table.
@@ -38,13 +40,20 @@ pub struct FileSchema {
 pub struct Schemas(Mutex<Vec<Arc<FileSchema>>>);
 
 impl Schemas {
+    /// `of_arrow` is the schema that the columns had in Arrow, if the file has that as well.
+    fn of(&self, bytes: &[u8], of_arrow: Option<&[u8]>) -> Arc<FileSchema> {
+        let schema = self.with_arrays(bytes, vec![]);
+        let arrays = of_arrow.map_or(vec![], |of_arrow| arrow::arrays(&schema.columns, of_arrow));
+        if arrays.is_empty() { schema } else { self.with_arrays(bytes, arrays) }
+    }
+
     /// Usually, there's only one.
-    fn of(&self, bytes: &[u8]) -> Arc<FileSchema> {
-        let find = |all: &[Arc<FileSchema>]| all.iter().find(|schema| schema.bytes == bytes).cloned();
+    fn with_arrays(&self, bytes: &[u8], arrays: Vec<(usize, Type)>) -> Arc<FileSchema> {
+        let find = |all: &[Arc<FileSchema>]| all.iter().find(|schema| schema.bytes == bytes && schema.arrays == arrays).cloned();
         if let Some(schema) = find(&self.0.lock().unwrap()) {
             return schema;
         }
-        let schema = Arc::new(FileSchema::parse(bytes));
+        let schema = Arc::new(FileSchema::parse(bytes, arrays.clone()));
         let mut all = self.0.lock().unwrap();
         find(&all).unwrap_or_else(|| {
             all.push(schema.clone());
@@ -54,16 +63,17 @@ impl Schemas {
 }
 
 impl FileSchema {
-    fn parse(bytes: &[u8]) -> Self {
+    fn parse(bytes: &[u8], arrays: Vec<(usize, Type)>) -> Self {
         let elements = Reader::new(bytes).list(SchemaElement::parse);
         require(elements.iter().all(|element| element.children < elements.len()), "the schema has fewer columns than it says");
         let (mut at, mut leaves) = (1, 0);
-        let columns = (0..elements.first().map_or(0, |root| root.children)).map(|_| FileColumn::next(&elements, &mut at, &mut leaves, &Nesting::default(), 0)).collect();
-        FileSchema { columns, leaves, bytes: bytes.into() }
+        let mut columns: Vec<FileColumn> = (0..elements.first().map_or(0, |root| root.children)).map(|_| FileColumn::next(&elements, &mut at, &mut leaves, &Nesting::default(), 0)).collect();
+        columns.iter_mut().for_each(|column| column.declare(&arrays));
+        FileSchema { columns, leaves, bytes: bytes.into(), arrays }
     }
 
     pub fn is_same(&self, other: &FileSchema) -> bool {
-        std::ptr::eq(self, other) || self.bytes == other.bytes
+        std::ptr::eq(self, other) || self.bytes == other.bytes && self.arrays == other.arrays
     }
 }
 
@@ -378,7 +388,7 @@ impl Metadata {
     pub fn parse(footer: &[u8], size: u64, schemas: &Schemas) -> Self {
         let mut r = Reader::new(footer);
         // The number of items in an empty list.
-        let (mut schema, mut row_groups) = (&[0][..], vec![]);
+        let (mut schema, mut of_arrow, mut row_groups) = (&[0][..], None, vec![]);
         let mut field = Field::default();
         while r.next(&mut field) {
             match field.id {
@@ -388,6 +398,7 @@ impl Metadata {
                     schema = &footer[start..r.pos];
                 }
                 4 => row_groups = r.list(RowGroup::parse),
+                5 => of_arrow = r.list(name_and_value).into_iter().find(|[name, _]| *name == arrow::NAME).map(|[_, value]| value),
                 _ => r.skip(field.kind),
             }
         }
@@ -403,7 +414,7 @@ impl Metadata {
             chunk.index = chunk.index.take().filter(|index| is_inside(&index.places) && index.bounds.as_ref().is_none_or(is_inside));
         }
 
-        let (schema, mut footer) = (schemas.of(schema), footer.to_vec());
+        let (schema, mut footer) = (schemas.of(schema, of_arrow), footer.to_vec());
         for leaf in schema.columns.iter().flat_map(FileColumn::leaves) {
             if leaf.nesting.is_some() {
                 // They are about the values, and not about the lists.
@@ -726,6 +737,21 @@ const FIXED_LEN_BYTE_ARRAY: i64 = 7;
 
 const NESTED: &str = "which is nested";
 
+/// Something that a program has stored about the file.
+fn name_and_value<'a>(r: &mut Reader<'a>) -> [&'a [u8]; 2] {
+    let (mut parts, mut field) = ([&[][..]; 2], Field::default());
+    while r.next(&mut field) {
+        match field.id {
+            1 | 2 => {
+                let len = r.varint() as usize;
+                parts[field.id as usize - 1] = r.bytes(len);
+            }
+            _ => r.skip(field.kind),
+        }
+    }
+    parts
+}
+
 /// How deep structs can be within each other. Each of them can add a level, as for [lists](MOST_NESTED).
 const DEEPEST_STRUCT: usize = 60;
 
@@ -738,8 +764,17 @@ impl FileColumn {
         FileColumn { name: element.name.clone(), content }
     }
 
+    /// Sets the types of these columns with values.
+    fn declare(&mut self, types: &[(usize, Type)]) {
+        match &mut self.content {
+            Ok(ColumnContent::Values(leaf)) => leaf.declared = types.iter().find(|(number, _)| *number == leaf.number).map_or(leaf.declared, |(_, ty)| *ty),
+            Ok(ColumnContent::Struct { fields, .. } | ColumnContent::Map { entries: fields, .. }) => fields.iter_mut().for_each(|field| field.declare(types)),
+            Err(_) => {}
+        }
+    }
+
     /// All columns with values that can be read.
-    fn leaves(&self) -> Vec<&Leaf> {
+    pub fn leaves(&self) -> Vec<&Leaf> {
         match &self.content {
             Ok(ColumnContent::Values(leaf)) => vec![leaf],
             Ok(ColumnContent::Struct { fields, .. } | ColumnContent::Map { entries: fields, .. }) => fields.iter().flat_map(FileColumn::leaves).collect(),

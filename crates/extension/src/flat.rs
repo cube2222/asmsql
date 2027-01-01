@@ -1,4 +1,4 @@
-//! Reads [FlatBuffers](https://flatbuffers.dev/internals/), which is how a file describes itself.
+//! Reads [FlatBuffers](https://flatbuffers.dev/internals/), which is how Vortex files describe themselves, and the schema that Arrow adds to Parquet files.
 //!
 //! ```text
 //! table    where its description starts (i32, backwards) │ fields, in any order
@@ -9,7 +9,7 @@
 //! Nothing about them can be trusted, but every access is checked, so the worst that can happen is an error. References only go forwards, so there are no circles. But many of them can lead to the
 //! same place, so whoever follows them has to count how many that are.
 
-use extension::{broken, require};
+use crate::{broken, require};
 
 #[derive(Clone, Copy)]
 pub struct Table<'a> {
@@ -122,7 +122,7 @@ impl<'a> Vector<'a> {
     }
 
     fn as_bytes(self) -> &'a [u8] {
-        &self.bytes[self.at..self.at + self.len]
+        self.bytes.get(self.at..self.at + self.len).unwrap_or_else(|| broken("something in it is shorter than the file says"))
     }
 
     /// Where a value of so many bytes is.

@@ -47,6 +47,9 @@ impl ColumnType {
     }
 }
 
+/// How many numbers an array can have, as in DuckDB.
+pub const LONGEST_ARRAY: usize = 100_000;
+
 /// The largest number that a decimal can have, whatever its scale: 38 digits.
 pub const LARGEST: i128 = 10i128.pow(38) - 1;
 
@@ -106,6 +109,8 @@ pub enum Type {
     List(&'static Type),
     /// A smaller whole number. Only the front end and results know about these. Everything else has a larger type in its place, as for a struct with a single field.
     Small(SmallInt),
+    /// So many floats, without nulls, such as `FLOAT[768]`. Also only for the front end and results: everything else has a list in its place, and its length was checked when it was made.
+    Array(&'static (Type, u32)),
     /// Several values with names. Nothing is stored like this: queries have a column for each part, see [`Type::stored_types`].
     Struct(&'static StructFields),
     /// Different keys with a value for each, given both types. These are also several columns: two lists with the same length.
@@ -217,7 +222,7 @@ impl Type {
             Type::Int64 | Type::UInt64 | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Time | Type::TimeNs | Type::Decimal { .. } | Type::Float64 => ColumnType::Int64,
             Type::Interval(kind) if !kind.has_parts() => ColumnType::Int64,
             Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::Interval(_) | Type::LargeDecimal { .. } => ColumnType::Text,
-            Type::Small(_) => unreachable!("another type stands for it"),
+            Type::Small(_) | Type::Array(_) => unreachable!("another type stands for it"),
             Type::Struct(_) | Type::Map(_) => unreachable!("a struct is several values, and so is a map"),
         }
     }
@@ -226,6 +231,18 @@ impl Type {
     pub fn list(of: Type) -> Type {
         static KNOWN: Known<Type> = Mutex::new(vec![]);
         Type::List(shared(&KNOWN, of))
+    }
+
+    /// With this many numbers.
+    pub fn array(of: Type, len: u32) -> Type {
+        static KNOWN: Known<(Type, u32)> = Mutex::new(vec![]);
+        Type::Array(shared(&KNOWN, (of, len)))
+    }
+
+    /// A column of a file that says that all lists have the same length. If there's no array like that, it's a normal list. Nobody checks whether that's right, or whether there are nulls in them,
+    /// because a distance does that anyway, and all others work with any list.
+    pub fn list_of_length(of: Type, len: usize) -> Type {
+        if of.is_float() && (1..=LONGEST_ARRAY).contains(&len) { Type::array(of, len as u32) } else { Type::list(of) }
     }
 
     /// With keys and values of these types.
@@ -250,7 +267,7 @@ impl Type {
         match self {
             Type::Struct(fields) => [Type::Boolean].into_iter().chain(fields.fields.iter().flat_map(|(_, ty)| ty.stored_types())).collect(),
             Type::List(of) if of.is_composite() => of.stored_types().into_iter().map(Type::list).collect(),
-            Type::Small(small) => vec![small.stored()],
+            Type::Small(_) | Type::Array(_) => vec![self.without_small()],
             Type::Map((key, value)) => [Type::list(*key).stored_types(), Type::list(*value).stored_types()].concat(),
             _ => vec![self],
         }
@@ -272,20 +289,21 @@ impl Type {
         }
     }
 
-    /// Whether that's something else than the type itself, because it has a struct, a map or a small number in it.
+    /// Whether that's something else than the type itself, because it has a struct, a map, an array or a small number in it.
     #[inline]
     pub fn is_composite(self) -> bool {
         match self {
-            Type::Struct(_) | Type::Map(_) | Type::Small(_) => true,
+            Type::Struct(_) | Type::Map(_) | Type::Small(_) | Type::Array(_) => true,
             Type::List(of) => of.is_composite(),
             _ => false,
         }
     }
 
-    /// The same with larger types for small numbers, also in lists, structs and maps.
+    /// The same with larger types for small numbers, and lists for arrays, also within others.
     pub fn without_small(self) -> Type {
         match self {
             Type::Small(small) => small.stored(),
+            Type::Array((of, _)) => Type::list(*of),
             Type::List(of) => Type::list(of.without_small()),
             Type::Map((key, value)) => Type::map(key.without_small(), value.without_small()),
             Type::Struct(of) => Type::of_fields(StructFields { fields: of.fields.iter().map(|(name, ty)| (name.clone(), ty.without_small())).collect(), unsupported: of.unsupported.clone() }),
@@ -400,6 +418,7 @@ impl Type {
         match self {
             Type::Boolean => Bounds::new(0, 1),
             Type::Small(small) => small.limits(),
+            Type::Array(_) => self.without_small().limits(),
             // The two around it are infinite.
             Type::Date => symmetric(i32::MAX as i64 - 1),
             // The same goes for these. The smallest one is at midnight, so cutting off the time of day is always possible.
@@ -420,6 +439,7 @@ impl Type {
             Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => format!("DECIMAL({digits},{scale})"),
             Type::TimestampTz(_) => "TIMESTAMP WITH TIME ZONE".into(),
             Type::List(of) => format!("{}[]", of.name()),
+            Type::Array((of, len)) => format!("{}[{len}]", of.name()),
             Type::Map((key, value)) => format!("MAP({}, {})", key.name(), value.name()),
             Type::Struct(fields) => fields.written(&|ty| ty.name()),
             _ => self.to_string(),
@@ -465,6 +485,7 @@ impl fmt::Display for Type {
             Type::Blob => write!(f, "BLOB"),
             Type::List(of) => write!(f, "{of}[]"),
             Type::Small(small) => write!(f, "{small}"),
+            Type::Array((of, len)) => write!(f, "{of}[{len}]"),
             Type::Map((key, value)) => write!(f, "MAP({key}, {value})"),
             Type::Struct(fields) => f.write_str(&fields.written(&|ty| ty.to_string())),
         }

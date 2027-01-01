@@ -9,7 +9,6 @@
 
 use crate::{
     array::Node,
-    flat::{Table, u16_at},
     conditions::{Conditions, in_both, rows_of},
     layout::{Layout, LayoutKind, Segments, Zones},
     scan::Scan,
@@ -17,7 +16,7 @@ use crate::{
     types::{DType, Kind, Path, Step},
     values::Room,
 };
-use extension::{Content, Error, Facts, FileBytes, FileColumn, Memory, Piece, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, reading, require};
+use extension::{Content, Error, Facts, FileBytes, FileColumn, Memory, Piece, Result, Schema, Storage, TEXT_SLACK, Type, UnsupportedColumn, Zone, broken, flat::{Table, u16_at}, reading, require};
 use std::{
     collections::BTreeSet,
     io,
@@ -118,7 +117,7 @@ impl VortexFile {
         let ty = DType::parse(&ty);
         let layout = Layout::parse(&layout, &names(1), &ty);
 
-        let known = known.map(|known| statistics::of_file(&known, &ty, |ty| ty.ty(zone).ok().map(|ty| if let Type::Small(small) = ty { small.stored() } else { ty }))).unwrap_or_default();
+        let known = known.map(|known| statistics::of_file(&known, &ty, |ty| ty.ty(zone).ok().map(Type::without_small))).unwrap_or_default();
         // Usually, each column is a field of a struct. If the file is something else, it has a single column.
         let fields: Vec<(String, Path, &DType)> = match &ty.kind {
             Kind::Struct(fields) => fields.iter().enumerate().map(|(number, (name, ty))| (name.clone(), vec![Step::Field(number)], ty)).collect(),

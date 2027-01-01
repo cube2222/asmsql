@@ -50,7 +50,18 @@ mod tests {
         let composite = [Type::of_fields(StructFields { fields: vec![("a".into(), Type::Int32)], unsupported: vec![] }), Type::map(Type::Text, Type::Int64)];
         let lists: Vec<Type> = simple.iter().filter(|ty| !matches!(ty, Type::Interval(_)) && !ty.can_be_large()).map(|ty| Type::list(*ty)).collect();
         let deeper: Vec<Type> = lists.iter().map(|ty| Type::list(*ty)).collect();
-        [simple, composite.to_vec(), lists, deeper].concat()
+        let arrays = [Type::array(Type::Float32, 3), Type::array(Type::Float64, 3), Type::array(Type::Float32, 4)];
+        let of_arrays = arrays.map(Type::list);
+        [simple, composite.to_vec(), lists, deeper, arrays.to_vec(), of_arrays.to_vec()].concat()
+    }
+
+    /// What's in a list or an array.
+    fn within(ty: Type) -> Option<Type> {
+        match ty {
+            Type::List(of) => Some(*of),
+            Type::Array((of, _)) => Some(*of),
+            _ => None,
+        }
     }
 
     /// The rules only know the types, and here's what the casts really do.
@@ -58,22 +69,22 @@ mod tests {
     fn what_can_be_converted_has_a_cast() {
         let is_simple = |ty: Type| {
             let mut ty = ty;
-            while let Type::List(of) = ty {
-                ty = *of;
+            while let Some(of) = within(ty) {
+                ty = of;
             }
             !matches!(ty, Type::Struct(_) | Type::Map(_) | Type::Interval(_)) && !ty.can_be_large()
         };
         let depth = |mut ty: Type| {
             let mut depth = 0;
-            while let Type::List(of) = ty {
-                (ty, depth) = (*of, depth + 1);
+            while let Some(of) = within(ty) {
+                (ty, depth) = (of, depth + 1);
             }
             depth
         };
         let (all, mut possible) = (all_types(), 0);
         for from in &all {
             for to in &all {
-                let has_cast = || cast(Expr::column(0, from.without_small()), *to).is_ok();
+                let has_cast = || cast(Expr::column(0, from.without_small()).with_small(*from), *to).is_ok();
                 let expected = is_simple(*from) && is_simple(*to) && depth(*from) == depth(*to) && has_cast();
                 assert_eq!(can_convert(*from, *to), expected, "{from} to {to}");
                 possible += expected as usize;

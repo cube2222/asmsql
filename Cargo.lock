@@ -609,6 +609,7 @@ dependencies = [
 name = "parquet"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "extension",
  "futures-util",
  "kernels",
@@ -859,6 +860,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "backend",
+ "base64",
  "bytes",
  "compiler",
  "crossbeam-channel",

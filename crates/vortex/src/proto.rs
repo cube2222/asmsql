@@ -1,7 +1,7 @@
 //! Reads messages of [Protobuf](https://protobuf.dev/programming-guides/encoding/), which is how encodings store their settings, and how single values are stored.
 
-use crate::{flat::array, types::{DType, Kind, Number}};
-use extension::{broken, require};
+use crate::types::{DType, Kind, Number};
+use extension::{broken, flat::array, require};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Field<'a> {

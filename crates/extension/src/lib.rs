@@ -43,10 +43,10 @@ pub use format::{FileFormat, GivenOption, Names, NewTable, OpenFile, Opener, Set
 pub use grouping::{Grouping, Key, Partial, Rounding, TimeUnit};
 pub use kernels::{Compiled, SharedKernels, compile, time_of_thread, working_time};
 pub use memory::{Buffer, Counted, Memory, ReadMemory, Taken, Unlimited};
-pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, Thread};
+pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, START_MEMORY, Thread, grouped};
 pub use source::{Asked, Source, SourceKind, SourceNames};
 pub use statistics::{InPieces, Piece, Statistics};
-pub use storage::{BoxFuture, End, FileBytes, Storage};
+pub use storage::{BoxFuture, End, FileBytes, Storage, USUAL_END};
 pub use table::{FEW_KEYS, MOST_PLACES, Other, Pieces, Preparing, Sample, Table};
 pub use types::{ColumnType, IntervalKind, LARGEST, SmallInt, StructFields, Type, float_order, from_float_order};
 pub use wanted::{Hints, ListPart, ListQuestion, ListValue, Needs, TextPattern, Wanted, WantedColumn};

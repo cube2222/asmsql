@@ -13,7 +13,8 @@
 //! with what was decided meanwhile.
 
 use super::{For, FrontEnd, OptimizerOptions, Planner, Source, Then};
-use crate::{Added, Aggregate, Constants, CopyTo, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::all_to_sql, print::grouped};
+use crate::{Added, Aggregate, Constants, CopyTo, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::all_to_sql};
+use extension::grouped;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// The lines of the plan. The tables have to know what their columns are called.

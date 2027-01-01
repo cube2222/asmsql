@@ -2,7 +2,7 @@
 //! errors.
 
 use crate::{common::*, s3_server::Server};
-use runtime::{Engine, Options, S3Options};
+use runtime::{Options, S3Options};
 
 /// Types with several values each. In DuckDB, `1::DATE` is an error, so not all of them can be converted to all others.
 const TYPES: [&str; 23] = [
@@ -32,7 +32,7 @@ impl Both {
     fn query(&self, folder: &str, sql: &str) -> [runtime::Result<runtime::QueryResult>; 2] {
         let engine = |starts_early: bool| {
             let s3 = S3Options { endpoint: Some(self.server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
-            Engine::new(Options { starts_early, s3, ..options() })
+            make_engine(Options { starts_early, s3, ..options() })
         };
         let table = |root: String| sql.replace("FROM t", &format!("FROM '{root}/{folder}/*.parquet'"));
         [engine(false).query(&table(self.directory.0.display().to_string())), engine(true).query(&table("s3://bucket".into()))]

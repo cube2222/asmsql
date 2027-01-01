@@ -29,8 +29,8 @@ use crate::{
     schedule::{self, Helpers, Stop},
     sink::Sink,
 };
-use extension::{ADVICE, Budget, DIFFERENT, Fetched, OpenFile, Progress, ReadWith, Reader, Reading, Taken};
-use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then, grouped};
+use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then};
+use extension::{ADVICE, Budget, DIFFERENT, Fetched, OpenFile, Progress, ReadWith, Reader, Reading, Taken, grouped};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     sync::{

@@ -8,14 +8,12 @@ use super::{
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
-use crate::{ColumnType, broken::require, limit::{Buffer, ReadMemory}, sink::BATCH};
-use extension::NumberDictionary;
-use compiler::{Bytes, ColumnBatch, ROWS_PER_STEP};
 use ::kernels::{
     cached::decode,
     generate::{decode::{Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit}, levels::PACKED_SLACK},
     pick::{find_present, pick_at},
 };
+use extension::{BATCH, Buffer, Bytes, ColumnBatch, ColumnType, NumberDictionary, ROWS_PER_STEP, ReadMemory, require};
 use std::{
     array::from_fn,
     ptr::{null, null_mut},
@@ -1226,7 +1224,7 @@ impl Delta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limit::unlimited;
+    use crate::parquet::unlimited;
 
     /// Packs numbers into as few bytes as possible, without completing the last group of 8.
     fn pack(values: &[u32], width: usize) -> Vec<u8> {

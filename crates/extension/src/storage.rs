@@ -9,6 +9,9 @@ use std::{
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// How much of the end of a file to read at first. Most footers of Parquet files are shorter than this.
+pub const USUAL_END: usize = 64 << 10;
+
 /// A file that can be read in pieces, in any order and several at once. A read that isn't needed
 /// anymore is cancelled by dropping its future.
 pub trait Storage: Send + Sync {

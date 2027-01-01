@@ -34,14 +34,14 @@ fn growing_texts() {
         "SELECT count(*) FROM (SELECT a.id, array_agg(a.id * 1000 + b.id) OVER (PARTITION BY a.k ORDER BY b.x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS l FROM a JOIN b ON a.k = b.k) WHERE l[-1] // 1000 = id",
     ]);
     // Each row only refers to its part of the text of the partition, also next to other functions. With a copy of all of it for each row, this would take 20 GB.
-    let mut engine = Engine::new(Options { query_memory: 1 << 30, ..options() });
+    let mut engine = make_engine(Options { query_memory: 1 << 30, ..options() });
     engine.add("t", table(&[TestColumn::new("i", Type::Int64, (0..50_000).map(Some).collect(), false)]));
     for (frame, expected) in [("ROWS 2 PRECEDING", "20 50000"), ("RANGE UNBOUNDED PRECEDING", "349999 50000")] {
         let sql = format!("SELECT max(length(l)), max(n) FROM (SELECT string_agg((i + 100000)::VARCHAR, ',') OVER (ORDER BY i {frame}) AS l, row_number() OVER (ORDER BY i DESC) AS n FROM t)");
         assert_eq!(conveniences::rows(&engine, &sql).unwrap().1, [expected]);
     }
     // The name of the column stays what was written.
-    let engine = Engine::new(options());
+    let engine = make_engine(options());
     let result = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i) FROM (VALUES (1, 'a')) t(i, s)").unwrap();
     assert_eq!(result.names, ["string_agg(s, ',') OVER (ORDER BY i)"]);
     let error = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i ROWS 1 PRECEDING EXCLUDE CURRENT ROW) FROM (VALUES (1, 'a')) t(i, s)").err().unwrap().to_string();
@@ -213,7 +213,7 @@ fn values_in_frames() {
     ].map(String::from));
     compare_fixed("values-in-frames", &queries.iter().map(|query| &query[..]).collect::<Vec<_>>());
     // Whatever is approximate elsewhere is exact here.
-    let engine = Engine::new(options());
+    let engine = make_engine(options());
     let sql = "SELECT i, approx_count_distinct(i % 3) OVER w, approx_quantile(i, 0.5) OVER w, percentile_disc(0.5) WITHIN GROUP (ORDER BY i DESC) OVER w FROM generate_series(1, 5) AS t (i) WINDOW w AS (ORDER BY i ROWS 3 PRECEDING) ORDER BY i";
     assert_eq!(conveniences::rows(&engine, sql).unwrap().1, ["1 1 1 1", "2 2 1 2", "3 3 2 2", "4 3 2 3", "5 3 3 4"]);
 }
@@ -478,7 +478,7 @@ fn best_of_many_rows() {
     // All of them would have the same place in the last ones.
     queries.retain(|query| !query.contains("rank() OVER (ORDER BY few)") && !query.contains("rank() OVER (PARTITION BY few ORDER BY few)"));
     let expected = expected(&setup, &queries);
-    let engines = [1, 3].map(|threads| Engine::new(Options { threads, ..Options::default() }));
+    let engines = [1, 3].map(|threads| make_engine(Options { threads, ..Options::default() }));
     for mut engine in engines {
         engine.add("t", table(&columns));
         for (query, expected) in queries.iter().zip(&expected) {
@@ -603,7 +603,7 @@ fn ties_are_always_the_same() {
     ];
     let mut expected: Vec<Option<Vec<Vec<Option<i128>>>>> = vec![None; queries.len()];
     for (threads, part_size) in random::some_of(0, vec![(1, 1 << 16), (1, 100), (2, 1 << 16), (2, 100), (4, 1 << 16), (4, 100), (4, 1 << 12)]) {
-        let mut engine = Engine::new(Options { threads, sort: SortOptions { part_size, ..Default::default() }, ..Options::default() });
+        let mut engine = make_engine(Options { threads, sort: SortOptions { part_size, ..Default::default() }, ..Options::default() });
         engine.add("t", table(&columns));
         for from in ["t".into(), format!("'{}'", file.display())] {
             for ((functions, filter), expected) in queries.iter().zip(&mut expected) {
@@ -629,7 +629,7 @@ fn rows_of(engine: &Engine, sql: &str) -> i128 {
 /// A running sum that doesn't fit into 64 bits is an error, even if a later one would fit again.
 #[test]
 fn running_sums_that_do_not_fit() {
-    let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Options::default() });
     let values = [i64::MAX, 1, -5].map(Some).to_vec();
     engine.add("t", table(&[TestColumn::new("x", Type::Int64, values, false), TestColumn::new("id", Type::Int64, (0..3).map(Some).collect(), false)]));
     let run = |window: &str| engine.query(&format!("SELECT sum(x) OVER ({window}) FROM t"));
@@ -645,7 +645,7 @@ fn running_sums_that_do_not_fit() {
 /// A function that's only checked in some rows because of a `CASE` is checked again where all rows need it.
 #[test]
 fn functions_that_fail_in_some_rows() {
-    let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Options::default() });
     let columns = [("a", [5, 7]), ("b", [0, 2]), ("large", [i64::MAX, 1])];
     engine.add("t", table(&columns.map(|(name, values)| TestColumn::new(name, Type::Int64, values.map(Some).to_vec(), false))));
     let run = |columns: &str| engine.query(&format!("SELECT {columns} FROM t"));
@@ -663,7 +663,7 @@ fn functions_that_fail_in_some_rows() {
 /// Nothing is further away than the largest number. DuckDB fails there, but PostgreSQL returns the same.
 #[test]
 fn limits_of_the_largest_numbers() {
-    let mut engine = Engine::new(Options { threads: 2, ..Options::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Options::default() });
     let values = [i64::MIN, i64::MIN + 3, 0, i64::MAX - 3, i64::MAX].map(Some).to_vec();
     engine.add("t", table(&[TestColumn::new("x", Type::Int64, values, false)]));
     for (order, limits, expected) in [

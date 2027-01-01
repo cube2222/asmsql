@@ -1,10 +1,11 @@
 //! Several statements in one call, views, and statements about others: `DESCRIBE`, `typeof`, `EXPLAIN` and `EXPLAIN ANALYZE`.
 
+use crate::common::make_engine;
 use crate::conveniences::{check_errors_of, rows};
 use runtime::{Cancel, Engine, Init, MemoryColumn, MemoryTable, Options};
 
 fn engine() -> Engine {
-    let mut engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Default::default() });
     engine.add("t", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&[1, 2, 3])), ("s".into(), MemoryColumn::text(&[Some("x"), None, Some("y")]))]));
     engine.add("u", MemoryTable::new(vec![("a".into(), MemoryColumn::int64(&[2, 3, 4])), ("b".into(), MemoryColumn::int64(&[20, 30, 40]))]));
     engine
@@ -23,7 +24,7 @@ fn results(engine: &Engine, sql: &str) -> (Vec<String>, Option<String>) {
 /// Views of a file that runs before each call.
 #[test]
 fn before_each_call() {
-    let with = |sql: &str| Engine::new(Options { threads: 2, init: Some(Init { name: "init.sql".into(), sql: sql.into() }), ..Default::default() });
+    let with = |sql: &str| make_engine(Options { threads: 2, init: Some(Init { name: "init.sql".into(), sql: sql.into() }), ..Default::default() });
     let engine = with("CREATE VIEW v AS SELECT (SELECT 1) AS a, random() AS r;\n-- It uses the one before.\nCREATE VIEW u AS SELECT a + 6 AS b FROM v;");
     for (sql, expected) in [
         ("SELECT a, b FROM v, u", "a b: 1 7"),
@@ -196,7 +197,7 @@ fn temporary_tables() {
 /// They count for all statements after them, also for those that don't use them.
 #[test]
 fn memory_of_temporary_tables() {
-    let engine = Engine::new(Options { threads: 2, query_memory: 100 << 20, ..Default::default() });
+    let engine = make_engine(Options { threads: 2, query_memory: 100 << 20, ..Default::default() });
     let table = |name: &str| format!("CREATE OR REPLACE TEMP TABLE {name} AS SELECT x, x + 1 AS y FROM generate_series(1, 1500000) AS s (x)");
     let run = |statements: &[String]| results(&engine, &statements.join("; "));
     let last = "SELECT count(*) FROM generate_series(1, 5)".to_string();

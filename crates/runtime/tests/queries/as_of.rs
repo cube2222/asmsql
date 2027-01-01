@@ -22,7 +22,7 @@ fn engines(seed: u64, time_zone: Zone) -> Vec<(String, Engine)> {
     options.extend((3..7).map(|i| (format!("random order {i}"), JoinOptions { rule: random_rule(seed + i), ..default.clone() }, Filtering::First)));
     options.push(("bitmaps, and groups first".into(), JoinOptions { tables: Tables::Bitmaps, groups_first: GroupsFirst::Always, sample_price: 0, ..default.clone() }, Filtering::First));
     options.push(("keys, and groups first now and then".into(), JoinOptions { tables: Tables::Keys, groups_first: GroupsFirst::Random(seed), rule: random_rule(seed + 2), ..default }, Filtering::AnyOrder));
-    options.into_iter().map(|(name, joins, filtering)| (name, Engine::new(Options { threads: 3, joins, filtering, time_zone, record: true, ..Default::default() }))).collect()
+    options.into_iter().map(|(name, joins, filtering)| (name, make_engine(Options { threads: 3, joins, filtering, time_zone, record: true, ..Default::default() }))).collect()
 }
 
 /// The columns that can be compared with each other.
@@ -383,7 +383,7 @@ fn few_rows_and_many() {
         }).collect()
     };
     for (name, rule, megabytes) in [("the usual way", JoinOptions::default().rule, 16), ("the large table is stored", with_last(0), 1000)] {
-        let mut engine = Engine::new(Options { threads: 8, query_memory: megabytes << 20, joins: JoinOptions { rule, ..JoinOptions::default() }, ..Options::default() });
+        let mut engine = make_engine(Options { threads: 8, query_memory: megabytes << 20, joins: JoinOptions { rule, ..JoinOptions::default() }, ..Options::default() });
         engine.add("few", few_table());
         engine.add("many", many_table());
         for (on, order, is_largest, is_last) in [

@@ -4,7 +4,8 @@ use super::{
     content::{PageBuffer, check_size, count_decoder, finished},
     metadata::{Codec, Encoding, Page, PageKind},
 };
-use crate::{broken::require, limit::ReadMemory, zstd::{self, Task}};
+use extension::{ReadMemory, require};
+use ::kernels::zstd::{self, Task};
 use std::{mem::swap, vec::IntoIter};
 
 /// The most pages to decompress at once, and how many compressed blocks they can have.
@@ -126,7 +127,7 @@ impl<'a> Pages<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{limit::unlimited, parquet::content::PADDING};
+    use crate::parquet::{content::PADDING, unlimited};
 
     /// Pages with 100 rows each, the content of every one, and the bytes that they are in.
     fn pages(count: usize, len: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

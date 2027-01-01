@@ -18,7 +18,7 @@ fn is_same(ours: &str, expected: &str) -> bool {
 /// With so few rows, nothing is only approximate. There are more columns than a single query can have, and structs and maps need groups.
 #[test]
 fn all_columns() {
-    let engine = |threads: usize, filtering| Engine::new(Options { threads, filtering, ..Default::default() });
+    let engine = |threads: usize, filtering| make_engine(Options { threads, filtering, ..Default::default() });
     for seed in random::seeds("SUMMARY_SEED", "SUMMARY_TABLES", 4) {
         let rows = *Random(seed).pick(&[0, 1, 300, 3000]);
         let columns = columns(rows, seed);
@@ -82,7 +82,7 @@ fn within_others() {
 /// What DuckDB doesn't have, or only in another way.
 #[test]
 fn other_ways_to_write_it() {
-    let engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let engine = make_engine(Options { threads: 2, ..Default::default() });
     let run = |sql: &str| cells(&engine, sql);
     let numbers = [["a", "INTEGER", "1", "3", "3", "2.0", "1.0", "2", "2", "2", "4", "25.00"]];
     let values = "(VALUES (1), (2), (3), (NULL)) AS t (a)";

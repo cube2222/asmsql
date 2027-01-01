@@ -2,7 +2,7 @@
 
 use crate::{common::*, conveniences::{check_errors_of, rows}, memory::table};
 use compiler::large;
-use runtime::{Engine, MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Type};
+use runtime::{MemoryColumn, MemoryTable, Optimization, OptimizerOptions, Type};
 
 /// Numbers with up to 18 digits, of which some are as large as possible, in groups `k`.
 fn columns(rows: usize, random: &mut Random) -> Vec<TestColumn> {
@@ -144,7 +144,7 @@ fn more_rows_than_expected() {
     let total = 9_000_000_000_000_000i128 * 3_000_000;
     for without in [vec![Optimization::GroupingFirst], vec![]] {
         let optimizer = OptimizerOptions { without: without.into_iter().collect(), ..options().optimizer };
-        let mut engine = Engine::new(runtime::Options { record: true, optimizer, ..options() });
+        let mut engine = make_engine(runtime::Options { record: true, optimizer, ..options() });
         engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 1000])), ("x".into(), MemoryColumn::typed(Type::Decimal { digits: 16, scale: 0 }, &values))]));
         let result = engine.query("SELECT sum(a.x) FROM t a JOIN t b ON a.k = b.k JOIN (SELECT 1 AS k FROM t LIMIT 3) c ON a.k = c.k").unwrap();
         assert!(result.record.iter().any(|note| note.text.contains("128 bits")), "{:?}", result.record);
@@ -157,7 +157,7 @@ fn more_rows_than_expected() {
 /// Decimals only have 128 bits if they could need them: a total of 9 * 10^17 fits in 64 bits, but ten or a thousand of them don't.
 #[test]
 fn only_where_needed() {
-    let mut engine = Engine::new(runtime::Options { record: true, ..options() });
+    let mut engine = make_engine(runtime::Options { record: true, ..options() });
     let keys: Vec<i32> = (0..1000).map(|i| i % 100).collect();
     engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&keys)), ("x".into(), MemoryColumn::typed(Type::Decimal { digits: 16, scale: 0 }, &[900_000_000_000_000; 1000]))]));
     let sums = "(SELECT k, sum(x) AS s FROM t GROUP BY k)";

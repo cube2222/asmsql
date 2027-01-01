@@ -17,8 +17,13 @@ pub fn options() -> Options {
     Options { threads: 3, time_zone: Zone::utc(), ..Default::default() }
 }
 
+/// All tests get their engines from here, so that only this has to know how one is made.
+pub fn make_engine(options: Options) -> Engine {
+    Engine::new(options)
+}
+
 pub fn engine() -> Engine {
-    Engine::new(options())
+    make_engine(options())
 }
 
 pub const TOO_LONG: &str = "this takes too long";
@@ -49,7 +54,7 @@ pub fn query_in_time(engine: &Engine, sql: &str, seconds: u64) -> runtime::Resul
 
 /// Engines that filter in different ways. Queries can take turns with them.
 pub fn filtering_engines() -> [Engine; 4] {
-    [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder].map(|filtering| Engine::new(Options { filtering, ..options() }))
+    [Filtering::First, Filtering::Together, Filtering::Adaptive, Filtering::AnyOrder].map(|filtering| make_engine(Options { filtering, ..options() }))
 }
 
 /// An engine whose queries fail if they take far too long. Otherwise, nobody would notice for a long time that threads wait for each other forever, or that something is far slower than it
@@ -109,7 +114,7 @@ pub fn all_grouping_engines() -> Vec<(&'static str, InTime)> {
         // Groups that are passed on have texts of others that are merged after that.
         ("passes on some of them, merges early", GroupOptions { merge_early: MergeEarly::Always, few_shared: 80, ..groups(Strategy::Aggregate, large, all) }),
     ];
-    let engine = |groups, filtering| InTime(Engine::new(Options { groups, filtering, ..self::options() }));
+    let engine = |groups, filtering| InTime(make_engine(Options { groups, filtering, ..self::options() }));
     let filtering = [Filtering::Adaptive, Filtering::First, Filtering::Together].into_iter().cycle();
     let mut engines: Vec<_> = options.into_iter().zip(filtering).map(|((name, options), filtering)| (name, engine(options, filtering))).collect();
     engines.push(("only large decimals", with_large_decimals().into()));
@@ -117,11 +122,11 @@ pub fn all_grouping_engines() -> Vec<(&'static str, InTime)> {
     let on_disk = [("on disk", large, all, 4 << 20), ("on disk, split again", 1, all, 2), ("bad hashes, on disk", large, 0xc0fc_0000, 2)];
     for (number, (name, merge_size, hash_mask, least)) in on_disk.into_iter().enumerate() {
         let strategy = [Strategy::Partition, Strategy::Adaptive][number % 2];
-        engines.push((name, Engine::new(Options { groups: groups(strategy, merge_size, hash_mask), spill: all_on_disk(least), ..self::options() }).into()));
+        engines.push((name, make_engine(Options { groups: groups(strategy, merge_size, hash_mask), spill: all_on_disk(least), ..self::options() }).into()));
     }
     // Groups that are passed on have texts of others that go to disk after that. That's with only 4 partitions, because a tiny table writes a tiny block of each one whenever it's full.
     let passes_on = GroupOptions { few_shared: 80, ..groups(Strategy::Aggregate, large, 0xc0ff_ffff) };
-    engines.push(("passes on some of them, on disk", Engine::new(Options { groups: passes_on, spill: all_on_disk(1), ..self::options() }).into()));
+    engines.push(("passes on some of them, on disk", make_engine(Options { groups: passes_on, spill: all_on_disk(1), ..self::options() }).into()));
     engines
 }
 
@@ -140,7 +145,7 @@ fn folder_in_memory() -> PathBuf {
 /// One where all decimals with more than 18 digits have 128 bits, also if they're small.
 pub fn with_large_decimals() -> Engine {
     let optimizer = OptimizerOptions { only_large_decimals: true, ..self::options().optimizer };
-    Engine::new(Options { optimizer, ..self::options() })
+    make_engine(Options { optimizer, ..self::options() })
 }
 
 /// Engines that sort in different ways, so that rare cases happen all the time.
@@ -150,12 +155,12 @@ pub fn sorting_engines() -> Vec<(&'static str, InTime)> {
         ("tiny parts, filters first", SortOptions { part_size: 100, large_texts: 20, ..Default::default() }, Filtering::First),
         ("small digits, all of them", SortOptions { part_size: 1 << 12, digit_bits: 4, moves: 0, ..Default::default() }, Filtering::Together),
     ];
-    let engine = |sort, filtering| InTime(Engine::new(Options { sort, filtering, ..self::options() }));
+    let engine = |sort, filtering| InTime(make_engine(Options { sort, filtering, ..self::options() }));
     let mut engines: Vec<(&str, InTime)> = options.into_iter().map(|(name, options, filtering)| (name, engine(options, filtering))).collect();
     // With all rows on disk, and also if each range has to be split again.
     for (name, least, largest_range) in [("on disk", 4 << 20, usize::MAX), ("on disk, tiny ranges", 1, 1000)] {
         let sort = SortOptions { largest_range, ..Default::default() };
-        engines.push((name, Engine::new(Options { sort, spill: all_on_disk(least), ..self::options() }).into()));
+        engines.push((name, make_engine(Options { sort, spill: all_on_disk(least), ..self::options() }).into()));
     }
     random::some_of(0, engines)
 }

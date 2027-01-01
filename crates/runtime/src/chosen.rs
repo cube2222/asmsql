@@ -1,11 +1,8 @@
 //! A table of which only some rows are needed, and it's known which ones: the best row of each group, see [`Origin::Chosen`](compiler::Origin::Chosen). Nothing is
 //! read for the parts of the table that don't have any of them. The others are read like after a filter, only that nobody has to look at any column for that.
 
-use crate::{
-    Result, Table,
-    batch::{Columns, Picked},
-    sink::{BATCH, Sink},
-};
+use crate::{Result, Table, batch::Columns, sink::{BATCH, Sink}};
+use ::kernels::pick::Picked;
 use compiler::{ColumnBatch, ColumnType, Facts, PLACES_IN_MORSEL, PipelineColumn, ROWS_PER_STEP};
 use extension::Chosen;
 use std::{ops::Range, sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed}}};

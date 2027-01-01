@@ -1,7 +1,7 @@
 //! Groups that rows find by the codes of their keys, see `groups/by_code.rs` in `runtime`. Random files with groups are in `random_files.rs`.
 
 use crate::common::*;
-use runtime::{ByCode, Engine, GroupOptions, Options, rows_by_code};
+use runtime::{ByCode, GroupOptions, Options, rows_by_code};
 
 /// Everything about keys that have codes: several of them, nulls, entries without rows, codes that get wider within a row group, and what can't be done by code.
 #[test]
@@ -69,7 +69,7 @@ fn groups_by_code() {
     let expected = expected(&format!("CREATE TABLE t AS SELECT * FROM '{}';\n", path("small")), &all);
     for file in ["small", "large"] {
         for (when, threads) in [(ByCode::Always, 1), (ByCode::Always, 3), (ByCode::Adaptive, 1), (ByCode::Never, 1)] {
-            let mut engine = Engine::new(Options { threads, groups: GroupOptions { by_code: when, ..Default::default() }, ..Default::default() });
+            let mut engine = make_engine(Options { threads, groups: GroupOptions { by_code: when, ..Default::default() }, ..Default::default() });
             engine.add("t", engine.open(&[path(file)]).unwrap());
             let mut unused = vec![];
             for (number, (sql, expected)) in all.iter().zip(&expected).enumerate() {

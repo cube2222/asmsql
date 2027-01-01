@@ -14,11 +14,7 @@ use super::{
     index::{PageFilter, Stretch},
     metadata::{Encoding, Page, PageKind},
 };
-use crate::{
-    Result,
-    sink::BATCH,
-};
-use extension::{Helping, time_of_thread};
+use extension::{BATCH, Helping, Result, time_of_thread};
 use std::{
     collections::VecDeque,
     time::Duration,
@@ -32,7 +28,7 @@ pub struct PartOptions {
     pub least: Duration,
 }
 
-/// The most parts of a table, because the [place of a row](compiler::ExprKind::Place) doesn't have more bits for them.
+/// The most parts of a table, because the place of a row in a table doesn't have more bits for them.
 const MOST_PARTS: usize = 1 << 20;
 
 /// How many rows a part of a table has, given those of its row groups. That's usually `size`, but very large tables have larger parts.

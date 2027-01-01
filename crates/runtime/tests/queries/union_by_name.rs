@@ -37,7 +37,7 @@ impl Files {
 
     fn engine(&self, starts_early: bool) -> Engine {
         let s3 = S3Options { endpoint: Some(self.server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
-        Engine::new(Options { starts_early, s3, lines: LineOptions { piece: 1000, remote_piece: 1000, ..Default::default() }, ..options() })
+        make_engine(Options { starts_early, s3, lines: LineOptions { piece: 1000, remote_piece: 1000, ..Default::default() }, ..options() })
     }
 
     /// Compares the results of queries with DuckDB. There, `FROM t` is about these files, such as `a/*.csv`.
@@ -264,11 +264,11 @@ fn starting_early() {
 fn other_ways() {
     let files = Files::new("by-name-ways", &["COPY (SELECT 1 AS a, 'x' AS b) TO '~/1.parquet'", "COPY (SELECT 2.5 AS a, DATE '2024-01-01' AS c) TO '~/2.parquet'", "COPY (SELECT 1 AS a, 'x' AS b) TO '~/1.csv'", "COPY (SELECT 2.5 AS c) TO '~/2.csv'"].map(String::from), 10);
     let root = files.directory.0.display().to_string();
-    let engine = Engine::new(Options { by_name: true, ..options() });
+    let engine = make_engine(Options { by_name: true, ..options() });
     let all = [["1.0", "x", "NULL"], ["2.5", "NULL", "2024-01-01"]];
     assert_eq!(shown(&engine.query(&format!("SELECT * FROM '{root}/*.parquet'")).unwrap()), all);
     assert_eq!(shown(&engine.query(&format!("SELECT * FROM '{root}/*.csv'")).unwrap()), [["1", "x", "NULL"], ["NULL", "NULL", "2.5"]]);
-    let plain = Engine::new(options());
+    let plain = make_engine(options());
     assert_eq!(shown(&plain.query(&format!("CREATE VIEW v AS SELECT c, a FROM read_parquet('{root}/*.parquet', union_by_name = true); SELECT a, 1 AS one, c FROM v")).unwrap()), [["1.0", "1", "NULL"], ["2.5", "1", "2024-01-01"]]);
     let error = |sql: &str, engine: &Engine| engine.query(&sql.replace('~', &root)).map(|result| shown(&result)).unwrap_err().to_string();
     let missing = error("SELECT b FROM '~/*.parquet'", &plain);

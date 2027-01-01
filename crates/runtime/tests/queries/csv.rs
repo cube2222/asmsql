@@ -1,7 +1,7 @@
 //! CSV files, and others with something else between the values.
 
 use crate::{common::*, lines::*};
-use runtime::{Engine, Error, Filtering, LineFormat, LineOptions, Options, Type, Value};
+use runtime::{Error, Filtering, LineFormat, LineOptions, Options, Type, Value};
 
 /// Writes a table in one or more files, with everything that the format allows. Also returns what's between the values.
 pub fn write(columns: &[TestColumn], rows: usize, random: &mut Random) -> (LineFormat, Vec<String>) {
@@ -85,7 +85,7 @@ fn values() {
     let message = error_of(query(10, COMMAS, "a,b\n1,x\n2,\"y\n3,z\n", "SELECT b FROM t"));
     assert_eq!(message, "file 000, line 3 (byte 10): this value starts with a quote, but there's no other one that ends it");
     // The same if that's the first value of a file that's larger than the sample.
-    let engine = Engine::new(Options { lines: LineOptions { sample: 10, ..Default::default() }, ..options() });
+    let engine = make_engine(Options { lines: LineOptions { sample: 10, ..Default::default() }, ..options() });
     let file = "\"a,b\n".to_string() + &"1,x\n".repeat(100_000);
     assert!(error_of(open(&engine, COMMAS, &[file], false).map(|_| ())).contains("line 1 (byte 0): this value starts with a quote"));
 }
@@ -188,7 +188,7 @@ fn several_files() {
     ] {
         for piece in [1, 4, 1 << 20] {
             // Only the first file is in the sample.
-            let mut engine = Engine::new(Options { threads: 3, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..Default::default() });
+            let mut engine = make_engine(Options { threads: 3, lines: LineOptions { sample: 1, piece, remote_piece: piece }, ..Default::default() });
             engine.add("t", open(&engine, COMMAS, &[first, other, "", first], piece == 4).unwrap());
             let run = |sql: &str| engine.query(sql).map(|result| texts(cells(&result)).into_iter().map(|row| row.into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>());
             for sql in ["SELECT a, b, c FROM t", "SELECT a, b, c FROM t WHERE a > 0"] {
@@ -238,7 +238,7 @@ fn types() {
 fn timestamps() {
     let read = |values: &[&str]| {
         let file = "x,n\n".to_string() + &values.iter().zip(0..).map(|(value, i)| format!("{value},{i}\n")).collect::<String>();
-        let mut engine = Engine::new(Options { threads: 2, lines: LineOptions { sample: 2, ..Default::default() }, ..options() });
+        let mut engine = make_engine(Options { threads: 2, lines: LineOptions { sample: 2, ..Default::default() }, ..options() });
         let table = open(&engine, COMMAS, &[file], false).unwrap();
         let ty = table.schema().facts.columns[0].ty;
         engine.add("t", table);

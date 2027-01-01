@@ -1,6 +1,7 @@
 //! Every query that we have, with all stored tables on disk that can be, and with only some of them. They have to return the same as in memory. `scripts/on_disk.py` runs this in several parts,
 //! because it takes far too long for the usual tests. These queries have shapes that nobody thinks of when writing random ones.
 
+use crate::common::make_engine;
 use super::{
     common::{Cell, TOO_LONG, all_on_disk, cells, check_any_order, options, query_in_time},
     joins::tpch_query,
@@ -92,7 +93,7 @@ fn every_query_on_disk() {
     let (queries, folder) = queries_of(&set);
     let queries: Vec<(String, String)> = queries.into_iter().skip(part - 1).step_by(parts).filter(|(name, _)| only.as_ref().is_none_or(|only| only.split(',').any(|only| only == name))).collect();
     let with_tables = |options: Options| {
-        let mut engine = Engine::new(Options { query_memory: 2 << 30, ..options });
+        let mut engine = make_engine(Options { query_memory: 2 << 30, ..options });
         for file in std::fs::read_dir(&folder).unwrap().map(|file| file.unwrap().path()).filter(|file| file.extension().is_some_and(|extension| extension == "parquet")) {
             engine.add(file.file_stem().unwrap().to_str().unwrap(), engine.open(&[&file]).unwrap());
         }

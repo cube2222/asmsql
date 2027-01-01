@@ -35,7 +35,7 @@ impl Tables {
 
     /// An engine that has the one in memory as well.
     fn engine(&self, options: Options) -> Engine {
-        let mut engine = Engine::new(options);
+        let mut engine = make_engine(options);
         let ids: Vec<i64> = (0..ROWS as i64).map(|x| x / 2).collect();
         let texts: Vec<Option<String>> = ids.iter().map(|id| Some(format!("text {}", id % 100))).collect();
         let ks: Vec<i64> = ids.iter().map(|id| id % 7).collect();

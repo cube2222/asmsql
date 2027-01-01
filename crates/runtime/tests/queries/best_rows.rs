@@ -225,7 +225,7 @@ fn texts_that_are_replaced_all_the_time() {
     let numbers = |number: &dyn Fn(usize) -> i64| MemoryColumn::nullable(Type::Int64, &(0..ROWS).map(|row| Some(number(row))).collect::<Vec<_>>());
     let columns = vec![("s".to_string(), MemoryColumn::text(&texts)), ("k".into(), numbers(&|row| row as i64 % 5)), ("t".into(), numbers(&|row| row as i64))];
     // All texts together have about 20 MB.
-    let mut engine = Engine::new(Options { threads: 3, query_memory: 10 << 20, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, query_memory: 10 << 20, ..Default::default() });
     engine.add("t", MemoryTable::new(columns));
     let result = engine.query("SELECT k, arg_max(s, t), arg_max(s || '!', t) FROM t GROUP BY k").unwrap();
     let mut rows: Vec<Vec<String>> = result.rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
@@ -336,7 +336,7 @@ fn groups_find_the_same_rows_as_sorting() {
         ends.sort();
         let files: Vec<Arc<Vec<u8>>> = ends.windows(2).map(|ends| Arc::new(write(&columns, ends[0]..ends[1], Contents::Same, &mut random).bytes)).collect();
         let engine = |optimizer, groups, filtering| {
-            let mut engine = Engine::new(Options { threads: 3, optimizer, groups, filtering, ..Default::default() });
+            let mut engine = make_engine(Options { threads: 3, optimizer, groups, filtering, ..Default::default() });
             if seed % 2 == 0 {
                 engine.add("t", table(&columns));
             } else {
@@ -383,7 +383,7 @@ fn several_things_of_the_same_column() {
         ("filters first", Options { filtering: Filtering::First, optimizer: OptimizerOptions { most_kept: Some(0), ..Default::default() }, ..Default::default() }),
         ("filters together", Options { filtering: Filtering::Together, optimizer: OptimizerOptions { most_kept: Some(0), ..Default::default() }, ..Default::default() }),
     ] {
-        engines.push((name.into(), Engine::new(Options { threads: 3, ..options })));
+        engines.push((name.into(), make_engine(Options { threads: 3, ..options })));
     }
     let path = |ending: &str| folder.0.join(format!("t.{ending}")).display().to_string();
     for (ending, options) in [("parquet", " (ROW_GROUP_SIZE 7000)"), ("csv", ""), ("json", "")] {
@@ -423,7 +423,7 @@ fn how_best_rows_are_found() {
     use runtime::{MemoryColumn, MemoryTable};
     const ROWS: i64 = 10_000;
     let column = |name: &str, value: &dyn Fn(i64) -> i64| (name.to_string(), MemoryColumn::typed(Type::Int64, &(0..ROWS).map(value).collect::<Vec<_>>()));
-    let mut engine = Engine::new(Options { record: true, ..Options::default() });
+    let mut engine = make_engine(Options { record: true, ..Options::default() });
     let others = ["a", "b", "c", "d", "e"].map(|name| column(name, &|row| (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64));
     engine.add("t", MemoryTable::new([vec![column("k", &|row| row % 100), column("x", &|row| row * 7919 % ROWS)], others.into()].concat()));
     engine.add("u", MemoryTable::new(vec![column("k", &|row| row), column("y", &|row| row * 31 % ROWS)]));

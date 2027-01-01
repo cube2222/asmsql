@@ -103,6 +103,16 @@ pub trait Progress: Send + Sync {
     fn note(&self, text: &dyn Fn() -> String);
 }
 
+/// A number for people, such as 1,500,000. That's for [notes](Progress::note).
+pub fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let is_start = |at: usize| at > 0 && (digits.len() - at) % 3 == 0;
+    digits.char_indices().flat_map(|(at, digit)| is_start(at).then_some(',').into_iter().chain([digit])).collect()
+}
+
+/// How much of the memory for files a query should use at first, if they are local. Reading further ahead makes queries slightly slower.
+pub const START_MEMORY: usize = 32 << 20;
+
 /// What a table makes of a scan.
 pub struct Reading<'s> {
     /// With what has to be fetched for each of them. After an error, nobody asks for more.

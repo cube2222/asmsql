@@ -77,7 +77,11 @@ use crate::{
 };
 use across::JoinedColumns;
 use check::Check;
-use compiler::{AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, LinkKind, MarkingStage, PairFilter, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage, grouped};
+use compiler::{
+    AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Pipelines, LinkKind,
+    MarkingStage, PairFilter, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage,
+};
+use extension::grouped;
 use copies::{Copies, PairCount};
 use ends::Ends;
 use estimates::{Asked, Samples};

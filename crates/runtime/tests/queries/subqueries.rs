@@ -710,7 +710,7 @@ impl Ways {
             let spill = if i > 0 && random.below(3) == 0 { all_on_disk(*random.pick(&[1, 4 << 20])) } else { SpillOptions::default() };
             // Most of them store results in chunks of a few rows, which aren't full if a thread goes on somewhere else.
             let results = if i == 0 { ResultOptions::default() } else { *random.pick(&[ResultOptions { chunk: 64, gathered: 0, ..Default::default() }, ResultOptions { chunk: 1 << 10, gathered: 100, ..Default::default() }, ResultOptions::default()]) };
-            (name, Engine::new(Options { threads: 1 + i % 3, query_memory, optimizer, joins, rounds, results, groups, sort, filtering, spill, ..Default::default() }))
+            (name, make_engine(Options { threads: 1 + i % 3, query_memory, optimizer, joins, rounds, results, groups, sort, filtering, spill, ..Default::default() }))
         };
         let mut engines: Vec<(String, Engine)> = options.into_iter().enumerate().map(engine).collect();
         let (last, others) = engines.split_last_mut().unwrap();
@@ -1140,7 +1140,7 @@ fn over_lists_of_the_outer_query() {
 #[test]
 fn long_lists_of_the_outer_query() {
     const VALUES: i64 = 100_000;
-    let mut engine = Engine::new(Options { threads: 2, query_memory: 100 << 20, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 2, query_memory: 100 << 20, ..Default::default() });
     engine.add("numbers", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&(0..VALUES).collect::<Vec<_>>()))]));
     let words = "unnest(string_to_array(g.t, ' ')) AS u(v)";
     for (value, expected) in [
@@ -1769,7 +1769,7 @@ fn pairs_that_only_a_subquery_connects() {
     let column = |values: &[i64]| MemoryColumn::int64(values);
     let expected = |is_wanted: &dyn Fn(i64, i64) -> bool| links[0].iter().zip(&links[1]).filter(|(a, b)| is_wanted(**a, **b)).collect::<std::collections::BTreeSet<_>>().len() as i128;
     let engine = |optimizer: OptimizerOptions| {
-        let mut engine = Engine::new(Options { threads: 3, query_memory: 60 << 20, optimizer, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, query_memory: 60 << 20, optimizer, ..Default::default() });
         for name in ["a", "b"] {
             engine.add(name, MemoryTable::new(vec![("id".into(), column(&numbers)), ("v".into(), column(&numbers))]));
         }
@@ -2112,7 +2112,7 @@ fn errors() {
 #[test]
 fn stored_results_need_memory() {
     let run = |megabytes: usize| {
-        let mut engine = Engine::new(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
         engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
         engine.query("SELECT max(x) FROM (SELECT x FROM t LIMIT 900000) WHERE x > 5").map(|result| rows(&result)).map_err(|error| error.to_string())
     };
@@ -2127,7 +2127,7 @@ fn several_stored_results_need_memory() {
     let named: Vec<String> = numbers.clone().map(|number| format!("q{number} AS (SELECT x + {number} AS x FROM t LIMIT 900000)")).collect();
     let values: Vec<String> = numbers.map(|number| format!("(SELECT max(x) FROM q{number}) - (SELECT min(x) FROM q{number})")).collect();
     let run = |megabytes: usize| {
-        let mut engine = Engine::new(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
         engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..1_000_000).collect::<Vec<_>>()))]));
         engine.query(&format!("WITH {} SELECT {}", named.join(", "), values.join(" + "))).map(|result| rows(&result)).map_err(|error| error.to_string())
     };
@@ -2139,7 +2139,7 @@ fn several_stored_results_need_memory() {
 /// although a join runs before it in the text.
 #[test]
 fn outer_rows_are_filtered_first() {
-    let mut engine = Engine::new(Options { threads: 3, query_memory: 60 << 20, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, query_memory: 60 << 20, ..Default::default() });
     let numbers: Vec<i64> = (0..5000).collect();
     engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&numbers)), ("v".into(), MemoryColumn::int64(&numbers))]));
     let count = |sql: &str| engine.query(sql).map(|result| rows(&result)[0][0].unwrap()).unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -2161,7 +2161,7 @@ fn outer_rows_are_filtered_first() {
 /// Of 12.5 million pairs, only the first two of each outer row are kept while they are made. All of them together don't fit.
 #[test]
 fn only_the_first_rows_of_each_value_are_kept() {
-    let mut engine = Engine::new(Options { threads: 3, query_memory: 60 << 20, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, query_memory: 60 << 20, ..Default::default() });
     let numbers: Vec<i64> = (0..5000).collect();
     let texts: Vec<Option<String>> = numbers.iter().map(|number| (number % 7 > 0).then(|| format!("a text that's too long for a number: {}", number % 100))).collect();
     engine.add("t", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&numbers)), ("s".into(), MemoryColumn::text(&texts))]));

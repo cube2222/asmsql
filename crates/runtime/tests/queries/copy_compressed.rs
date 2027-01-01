@@ -1,7 +1,7 @@
 //! `COPY ... TO` CSV and JSON files that are compressed with gzip and zstd. Their own tools have to get the same lines from them that a file without compression has.
 
 use crate::{common::*, conveniences::check_errors_of, memory::table, random_columns::random_small_column};
-use runtime::{CopyOptions, Engine, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{CopyOptions, MemoryColumn, MemoryTable, Options, Type};
 use std::{fs, path::Path, process::Command};
 
 /// What the usual tool for it gets from a file.
@@ -60,7 +60,7 @@ fn random_compressed_files() {
         let copy = CopyOptions { block: *random.pick(&[1, 1000, 1 << 20]), compressed: *random.pick(&[1, 1000, 100_000, 1 << 20]), waiting: *random.pick(&[0, 10_000, 64 << 20]), ..Default::default() };
         // Thousands of tiny parts are slow, and aren't different from hundreds.
         let copy = if rows > 5000 { CopyOptions { compressed: copy.compressed.max(1000), ..copy } } else { copy };
-        let mut engine = Engine::new(Options { threads: 1 + random.below(6), copy, ..options() });
+        let mut engine = make_engine(Options { threads: 1 + random.below(6), copy, ..options() });
         engine.add("t", table(&columns));
         let some = random.below(rows + 1);
         for sql in ["SELECT * FROM t".to_string(), format!("SELECT * FROM t WHERE id % 3 = 1 LIMIT {some} OFFSET {}", some / 5), format!("SELECT id, {} FROM t ORDER BY id DESC", columns[1].name)] {

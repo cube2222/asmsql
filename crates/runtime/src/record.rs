@@ -1,6 +1,6 @@
 //! What a query decided and learned while it ran, for whoever wants to see that. Without anyone, nothing of it costs anything.
 
-use compiler::grouped;
+use extension::grouped;
 use std::{
     sync::Mutex,
     time::{Duration, Instant},

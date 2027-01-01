@@ -1,5 +1,6 @@
 //! Bytes, as the type `BLOB`. They're stored like texts, so most of this is about queries that have to give the same for both, whatever the bytes are.
 
+use crate::common::make_engine;
 use super::common::{Cell, Directory, InTime, Random, Row, all_on_disk, cells, check_any_order, grouping_engines, options, results, sorting_engines};
 use compiler::Type;
 use runtime::{Engine, MemoryColumn, MemoryTable, Options};
@@ -28,7 +29,7 @@ fn table(rows: usize, all: &[Vec<u8>], random: &mut Random) -> MemoryTable {
 
 fn engines() -> Vec<(String, InTime)> {
     let mut all: Vec<(String, InTime)> = grouping_engines().into_iter().chain(sorting_engines()).map(|(name, engine)| (name.to_string(), engine)).collect();
-    all.push(("joins on disk".into(), Engine::new(Options { spill: all_on_disk(1 << 20), ..options() }).into()));
+    all.push(("joins on disk".into(), make_engine(Options { spill: all_on_disk(1 << 20), ..options() }).into()));
     all
 }
 
@@ -122,7 +123,7 @@ fn text(engine: &Engine, sql: &str) -> String {
 
 #[test]
 fn how_bytes_are_written() {
-    let engine = Engine::new(options());
+    let engine = make_engine(options());
     for (sql, expected) in [
         (r"'\x00ff'::BLOB, '\x00FF'::BYTEA, '\x00\xff'::BINARY, 'a'::VARBINARY, BLOB '\x41', X'00fF', X'', '\x'::BYTES", r"\x00ff|\x00ff|\x00ff|\x61|\x41|\x00ff|\x|\x"),
         (r"'aü'::BLOB, 'C:\\temp\101\x41'::BLOB, ''::BLOB, ' a '::BLOB", r"\x61c3bc|\x433a5c74656d704141|\x|\x206120"),
@@ -153,7 +154,7 @@ fn how_bytes_are_written() {
 /// Texts become bytes by themselves next to some, so the error has to say which one it is, and what else is possible.
 #[test]
 fn texts_that_are_no_bytes() {
-    let mut engine = Engine::new(options());
+    let mut engine = make_engine(options());
     let texts = |values: &[&str]| MemoryColumn::text(&values.iter().map(|value| Some(value.to_string())).collect::<Vec<_>>());
     engine.add("t", MemoryTable::new(vec![("s".into(), texts(&["a", r"C:\temp", r"\x41"])), ("good".into(), texts(&["a", r"C:\\temp", r"\x41"]))]));
     let hint = "to BLOB. `convert_to(s, 'UTF8')` takes a text as it is. `TRY_CAST` would give null instead";
@@ -202,7 +203,7 @@ fn the_same_as_in_duckdb() {
     let mut random = Random(3);
     let all = random_bytes(&mut random);
     let rows: Vec<[Option<Vec<u8>>; 2]> = (0..300).map(|_| [(); 2].map(|()| (random.below(8) > 0).then(|| all[random.below(all.len())].clone()))).collect();
-    let mut engine = Engine::new(options());
+    let mut engine = make_engine(options());
     let column = |number: usize| MemoryColumn::text_as(Type::Blob, &rows.iter().map(|row| row[number].clone()).collect::<Vec<_>>());
     let numbers: Vec<i64> = (0..rows.len() as i64).collect();
     engine.add("t", MemoryTable::new(vec![("n".into(), MemoryColumn::int64(&numbers)), ("b".into(), column(0)), ("c".into(), column(1))]));
@@ -232,7 +233,7 @@ fn the_same_as_in_duckdb() {
 #[test]
 fn characters_of_bytes() {
     let mut random = Random(4);
-    let mut engine = Engine::new(options());
+    let mut engine = make_engine(options());
     let words = ["a", "é", "€", "😀", "\0", "a longer text in ASCII, over several vectors"];
     let texts: Vec<Option<String>> = (0..3000).map(|_| (random.below(9) > 0).then(|| (0..random.below(20)).map(|_| *random.pick(&words)).collect())).collect();
     let cut: Vec<Option<&[u8]>> = texts.iter().map(|text| text.as_ref().map(|text| &text.as_bytes()[..text.len().saturating_sub(1)])).collect();
@@ -254,7 +255,7 @@ fn files_with_bytes() {
     let root = directory.0.display().to_string();
     let mut random = Random(5);
     let all = random_bytes(&mut random);
-    let mut engine = Engine::new(options());
+    let mut engine = make_engine(options());
     engine.add("t", table(5000, &all, &mut random));
     for name in ["t.parquet", "v2.parquet", "t.csv", "t.json"] {
         let options = if name == "v2.parquet" { " (PARQUET_VERSION v2)" } else { "" };

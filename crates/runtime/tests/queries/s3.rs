@@ -45,7 +45,7 @@ static DATA: LazyLock<Vec<(String, Vec<u8>)>> = LazyLock::new(|| {
 fn setup_with(memory: usize, patience: Duration) -> (Engine, Server) {
     let server = Server::start(DATA.clone(), 10);
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience };
-    (Engine::new(Options { threads: 3, memory, s3, ..Default::default() }), server)
+    (make_engine(Options { threads: 3, memory, s3, ..Default::default() }), server)
 }
 
 fn setup() -> (Engine, Server) {
@@ -150,7 +150,7 @@ fn only_needed_pages_are_read() {
     let path = directory.0.join("x.parquet");
     // 41 pages with 160 KB of numbers and 740 KB of texts each, in two row groups.
     let rows = "SELECT range AS i, md5(range::VARCHAR) AS s, [range, 1] AS l FROM range(800000)";
-    Engine::new(options()).query(&format!("COPY ({rows}) TO '{}' (ROW_GROUP_SIZE 400000, COMPRESSION none)", path.display())).unwrap();
+    make_engine(options()).query(&format!("COPY ({rows}) TO '{}' (ROW_GROUP_SIZE 400000, COMPRESSION none)", path.display())).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     server.files.lock().unwrap().insert("x.parquet".into(), bytes.into());
     let end = 512 << 10;
@@ -197,7 +197,7 @@ fn filters_about_folders() {
     let files = (2020..2025).flat_map(|year| cities.map(|city| (key(year, city), format!("id,x\n{year},{}\n", city.len()).into_bytes())));
     let server = Server::start(files, 4);
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
-    let engine = Engine::new(Options { threads: 3, s3, ..Default::default() });
+    let engine = make_engine(Options { threads: 3, s3, ..Default::default() });
     let first = key(2020, cities[0]);
     for (condition, needed, expected) in [
         ("year = 2023", vec![key(2023, cities[0]), key(2023, cities[1]), key(2023, cities[2])], "3 48"),
@@ -348,7 +348,7 @@ fn stays_within_the_memory_budget() {
     assert!(reads == FILES && most <= memory, "{reads} requests, and {most} bytes at once");
     // If all files have to be known first, some are read twice.
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
-    let engine = Engine::new(Options { threads: 3, memory, s3, starts_early: false, ..Default::default() });
+    let engine = make_engine(Options { threads: 3, memory, s3, starts_early: false, ..Default::default() });
     server.answer(|_| Answer::After(Duration::from_millis(1)));
     assert_correct(&engine, SMALL);
     let reads = server.reads.lock().unwrap().len();
@@ -423,7 +423,7 @@ fn files_with_lines() {
     let size = large.len();
     let server = Server::start(small.chain([("large.json".to_string(), large)]), 10);
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: IMPATIENT };
-    let engine = Engine::new(Options { threads: 3, s3, ..Default::default() });
+    let engine = make_engine(Options { threads: 3, s3, ..Default::default() });
     let all = |count: usize| [[Some(count as i128), Some((count * (count - 1) / 2) as i128)]];
 
     // Slow, in another order, and with failures.
@@ -473,7 +473,7 @@ fn compressed_files() {
     let names = large.clone().map(|(name, bytes)| (name, bytes.len()));
     let server = Server::start(small.chain(large), 10);
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: IMPATIENT };
-    let engine = Engine::new(Options { threads: 3, s3, ..Default::default() });
+    let engine = make_engine(Options { threads: 3, s3, ..Default::default() });
     let all = |count: usize| [[Some(count as i128), Some((count * (count - 1) / 2) as i128)]];
 
     server.answer(|i| match i % 15 {
@@ -556,7 +556,7 @@ fn speed_of_many_files() {
             let mut times = vec![];
             for _ in 0..4 {
                 let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
-                let engine = Engine::new(Options { threads: 8, s3, starts_early, ..Default::default() });
+                let engine = make_engine(Options { threads: 8, s3, starts_early, ..Default::default() });
                 server.answer(|_| Answer::After(Duration::from_millis(30)));
                 let start = Instant::now();
                 engine.query(sql).unwrap();
@@ -571,7 +571,7 @@ fn speed_of_many_files() {
 
 fn engine_of(server: &Server, threads: usize) -> Engine {
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, patience: PATIENT };
-    Engine::new(Options { threads, s3, record: true, ..Default::default() })
+    make_engine(Options { threads, s3, record: true, ..Default::default() })
 }
 
 /// Many files with a few rows each. A query that only needs some of them doesn't wait for the others, and all others start with the first ones.

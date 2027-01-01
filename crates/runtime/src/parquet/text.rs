@@ -1,4 +1,4 @@
-//! Reads a column with text in batches, or with something else that's stored like it. If the pages have codes, they are only checked, and [whoever needs them](crate::outputs)
+//! Reads a column with text in batches, or with something else that's stored like it. If the pages have codes, they are only checked, and [whoever needs them](extension::TextValues)
 //! looks up the values.
 
 use super::{
@@ -10,10 +10,8 @@ use super::{
     strings::{StringBuffers, Strings},
     wide::{WideBuffers, WideKind, WideNumbers},
 };
-use crate::{broken::require, limit::{Buffer, ReadMemory}, sink::BATCH};
-use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_SLACK};
-use extension::{Dictionary, TextValues, Texts};
 use ::kernels::{TEXT_DECODE_SLACK, pick::{ROOM, find_some, pick, pick_at}};
+use extension::{BATCH, Buffer, Bytes, ColumnType, Dictionary, ROWS_PER_STEP, ReadMemory, TEXT_SLACK, TextValues, Texts, require};
 use std::ptr::null;
 
 const _: () = assert!(TEXT_SLACK <= PADDING && TEXT_DECODE_SLACK <= PADDING);
@@ -331,14 +329,7 @@ fn codes(mut content: Content) -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Error, Schema, Type,
-        batch::TextKernels,
-        limit::{QueryMemory, unlimited},
-        outputs::{Outputs, OutputsBuffers, outputs_of},
-        parquet::metadata::PageKind,
-    };
-    use compiler::{ColumnBatch, Pipelines};
+    use crate::parquet::{metadata::PageKind, unlimited};
 
     const TEXT: &str = "a string with an address";
 
@@ -352,28 +343,30 @@ mod tests {
     type Batch<'a> = (usize, Option<&'a [u32]>, &'a [Option<&'a str>]);
 
     fn check(pages: Vec<Page>, batches: &[Batch]) {
-        let schema = Schema::unknown([("x".to_string(), Type::Text)]);
-        let query = compiler::parse("SELECT x FROM t", |_| Ok::<_, Error>(schema.clone())).unwrap();
-        let pipelines = Pipelines::new(&query.plan, compiler::Hashing::default()).unwrap();
-        let memory = QueryMemory::new(usize::MAX);
-        let (kernels, mut buffers) = (TextKernels::new(&pipelines.scan.columns, &memory), TextBuffers::default());
+        let mut buffers = TextBuffers::default();
         let mut reader = TextReader::new(Some(Definition { present: 1, most: 1 }), None, pages, &mut buffers, unlimited());
-        let mut of_outputs = OutputsBuffers::default();
-        let mut outputs = Outputs::new(outputs_of(&kernels, &[0]), &mut of_outputs, unlimited());
         for (rows, some, expected) in batches {
             let padded = some.map(|some| [some, &[0; ROWS_PER_STEP]].concat());
             let some = padded.as_ref().map(|rows| &rows[..expected.len()]);
-            outputs.start_batch();
             reader.load(*rows, some);
-            let texts = reader.texts();
-            let ColumnBatch { values, valid } = outputs.output(texts, 0, some.filter(|_| texts.rows == *rows)).unwrap();
-            for (i, expected) in expected.iter().enumerate() {
-                let is_valid = valid.is_null() || unsafe { *valid.add(i / 8) } >> (i % 8) & 1 == 1;
-                assert_eq!(is_valid, expected.is_some());
-                // Others may look at what's in place of a null.
-                let text = unsafe { *values.cast::<Bytes>().add(i) };
-                assert_eq!(unsafe { text.bytes() }, expected.unwrap_or("").as_bytes());
-            }
+            let Texts { values, rows: read, valid, .. } = reader.texts();
+            let mut next = 0;
+            let found = (0..read).map(|row| {
+                let is_valid = valid.is_null() || unsafe { *valid.add(row / 8) } >> (row % 8) & 1 == 1;
+                let text = is_valid.then(|| unsafe {
+                    match values {
+                        TextValues::Codes(codes, dictionary) => *dictionary.entries.add(*codes.add(next) as usize),
+                        TextValues::Texts(texts) => *texts.add(next),
+                    }
+                });
+                next += is_valid as usize;
+                text
+            });
+            let found: Vec<Option<Bytes>> = found.collect();
+            // It can also be all rows if only some of them were needed.
+            let found: Vec<Option<Bytes>> = some.filter(|_| read == *rows).map_or(found.clone(), |some| some.iter().map(|row| found[*row as usize]).collect());
+            let texts: Vec<Option<&[u8]>> = found.iter().map(|text| text.as_ref().map(|text| unsafe { text.bytes() })).collect();
+            assert_eq!(texts, expected.iter().map(|text| text.map(str::as_bytes)).collect::<Vec<_>>());
         }
     }
 

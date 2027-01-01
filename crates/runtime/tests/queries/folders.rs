@@ -1,10 +1,10 @@
 //! Columns from folders such as `year=2024/month=2/`, also for filters that keep some files closed.
 
-use crate::common::{Directory, check, duckdb, expected};
+use crate::common::{Directory, check, duckdb, expected, make_engine};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options};
 
 fn engine() -> Engine {
-    Engine::new(Options { threads: 3, record: true, ..Options::default() })
+    make_engine(Options { threads: 3, record: true, ..Options::default() })
 }
 
 /// How many files were opened, according to the record. `None` if that's all of them.
@@ -98,7 +98,7 @@ fn as_columns() {
         // A path to one of the folders still has them.
         assert_eq!(rows(&engine, &format!("SELECT DISTINCT year, month, filename LIKE '%month=5%' FROM {}", path("year-month", "year=2023/month=5"))).1, ["2023 5 true"]);
         // Without them, there are only the columns of the files.
-        let without = Engine::new(Options { folders: false, ..Options::default() });
+        let without = make_engine(Options { folders: false, ..Options::default() });
         assert_eq!(rows(&without, &format!("SELECT * FROM {months} LIMIT 1")).0, ["id", "x", "s"]);
         assert_eq!(rows(&without, &format!("SELECT count(*) FROM {both} WHERE year = 2023")).1, ["6667"]);
     }

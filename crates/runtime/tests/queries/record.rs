@@ -1,5 +1,6 @@
 //! What a query says about its decisions, and that these are the right ones for data that leaves no doubt.
 
+use crate::common::make_engine;
 use compiler::{Optimization, SubqueryFilters, Type};
 use runtime::{Engine, GroupsFirst, MemoryColumn, MemoryTable, Options};
 
@@ -7,7 +8,7 @@ use runtime::{Engine, GroupsFirst, MemoryColumn, MemoryTable, Options};
 fn engine(change: impl Fn(&mut Options)) -> Engine {
     let mut options = Options { record: true, ..Options::default() };
     change(&mut options);
-    let mut engine = Engine::new(options);
+    let mut engine = make_engine(options);
     let table = |rows: i64, keys: i64| {
         let column = |value: &dyn Fn(i64) -> i64| MemoryColumn::typed(Type::Int64, &(0..rows).map(value).collect::<Vec<_>>());
         MemoryTable::new(vec![("k".into(), column(&|row| row * 7919 % keys)), ("x".into(), column(&|row| (row * 31 + 5) % 1000 * 2))])

@@ -15,12 +15,7 @@ use super::{
     search::{LEAST_REMOTE, LEAST_SAVED, Success},
     thrift::{Field, Reader},
 };
-use crate::{
-    broken::{catch, require},
-    storage::{FileBytes, Storage},
-};
-use extension::{BestKey, BestRows, Bound, Hints, Progress, Start, Statistics};
-use compiler::{Condition, KeyCondition, TextCondition, TextKeyCondition};
+use extension::{BestKey, BestRows, Bound, Condition, FileBytes, Hints, KeyCondition, Progress, Start, Statistics, Storage, TextCondition, TextKeyCondition, catch, require};
 use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 /// The index has to rule out at least one in so many rows of a row group. Otherwise, all of it is read at once.
@@ -269,7 +264,7 @@ impl PageFilter {
     /// For the record of a statement.
     pub fn result(&self) -> Option<String> {
         let (rows, left_out) = (self.rows.load(Relaxed), self.left_out.load(Relaxed));
-        (rows > 0).then(|| format!("page indexes ruled out {} of {} rows", compiler::grouped(left_out), compiler::grouped(rows)))
+        (rows > 0).then(|| format!("page indexes ruled out {} of {} rows", extension::grouped(left_out), extension::grouped(rows)))
     }
 }
 

@@ -1,8 +1,8 @@
 //! Queries as people write them in tutorials, dashboards and forums: sessions, cohorts, running totals, the latest row for each key, and so on. They're in `typical/`, with one file for each
 //! area, and with their results next to them. PostgreSQL or DuckDB returns the same for each of them, which `scripts/semantics/typical.py` has checked. It also stores the results of new ones.
 
-use crate::common::options;
-use runtime::{Cancel, Engine, Options, Zone};
+use crate::common::{make_engine, options};
+use runtime::{Cancel, Options, Zone};
 use std::{fs::read_to_string, path::PathBuf};
 
 const SEPARATOR: &str = "\n;\n";
@@ -29,7 +29,7 @@ fn typical() {
     assert!(!files.is_empty(), "there's no such file");
     let tables = read_to_string(folder.join("tables.sql")).unwrap();
     let tables: Vec<(&str, &str)> = tables.split(SEPARATOR).map(|table| (table.split(' ').nth(2).expect("it's `CREATE VIEW name`"), table)).collect();
-    let engines = [1, options().threads].map(|threads| Engine::new(Options { threads, time_zone: Zone::utc(), ..options() }));
+    let engines = [1, options().threads].map(|threads| make_engine(Options { threads, time_zone: Zone::utc(), ..options() }));
     let (mut wrong, mut count) = (vec![], 0);
     for file in files {
         for text in read_to_string(&file).unwrap().split(SEPARATOR) {

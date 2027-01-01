@@ -19,9 +19,9 @@ use crate::{
     opening::Opening,
     storage::Storage,
 };
-use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, InSource, filters_of_files, grouped, without_query};
-use extension::{OpenFile, Opener};
+use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, InSource, filters_of_files, without_query};
 use futures_util::future::try_join_all;
+use extension::{OpenFile, Opener, grouped};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,

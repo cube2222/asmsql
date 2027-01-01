@@ -1,7 +1,7 @@
 //! Whole queries over Parquet files from different writers, compared with DuckDB.
 
 use crate::common::*;
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, SkipOptions, Type};
+use runtime::{MemoryColumn, MemoryTable, Options, SkipOptions, Type};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -195,14 +195,14 @@ fn uuids() {
     let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default", "::VARCHAR")).collect::<Vec<_>>());
     for file in ["default", "index", "split", "delta", "nothing_known", "duckdb", "duckdb_v2"] {
         for always in [false, true] {
-            let engine = Engine::new(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
+            let engine = make_engine(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
             for (sql, expected) in queries.iter().zip(&of_duckdb) {
                 check_any_order(&format!("{file}: {sql}"), &engine.query(&with_table(sql, file, "")).unwrap(), expected);
             }
         }
     }
     let notes = |file: &str, condition: &str| {
-        let result = Engine::new(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/{file}.parquet' WHERE {condition}")).unwrap();
+        let result = make_engine(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/{file}.parquet' WHERE {condition}")).unwrap();
         (rows(&result).len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
     };
     let (count, record) = notes("index", &format!("u = '{one}'"));
@@ -241,7 +241,7 @@ fn bytes_with_a_fixed_length() {
     let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default")).collect::<Vec<_>>());
     for file in ["default", "index", "split", "delta", "plain", "zstd"] {
         for always in [false, true] {
-            let engine = Engine::new(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
+            let engine = make_engine(Options { record: true, skip: SkipOptions { always, ..Default::default() }, ..options() });
             for (sql, expected) in queries.iter().zip(&of_duckdb) {
                 let ours = engine.query(&with_table(sql, file)).unwrap_or_else(|error| panic!("{file}: {sql}: {error}"));
                 check_any_order(&format!("{file}: {sql}"), &ours, expected);
@@ -249,7 +249,7 @@ fn bytes_with_a_fixed_length() {
         }
     }
     let notes = |condition: &str| {
-        let result = Engine::new(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/index.parquet' WHERE {condition}")).unwrap();
+        let result = make_engine(Options { record: true, skip: SkipOptions { always: true, ..Default::default() }, ..options() }).query(&format!("SELECT id FROM '{root}/index.parquet' WHERE {condition}")).unwrap();
         (result.rows.len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
     };
     let (count, record) = notes(&format!("hash = {one}"));
@@ -344,7 +344,7 @@ fn dictionaries_of_row_groups() {
     ].map(String::from);
     let expected = expected(&format!("CREATE VIEW t AS FROM '{}';\n", file.display()), &queries);
     for threads in [1, 4] {
-        let mut engine = Engine::new(Options { threads, ..options() });
+        let mut engine = make_engine(Options { threads, ..options() });
         engine.add("t", engine.open(&[&file]).unwrap());
         for (query, expected) in queries.iter().zip(&expected) {
             check(&format!("{query}, {threads} threads"), engine.query(query), expected);
@@ -445,7 +445,7 @@ fn extremes_from_the_footer() {
         ].map(String::from);
         let expected = expected(&format!("CREATE VIEW t AS SELECT * FROM read_parquet([{list}]);\n"), &queries);
         for enough_known in [0, 5000, usize::MAX] {
-            let mut engine = Engine::new(Options { threads: 3, enough_known, ..Default::default() });
+            let mut engine = make_engine(Options { threads: 3, enough_known, ..Default::default() });
             engine.add("t", engine.open(&paths).unwrap());
             for (query, expected) in queries.iter().zip(&expected) {
                 check(&format!("{query} -- {files:?}, {enough_known}"), engine.query(query), expected);

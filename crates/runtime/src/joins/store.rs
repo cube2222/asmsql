@@ -1,13 +1,8 @@
 //! Collects the rows of a table that are left after its filters and lookups. Each thread has some of them.
 
 use super::{Stored, copies::{OwnPairs, PairCount}, find, joined::Matches, lookup::KeyKernel, on_disk::{Collecting, PartitionWriter}, position, table::{Carrying, StoredTable}};
-use crate::{
-    Result, Type,
-    batch::{Batch, Columns, Picked},
-    limit::{QueryMemory, Reservation},
-    sink::{BATCH, NO_STATE, Sink},
-    text::Texts,
-};
+use crate::{Result, Type, batch::{Batch, Columns}, limit::{QueryMemory, Reservation}, sink::{BATCH, NO_STATE, Sink}, text::Texts};
+use ::kernels::pick::Picked;
 use compiler::{Bytes, ColumnBatch, ColumnType, JoinTable, ROWS_PER_STEP, StoredStage};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 

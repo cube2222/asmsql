@@ -1,7 +1,7 @@
 //! `string_agg`: with any order, with each text only once, and within all kinds of queries.
 
 use crate::{common::*, memory::table, subqueries::{compare_fixed, compare_rewritten}};
-use runtime::{Engine, Error, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Type};
+use runtime::{Error, GroupOptions, MemoryColumn, MemoryTable, MergeEarly, Options, Strategy, Type};
 use std::collections::BTreeMap;
 
 /// The rows of a table that has texts of one kind.
@@ -300,7 +300,7 @@ fn many_groups_in_the_order_of_a_file() {
     let expected = expected(setup, &queries(" ORDER BY i"));
     let tiny = GroupOptions { table_size: 1 << 16, merge_size: 1 << 14, ..GroupOptions::default() };
     for (name, threads, groups) in [("one thread", 1, GroupOptions::default()), ("four threads", 4, GroupOptions::default()), ("small partitions", 4, tiny.clone()), ("merged early", 3, GroupOptions { merge_early: MergeEarly::Always, ..tiny })] {
-        let mut engine = Engine::new(Options { threads, groups, ..Default::default() });
+        let mut engine = make_engine(Options { threads, groups, ..Default::default() });
         engine.add("t", engine.open(&[&path]).unwrap());
         for (sql, expected) in queries("").iter().zip(&expected) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);
@@ -342,7 +342,7 @@ fn order_of_the_table() {
             };
             let threads = 1 + random.below(3);
             let ways = format!("round {round}, {threads} threads, {groups:?}");
-            let mut engine = Engine::new(Options { threads, groups, ..Default::default() });
+            let mut engine = make_engine(Options { threads, groups, ..Default::default() });
             engine.add("t", table());
             let result = engine.query("SELECT k, string_agg(s, ',') FROM t GROUP BY k").unwrap();
             let mut found = 0;
@@ -367,7 +367,7 @@ fn memory_limit() {
     let texts: Vec<Option<String>> = (0..200_000).map(|row| Some(format!("{row:0>200}"))).collect();
     let keys: Vec<i64> = (0..200_000).map(|row| row % 1000).collect();
     for (limit, fits) in [(30, false), (400, true)] {
-        let mut engine = Engine::new(Options { threads: 3, query_memory: limit << 20, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, query_memory: limit << 20, ..Default::default() });
         engine.add("t", MemoryTable::new(vec![("s".into(), MemoryColumn::text(&texts)), ("k".into(), MemoryColumn::int64(&keys))]));
         for call in ["string_agg(s, ',')", "string_agg(s, ',' ORDER BY s)", "string_agg(DISTINCT s, ',')"] {
             for rest in ["", " GROUP BY k"] {

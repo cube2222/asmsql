@@ -12,9 +12,9 @@
 //! }
 //! ```
 //!
-//! Nothing here can be trusted, see [`broken`](crate::broken).
+//! Nothing here can be trusted, see [`broken`](extension::broken).
 
-use crate::broken::{broken, require};
+use extension::{broken, require};
 
 /// How deep the values of fields that nobody knows can be nested.
 const DEEPEST: usize = 64;

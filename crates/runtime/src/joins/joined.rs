@@ -2,13 +2,8 @@
 //! together when something asks for them.
 
 use super::{Stored, find, table::{StoredTable, size_of_values}};
-use crate::{
-    Result,
-    batch::{Columns, Picked, TextKernels, WorkBuffers, gather},
-    kernels::match_copier,
-    limit::{QueryMemory, Reservation},
-    sink::BATCH,
-};
+use crate::{Result, batch::{Columns, TextKernels, WorkBuffers}, kernels::match_copier, limit::{QueryMemory, Reservation}, sink::BATCH};
+use ::kernels::pick::{Picked, gather};
 use compiler::{ColumnBatch, ColumnSource, ColumnType, CopyState, ROWS_PER_STEP};
 use std::ops::Range;
 

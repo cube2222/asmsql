@@ -246,7 +246,7 @@ fn between_tables() {
         }
         let directory = Directory::new(&format!("calculated-like-tables-{rows}"));
         let setup = create_table(&columns, &directory.0) + &create_named_table("u", &other, &directory.0);
-        let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, ..Default::default() });
         engine.add("t", table(&columns));
         engine.add("u", table(&other));
         let expected = expected(&setup, &queries);

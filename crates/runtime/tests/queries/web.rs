@@ -1,7 +1,7 @@
 //! Files from servers on the web, which can do very different things if they are asked for a part of a file.
 
 use crate::{common::*, web_server::{WAYS, WebServer}};
-use runtime::{Engine, Options, QueryResult};
+use runtime::{Options, QueryResult};
 use std::time::Instant;
 
 /// Files of all kinds, larger and smaller than what's read at first. They're also in the folder.
@@ -118,7 +118,7 @@ fn mistakes() {
     }
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     // What has to be kept in memory counts.
-    let small = Engine::new(Options { query_memory: 4 << 20, threads: 1, ..options() });
+    let small = make_engine(Options { query_memory: 4 << 20, threads: 1, ..options() });
     for (way, expected) in [("whole", "which needs more memory than the limit of 4 MB allows"), ("pieces", "which needs more memory than the limit of 4 MB allows"), ("until-closed", "which needs more memory than the limit of 4 MB allows")] {
         let error = small.query(&format!("SELECT count(*) FROM '{}/{way}/large.csv'", server.url)).unwrap_err().to_string();
         assert!(error.contains(expected), "{way}: {error}");

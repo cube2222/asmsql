@@ -22,7 +22,7 @@ const FITS: i64 = 188_232_082_384_791_343;
 const TOO_MUCH: i64 = 144_115_188_075_855_872;
 
 fn engine() -> Engine {
-    Engine::new(Options { record: true, ..options() })
+    make_engine(Options { record: true, ..options() })
 }
 
 /// The rows of a query in any order, and whether something had 128 bits. Fails if any part ran twice.
@@ -153,7 +153,7 @@ fn many_files() {
     let files = (0..300).flat_map(|i| [(format!("parquet/{i:04}.parquet"), parquet.clone()), (format!("csv/{i:04}.csv"), csv.clone())]);
     let server = Server::start(files, 100);
     let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
-    let engine = Engine::new(Options { s3, record: true, ..options() });
+    let engine = make_engine(Options { s3, record: true, ..options() });
     for table in ["'s3://bucket/parquet/*.parquet'", "read_csv('s3://bucket/csv/*.csv', types = {'few': 'DECIMAL(4, 0)', 'many': 'DECIMAL(12, 2)'})"] {
         check(&engine, &format!("SELECT sum(few) FROM {table}"), &["13500"], false);
         check(&engine, &format!("SELECT sum(many) FROM {table}"), &["13500000.00"], true);
@@ -165,7 +165,7 @@ fn many_files() {
 /// `t` has 1,000 rows, whose total is 9 * 10^17. So up to ten matches for each of them fit in 64 bits. The tables `m1`, `m2` and so on have so many rows for each of the ten keys. The names
 /// of `m1` are the same as its keys.
 fn tables(options: Options) -> Engine {
-    let mut engine = Engine::new(Options { record: true, ..options });
+    let mut engine = make_engine(Options { record: true, ..options });
     let keys: Vec<i64> = (0..1000).map(|row| row % 10).collect();
     engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&keys)), ("id".into(), MemoryColumn::int64(&(0..1000).collect::<Vec<_>>())), ("x".into(), decimals(&[900_000_000_000_000; 1000], 16, 0)), ("y".into(), decimals(&[10; 1000], 3, 1))]));
     for matches in [1, 2, 3, 5, 6, 10, 11] {
@@ -341,7 +341,7 @@ fn close_to_the_limit() {
             let many_pairs = ManyPairs { enough: usize::MAX, ..Default::default() };
             let s3 = S3Options { endpoint: Some(server.url.clone()), region: Some("here".into()), sign: false, ..Default::default() };
             let optimizer = OptimizerOptions { only_large_decimals, grouping, ..Default::default() };
-            let mut engine = Engine::new(Options { record: true, optimizer, joins: JoinOptions { many_pairs, ..Default::default() }, s3, ..options() });
+            let mut engine = make_engine(Options { record: true, optimizer, joins: JoinOptions { many_pairs, ..Default::default() }, s3, ..options() });
             engine.add("t", crate::memory::table(&t));
             engine.add("u", crate::memory::table(&u));
             engine

@@ -13,7 +13,8 @@ use crate::{
     schedule::{Cancel, Stop},
     sink::{BATCH, Sink},
 };
-use compiler::{EarlyStage, grouped};
+use compiler::EarlyStage;
+use extension::grouped;
 use std::{
     sync::{Mutex, OnceLock},
     time::Duration,

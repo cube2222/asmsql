@@ -1,7 +1,7 @@
 //! The column `filename` of tables that are made of files, also for filters that keep some files closed.
 
 use crate::{
-    common::{Cell, Directory, cells, check, duckdb, expected, query_in_time},
+    common::{Cell, Directory, cells, check, duckdb, expected, make_engine, query_in_time},
     lines::{engine_with, open},
 };
 use runtime::{Cancel, Engine, Filtering, LineFormat, Options};
@@ -19,7 +19,7 @@ fn files(name: &str) -> Directory {
 }
 
 fn engine() -> Engine {
-    Engine::new(Options { threads: 3, record: true, ..Options::default() })
+    make_engine(Options { threads: 3, record: true, ..Options::default() })
 }
 
 /// How many files were opened, according to the record.
@@ -154,7 +154,7 @@ fn files_with_such_a_column() {
 fn a_broken_file_ends_the_search() {
     let directory = Directory::new("ends-search");
     let rows: String = (0..1000).map(|row| format!("{{\"id\": {row}, \"s\": \"x\", \"more\": \"{}\"}}\n", "y".repeat(400))).collect();
-    let engine = Engine::new(Options { threads: 8, ..Default::default() });
+    let engine = make_engine(Options { threads: 8, ..Default::default() });
     let path = |i: usize| directory.0.join(format!("{i:03}.json"));
     (0..40).for_each(|i| std::fs::write(path(i), &rows).unwrap());
     for broken in [29, 30] {
@@ -181,7 +181,7 @@ fn a_limit_opens_few_files() {
         std::fs::write(path(format!("part-{i:03}.parquet")), if i < 150 { &parquet[..] } else { b"nothing" }).unwrap();
     }
     for threads in [1, 4] {
-        let engine = Engine::new(Options { threads, record: true, ..Default::default() });
+        let engine = make_engine(Options { threads, record: true, ..Default::default() });
         for (pattern, first) in [("*.csv", 32), ("*.json", 32), ("part-*.parquet", 1)] {
             let table = format!("'{}'", path(pattern.into()).display());
             for (sql, rows, most) in [

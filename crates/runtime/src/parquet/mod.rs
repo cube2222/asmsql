@@ -4,6 +4,7 @@ mod answers;
 mod column;
 pub mod content;
 mod index;
+mod item_texts;
 mod lists;
 mod metadata;
 mod pages;
@@ -16,23 +17,10 @@ mod text;
 pub mod thrift;
 mod wide;
 
-use crate::{
-    START_MEMORY, Error, Facts, Result, Schema, Type, Zone,
-    broken::{reading, require},
-    batch::SameTexts,
-    limit::{Counted, ReadMemory},
-    outputs::{Outputs, OutputsBuffers},
-    sink::BATCH,
-    storage::{BoxFuture, End, Storage, USUAL_FOOTER},
-};
-use extension::{
-    BestPieces, Chosen, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart, ListQuestion, ListValue, ListValues, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch,
-    ReadWith, Reader, Reading, SeveralFiles, Start, Statistics, StoredColumn, Table, TableColumns, Thread, Values as ColumnValues, Wanted, WantedColumn, WrongOption, sample,
-};
 use answers::Questions;
 use column::{Buffers as ColumnBuffers, ColumnReader};
-use compiler::{ColumnBatch, ColumnType, StructFields, UnsupportedColumn, grouped};
 use content::{PADDING, PageBuffer};
+use item_texts::{ItemBuffers, ItemTexts};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
 use parts::{Opening, Part, PartOptions, Sharing, Work};
 use lists::{ListBuffers, ListReader, Values};
@@ -43,6 +31,12 @@ pub use runs::bits_at;
 use runs::Definition;
 use search::Searches;
 use ::kernels::generate::{decode::Conversion, lists::values_of};
+use extension::{
+    BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, End, Error, Facts, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart,
+    ListValue, ListValues, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch, ReadMemory, ReadWith,
+    Reader, Reading, Result, START_MEMORY, Schema, SeveralFiles, Start, Statistics, Storage, StoredColumn, StructFields, Table, TableColumns, Thread, Type, USUAL_END,
+    UnsupportedColumn, Values as ColumnValues, Wanted, WantedColumn, WrongOption, Zone, grouped, reading, require, sample,
+};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -62,7 +56,7 @@ use wide::{WideKind, kind_of};
 pub struct Buffers {
     numbers: ColumnBuffers,
     text: TextBuffers,
-    outputs: OutputsBuffers,
+    items: ItemBuffers,
     lists: ListBuffers,
     present: PresentBuffers,
     /// The dictionary, if somebody has looked at it before the column is read.
@@ -430,7 +424,7 @@ impl Opener for ParquetOpener {
     fn open(self: Arc<Self>, file: Arc<dyn Storage>) -> BoxFuture<extension::Result<OpenFile>> {
         Box::pin(async move {
             let error = |source| Error::Io { name: file.name(), source };
-            let mut end = file.read_end(USUAL_FOOTER).await.map_err(error)?;
+            let mut end = file.read_end(USUAL_END).await.map_err(error)?;
             let footer_len = footer_len(&end.bytes)?;
             if end.bytes.len() < footer_len + TAIL {
                 end = file.read_end(footer_len + TAIL).await.map_err(error)?;
@@ -533,7 +527,6 @@ struct ParquetReader<'s> {
     table: Arc<ParquetTable>,
     skipping: Skipping,
     /// For questions about lists of texts.
-    same_texts: SameTexts<'s>,
     /// How many morsels there are.
     count: usize,
     with: ReadWith<'s>,
@@ -595,9 +588,7 @@ impl Table for ParquetTable {
         let table = self.clone();
         let part = move |(morsel, fetch): (Morsel, Fetch)| Ok((extension::Part { file: morsel.file, of_table: table.parts_in(&morsel), own: Box::new(OwnPart { morsel, data: None }), data: None }, fetch));
         let parts = self.narrowed(morsels, wanted, skipping.clone(), progress).map(part).boxed();
-        let asked = wanted.columns.iter().flat_map(|column| &column.needs.questions).filter_map(ListQuestion::text).cloned();
-        let same_texts = SameTexts::new(asked, with.memory);
-        let reader = Box::new(ParquetReader { table: self.clone(), skipping, same_texts, count, with });
+        let reader = Box::new(ParquetReader { table: self.clone(), skipping, count, with });
         Reading { parts, reader, count: Some(count), may_share: true, numbers: Some(numbers), each, ahead: [start, room], in_order: false }
     }
 
@@ -888,7 +879,7 @@ impl ParquetTable {
         &self,
         mut morsel: Morsel,
         data: &Fetched,
-        ParquetReader { skipping, same_texts, with: ReadWith { wanted: of_table, progress, .. }, .. }: &ParquetReader,
+        ParquetReader { skipping, with: ReadWith { wanted: of_table, progress, .. }, .. }: &ParquetReader,
         columns: &[WantedColumn],
         buffers: &mut Vec<Buffers>,
         memory: &ReadMemory,
@@ -926,7 +917,7 @@ impl ParquetTable {
         let mut work = Work::new(parts, count);
         // Usually, the parts are in order, and this only happens once.
         while !work.parts.is_empty() {
-            let mut batch = self.readers(&morsel, data, same_texts, &wanted, buffers, memory, std::mem::take(&mut searched))?;
+            let mut batch = self.readers(&morsel, data, &wanted, buffers, memory, std::mem::take(&mut searched))?;
             let mut next = 0;
             while let Some(part) = work.next(next) {
                 next = part.number + 1;
@@ -1001,7 +992,6 @@ impl ParquetTable {
         &'b self,
         morsel: &'b Morsel,
         data: &'b Fetched,
-        same_texts: &'b SameTexts,
         wanted: &Needed<'b>,
         buffers: &'b mut [Buffers],
         memory: &'b ReadMemory,
@@ -1014,7 +1004,7 @@ impl ParquetTable {
         for ((WantedColumn { number, ty, needs }, range), buffers) in wanted.iter().zip(places.iter().copied()).zip(buffers) {
             let (column, ty) = (&self.columns[*number], *ty);
             let place = Place { file, column };
-            let Buffers { numbers, text, outputs: output_buffers, lists, present, pages: counted, fixed, .. } = buffers;
+            let Buffers { numbers, text, items, lists, present, pages: counted, fixed, .. } = buffers;
             fixed.grow_to(FIXED, memory);
             let mut pages = |has: HasLevels, is_sampled: bool| -> Result<Vec<Page>> {
                 if let Some(pages) = searched.remove(number) {
@@ -1050,14 +1040,9 @@ impl ParquetTable {
                     // The values can be lists as well.
                     let questions = if nesting.lists.len() == 1 { Questions::new(of, &needs.questions, answers) } else { None };
                     let values = if of.is_text() {
-                        let is_same = |value: &ListValue| {
-                            let ListValue::Text(text) = value else { unreachable!("it's compared with texts") };
-                            (Some(same_texts.get(text)), None, ColumnType::Int32)
-                        };
-                        let mut of_texts: Vec<_> = questions.iter().flat_map(|questions| questions.wanted.iter().map(is_same)).collect();
-                        of_texts.push((None, None, ColumnType::Text));
-                        let plain = of_texts.len() - 1;
-                        Values::Text(Box::new(TextReader::new(None, kind_of(of, *conversion, true), pages, text, memory)), Outputs::new(of_texts, output_buffers, memory), plain)
+                        let text_of = |value: &ListValue| if let ListValue::Text(text) = value { text.clone() } else { unreachable!("it's compared with texts") };
+                        let asked = questions.iter().flat_map(|questions| questions.wanted.iter().map(text_of)).collect();
+                        Values::Text(Box::new(ItemTexts::new(TextReader::new(None, kind_of(of, *conversion, true), pages, text, memory), asked, items, memory)))
                     } else {
                         Values::Numbers(Box::new(ColumnReader::new(of.stored(), *physical, *conversion, None, pages, numbers, memory)))
                     };
@@ -1281,6 +1266,12 @@ impl ReadBatch for RowGroupBatch<'_> {
         };
         Ok(reading(|| place.to_string(), read)?)
     }
+}
+
+/// For tests that aren't about memory.
+#[cfg(test)]
+fn unlimited() -> &'static ReadMemory<'static> {
+    Box::leak(Box::new(ReadMemory::new(&extension::Unlimited)))
 }
 
 #[cfg(test)]

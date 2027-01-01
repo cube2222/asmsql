@@ -1,7 +1,7 @@
 //! Functions where random queries aren't enough, because single values matter.
 
 use crate::{common::*, expressions::check_rows_and_batches};
-use runtime::{Engine, Error, MemoryColumn, MemoryTable, Options, Type, Value};
+use runtime::{Error, MemoryColumn, MemoryTable, Options, Type, Value};
 use std::collections::BTreeMap;
 
 fn float_column(values: impl IntoIterator<Item = f64>) -> MemoryColumn {
@@ -20,7 +20,7 @@ fn column(columns: &[(&str, MemoryColumn)], sql: &str) -> Result<Vec<String>, Er
 #[test]
 fn too_much_new_text() {
     const ROWS: i32 = 5000;
-    let mut engine = Engine::new(Options { threads: 3, query_memory: 100 << 20, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, query_memory: 100 << 20, ..Default::default() });
     let numbers = |of: fn(i32) -> i32| MemoryColumn::typed(Type::Int32, &(0..ROWS).map(|row| of(row) as i64).collect::<Vec<_>>());
     let text = MemoryColumn::text(&(0..ROWS).map(|row| Some(format!("{}", row % 10))).collect::<Vec<_>>());
     engine.add("t", MemoryTable::new(vec![("few".into(), numbers(|row| row % 100)), ("many".into(), numbers(|row| 500_000_000 - row)), ("s".into(), text)]));

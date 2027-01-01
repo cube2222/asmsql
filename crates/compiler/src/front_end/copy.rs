@@ -8,7 +8,8 @@
 //! ```
 
 use super::{Output, making_json, script::Tokens, types, unsupported};
-use crate::{CsvField, Error, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of, print::grouped};
+use crate::{CsvField, Error, Expr, Facts, Origin, Plan, Program, Query, Replace, Result, TextFunction, Type, lists::values_of};
+use extension::grouped;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 use std::collections::HashSet;
 

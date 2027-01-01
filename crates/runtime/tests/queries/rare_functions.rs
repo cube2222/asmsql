@@ -1,10 +1,11 @@
 //! Functions and operators that few queries need, mostly compared with DuckDB: `format` and `printf`, `a && b` for lists, `strip_accents`, `isnan` and so on.
 
+use crate::common::make_engine;
 use crate::{conveniences::{check_errors_of, rows}, subqueries::compare_fixed};
-use runtime::{Engine, Options};
+use runtime::Options;
 
 fn run(sql: &str) -> String {
-    let engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let engine = make_engine(Options { threads: 2, ..Default::default() });
     rows(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}")).1.join("|")
 }
 
@@ -20,7 +21,7 @@ fn formats() {
     ]);
     // In PostgreSQL, where null is an empty text.
     assert_eq!(run("SELECT format('%s of %s', 1, NULL), format('%2$s %1$s', 5, 'a'), format('100%%'), format('%10s|%-5s|', 'a', 'b'), format('%s', 1.5)"), "1 of  a 5 100%          a|b    | 1.5");
-    check_errors_of(&Engine::new(Options { threads: 1, ..Default::default() }), &[
+    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[
         ("SELECT format('{} {}', 1)", "there's no value number 2"),
         ("SELECT format('{:e}', 1.5)", "it can only have `{}`"),
         ("SELECT format('}')", "a `}` without a `{`"),
@@ -45,7 +46,7 @@ fn operators_for_lists() {
     // Only DataFusion has these.
     assert_eq!(run("SELECT list_sort(array_union([1, NULL, 1], [2, NULL])), array_except([1, NULL, 1, 3], [2, 3]), array_except([1, NULL, 1, 3], [2, NULL]), array_except([1], [1]), array_union(['a'], ['b', 'a'])"), "[1, 2, NULL] [1, NULL] [1, 3] [] [a, b]");
     assert_eq!(run("SELECT array_union(l, [5]), array_except(l, [2]), array_except([2], l) FROM (VALUES ([1, 2]), ([2, NULL]), (NULL), ([])) AS t (l)"), "[1, 2, 5] [1] []|[2, 5, NULL] [NULL] []|NULL NULL NULL|[5] [] [2]");
-    check_errors_of(&Engine::new(Options { threads: 1, ..Default::default() }), &[("SELECT 'a' && 'b'", "it's about VARCHAR and not a list"), ("SELECT 5 @> 6", "INTEGER and not JSON")]);
+    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[("SELECT 'a' && 'b'", "it's about VARCHAR and not a list"), ("SELECT 5 @> 6", "INTEGER and not JSON")]);
 }
 
 #[test]
@@ -58,5 +59,5 @@ fn other_functions() {
     // As in PostgreSQL.
     assert_eq!(run("SELECT make_interval(1, 2, 3, 4, 5, 6, 7.5), make_interval(days => 10, hours => 5), make_interval(secs => 1.5), make_interval()"), "1 year 2 months 25 days 05:06:07.5 10 days 05:00:00 00:00:01.5 00:00:00");
     assert_eq!(run("SELECT DATE '2024-01-31' + make_interval(months => n), DATE '2024-01-31' + make_interval(0, 0, n) FROM (VALUES (1), (13)) AS t (n)"), "2024-02-29 00:00:00 2024-02-07 00:00:00|2025-02-28 00:00:00 2024-05-01 00:00:00");
-    check_errors_of(&Engine::new(Options { threads: 1, ..Default::default() }), &[("SELECT make_interval(1, 2, 3, 4, 5, 6, 7, 8)", "too many arguments"), ("SELECT make_interval(foo => 5)", "its arguments are called years, months")]);
+    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[("SELECT make_interval(1, 2, 3, 4, 5, 6, 7, 8)", "too many arguments"), ("SELECT make_interval(foo => 5)", "its arguments are called years, months")]);
 }

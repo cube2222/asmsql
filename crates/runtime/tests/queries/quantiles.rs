@@ -108,7 +108,7 @@ fn engines() -> Vec<(&'static str, Engine)> {
     let groups = GroupOptions { strategy: Strategy::Adaptive, table_size: 0, hash_mask: 0xc0fc_0000, ..Default::default() };
     // Parts that small have several groups, or are a small piece of one. And everything that needs a sample has enough rows for it.
     let tiny = SortOptions { part_size: 100, ..Default::default() };
-    let engine = |sort, groups| Engine::new(Options { threads: 3, sort, groups, ..Default::default() });
+    let engine = |sort, groups| make_engine(Options { threads: 3, sort, groups, ..Default::default() });
     vec![
         ("default", engine(SortOptions::default(), GroupOptions::default())),
         ("tiny parts", engine(tiny.clone(), GroupOptions::default())),

@@ -1,8 +1,8 @@
 //! Picks some of the values of a column, given their positions or their rows.
 
 use crate::{cached::decode, generate::decode::Decoder};
-use extension::{BATCH, ColumnType, ROWS_PER_STEP};
-use std::ops::Range;
+use extension::{BATCH, ColumnBatch, ColumnType, ROWS_PER_STEP};
+use std::{ops::Range, ptr::null, slice::from_raw_parts};
 
 /// Kernels work on this many values at once, so there has to be room for more than a batch.
 pub const ROOM: usize = BATCH + ROWS_PER_STEP;
@@ -67,5 +67,73 @@ pub fn find_present(valid: &[u8], first: usize, rows: &[u32], range: Range<usize
             positions.push(count.wrapping_add(before(row)));
         }
         bits[i / 8] |= bit << (i % 8);
+    }
+}
+
+/// Copies the values at some positions to the start of a buffer, which needs room for 7 more.
+///
+/// # Safety
+/// There have to be values at all of these positions.
+pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: &[u32], to: &mut [u8]) {
+    let kernel = decode(Decoder::Gather { ty });
+    let (groups, rest) = positions.as_chunks::<ROWS_PER_STEP>();
+    let (many, last) = to.split_at_mut(groups.len() * ROWS_PER_STEP * ty.width());
+    if !groups.is_empty() {
+        unsafe { kernel(from, groups.len(), groups.as_ptr().cast_mut().cast(), many.as_mut_ptr()) };
+    }
+    if let Some(first) = rest.first() {
+        // The kernel always takes 8 of them.
+        let mut group = [*first; ROWS_PER_STEP];
+        group[..rest.len()].copy_from_slice(rest);
+        assert!(last.len() >= ROWS_PER_STEP * ty.width());
+        unsafe { kernel(from, 1, group.as_mut_ptr().cast(), last.as_mut_ptr()) };
+    }
+}
+
+/// Values that were picked from others.
+#[derive(Default)]
+pub struct Picked {
+    pub values: Vec<u8>,
+    pub valid: Vec<u8>,
+}
+
+impl Picked {
+    /// Takes other numbers, but not more than a batch.
+    pub fn numbers(&mut self, numbers: impl Iterator<Item = i32>) -> ColumnBatch {
+        self.values.clear();
+        numbers.for_each(|number| self.values.extend(number.to_le_bytes()));
+        self.values.resize((BATCH + ROWS_PER_STEP) * size_of::<i32>(), 0);
+        ColumnBatch { values: self.values.as_ptr(), valid: null() }
+    }
+
+    /// Picks the values at some positions.
+    pub fn pick(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
+        self.values.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
+        unsafe { gather(ty, from.values, positions, &mut self.values) };
+        if from.valid.is_null() {
+            return ColumnBatch { values: self.values.as_ptr(), valid: null() };
+        }
+        unsafe { pick_bits(from.valid, positions, &mut self.valid) };
+        ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
+    }
+
+    /// The opposite: puts values at some positions of a batch. There's anything at the others.
+    pub fn put_back(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
+        let width = ty.width();
+        self.values.resize((BATCH + ROWS_PER_STEP) * width, 0);
+        let values = unsafe { from_raw_parts(from.values, positions.len() * width) };
+        for (value, at) in values.chunks_exact(width).zip(positions) {
+            self.values[*at as usize * width..][..width].copy_from_slice(value);
+        }
+        if from.valid.is_null() {
+            return ColumnBatch { values: self.values.as_ptr(), valid: null() };
+        }
+        self.valid.clear();
+        self.valid.resize(BATCH.div_ceil(64) * 8, 0);
+        for (i, at) in positions.iter().enumerate() {
+            let bit = unsafe { *from.valid.add(i / 8) } >> (i % 8) & 1;
+            self.valid[*at as usize / 8] |= bit << (at % 8);
+        }
+        ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
     }
 }

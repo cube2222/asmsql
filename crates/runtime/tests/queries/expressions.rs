@@ -7,7 +7,7 @@ use compiler::{
     DAY,
     Error::{DivisionByZero, NotConverted, OutOfRange, SumOverflow, TooLarge},
 };
-use runtime::{Engine, Error::Compiler, Filtering, MemoryColumn, MemoryTable, Options, Type, Value};
+use runtime::{Error::Compiler, Filtering, MemoryColumn, MemoryTable, Options, Type, Value};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -1944,7 +1944,7 @@ fn failures_in_sides_with_limits() {
     let numbers: Vec<i64> = (0..ROWS).collect();
     let texts: Vec<Option<String>> = numbers.iter().map(|k| Some(if k % 1000 < 2 { "none".into() } else { k.to_string() })).collect();
     let mut engines = sorting_engines();
-    engines.push(("filters together", Engine::new(Options { threads: 3, filtering: Filtering::Together, ..Default::default() }).into()));
+    engines.push(("filters together", make_engine(Options { threads: 3, filtering: Filtering::Together, ..Default::default() }).into()));
     let columns = || vec![("k".to_string(), MemoryColumn::typed(Type::Int32, &numbers)), ("s".to_string(), MemoryColumn::text(&texts))];
     engines.iter_mut().for_each(|(_, engine)| engine.add("t", MemoryTable::new(columns())));
     // The first one fails where `k` is large, and the second one for two of 1,000 rows. The others do the same, but never fail.
@@ -1994,7 +1994,7 @@ fn failures_after_the_first_rows() {
         duckdb(&format!("COPY ({select}) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE {});\n", path.display(), 2048 * (1 + round)));
         let mut engines = vec![("default", engine())];
         for (name, filtering) in [("filters first", Filtering::First), ("in any order", Filtering::AnyOrder), ("together", Filtering::Together)] {
-            engines.push((name, Engine::new(Options { threads: 1 + round % 4, filtering, ..Default::default() })));
+            engines.push((name, make_engine(Options { threads: 1 + round % 4, filtering, ..Default::default() })));
         }
         engines.iter_mut().for_each(|(_, engine)| engine.add("t", engine.open(&[&path]).unwrap()));
         for (filter, passes) in [
@@ -2160,7 +2160,7 @@ fn long_lists() {
     let path = directory.0.join("t.parquet");
     duckdb(&format!("{setup}COPY t TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
     let mut engines = [("in memory, together", Filtering::Together), ("in memory, filters first", Filtering::First)].map(|(name, filtering)| {
-        let mut engine = Engine::new(Options { threads: 3, filtering, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, filtering, ..Default::default() });
         engine.add("t", table(&columns));
         (name, engine.into())
     }).into_iter().collect::<Vec<(_, InTime)>>();

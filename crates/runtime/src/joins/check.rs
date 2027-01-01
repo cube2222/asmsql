@@ -8,12 +8,8 @@ use super::{
     lookup::KeyKernel,
     table::StoredTable,
 };
-use crate::{
-    Result,
-    batch::{Batch, Filtering, Filters, Picked, TextKernels},
-    limit::QueryMemory,
-    sink::{BATCH, NO_STATE},
-};
+use crate::{Result, batch::{Batch, Filtering, Filters, TextKernels}, limit::QueryMemory, sink::{BATCH, NO_STATE}};
+use ::kernels::pick::Picked;
 use compiler::{Best, ColumnBatch, PairFilter, PipelineColumn, ROWS_PER_STEP, RangeEnd, Scan, SecondEnd};
 
 /// What all threads share.

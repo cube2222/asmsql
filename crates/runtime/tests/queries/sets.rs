@@ -4,7 +4,7 @@
 
 use crate::{common::*, subqueries::compare_fixed};
 use compiler::Error;
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type};
+use runtime::{MemoryColumn, MemoryTable, Options, Type};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -143,7 +143,7 @@ fn in_joins() {
 #[test]
 fn sides_that_fail_in_joins() {
     for threads in [1, 3] {
-        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        let mut engine = make_engine(Options { threads, ..Default::default() });
         let numbers = |rows: i64| MemoryColumn::int64(&(0..rows).collect::<Vec<_>>());
         engine.add("t", MemoryTable::new(vec![("x".into(), numbers(100_000))]));
         engine.add("few", MemoryTable::new(vec![("x".into(), numbers(10))]));
@@ -162,7 +162,7 @@ fn nulls_of_calculated_columns_in_joins() {
     const ROWS: i64 = 100_000;
     let has_value = |x: &i64| x % 2 == x / 2048 % 2;
     for threads in [1, 3] {
-        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        let mut engine = make_engine(Options { threads, ..Default::default() });
         engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..ROWS).collect::<Vec<_>>()))]));
         let side = "SELECT x, CASE WHEN x % 2 = x // 2048 % 2 THEN x + 1 END AS y FROM t";
         let sum: i64 = (0..ROWS).filter(has_value).map(|x| x + 1).sum();
@@ -179,7 +179,7 @@ fn nulls_of_calculated_columns_in_joins() {
 fn limits_over_unions_in_joins() {
     const ROWS: usize = 300_000;
     for threads in [1, 3] {
-        let mut engine = Engine::new(Options { threads, ..Default::default() });
+        let mut engine = make_engine(Options { threads, ..Default::default() });
         engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..ROWS as i64).collect::<Vec<_>>()))]));
         let union = "(SELECT x, 1 AS side FROM t UNION ALL SELECT x, 2 FROM t) AS u";
         for limit in [10, ROWS / 2, ROWS + 5, ROWS + ROWS / 2, 3 * ROWS] {
@@ -288,7 +288,7 @@ fn sides_that_are_very_different() {
 /// Without `ORDER BY`, the rows of the first side come first, and those of each side in their order.
 #[test]
 fn rows_stay_in_order() {
-    let mut engine = Engine::new(Options { threads: 3, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, ..Default::default() });
     let numbers = |from: i64| MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(from..from + 100_000).collect::<Vec<_>>()))]);
     engine.add("a", numbers(0));
     engine.add("b", numbers(1_000_000));
@@ -308,7 +308,7 @@ fn skipped_rows_do_not_hide_failures() {
     let directory = Directory::new("sets-failures");
     let path = directory.0.join("t.parquet");
     duckdb(&format!("COPY (SELECT range AS x FROM range(20000)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 2048);\n", path.display()));
-    let mut engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Default::default() });
     engine.add("t", engine.open(&[&path]).unwrap());
     let run = |sql: &str| engine.query(sql).map(|result| rows(&result));
     let best = |y: &str| format!("SELECT x, x AS y FROM t UNION ALL SELECT x, {y} FROM t ORDER BY x, y LIMIT 3");
@@ -322,7 +322,7 @@ fn skipped_rows_do_not_hide_failures() {
 /// People generate such queries.
 #[test]
 fn many_sides() {
-    let mut engine = Engine::new(Options { threads: 2, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 2, ..Default::default() });
     engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&(0..1000).collect::<Vec<_>>()))]));
     for (op, rows) in [("UNION ALL", 300), ("UNION", 102)] {
         for sides in [100, 1000] {
@@ -337,7 +337,7 @@ fn many_sides() {
 
 #[test]
 fn what_is_not_possible() {
-    let mut engine = Engine::new(Options::default());
+    let mut engine = make_engine(Options::default());
     engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int64(&[1, 2])), ("d".into(), MemoryColumn::typed(Type::Date, &[1, 2]))]));
     let error = |sql: &str| engine.query(sql).map(|result| result.rows.len()).unwrap_err();
     assert!(matches!(error("SELECT x, d FROM t UNION SELECT x FROM t"), runtime::Error::Compiler(Error::DifferentColumns(2, 1))));

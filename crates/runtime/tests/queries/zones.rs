@@ -22,7 +22,7 @@ fn zone(name: &str) -> Zone {
 }
 
 fn engine_in(zone: Zone) -> Engine {
-    Engine::new(Options { time_zone: zone, ..options() })
+    make_engine(Options { time_zone: zone, ..options() })
 }
 
 /// When the clocks changed in these years.
@@ -351,7 +351,7 @@ fn filters_around_changes() {
                 let file = write(&columns, start..(start + 150).min(times.len()), Contents::Same, &mut random);
                 Arc::new(InMemory(Arc::new(file.bytes))) as Arc<dyn runtime::Storage>
             }).collect();
-            let mut engine = Engine::new(Options { time_zone: zone, enough_known: if part == 0 { 0 } else { 500_000 }, ..options() });
+            let mut engine = make_engine(Options { time_zone: zone, enough_known: if part == 0 { 0 } else { 500_000 }, ..options() });
             engine.add("t", engine.open_storage(files).unwrap());
             engines.push(engine);
         }

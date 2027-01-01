@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 fn groups_of_groups() {
     const ROWS: i64 = 1_500_000;
     // Then the first groups all come from the same table.
-    let mut engine = Engine::new(Options { threads: 1, groups: GroupOptions { table_size: 1 << 30, ..Default::default() }, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 1, groups: GroupOptions { table_size: 1 << 30, ..Default::default() }, ..Default::default() });
     let column = |value: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..ROWS).map(value).collect::<Vec<_>>());
     engine.add("t", MemoryTable::new(vec![("a".into(), column(&|row| row * 7919 % ROWS)), ("b".into(), column(&|row| row * 104_729 % ROWS)), ("c".into(), column(&|row| row % 2))]));
     let groups = |sql: &str| {
@@ -332,7 +332,7 @@ fn texts_of_groups_that_were_passed_on() {
         ("x".into(), MemoryColumn::int64(&(0..ROWS).map(|row| number(row) as i64 % 2).collect::<Vec<_>>())),
     ];
     let engine = |groups: GroupOptions, spill: SpillOptions| {
-        let mut engine = Engine::new(Options { groups, spill, ..options() });
+        let mut engine = make_engine(Options { groups, spill, ..options() });
         engine.add("t", MemoryTable::new(columns.clone()));
         engine
     };

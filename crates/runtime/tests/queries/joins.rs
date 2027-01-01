@@ -56,24 +56,24 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
     options.push(("groups first".into(), JoinOptions { groups_first: GroupsFirst::Always, ..default.clone() }, Filtering::Adaptive));
     options.push(("groups first, by rows".into(), JoinOptions { groups_first: GroupsFirst::Always, by_row: ByRows::Always, rule: random_rule(seed + 50), ..default.clone() }, Filtering::First));
     options.push(("groups first now and then".into(), JoinOptions { groups_first: GroupsFirst::Random(seed), rule: random_rule(seed + 60), ..default.clone() }, Filtering::AnyOrder));
-    let engine = |joins, filtering| Engine::new(Options { threads: 3, joins, filtering, ..Default::default() });
+    let engine = |joins, filtering| make_engine(Options { threads: 3, joins, filtering, ..Default::default() });
     let mut engines: Vec<(String, Engine)> = options.into_iter().map(|(name, joins, filtering)| (name, engine(joins, filtering))).collect();
     // Tables for these groups are full all the time, and then the groups either go on, or to partitions.
     for (name, few_shared) in [("go on", 101), ("go to partitions", 0)] {
         let joins = JoinOptions { groups_first: GroupsFirst::Always, rule: random_rule(seed + 70), ..default.clone() };
         let groups = GroupOptions { table_size: 0, few_shared, ..Default::default() };
-        engines.push((format!("groups first, which {name}"), Engine::new(Options { threads: 3, joins, groups, ..Default::default() })));
+        engines.push((format!("groups first, which {name}"), make_engine(Options { threads: 3, joins, groups, ..Default::default() })));
     }
     // All pairs that a condition is about are compared first, but not all engines can store those that match.
     for (name, most, joins) in [("pairs first", usize::MAX - 1, default.clone()), ("pairs first in random orders", usize::MAX - 1, JoinOptions { rule: random_rule(seed + 80), ..default.clone() }), ("pairs first, mostly in vain", 20, default.clone())] {
         let optimizer = OptimizerOptions { pairs: ComparingPairs::UpTo(most), ..Default::default() };
-        engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
+        engines.push((name.into(), make_engine(Options { threads: 3, joins, optimizer, ..Default::default() })));
     }
     // Tables are grouped before they are joined wherever that's possible. Or joins stop after some pairs, but these are too few to do anything about it.
     let always = |seed: u64| OptimizerOptions { grouping: GroupingTables::Always(seed), ..Default::default() };
     let stopping = JoinOptions { many_pairs: ManyPairs { enough: 100, far_more: 0, far_longer: 0.0 }, ..default.clone() };
     for (name, optimizer, joins) in [("tables grouped first", always(seed), default.clone()), ("tables grouped first, in random orders", always(seed + 1), JoinOptions { rule: random_rule(seed + 90), ..default.clone() }), ("stops after some pairs", OptimizerOptions::default(), stopping)] {
-        engines.push((name.into(), Engine::new(Options { threads: 3, joins, optimizer, ..Default::default() })));
+        engines.push((name.into(), make_engine(Options { threads: 3, joins, optimizer, ..Default::default() })));
     }
     // All tables that can be are on disk, and loaded as a whole, or in several parts.
     for (name, joins) in [
@@ -82,7 +82,7 @@ fn joining_engines(seed: u64) -> Vec<(String, Engine)> {
         ("on disk, bad hashes", JoinOptions { rule: random_rule(seed + 120), largest_round: 100_000, hash_mask: 0xc000_0000_0000_001f, ..default.clone() }),
         ("on disk, only some", JoinOptions { rule: random_rule(seed + 130), largest_round: 100_000, on_disk: Some(seed), ..default }),
     ] {
-        engines.push((name.into(), Engine::new(Options { threads: 3, joins, spill: all_on_disk(1 << 20), record: true, ..Default::default() })));
+        engines.push((name.into(), make_engine(Options { threads: 3, joins, spill: all_on_disk(1 << 20), record: true, ..Default::default() })));
     }
     random::some_of(seed, engines)
 }
@@ -967,7 +967,7 @@ fn random_cycles() {
                 found.fetch_add(finished.last().is_some_and(|finished| has_gained(joins, &finished.stage)) as usize, Relaxed);
                 rule(joins, finished, estimates)
             });
-            Engine::new(Options { threads: 3, joins: JoinOptions { rule, ..Default::default() }, ..Default::default() })
+            make_engine(Options { threads: 3, joins: JoinOptions { rule, ..Default::default() }, ..Default::default() })
         };
         for (name, mut engine) in joining_engines(seed).into_iter().chain([("random order, counted".to_string(), counted)]) {
             tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
@@ -986,7 +986,7 @@ fn pairs_that_nobody_needs() {
     let ints = |values: &[i64]| MemoryColumn::typed(Type::Int32, values);
     let options = [ComparingPairs::Adaptive, ComparingPairs::UpTo(usize::MAX - 1), ComparingPairs::UpTo(1)];
     for pairs in options {
-        let mut engine = Engine::new(Options { threads: 2, optimizer: OptimizerOptions { pairs, ..Default::default() }, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 2, optimizer: OptimizerOptions { pairs, ..Default::default() }, ..Default::default() });
         // The second row of `a` can't be converted, but it has no match in `c`. The third one has two matches in `b`.
         engine.add("a", MemoryTable::new(vec![("k".into(), ints(&[1, 2, 3])), ("s".into(), text(&["1", "x", "2"]))]));
         engine.add("b", MemoryTable::new(vec![("s".into(), text(&["1", "2", "22"]))]));
@@ -1087,7 +1087,7 @@ fn ranges_over_large_tables() {
         ("the other one comes last", JoinOptions { rule: with_last(1), ..default }),
     ];
     for (name, joins) in options {
-        let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, joins, ..Default::default() });
         tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
         for (sql, expected) in queries.iter().zip(&expected) {
             check(&format!("{sql} -- {name}"), engine.query(sql), expected);
@@ -1118,7 +1118,7 @@ fn marks_of_large_tables() {
     let expected = expected(&setup, &queries);
     for (threads, last) in [(3, 1), (1, 1), (3, 0)] {
         let joins = JoinOptions { rule: with_last(last), ..Default::default() };
-        let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+        let mut engine = make_engine(Options { threads, joins, ..Default::default() });
         tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
         for (sql, expected) in queries.iter().zip(&expected) {
             check(&format!("{sql} -- {threads} threads, table {last} comes last"), engine.query(sql), expected);
@@ -1164,7 +1164,7 @@ fn few_groups_of_many_pairs() {
     let query = "SELECT g, count(*), sum(x) FROM a JOIN b USING (k) GROUP BY g";
     let run = |merge_early: MergeEarly, query_memory: usize| {
         let groups = GroupOptions { strategy: Strategy::Partition, merge_early, ..Default::default() };
-        let mut engine = Engine::new(Options { threads: 3, groups, query_memory, optimizer: with_all_pairs(), ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, groups, query_memory, optimizer: with_all_pairs(), ..Default::default() });
         let a = vec![("k".into(), numbers(2000, &|i| i % 2)), ("g".into(), numbers(2000, &|i| i))];
         let b = vec![("k".into(), numbers(20_000, &|i| i % 2)), ("x".into(), numbers(20_000, &|i| i * 7919 % 10_007))];
         engine.add("a", MemoryTable::new(a));
@@ -1278,7 +1278,7 @@ fn aggregates_over_ranges() {
             ("all pairs", JoinOptions { running: false, ..default }),
         ];
         for (name, joins) in options {
-            let mut engine = Engine::new(Options { threads: 3, joins, ..Default::default() });
+            let mut engine = make_engine(Options { threads: 3, joins, ..Default::default() });
             NAMES.iter().zip(&tables).for_each(|(name, columns)| engine.add(*name, table(columns)));
             for (sql, expected) in queries.iter().zip(&expected) {
                 check(&format!("{sql} -- {name}, seed {seed}"), engine.query(sql), expected);
@@ -1362,7 +1362,7 @@ fn groups_by_columns_of_stored_tables() {
     for (by_row, rule, threads) in [(ByRows::Always, None, 3), (ByRows::Always, Some(3), 1), (ByRows::Always, Some(8), 4), (ByRows::Adaptive, None, 3), (ByRows::Never, None, 2)] {
         let joins = JoinOptions { by_row, ..Default::default() };
         let joins = if let Some(seed) = rule { JoinOptions { rule: random_rule(seed), ..joins } } else { joins };
-        let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+        let mut engine = make_engine(Options { threads, joins, ..Default::default() });
         tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
         for (query, expected) in queries.iter().zip(&expected) {
             check(&format!("{query} -- {by_row:?}, {rule:?}"), engine.query(query), expected);
@@ -1449,7 +1449,7 @@ fn random_joins_by_code() {
                 // With such a small limit, it often gives up on a dictionary, but not in all row groups.
                 setup += &format!("COPY {name} TO '{}' (ROW_GROUP_SIZE {row_groups}, DICTIONARY_SIZE_LIMIT {});\n", path(name), random.pick(&[50, 100_000]));
             } else {
-                let mut writer = Engine::new(Options::default());
+                let mut writer = make_engine(Options::default());
                 writer.add("t", table(columns));
                 writer.run_all(&format!("COPY t TO '{}' (ROW_GROUP_SIZE {row_groups})", path(name)), &runtime::Cancel::new(), |_| {}).unwrap();
             }
@@ -1463,7 +1463,7 @@ fn random_joins_by_code() {
         let results = results(&setup, &asked.iter().map(|asked| asked.all().clone()).collect::<Vec<_>>());
         let (asked, expected) = that_duckdb_can_run(asked, results, |asked| asked.all());
         let engine = |by_code: ByCode, rule: JoinRule, filtering: Filtering, threads: usize| {
-            let mut engine = Engine::new(Options { threads, joins: JoinOptions { by_code, rule, ..Default::default() }, filtering, ..Default::default() });
+            let mut engine = make_engine(Options { threads, joins: JoinOptions { by_code, rule, ..Default::default() }, filtering, ..Default::default() });
             NAMES.iter().for_each(|name| engine.add(*name, engine.open(&[path(name)]).unwrap()));
             engine
         };
@@ -1492,7 +1492,7 @@ fn keys_with_codes() {
         path("a"), path("b")
     ));
     for (by_code, threads) in [(ByCode::Always, 1), (ByCode::Always, 3), (ByCode::Adaptive, 1), (ByCode::Never, 1)] {
-        let engine = Engine::new(Options { threads, joins: JoinOptions { by_code, rule: with_last(0), ..Default::default() }, ..Default::default() });
+        let engine = make_engine(Options { threads, joins: JoinOptions { by_code, rule: with_last(0), ..Default::default() }, ..Default::default() });
         let (a, b) = (format!("'{}' AS a", path("a")), format!("'{}' AS b", path("b")));
         for (sql, expected) in [
             // A key can have several matches, and so can rows without a value or a match.
@@ -1547,7 +1547,7 @@ fn groups_first_with_many_rows_and_keys() {
     const KEYS: i64 = 200_000;
     let engine = |threads: usize, groups_first: GroupsFirst| {
         let joins = JoinOptions { groups_first, ..Default::default() };
-        let mut engine = Engine::new(Options { threads, joins, groups: GroupOptions { table_size: 0, ..Default::default() }, ..Default::default() });
+        let mut engine = make_engine(Options { threads, joins, groups: GroupOptions { table_size: 0, ..Default::default() }, ..Default::default() });
         let column = |rows: i64, value: &dyn Fn(i64) -> i64| MemoryColumn::int64(&(0..rows).map(value).collect::<Vec<_>>());
         engine.add("keys", MemoryTable::new(vec![("k".into(), column(KEYS, &|row| row)), ("x".into(), column(KEYS, &|row| row % 10))]));
         engine.add("many", MemoryTable::new(vec![("k".into(), column(4 * KEYS, &|row| row * 7919 % KEYS)), ("v".into(), column(4 * KEYS, &|row| row % 1000))]));
@@ -1569,7 +1569,7 @@ fn groups_first_with_many_rows_and_keys() {
 fn groups_first_by_the_same_key() {
     const KEYS: i64 = 1_500_000;
     let joins = JoinOptions { groups_first: GroupsFirst::Always, ..Default::default() };
-    let mut engine = Engine::new(Options { threads: 1, joins, groups: GroupOptions { table_size: 1 << 30, ..Default::default() }, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 1, joins, groups: GroupOptions { table_size: 1 << 30, ..Default::default() }, ..Default::default() });
     let column = |rows: i64| MemoryColumn::int64(&(0..rows).map(|row| row * 7919 % KEYS).collect::<Vec<_>>());
     engine.add("keys", MemoryTable::new(vec![("k".into(), column(KEYS))]));
     engine.add("many", MemoryTable::new(vec![("k".into(), column(3 * KEYS))]));
@@ -1640,7 +1640,7 @@ fn large_tables() {
             };
             let (a, b) = (table(&looked_up), table(&stored));
             for (kind, joins) in &engines {
-                let mut engine = Engine::new(Options { threads: 4, joins: JoinOptions { rule: with_last(0), ..joins.clone() }, ..Default::default() });
+                let mut engine = make_engine(Options { threads: 4, joins: JoinOptions { rule: with_last(0), ..joins.clone() }, ..Default::default() });
                 engine.add("a", MemoryTable::new(a.clone()));
                 engine.add("b", MemoryTable::new(b.clone()));
                 for keys in ["k", "s", "low, high", "s, k"] {
@@ -1671,7 +1671,7 @@ fn billions_of_rows() {
     // The sum of the last one, or already of its low halves, doesn't fit in 64 bits.
     let large = (1i64 << 40) - 1;
     let [grouped, all_pairs] = [OptimizerOptions::default(), with_all_pairs()].map(|optimizer| {
-        let mut engine = Engine::new(Options { threads: 4, optimizer, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 4, optimizer, ..Default::default() });
         let columns = vec![("k".into(), column(1)), ("v".into(), column(2_000_000_000)), ("w".into(), MemoryColumn::int64(&vec![large; ROWS]))];
         engine.add("a", MemoryTable::new(columns));
         engine.add("b", MemoryTable::new(vec![("k".into(), column(1))]));
@@ -1701,7 +1701,7 @@ fn with_all_pairs() -> OptimizerOptions {
 /// A single batch has two billion rows, which would take several seconds.
 #[test]
 fn copying_matches_can_stop() {
-    let mut engine = Engine::new(Options { threads: 3, optimizer: with_all_pairs(), joins: JoinOptions { rule: with_last(0), ..Default::default() }, ..Default::default() });
+    let mut engine = make_engine(Options { threads: 3, optimizer: with_all_pairs(), joins: JoinOptions { rule: with_last(0), ..Default::default() }, ..Default::default() });
     engine.add("a", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 2000]))]));
     engine.add("b", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 1_000_000])), ("v".into(), MemoryColumn::int32(&[5; 1_000_000]))]));
     let start = Instant::now();
@@ -1720,7 +1720,7 @@ fn copying_matches_can_stop() {
 #[test]
 fn only_the_first_matches_count() {
     for last in [0, 1] {
-        let mut engine = Engine::new(Options { threads: 3, joins: JoinOptions { rule: with_last(last), ..Default::default() }, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, joins: JoinOptions { rule: with_last(last), ..Default::default() }, ..Default::default() });
         let keys = |rows: i32| MemoryColumn::int32(&(0..rows).map(|row| row % 2).collect::<Vec<_>>());
         engine.add("a", MemoryTable::new(vec![("k".into(), keys(80_000)), ("v".into(), MemoryColumn::int32(&(0..80_000).map(|row| row / 8).collect::<Vec<_>>()))]));
         engine.add("b", MemoryTable::new(vec![("k".into(), keys(100_000))]));
@@ -2205,7 +2205,7 @@ fn a_text_as_the_key_after_another_one() {
     const MANY: i64 = 200_000;
     let numbers: Vec<i64> = (0..MANY).collect();
     let names = MemoryColumn::text(&numbers.iter().map(|number| Some(format!("key {number}"))).collect::<Vec<_>>());
-    let mut engine = Engine::new(Options::default());
+    let mut engine = make_engine(Options::default());
     engine.add("a", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&numbers)), ("x".into(), MemoryColumn::int64(&numbers))]));
     engine.add("n", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&numbers))]));
     engine.add("o", MemoryTable::new(vec![("name".into(), names)]));
@@ -2258,7 +2258,7 @@ fn a_table_that_fails_next_to_an_empty_one() {
     // The smaller one of `few` and `many` is the first one.
     for (few, many, fails) in [(10, 20_000, true), (20_000, 10, false)] {
         for at_once in [AtOnce::Never, AtOnce::Small, AtOnce::Always] {
-            let mut engine = Engine::new(Options { threads: 3, joins: JoinOptions { at_once, ..Default::default() }, ..Default::default() });
+            let mut engine = make_engine(Options { threads: 3, joins: JoinOptions { at_once, ..Default::default() }, ..Default::default() });
             engine.add("large", MemoryTable::new(vec![("x".into(), numbers(200_000)), ("y".into(), numbers(200_000))]));
             engine.add("fails", MemoryTable::new(vec![("s".into(), texts(few, few - 1))]));
             engine.add("empty", MemoryTable::new(vec![("id".into(), numbers(many)), ("z".into(), numbers(many))]));
@@ -2479,7 +2479,7 @@ fn stored_tables_need_memory() {
     let far: Vec<i64> = numbers.iter().map(|i| i << 30).collect();
     let texts: Vec<Option<String>> = numbers.iter().map(|i| Some(format!("{i:050}"))).collect();
     let run = |megabytes: usize, sql: &str| {
-        let mut engine = Engine::new(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
+        let mut engine = make_engine(Options { threads: 3, query_memory: megabytes << 20, ..Default::default() });
         for name in ["a", "b"] {
             let columns = [("k", MemoryColumn::int64(&numbers)), ("far", MemoryColumn::int64(&far)), ("s", MemoryColumn::text(&texts))];
             engine.add(name, MemoryTable::new(columns.map(|(name, column)| (name.to_string(), column)).into()));
@@ -2639,7 +2639,7 @@ fn keys_with_a_part_that_decides() {
     for (kind, rule, threads) in kinds {
         let joins = JoinOptions { tables: kind, ..Default::default() };
         let joins = if let Some(seed) = rule { JoinOptions { rule: random_rule(seed), ..joins } } else { joins };
-        let mut engine = Engine::new(Options { threads, joins, ..Default::default() });
+        let mut engine = make_engine(Options { threads, joins, ..Default::default() });
         tables.iter().for_each(|(name, _)| engine.add(*name, engine.open(&[path(name)]).unwrap()));
         for (query, expected) in queries.iter().zip(&expected) {
             check(&format!("{query} -- {kind:?}, {rule:?}, {threads}"), engine.query(query), expected);

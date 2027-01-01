@@ -1,15 +1,8 @@
 //! Footers and page headers.
 
-use extension::Statistics;
 use super::thrift::{Field, Reader};
-use crate::{
-    ColumnType, Error, Result, Type, Zone,
-    broken::{broken, require},
-    limit::{Counted, ReadMemory},
-    zstd::Around,
-};
-use compiler::{IntervalKind, SmallInt, float_order, large::LARGEST};
-use ::kernels::generate::{decode::{Conversion, TimeUnit}, intervals::IN_FILE, large::to_bytes, uuid};
+use ::kernels::{generate::{decode::{Conversion, TimeUnit}, intervals::IN_FILE, large::to_bytes, uuid}, zstd::Around};
+use extension::{ColumnType, Counted, Error, IntervalKind, LARGEST, ReadMemory, Result, SmallInt, Statistics, Type, Zone, broken, float_order, require};
 use std::{
     ops::Range,
     sync::{Arc, Mutex},
@@ -69,7 +62,7 @@ impl FileSchema {
 /// A column, or a field of a struct.
 pub struct FileColumn {
     pub name: String,
-    /// Or why we can't read it, as in [`UnsupportedColumn`](compiler::UnsupportedColumn).
+    /// Or why we can't read it, as in [`UnsupportedColumn`](extension::UnsupportedColumn).
     pub content: Possible<ColumnContent>,
 }
 
@@ -287,8 +280,8 @@ impl Stored {
         }
     }
 
-    /// For decimals with more than 18 digits. Bounds beyond 64 bits become the first or the last number, see [`Bounds`](crate::Bounds). As texts, they're the same as the
-    /// [values](compiler::large), which isn't how the file stores them.
+    /// For decimals with more than 18 digits. Bounds beyond 64 bits become the first or the last number, see [`Bounds`](extension::Bounds). As texts, they're the same as the
+    /// [values](::kernels::generate::large), which isn't how the file stores them.
     fn of_long_decimals(&mut self, texts: &mut Vec<u8>) {
         let [min, max] = [self.min_text, self.max_text].map(|place| {
             let (start, len) = place?;
@@ -365,7 +358,7 @@ pub const TAIL: usize = 8;
 pub fn footer_len(end: &[u8]) -> Result<usize> {
     match end {
         [.., a, b, c, d, b'P', b'A', b'R', b'1'] => Ok(u32::from_le_bytes([*a, *b, *c, *d]) as usize),
-        _ => Err(Error::File("not a Parquet file".into())),
+        _ => Err(Error::Unreadable("not a Parquet file".into())),
     }
 }
 
@@ -1014,7 +1007,7 @@ impl RowGroup {
             1 => Some(Codec::Snappy),
             2 => Some(Codec::Gzip),
             6 => Some(Codec::Zstd),
-            codec => return Err(Error::File(format!("compression codec {codec} is not supported"))),
+            codec => return Err(Error::Unreadable(format!("compression codec {codec} is not supported"))),
         };
         let mut pages: Vec<Page> = vec![];
         let mut add = |page: Page<'a>, pages: &mut Vec<Page<'a>>| {
@@ -1196,7 +1189,7 @@ impl<'a> Page<'a> {
         Ok(Some(match kind {
             // Columns without these levels don't have them, but parquet-java still says that they have this encoding.
             0 if levels.definition && !body.are_usual.definition || levels.repetition && !body.are_usual.repetition => {
-                return Err(Error::File("the old encoding of levels is not supported".into()));
+                return Err(Error::Unreadable("the old encoding of levels is not supported".into()));
             }
             0 => Page { kind: PageKind::V1(encoding(body.encoding)?), repetition: &[], values, data, before, after, codec, uncompressed_len, is_sampled: false },
             2 => Page { kind: PageKind::Dictionary, repetition: &[], values, data, before, after, codec, uncompressed_len, is_sampled: false },
@@ -1244,7 +1237,7 @@ fn encoding(number: i64) -> Result<Encoding> {
         6 => Ok(Encoding::DeltaLength),
         7 => Ok(Encoding::DeltaBytes),
         9 => Ok(Encoding::Split),
-        other => Err(Error::File(format!("the encoding {other} is not supported yet"))),
+        other => Err(Error::Unreadable(format!("the encoding {other} is not supported yet"))),
     }
 }
 

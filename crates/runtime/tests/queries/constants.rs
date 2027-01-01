@@ -1,7 +1,7 @@
 //! Texts that are a part of a query, in a result that other parts of the statement read. By then, the code that had them is gone.
 
 use super::{common::*, conveniences::rows, memory::table};
-use runtime::{Engine, Options, ResultOptions, Type};
+use runtime::{Options, ResultOptions, Type};
 
 const ROWS: i64 = 3000;
 const KEYS: i64 = 700;
@@ -63,10 +63,10 @@ fn constants_that_others_read() {
     let mut engines: Vec<(&str, InTime)> = sorting_engines().into_iter().chain(grouping_engines()).collect();
     // With many chunks, and with each of them on disk.
     let results = ResultOptions { chunk: 64, gathered: 0, ..Default::default() };
-    engines.push(("small chunks", Engine::new(Options { results, ..options() }).into()));
-    engines.push(("small chunks on disk", Engine::new(Options { results, spill: all_on_disk(1), ..options() }).into()));
+    engines.push(("small chunks", make_engine(Options { results, ..options() }).into()));
+    engines.push(("small chunks on disk", make_engine(Options { results, spill: all_on_disk(1), ..options() }).into()));
     engines.iter_mut().for_each(|(_, engine)| engine.add("t", table(&columns)));
-    let mut plain = Engine::new(options());
+    let mut plain = make_engine(options());
     plain.add("t", table(&columns));
     for query in queries() {
         // Without anybody else who reads them.

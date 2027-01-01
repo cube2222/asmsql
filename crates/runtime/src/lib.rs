@@ -117,7 +117,7 @@ use schedule::{Helpers, Stop};
 use sink::Sink;
 use sort::on_disk::SortOnDisk;
 use spill::Spill;
-use ::kernels::{compress, decompress, snappy, zstd};
+use ::kernels::{compress, decompress, zstd};
 use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
 use unnest::UnnestTable;
@@ -186,6 +186,7 @@ impl From<extension::Error> for Error {
             extension::Error::Unreadable(what) => Error::File(what),
             extension::Error::Detailed(error) => Error::Detailed(error),
             extension::Error::Unsupported(what) => compiler::Error::Unsupported(what).into(),
+            extension::Error::OutOfRange => compiler::Error::OutOfRange.into(),
             extension::Error::QueryMemory(limit) => Error::QueryMemory(limit),
             extension::Error::Engine(error) => *error.downcast().expect("it's one of these"),
         }
@@ -438,10 +439,6 @@ impl Default for Options {
         }
     }
 }
-
-/// How much of the memory for files a query may use at first, if they are local. Reading further ahead makes
-/// queries slightly slower.
-pub(crate) const START_MEMORY: usize = 32 << 20;
 
 /// Runs queries over the tables that were added to it.
 pub struct Engine {

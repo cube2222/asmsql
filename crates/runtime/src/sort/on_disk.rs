@@ -69,7 +69,7 @@ impl<'a> SortOnDisk<'a> {
     /// `None` if rows with this order can't go to disk, or don't have to because few of them are kept. Window functions without `PARTITION BY` need all rows at once, and errors have addresses that
     /// only this process knows.
     pub fn new(spill: &'a Spill<'a>, output: &'a Output, options: &'a Options, memory: &'a QueryMemory) -> Option<Self> {
-        let order = output.order.as_ref()?;
+        let order = output.order.as_ref().filter(|order| order.windows.as_ref().is_none_or(|windows| !windows.are_in_table_order))?;
         // Each thread keeps up to twice as many of the best rows as needed.
         let best = output.limit.map_or(usize::MAX, |limit| limit.saturating_add(output.offset)).saturating_mul(2 * order.words * 8 * options.threads);
         let keeps_few = order.keeps_best && best <= memory.limit() / BEST_SHARE;

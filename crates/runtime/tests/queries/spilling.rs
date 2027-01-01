@@ -327,7 +327,7 @@ fn texts_of_joined_rows_that_do_not_fit() {
     let result = query_in_time(&engine_with(130, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap();
     assert_eq!(sorted(&result), sorted(&expected));
     let notes = note_of(&result);
-    assert!(notes.contains("sorts the rows for the texts of each group") && notes.contains("rows that are sorted for groups went to disk"), "{notes}");
+    assert!(notes.contains("sorts rows by their place in the table") && notes.contains("rows that are sorted for groups went to disk"), "{notes}");
     fake.is_closed_soon(sql);
 }
 
@@ -390,6 +390,41 @@ fn windows_that_do_not_fit() {
         }
         fake.is_closed_soon(sql);
         assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
+}
+
+/// Without any order, rows have the one of their table, and that may not depend on how much memory there is. Nobody promises it in SQL, but that's how people number the lines of a file.
+#[test]
+fn windows_in_the_order_of_the_table() {
+    let (table, all) = (table(), ROWS as i64);
+    let folder = Directory::new("spilling-order");
+    let file = folder.0.join("t.parquet");
+    engine_with(2000, SpillOptions::default(), &table).query(&format!("COPY t TO '{}'", file.display())).unwrap();
+    for (of, expected) in [
+        ("sum((n = v + 1)::INTEGER) FROM (SELECT v, row_number() OVER () AS n FROM t)", all),
+        ("sum((n = v // 4 + 1)::INTEGER) FROM (SELECT v, row_number() OVER () AS n FROM t WHERE v % 4 = 3)", all / 4),
+        ("sum((l = v - 1)::INTEGER) FROM (SELECT v, lag(v) OVER () AS l FROM t)", all - 1),
+        ("sum((s = v * (v + 1) // 2)::INTEGER) FROM (SELECT v, sum(v) OVER (ROWS UNBOUNDED PRECEDING) AS s FROM t)", all),
+        // Each key comes once in each third of the table.
+        ("sum((n = v // 500000 + 1)::INTEGER) FROM (SELECT v, row_number() OVER (PARTITION BY k) AS n FROM t)", all),
+    ] {
+        for from in ["t".to_string(), format!("'{}'", file.display())] {
+            let sql = format!("SELECT {of}").replace("FROM t", &format!("FROM {from}"));
+            assert_eq!(numbers(&engine_with(2000, SpillOptions::default(), &table).query(&sql).unwrap()), [expected], "{sql}");
+            for megabytes in [16, 24, 40] {
+                let to: Arc<dyn Place> = Arc::new(Shared(Arc::default()));
+                let result = query_in_time(&engine_with(megabytes, SpillOptions { to: Some(to), ..Default::default() }, &table), &sql, 60);
+                match result {
+                    // Reading the file takes some of it as well.
+                    Err(Error::QueryMemory(_)) if megabytes < 40 => {}
+                    result => {
+                        let result = result.unwrap_or_else(|error| panic!("{sql} with {megabytes} MB: {error}"));
+                        assert_eq!(numbers(&result), [expected], "{sql} with {megabytes} MB: {}", note_of(&result));
+                        assert!(megabytes > 16 || note_of(&result).contains("went to disk"), "{sql}: {}", note_of(&result));
+                    }
+                }
+            }
+        }
     }
 }
 

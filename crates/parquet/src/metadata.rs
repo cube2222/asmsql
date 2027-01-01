@@ -1,7 +1,7 @@
 //! Footers and page headers.
 
 use super::thrift::{Field, Reader};
-use ::kernels::{generate::{decode::{Conversion, TimeUnit}, intervals::IN_FILE, large::to_bytes, uuid}, zstd::Around};
+use kernels::{generate::{decode::{Conversion, TimeUnit}, intervals::IN_FILE, large::to_bytes, uuid}, zstd::Around};
 use extension::{ColumnType, Counted, Error, IntervalKind, LARGEST, ReadMemory, Result, SmallInt, Statistics, Type, Zone, broken, float_order, require};
 use std::{
     ops::Range,
@@ -281,7 +281,7 @@ impl Stored {
     }
 
     /// For decimals with more than 18 digits. Bounds beyond 64 bits become the first or the last number, see [`Bounds`](extension::Bounds). As texts, they're the same as the
-    /// [values](::kernels::generate::large), which isn't how the file stores them.
+    /// [values](kernels::generate::large), which isn't how the file stores them.
     fn of_long_decimals(&mut self, texts: &mut Vec<u8>) {
         let [min, max] = [self.min_text, self.max_text].map(|place| {
             let (start, len) = place?;

@@ -40,7 +40,7 @@ fn run(engine: &Arc<Engine>, sql: &str) -> Result<Vec<Rows>, String> {
 }
 
 fn engine() -> Arc<Engine> {
-    Arc::new(Engine::new(Options { threads: 4, ..Options::default() }).with_source(Source))
+    Arc::new(Engine::new(Options { threads: 4, ..Options::default() }).with_format(parquet::ParquetFormat::default()).with_source(Source))
 }
 
 fn numbers(numbers: &[i64]) -> Rows {

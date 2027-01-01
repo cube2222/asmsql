@@ -35,7 +35,6 @@ mod memory;
 mod opening;
 mod order;
 mod outputs;
-mod parquet;
 mod pipes;
 mod patterns;
 mod pieces;
@@ -75,7 +74,6 @@ pub use file_table::FileTable;
 pub use lines::{LineFormat, LineOptions};
 pub use made::ResultOptions;
 pub use memory::{MemoryColumn, MemoryTable};
-pub use parquet::{SkipOptions, parts::PartOptions};
 /// For tests that write files.
 #[doc(hidden)]
 pub use process::{allow_many_files, clean_up_at_signals, give_memory_back, use_large_regions};
@@ -107,7 +105,6 @@ use limit::{QueryMemory, ReadMemory};
 pub use formats::SQL_TYPES;
 use lines::LineOpener;
 use opening::Opening;
-use parquet::{ParquetFormat, ParquetOptions};
 use program::{Execution, Notes};
 use progression::ProgressionTable;
 use reader::{Giving, ScanProgress, fitting, note_given};
@@ -381,8 +378,6 @@ pub struct Options {
     /// if at least this many rows don't have to be read.
     pub enough_known: usize,
     pub filtering: Filtering,
-    pub skip: SkipOptions,
-    pub parts: PartOptions,
     pub groups: GroupOptions,
     pub sort: SortOptions,
     pub joins: JoinOptions,
@@ -418,8 +413,6 @@ impl Default for Options {
             kept_memory: 1 << 30,
             enough_known: 500_000,
             filtering: Filtering::Adaptive,
-            skip: SkipOptions::default(),
-            parts: PartOptions::default(),
             groups: GroupOptions::default(),
             sort: SortOptions::default(),
             joins: JoinOptions::default(),
@@ -507,18 +500,19 @@ impl Engine {
         self.tables.get(&name.to_lowercase())
     }
 
-    /// Opens local Parquet files as a single table, with their rows in this order.
+    /// Opens local files as a single table, with their rows in this order. The name of the first one says which format they have.
     pub fn open(&self, paths: &[impl AsRef<Path>]) -> Result<Table> {
-        self.open_parquet(paths.iter().map(|path| File::Local(path.as_ref().into())).collect())
+        let first = paths.first().ok_or(Error::NoFiles)?.as_ref();
+        let ending = first.extension().map(|ending| ending.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let format = self.formats.iter().find(|format| format.names().endings.contains(&&ending[..]));
+        let format = format.ok_or_else(|| Error::File(format!("{}: there's no format for files with this ending", first.display())))?;
+        self.open_with(format.opener(&self.new_table()), paths.iter().map(|path| File::Local(path.as_ref().into())).collect())
     }
 
-    pub fn open_storage(&self, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
-        self.open_parquet(files.into_iter().map(File::Remote).collect())
-    }
-
-    fn open_parquet(&self, files: Vec<File>) -> Result<Table> {
-        let format = ParquetFormat { options: ParquetOptions { parts: self.options.parts, skip: self.options.skip } };
-        self.open_with(format.opener(&self.new_table()), files)
+    /// The same for files from somewhere else, given the name of their format.
+    pub fn open_storage(&self, format: &str, files: Vec<Arc<dyn Storage>>) -> Result<Table> {
+        let format = self.formats.iter().find(|other| other.names().name == format).ok_or_else(|| Error::File(format!("there's no format `{format}`")))?;
+        self.open_with(format.opener(&self.new_table()), files.into_iter().map(File::Remote).collect())
     }
 
     /// One that no query says anything about.

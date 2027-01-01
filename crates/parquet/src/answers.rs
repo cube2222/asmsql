@@ -12,10 +12,9 @@
 use super::{
     lists::{MOST_VALUES, Nest, NestBuffers, Pieces},
     metadata::ListLevels,
-    runs::bits_at,
     strings::BatchMemory,
 };
-use ::kernels::{cached::{decode, same_numbers}, generate::decode::Decoder, pick::{Picked, find_present}};
+use kernels::{cached::{decode, same_numbers}, generate::decode::Decoder, pick::{Picked, bits_at, find_present}};
 use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ListQuestion, ListValue, ROWS_PER_STEP, ReadMemory, Result, TEXT_SLACK, Type, require};
 use std::{ops::Range, ptr::null, slice::from_raw_parts_mut};
 

@@ -12,7 +12,8 @@ use crate::{
     random_columns::random_column,
 };
 use compiler::IntervalKind;
-use runtime::{BoxFuture, ByCode, End, Filtering, Options, PartOptions, Schema, SkipOptions, Storage, Table, Type};
+use runtime::{BoxFuture, ByCode, End, Filtering, Options, Schema, Storage, Table, Type};
+use parquet::{ParquetOptions, PartOptions, SkipOptions};
 use std::{
     io,
     ops::Range,
@@ -126,12 +127,12 @@ fn check_table(seed: u64) {
     let skip = SkipOptions { always: seed % 3 > 0, ..Default::default() };
     // Except for these, where all threads work on small parts of the same row groups.
     let (threads, parts) = if seed % 4 == 1 { (3, PartOptions { rows: 64 * (1 + seed as usize % 40), least: Duration::ZERO }) } else { (1, PartOptions::default()) };
-    let mut chosen = Options { threads, filtering, enough_known: 0, skip, parts, ..options() };
+    let (mut chosen, of_parquet) = (Options { threads, filtering, enough_known: 0, ..options() }, ParquetOptions { skip, parts });
     chosen.optimizer.only_large_decimals = seed % 5 == 0;
     chosen.groups.by_code = [ByCode::Always, ByCode::Always, ByCode::Adaptive, ByCode::Never][seed as usize / 2 % 4];
-    let mut engine = make_engine(chosen);
+    let mut engine = with_parquet(chosen, of_parquet);
     let in_memory = |file: &RandomFile| -> Arc<dyn Storage> { Arc::new(InMemory(Arc::new(file.bytes.clone()))) };
-    let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage(table.files.iter().map(in_memory).collect()) }.unwrap();
+    let opened = if seed.is_multiple_of(2) { engine.open(&paths) } else { engine.open_storage("parquet", table.files.iter().map(in_memory).collect()) }.unwrap();
     check_schema(&opened, columns, table.rows());
     engine.add("t", opened);
     let rows = all_rows(columns, table.rows());
@@ -241,7 +242,7 @@ fn random_intervals() {
         let path = directory.0.join("file.parquet");
         std::fs::write(&path, &file.bytes).unwrap();
         let mut engine = make_engine(Options { filtering: *random.pick(&[Filtering::Adaptive, Filtering::First, Filtering::Together]), ..options() });
-        let opened = if seed.is_multiple_of(2) { engine.open(&[&path]) } else { engine.open_storage(vec![Arc::new(InMemory(Arc::new(file.bytes.clone())))]) };
+        let opened = if seed.is_multiple_of(2) { engine.open(&[&path]) } else { engine.open_storage("parquet", vec![Arc::new(InMemory(Arc::new(file.bytes.clone())))]) };
         engine.add("t", opened.unwrap());
         let (a, b) = (random.below(rows + 1), random.below(rows + 1));
         let queries: Vec<String> = [

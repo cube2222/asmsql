@@ -94,7 +94,7 @@ fn main() {
     // What can be read after the end.
     bytes.reserve(64);
     let file = block_on(VortexFile::open(Arc::new(InMemory(Arc::new(bytes))), Zone::utc())).unwrap();
-    let mut engine = Engine::new(Options { threads: 1, time_zone: Zone::utc(), ..Options::default() });
+    let mut engine = Engine::new(Options { threads: 1, time_zone: Zone::utc(), ..Options::default() }).with_format(parquet::ParquetFormat::default());
     if let Some(path) = files.iter().find(|path| path.ends_with(".parquet")) {
         let table = engine.open(&[path]).unwrap();
         engine.add("t", table);

@@ -2,7 +2,7 @@
 
 use super::text::TextReader;
 use extension::{BATCH, Buffer, Bytes, ColumnType, ReadMemory, SHORT_TEXT, TextValues, Texts};
-use ::kernels::pick::{ROOM, pick_at};
+use kernels::pick::{ROOM, pick_at};
 use std::{slice::from_raw_parts, sync::Arc};
 
 #[derive(Default)]

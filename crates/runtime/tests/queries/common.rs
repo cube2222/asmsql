@@ -1,6 +1,7 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
+use parquet::{ParquetFormat, ParquetOptions};
 use runtime::{ByCode, Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Strategy, Type, UseZstd, Value, Zone};
 use std::{
     io::Write,
@@ -19,7 +20,12 @@ pub fn options() -> Options {
 
 /// All tests get their engines from here, so that only this has to know how one is made.
 pub fn make_engine(options: Options) -> Engine {
-    Engine::new(options)
+    with_parquet(options, ParquetOptions::default())
+}
+
+/// The same with options for Parquet files.
+pub fn with_parquet(options: Options, parquet: ParquetOptions) -> Engine {
+    Engine::new(options).with_format(ParquetFormat { options: parquet })
 }
 
 pub fn engine() -> Engine {

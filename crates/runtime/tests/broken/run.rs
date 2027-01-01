@@ -1,12 +1,13 @@
 //! Runs queries over broken files in a process of its own, and finds out how that went.
 
 use crate::{
-    common::{Row, cells, make_engine},
+    common::{Row, cells, make_engine, with_parquet},
     places::{PLACES, Place, SECRET},
     random,
 };
 use ::random::guard::{self, Side, TOO_MUCH_MEMORY};
-use runtime::{BoxFuture, End, Engine, Error, Filtering, Options, PartOptions, SkipOptions, Storage};
+use runtime::{BoxFuture, End, Engine, Error, Filtering, Options, Storage};
+use parquet::{ParquetOptions, PartOptions, SkipOptions};
 use std::{
     fmt, io,
     ops::Range,
@@ -157,10 +158,10 @@ fn outcome<T>(run: impl FnOnce() -> Result<T, Error>) -> Result<T, Outcome> {
 fn run(files: &[Arc<Vec<u8>>], before: &[String], queries: &[String], filtering: Filtering) -> Vec<(String, Outcome)> {
     // With a single thread, the results mostly don't depend on time.
     let skip = SkipOptions { always: true, ..Default::default() };
-    let mut engine = make_engine(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, skip, parts: PartOptions { rows: 640, ..Default::default() }, ..Default::default() });
+    let mut engine = with_parquet(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, ..Default::default() }, ParquetOptions { skip, parts: PartOptions { rows: 640, ..Default::default() } });
     let mut queries = queries.to_vec();
     for (number, file) in files.iter().enumerate() {
-        match outcome(|| engine.open_storage(vec![Arc::new(InMemory(file.clone()))])) {
+        match outcome(|| engine.open_storage("parquet", vec![Arc::new(InMemory(file.clone()))])) {
             Ok(table) => {
                 let schema = table.schema();
                 if queries.is_empty() {

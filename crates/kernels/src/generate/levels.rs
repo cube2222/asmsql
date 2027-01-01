@@ -1,6 +1,6 @@
 //! Kernels for columns with lists in Parquet files. Next to their values, files have two small numbers for each of them, the levels: how deep in
 //! its list it goes on with what came before, and how much of what's around it isn't null. What they mean is up to the
-//! [reader](../../runtime/src/parquet/lists.rs).
+//! [reader](../../../parquet/src/lists.rs).
 
 use backend::{B16, Builder, Cond, D2, Function, H8, P, Val, Var, X};
 use std::array::from_fn;

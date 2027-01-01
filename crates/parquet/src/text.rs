@@ -10,7 +10,7 @@ use super::{
     strings::{StringBuffers, Strings},
     wide::{WideBuffers, WideKind, WideNumbers},
 };
-use ::kernels::{TEXT_DECODE_SLACK, pick::{ROOM, find_some, pick, pick_at}};
+use kernels::{TEXT_DECODE_SLACK, pick::{ROOM, find_some, pick, pick_at}};
 use extension::{BATCH, Buffer, Bytes, ColumnType, Dictionary, ROWS_PER_STEP, ReadMemory, TEXT_SLACK, TextValues, Texts, require};
 use std::ptr::null;
 
@@ -329,7 +329,7 @@ fn codes(mut content: Content) -> Values {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parquet::{metadata::PageKind, unlimited};
+    use crate::{metadata::PageKind, unlimited};
 
     const TEXT: &str = "a string with an address";
 

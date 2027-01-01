@@ -1,7 +1,8 @@
 //! Parquet files from `COPY ... TO`, read again by us, by DuckDB and by PyArrow.
 
 use crate::{common::*, conveniences::check_errors_of, memory::table, random_columns::{random_lists, random_small_column}};
-use runtime::{CopyOptions, Engine, MemoryColumn, MemoryTable, Options, SkipOptions, Type};
+use runtime::{CopyOptions, Engine, MemoryColumn, MemoryTable, Options, Type};
+use parquet::{ParquetOptions, SkipOptions};
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
 fn copy(engine: &Engine, sql: &str, path: &Path, options: &str) {
@@ -136,7 +137,7 @@ fn bloom_filters() {
 
 /// The rows of a query, and what it could leave out.
 fn ruled_out(skip: SkipOptions, sql: &str) -> (Vec<Row>, String) {
-    let result = make_engine(Options { record: true, skip, ..options() }).query(sql).unwrap();
+    let result = with_parquet(Options { record: true, ..options() }, ParquetOptions { skip, ..Default::default() }).query(sql).unwrap();
     let record: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("ruled out")).collect();
     (cells(&result), record.join(", "))
 }

@@ -10,16 +10,14 @@ mod tiny;
 use crate::{
     Engine, Error, Options, decompress,
     lines::{CsvFormat, JsonFormat},
-    parquet::{ParquetFormat, ParquetOptions},
 };
 use compiler::{Expr, FileSource, MomentFormat, moment_format, type_named, value_read_as};
 use extension::{FileFormat, MomentPattern, MomentTexts, NewTable, Opener, ReadAs, SqlTypes, Type, Zone};
 use std::sync::Arc;
 
-/// The file formats that are always there. The first one that recognizes a file gets it. Others come [on top](Engine::with_format).
+/// The file formats that are always there. The first one that recognizes a file gets it. All others come [on top](Engine::with_format), also Parquet.
 pub fn all(options: &Options) -> Vec<Arc<dyn FileFormat>> {
     vec![
-        Arc::new(ParquetFormat { options: ParquetOptions { parts: options.parts, skip: options.skip } }),
         Arc::new(JsonFormat { options: options.lines.clone() }),
         Arc::new(CsvFormat { options: options.lines.clone() }),
     ]

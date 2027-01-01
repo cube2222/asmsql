@@ -99,6 +99,7 @@ mod union_by_name;
 mod web;
 mod web_server;
 mod windows;
+mod without_parquet;
 mod zones;
 
 use std::alloc::{GlobalAlloc, Layout, System};

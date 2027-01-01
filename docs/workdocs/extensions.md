@@ -37,14 +37,19 @@ Planned on 2027-01-01. Today, they're folders in `runtime`, with 9,000 and 5,800
 | 1. **`kernels`: compression** (done) | The kernels for Snappy, zstd and gzip, and everything around them: reading in pieces, writing for `COPY` | `compiler/src/{snappy,zstd,deflate}`, `runtime/src/{snappy,zstd,decompress,compress}` |
 | 2. **`kernels`: decoders** (done) | Packed numbers, texts, levels, ranges of lists, picking values, and Bloom filters | `compiler/src/{decode,decode_text,levels}.rs`, `runtime/src/{pick,bloom}.rs`, and a part of `runtime/src/kernels.rs`. Together with what they share with `compiler`: how texts, lists, intervals and large decimals are stored |
 | 3. **Parquet without the engine** (done) | Picked values go to `kernels`, and a few constants to `extension`. Which texts of a list a query asks for is found out by a small loop in `item_texts.rs`, in place of `Outputs` and `SameTexts` | Within `runtime` |
-| 4. **The crate `parquet`** | `runtime/src/parquet`. The engine starts without it, and `main` adds it with `with_format` | `runtime` |
+| 4. **The crate `parquet`** (done) | `runtime/src/parquet`. The engine starts without it, and `main` adds it with `with_format` | `runtime` |
 | 5. **`kernels`: numbers and dates in texts,** which `CAST` needs as well (done) | All kernels for CSV and JSON, reading dates in plain Rust, and the tables of time zones | `compiler/src/lines`, and a part of `front_end/dates.rs`, `zones.rs`, `generate/offsets.rs` and `runtime/src/kernels.rs` |
 | 6. **The crate `lines`** | `runtime/src/lines`, in the same way as Parquet | `runtime` |
 
 - **What stays in `runtime`:** writing files with `COPY`, folders and `filename`, many files, S3 and pipes, dictionaries of texts with their functions, and everything that plans. It only knows formats by their names.
 - **In tests,** `Engine::new` is there over 250 times. They get a function that adds all formats, which is a single replacement.
 - **Speed:** a small function in another crate isn't inlined unless it says so. So after each step, `quick_check.py` runs, and after steps 4 and 6, all four benchmarks. If something gets more than 1% slower, it gets an `#[inline]`, or stays where it was.
-- **It's done** once the engine compiles, and answers queries over CSV files, with the line for Parquet left out of `main`. That becomes a test.
+- **The engine works without Parquet.** That's what we had set as the goal, and it's a test (`tests/queries/without_parquet.rs`). On 2027-01-01, we also tried it with the program itself, by leaving out the line for Parquet in `main`:
+  - It compiles, and is 1 MB smaller. Queries over CSV, JSON and Vortex return the same.
+  - **`COPY` still writes Parquet files,** because writing is a part of the engine.
+  - **Reading one** is an error: `orders.parquet` is a file, but there's no format for its ending. There are some for .vortex, .json, and so on.
+  - **With a wildcard or `read_parquet`,** it's the same error as for any other name that nobody knows: there is no table with that name.
+  - **Through a pipe,** it was read as CSV, and the answer was a wrong number. CSV used to take everything that no other format recognizes. Now it only takes text, without a zero in the first 4 KB, so that's an error as well. That also goes for other files, such as from Excel.
 - **CSV and JSON don't need the engine either,** apart from imports that change with the crate. They only use `extension` and `kernels`:
   - **Three questions about SQL** go through `SqlTypes`, a small trait that comes with `NewTable`: the type with a name, such as `DECIMAL(10, 2)`, a format of dates with the texts that fit it, and whether a type can be cast to another one. Other formats can ask as well.
   - **Buffers that are used again,** for what comes out of compressed files, come with `ReadWith`.
@@ -151,7 +156,7 @@ struct ReadWith<'s> {
 **What somebody has to do to connect a format:**
 
 1. Implement `FileFormat`, `Opener`, `Table` and `Reader`, in this order. The tiny format has all of them, with comments.
-2. Give it to the engine with `Engine::new(options).with_format(MyFormat)`. So the engine doesn't have to know its crate. Our own formats are still in a list in `runtime/src/formats.rs`, and will be added in the same way.
+2. Give it to the engine with `Engine::new(options).with_format(MyFormat)`. So the engine doesn't have to know its crate. That's also how our own program adds Parquet and Vortex. CSV and JSON are still in a list in `runtime/src/formats.rs`, and will be added in the same way.
 3. Compare queries over it with the same rows in CSV, as in `runtime/src/formats/tests.rs`. After that, add what saves work, one function at a time: `Table::pieces` usually helps most.
 
 ### A source, such as a server

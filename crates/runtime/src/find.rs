@@ -661,7 +661,7 @@ impl Engine {
         let (source, known) = match FileSource::of(name, &self.formats) {
             Some(source) => (source, None),
             None => {
-                let (file, format) = self.of_unknown_format(name, cancel)?.ok_or_else(|| Error::UnknownTable(name.into()))?;
+                let (file, format) = self.of_unknown_format(name, cancel)?.ok_or_else(|| self.unknown(name))?;
                 let format = format.ok_or_else(|| Error::File(format!("{name}: this file starts like none that we can read")))?;
                 (FileSource { format, paths: vec![name.into()], options: FileOptions::default() }, Some(file))
             }
@@ -693,6 +693,15 @@ impl Engine {
         let found = Found::Files(Arc::new(Files { format: self.opener_for(&source), source, has_folders, by_name, state: Mutex::new(state) }));
         opened.tables.insert(name.into(), found.clone());
         Ok(found)
+    }
+
+    /// The error if something is neither a table nor a file with a format that we have.
+    fn unknown(&self, name: &str) -> Error {
+        if !Path::new(name).is_file() {
+            return Error::UnknownTable(name.into());
+        }
+        let endings: Vec<String> = self.formats.iter().flat_map(|format| format.names().endings).map(|ending| format!(".{ending}")).collect();
+        Error::File(format!("`{name}` is a file, but there's no format for its ending. There are some for {}", endings.join(", ")))
     }
 
     /// A file whose name doesn't say what's in there. Its first bytes do, if there's a format for them.

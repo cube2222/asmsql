@@ -4,14 +4,14 @@ use super::{
     content::{Content, FIRST_STEP, MOST, PADDING, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical, big_endian},
     pages::{Ahead, Pages},
-    runs::{Definition, Levels, bits_at},
+    runs::{Definition, Levels},
     strings::{StringBuffers, Strings},
     thrift::Reader,
 };
-use ::kernels::{
+use kernels::{
     cached::decode,
     generate::{decode::{Conversion, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit}, levels::PACKED_SLACK},
-    pick::{find_present, pick_at},
+    pick::{bits_at, find_present, pick_at},
 };
 use extension::{BATCH, Buffer, Bytes, ColumnBatch, ColumnType, NumberDictionary, ROWS_PER_STEP, ReadMemory, require};
 use std::{
@@ -1224,7 +1224,7 @@ impl Delta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parquet::unlimited;
+    use crate::unlimited;
 
     /// Packs numbers into as few bytes as possible, without completing the last group of 8.
     fn pack(values: &[u32], width: usize) -> Vec<u8> {

@@ -352,7 +352,7 @@ fn filters_around_changes() {
                 Arc::new(InMemory(Arc::new(file.bytes))) as Arc<dyn runtime::Storage>
             }).collect();
             let mut engine = make_engine(Options { time_zone: zone, enough_known: if part == 0 { 0 } else { 500_000 }, ..options() });
-            engine.add("t", engine.open_storage(files).unwrap());
+            engine.add("t", engine.open_storage("parquet", files).unwrap());
             engines.push(engine);
         }
         let (times, locals) = (&times, &locals);

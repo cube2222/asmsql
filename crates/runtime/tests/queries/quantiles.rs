@@ -140,7 +140,7 @@ fn random_quantiles() {
             if seed % 2 == 0 || columns.iter().any(|column| column.ty.is_float()) {
                 engine.add("t", table(&columns));
             } else {
-                engine.add("t", engine.open_storage(vec![Arc::new(InMemory(file.clone())) as Arc<dyn Storage>]).unwrap());
+                engine.add("t", engine.open_storage("parquet", vec![Arc::new(InMemory(file.clone())) as Arc<dyn Storage>]).unwrap());
             }
             for (query, expected) in queries.iter().zip(&expected) {
                 check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);

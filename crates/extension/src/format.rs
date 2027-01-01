@@ -113,7 +113,8 @@ pub trait Opener: Send + Sync {
     /// Whether an open file says what its columns are, because opening it has read that. If not, opening it takes no time, but making a table needs a sample of some files.
     fn knows_columns(&self) -> bool;
 
-    /// Of files with their rows in this order. There's at least one. `like` is what this format has made of some of them, and says what the columns are, if that matters.
+    /// Of files with their rows in this order. There's at least one. `like` is what this format has made of some of them, and says what the columns are, if that matters. The engine
+    /// calls this within its `tokio` runtime, and a format can rely on that, for example to keep `Handle::current()`. So a test that calls it has to do the same.
     fn table(self: Arc<Self>, files: Vec<OpenFile>, like: Option<Arc<dyn Table>>) -> BoxFuture<crate::Result<Arc<dyn Table>>>;
 
     /// A table of some more files, of which a scan only needs these columns. It has started already, with the columns of the first files. With `None`, a statement waits until all files are open.

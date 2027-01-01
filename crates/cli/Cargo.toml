@@ -9,6 +9,7 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
+parquet = { path = "../parquet" }
 postgres = { path = "../postgres" }
 runtime = { path = "../runtime" }
 vortex = { path = "../vortex" }

@@ -74,7 +74,7 @@ fn values_are_the_same_as_in_parquet() {
     for name in files() {
         let file = InMemory::open(file(&name)).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(file.schema().unsupported, [], "{name}");
-        let mut engine = Engine::new(Options { time_zone: Zone::utc(), ..Default::default() });
+        let mut engine = Engine::new(Options { time_zone: Zone::utc(), ..Default::default() }).with_format(parquet::ParquetFormat::default());
         let table = engine.open(&[folder().join(format!("{}.parquet", name.split('.').next().unwrap()))]).unwrap();
         engine.add("t", table);
         for (number, (column, sql, ty)) in columns(&file).into_iter().enumerate() {

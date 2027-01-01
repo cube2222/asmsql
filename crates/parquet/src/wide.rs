@@ -1,8 +1,8 @@
 //! Values that become texts, so this is a part of the reader for texts:
 //!
-//! - [Decimals](::kernels::generate::large) with more than 18 digits, unless the statistics say that all of them fit in 64 bits.
-//! - [Intervals](::kernels::generate::intervals).
-//! - [UUIDs](::kernels::generate::uuid).
+//! - [Decimals](kernels::generate::large) with more than 18 digits, unless the statistics say that all of them fit in 64 bits.
+//! - [Intervals](kernels::generate::intervals).
+//! - [UUIDs](kernels::generate::uuid).
 //! - Bytes with a fixed length. These only need an address and a length for each value.
 
 use super::{
@@ -11,7 +11,7 @@ use super::{
     metadata::{Encoding, Page, Physical, wide},
     strings::{BatchMemory, StringBuffers},
 };
-use ::kernels::{cached::decode, generate::{decode::{Conversion, Decoder}, intervals::{IN_FILE, LONG, is_cut}, large, uuid}};
+use kernels::{cached::decode, generate::{decode::{Conversion, Decoder}, intervals::{IN_FILE, LONG, is_cut}, large, uuid}};
 use extension::{Buffer, Bytes, ColumnType, Error, ROWS_PER_STEP, ReadMemory, Type, fail, require};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 

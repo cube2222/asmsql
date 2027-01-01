@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn opening_pages() {
-        let page = |kind: PageKind<'static>, values: usize, len: usize| Page { kind, repetition: &[], values, data: &[], before: 0, after: 0, codec: Some(crate::parquet::metadata::Codec::Snappy), uncompressed_len: len, is_sampled: false };
+        let page = |kind: PageKind<'static>, values: usize, len: usize| Page { kind, repetition: &[], values, data: &[], before: 0, after: 0, codec: Some(crate::metadata::Codec::Snappy), uncompressed_len: len, is_sampled: false };
         let codes = || PageKind::V1(Encoding::Dictionary);
         let columns = [vec![page(PageKind::Dictionary, 10, 1000), page(codes(), 60, 6000), page(codes(), 40, 4000)], vec![page(codes(), 100, 50_000)]];
         let opening = Opening::new(columns.iter().map(|pages| &pages[..]));

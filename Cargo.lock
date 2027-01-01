@@ -104,6 +104,7 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "parquet",
  "postgres",
  "runtime",
  "vortex",
@@ -525,6 +526,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "parquet"
+version = "0.1.0"
+dependencies = [
+ "extension",
+ "futures-util",
+ "kernels",
+ "random",
+ "runtime",
+ "snap",
+ "tokio",
+ "zstd-safe",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -567,6 +582,7 @@ dependencies = [
  "extension",
  "futures-util",
  "libc",
+ "parquet",
  "random",
  "runtime",
  "stringprep",
@@ -762,6 +778,7 @@ dependencies = [
  "httparse",
  "kernels",
  "libc",
+ "parquet",
  "percent-encoding",
  "quick-xml",
  "random",
@@ -773,7 +790,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "webpki-roots",
- "zstd-safe",
 ]
 
 [[package]]
@@ -1114,6 +1130,7 @@ dependencies = [
  "extension",
  "futures-util",
  "libc",
+ "parquet",
  "random",
  "runtime",
 ]

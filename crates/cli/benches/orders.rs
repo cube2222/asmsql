@@ -341,7 +341,7 @@ fn main() {
     let switch = Switch::new(usual.clone());
     // Some of the random orders would use all that there is. One that needs more than this counts as too slow.
     let query_memory = 3 << 29;
-    let mut engine = Engine::new(Options { joins: JoinOptions { rule: switch.rule(), ..Default::default() }, query_memory, ..Default::default() });
+    let mut engine = Engine::new(Options { joins: JoinOptions { rule: switch.rule(), ..Default::default() }, query_memory, ..Default::default() }).with_format(parquet::ParquetFormat::default());
     add_tpcds(&mut engine);
 
     let mut results = vec![];

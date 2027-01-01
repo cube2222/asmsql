@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** groups before a join that [PostgreSQL](workdocs/postgresql.md) calculates, and `postgres_query` (step 14). Joins by dictionary codes over [Vortex](workdocs/vortex.md). Window functions [on disk](workdocs/spilling.md), with SQLStorm next to it, and then a design for independent parts at the same time (step 13). And builds that take less time and disk.
 
-**The whole suite** passed on 2027-01-01, with 1,469 tests, after calculations over the groups of PostgreSQL.
+**The whole suite** passed on 2027-01-01, with 1,479 tests, after `LIKE '%x%'` over Vortex files.
 
 **Order:** [step 14](#extensions), then the rest of step 13, then steps 6 and 8, and step 15 at the end.
 

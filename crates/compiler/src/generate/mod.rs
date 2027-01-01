@@ -18,7 +18,7 @@ mod texts;
 pub use batch::active_lanes;
 pub use number_set::NumberSet;
 pub use number_table::NumberTable;
-pub use offsets::OffsetTable;
+pub use kernels::generate::zones::OffsetTable;
 pub use pack::float_order;
 pub use rows::{Scalar, changes_of_products};
 pub use concat::{CONCAT_SLACK, TextWriter};

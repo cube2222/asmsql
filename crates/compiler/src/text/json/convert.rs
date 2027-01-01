@@ -5,11 +5,8 @@
 //! say what's wrong.
 
 use super::{find::Texts, parse::unescaped};
-use crate::{
-    Comparison, Type, float_order,
-    lines::{Source, dates::{date, time, timestamp}, ends, numbers, others_before, whole_number},
-    parse_text,
-};
+use crate::{Comparison, Type, float_order, parse_text};
+use kernels::generate::lines::{Source, dates::{date, time, timestamp}, ends, numbers, others_before, whole_number};
 use backend::{B16, BitRange, Builder, Cond, D2, Label, Mask, P, Val, Var, X};
 use std::ops::Range;
 

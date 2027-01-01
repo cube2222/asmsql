@@ -1,7 +1,8 @@
 //! Compares the kernels that find lines and columns in CSV files with a simple version, which looks at one byte after the other.
 
 use backend::{Function, Kernel, Pool};
-use compiler::{Bytes, Fields, LINES_SLACK, NullsFn, csv::*, ends};
+use extension::Bytes;
+use kernels::generate::lines::{Fields, LINES_SLACK, NullsFn, csv::*, ends};
 use std::ops::Range;
 
 struct Random(u64);
@@ -363,11 +364,11 @@ fn texts_without_quotes() {
                 string_ends: std::ptr::null(),
                 unusual: unusual.as_mut_ptr(),
             };
-            let mut memory = compiler::Converter::memory();
+            let mut memory = kernels::generate::lines::Converter::memory();
             memory.extend([range(&file), range(&places), range(&separators), range(&quotes), range(&texts), range(&unusual), range(&ENDS), range(&valid), one(&fields)]);
             let (out, to) = (texts.as_mut_ptr().cast::<u8>(), valid.as_mut_ptr().cast::<u8>());
             let arguments = [&raw const fields as u64, places.len() as u64, out as u64];
-            let left = kernels[i].run::<compiler::ConvertFn>(|texts| unsafe { texts(&fields, places.len(), out) }, &arguments, &memory) as usize;
+            let left = kernels[i].run::<kernels::generate::lines::ConvertFn>(|texts| unsafe { texts(&fields, places.len(), out) }, &arguments, &memory) as usize;
             let empty: Vec<u32> = (0..places.len() as u32).filter(|row| values[*row as usize].is_empty()).collect();
             assert_eq!(unusual[..left], empty);
             if left > 0 {
@@ -422,11 +423,11 @@ fn texts_and_nulls() {
                 string_ends: std::ptr::null(),
                 unusual: unusual.as_mut_ptr(),
             };
-            let mut memory = compiler::Converter::memory();
+            let mut memory = kernels::generate::lines::Converter::memory();
             memory.extend([range(&file), range(&places), range(&separators), range(&quotes), range(&texts), range(&unusual), range(&ENDS), one(&fields)]);
             let out = texts.as_mut_ptr().cast::<u8>();
             let arguments = [&raw const fields as u64, places.len() as u64, out as u64];
-            let left = kernels[i].run::<compiler::ConvertFn>(|texts| unsafe { texts(&fields, places.len(), out) }, &arguments, &memory) as usize;
+            let left = kernels[i].run::<kernels::generate::lines::ConvertFn>(|texts| unsafe { texts(&fields, places.len(), out) }, &arguments, &memory) as usize;
             let expected: Vec<u32> = (0..places.len()).filter(|row| !matches!(values[*row], Some(Some(_)))).map(|row| row as u32).collect();
             assert_eq!(unusual[..left], expected, "{:?}", String::from_utf8_lossy(&file[..len]));
 

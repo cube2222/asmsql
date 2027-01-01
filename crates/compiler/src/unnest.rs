@@ -12,10 +12,10 @@ use crate::{
     Arithmetic, Bounds, Bytes, ColumnType, TextVars, Type, Zone,
     calendar::{DAY, DateFunction, length_of_day},
     generate::{calendar::{of_date, start_of_any_month}, division::{divide, rounded_down}},
-    lines::dates::offset,
     lists::{ListVars, add_entries, bit, entry_width, write_series},
     text::text_at,
 };
+use kernels::generate::lines::dates::offset;
 use backend::{B16, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use std::{mem::offset_of, ops::Range};
 

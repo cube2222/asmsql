@@ -9,7 +9,7 @@ use crate::{
 };
 use extension::{Fetched, sample::{PLACES, pick}};
 use futures_util::future::try_join_all;
-use compiler::LINES_SLACK;
+use ::kernels::generate::lines::LINES_SLACK;
 use std::{io, ops::Range, sync::Arc};
 use tokio::task::JoinSet;
 

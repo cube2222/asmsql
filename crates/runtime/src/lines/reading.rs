@@ -4,7 +4,8 @@
 
 use super::options::{ColumnTypes, Given};
 use crate::{Bounds, Error, Result, Type};
-use compiler::{Expr, MomentFormat, MomentPattern, ReadAs, Zone, moment_format, parse_value, type_named, value_read_as};
+use compiler::{Expr, MomentFormat, MomentPattern, ReadAs, Zone, moment_format, type_named, value_read_as};
+use ::kernels::generate::lines::parse as parse_value;
 use std::sync::Arc;
 
 /// A format of dates or timestamps that a query gives.

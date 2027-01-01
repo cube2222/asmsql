@@ -29,7 +29,8 @@ mod truth;
 mod walk;
 
 use super::{Bytes, TextWork, WorkSize};
-use crate::{Type, lines::Converter, memory_of};
+use crate::Type;
+use kernels::generate::{lines::Converter, zones::memory_of};
 use std::{fmt, ops::Range, sync::Arc};
 pub use change::{JsonChange, Path};
 pub use pieces::memory as memory_of_changes;
@@ -209,7 +210,7 @@ impl JsonFunction {
         let of_zone = if let Form::Cast(ty) = self.form && let Some(zone) = ty.zone() { memory_of(zone) } else { vec![] };
         let checks = self.path.iter().filter_map(|step| if let Step::Filter(filter) = step { filter.checks() } else { None });
         let constants: Vec<_> = checks.flat_map(|checks| checks.memory()).collect();
-        [&crate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory(), &of_zone, &constants].concat()
+        [&kernels::generate::lines::json::memory()[..], &Converter::memory(), &convert::memory(), &find::memory(), &of_zone, &constants].concat()
     }
 
     /// Writes the result for a text that the kernel leaves out.

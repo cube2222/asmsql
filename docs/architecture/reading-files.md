@@ -232,6 +232,5 @@ Files with many others in them, such as from `bgzip`, are the easy case, because
 - `crates/extension/src/`: `format.rs`, `table.rs`, `reader.rs`, `batch.rs`, `wanted.rs`, `best.rs`, `fetch.rs`
 - `crates/runtime/src/`: `file_table.rs`, `from_file.rs`, `skipping.rs`, `growing.rs` for everything around formats
 - `crates/runtime/src/`: `parquet/`, `broken.rs`, `lines/`, `web/`, `s3/`, `storage.rs`, `schedule.rs`, `batch.rs`, `order.rs`, `kernels.rs`
-- `crates/compiler/src/lines/`: kernels for CSV and JSON
-- `crates/kernels/src/`: Snappy, zstd and gzip, and all kernels for Parquet in `generate/`, such as `decode.rs` and `levels.rs`
+- `crates/kernels/src/`: Snappy, zstd and gzip, and all kernels for files in `generate/`, such as `decode.rs` and `levels.rs` for Parquet, and `lines/` for CSV and JSON
 - `crates/runtime/tests/broken/`: broken files

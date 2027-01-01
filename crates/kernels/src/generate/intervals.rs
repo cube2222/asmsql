@@ -1,5 +1,5 @@
 //! Intervals whose months, days and time are stored on their own, such as `1 month 26:00:00`. Those that are only a number of microseconds don't need this, see
-//! [`IntervalKind`].
+//! [`IntervalKind`](extension::IntervalKind).
 //!
 //! They are stored like a text, so whatever moves texts around can move them as well:
 //!
@@ -13,7 +13,7 @@
 //! 24 hours. The time is what the months and days leave of the length.
 //!
 //! That's enough for 292,000 years. Months and days can be more than that, because each of them has 32 bits, as in the other engines. Queries with such intervals use
-//! [large ones](IntervalKind::Large):
+//! [large ones](extension::IntervalKind::Large):
 //!
 //! ```text
 //! 12 bytes: the length, in the same way
@@ -22,8 +22,6 @@
 //!
 //! What they are compared by are the first 12 bytes, which is a text without an address.
 
-#[allow(unused_imports)] // For the links above.
-use extension::IntervalKind;
 use backend::{BitRange, Builder, Cond, P, Val, Var, X};
 use extension::{SHORT_TEXT, calendar::DAY};
 

@@ -5,13 +5,8 @@
 //! value, and 0 or the address of an [`error`]. The code that uses the value looks at both.
 
 use super::{Bytes, TextWork, WorkSize, address, blobs, json, length};
-use crate::{
-    Error, Type,
-    calendar::DAY,
-    front_end::dates,
-    large,
-    lines::{OfValues, Source, dates::{date, time, timestamp}, moment, numbers, others_before, whole_number},
-};
+use crate::{Error, Type, calendar::DAY, front_end::dates, large};
+use kernels::generate::lines::{OfValues, Source, dates::{date, time, timestamp}, moment, numbers, others_before, whole_number};
 use backend::{B16, Builder, Cond, Function, Label, P, Val, Var, X};
 
 /// More bytes of a string aren't part of the error.

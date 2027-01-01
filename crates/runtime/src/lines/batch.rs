@@ -6,14 +6,10 @@ use super::{
     json::{locate, raw},
     reading::Check,
 };
-use crate::{
-    Bounds, Error, Result,
-    kernels::converter,
-    limit::{Counted, ReadMemory},
-    sink::BATCH,
-};
-use compiler::{Bytes, ColumnBatch, Fields, ROWS_PER_STEP, Type, Zone, has_zone, parse_value};
+use crate::{Bounds, Error, Result, limit::{Counted, ReadMemory}, sink::BATCH};
+use compiler::{Bytes, ColumnBatch, ROWS_PER_STEP, Type, Zone};
 use extension::{ReadBatch, Unread, Values, Wanted};
+use ::kernels::{cached::converter, generate::lines::{Fields, has_zone, parse as parse_value}};
 use std::ptr::null;
 
 /// Kernels can work on a few more rows than there are.
@@ -470,7 +466,8 @@ mod tests {
         schedule::{Cancel, Stop},
         wanted::InFiles,
     };
-    use compiler::{LINES_SLACK, Pipelines};
+    use compiler::Pipelines;
+    use ::kernels::generate::lines::LINES_SLACK;
     use extension::{Progress, ReadWith};
     use std::sync::Arc;
 

@@ -15,10 +15,8 @@
 //! - One at the end is left out before a bracket that closes something.
 
 use super::find::first_bits;
-use crate::{
-    lines::json::tokens::{BLOCK, any, bits, is, load, without_escaped},
-    text::NewString,
-};
+use crate::text::NewString;
+use kernels::generate::lines::json::tokens::{BLOCK, any, bits, is, load, without_escaped};
 use backend::{B16, BitRange, Builder, Cond, D, P, Val, Var, X};
 use std::{array::from_fn, ops::Range};
 

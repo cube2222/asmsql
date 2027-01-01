@@ -10,7 +10,7 @@ use crate::{
     Engine, Error, Result,
     storage::{BoxFuture, End, FileBytes, InMemory, Storage},
 };
-use compiler::LINES_SLACK;
+use ::kernels::generate::lines::LINES_SLACK;
 use std::{
     fs::File,
     io::{self, Read},

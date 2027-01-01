@@ -1,8 +1,9 @@
 //! Kernels for what's in the columns of a CSV file.
 
 use super::mark_after;
-use crate::{Bytes, lines::Fields, text::text_at};
+use extension::Bytes;
 use backend::{BitRange, Builder, Cond, Function, Mask, P, Var, X};
+use crate::generate::{lines::Fields, texts::text_at};
 use std::mem::offset_of;
 
 /// The parts of [`Fields`] that these need.
@@ -22,7 +23,7 @@ impl Rows {
     }
 }
 
-/// See [`Converter::CsvText`](crate::Converter::CsvText).
+/// See [`Converter::CsvText`](crate::generate::lines::Converter::CsvText).
 ///
 /// The end of a value is already marked, so this doesn't have to search for it. Whether there are quotes is the only thing that the
 /// CPU has to guess for values of up to 64 bytes.

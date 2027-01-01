@@ -18,7 +18,11 @@ use crate::{
     batch::{Results, TextKernels},
     sink::BATCH,
 };
-use compiler::{Bounds, Bytes, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, Guess, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Type, UnsupportedColumn, Zone, parse_value, without_query};
+use compiler::{
+    Bounds, Bytes, Column, ColumnBatch, Condition, Expr, ExtremeColumn, FirstKey, KeyCondition, ROWS_PER_STEP, Scan, TEXT_SLACK, Type, UnsupportedColumn, Zone,
+    without_query,
+};
+use ::kernels::generate::lines::{Guess, parse as parse_value};
 use extension::MOST_PLACES;
 use std::{collections::BTreeSet, ptr::null, slice::from_raw_parts, sync::Arc};
 

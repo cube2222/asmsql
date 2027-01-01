@@ -16,11 +16,8 @@ use super::{
     find::{Goal, Level, MANY, Texts, any_nibbles, first_bits, same_bytes},
     pieces::{LONGEST_PART, Pieces, Sign},
 };
-use crate::{
-    Bytes, TextWork,
-    lines::json::{nested::skip_spaces_back, tokens::{BLOCK, any, bits, is, load, without_escaped}},
-    text::{TextVars, NewString, length},
-};
+use crate::{Bytes, TextWork, text::{TextVars, NewString, length}};
+use kernels::generate::lines::json::{nested::skip_spaces_back, tokens::{BLOCK, any, bits, is, load, without_escaped}};
 use backend::{B16, Builder, Cond, D, Function, Label, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of};
 

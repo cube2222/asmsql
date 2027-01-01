@@ -13,8 +13,9 @@ use super::{
     TextWork,
     parse::{InTexts, MOST_SHOWN, no_result},
 };
-use crate::{Type, Zone, calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in}, lines::{OfValues, Source, dates::{days_of, pairs, utc}, nibbles}, memory_of};
+use crate::{Type, Zone, calendar::{DAY, HOUR, MINUTE, SECOND, days, days_in}};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, Val, Var, X};
+use kernels::generate::{lines::{OfValues, Source, dates::{days_of, pairs, utc}, nibbles}, zones::memory_of};
 use std::{array::from_fn, collections::VecDeque, ops::Range, sync::LazyLock};
 
 pub const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -297,7 +298,7 @@ impl MomentFormat {
     pub fn memory(&self) -> Vec<Range<usize>> {
         let empty = self.empty.as_ptr_range();
         let of_zone = self.ty.zone().map_or(vec![], memory_of);
-        [vec![crate::lines::dates::memory(), empty.start as usize..empty.end as usize], Names::memory(), of_zone].concat()
+        [vec![kernels::generate::lines::dates::memory(), empty.start as usize..empty.end as usize], Names::memory(), of_zone].concat()
     }
 
     /// Whether the kernel can do more than leaving everything to the simple version.

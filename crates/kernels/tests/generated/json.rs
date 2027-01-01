@@ -1,10 +1,8 @@
 //! Compares the kernels that only JSON needs with simple versions.
 
 use backend::{Kernel, Pool};
-use compiler::{
-    Bytes, ConvertFn, Converter, Fields, LINES_SLACK, NullsFn, ends,
-    json::{BlockMarks, Brackets, BracketsFn, EscapedTexts, JsonFindFn, JsonLines, JsonSearch, Key, UnescapeFn, brackets, nulls, unescape},
-};
+use extension::Bytes;
+use kernels::generate::lines::{ConvertFn, Converter, Fields, LINES_SLACK, NullsFn, ends, json::{BlockMarks, Brackets, BracketsFn, EscapedTexts, JsonFindFn, JsonLines, JsonSearch, Key, UnescapeFn, brackets, nulls, unescape}};
 use std::{collections::HashMap, ops::Range, ptr::null};
 
 struct Random(u64);
@@ -615,7 +613,7 @@ fn escaped_characters() {
             let to = memory.as_mut_ptr();
             let mut state = EscapedTexts { start: file.as_ptr(), places: places.as_ptr(), ends: &ENDS, rows: left.as_mut_ptr(), to, texts: texts.as_mut_ptr() };
             let mut known = vec![range(&file), range(&places), range(&left), range(&memory), range(&texts), range(std::slice::from_ref(&state)), range(&ENDS), Converter::memory().pop().unwrap()];
-            known.extend(compiler::json::memory());
+            known.extend(kernels::generate::lines::json::memory());
             let count = run(&mut state, known) as usize;
             left.truncate(count);
             assert!(unsafe { state.to.offset_from(to) } as usize <= bytes.len());

@@ -11,7 +11,7 @@
 //! The first kernel only compares bytes, and also marks the quotes. If there are any, the second one then finds out what's
 //! inside of them, and removes the marks there.
 
-use crate::lines::nibbles;
+use crate::generate::lines::nibbles;
 use backend::{B16, Builder, Cond, D, Function, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of};
 

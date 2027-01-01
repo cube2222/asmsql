@@ -12,11 +12,9 @@ use super::{
     search::{count, find, find_far},
     split::{After, Before, STATES, State},
 };
-use crate::{Result, Type, kernels};
-use compiler::{
-    Bytes, Converter, Fields, Guess, NullsFn, ReadAs, Zone, ends, type_named,
-    json::{EscapedTexts, JsonLines, JsonSearch, Key},
-};
+use crate::{Result, Type};
+use compiler::{Bytes, ReadAs, Zone, type_named};
+use ::kernels::{cached, generate::lines::{Converter, Fields, Guess, NullsFn, ends, json::{EscapedTexts, JsonLines, JsonSearch, Key}}};
 use extension::{BufferPool, Fetched, Unread};
 use std::{
     collections::HashMap,
@@ -336,7 +334,7 @@ impl Format for Json {
     }
 
     fn nulls(&self, width: usize) -> Option<NullsFn> {
-        Some(kernels::json_nulls(width))
+        Some(cached::json_nulls(width))
     }
 
     fn convert_texts(&self, column: usize, lines: Lines, places: &[u32], rows: &mut [u32], texts: &mut [Bytes], memory: &mut Unescaped) -> usize {
@@ -346,7 +344,7 @@ impl Format for Json {
         let mut left = 0;
         memory.add_all(|free| {
             let mut state = EscapedTexts { start: lines.bytes.as_ptr(), places: places.as_ptr(), ends: &ENDS, rows: rows.as_mut_ptr(), to: free.as_mut_ptr(), texts: texts.as_mut_ptr() };
-            left = unsafe { kernels::unescape(has_many)(&mut state, rows.len()) as usize };
+            left = unsafe { cached::unescape(has_many)(&mut state, rows.len()) as usize };
             unsafe { state.to.offset_from_unsigned(free.as_ptr()) }
         });
         left
@@ -496,7 +494,7 @@ fn search_lines(search: &JsonSearch, lines: Lines, at: usize, most: usize, found
     let pointers = Pointers::new(found);
     found.starts.reserve(most - found.starts.len());
     let mut state = JsonLines { at: lines.bytes[at..].as_ptr(), row: found.starts.len(), most, starts: found.starts.as_mut_ptr(), rows: null(), ..pointers.state(search, lines) };
-    let is_unusual = unsafe { kernels::json_finder(search.finder(false))(&mut state) } == 1;
+    let is_unusual = unsafe { cached::json_finder(search.finder(false))(&mut state) } == 1;
     unsafe { found.starts.set_len(state.row) };
     (unsafe { state.at.offset_from_unsigned(state.start) }, is_unusual)
 }
@@ -505,7 +503,7 @@ fn search_lines(search: &JsonSearch, lines: Lines, at: usize, most: usize, found
 fn search_rows<'a>(search: &JsonSearch, lines: Lines, rows: &'a [u32], found: &mut Found) -> &'a [u32] {
     let pointers = Pointers::new(found);
     let mut state = JsonLines { most: rows.len(), starts: found.starts.as_mut_ptr(), rows: rows.as_ptr(), ..pointers.state(search, lines) };
-    unsafe { kernels::json_finder(search.finder(true))(&mut state) };
+    unsafe { cached::json_finder(search.finder(true))(&mut state) };
     &rows[state.row..]
 }
 
@@ -710,7 +708,7 @@ fn long_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     let (mut text, mut unusual) = (Bytes::default(), [0; 2]);
     // This can also be a key, so whatever comes after it is checked later.
     let fields = Fields { start: bytes.as_ptr(), places: &place, ends: &[1; 256], separators: null(), quotes: null(), string_ends: null(), unusual: unusual.as_mut_ptr() };
-    let left = unsafe { kernels::converter(Converter::JsonRaw)(&fields, 1, (&raw mut text).cast()) };
+    let left = unsafe { cached::converter(Converter::JsonRaw)(&fields, 1, (&raw mut text).cast()) };
     (left == 0).then(|| start + text.len())
 }
 

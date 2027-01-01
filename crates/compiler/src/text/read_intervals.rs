@@ -14,13 +14,8 @@ use super::{
     NEW_TEXT_SLACK,
     parse::{AROUND, InTexts, MOST_SHOWN, error, no_result},
 };
-use crate::{
-    Error, IntervalKind, Type,
-    calendar::{DAY, HOUR, SECOND},
-    front_end::dates::{Interval, unit_names},
-    lines::{OfValues, Source, numbers::{self, POWERS}},
-    random_bits,
-};
+use crate::{Error, IntervalKind, Type, calendar::{DAY, HOUR, SECOND}, front_end::dates::{Interval, unit_names}, random_bits};
+use kernels::generate::lines::{OfValues, Source, numbers::{self, POWERS}};
 use backend::{BitRange, Builder, Cond, Function, P, Val, X};
 use std::{mem::offset_of, ops::Range, sync::LazyLock};
 

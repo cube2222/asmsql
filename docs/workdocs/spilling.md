@@ -35,6 +35,84 @@ Designed on 2026-12-29.
 - **Several tables on disk don't mean that rows are written several times.** Rows can be sorted by the partitions of all tables at once, if that moves fewer bytes.
 - **Rows are narrow before they're compressed,** because the statistics say how many bits each value needs. [Blocks get even smaller](#step-2-smaller-blocks-built) before they're written, with our own code.
 
+## What's left to do
+
+Everything is built. What's missing are the last measurements, and then notes in place of this page.
+
+**All kinds of queries, with the same disk for both.** 30M rows (TPC-H at scale factor 5, 8 threads, 2027-01-01 and 2027-01-02). Times are in ms, from a single run on the real disk, while other jobs ran. Ours are from `2a6379a5`. An empty cell hasn't been measured.
+
+| | Ours, 100 MB | 400 MB | 1,000 MB | DuckDB, 100 MB | 400 MB | 1,000 MB |
+|---|---|---|---|---|---|---|
+| groups | 848 | 322 | 129 |  |  |  |
+| string_agg | 11,136 | 2,013 | 2,429 | 31,794 | 8,266 | 5,704 |
+| string_agg ordered | 4,837 | 2,666 | 2,209 | fails | fails | fails |
+| array_agg | 2,116 | 1,498 | 1,663 | fails | 1,317 | 742 |
+| count distinct | 635 | 501 | 233 |  |  |  |
+| median | 849 | 514 | 359 | fails | fails | fails |
+| median of all | fails | fails | 118 | fails | fails | 660 |
+| mode | 759 | 628 | 311 |  |  |  |
+| arg_max | 323 | 252 | 188 |  |  |  |
+| max of 3 | 1,708 | 1,145 | 1,024 | fails | fails | 753 |
+| latest row | 440 | 361 | 309 |  |  |  |
+| latest 3 rows | 5,398 | 1,523 | 1,483 | fails | 18,859 | 7,122 |
+| rollup | 662 | 481 | 467 |  |  |  |
+| sort to result | 19,594 | 10,414 | 5,139 |  |  |  |
+| sort, large offset | 1,491 | 812 | 1,047 |  |  |  |
+| all rows | 4,112 | 3,634 | 3,355 |  |  |  |
+| window by key | 3,395 | 394 | 446 |  |  |  |
+| window without keys | 9,717 | 5,092 | 2,324 | fails | 17,673 | 12,577 |
+| window, few large parts | fails | fails | fails | fails | 26,672 | 11,684 |
+| sum of all | 306 | 20 | 20 |  |  |  |
+| temporary table | 971 | 881 | 647 | 1,935 | 1,513 | 1,117 |
+| summarize | 5,609 | 916 | 1,005 |  |  |  |
+| join | 7,866 | 13,577 | 12,484 |  |  |  |
+| anti join | 2,196 | 1,812 | 1,572 |  |  |  |
+| full join | 2,692 | 1,755 | 2,187 |  |  |  |
+| one very large key | 268 | 118 | 107 |  |  |  |
+| one very large key, left | fails | fails | 756 | fails | fails | 1,376 |
+| inequality | 3,468 | 1,502 | 1,699 |  |  |  |
+| period | 432 | 266 | 233 |  |  |  |
+| asof | fails | fails | fails | fails | 9,181 | 6,291 |
+| recursion | fails | fails | 73 | 2,078 | 1,605 | 655 |
+| distinct recursion | fails | fails | 714 | fails | fails | fails |
+| groups of a join | fails | 309 | 176 | fails | 2,109 | 805 |
+| groups before a join | 1,343 | 969 | 506 |  |  |  |
+| intersect | 23,971 | 20,334 | 2,411 |  |  |  |
+| result used twice | 5,451 | 2,654 | 3,798 |  |  |  |
+| result sorted and used twice | 3,390 | 2,827 | 2,200 | fails | 5,463 | 4,998 |
+
+**Still to measure:**
+
+- **The 21 empty rows for DuckDB,** each kind in a job of its own or a few together: `scripts/heavy.sh python3 local/experiments/spilling/s87.py duckdb 'groups;mode' 100,400,1000`. The names are the ones in the table. `s87r.py asmsql-2a6379a5 '<names>' 100,400,1000` does the same for our program in that folder, with our files on the real disk. Both write to `duck-spill` and `our-spill` there, which can be deleted afterwards.
+- **How many queries of TPC-H and TPC-DS fail,** because the table in the [notes](../research/20261231-spilling.md) is from before window functions could use the disk. Q51 and Q67 of TPC-DS are the interesting ones: `nd=1 LIMITS=100,400 TOOL=<program> scripts/heavy.sh python3 local/experiments/spilling/fails.py tpcds 1 25`, in four parts, and `tpch 1 22` with `LIMITS=50,100`. `nd=1` leaves out DuckDB, whose numbers are in the notes already.
+- **All queries with everything on disk** once more, because sorting and windows have changed: `scripts/on_disk.py`. Of SQLStorm, these parts never finished for lack of memory: 27 of `storm-tpch`, and 7, 10, 15, 17, 19, 29, 30 and 31 of `storm-job`. `AT_ONCE=1` may help.
+- **A few of ours again,** because single runs differ a lot: `one very large key` with 400 MB took 118 ms in the table, and 1,575 ms when it was repeated. Maybe the file wasn't in the cache of the system then, but that wasn't checked.
+- **Is `join` really slower with more memory?** It took 7.9 s with 100 MB and 12 to 14 s with more. That's from one run each, so it may just be the disk.
+
+**For the notes,** `local/experiments/spilling/more.md` has what we learned, and ideas. `notes.py <more.md> <result>` puts the page together from that and from here, once `more.md` has the missing pieces `which`, `fits`, `windows` and `results`. When this page goes, these links have to change: in `references.md`, in the notes about [reading files](../research/20261228-reading-files.md) and [spilling](../research/20261231-spilling.md), and in the [choices](choices-to-review.md).
+
+### What still has to fit into memory
+
+With `--spill`, most of these say what it is (`MustFit` in `limit.rs`):
+
+| | What the error says |
+|---|---|
+| Window functions without `PARTITION BY` that can need any other row, such as `nth_value` or `sum(x) OVER ()`, or that have different orders | All rows have to fit |
+| A single partition or group with too many rows. DuckDB can do that: two partitions of 15M rows each work there with 400 MB, and fail with 1,000 MB here | How many rows it has |
+| Rows with the same place in an order, for `rank` and others | How many they are |
+| `median`, `string_agg` and the like without `GROUP BY` | All values have to fit |
+| All rows of a recursion. DuckDB needs less for `UNION ALL` | All rows have to fit |
+| Joined tables of an `ASOF JOIN`, and of other joins that can't use the disk | The name of the table |
+| A single key with very many rows in a `LEFT JOIN` | Nothing yet, only that it needs more memory |
+| Groups before a join, and groups of a join with 100 MB | The same |
+| Results that are read by the places of their rows, as for `DISTINCT ON`, and constants | The same |
+
+**An idea for large partitions:** the ranges for windows without `PARTITION BY` would work for them as well, with the keys of the partition as the first ones to sort by.
+
+### One run failed, and we don't know why
+
+On 2027-01-01, 1 of 224 runs failed: `CREATE TEMP TABLE w AS SELECT v, t FROM t ORDER BY v DESC; SELECT count(*) FROM w`, with 1.5M rows, 50 MB and 3 threads. The script counted everything that didn't end well and lost the message, so it may not even have been the memory. After that, 2,376 more runs of this and similar queries worked, with 3 and 8 threads, most of them with eight at once, and 354 of them were this same query with 50 MB. Whoever sees it again: it isn't the first time. `s99b.py <program> <runs> <cores> <limits>` in the same folder repeats it, and keeps the message.
+
 ## Blocks
 
 Everything is written in **blocks** of about 256 KB to 1 MB: some rows as they are in memory, and then their long texts.
@@ -442,7 +520,11 @@ With 1.5M rows and 3 threads, `ORDER BY v DESC` with five columns, lists among t
 - **If others have taken the rest, a thread writes what it has,** and then goes on. Before, that was an error.
 - **A failed attempt gives everything back.** The pieces of texts that it had collected stayed until the end of the query, and took up to half of the memory from the second attempt.
 
-**What's left:** windows without `PARTITION BY`, and a single group that's too large. What follows is the design from before.
+**Without `PARTITION BY`,** rows are sorted in ranges, and one range after the other goes to its place among all rows. Only what's still needed there has memory. ([`ranges.rs`](../../crates/runtime/src/sort/windows/ranges.rs)) That works for functions that only need a few other rows, or a sum up to a row (`Windows::reach`), if all of them have the same order.
+
+**Without any order, as in `row_number() OVER ()`,** rows keep the one of their table. In memory, they just stay like that. If there's too little of it, the part runs again and sorts by the place of each row (`Plan::sort_by_place`).
+
+What follows is the design from before.
 
 ### The design for window functions
 
@@ -458,7 +540,7 @@ With 1.5M rows and 3 threads, `ORDER BY v DESC` with five columns, lists among t
 4. **What's calculated goes to a stored result right away,** so that it becomes columns, and can go to disk itself. Today, that isn't possible with window functions. For everybody, this saves having the result twice.
 5. **What's still too large then:** a part with several partitions is split again by more bits of the hash. A single partition has to fit.
 
-**Without `PARTITION BY`,** all rows are one partition, so they have to fit at first. Common ones could work without that later: rows are sorted in ranges on disk as for `ORDER BY`, and `row_number`, `rank` and running sums only need a few numbers from the range before. `lag` with a small distance needs a few rows. Frames with an end that depends on later rows need more.
+**Without `PARTITION BY`,** it's built as described above.
 
 **Tests:** `windows.rs` has random queries already, and gets engines that put everything on disk, as groups and sorts have. Rows with the same place in the order can come in another order from disk, so `row_number` can differ there. That's open in SQL, but a comparison has to know it.
 

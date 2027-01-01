@@ -2243,6 +2243,67 @@ fn the_order_of_a_subquery_stays() {
     assert_eq!(numbers("SELECT x FROM (SELECT x FROM t LIMIT 5) OFFSET 1"), numbers("SELECT x FROM t LIMIT 4 OFFSET 1"));
 }
 
+/// Window functions without an order of their own go by the one of the subquery that they read, as in PostgreSQL and DuckDB.
+#[test]
+fn windows_keep_the_order_of_a_subquery() {
+    compare_fixed("order-for-windows", &[
+        "SELECT id, row_number() OVER () AS n FROM (SELECT id FROM a ORDER BY x, id)",
+        "SELECT id, x, row_number() OVER () AS n FROM (SELECT id, x FROM a ORDER BY x DESC NULLS FIRST, id DESC)",
+        "SELECT id, row_number() OVER () AS n FROM (SELECT id FROM a ORDER BY s || k, id) WHERE id % 3 > 0",
+        "SELECT id, row_number() OVER () AS n FROM (SELECT * FROM (SELECT id, x FROM a ORDER BY x, id) WHERE x > 3)",
+        "SELECT id, lag(id) OVER () AS l, lead(id, 2) OVER () AS m, ntile(3) OVER () AS n FROM (SELECT id FROM a ORDER BY x, id)",
+        "SELECT id, first_value(id) OVER () AS f, last_value(id) OVER () AS l, nth_value(id, 2) OVER () AS n FROM (SELECT id FROM a ORDER BY x DESC, id)",
+        "SELECT id, sum(x) OVER (ROWS UNBOUNDED PRECEDING) AS s, count(x) OVER (ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) AS n FROM (SELECT id, x FROM a ORDER BY y, id)",
+        // Of the best rows, and only some of them.
+        "SELECT id, row_number() OVER () AS n FROM (SELECT id FROM a ORDER BY x DESC, id LIMIT 10)",
+        "SELECT id, row_number() OVER () AS n FROM (SELECT id FROM a ORDER BY x DESC, id LIMIT 10 OFFSET 3) WHERE id % 2 = 0",
+        "SELECT * FROM (SELECT id, row_number() OVER () AS n FROM (SELECT id FROM a ORDER BY x DESC, id)) WHERE n <= 3",
+        // Of groups, other windows, and both sides of a `UNION`.
+        "SELECT k, n, row_number() OVER () AS place FROM (SELECT k, count(*) AS n FROM a GROUP BY k ORDER BY n DESC, k)",
+        "SELECT id, s, row_number() OVER () AS n FROM (SELECT id, sum(x) OVER (ORDER BY id) AS s FROM a ORDER BY s, id)",
+        "SELECT id, row_number() OVER () AS n FROM (SELECT id FROM a WHERE k < 4 UNION ALL SELECT id + 1000 FROM b ORDER BY 1 DESC)",
+        "SELECT id, other, row_number() OVER () AS n FROM (SELECT a.id, b.id AS other FROM a JOIN b ON a.k = b.k ORDER BY a.x, a.id, b.id)",
+        // Next to functions with an order of their own, and to those of whole partitions.
+        "SELECT id, row_number() OVER () AS n, rank() OVER (ORDER BY y) AS r, row_number() OVER (ORDER BY id) AS m FROM (SELECT id, y FROM a ORDER BY x, id)",
+        // Read twice, so it's stored.
+        "WITH w AS (SELECT id, x FROM a ORDER BY x DESC, id) SELECT id, row_number() OVER () AS n, (SELECT count(*) FROM w) AS c FROM w",
+    ]);
+    // Within partitions, both of the others lose that order, because they sort by the key of the partition. With us, it stays.
+    compare_rewritten("order-within-partitions", &[
+        (
+            "SELECT id, k, row_number() OVER (PARTITION BY k) AS n, lag(id) OVER (PARTITION BY k) AS l FROM (SELECT id, k FROM a ORDER BY x, id)",
+            "SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY x, id) AS n, lag(id) OVER (PARTITION BY k ORDER BY x, id) AS l FROM a",
+        ),
+        ("SELECT id, k, row_number() OVER (PARTITION BY k) AS n FROM (SELECT id, k FROM a ORDER BY k DESC, x, id)", "SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY x, id) AS n FROM a"),
+        ("SELECT id FROM (SELECT id, k FROM a ORDER BY x DESC, id) QUALIFY row_number() OVER (PARTITION BY k) = 1", "SELECT id FROM a QUALIFY row_number() OVER (PARTITION BY k ORDER BY x DESC, id) = 1"),
+    ]);
+}
+
+/// So does the result, if that's the only order.
+#[test]
+fn rows_with_windows_keep_the_order_of_a_subquery() {
+    let mut engine = engine();
+    engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int32(&(0..300_000i64).map(|i| (i * 7919 % 300_007) as i32).collect::<Vec<_>>()))]));
+    for (sql, count) in [
+        ("SELECT n, x FROM (SELECT x, row_number() OVER () AS n FROM (SELECT x FROM t ORDER BY x DESC))", 300_000),
+        ("SELECT row_number() OVER () AS n, x FROM (SELECT x FROM t ORDER BY x DESC) LIMIT 5", 5),
+        ("SELECT row_number() OVER () AS n, x FROM (SELECT x FROM t ORDER BY x DESC LIMIT 200000)", 200_000),
+        // The rows are joined with the other two before that.
+        ("SELECT n, x FROM (SELECT x, row_number() OVER () AS n, count(*) OVER (PARTITION BY x % 7) AS c, sum(x) OVER () AS s FROM (SELECT x FROM t ORDER BY x DESC)) ORDER BY n", 300_000),
+    ] {
+        let rows = cells(&engine.query(sql).unwrap());
+        let column = |number: usize| rows.iter().map(|row| row[number].as_ref().unwrap().number()).collect::<Vec<_>>();
+        assert_eq!(column(0), (1..=count).collect::<Vec<_>>(), "{sql}");
+        assert!(column(1).is_sorted_by(|a, b| a > b), "{sql}");
+    }
+    // Also if they're the same for all rows.
+    for function in ["sum(x) OVER ()", "count(*) OVER ()", "lag(x) OVER ()", "first_value(x) OVER ()"] {
+        let sql = format!("SELECT x, {function} FROM (SELECT x FROM t ORDER BY x DESC)");
+        let rows = cells(&engine.query(&sql).unwrap());
+        assert!(rows.len() == 300_000 && rows.is_sorted_by(|a, b| a[0].as_ref().unwrap().number() > b[0].as_ref().unwrap().number()), "{sql}");
+    }
+}
+
 #[test]
 fn errors() {
     let mut engine = engine();

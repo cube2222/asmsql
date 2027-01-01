@@ -507,6 +507,17 @@ fn printed_results_that_do_not_fit() {
             Ok::<_, Error>(())
         }).unwrap();
         assert!(done == count && most < count / 5, "{done} rows of {count}, and up to {most} at once: {sql}");
+        // Only the first and last ones, or some that start in the middle of a chunk.
+        for range in [0..20, count - 20..count, 2047..2050, 70_001..70_003, 5..5] {
+            let (mut row, last) = (range.start, range.end);
+            result.rows.each_in(range, |values| {
+                let values: Vec<String> = values.into_iter().map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect();
+                assert_eq!(values, of_row(place(row)), "row {row} of {sql}");
+                row += 1;
+                Ok::<_, Error>(())
+            }).unwrap();
+            assert_eq!(row, last);
+        }
         // Whoever has enough memory can still ask for all of them, and as often as they want.
         assert_eq!([check(&result.rows, 0), result.rows.iter().count()], [count; 2]);
         drop(result);

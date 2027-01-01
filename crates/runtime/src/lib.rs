@@ -79,7 +79,8 @@ pub use memory::{MemoryColumn, MemoryTable};
 #[doc(hidden)]
 pub use process::{allow_many_files, clean_up_at_signals, give_memory_back, use_large_regions};
 pub use record::Note;
-pub use result::{QueryResult, Rows, Value};
+pub use result::{QueryResult, ResultKind, Rows, Value};
+pub use extension::grouped;
 pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
@@ -622,7 +623,7 @@ impl Engine {
             // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
             self.io.spawn_blocking(move || drop(tables));
         }
-        Ok(QueryResult { names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
+        Ok(QueryResult { kind: ResultKind::Rows, names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
     }
 
     /// Runs a query, and stores its rows as a table for the statements after it.

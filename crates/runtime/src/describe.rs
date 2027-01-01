@@ -2,7 +2,7 @@
 //! looks for mistakes.
 
 use crate::{
-    Cancel, Compiled, Engine, Error, JoinedRows, Note, QueryMemory, QueryResult, Result,
+    Cancel, Compiled, Engine, Error, JoinedRows, Note, QueryMemory, QueryResult, Result, ResultKind,
     find::Opened,
     program::{Execution, Notes},
     record::{Record, in_ms},
@@ -44,7 +44,7 @@ impl Engine {
         }
         let Program { queries, root, .. } = program;
         let rows = queries[root].result().into_iter().map(|(name, ty)| vec![name, ty.name()]).collect();
-        self.texts(&["column_name", "column_type"], rows, cancel)
+        self.texts(ResultKind::Description, &["column_name", "column_type"], rows, cancel)
     }
 
     /// The names of all views and tables, as they have to be written in a query, and what they are. With `of`, it's only about something that was attached.
@@ -72,7 +72,7 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             }
         }
-        self.texts(&["name", "kind"], rows.into_iter().map(Vec::from).collect(), cancel)
+        self.texts(ResultKind::Description, &["name", "kind"], rows.into_iter().map(Vec::from).collect(), cancel)
     }
 
     /// Says how a statement runs. If it `runs` for that, with the time of everything, and otherwise only what's planned.
@@ -103,14 +103,14 @@ impl Engine {
             lines.extend(record.take().into_iter().flat_map(|note| [String::new(), note.text]));
             lines
         };
-        self.texts(&["plan"], lines.into_iter().map(|line| vec![line]).collect(), cancel)
+        self.texts(ResultKind::Lines, &["plan"], lines.into_iter().map(|line| vec![line]).collect(), cancel)
     }
 
     /// A result with these rows.
-    fn texts(&self, names: &[&str], rows: Vec<Vec<String>>, cancel: &Cancel) -> Result<QueryResult> {
+    fn texts(&self, kind: ResultKind, names: &[&str], rows: Vec<Vec<String>>, cancel: &Cancel) -> Result<QueryResult> {
         let memory = QueryMemory::new(self.options.query_memory);
         let program = Program::of_texts(names, &rows);
         let (rows, names) = Execution::new(self, &[], &memory, Notes::None).run_program(&|_| Ok(program.clone()), cancel)?;
-        Ok(QueryResult { names, rows, compiled: Compiled::default(), joined: JoinedRows::default(), record: vec![] })
+        Ok(QueryResult { kind, names, rows, compiled: Compiled::default(), joined: JoinedRows::default(), record: vec![] })
     }
 }

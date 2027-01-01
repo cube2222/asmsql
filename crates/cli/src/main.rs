@@ -6,6 +6,8 @@
 //! asmsql "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
 //! ```
 
+mod table;
+
 use lines::{CsvFormat, JsonFormat, LineOptions};
 use parquet::{ParquetFormat, ParquetOptions, SkipOptions};
 use runtime::{Cancel, Engine, Folder, GroupsFirst, Init, Optimization, Options, QueryResult, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
@@ -19,6 +21,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+use table::{Look, printable_lines};
 
 const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--spill <folder>] [--sample <rows>] [--no-folders] [--no-init] [--union-by-name] [--time-zone <name>] <statements>
 
@@ -122,15 +125,23 @@ fn main() -> ExitCode {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
+    let look = Look::of_output();
     let (mut start, mut is_first, mut is_broken) = (Instant::now(), true, false);
     let done = session.run(sql, &Cancel::new(), |result| {
         let total = start.elapsed();
-        if let Err(Unprinted::Broken(error)) = print(&result, is_first) {
-            eprintln!("error: {error}");
+        let mut out = BufWriter::new(io::stdout().lock());
+        // There's an empty line between two results.
+        let between = if is_first { Ok(()) } else { writeln!(out).map_err(Unprinted::from) };
+        let printed = between.and_then(|()| match &look {
+            Some(look) => look.print(&mut out, &result, total),
+            None => print_values(&mut out, &result),
+        });
+        if let Err(Unprinted::Broken(error)) = printed.and_then(|()| Ok(out.flush()?)) {
+            print_error(&error);
             is_broken = true;
         }
         for note in &result.record {
-            eprintln!("{:>8.2} ms  {}", note.at.as_secs_f64() * 1000.0, note.text);
+            eprintln!("{:>8.2} ms  {}", note.at.as_secs_f64() * 1000.0, printable_lines(&note.text));
         }
         if timing {
             let compiled = &result.compiled;
@@ -139,7 +150,7 @@ fn main() -> ExitCode {
         (start, is_first) = (Instant::now(), false);
     });
     if let Err(error) = done {
-        eprintln!("error: {error}");
+        print_error(&error);
         match error {
             runtime::Error::QueryMemory(_) if !can_spill => eprintln!("With `--spill <folder>`, groups, sorted rows and joined tables that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit."),
             runtime::Error::QueryMemory(_) | runtime::Error::MustFit { .. } => eprintln!("`--query-memory <MB>` changes the limit."),
@@ -151,6 +162,11 @@ fn main() -> ExitCode {
     drop(session);
     // Nobody has to wait for closing files, or for freeing memory.
     std::process::exit(is_broken as i32)
+}
+
+/// It can have names and values from a file.
+fn print_error(error: &runtime::Error) {
+    eprintln!("error: {}", printable_lines(&error.to_string()));
 }
 
 /// What runs before each call, if there's a file for that.
@@ -211,12 +227,8 @@ impl From<runtime::Error> for Unprinted {
     }
 }
 
-/// There's an empty line between two results.
-fn print(result: &QueryResult, is_first: bool) -> Result<(), Unprinted> {
-    let mut out = BufWriter::new(io::stdout().lock());
-    if !is_first {
-        writeln!(out)?;
-    }
+/// For other programs: all values as they are, with tabs in between.
+fn print_values(out: &mut impl Write, result: &QueryResult) -> Result<(), Unprinted> {
     writeln!(out, "{}", result.names.join("\t"))?;
     result.rows.in_parts(|rows| {
         for row in rows.iter() {
@@ -229,7 +241,6 @@ fn print(result: &QueryResult, is_first: bool) -> Result<(), Unprinted> {
             }
             writeln!(out)?;
         }
-        Ok::<(), Unprinted>(())
-    })?;
-    Ok(out.flush()?)
+        Ok(())
+    })
 }

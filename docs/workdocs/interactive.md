@@ -46,14 +46,24 @@ From using them, so check what matters with the versions in `local/tools`:
 
 ### 2. Printing tables
 
-In a new file of `crates/cli`, for sessions and for single calls whose output goes to a terminal. Files and pipes get tabs, as today. (Kuba)
+**Done,** in `crates/cli/src/table.rs`, for sessions and for single calls whose output goes to a terminal. Files and pipes get tabs, as before. (Kuba)
 
-- **Long results:** the first and last 20 rows, and how many there are between them. Only those are turned into text, so a result with 100M rows is shown as quickly as one with 50. Results on disk are read with `Rows::in_parts`.
-- **Wide results:** the widest columns are cut first, with `…`. If that isn't enough, columns in the middle are left out, and the last line says how many.
-- **Numbers are aligned to the right.** In a single column of decimals, the points are below each other. Whole numbers get no separators, because people copy them.
-- **The width of a text** isn't its number of characters: Chinese characters take two columns, and accents none. Line breaks and control characters are shown as `\n` and so on, because a file could otherwise send commands to the terminal. That's about safety, so it needs a test.
-- **Types** are below the names, in gray. `NULL` is gray as well, so that it's different from the text `NULL`. No colors with `NO_COLOR` or without a terminal.
-- **The last line** has the number of rows and the time.
+```
+ status  │      n │         total
+ VARCHAR │ BIGINT │ DECIMAL(38,2)
+─────────┼────────┼───────────────
+ F       │ 729413 │  110186391.25
+ NULL    │      2 │          3.50
+2 rows, 12.1 ms
+```
+
+- **Long results:** the first and last 20 rows, and how many there are between them. Only those are turned into text (`Rows::each_in`), so a result with 100M rows is shown as quickly as one with 50. If it's on disk, only these parts are read.
+- **All rows of `DESCRIBE` and `SHOW TABLES`** are there, and `EXPLAIN` prints its lines as they are. A result says what it is (`ResultKind`).
+- **Wide results:** the widest texts are cut first, with `…`, and never numbers or dates. If that isn't enough, columns in the middle are left out, and the last line says how many.
+- **Numbers are aligned to the right.** Whole numbers get no separators, because people copy them.
+- **The width of a text** isn't its number of characters: Chinese characters take two columns, and accents none.
+- **Control characters are shown as `\n`, `\u{1b}` and so on,** in values, names, errors and the lines of `--record`, because a file could otherwise send commands to the terminal.
+- **Types, `NULL` and the last line** are less bright than the rest. Real gray can't be seen with some themes. No colors with `NO_COLOR`.
 
 ### 3. Editing
 
@@ -75,10 +85,21 @@ With rustyline, unless something important is missing there. It's only loaded fo
 - **Files are opened while somebody still types.** Once a path in quotes is complete, its footer is read in the background, as long as it's local. So the query itself starts with that, and names of columns are there for the tab key.
 - **Results appear at once, however long they are,** because only what's shown becomes text.
 
+## For whoever does steps 3 and 4
+
+- **The loop is** `let mut session = engine.session();`, `session.start(&init)`, and then `session.run(sql, &cancel, |result| ...)` for each input, with a new `Cancel` each time. After an error, also after cancelling, the session can go on. What `main.rs` does with a result is a closure there, which can be shared. `Look::of_output()` has to be called again for each result, because people change the size of their terminal.
+- **Ending it:** dropping the `Session` lets attached databases finish, so it has to happen before `process::exit`.
+- **Signals:** something that was attached only counts for `clean_up_at_signals` while a script runs. So a signal at the prompt ends the program at once.
+- **Errors with names or values from files** go through `printable_lines` before they get to a terminal. The same goes for names that the tab key completes.
+- **Files that are opened while somebody types:** what's known about files is in `Kept` (`runtime/src/kept.rs`), which several threads can use at the same time. What's missing is a function that opens the files of a path with it, without running anything. `Session::run` needs the session for itself, so a thread in the background would only get the `Arc<Kept>` and the engine. It has to look up the format and its options in the same way as `Engine::find`, or the query won't find what it has opened.
+- **What the tab key needs to know** about views and temporary tables is in `Names`, whose fields are private so far.
+- **Tests:** `in_terminal` in `crates/cli/tests/cli.rs` runs the program in a pseudo terminal, but doesn't type anything yet.
+- **Not measured yet:** how much faster the second query of a session is, because nothing can run one from outside yet. Within one call, five files of ClickBench take 1.8 ms to open, and 0.2 ms the second time. On S3, it's at least one request for each file.
+
 ## Steps
 
-1. The session in the engine, with tests in `runtime/tests/queries/`: names after errors, changed files, temporary tables, `SHOW TABLES`, `DETACH`, and memory.
-2. Printing tables, with tests that compare whole outputs for different widths.
+1. **Done:** the session in the engine, with tests in `runtime/tests/queries/`: names after errors, changed files, temporary tables, `SHOW TABLES`, `DETACH`, and memory.
+2. **Done:** printing tables, with tests that compare whole outputs for different widths.
 3. Editing, history, the tab key and signals. Tests start the program in a pseudo terminal, type, and compare what's shown.
 4. Input from a file or a pipe, `--help`, and the readme.
 

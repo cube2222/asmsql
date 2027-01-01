@@ -737,9 +737,15 @@ impl MemoryTable {
     }
 
     /// Passes on all rows in their order, some of them at a time. Their texts are only there meanwhile.
-    pub(crate) fn in_parts<E: From<Error>>(&self, mut pass_on: impl FnMut(Rows) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+    pub(crate) fn in_parts<E: From<Error>>(&self, pass_on: impl FnMut(Rows) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        self.in_range(0..self.rows, pass_on)
+    }
+
+    /// The same for the rows in this range.
+    pub(crate) fn in_range<E: From<Error>>(&self, wanted: Range<usize>, mut pass_on: impl FnMut(Rows) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
         let (memory, cancel) = (QueryMemory::new(usize::MAX), Cancel::new());
-        let morsels: Vec<(usize, Range<usize>)> = self.all_stretches().map(|stretch| stretch.first..stretch.first + stretch.rows).enumerate().collect();
+        let morsels = self.all_stretches().map(|stretch| stretch.first.max(wanted.start)..(stretch.first + stretch.rows).min(wanted.end));
+        let morsels: Vec<(usize, Range<usize>)> = morsels.filter(|rows| !rows.is_empty()).enumerate().collect();
         let from_disk = self.from_disk(0..self.columns.len(), &morsels, &memory, &Stop::new(&cancel));
         let (mut places, mut width) = (vec![], 0);
         for ty in &self.types {
@@ -748,13 +754,15 @@ impl MemoryTable {
             width += value + 1;
         }
         for (_, morsel) in morsels {
-            let Stretch { chunk, start, .. } = self.stretch_of(morsel.start);
+            let Stretch { chunk, start, first, .. } = self.stretch_of(morsel.start);
             let loaded = from_disk.as_ref().map(|from_disk| from_disk.chunk(chunk)).transpose()?.flatten();
             let mut numbers = vec![0; morsel.len() * width];
             for (number, (column, place)) in self.columns.iter().zip(&places).enumerate() {
                 let StoredValues { values: ColumnBatch { values, valid }, .. } = self.stored(number, column, chunk, &loaded).after(start);
+                let skipped = morsel.start - first;
                 for (row, numbers) in numbers.chunks_exact_mut(width).enumerate() {
                     unsafe {
+                        let row = skipped + row;
                         let is_there = valid.is_null() || *valid.add(row / 8) >> (row % 8) & 1 == 1;
                         numbers[place.value + if place.ty.is_text() { 2 } else { 1 }] = is_there as i64;
                         match place.ty.stored() {

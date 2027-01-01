@@ -46,21 +46,35 @@ pub fn found(function: &ast::Function, context: &Context) -> Error {
 
 /// Something in a subquery that isn't about its own tables, as it's called in the query around it.
 pub fn seen_from_outside(expr: &ast::Expr) -> ast::Expr {
-    struct OneLess;
-    impl VisitorMut for OneLess {
+    with_other_marks(expr, |name| _ = name.remove(0))
+}
+
+/// The same the other way around: how it's called so many queries further in.
+pub fn seen_from_inside(expr: &ast::Expr, queries: usize) -> ast::Expr {
+    with_other_marks(expr, |name| _ = name.splice(..0, vec![mark_of_one(); queries]))
+}
+
+fn mark_of_one() -> ObjectNamePart {
+    ObjectNamePart::Identifier(Ident::new(MARK))
+}
+
+/// Changes the names of all aggregates in there that belong further out.
+fn with_other_marks(expr: &ast::Expr, change: impl Fn(&mut Vec<ObjectNamePart>)) -> ast::Expr {
+    struct Changer<F>(F);
+    impl<F: Fn(&mut Vec<ObjectNamePart>)> VisitorMut for Changer<F> {
         type Break = ();
 
         fn pre_visit_expr(&mut self, expr: &mut ast::Expr) -> ControlFlow<()> {
             if let ast::Expr::Function(function) = expr
                 && marks(function) > 0
             {
-                function.name.0.remove(0);
+                (self.0)(&mut function.name.0);
             }
             ControlFlow::Continue(())
         }
     }
     let mut expr = expr.clone();
-    _ = walk_mut(&mut expr, &mut OneLess);
+    _ = walk_mut(&mut expr, &mut Changer(change));
     expr
 }
 
@@ -83,7 +97,7 @@ pub fn mark(query: &mut ast::Query, at: Location) {
                 && (marks(function) > 0 || is_aggregate(function) || is_grouping(function))
                 && place(function) == self.0
             {
-                function.name.0.insert(0, ObjectNamePart::Identifier(Ident::new(MARK)));
+                function.name.0.insert(0, mark_of_one());
             }
             ControlFlow::Continue(())
         }

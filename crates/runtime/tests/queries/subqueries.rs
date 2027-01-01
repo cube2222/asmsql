@@ -625,6 +625,12 @@ impl Generator<'_> {
         kinds.extend((self.below(3) > 0).then_some(Kind::Text));
         let mut named = self.rows_of(&kinds, &[], depth);
         let mut list = (0..kinds.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ");
+        if self.below(3) == 0 {
+            // An alias in its own conditions, which the query around it has as a column.
+            let names = |name: &dyn Fn(usize) -> String| (0..kinds.len()).map(name).collect::<Vec<_>>().join(", ");
+            let condition = self.pick(&["WHERE c0 <> 3", "WHERE c0 IS NULL OR c0 < 20", "QUALIFY row_number() OVER (ORDER BY c0) > 0 AND c0 <> 3"]);
+            named = format!("SELECT {} FROM ({named}) AS n ({}) {condition}", names(&|i| format!("n{i} AS c{i}")), names(&|i| format!("n{i}")));
+        }
         if self.below(4) == 0 {
             // Values of other types, which are only calculated at the end.
             let value = self.pick(&["[c0, NULL, c0 + 1]", "['some text of a list', c0::VARCHAR]", "(c0 % 1000)::DECIMAL(38, 4) * 1234567890123456789", "INTERVAL 1 DAY * (c0 % 1000)::INTEGER", "{'a': c0, 'b': 'some text of a struct'}"]);

@@ -22,6 +22,13 @@ use std::rc::Rc;
 pub struct Named<'a> {
     pub subquery: &'a ast::Cte,
     pub rows: NamedRows<'a>,
+    /// How many queries further out it's written. What the names within it can mean is up to that place, and not to the one that uses it.
+    pub further: usize,
+}
+
+/// The same ones within a query of this one.
+pub fn from_inside<'a>(named: &[Named<'a>]) -> Vec<Named<'a>> {
+    named.iter().map(|named| Named { further: named.further + 1, ..named.clone() }).collect()
 }
 
 #[derive(Clone)]
@@ -36,8 +43,9 @@ pub enum NamedRows<'a> {
 impl<'a> Named<'a> {
     /// `is_recursive` says whether it's from `WITH RECURSIVE`, and `before` are the subqueries that it can use.
     pub fn new(subquery: &'a ast::Cte, is_recursive: bool, before: &[Named<'a>]) -> Self {
+        let before = &from_inside(before);
         let body = if is_recursive && uses_itself(subquery) { Recursion::new(subquery, before).map(Body::Recursion) } else { Body::new(&subquery.query, before) };
-        Named { subquery, rows: NamedRows::All(body.map(Rc::new)) }
+        Named { subquery, rows: NamedRows::All(body.map(Rc::new)), further: 0 }
     }
 
     pub fn is(&self, name: &str) -> bool {
@@ -81,7 +89,7 @@ impl<'a> Recursion<'a> {
     pub fn new(subquery: &'a ast::Cte, named: &[Named<'a>]) -> Result<Self> {
         let of = RoundOf(subquery);
         let name = &subquery.alias.name;
-        let named = [named, &[Named { subquery, rows: NamedRows::OfLastRound }]].concat();
+        let named = [named, &[Named { subquery, rows: NamedRows::OfLastRound, further: 0 }]].concat();
         let is_first = |side: &Side| side.body.last_rounds().iter().all(|round| round.id() != of.id());
         let parts = if let Body::Set(operation) = Body::new(&subquery.query, &named)? { operation.split(is_first) } else { None };
         let Some([first, next]) = parts else {

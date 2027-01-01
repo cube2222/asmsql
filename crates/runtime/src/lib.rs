@@ -115,6 +115,7 @@ use schedule::{Helpers, Stop};
 use sink::Sink;
 use sort::on_disk::SortOnDisk;
 use spill::Spill;
+use text::LeftTexts;
 use ::kernels::{compress, decompress, zstd};
 use std::{collections::{HashMap, VecDeque}, io, ops::Range, path::Path, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use union::UnionTable;
@@ -783,7 +784,8 @@ impl Engine {
                 let spill = self.spill(memory, cancel);
                 let numbered = input.running().last().map_or(0, |groups| *groups as usize);
                 let sorted: Vec<Option<SortOnDisk>> = grouped.sorted.iter().map(|sorted| SortOnDisk::of_groups(spill.as_ref()?, sorted, &self.options, memory)).collect();
-                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), (spill.as_ref(), &sorted));
+                let left = LeftTexts::new(memory);
+                let shared = groups::Groups::new(grouped, &tables, &self.options, memory, &stop, numbered, input.expected_rows(), (spill.as_ref(), &sorted), &left);
                 let workers = input.read(&stop, || groups::Worker::new(&shared))?;
                 let on_disk = self.sort_on_disk(&grouped.output, spill.as_ref(), memory);
                 groups::finish(&shared, workers, input.running(), (to, on_disk.as_ref()), cancel)

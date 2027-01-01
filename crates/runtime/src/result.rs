@@ -1,6 +1,6 @@
 //! Results of queries.
 
-use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::Texts};
+use crate::{JoinedRows, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::{Texts, free}};
 use compiler::{Bytes, ColumnType, blobs, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::Arc};
 
@@ -143,6 +143,7 @@ impl Rows {
             let rows = &mut parts[*part][numbers.clone()];
             columns.iter().filter(is_text).try_for_each(|column| unsafe { copies.keep_all(rows, width, column.value) })?;
         }
+        free(texts);
         Ok(Rows { columns, types, width, parts, pieces, _texts: copies.into_chunks(), _constants })
     }
 

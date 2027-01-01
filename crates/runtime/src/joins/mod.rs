@@ -74,6 +74,7 @@ use crate::{
     schedule::{self, Cancel, Stop, in_parallel},
     sink::{BATCH, Sink},
     spill::{self, Spill, parts::Piece},
+    text::LeftTexts,
 };
 use across::JoinedColumns;
 use check::Check;
@@ -386,7 +387,8 @@ impl Run<'_> {
             _ => self.joins.early_stage(stage, &self.finished, by_row, last),
         };
         let stop = Stop::new(self.cancel);
-        let shared = early.as_ref().map(|early| ways::early(early, options, self.memory, &stop, rows));
+        let left = LeftTexts::new(self.memory);
+        let shared = early.as_ref().map(|early| ways::early(early, options, self.memory, &stop, &left, rows));
         let pipelines = [&last.pipelines].into_iter().chain(early.as_ref().map(|early| &early.last.pipelines));
         let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.map(|pipelines| (pipelines, options.filtering)).collect();
         let input = LastTable { run: self, stage, last, early: early.as_ref().zip(shared.as_ref()) };

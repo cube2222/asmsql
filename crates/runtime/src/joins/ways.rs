@@ -496,8 +496,8 @@ impl<S: Sink> Sink for Option<S> {
 }
 
 /// Everything about the way with groups that a join has to keep while it runs.
-pub fn early<'a>(stage: &'a EarlyStage, options: &'a crate::Options, memory: &'a crate::limit::QueryMemory, stop: &'a Stop, rows: usize) -> Early<'a> {
-    Early { groups: EarlyGroups::new(stage, options, memory, stop), choice: Choice::new(options.joins.groups_first, rows, stage.most_groups) }
+pub fn early<'a>(stage: &'a EarlyStage, options: &'a crate::Options, memory: &'a crate::limit::QueryMemory, stop: &'a Stop, left: &'a crate::text::LeftTexts<'a>, rows: usize) -> Early<'a> {
+    Early { groups: EarlyGroups::new(stage, options, memory, stop, left), choice: Choice::new(options.joins.groups_first, rows, stage.most_groups) }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use crate::{
     limit::QueryMemory,
     schedule::Stop,
     sink::{GroupKernel, NO_STATE},
+    text::LeftTexts,
 };
 use compiler::{EarlyStage, GroupState, Ways};
 use std::sync::Mutex;
@@ -25,18 +26,20 @@ pub struct EarlyGroups<'a> {
 }
 
 impl<'a> EarlyGroups<'a> {
-    pub fn new(stage: &'a EarlyStage, options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop) -> Self {
+    pub fn new(stage: &'a EarlyStage, options: &'a Options, memory: &'a QueryMemory, stop: &'a Stop, left: &'a LeftTexts<'a>) -> Self {
+        debug_assert!(stage.grouping.texts.is_empty(), "the final groups would need their pieces, too");
         let groups = Groups {
             options,
             memory,
             tables: &[],
             sorted: vec![],
-            groupings: vec![Shared::new(&stage.grouping, options, memory, None)],
+            groupings: vec![Shared::new(&stage.grouping, options, memory, None, left)],
             enough: None,
             first: None,
             stop,
             table: None,
             output: stage.last.pipelines.kind.output(),
+            left,
             expected_rows: None,
         };
         EarlyGroups {

@@ -40,7 +40,7 @@ use crate::{
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
     sort::{self, by_hash::{Calculate, Calculated, in_parts}, on_disk::SortOnDisk},
     spill::{Block, Spill},
-    text::{GroupTexts, OldTexts, Texts},
+    text::{GroupTexts, LeftTexts, OldTexts, Texts, free},
 };
 use compiler::{FieldType, GroupState, GroupTable, Grouped, Grouping, LARGEST_KNOWN, Layout, LeftOfGroup, NOT_FULL, Next, Output, OverTable, PLACES_IN_MORSEL, PartitionRoom, RowsToSort, RunningGroups, Ways, size_for};
 use by_code::{ByCode, Places};
@@ -164,6 +164,8 @@ pub struct Groups<'a> {
     stop: &'a Stop,
     table: Option<&'a GroupTable<OverTable>>,
     output: &'a Output,
+    /// Pieces of texts of all threads that are done, for as long as any group can have their addresses.
+    left: &'a LeftTexts<'a>,
     /// About how many rows each thread gets, before filtering them.
     expected_rows: Option<usize>,
 }
@@ -181,8 +183,9 @@ impl<'a> Groups<'a> {
         numbered: usize,
         rows: Option<usize>,
         (spill, sorted_on_disk): (Option<&'a Spill<'a>>, &'a [Option<SortOnDisk<'a>>]),
+        left: &'a LeftTexts<'a>,
     ) -> Self {
-        let shared = |grouping: &'a Grouping| Shared { most_groups: if grouping.running.is_some() { numbered } else { 0 }, ..Shared::new(grouping, options, memory, spill) };
+        let shared = |grouping: &'a Grouping| Shared { most_groups: if grouping.running.is_some() { numbered } else { 0 }, ..Shared::new(grouping, options, memory, spill, left) };
         let sorted = |(plan, on_disk): (&'a compiler::SortedGroups, &'a Option<SortOnDisk<'a>>)| SortedGroups {
             plan,
             results: match &plan.rows {
@@ -205,6 +208,7 @@ impl<'a> Groups<'a> {
             stop,
             table: query.table.as_deref(),
             output: &query.output,
+            left,
             expected_rows: rows.map(|rows| rows / options.threads),
         }
     }
@@ -248,6 +252,8 @@ struct Shared<'a> {
     bits: usize,
     /// If partitions can go there.
     on_disk: Option<OnDisk<'a>>,
+    /// Where pieces of texts go once their thread is done.
+    left: &'a LeftTexts<'a>,
 }
 
 /// See [`Next`].
@@ -258,7 +264,7 @@ enum NextKernel<'a> {
 }
 
 impl<'a> Shared<'a> {
-    fn new(grouping: &'a Grouping, options: &'a Options, memory: &'a QueryMemory, spill: Option<&'a Spill<'a>>) -> Self {
+    fn new(grouping: &'a Grouping, options: &'a Options, memory: &'a QueryMemory, spill: Option<&'a Spill<'a>>, left: &'a LeftTexts<'a>) -> Self {
         let next = |next: &'a Next| match next {
             Next::Rows(ways) => NextKernel::Rows(ways.each(GroupKernel::new)),
             Next::Table(rows, table) => {
@@ -283,6 +289,7 @@ impl<'a> Shared<'a> {
             most_groups: 0,
             bits: on_disk.as_ref().map_or(PARTITION_BITS, |on_disk| on_disk.chosen.parts().ilog2() as usize),
             on_disk,
+            left,
         }
     }
 
@@ -300,7 +307,7 @@ impl<'a> Shared<'a> {
     }
 
     fn pieces(&self) -> PieceRoom<'a> {
-        PieceRoom::new(&self.grouping.texts, self.memory)
+        PieceRoom::new(&self.grouping.texts, self.memory, self.left)
     }
 
     /// Adds groups to a table, which must have room for them. Only those that belong to the part. `in_order` says that all of their rows come after those that are
@@ -1656,7 +1663,7 @@ fn finish_with<'a>(
         }
     }
     let (mut writers, mut workers) = (vec![], vec![]);
-    let mut chunks = shared.memory.take_left();
+    let mut chunks = shared.left.take();
     for thread in threads {
         chunks.extend(thread.texts.into_chunks());
         match thread.target {
@@ -1666,6 +1673,7 @@ fn finish_with<'a>(
     }
     if let Some(table) = table {
         // Their strings are copies already.
+        free(chunks);
         return table.finish(workers, shared.options, cancel);
     }
     let rows = collect(results, writers, shared.options, cancel)?;

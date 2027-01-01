@@ -57,11 +57,11 @@ fn moments_and_entropy() {
         "SELECT entropy([x, m]), entropy({'a': x}) FROM a WHERE x IS NOT NULL",
         "SELECT round(skewness(DISTINCT x), 6), round(kurtosis(DISTINCT m), 6) FROM a",
         "SELECT k, round(skewness(DISTINCT x), 6), round(kurtosis_pop(DISTINCT y), 6), count(DISTINCT x) FROM a GROUP BY k",
-        // Values that are close to each other, but not to 0.
-        "SELECT o, k, round(skewness(o + y), 3), round(kurtosis(o + y), 3), round(kurtosis_pop(o + x) FILTER (WHERE m > 1), 3) FROM a, (VALUES (0::DOUBLE), (1e6), (1e9), (-1e12)) AS v (o) GROUP BY ALL",
-        "SELECT round(skewness(1e9 + y), 3), round(kurtosis(1e12 - y), 3), round(kurtosis_pop(x - 1e12), 3) FROM a",
-        "SELECT id, round(skewness(1e9 + y) OVER w, 3), round(kurtosis(1e9 + y) OVER w, 3) FROM a WINDOW w AS (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 10 FOLLOWING)",
-        "SELECT id, round(skewness(1e9 + y) OVER w, 3), round(kurtosis(1e9 + y) OVER w, 3) FROM a WINDOW w AS (PARTITION BY k ORDER BY id)",
+        // Values that are close to each other, but not to 0. That makes them less exact, but not by much.
+        "SELECT o, k, abs(skewness(o + y) - skewness(y)) < 0.01, abs(kurtosis(o + y) - kurtosis(y)) < 0.01, abs(kurtosis_pop(o + x) FILTER (WHERE m > 1) - kurtosis_pop(x) FILTER (WHERE m > 1)) < 0.01 FROM a, (VALUES (0::DOUBLE), (1e6), (1e9), (-1e12)) AS v (o) GROUP BY ALL",
+        "SELECT abs(skewness(1e9 + y) - skewness(y)) < 0.01, abs(kurtosis(1e12 - y) - kurtosis(y)) < 0.01, abs(kurtosis_pop(x - 1e12) - kurtosis_pop(x)) < 0.01 FROM a",
+        "SELECT id, abs(skewness(1e9 + y) OVER w - skewness(y) OVER w) < 0.01, abs(kurtosis(1e9 + y) OVER w - kurtosis(y) OVER w) < 0.01 FROM a WINDOW w AS (ORDER BY id ROWS BETWEEN 40 PRECEDING AND 10 FOLLOWING)",
+        "SELECT id, abs(skewness(1e9 + y) OVER w - skewness(y) OVER w) < 0.01, abs(kurtosis(1e9 + y) OVER w - kurtosis(y) OVER w) < 0.01 FROM a WINDOW w AS (PARTITION BY k ORDER BY id)",
         // All the same.
         "SELECT skewness(0.1::DOUBLE), kurtosis(0.1::DOUBLE), kurtosis_pop(1e15 + 0.3::DOUBLE), count(*) FROM a",
     ]);

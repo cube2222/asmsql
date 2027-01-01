@@ -1,6 +1,6 @@
 ## asmsql (WIP)
 
-asmsql is a command-line SQL query engine, which you can use to query data across files (parquet, json, csv) both locally and from S3.
+asmsql is a command-line SQL query engine, which you can use to query data across files (parquet, json, csv) both locally and from S3, as well as databases (PostgreSQL).
 
 * JIT-compilation of the hot path into ARM64 machine code
   * a typical TPC-DS query uses ~56 machine code kernels, all compiled in around 2 ms

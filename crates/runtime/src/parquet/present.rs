@@ -9,12 +9,7 @@ use super::{
     pages::{Ahead, Pages},
     runs::{Definition, Levels},
 };
-use crate::{
-    broken::require,
-    limit::{Buffer, ReadMemory},
-    sink::BATCH,
-};
-use compiler::{ColumnBatch, ROWS_PER_STEP};
+use extension::{BATCH, Buffer, ColumnBatch, ROWS_PER_STEP, ReadMemory, require};
 use std::ptr::null;
 
 /// Buffers that are used again for the next morsel.

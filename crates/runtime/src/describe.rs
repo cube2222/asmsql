@@ -7,7 +7,8 @@ use crate::{
     program::{Execution, Notes},
     record::{Record, in_ms},
 };
-use compiler::{CopyTo, Entry, Known, Program, Statement, grouped, with_levels};
+use compiler::{CopyTo, Entry, Known, Program, Statement, with_levels};
+use extension::grouped;
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
 impl Engine {

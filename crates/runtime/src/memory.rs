@@ -9,9 +9,8 @@ use crate::{
     sink::{BATCH, Sink},
     spill::{Block, Rows as BlockRows, Spill, Store, TextsAt},
 };
-use extension::sample;
 use compiler::{Bytes, ColumnBatch, ColumnType, Expr, OutputColumn, PipelineColumn, ROWS_PER_STEP, TEXT_SLACK, float_order};
-use extension::Chosen;
+use extension::{Chosen, sample};
 use std::{any::Any, collections::BTreeMap, ops::Range, ptr::null, slice::from_raw_parts, sync::{Arc, Mutex}};
 
 /// How many rows a thread takes at once. Columns have chunks of this size, so all values of a morsel are next to each other.

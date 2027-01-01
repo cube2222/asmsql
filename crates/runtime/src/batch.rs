@@ -22,14 +22,14 @@ use compiler::{
     json_values::{find_kernel, find_unusual},
 };
 use extension::{ListValues, Memory, NumberDictionary, Unread};
-use ::kernels::{cached::decode, generate::decode::Decoder, pick::pick_bits};
+use ::kernels::pick::Picked;
 use std::{
     collections::BTreeSet,
     ops::Range,
     ptr::null,
     slice::from_raw_parts,
     sync::{
-        Arc, Mutex, OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::Instant,
@@ -120,25 +120,6 @@ pub struct TextKernels<'a> {
     kernels: Vec<OnceLock<Kernel>>,
     /// For strings that those can't do.
     others: Vec<OnceLock<Kernel>>,
-}
-
-/// Whether a text is one that a query [asks](extension::ListQuestion) for, among the values of a list. Each function is only generated once.
-pub struct SameTexts<'a> {
-    all: Vec<(TextFunction, [OnceLock<Kernel>; 2])>,
-    memory: &'a dyn Memory,
-}
-
-impl<'a> SameTexts<'a> {
-    pub fn new(texts: impl Iterator<Item = Arc<[u8]>>, memory: &'a dyn Memory) -> Self {
-        SameTexts { all: texts.map(|text| (TextFunction::Equals(text), Default::default())).collect(), memory }
-    }
-
-    /// For one of these.
-    pub fn get(&'a self, text: &[u8]) -> TextKernel<'a> {
-        let is_same = |(function, _): &&(TextFunction, _)| matches!(function, TextFunction::Equals(other) if **other == *text);
-        let (function, [kernel, other]) = self.all.iter().find(is_same).expect("the query asks for it");
-        TextKernel::new(function, kernel.get_or_init(|| compile(|| function.generate())), other, self.memory)
-    }
 }
 
 impl<'a> TextKernels<'a> {
@@ -515,6 +496,33 @@ impl TextComparison {
     fn new((op, columns): (Comparison, [usize; 2])) -> Self {
         TextComparison { op, columns, kernel: OnceLock::new() }
     }
+
+    /// Compares the texts of both sides.
+    fn run(&self, sides: [ColumnBatch; 2], rows: usize, to: &mut Picked) -> ColumnBatch {
+        const WIDTH: usize = size_of::<i32>();
+        to.values.resize((BATCH + ROWS_PER_STEP) * WIDTH, 0);
+        let kernel = self.kernel.get_or_init(|| compile(|| compare_columns(self.op)));
+        let compare = unsafe { kernel.function::<CompareFn>() };
+        let texts = sides.map(|side| side.values.cast::<Bytes>());
+        if sides.iter().all(|side| side.valid.is_null()) {
+            unsafe { compare(texts[0], texts[1], rows, to.values.as_mut_ptr()) };
+            return ColumnBatch { values: to.values.as_ptr(), valid: null() };
+        }
+        // What's in place of a null can have an address without a string, so only the others are compared.
+        to.valid.clear();
+        to.valid.resize(rows.div_ceil(64) * 8, 0xff);
+        for side in sides.iter().filter(|side| !side.valid.is_null()) {
+            let valid = unsafe { from_raw_parts(side.valid, to.valid.len()) };
+            to.valid.iter_mut().zip(valid).for_each(|(all, valid)| *all &= valid);
+        }
+        let present: Vec<usize> = (0..rows).filter(|row| to.valid[row / 8] >> (row % 8) & 1 == 1).collect();
+        let texts = texts.map(|texts| present.iter().map(|row| unsafe { *texts.add(*row) }).collect::<Vec<Bytes>>());
+        let mut results = vec![[0; WIDTH]; present.len()];
+        unsafe { compare(texts[0].as_ptr(), texts[1].as_ptr(), present.len(), results.as_mut_ptr().cast()) };
+        let values = to.values.as_chunks_mut::<WIDTH>().0;
+        present.into_iter().zip(results).for_each(|(row, result)| values[row] = result);
+        ColumnBatch { values: to.values.as_ptr(), valid: to.valid.as_ptr() }
+    }
 }
 
 impl<'a> Filters<'a> {
@@ -747,101 +755,6 @@ fn guess(column: &PipelineColumn) -> f64 {
         (Some(TextFunction::Regex(_)), _) => 30.0,
         (Some(_), _) | (_, Some(_)) => 4.0,
         _ => 1.0,
-    }
-}
-
-/// Copies the values at some positions to the start of a buffer, which needs room for 7 more.
-///
-/// # Safety
-/// There have to be values at all of these positions.
-pub unsafe fn gather(ty: ColumnType, from: *const u8, positions: &[u32], to: &mut [u8]) {
-    let kernel = decode(Decoder::Gather { ty });
-    let (groups, rest) = positions.as_chunks::<ROWS_PER_STEP>();
-    let (many, last) = to.split_at_mut(groups.len() * ROWS_PER_STEP * ty.width());
-    if !groups.is_empty() {
-        unsafe { kernel(from, groups.len(), groups.as_ptr().cast_mut().cast(), many.as_mut_ptr()) };
-    }
-    if let Some(first) = rest.first() {
-        // The kernel always takes 8 of them.
-        let mut group = [*first; ROWS_PER_STEP];
-        group[..rest.len()].copy_from_slice(rest);
-        assert!(last.len() >= ROWS_PER_STEP * ty.width());
-        unsafe { kernel(from, 1, group.as_mut_ptr().cast(), last.as_mut_ptr()) };
-    }
-}
-
-/// Values that were picked from others.
-#[derive(Default)]
-pub struct Picked {
-    values: Vec<u8>,
-    valid: Vec<u8>,
-}
-
-impl Picked {
-    /// Takes other numbers, but not more than a batch.
-    pub fn numbers(&mut self, numbers: impl Iterator<Item = i32>) -> ColumnBatch {
-        self.values.clear();
-        numbers.for_each(|number| self.values.extend(number.to_le_bytes()));
-        self.values.resize((BATCH + ROWS_PER_STEP) * size_of::<i32>(), 0);
-        ColumnBatch { values: self.values.as_ptr(), valid: null() }
-    }
-
-    /// Picks the values at some positions.
-    pub fn pick(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
-        self.values.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
-        unsafe { gather(ty, from.values, positions, &mut self.values) };
-        if from.valid.is_null() {
-            return ColumnBatch { values: self.values.as_ptr(), valid: null() };
-        }
-        unsafe { pick_bits(from.valid, positions, &mut self.valid) };
-        ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
-    }
-
-    /// The opposite: puts values at some positions of a batch. There's anything at the others.
-    fn put_back(&mut self, from: ColumnBatch, ty: ColumnType, positions: &[u32]) -> ColumnBatch {
-        let width = ty.width();
-        self.values.resize((BATCH + ROWS_PER_STEP) * width, 0);
-        let values = unsafe { from_raw_parts(from.values, positions.len() * width) };
-        for (value, at) in values.chunks_exact(width).zip(positions) {
-            self.values[*at as usize * width..][..width].copy_from_slice(value);
-        }
-        if from.valid.is_null() {
-            return ColumnBatch { values: self.values.as_ptr(), valid: null() };
-        }
-        self.valid.clear();
-        self.valid.resize(BATCH.div_ceil(64) * 8, 0);
-        for (i, at) in positions.iter().enumerate() {
-            let bit = unsafe { *from.valid.add(i / 8) } >> (i % 8) & 1;
-            self.valid[*at as usize / 8] |= bit << (at % 8);
-        }
-        ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
-    }
-
-    /// Compares two columns with text.
-    fn compare(&mut self, TextComparison { op, kernel, .. }: &TextComparison, sides: [ColumnBatch; 2], rows: usize) -> ColumnBatch {
-        const WIDTH: usize = size_of::<i32>();
-        self.values.resize((BATCH + ROWS_PER_STEP) * WIDTH, 0);
-        let kernel = kernel.get_or_init(|| compile(|| compare_columns(*op)));
-        let compare = unsafe { kernel.function::<CompareFn>() };
-        let texts = sides.map(|side| side.values.cast::<Bytes>());
-        if sides.iter().all(|side| side.valid.is_null()) {
-            unsafe { compare(texts[0], texts[1], rows, self.values.as_mut_ptr()) };
-            return ColumnBatch { values: self.values.as_ptr(), valid: null() };
-        }
-        // What's in place of a null can have an address without a string, so only the others are compared.
-        self.valid.clear();
-        self.valid.resize(rows.div_ceil(64) * 8, 0xff);
-        for side in sides.iter().filter(|side| !side.valid.is_null()) {
-            let valid = unsafe { from_raw_parts(side.valid, self.valid.len()) };
-            self.valid.iter_mut().zip(valid).for_each(|(all, valid)| *all &= valid);
-        }
-        let present: Vec<usize> = (0..rows).filter(|row| self.valid[row / 8] >> (row % 8) & 1 == 1).collect();
-        let texts = texts.map(|texts| present.iter().map(|row| unsafe { *texts.add(*row) }).collect::<Vec<Bytes>>());
-        let mut results = vec![[0; WIDTH]; present.len()];
-        unsafe { compare(texts[0].as_ptr(), texts[1].as_ptr(), present.len(), results.as_mut_ptr().cast()) };
-        let values = self.values.as_chunks_mut::<WIDTH>().0;
-        present.into_iter().zip(results).for_each(|(row, result)| values[row] = result);
-        ColumnBatch { values: self.values.as_ptr(), valid: self.valid.as_ptr() }
     }
 }
 
@@ -1301,7 +1214,7 @@ impl<'a> Batch<'a> {
             if let Some(comparison) = &self.filters.comparisons[column] {
                 self.load(source, &comparison.columns, position)?;
                 let (sides, rows) = (comparison.columns.map(|side| self.columns[side]), self.count());
-                self.columns[column] = self.picked[column].compare(comparison, sides, rows);
+                self.columns[column] = comparison.run(sides, rows, &mut self.picked[column]);
                 continue;
             }
             if let Some(Some(items)) = self.filters.items_of.get(column).copied()

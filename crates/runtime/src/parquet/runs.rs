@@ -1,7 +1,7 @@
 //! Definition levels, which say for each row of an optional column whether it has a value.
 
 use super::thrift::Reader;
-use crate::broken::require;
+use extension::require;
 use ::kernels::{cached::{levels_reached, unpack_levels}, generate::levels::LEVELS_AT_ONCE};
 
 /// What the definition levels of a column mean, if there are no lists. Such a level says how much of what's around a value is there: for a field of a struct that can be null

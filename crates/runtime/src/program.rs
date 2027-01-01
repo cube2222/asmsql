@@ -16,7 +16,11 @@ use crate::{
     union::UnionTable,
     unnest::UnnestTable,
 };
-use compiler::{Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, Known, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema, Side, Source, Statement, Stored, Then, Wanted, grouped, Hashing, seed_for_file};
+use compiler::{
+    Added, Constants, Expr, ExprKind, Facts, FirstOfEach, FrontEnd, Joins, Known, OptimizerOptions, Origin, Outcome, OutputColumn, Part, Pipelines, Plan, Planner, Schema,
+    Side, Source, Statement, Stored, Then, Wanted, Hashing, seed_for_file,
+};
+use extension::grouped;
 use std::{any::Any, cell::Cell, collections::HashMap, sync::Arc, time::Instant};
 
 /// One in so many bytes of the memory limit is for the chunks of a stored result that all threads fill at the same time, if these can go to disk.

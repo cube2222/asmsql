@@ -8,7 +8,7 @@ mod upload;
 
 use crate::{
     Error, Result,
-    storage::{BoxFuture, End, Storage, USUAL_FOOTER},
+    storage::{BoxFuture, End, Storage, USUAL_END},
     web::requests,
 };
 use account::Account;
@@ -126,7 +126,7 @@ impl Storage for S3File {
         match self.0.size.map(|size| size as usize) {
             Some(size) if size <= SMALL => size,
             // Larger files often have a larger footer, and this is only a small part of the file.
-            Some(size) => (size / 1000).clamp(USUAL_FOOTER, SMALL),
+            Some(size) => (size / 1000).clamp(USUAL_END, SMALL),
             // It's a single file, so what matters is to need only one request.
             None => SMALL,
         }

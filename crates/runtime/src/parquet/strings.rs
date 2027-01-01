@@ -5,9 +5,8 @@ use super::{
     content::{Content, PageBuffer},
     metadata::Encoding,
 };
-use crate::{broken::{broken, require}, limit::{Buffer, Counted, ReadMemory}};
-use compiler::{Bytes, ColumnType, ROWS_PER_STEP, TEXT_SLACK};
 use ::kernels::{TEXT_DECODE_SLACK, cached::decode_text, generate::decode_text::{TextDecoder, TextInput}, pick::pick_at};
+use extension::{Buffer, Bytes, ColumnType, Counted, ROWS_PER_STEP, ReadMemory, TEXT_SLACK, broken, require};
 use std::{
     ptr::{null, null_mut},
     slice::{from_raw_parts, from_raw_parts_mut},
@@ -304,13 +303,7 @@ impl<'a> Strings<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        limit::unlimited,
-        parquet::{
-            content::PADDING,
-            metadata::{Codec, Page, PageKind},
-        },
-    };
+    use crate::parquet::{content::PADDING, metadata::{Codec, Page, PageKind}, unlimited};
     use random::Random;
 
     /// Delta-packed numbers, in blocks that all have 32 bits for each difference.

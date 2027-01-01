@@ -1,6 +1,6 @@
 //! Leaves out row groups that certainly don't have any of the few values that a query looks for, for `x = 5`, `x IN (5, 7)`, and joins with a small table.
 //!
-//! - **A [Bloom filter](crate::bloom)** says that before anything else of the row group is read, if the file has one.
+//! - **A [Bloom filter](::kernels::bloom)** says that before anything else of the row group is read, if the file has one.
 //! - **A dictionary** has all different values, if every page of the column has codes. It's the first page, and all others don't have to be decompressed then.
 //!
 //! If that doesn't help for the first row groups, the others aren't asked anymore.
@@ -9,11 +9,10 @@ use super::{
     InFile, ParquetTable, SkipOptions,
     content::{Content, PageBuffer},
     metadata::{Encoding, Page, PageKind, Physical, RowGroup},
+    thrift::{Field, Reader},
 };
-use crate::{Type, broken::catch, limit::ReadMemory, parquet::thrift::{Field, Reader}, storage::Storage};
-use compiler::Comparison;
-use extension::Hints;
 use ::kernels::{bloom::{BLOCK, hash, may_have, place}, generate::{decode::{Conversion, TimeUnit}, uuid}};
+use extension::{Comparison, Hints, ReadMemory, Storage, Type, catch};
 use std::{
     ops::Range,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},

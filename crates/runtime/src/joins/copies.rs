@@ -13,14 +13,8 @@ use super::{
     position,
     table::{StoredColumn, StoredTable},
 };
-use crate::{
-    Error, Result,
-    batch::{Batch, Columns, Picked, TextKernels},
-    limit::QueryMemory,
-    recursion::MakesRows,
-    schedule::Stop,
-    sink::{NO_STATE, Sink},
-};
+use crate::{Error, Result, batch::{Batch, Columns, TextKernels}, limit::QueryMemory, recursion::MakesRows, schedule::Stop, sink::{NO_STATE, Sink}};
+use ::kernels::pick::Picked;
 use compiler::{CopiedLink, LastStage, RunningStage};
 use std::{
     slice::from_raw_parts,

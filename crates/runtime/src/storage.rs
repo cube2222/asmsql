@@ -1,7 +1,7 @@
 //! Where the bytes of files come from.
 
 use crate::{Error, Result};
-pub use extension::{BoxFuture, End, FileBytes, Storage};
+pub use extension::{BoxFuture, End, FileBytes, Storage, USUAL_END};
 use futures_util::future::try_join_all;
 use std::{
     cell::Cell,
@@ -19,9 +19,6 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
-
-/// Most footers of Parquet files are shorter than this.
-pub const USUAL_FOOTER: usize = 64 << 10;
 
 /// A file that was read as a whole already.
 pub struct InMemory {

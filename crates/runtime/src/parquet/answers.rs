@@ -15,10 +15,8 @@ use super::{
     runs::bits_at,
     strings::BatchMemory,
 };
-use crate::{Result, batch::Picked, broken::require, limit::ReadMemory, sink::BATCH};
-use compiler::{Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, TEXT_SLACK, Type};
-use extension::{ListQuestion, ListValue};
-use ::kernels::{cached::{decode, same_numbers}, generate::decode::Decoder, pick::find_present};
+use ::kernels::{cached::{decode, same_numbers}, generate::decode::Decoder, pick::{Picked, find_present}};
+use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ListQuestion, ListValue, ROWS_PER_STEP, ReadMemory, Result, TEXT_SLACK, Type, require};
 use std::{ops::Range, ptr::null, slice::from_raw_parts_mut};
 
 /// Something about a list. All of these are null without one.
@@ -286,16 +284,16 @@ impl Found {
         self.places.resize(rows, 0);
     }
 
-    /// Finds out which entries of the chunk are this value. For texts, `output` is what says that.
-    fn look(&mut self, nest: &mut Nest, of: Type, wanted: &ListValue, output: usize) -> Result<()> {
+    /// Finds out which entries of the chunk are this value, which is the one with this number.
+    fn look(&mut self, nest: &mut Nest, of: Type, wanted: &ListValue, number: usize) -> Result<()> {
         if std::mem::replace(&mut self.is_known, true) {
             return Ok(());
         }
         let chunk = &mut nest.buffers.chunk;
-        let (of, number, values) = match wanted {
-            ListValue::Number(number) => (of, *number, nest.source.values(of, chunk)?),
+        let (of, wanted, values) = match wanted {
+            ListValue::Number(wanted) => (of, *wanted, nest.source.values(of, chunk)?),
             ListValue::Text(_) => {
-                let mut values = nest.source.output(chunk, output)?;
+                let mut values = nest.source.marks(chunk, number);
                 if chunk.present < chunk.count {
                     self.expanded.resize((BATCH + ROWS_PER_STEP) * size_of::<i32>(), 0);
                     if chunk.present > 0 {
@@ -310,7 +308,7 @@ impl Found {
         };
         // Others look at 8 bytes at once.
         self.bits.resize(chunk.count.div_ceil(8) + 8, 0);
-        unsafe { same_numbers(of)(values, chunk.count, number as u64, self.bits.as_mut_ptr()) };
+        unsafe { same_numbers(of)(values, chunk.count, wanted as u64, self.bits.as_mut_ptr()) };
         if chunk.present < chunk.count {
             // In place of null, there's 0.
             self.bits.iter_mut().zip(&chunk.valid).for_each(|(found, valid)| *found &= valid);

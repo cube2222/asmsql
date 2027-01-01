@@ -128,11 +128,6 @@ impl<'a> Outputs<'a> {
         self.all.iter_mut().for_each(|output| output.buffers.values.start_batch());
     }
 
-    /// Something that the query needs of texts without nulls.
-    pub fn of_all(&mut self, texts: Texts, number: usize) -> Result<*const u8> {
-        Ok(self.output(texts, number, None)?.values)
-    }
-
     /// Something that the query needs of a text in each of so many rows, or only in some of them. In place of nulls, there are empty ones.
     pub fn in_place(&mut self, ColumnBatch { values, valid }: ColumnBatch, all: usize, number: usize, rows: Option<&[u32]>) -> Result<ColumnBatch> {
         self.at_rows(Given::Texts(TextValues::Texts(values.cast())), valid, all, number, rows)

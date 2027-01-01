@@ -18,6 +18,9 @@ pub enum Error {
     Detailed(Box<dyn Detailed>),
     #[error("not supported: {0}")]
     Unsupported(String),
+    /// A value that its type has no room for. If a query has intervals, it runs again with [larger ones](crate::IntervalKind::Large).
+    #[error("the result is out of range")]
+    OutOfRange,
     /// See [`Memory`](crate::Memory).
     #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
     QueryMemory(usize),

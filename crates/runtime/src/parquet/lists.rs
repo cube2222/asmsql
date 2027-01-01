@@ -19,21 +19,19 @@
 use super::{
     answers::{AnswerBuffers, Item, Look, Picks, Questions},
     column::{ColumnReader, NestedPage},
+    item_texts::ItemTexts,
     metadata::{ListLevels, Nesting},
     present::PresentValues,
     runs::bits_at,
     strings::{BatchMemory, MOST_IN_BATCH},
-    text::TextReader,
     thrift::Reader,
 };
-use crate::{Error, Result, batch::{Picked, gather}, broken::require, limit::{Buffer, ReadMemory}, outputs::Outputs, sink::BATCH};
-use compiler::{Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Type};
-use extension::{ListPart, ListValues, TextValues, Texts};
 use ::kernels::{
     cached::{decode, level_rows, level_starts, levels_reached, make_lists, number_like, unpack_levels},
     generate::{decode::Decoder, levels::{LEVELS_AT_ONCE, PACKED_SLACK, POSITIONS_SLACK}, lists::{RANGES_SLACK, RangesFn, RangesKind, RangesState, entry_width, ranges_size, values_of}},
-    pick::ROOM,
+    pick::{Picked, ROOM, gather},
 };
+use extension::{BATCH, Buffer, Bytes, ColumnBatch, ColumnType, Error, ListPart, ListValues, ROWS_PER_STEP, ReadMemory, Result, TextValues, Texts, Type, require};
 use std::{array::from_fn, ops::Range, ptr::{null, null_mut}, slice::from_raw_parts};
 
 /// Buffers that are used again for the next morsel.
@@ -168,11 +166,15 @@ impl<'a> ListReader<'a> {
     }
 }
 
+#[cold]
+fn too_long() -> Error {
+    Error::Unreadable("a list has more than 4 GB".into())
+}
+
 /// What the values of the innermost lists are read with. It never sees any nulls.
 pub enum Values<'a> {
     Numbers(Box<ColumnReader<'a>>),
-    /// With what's needed of them, and the number of the output that has the texts themselves. The others are functions of these.
-    Text(Box<TextReader<'a>>, Outputs<'a>, usize),
+    Text(Box<ItemTexts<'a>>),
     /// Structs, of which it only matters that they are there.
     Present(Box<PresentValues<'a>>),
 }
@@ -181,7 +183,7 @@ impl<'a> Values<'a> {
     fn next_page(&mut self, levels: &mut [Buffer<u8>; 2], only_levels: bool) -> Option<NestedPage<'a>> {
         match self {
             Values::Numbers(reader) => reader.next_nested(levels, only_levels),
-            Values::Text(reader, ..) => reader.next_nested(levels, only_levels),
+            Values::Text(texts) => texts.reader.next_nested(levels, only_levels),
             Values::Present(reader) => reader.next_page(levels),
         }
     }
@@ -189,7 +191,7 @@ impl<'a> Values<'a> {
     fn skip(&mut self, count: usize) {
         match self {
             Values::Numbers(reader) => reader.skip(count),
-            Values::Text(reader, ..) => reader.skip(count),
+            Values::Text(texts) => texts.reader.skip(count),
             Values::Present(_) => {}
         }
     }
@@ -201,26 +203,23 @@ impl<'a> Values<'a> {
         }
         match self {
             Values::Numbers(reader) => chunk.numbers = reader.read(chunk.present).values,
-            Values::Text(reader, outputs, _) => {
-                outputs.start_batch();
-                reader.load(chunk.present, None);
-            }
+            Values::Text(texts) => texts.reader.load(chunk.present, None),
             Values::Present(_) => {}
         }
     }
 
     /// These, once they are loaded.
-    fn read(&mut self, chunk: &Chunk) -> Result<*const u8> {
-        Ok(match self {
+    fn read(&mut self, chunk: &Chunk) -> *const u8 {
+        match self {
             Values::Numbers(_) => chunk.numbers,
-            Values::Text(reader, outputs, plain) => outputs.of_all(reader.texts(), *plain)?,
+            Values::Text(texts) => texts.texts(),
             Values::Present(reader) => reader.read(),
-        })
+        }
     }
 
     /// Whether long texts of the last chunk stay where they are until the end of the row group.
     fn keeps_texts(&self) -> bool {
-        matches!(self, Values::Text(reader, ..) if reader.has_codes())
+        matches!(self, Values::Text(texts) if texts.reader.has_codes())
     }
 }
 
@@ -404,30 +403,30 @@ impl Source<'_> {
     }
 
     /// See [`Chunk::read`].
-    fn read(&mut self, chunk: &mut Chunk) -> Result<*const u8> {
+    fn read(&mut self, chunk: &mut Chunk) -> *const u8 {
         if let Some(values) = chunk.read {
-            return Ok(values);
+            return values;
         }
         let values = match self {
             Source::File(file) if chunk.present > 0 => {
                 file.values.load(chunk);
-                file.values.read(chunk)?
+                file.values.read(chunk)
             }
             Source::File(_) => null(),
             Source::Lists(_) => chunk.entries.texts.as_ptr().cast(),
         };
-        Ok(*chunk.read.insert(values))
+        *chunk.read.insert(values)
     }
 
-    /// The results of a function of the values that aren't null, if these are texts, by the number of the output.
-    pub fn output(&mut self, chunk: &mut Chunk, number: usize) -> Result<*const u8> {
-        let Source::File(FileValues { values: values @ Values::Text(..), .. }) = self else { unreachable!("only these have some") };
+    /// Which of the values that aren't null are the text with this number, see [`ItemTexts::marks`].
+    pub fn marks(&mut self, chunk: &mut Chunk, number: usize) -> *const u8 {
+        let Source::File(FileValues { values: values @ Values::Text(_), .. }) = self else { unreachable!("it's compared with texts") };
         if chunk.present == 0 {
-            return Ok(null());
+            return null();
         }
         values.load(chunk);
-        let Values::Text(reader, outputs, _) = values else { unreachable!("it was one just now") };
-        outputs.of_all(reader.texts(), number)
+        let Values::Text(texts) = values else { unreachable!("it was one just now") };
+        texts.marks(number)
     }
 
     /// Whether long texts of the last chunk stay where they are until the end of the row group.
@@ -440,7 +439,7 @@ impl Source<'_> {
     pub fn pick(&mut self, chunk: &mut Chunk, places: &[u32], ty: ColumnType, picked: &mut Vec<u8>, is_done: bool) -> Result<(*const u8, bool)> {
         let Source::File(FileValues { values, .. }) = self else { unreachable!("there's only one list around them") };
         if chunk.is_loaded || !is_done {
-            let all = self.read(chunk)?;
+            let all = self.read(chunk);
             picked.resize((BATCH + ROWS_PER_STEP) * ty.width(), 0);
             unsafe { gather(ty, all, places, picked) };
             let Source::File(FileValues { values, .. }) = self else { unreachable!("it's still the same") };
@@ -457,10 +456,9 @@ impl Source<'_> {
                     picked.as_ptr()
                 }
             },
-            Values::Text(reader, outputs, plain) => {
-                outputs.start_batch();
-                reader.load(chunk.present, Some(places));
-                outputs.of_all(reader.texts(), *plain)?
+            Values::Text(texts) => {
+                texts.reader.load(chunk.present, Some(places));
+                texts.texts()
             }
             Values::Present(reader) => reader.read(),
         };
@@ -472,7 +470,7 @@ impl Source<'_> {
         if let Some(values) = chunk.values {
             return Ok(values);
         }
-        let mut values = self.read(chunk)?;
+        let mut values = self.read(chunk);
         if chunk.present < chunk.count {
             let ty = of.stored();
             chunk.expanded.resize((BATCH + ROWS_PER_STEP) * ty.width() + RANGES_SLACK, 0);
@@ -631,7 +629,7 @@ impl<'a> Nest<'a> {
             let ty = self.of.stored();
             if chunk.present == has_filled {
                 // None of the values is null, so they are right next to each other.
-                let values = self.source.read(chunk)?.wrapping_add(chunk.present_before(from) * ty.width());
+                let values = self.source.read(chunk).wrapping_add(chunk.present_before(from) * ty.width());
                 return Ok(ListValues { values: ColumnBatch { values, valid: null() }, count });
             }
             let mut values = ColumnBatch { values: self.source.values(self.of, chunk)?, valid: chunk.valid() };
@@ -690,7 +688,7 @@ impl<'a> Nest<'a> {
                 let len = total_len(unsafe { from_raw_parts(values.cast::<Bytes>().add(from), to - from) });
                 // What else they have is far less than the other half.
                 if len > MOST_BYTES / 2 {
-                    return Err(Error::ListTooLong);
+                    return Err(too_long());
                 }
                 bytes += len;
             }
@@ -761,7 +759,7 @@ fn total_len(texts: &[Bytes]) -> usize {
 fn take(strings: &mut BatchMemory, len: &mut usize, more: usize, memory: &ReadMemory) -> Result<*mut u8> {
     *len += more;
     if *len > MOST_IN_BATCH {
-        return Err(Error::ListTooLong);
+        return Err(too_long());
     }
     Ok(strings.take(more, memory))
 }
@@ -871,7 +869,7 @@ impl Pieces {
             self.numbers.extend_from_slice(unsafe { from_raw_parts(values.add(entries.start * width), count * width) });
         }
         if self.count > MOST_VALUES || self.count * entry_width(of) + self.count / 8 + self.bytes > MOST_BYTES - 8 {
-            return Err(Error::ListTooLong);
+            return Err(too_long());
         }
         if !valid.is_null() || !self.valid.is_empty() {
             self.valid.make_room(self.count.div_ceil(8) + 8, memory);

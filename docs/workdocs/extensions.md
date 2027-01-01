@@ -36,7 +36,7 @@ Planned on 2027-01-01. Today, they're folders in `runtime`, with 9,000 and 5,800
 |---|---|---|
 | 1. **`kernels`: compression** (done) | The kernels for Snappy, zstd and gzip, and everything around them: reading in pieces, writing for `COPY` | `compiler/src/{snappy,zstd,deflate}`, `runtime/src/{snappy,zstd,decompress,compress}` |
 | 2. **`kernels`: decoders** (done) | Packed numbers, texts, levels, ranges of lists, picking values, and Bloom filters | `compiler/src/{decode,decode_text,levels}.rs`, `runtime/src/{pick,bloom}.rs`, and a part of `runtime/src/kernels.rs`. Together with what they share with `compiler`: how texts, lists, intervals and large decimals are stored |
-| 3. **Parquet without the engine** | Nothing yet. What it still has from there gets another place, or goes through the interface: `Outputs`, `Picked`, `SameTexts` and its options | Within `runtime` |
+| 3. **Parquet without the engine** (done) | Picked values go to `kernels`, and a few constants to `extension`. Which texts of a list a query asks for is found out by a small loop in `item_texts.rs`, in place of `Outputs` and `SameTexts` | Within `runtime` |
 | 4. **The crate `parquet`** | `runtime/src/parquet`. The engine starts without it, and `main` adds it with `with_format` | `runtime` |
 | 5. **`kernels`: numbers and dates in texts,** which `CAST` needs as well | Reading values, and looking for the marks of CSV and JSON | `compiler/src/lines`, and a few helpers from `text` |
 | 6. **The crate `lines`** | `runtime/src/lines`, in the same way as Parquet | `runtime` |

@@ -9,13 +9,8 @@ use super::{
     store::Chunk,
     table::{StoredColumn, StoredTable},
 };
-use crate::{
-    Engine, Input, MemoryTable, Options, Part, Result, Rows, Table,
-    batch::{Columns, Picked, TextKernels},
-    limit::QueryMemory,
-    schedule::{Cancel, Stop, in_parallel},
-    sink::Sink,
-};
+use crate::{Engine, Input, MemoryTable, Options, Part, Result, Rows, Table, batch::{Columns, TextKernels}, limit::QueryMemory, schedule::{Cancel, Stop, in_parallel}, sink::Sink};
+use ::kernels::pick::Picked;
 use compiler::{Bounds, ByRow, Bytes, ColumnType, Fetching, Stage};
 use std::slice::from_raw_parts;
 

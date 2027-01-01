@@ -56,7 +56,7 @@ pub use pipeline::{
 pub use plan::{
     Aggregate, Arithmetic, BestMatch, BestRow, Each, Excluded, Expr, ExprKind, FirstOfKeys, Frame, FrameEnd, FrameLimit, FrameUnits, Fraction, JoinInput, JoinKind, JoinTree, KeySet, OfCounts, OfPairs, Plan, PLACES_IN_MORSEL, Precision, Rank, Reduce, SortKey, Spread, TextOfRows, WindowFunction, WindowPlace, WindowValue, conversion_can_fail, converted,
 };
-pub use print::{NumberForm, grouped, parts_of_interval, printed, unsigned, write_interval, write_value};
+pub use print::{NumberForm, parts_of_interval, printed, unsigned, write_interval, write_value};
 pub use zones::{Stretches, ZoneFunction, ZoneKind, memory_of, offsets_of, printed_offset};
 pub use optimizer::{ComparingPairs, FrontEnd, GroupingTables, MadeTable, KeyCount, LargePlan, Linking, CanHelp, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};

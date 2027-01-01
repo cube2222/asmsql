@@ -1,8 +1,8 @@
 //! Values that become texts, so this is a part of the reader for texts:
 //!
-//! - [Decimals](compiler::large) with more than 18 digits, unless the statistics say that all of them fit in 64 bits.
-//! - [Intervals](compiler::intervals).
-//! - [UUIDs](compiler::uuid).
+//! - [Decimals](::kernels::generate::large) with more than 18 digits, unless the statistics say that all of them fit in 64 bits.
+//! - [Intervals](::kernels::generate::intervals).
+//! - [UUIDs](::kernels::generate::uuid).
 //! - Bytes with a fixed length. These only need an address and a length for each value.
 
 use super::{
@@ -11,9 +11,8 @@ use super::{
     metadata::{Encoding, Page, Physical, wide},
     strings::{BatchMemory, StringBuffers},
 };
-use crate::{Error, broken::{fail, require}, limit::{Buffer, ReadMemory}};
-use compiler::{Bytes, ColumnType, ROWS_PER_STEP, Type, large};
-use ::kernels::{cached::decode, generate::{decode::{Conversion, Decoder}, intervals::{IN_FILE, LONG, is_cut}, uuid}};
+use ::kernels::{cached::decode, generate::{decode::{Conversion, Decoder}, intervals::{IN_FILE, LONG, is_cut}, large, uuid}};
+use extension::{Buffer, Bytes, ColumnType, Error, ROWS_PER_STEP, ReadMemory, Type, fail, require};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// How much memory one of them can need.
@@ -116,8 +115,8 @@ impl<'a> WideNumbers<'a> {
             };
             unsafe { decode(kernel)(start, all / ROWS_PER_STEP, long, to.as_mut_ptr().cast()) };
             if matches!(self.kind, WideKind::Intervals { needs_length: true }) && to[..count].iter().any(|interval| interval.len() == LONG && is_cut(unsafe { interval.bytes() })) {
-                // The planner takes [large ones](compiler::IntervalKind::Large) then. Short ones always fit, because their time has 32 bits in the file.
-                fail(Error::from(compiler::Error::OutOfRange));
+                // The planner takes [large ones](extension::IntervalKind::Large) then. Short ones always fit, because their time has 32 bits in the file.
+                fail(Error::OutOfRange);
             }
         } else {
             to[..count].fill_with(|| self.content.read(|r| unsafe { large::to_text(wide(with_length(r)), &mut long) }));

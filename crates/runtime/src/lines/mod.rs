@@ -27,22 +27,13 @@ mod search;
 mod skipped;
 mod split;
 
-use crate::{
-    START_MEMORY,
-    Column, Error, Estimate, Facts, Result, Schema, Zone,
-    broken::catch,
-    decompress::{self, Decompressor},
-};
-use extension::{
-    BoxFuture, Budget, BufferPool, Counted, Detailed, Fetch, Fetched, FileFormat, GivenOption, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn, Progress, ReadMemory, ReadWith, Reader, Reading, Sample, Storage, Table,
-    Thread, Wanted, WrongOption,
-};
+use crate::{Column, Error, Estimate, Facts, Result, Schema, Zone, broken::catch, decompress::{self, Decompressor}};
 pub use batch::Buffers;
 use batch::{Batch, Finders};
 use options::Given;
 pub use compressed::Pieces;
 use compressed::{More, PieceStart, Streams, StreamsDone};
-use compiler::{Bytes, Converter, LINES_SLACK, NullsFn, ReadAs, grouped};
+use compiler::{Bytes, Converter, LINES_SLACK, NullsFn, ReadAs};
 use marks::Marks;
 pub use sample::MOST_FILES as FIRST_FILES;
 use reading::Check;
@@ -50,6 +41,10 @@ use sample::Density;
 use search::count;
 use split::{After, Before, Joined, Piece, STATES, Split, State};
 use futures_util::{StreamExt, stream};
+use extension::{
+    BoxFuture, Budget, BufferPool, Counted, Detailed, Fetch, Fetched, FileFormat, GivenOption, Memory, Names, NeededFiles, NewTable, OpenFile, Opener, Part, PassOn,
+    Progress, ReadMemory, ReadWith, Reader, Reading, START_MEMORY, Sample, Storage, Table, Thread, Wanted, WrongOption, grouped,
+};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, HashMap},

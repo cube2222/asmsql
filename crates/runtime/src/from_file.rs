@@ -11,8 +11,8 @@ use crate::{
     sink::Sink,
     wanted::InFiles,
 };
-use compiler::{ColumnBatch, ColumnType, PipelineColumn, ROWS_PER_STEP, grouped};
-use extension::{Dictionary, ListValues, NumberDictionary, PassOn, ReadBatch, TextValues, Texts, Values};
+use compiler::{ColumnBatch, ColumnType, PipelineColumn, ROWS_PER_STEP};
+use extension::{Dictionary, ListValues, NumberDictionary, PassOn, ReadBatch, TextValues, Texts, Values, grouped};
 use std::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},

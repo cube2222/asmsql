@@ -12,7 +12,8 @@ use crate::{
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Bytes, Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage, grouped};
+use compiler::{Bytes, Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage};
+use extension::grouped;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},

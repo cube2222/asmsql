@@ -4,10 +4,9 @@ use super::{
     metadata::{Codec, Page},
     thrift::Reader,
 };
-use crate::{broken::require, decompress, limit::{Buffer, Counted, ReadMemory}, snappy, zstd};
-use compiler::ROWS_PER_STEP;
 pub use ::kernels::{FIRST_STEP, PADDING, Piece};
-use ::kernels::generate::decode::{DECODE_SLACK, LARGEST_GROUP};
+use ::kernels::{decompress, generate::decode::{DECODE_SLACK, LARGEST_GROUP}, snappy, zstd};
+use extension::{Buffer, Counted, ROWS_PER_STEP, ReadMemory, require};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 const _: () = assert!(LARGEST_GROUP + DECODE_SLACK <= PADDING && ROWS_PER_STEP * 8 <= PADDING);
@@ -320,10 +319,7 @@ const TOO_SHORT: &str = "a page has less in it than it should";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        limit::unlimited,
-        parquet::metadata::{Encoding, PageKind},
-    };
+    use crate::parquet::{metadata::{Encoding, PageKind}, unlimited};
     use ::kernels::compress::deflate;
     use random::{Random, guard::Guarded, snappy::random_page, zstd::compress};
 

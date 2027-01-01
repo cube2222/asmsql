@@ -58,7 +58,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             let name = name.to_lowercase();
             of_one(&name, list(0), &|list| aggregate(expr, &name, list, &arguments[2..])?.map_or_else(|| unsupported(expr), Ok))
         }
-        (_, 2) if let Some((function, is_rest)) = of_vectors(short) => list(0).and_then(|first| vectors(expr, function, is_rest, [first, list(1)?].map(Expr::without_small))),
+        (_, 2) if let Some((function, is_rest)) = of_vectors(short) => list(0).and_then(|first| vectors(expr, arguments, function, is_rest, [first, list(1)?].map(Expr::without_small))),
         (_, 1..) => {
             let mut is_known = true;
             let result = list(0).and_then(|list| {
@@ -410,13 +410,30 @@ fn of_vectors(name: &str) -> Option<(OfVectors, bool)> {
     })
 }
 
-fn vectors(expr: &ast::Expr, function: OfVectors, is_opposite: bool, lists: [Expr; 2]) -> Result<Expr> {
+/// Whether it's a list of numbers that are written in the query, such as `[0.5, -1.2e-05]`, and each of them fits into a `REAL`.
+fn are_small_floats(expr: &ast::Expr) -> bool {
+    fn is_small(expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => is_small(expr),
+            ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::Number(text, false), .. }) => text.parse().is_ok_and(f32::is_finite),
+            _ => false,
+        }
+    }
+    match expr {
+        ast::Expr::Nested(inner) => are_small_floats(inner),
+        ast::Expr::Array(ast::Array { elem, .. }) => elem.iter().all(is_small),
+        _ => false,
+    }
+}
+
+fn vectors(expr: &ast::Expr, arguments: &[ast::Expr], function: OfVectors, is_opposite: bool, lists: [Expr; 2]) -> Result<Expr> {
     let types = [&lists[0], &lists[1]].map(|list| values_of(list.ty).expect("it's a list"));
     if types.iter().any(|of| !types::is_number(*of) && !of.is_float()) {
         return unsupported(format!("`{expr}` of {} and {}", lists[0].ty, lists[1].ty));
     }
-    // Next to a `REAL`, constants don't need more digits either.
-    let to = if types.contains(&Type::Float32) && !types.contains(&Type::Float64) { Type::Float32 } else { Type::Float64 };
+    // Next to a `REAL`, constants don't need more digits either. That also goes for `1.2e-05`, which is a `DOUBLE` elsewhere.
+    let needs_more = types.iter().zip(arguments).any(|(of, argument)| *of == Type::Float64 && !are_small_floats(argument));
+    let to = if types.contains(&Type::Float32) && !needs_more { Type::Float32 } else { Type::Float64 };
     let [first, second] = lists.map(|list| if values_of(list.ty) == Some(to) { Ok(list) } else { lists::cast(list, to, false) });
     let (first, second) = (first?, second?);
     let [first_length, second_length] = [&first, &second].map(|list| lists::length(list.clone()));

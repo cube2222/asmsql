@@ -303,6 +303,9 @@ fn single_functions_of_lists() {
         ("list_dot_product([1.0::DOUBLE, 2.0], [3.0, 4.0]), list_inner_product([1, 2], [3, 4]), list_negative_inner_product([1.0], [2.0]), list_dot_product([], [])", "11.0 | 11.0 | -2.0 | 0.0"),
         ("list_cosine_similarity([1.0::DOUBLE, 2.0], [3.0, 4.0]), list_distance([1, 2, 3], [4, 6, 3]), list_cosine_distance([1, 0], [1, 0]), list_cosine_similarity([0.0], [1.0]), list_cosine_similarity([], [])", "0.9838699100999074 | 5.0 | 0.0 | nan | NULL"),
         ("typeof(list_distance([1.0::REAL], [2.0])), typeof(list_distance([1.0], [2.0])), typeof(list_distance([1.0::REAL], [2.0::DOUBLE]))", "FLOAT | DOUBLE | DOUBLE"),
+        // Embeddings have such numbers. In DuckDB, they make all of it a `DOUBLE`. But what's too large for a `REAL` still works.
+        ("typeof(list_distance([1.0::REAL], ([-1.2e-05]))), typeof(list_distance([2e-05, 3], [1.0::REAL, 2])), list_dot_product([1.0::REAL], [-1.2e-05])", "FLOAT | FLOAT | -1.2e-05"),
+        ("typeof(list_distance([1.0::REAL], [1.2e-05]::DOUBLE[])), typeof(list_distance([1.0::REAL], [1.2e-05::DOUBLE])), typeof(list_distance([1.5], [1.2e-05])), list_distance([0.0::REAL], [1e39])", "DOUBLE | DOUBLE | DOUBLE | 1e+39"),
     ] {
         assert_eq!(run(sql).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
     }

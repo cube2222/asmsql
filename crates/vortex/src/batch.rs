@@ -12,7 +12,7 @@ use crate::{
 use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, broken, require};
 use std::{cell::RefCell, collections::HashMap, ops::Range, ptr::null, sync::Arc};
 
-/// Some rows that follow each other, of which any column can be read. What was read is valid as long as this exists.
+/// Some rows that follow each other, of which any column can be read. What was read is valid as long as this exists, and the entries of dictionaries as long as all [batches](Batches).
 pub struct Batch<'b, 'a> {
     from: &'b Batches<'a>,
     rows: Range<usize>,
@@ -164,6 +164,7 @@ impl<'b, 'a> Batch<'b, 'a> {
                 let mut space = spaces.int32.borrow_mut().pop().unwrap_or_default();
                 if let Some(entries) = texts.codes(segment, &wanted, &mut space) {
                     codes = Some((space, entries.dictionary(of_entries)));
+                    self.from.keep_dictionary(piece);
                     return;
                 }
                 spaces.int32.borrow_mut().push(space);

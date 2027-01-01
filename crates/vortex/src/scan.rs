@@ -156,7 +156,7 @@ impl<'a> Scan<'a> {
     /// The same for several ranges of rows, one after the other.
     pub fn batches_in<'s>(&'s self, columns: &[(usize, Type)], rows: Vec<Range<usize>>) -> Batches<'s> {
         let columns = columns.iter().map(|(number, ty)| Wanted { number: *number, ty: *ty, segments: Segments::new(self.fetched, self.file.encodings(), self.memory), has_condition: self.conditions.columns().contains(number), piece: RefCell::default() }).collect();
-        Batches { scan: self, columns, left: 0..0, later: rows.into_iter(), stored: RefCell::default(), spaces: Spaces::default(), room: Room::new(self.memory) }
+        Batches { scan: self, columns, left: 0..0, later: rows.into_iter(), stored: RefCell::default(), dictionaries: RefCell::default(), spaces: Spaces::default(), room: Room::new(self.memory) }
     }
 
     /// The names of all encodings.
@@ -240,6 +240,8 @@ pub struct Batches<'s> {
     later: std::vec::IntoIter<Range<usize>>,
     /// The columns of the current batch.
     pub(crate) stored: RefCell<Vec<Stored<'s>>>,
+    /// The pieces whose dictionaries somebody has. Others could forget those that are shared.
+    dictionaries: RefCell<Vec<Arc<Piece>>>,
     /// Room for the next batches.
     pub(crate) spaces: Spaces,
     /// How much memory these take.
@@ -348,7 +350,7 @@ impl<'s> Batches<'s> {
 
     /// Goes through all pieces of a column that have some of the rows. Each one comes with its rows, counted from its first one, and how many rows there were before. Returns whether all
     /// of them have a fast way.
-    pub(crate) fn pieces(&self, column: usize, rows: Range<usize>, mut then: impl FnMut(&Piece, Range<usize>, usize)) -> Result<bool> {
+    pub(crate) fn pieces(&self, column: usize, rows: Range<usize>, mut then: impl FnMut(&Arc<Piece>, Range<usize>, usize)) -> Result<bool> {
         let column = &self.columns[column];
         reading(|| self.scan.file.place(column.number), || {
             let mut row = rows.start;
@@ -360,6 +362,14 @@ impl<'s> Batches<'s> {
             }
             Ok(true)
         })
+    }
+
+    /// From now on, the entries of a dictionary stay where they are, for as long as these batches exist.
+    pub(crate) fn keep_dictionary(&self, piece: &Arc<Piece>) {
+        let mut all = self.dictionaries.borrow_mut();
+        if !all.iter().any(|other| Arc::ptr_eq(other, piece)) {
+            all.push(piece.clone());
+        }
     }
 
     /// The values of a column in these rows, as somebody turns them into a batch.

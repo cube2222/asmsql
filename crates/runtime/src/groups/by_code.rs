@@ -154,9 +154,11 @@ impl<'a> Places<'a> {
         let ByCode { plan, when, memory, .. } = self.shared;
         let with = |same: fn(&NumberDictionary, &NumberDictionary) -> bool| self.dictionaries.len() == self.next.len() && self.dictionaries.iter().zip(&self.next).all(|(a, b)| same(a, b));
         let (are_known, have_same_codes) = (with(|a, b| a.number == b.number), with(|a, b| a.codes == b.codes));
-        if !are_known {
-            assert!(!self.are_used, "whoever reads the table says before a dictionary goes away");
-        } else if !have_same_codes {
+        if !are_known && !self.dictionaries.is_empty() {
+            // The entries of those before are still there.
+            self.end_dictionaries(collector, buffers)?;
+            self.rows = rows;
+        } else if are_known && !have_same_codes {
             self.finish(collector, buffers)?;
         }
         std::mem::swap(&mut self.dictionaries, &mut self.next);
@@ -199,7 +201,7 @@ impl<'a> Places<'a> {
         if self.are_used { self.rows.min(self.combinations) } else { 0 }
     }
 
-    /// Has to be called before the entries go away.
+    /// Has to be called before the entries go away, or if the next rows have other ones.
     pub fn end_dictionaries(&mut self, collector: &mut Collector<'a>, buffers: [&mut [u32]; 2]) -> Result<()> {
         self.finish(collector, buffers)?;
         self.dictionaries.clear();

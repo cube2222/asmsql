@@ -4,7 +4,7 @@
 mod common;
 
 use common::{file, files, folder};
-use runtime::{Engine, Options};
+use runtime::{ByCode, Engine, GroupOptions, Options, rows_by_code};
 use std::{fs, path::PathBuf};
 use vortex::VortexFormat;
 
@@ -87,6 +87,39 @@ fn all_columns() {
         }
     }
     assert!(worked > 2000, "only {worked} queries have no error");
+}
+
+/// Texts come as codes, and each piece of a column can have another dictionary. Groups need their entries until the end of a part, also if the next piece is open already.
+#[test]
+fn groups_by_codes() {
+    let mut found = 0;
+    for (by_code, threads) in [(ByCode::Always, 1), (ByCode::Always, 3), (ByCode::Adaptive, 1)] {
+        for rows_of_piece in [ROWS_OF_PIECE, 1 << 20] {
+            let options = Options { threads, groups: GroupOptions { by_code, ..GroupOptions::default() }, ..Options::default() };
+            let engine = Engine::new(options).with_format(VortexFormat { rows_of_piece });
+            for name in files() {
+                let (vortex, parquet) = (path(&format!("{name}.vortex")), path(&format!("{}.parquet", name.split('.').next().unwrap())));
+                let columns = result_of(&engine, &format!("DESCRIBE SELECT * FROM {vortex}")).unwrap();
+                let texts: Vec<String> = columns.iter().filter(|row| row[1].as_deref() == Some("VARCHAR")).map(|row| format!("\"{}\"", row[0].as_ref().unwrap())).collect();
+                for (number, text) in texts.iter().enumerate() {
+                    // Parquet does that as well.
+                    let before = rows_by_code();
+                    engine.query(&format!("SELECT {text}, count(*) FROM {vortex} GROUP BY 1")).unwrap();
+                    found += rows_by_code() - before;
+                    let other = &texts[(number + 1) % texts.len()];
+                    for sql in [
+                        format!("SELECT {text} AS x, count(*) FROM t GROUP BY x ORDER BY x"),
+                        format!("SELECT {text} AS x, {other} AS y, count(*), sum(length({other})) FROM t GROUP BY x, y ORDER BY x, y"),
+                        format!("SELECT upper({text}) AS x, count(*) FROM t WHERE {other} > 'a' GROUP BY x ORDER BY x"),
+                        format!("SELECT count(DISTINCT {text}) FROM t"),
+                    ] {
+                        assert!(compare(&engine, &sql, &vortex, &parquet), "{sql} has to work");
+                    }
+                }
+            }
+        }
+    }
+    assert!(found > 100_000, "only {found} rows were grouped by code");
 }
 
 /// What the engine adds to every format, over several files.

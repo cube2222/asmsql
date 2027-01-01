@@ -405,6 +405,7 @@ impl Reader for VortexReader<'_> {
             };
         }
         to.end_morsel();
+        to.end_dictionaries()?;
         *spaces = batches.into_spaces();
         Ok(())
     }

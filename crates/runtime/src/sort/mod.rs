@@ -27,9 +27,10 @@ mod windows;
 
 use crate::{
     Result,
+    copy::InTurns,
     kernels::sorter,
     rows::{Chunk, Results},
-    schedule::{Cancel, Stop, in_order, in_parallel},
+    schedule::{Cancel, in_parallel},
     sink::{BATCH, GroupKernel, NO_STATE},
 };
 use compiler::{GroupState, Order, Place, SortState, Sorter};
@@ -39,7 +40,7 @@ pub use text_groups::text_groups;
 pub use windows::{Calculation, windows, windows_in_parts};
 use part::{Sorted, Sorting};
 use parts::{Part, split};
-use std::{ops::Range, ptr::{null, null_mut}, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
+use std::{ops::Range, ptr::{null, null_mut}};
 
 /// How rows are sorted. Anything but the default is only for tests and experiments.
 #[derive(Clone, Debug)]
@@ -97,18 +98,18 @@ pub fn sort<'a>(shared: &Results<'a>, order: &Order, options: &SortOptions, chun
     if wanted.is_empty() {
         return Ok(vec![]);
     }
-    let parts = AtomicUsize::new(0);
-    let to = if shared.sorted_to.is_some() { To::File(&parts) } else { To::Result };
+    let file = shared.sorted_to.map(|to| InTurns::new(to, cancel));
+    let to = file.as_ref().map_or(To::Result, To::File);
     let done = sort_rows(shared, order, options, (chunks, None), threads, cancel, (&wanted, 0), to)?;
     Ok(done.into_iter().map(|(_, chunk)| chunk.into_numbers()).collect())
 }
 
 /// Where sorted rows go.
-enum To<'t, 'a> {
+enum To<'t, 'f, 'a> {
     /// They're returned, with their places.
     Result,
-    /// To the [file](Results::sorted_to), where so many parts went before.
-    File(&'t AtomicUsize),
+    /// To the [file](Results::sorted_to).
+    File(&'t InTurns<'f>),
     /// Here, one part after the other. That's only for a single thread.
     Next(&'t mut dyn FnMut(Chunk<'a>) -> Result<()>),
 }
@@ -123,7 +124,7 @@ fn sort_rows<'a>(
     threads: usize,
     cancel: &Cancel,
     (wanted, before): (&Range<usize>, usize),
-    to: To<'_, 'a>,
+    to: To<'_, '_, 'a>,
 ) -> Result<Vec<(usize, Chunk<'a>)>> {
     let words = order.words;
     let wanted = wanted.start.saturating_sub(before)..wanted.end.saturating_sub(before);
@@ -139,18 +140,13 @@ fn sort_rows<'a>(
             tasks.into_iter().try_for_each(|task| sorting.run(task, &is_wanted, &mut |start, sorted| take(make(start, sorted)?)))?;
             return Ok(vec![]);
         }
-        if let To::File(parts) = to {
-            let to = shared.sorted_to.expect("there's a file");
+        if let To::File(file) = to {
             // Each part waits for those before it, so that there are never many of them in memory.
             tasks.sort_unstable_by_key(|task| task.start);
-            let first = parts.fetch_add(tasks.len(), Relaxed);
-            let start = || Ok((Sorting::new(order, options, shared.memory), to.writer(Stop::new(cancel), false)));
-            in_order(threads, tasks.into_iter().enumerate(), cancel, start, |(sorting, writer), (number, task)| {
-                writer.start_part(first + number);
+            file.add(threads, tasks, || Ok(Sorting::new(order, options, shared.memory)), |sorting, writer, task| {
                 sorting.run(task, &|start, rows| overlap(&wanted, start, rows), &mut |start, sorted| {
                     unsafe { writer.add(&make(start, sorted)?.numbers, shared.query.width, &shared.query.columns, false) }
-                })?;
-                writer.end_part()
+                })
             })?;
             return Ok(vec![]);
         }

@@ -38,7 +38,7 @@ use crate::{
     rows::{self, Results, Writer, collect},
     schedule::{Cancel, Stop, in_parallel, run_workers},
     sink::{BATCH, GroupKernel, NO_STATE, Sink},
-    sort::{self, on_disk::SortOnDisk},
+    sort::{self, by_hash::{Calculate, Calculated, in_parts}, on_disk::SortOnDisk},
     spill::{Block, Spill},
     text::{GroupTexts, OldTexts, Texts},
 };
@@ -170,7 +170,7 @@ pub struct Groups<'a> {
 
 impl<'a> Groups<'a> {
     /// The query can be the one of any table. If each group also needs those before it, `numbered` is how many there are. `rows` is about how many rows all threads get together, and
-    /// `spill` is for groups that don't fit into memory.
+    /// `spill` is for groups that don't fit into memory, with the same for each of those that are sorted.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         query: &'a Grouped,
@@ -180,21 +180,22 @@ impl<'a> Groups<'a> {
         stop: &'a Stop,
         numbered: usize,
         rows: Option<usize>,
-        spill: Option<&'a Spill<'a>>,
+        (spill, sorted_on_disk): (Option<&'a Spill<'a>>, &'a [Option<SortOnDisk<'a>>]),
     ) -> Self {
         let shared = |grouping: &'a Grouping| Shared { most_groups: if grouping.running.is_some() { numbered } else { 0 }, ..Shared::new(grouping, options, memory, spill) };
-        let sorted = |plan: &'a compiler::SortedGroups| SortedGroups {
+        let sorted = |(plan, on_disk): (&'a compiler::SortedGroups, &'a Option<SortOnDisk<'a>>)| SortedGroups {
             plan,
             results: match &plan.rows {
                 RowsToSort::OfTable(_) => Results::new(&plan.output, memory, stop, None),
                 RowsToSort::OfGroups { .. } => Results::of_groups(&plan.output, memory, stop, true),
-            },
+            }.with_disk(on_disk.as_ref()),
+            on_disk: on_disk.as_ref(),
             groups: if let RowsToSort::OfGroups { from, rows } = &plan.rows { Some((*from, GroupKernel::new(rows))) } else { None },
             reader: group_table::Reader::new(&plan.table, [&plan.table.then.aggregate, &plan.table.then.partition_rows], memory),
             ways: plan.table.then.each(TableKernel::new),
         };
         Groups {
-            sorted: query.sorted.iter().map(sorted).collect(),
+            sorted: query.sorted.iter().zip(sorted_on_disk).map(sorted).collect(),
             options,
             memory,
             tables,
@@ -219,6 +220,7 @@ impl<'a> Groups<'a> {
 struct SortedGroups<'a> {
     plan: &'a compiler::SortedGroups,
     results: Results<'a>,
+    on_disk: Option<&'a SortOnDisk<'a>>,
     /// If the rows are the groups of a grouping: its number, and the code that makes them.
     groups: Option<(usize, GroupKernel<'a>)>,
     reader: group_table::Reader<'a>,
@@ -1475,27 +1477,46 @@ fn merge_all<'a, T: Send>(
     Ok((results.into_iter().map(|(_, target)| target).collect(), count))
 }
 
-impl SortedGroups<'_> {
+impl<'a> SortedGroups<'a> {
     /// Sorts the rows of all threads, and adds what's left of each group to their grouping.
-    fn finish<'a>(&self, shared: &'a Groups<'a>, writers: Vec<Writer>, threads: Vec<Thread<'a>>, target: &NewTarget<'a>, cancel: &Cancel) -> Result<Vec<Thread<'a>>> {
+    fn finish(&self, shared: &'a Groups<'a>, writers: Vec<Writer<'a>>, threads: Vec<Thread<'a>>, target: &NewTarget<'a>, cancel: &Cancel) -> Result<Vec<Thread<'a>>> {
         let options = shared.options;
+        let adding = AddingLeft { sorted: self, shared, waiting: Mutex::new(threads), target };
+        // Putting texts together makes another copy of them.
+        let of_texts = if let LeftOfGroup::Text { .. } = self.plan.left { writers.iter().map(Writer::text_bytes).sum() } else { 0 };
+        if let Some(on_disk) = self.on_disk
+            && on_disk.has_ranges(writers.iter().flat_map(Writer::chunks), of_texts)?
+        {
+            // The rows in memory have the addresses of these.
+            let (ranges, _texts) = rows::to_ranges(writers, options.threads, cancel)?;
+            let done = match sort::on_disk::parts_of(on_disk, ranges) {
+                Some((split, writers)) => in_parts(&adding, on_disk, split, writers, cancel)?,
+                None => vec![],
+            };
+            return Ok(adding.all_threads(done));
+        }
         let (chunks, mut texts): (Vec<_>, Vec<_>) = writers.into_iter().map(Writer::into_rows).unzip();
-        let chunks = chunks.into_iter().flatten().collect();
+        let (rows, new) = self.left_of((chunks.into_iter().flatten().collect(), None), options, options.threads, cancel)?;
+        // The keys still have the old ones.
+        if self.plan.group.texts == 0 && !new.is_empty() {
+            texts.clear();
+        }
+        let batches = rows.iter().flat_map(|rows| rows.numbers.chunks(BATCH * self.plan.table.width));
+        let done = in_parallel(options.threads, batches, cancel, || adding.thread(), |thread, rows| adding.add(thread, rows))?;
+        // Groups have copies of their strings by now.
+        drop((texts, new));
+        Ok(adding.all_threads(done))
+    }
+
+    /// Sorts rows, and returns what's left of each group, with the texts that were made for that. If `keep` is there, the rows stay in it.
+    fn left_of(&self, (chunks, keep): (Vec<rows::Chunk<'a>>, Option<&mut Vec<rows::Chunk<'a>>>), options: &Options, threads: usize, cancel: &Cancel) -> Result<(Vec<rows::Chunk<'a>>, Vec<Texts<'a>>)> {
         let compiler::SortedGroups { output, group, left, .. } = self.plan;
-        let rows: Vec<rows::Chunk> = match (&output.order, left) {
+        Ok(match (&output.order, left) {
             (Some(order), LeftOfGroup::Ranks { ranks, is_distinct, value }) => {
                 let of = sort::Quantiles { ranks, is_distinct: *is_distinct, value: value.clone(), group: *group };
-                sort::ranks(&self.results, order, &of, &options.sort, chunks, options.threads, cancel)?
+                (sort::ranks(&self.results, order, &of, &options.sort, (chunks, keep), threads, cancel)?, vec![])
             }
-            (Some(order), LeftOfGroup::Text { .. }) => {
-                let (rows, new) = sort::text_groups(&self.results, order, self.plan, &options.sort, chunks, options.threads, cancel)?;
-                // The keys still have the old ones.
-                if group.texts == 0 {
-                    texts.clear();
-                }
-                texts.extend(new);
-                rows
-            }
+            (Some(order), LeftOfGroup::Text { .. }) => sort::text_groups(&self.results, order, self.plan, &options.sort, (chunks, keep), threads, cancel)?,
             // All of them are the same, so any row has the values with all ranks.
             (None, _) => {
                 let mut rows: Vec<rows::Chunk> = chunks;
@@ -1506,22 +1527,60 @@ impl SortedGroups<'_> {
                     let LeftOfGroup::Ranks { ranks, value, .. } = left else { continue };
                     ranks[1..].iter().for_each(|rank| if rank.is_value() { numbers.extend_from_within(value.clone()) } else { numbers.push(0) });
                 }
-                rows
+                (rows, vec![])
             }
-        };
-        let waiting = Mutex::new(threads);
-        let start = || Ok((next_thread(shared, &waiting, target), self.reader.batch(), group_table::Buffers::default()));
-        let batches = rows.iter().flat_map(|rows| rows.numbers.chunks(BATCH * self.plan.table.width));
-        let to = self.plan.to;
-        let done = in_parallel(options.threads, batches, cancel, start, |(thread, batch, buffers), rows| {
-            let mut columns = buffers.of_rows(&self.reader, rows);
-            let rows = columns.rows;
-            let collector = collector(&mut thread.collectors[to], shared, to, START_SLOTS)?;
-            unsafe { add_batch(batch, &mut columns, rows, &NO_STATE, [(collector, &self.ways)].into_iter(), empty(), 0, [&mut thread.hashes, &mut thread.offsets]) }
-        })?;
-        // Groups have copies of their strings by now.
-        drop(texts);
-        Ok(done.into_iter().map(|(thread, ..)| thread).chain(waiting.into_inner().unwrap()).collect())
+        })
+    }
+}
+
+/// Adds what's left of each group to its grouping.
+struct AddingLeft<'s, 'a> {
+    sorted: &'s SortedGroups<'a>,
+    shared: &'a Groups<'a>,
+    /// Threads that have nothing to do with it so far.
+    waiting: Mutex<Vec<Thread<'a>>>,
+    target: &'s NewTarget<'a>,
+}
+
+impl<'s, 'a> AddingLeft<'s, 'a> {
+    /// Those that have added something, and all others.
+    fn all_threads(&self, done: Vec<(Thread<'a>, Batch<'s>, group_table::Buffers)>) -> Vec<Thread<'a>> {
+        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap());
+        done.into_iter().map(|(thread, ..)| thread).chain(waiting).collect()
+    }
+
+    /// At most a batch of them. Copies their strings.
+    fn add(&self, (thread, batch, buffers): &mut (Thread<'a>, Batch<'s>, group_table::Buffers), rows: &[i64]) -> Result<()> {
+        let to = self.sorted.plan.to;
+        let mut columns = buffers.of_rows(&self.sorted.reader, rows);
+        let rows = columns.rows;
+        let collector = collector(&mut thread.collectors[to], self.shared, to, START_SLOTS)?;
+        unsafe { add_batch(batch, &mut columns, rows, &NO_STATE, [(collector, &self.sorted.ways)].into_iter(), empty(), 0, [&mut thread.hashes, &mut thread.offsets]) }
+    }
+}
+
+impl<'s, 'a> Calculate<'a> for AddingLeft<'s, 'a> {
+    type Thread = (Thread<'a>, Batch<'s>, group_table::Buffers);
+    const ROWS: &str = "rows that are sorted for groups";
+
+    fn needs(&self, rows: usize, all: usize) -> usize {
+        // A copy of the rows while they are sorted, and one of the texts if they're put together.
+        all + if let LeftOfGroup::Text { .. } = self.sorted.plan.left { all } else { rows }
+    }
+
+    fn thread(&self) -> Result<Self::Thread> {
+        Ok((next_thread(self.shared, &self.waiting, self.target), self.sorted.reader.batch(), group_table::Buffers::default()))
+    }
+
+    fn calculate(&self, rows: Vec<rows::Chunk<'a>>, threads: usize, cancel: &Cancel) -> Result<Calculated<'a>> {
+        let mut kept = vec![];
+        let has_texts = self.sorted.plan.output.order.as_ref().is_some_and(|order| !order.strings.is_empty());
+        let (rows, texts) = self.sorted.left_of((rows, has_texts.then_some(&mut kept)), self.shared.options, threads, cancel)?;
+        Ok(Calculated { rows, kept: (kept, texts) })
+    }
+
+    fn pass_on(&self, thread: &mut Self::Thread, rows: rows::Chunk<'a>) -> Result<()> {
+        rows.numbers.chunks(BATCH * self.sorted.plan.table.width).try_for_each(|rows| self.add(thread, rows))
     }
 }
 
@@ -1616,7 +1675,7 @@ fn finish_with<'a>(
     let rows = collect(results, writers, shared.options, cancel)?;
     chunks.extend(texts.into_iter().flat_map(GroupTexts::into_chunks));
     chunks.extend(old_texts.into_iter().flat_map(OldTexts::into_chunks));
-    if let Some(to) = results.to {
+    if let Some(to) = results.to.or(results.windows_to) {
         to.keep_texts(count, chunks)?;
         return Ok(rows);
     }

@@ -130,7 +130,7 @@ impl<'a> Execution<'a> {
         }
         // Without this one, others may get by with less memory.
         let is_attempt = matches!(part.then, Then::Store { unless: Some(_), .. });
-        let needs_less = planner.can_need_less_memory(part.number);
+        let needs_less = planner.can_need_less_memory(part.number, self.engine.options.spill.to.is_some());
         let is_large = Cell::new(false);
         // Threads make the table right away if nothing else happens with all of its rows before.
         let making = match &part.then {
@@ -190,9 +190,8 @@ impl<'a> Execution<'a> {
     fn results_on_disk(&mut self, part: &Part, cancel: &Cancel) -> Option<OnDisk<'a>> {
         let Options { spill: SpillOptions { to, from, zstd, .. }, joins, results, threads, .. } = &self.engine.options;
         // Whoever looks for rows by their places needs all of these at once.
-        let has_places = part.plan.exprs().iter().any(|expr| !expr.find(|expr| expr.kind == ExprKind::Place).is_empty());
         let is_chosen = *from > 0 || joins.on_disk.is_none_or(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(part.number as u32 + 32) >> 63 == 0);
-        let to = to.as_ref().filter(|_| !has_places && is_chosen)?;
+        let to = to.as_ref().filter(|_| !part.plan.finds_places() && is_chosen)?;
         let store = self.on_disk.get_or_insert_with(|| Store::new(to.clone(), *zstd, self.engine.io.handle()));
         let limit = self.memory.limit();
         let stored: usize = self.stored.values().map(|(_, reservation)| reservation.bytes()).sum();

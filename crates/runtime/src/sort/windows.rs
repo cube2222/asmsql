@@ -16,15 +16,26 @@
 //!
 //! Rows with the same place in the order stay in the one that they came in, so the same query always has the same result.
 
-use super::{Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task, frame_values::{self, InFrame, Records}, groups::Groups, if_apart, parts::split, run, tasks};
+use super::{
+    Known, NO_SORT_STATE, Part, SortOptions, Sorted, Sorting, Task,
+    by_hash::{Calculate, Calculated, in_parts},
+    frame_values::{self, InFrame, Records},
+    groups::Groups,
+    if_apart,
+    on_disk::{RangeWriter, SortOnDisk, parts_of},
+    parts::split,
+    run, tasks,
+};
 use crate::{
     Result,
+    copy::RowWriter,
     kernels::compile,
     limit::{QueryMemory, Reservation},
     result::Piece,
     rows::{Chunk, Results},
-    schedule::{Cancel, in_parallel},
+    schedule::{Cancel, Stop, in_parallel},
     sink::{GroupKernel, NO_STATE},
+    text::Texts,
 };
 use backend::Kernel;
 use compiler::{
@@ -36,7 +47,7 @@ use std::{
     ops::Range,
     ptr::{null, null_mut},
     slice::{from_raw_parts, from_raw_parts_mut},
-    sync::OnceLock,
+    sync::{OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}},
 };
 
 /// How many rows a thread works on at once, if they are in several partitions. Everything about them stays in the cache then.
@@ -48,14 +59,15 @@ const SMALL_PIECE: usize = 1 << 12;
 /// The largest size of a new chunk of the result, in numbers, unless a few rows need more.
 const LARGEST_CHUNK: usize = 1 << 17;
 
-/// All rows of the result, and where they are in there, in order. `pieces` says where the rows are in the chunks, in the order of the table.
-pub fn windows(shared: &Results, order: &Order, windows: &Windows, options: &SortOptions, chunks: Vec<Chunk>, pieces: Vec<Piece>, threads: usize, cancel: &Cancel) -> Result<(Vec<Vec<i64>>, Vec<Piece>)> {
+/// All rows of the result, and where they are in there, in order. `pieces` says where the rows are in the chunks, in the order of the table. With `keep`, the chunks aren't gone once their rows are
+/// sorted, because they also have the texts.
+pub fn windows<'a>(calculation: &Calculation<'a, '_>, options: &SortOptions, (chunks, keep): (Vec<Chunk<'a>>, Option<&mut Vec<Chunk<'a>>>), pieces: Vec<Piece>, threads: usize, cancel: &Cancel) -> Result<(Vec<Chunk<'a>>, Vec<Piece>)> {
+    let (shared, order) = (calculation.shared, calculation.partition.order);
     let words = order.words;
     let count = pieces.iter().map(|piece| piece.numbers.len()).sum::<usize>() / words;
     if count == 0 {
         return Ok((vec![], vec![]));
     }
-    let calculation = &Calculation::new(shared, order, windows);
     let small = joined(&chunks, &pieces, shared.memory)?;
     let pieces: Vec<&[i64]> = small.iter().flat_map(|piece| piece.numbers(&chunks).chunks(options.part_size.next_multiple_of(words))).collect();
     let is_sorted = order.key_bits == 0 && order.texts.is_empty();
@@ -88,7 +100,11 @@ pub fn windows(shared: &Results, order: &Order, windows: &Windows, options: &Sor
             Known::Nothing | Known::Reversed => sorting.run(task, &|_, _| true, &mut done),
         }
     })?;
-    drop((small, chunks));
+    drop(small);
+    match keep {
+        Some(keep) => keep.extend(chunks),
+        None => drop(chunks),
+    }
 
     let mut made = Made::default();
     let mut edges: Vec<Range<usize>> = vec![];
@@ -101,6 +117,70 @@ pub fn windows(shared: &Results, order: &Order, windows: &Windows, options: &Sor
     let partitions = edges.chunk_by(is_same).map(|edges| edges[0].start..edges[edges.len() - 1].end).collect();
     calculation.whole_partitions(partitions, rows, options.part_size.div_ceil(words), threads, cancel, &mut made)?;
     Ok(made.in_order())
+}
+
+// ---- On disk ----
+
+/// Window functions over [parts](super::by_hash) of the rows, each of which has whole partitions.
+struct OfParts<'s, 'a> {
+    calculation: Calculation<'a, 's>,
+    options: &'s SortOptions,
+    cancel: &'s Cancel,
+    /// How many parts of the result were passed on so far.
+    passed_on: AtomicUsize,
+}
+
+/// Rows of the result with their texts, or where they go instead.
+struct Passing<'s, 'a> {
+    rows: Vec<Chunk<'a>>,
+    texts: Texts<'a>,
+    to: Option<Box<dyn RowWriter + Send + 's>>,
+}
+
+impl<'s, 'a> Calculate<'a> for OfParts<'s, 'a> {
+    type Thread = Passing<'s, 'a>;
+    const ROWS: &str = "rows for window functions";
+
+    fn needs(&self, rows: usize, all: usize) -> usize {
+        // A copy of them while they are sorted, and the result.
+        all + rows + rows / self.calculation.partition.order.words * self.calculation.shared.query.width
+    }
+
+    fn thread(&self) -> Result<Passing<'s, 'a>> {
+        let shared = self.calculation.shared;
+        Ok(Passing { rows: vec![], texts: Texts::new(shared.memory), to: shared.windows_to.map(|to| to.writer(Stop::new(self.cancel), false)) })
+    }
+
+    fn calculate(&self, rows: Vec<Chunk<'a>>, threads: usize, cancel: &Cancel) -> Result<Calculated<'a>> {
+        let pieces = rows.iter().enumerate().map(|(part, chunk)| Piece { part, numbers: 0..chunk.numbers.len() }).collect();
+        let mut kept = vec![];
+        let keep = (!self.calculation.partition.order.strings.is_empty()).then_some(&mut kept);
+        // The order between partitions doesn't matter, and the rows of each one are next to each other.
+        let (rows, _) = windows(&self.calculation, self.options, (rows, keep), pieces, threads, cancel)?;
+        Ok(Calculated { rows, kept: (kept, vec![]) })
+    }
+
+    fn pass_on(&self, thread: &mut Passing<'s, 'a>, mut rows: Chunk<'a>) -> Result<()> {
+        let (columns, width) = (&self.calculation.shared.query.columns, self.calculation.shared.query.width);
+        if let Some(to) = &mut thread.to {
+            to.start_part(self.passed_on.fetch_add(1, Relaxed));
+            unsafe { to.add(&rows.numbers, width, columns, false)? };
+            return to.end_part();
+        }
+        columns.iter().filter(|column| column.ty.is_text()).try_for_each(|column| unsafe { thread.texts.keep_all(&mut rows.numbers, width, column.value) })?;
+        thread.rows.push(rows);
+        Ok(())
+    }
+}
+
+/// The result of all rows, in several parts, and their texts. It's empty if the rows [go somewhere else](Results::windows_to). Each thread's rows have to be in its writer.
+pub fn windows_in_parts<'a>(calculation: Calculation<'a, '_>, on_disk: &SortOnDisk<'a>, writers: Vec<RangeWriter<'_, 'a>>, cancel: &Cancel) -> Result<(Vec<Vec<i64>>, Vec<Texts<'a>>)> {
+    let Some((split, writers)) = parts_of(on_disk, writers) else { return Ok((vec![], vec![])) };
+    let of = OfParts { calculation, options: &on_disk.rows.options.sort, cancel, passed_on: AtomicUsize::new(0) };
+    let done = in_parts(&of, on_disk, split, writers, cancel)?;
+    // Only now, because the result counts towards the limit while there are more parts.
+    let (rows, texts): (Vec<Vec<Chunk>>, Vec<Texts>) = done.into_iter().map(|Passing { rows, texts, .. }| (rows, texts)).unzip();
+    Ok((rows.into_iter().flatten().map(Chunk::into_numbers).collect(), texts))
 }
 
 // ---- Rows ----
@@ -191,16 +271,16 @@ impl<'a> Made<'a> {
         self.chunks.extend(more.chunks);
     }
 
-    fn in_order(mut self) -> (Vec<Vec<i64>>, Vec<Piece>) {
+    fn in_order(mut self) -> (Vec<Chunk<'a>>, Vec<Piece>) {
         self.pieces.sort_unstable_by_key(|(row, _)| *row);
-        (self.chunks.into_iter().map(|chunk| chunk.numbers).collect(), self.pieces.into_iter().map(|(_, piece)| piece).collect())
+        (self.chunks, self.pieces.into_iter().map(|(_, piece)| piece).collect())
     }
 }
 
 // ---- Calculating ----
 
 /// What's the same for all threads.
-struct Calculation<'a, 'q> {
+pub struct Calculation<'a, 'q> {
     shared: &'q Results<'a>,
     windows: &'q Windows,
     /// Tells whether two rows are in the same partition.
@@ -294,7 +374,7 @@ const NO_WINDOW_STATE: WindowState = WindowState {
 const AFTER_ALL: u64 = i64::MAX as u64;
 
 impl<'a, 'q> Calculation<'a, 'q> {
-    fn new(shared: &'q Results<'a>, order: &'q Order, windows: &'q Windows) -> Self {
+    pub fn new(shared: &'q Results<'a>, order: &'q Order, windows: &'q Windows) -> Self {
         let Windows { levels, records, fields, lists, searched, slid } = windows;
         let find_groups = WindowKernel::FindGroups { words: order.words, levels: levels.clone(), texts: order.texts.iter().map(|text| text.at).collect() };
         Calculation {

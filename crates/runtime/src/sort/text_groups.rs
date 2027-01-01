@@ -42,11 +42,11 @@ struct Edge {
     row: Vec<i64>,
 }
 
-/// One row for each group, with its text, as rows of the result in no particular order. Their strings are in the second part.
-pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroups, options: &SortOptions, chunks: Vec<Chunk>, threads: usize, cancel: &Cancel) -> Result<(Vec<Chunk<'a>>, Vec<Texts<'a>>)> {
+/// One row for each group, with its text, as rows of the result in no particular order. Their strings are in the second part. See [`with_tasks`] for `chunks`.
+pub fn text_groups<'a>(shared: &Results<'a>, order: &Order, sorted: &SortedGroups, options: &SortOptions, chunks: (Vec<Chunk<'a>>, Option<&mut Vec<Chunk<'a>>>), threads: usize, cancel: &Cancel) -> Result<(Vec<Chunk<'a>>, Vec<Texts<'a>>)> {
     let (joining, large_len) = (&Joining::new(order, sorted), options.large_texts);
     let (mut rows, mut edges, mut texts) = (vec![], vec![], vec![]);
-    let found = with_tasks(shared, order, options, (chunks, None), threads, cancel, |tasks| {
+    let found = with_tasks(shared, order, options, chunks, threads, cancel, |tasks| {
         let start = || Ok((Sorting::new(order, options, shared.memory), Worker::new(shared.memory), vec![]));
         let found = in_parallel(threads.min(tasks.len()), tasks.into_iter(), cancel, start, |(sorting, worker, results), task| {
             sorting.run(task, &|_, _| true, &mut |start, sorted| {

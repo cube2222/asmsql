@@ -29,10 +29,11 @@ use crate::{
 use backend::Kernel;
 #[cfg(test)]
 use compiler::ColumnBatch;
-use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, TEXT_SLACK, Windows};
+use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, OutputColumn, TEXT_SLACK, Windows};
 use std::{
     mem::ManuallyDrop,
-    sync::{Mutex, atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}}},
+    ops::Range,
+    sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}}},
 };
 
 /// What all threads share.
@@ -62,8 +63,9 @@ pub struct Results<'a> {
     best_of_each: Option<Kernel>,
     /// If the rows go to a file right away, and don't become a result.
     pub to: Option<&'a dyn Target>,
-    /// The same once they're sorted.
+    /// The same once they're sorted, or once all window functions are calculated. Only one of them is there.
     pub sorted_to: Option<&'a dyn Target>,
+    pub windows_to: Option<&'a dyn Target>,
     /// If rows that are sorted can go to disk.
     on_disk: Option<&'a SortOnDisk<'a>>,
     /// How many parts of the groups have gone there. Their order doesn't matter.
@@ -78,13 +80,14 @@ impl<'a> Results<'a> {
         Results { first: is_first.then(|| FirstRows::new(results.needed, stop, only_if_few)), ..results }
     }
 
-    /// The rows go to a file right away, or part by part while they're sorted. If there are window functions, they become a result first.
+    /// The rows go to a file right away, or part by part once they're sorted or have their window functions.
     pub fn going_to(self, to: Option<&'a dyn Target>) -> Self {
         let sorted_to = to.filter(|_| self.query.order.as_ref().is_some_and(|order| order.windows.is_none()));
         let is_part = self.query.limit.is_some() || self.query.offset > 0;
+        let windows_to = to.filter(|_| self.windows().is_some() && !is_part);
         let to = to.filter(|to| self.query.order.is_none() && (!is_part || to.can_leave_out()));
         to.into_iter().for_each(|to| to.only(self.query.offset..self.needed));
-        Results { to, sorted_to, ..self }
+        Results { to, sorted_to, windows_to, ..self }
     }
 
     pub fn with_disk(self, on_disk: Option<&'a SortOnDisk<'a>>) -> Self {
@@ -118,6 +121,7 @@ impl<'a> Results<'a> {
             best_of_each: query.order.as_ref().and_then(|order| order.best_of_each.as_ref()).map(|best| compile(|| best.generate())),
             to: None,
             sorted_to: None,
+            windows_to: None,
             on_disk: None,
             parts: AtomicUsize::new(0),
         }
@@ -385,6 +389,19 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    pub fn chunks(&self) -> &[Chunk<'a>] {
+        &self.chunks
+    }
+
+    /// How much memory its texts take.
+    pub fn text_bytes(&self) -> usize {
+        self.texts.bytes()
+    }
+
+    fn count_rows(&self) -> usize {
+        self.count_numbers() / self.width
+    }
+
     fn count_numbers(&self) -> usize {
         self.chunks.iter().map(|chunk| chunk.numbers.len()).sum()
     }
@@ -525,6 +542,10 @@ impl<'a> Writer<'a> {
         if self.shared.best().is_none() {
             if let Some(ranges) = &mut self.ranges {
                 ranges.take(&mut self.chunks, &mut self.texts)?;
+                // It has the addresses of rows, and these may be gone. So for each group, it starts again.
+                if let Some(best) = self.best.as_mut().filter(|_| self.chunks.is_empty()) {
+                    best.clear();
+                }
             }
             // Starts small, for queries with few rows.
             self.chunks.push(Chunk::new(size.max((2 * last).min(self.shared.largest_chunk())), self.shared.memory)?);
@@ -689,8 +710,11 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
             return Err(error);
         }
     }
+    // The result of window functions is there before their rows are gone. It's even there twice if it goes somewhere: here, until all of it is made, and there.
+    let times = if shared.windows().is_none() { 0 } else if shared.windows_to.is_some() { 2 } else { 1 };
+    let made = || times * shared.query.width * 8 * writers.iter().map(Writer::count_rows).sum::<usize>();
     if let Some(on_disk) = shared.on_disk
-        && on_disk.has_ranges(&writers.iter().flat_map(|writer| &writer.chunks).collect::<Vec<_>>())?
+        && on_disk.has_ranges(writers.iter().flat_map(|writer| &writer.chunks), made())?
     {
         return sorted_on_disk(shared, on_disk, writers, options, cancel);
     }
@@ -707,8 +731,15 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
     pieces.sort_by_key(|(morsel, _)| *morsel);
     let pieces = pieces.into_iter().map(|(_, piece)| piece).collect();
     if let Some((order, windows)) = shared.windows() {
-        let (parts, pieces) = sort::windows(shared, order, windows, &options.sort, chunks, pieces, options.threads, cancel)?;
-        let rows = Rows::new(columns.clone(), *width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect());
+        let (chunks, pieces) = sort::windows(&sort::Calculation::new(shared, order, windows), &options.sort, (chunks, None), pieces, options.threads, cancel)?;
+        let texts: Vec<Vec<u8>> = texts.into_iter().flat_map(Texts::into_chunks).collect();
+        if let Some(to) = shared.windows_to {
+            let count = pieces.iter().map(|piece| piece.numbers.len()).sum::<usize>() / width;
+            pass_on(to, (chunks, pieces), (columns, *width), options.threads, cancel)?;
+            to.keep_texts(count, texts)?;
+            return Ok(Rows::new(columns.clone(), *width, vec![], vec![]));
+        }
+        let rows = Rows::new(columns.clone(), *width, chunks.into_iter().map(Chunk::into_numbers).collect(), texts);
         return Ok(rows.in_order(pieces).slice(*offset..shared.needed));
     }
     let parts = match order {
@@ -723,19 +754,56 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
     Ok(rows.in_order(pieces).slice(*offset..shared.needed))
 }
 
-/// The same if some rows are on disk.
-fn sorted_on_disk<'a>(shared: &Results<'a>, on_disk: &'a SortOnDisk<'a>, writers: Vec<Writer<'a>>, options: &Options, cancel: &Cancel) -> Result<Rows> {
-    // What each thread has left goes to its ranges as well.
-    let writers = in_parallel(options.threads.min(writers.len()), writers.into_iter(), cancel, || Ok(vec![]), |done, mut writer| {
+/// What each thread has left goes to its ranges as well. Their texts are in the second part.
+pub fn to_ranges<'a>(writers: Vec<Writer<'a>>, threads: usize, cancel: &Cancel) -> Result<(Vec<RangeWriter<'a, 'a>>, Vec<Texts<'a>>)> {
+    let done = in_parallel(threads.min(writers.len()).max(1), writers.into_iter(), cancel, || Ok(vec![]), |done, mut writer| {
         let mut ranges = writer.ranges.take().expect("all writers have one");
         ranges.take(&mut writer.chunks, &mut writer.texts)?;
         done.push((ranges, writer.texts));
         Ok(())
     })?;
+    Ok(done.into_iter().flatten().unzip())
+}
+
+/// How many numbers a thread passes on as one part, unless it's the last one.
+const PART: usize = 1 << 17;
+
+/// Passes on rows that are there already, in this order. Their texts stay.
+fn pass_on(to: &dyn Target, (chunks, pieces): (Vec<Chunk>, Vec<Piece>), (columns, width): (&[OutputColumn], usize), threads: usize, cancel: &Cancel) -> Result<()> {
+    // Each chunk is gone once all of its pieces were passed on.
+    let chunks: Vec<Arc<Chunk>> = chunks.into_iter().map(Arc::new).collect();
+    let mut parts: Vec<Vec<(Arc<Chunk>, Range<usize>)>> = vec![];
+    let mut room = 0;
+    for Piece { part, numbers } in pieces {
+        if room == 0 {
+            parts.push(vec![]);
+            room = PART;
+        }
+        room = room.saturating_sub(numbers.len());
+        parts.last_mut().expect("there's one").push((chunks[part].clone(), numbers));
+    }
+    drop(chunks);
+    in_parallel(threads.min(parts.len()).max(1), parts.into_iter().enumerate(), cancel, || Ok(to.writer(Stop::new(cancel), false)), |writer, (number, pieces)| {
+        writer.start_part(number);
+        for (chunk, numbers) in pieces {
+            unsafe { writer.add(&chunk.numbers[numbers], width, columns, true)? };
+        }
+        writer.end_part()
+    })?;
+    Ok(())
+}
+
+/// The same if some rows are on disk.
+fn sorted_on_disk<'a>(shared: &Results<'a>, on_disk: &'a SortOnDisk<'a>, writers: Vec<Writer<'a>>, options: &Options, cancel: &Cancel) -> Result<Rows> {
     // The rows in memory have the addresses of these.
-    let (ranges, _texts): (Vec<_>, Vec<_>) = writers.into_iter().flatten().unzip();
-    let (parts, texts) = sorted(shared, on_disk, ranges, cancel)?;
-    Ok(Rows::new(shared.query.columns.clone(), shared.query.width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect()))
+    let (ranges, _texts) = to_ranges(writers, options.threads, cancel)?;
+    let (parts, texts) = match shared.windows() {
+        Some((order, windows)) => sort::windows_in_parts(sort::Calculation::new(shared, order, windows), on_disk, ranges, cancel)?,
+        None => sorted(shared, on_disk, ranges, cancel)?,
+    };
+    let rows = Rows::new(shared.query.columns.clone(), shared.query.width, parts, texts.into_iter().flat_map(Texts::into_chunks).collect());
+    // Sorted rows are only the ones that are needed.
+    Ok(if shared.windows().is_some() && rows.len() > 0 { rows.slice(shared.query.offset..shared.needed) } else { rows })
 }
 
 #[cfg(test)]

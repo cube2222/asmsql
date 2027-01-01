@@ -114,7 +114,7 @@ impl<'a> Best<'a> {
     }
 
     /// Starts again without any groups. The rows of those before stay where they are.
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.slots.fill(0);
         self.used = 0;
     }

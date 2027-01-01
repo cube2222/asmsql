@@ -484,6 +484,22 @@ fn rows_need_memory() {
     assert_eq!(run(5, "SELECT k FROM t WHERE k > 5 LIMIT 1000").unwrap().rows.len(), 1000);
 }
 
+/// Before rows are sorted, they move to parts. Small pieces with many parts need much more memory for that than the rows themselves.
+#[test]
+fn parts_of_rows_need_memory() {
+    let run = |part_size: usize, megabytes: usize| {
+        let column = |factor: i64| MemoryColumn::int64(&(0..200_000).map(|row: i64| row * factor % 1_000_003).collect::<Vec<_>>());
+        let sort = SortOptions { part_size, ..Default::default() };
+        let mut engine = make_engine(Options { query_memory: megabytes << 20, threads: 2, sort, ..Default::default() });
+        engine.add("t", MemoryTable::new(vec![("x".into(), column(7919)), ("y".into(), column(104_729))]));
+        engine.query("SELECT x, y FROM t ORDER BY x, y").map(|result| result.rows.len())
+    };
+    let usual = SortOptions::default().part_size;
+    assert_eq!(run(usual, 100).unwrap(), 200_000);
+    assert!(matches!(run(20, 100), Err(Error::QueryMemory(_))));
+    assert_eq!(run(20, 1000).unwrap(), 200_000);
+}
+
 /// If the first bytes of the best string so far are the best ones that there are, others can still be better.
 #[test]
 fn strings_after_the_first_bytes() {

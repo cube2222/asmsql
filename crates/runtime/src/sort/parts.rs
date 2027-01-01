@@ -34,6 +34,9 @@ pub fn split<'a>(
     }
     let count = numbers.div_ceil(options.part_size);
     let splitters = if order.texts.is_empty() { Splitters::new(pieces, order, count) } else { Splitters::with_texts(pieces, order, place, options, memory, count) };
+    // Each row gets the number of its part, and each piece counts its rows for every part and has a place there. That's at most 3% of the rows, unless the pieces are small.
+    let own = numbers / words * size_of::<u16>() + pieces.len() * splitters.parts.len() * (2 * size_of::<u32>() + size_of::<usize>());
+    let _reservation = memory.reserve(own)?;
     let assigned: Vec<Mutex<Option<Assigned>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
     in_parallel(threads, pieces.iter().zip(&assigned), cancel, || Ok(()), |(), (piece, assigned)| {
         *assigned.lock().unwrap() = Some(Assigned::new(piece, words, &splitters));

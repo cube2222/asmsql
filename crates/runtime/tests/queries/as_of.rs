@@ -134,8 +134,8 @@ fn random_queries(random: &mut Random) -> Queries {
         let own = format!("SELECT a.id{} FROM a ASOF {kind}JOIN b ON {on}", if only_left { "".into() } else { format!(", b.{right}") });
         queries.push((own.clone(), own));
     }
-    // Written in other ways, also with an order for rows that are equally good.
-    let then = random.pick(&["", "", ", b.u DESC", ", b.id DESC", ", b.f NULLS FIRST, b.k DESC", ", b.day DESC NULLS FIRST, b.id"]);
+    // Written in other ways, also with an order for rows that are equally good. These don't have to become an `ASOF JOIN`, so the order has to say exactly which row it is.
+    let then = *random.pick(&["", "", ", b.u DESC, b.id", ", b.id DESC", ", b.f NULLS FIRST, b.k DESC, b.id DESC", ", b.day DESC NULLS FIRST, b.id"]);
     let [found, numbered] = [found, numbered].map(|query| query.replace(&format!("NULLS LAST, {last}) = 1"), &format!("NULLS LAST{then}, {last}) = 1")));
     let direction = format!("{direction}{then}");
     let best = format!("SELECT * FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1");
@@ -143,7 +143,8 @@ fn random_queries(random: &mut Random) -> Queries {
     // It isn't an `ASOF JOIN` if different numbers can be the same as floats. Then it's not certain which one of several equal rows comes first.
     let is_exact = (right != "t" || !matches!(left, "f" | "g")) && (left != "g" || !matches!(right, "f" | "small"));
     queries.push(match (&kind[..], random.below(3)) {
-        _ if !is_exact => (format!("SELECT a.id, (SELECT b.{right} FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1) FROM a"), of_best(&format!("b.{right}"))),
+        // Without such an order, only the time of the match is certain.
+        _ if !is_exact || then.is_empty() => (format!("SELECT a.id, (SELECT b.{right} FROM b WHERE {on} ORDER BY {by} {direction} LIMIT 1) FROM a"), of_best(&format!("b.{right}"))),
         ("" | "INNER ", 0) => (query(&format!("a, LATERAL ({best}) AS b")), numbered),
         ("" | "INNER ", _) => (query(&format!("a JOIN LATERAL ({best}) AS b ON {}", if random.below(2) == 0 { "true" } else { "b.id >= 0" })), numbered),
         ("LEFT ", 0) => (query(&format!("a LEFT JOIN LATERAL ({best}) AS b ON true")), numbered),

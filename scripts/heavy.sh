@@ -3,7 +3,8 @@
 # of the machine's memory, whichever copy of the repository it's in. All others wait, and whoever came first is next.
 #
 # - `FIRST=1 scripts/heavy.sh ...` goes to the front of the queue. That's for the main agent, because others wait for its merges.
-# - `ALONE=1 scripts/heavy.sh ...` waits until nothing else runs, and nothing starts next to it. That's for benchmarks, so they should be short.
+# - `ALONE=1 scripts/heavy.sh ...` waits until nothing else runs, and nothing starts next to it. That's for benchmarks, so they should be short. While a job with `LONG=1` runs, all others go
+#   first, because they would have to wait for that one as well otherwise.
 # - After 30 minutes, a command is stopped if others are waiting, and this returns 124. So several things should be a job each, not one with `&&`. `LONG=1` is for what really takes longer, such
 #   as a whole benchmark.
 #
@@ -32,7 +33,7 @@ alive() {
     if flock -n "$file" true 8>&- 9>&-; then rm -f "$file"; else basename "$file"; fi
   done
 }
-name=$order.$(date +%s%N).$$
+name=$order.$(date +%s%N).$$${LONG:+.long}
 exec 8> "$folder/lock"
 flock 8
 exec 9> "$folder/queue/$name"
@@ -43,8 +44,15 @@ trap 'exit 130' INT TERM
 
 # Whether it's our turn. Only one of all that wait looks at a time.
 starts() {
-  [ "$(alive queue | head -1)" = "$name" ] || return 1
   local running=$(alive running)
+  if [ -n "$ALONE" ]; then
+    # In front of all others, or behind them for as long as a long one runs.
+    local place=0.${name#*.}
+    [[ $running = *.long* ]] && place=3.${name#*.}
+    [ $place = $name ] || mv "$folder/queue/$name" "$folder/queue/$place"
+    name=$place
+  fi
+  [ "$(alive queue | head -1)" = "$name" ] || return 1
   if [ -n "$running" ]; then
     # One that's alone starts with a 0.
     [ -n "$ALONE" ] || [[ $running = 0.* ]] || [ "$(wc -l <<< "$running")" -ge $places ] && return 1

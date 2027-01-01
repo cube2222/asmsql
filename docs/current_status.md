@@ -14,13 +14,11 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now,** all for step 13: the alias below, and then temporary tables and windows without `PARTITION BY` [on disk](workdocs/spilling.md). Distances between vectors without copying them, as the second step of [arrays with a fixed length](workdocs/fixed-arrays.md). Decoding and copying apart, as the first step of [several threads for zstd](workdocs/zstd-threads.md). A design for kernels for runs of codes, and one for turning subqueries over `unnest(a)` into functions of the list.
+**Running now,** all for step 13: windows without `PARTITION BY` [on disk](workdocs/spilling.md), after temporary tables and printed results, which are nearly finished. Distances between vectors without copying them, and then the type, as the last steps of [arrays with a fixed length](workdocs/fixed-arrays.md). The threads for [zstd files](workdocs/zstd-threads.md), after decoding and copying are apart. Faster loops for runs of codes, which are measured once more, because the gain is just at the limit. Subqueries over `unnest(a)` as functions of the list, which have a first version.
 
-**The whole suite** passed on 2027-01-01, with 1,509 tests, after CSV and JSON became a crate of their own.
+**The whole suite** passed on 2027-01-01, with 1,517 tests, after fixes for two wrong results: names in a `WITH`, and what a subquery calculates if there's no match.
 
-**A wrong result that isn't fixed yet:** if a `WITH` or a view uses one of its own aliases in `WHERE`, and is then used in a subquery of a query that has a column with that name, the alias becomes that column. The fix comes before everything else.
-
-**The last long run of the random tests** was on 2027-01-01, the second one of that day, with 3,508 runs. It found the alias above, and a query over lists that takes more memory than its limit, which isn't explained yet. The first one had found a wrong result of a `FULL JOIN` and two casts that weren't protected, which are fixed. The next one comes after a few more merges.
+**The last long run of the random tests** was on 2027-01-01, the second one of that day, with 3,508 runs. All that it found is fixed. The next one comes after the next merge, because the random subqueries use aliases in more places now. That has already found two more mistakes, which are fixed as well.
 
 **Order:** the rest of step 13, then steps 6 and 8, and step 15 at the end.
 

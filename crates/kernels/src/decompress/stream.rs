@@ -1,33 +1,39 @@
 //! Files with zstd, as [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878) describes them. The blocks are decoded like those in Parquet files, but only once all of their bytes are there.
 
 use super::{Input, Output, PADDING, TOO_SHORT};
-use crate::zstd::{Blocks, FrameHeader, Resumed, SLACK};
+use crate::zstd::{Around, Blocks, Decoder, Earlier, FrameHeader, Prepared, Resumed, SLACK};
 use extension::{broken, require};
 
 /// The largest block.
-const BLOCK: usize = 128 << 10;
+pub const BLOCK: usize = 128 << 10;
 
 /// Copies can't refer to anything further back than that. Only `zstd --long` can make files that need more.
 const MOST_WINDOW: u64 = 128 << 20;
 
 /// How many blocks are decoded at once. Several of them take a lot less time than one after the other.
-const AT_ONCE: usize = 4;
+pub const AT_ONCE: usize = 4;
+
+/// From this distance on, earlier output isn't in the cache anymore.
+pub const FAR: usize = 2 << 20;
 
 #[derive(Default)]
 pub struct Zstd {
     /// The current frame, if it isn't over.
-    frame: Option<Frame>,
+    pub frame: Option<Frame>,
     decoder: Resumed,
+    /// Which tables the next blocks can use, if somebody else goes on with them.
+    pub earlier: Earlier,
+    prepared: Option<Box<(Decoder, Prepared)>>,
 }
 
-struct Frame {
-    window: usize,
-    has_checksum: bool,
-    checksum: Checksum,
+pub struct Frame {
+    pub window: usize,
+    pub has_checksum: bool,
+    pub checksum: Checksum,
     /// Whether only the checksum is missing.
-    is_done: bool,
+    pub is_done: bool,
     /// How much output there was so far.
-    size: u64,
+    pub size: u64,
 }
 
 impl Frame {
@@ -42,21 +48,27 @@ impl Zstd {
         self.frame = None;
     }
 
+    /// The last three distances of the current frame.
+    pub fn recent(&mut self) -> [u32; 3] {
+        *self.decoder.recent()
+    }
+
     /// Adds about `most` bytes to the output, or as many as the input has whole blocks for.
     pub fn next(&mut self, input: &mut Input, output: &mut Output, most: usize) {
         output.start(self.frame.as_ref().map_or(0, Frame::kept), most + AT_ONCE * BLOCK + SLACK);
         let end = output.at + most;
         while output.at < end {
             let Some(frame) = &mut self.frame else {
-                if !self.start_frame(input) {
-                    return;
-                }
+                let Some((window, has_checksum)) = next_frame(input) else { return };
+                self.decoder.start_frame();
+                self.earlier = Earlier::default();
+                self.frame = Some(Frame { window, has_checksum, checksum: Checksum::default(), is_done: false, size: 0 });
                 continue;
             };
             if frame.is_done {
                 if frame.has_checksum {
                     let Some(bytes) = input.take(4) else { return };
-                    require(bytes == &frame.checksum.value().to_le_bytes()[..4], "the checksum of the data in zstd is wrong");
+                    frame.checksum.compare(bytes);
                 }
                 self.frame = None;
                 continue;
@@ -69,7 +81,19 @@ impl Zstd {
             let (before, room) = (output.at, AT_ONCE * BLOCK);
             assert!(output.bytes.len() >= before + room + SLACK && before >= frame.kept());
             let bytes = &input.bytes[..input.end + PADDING];
-            output.at += unsafe { self.decoder.run(bytes, input.at..input.at + len, output.bytes[before..].as_mut_ptr(), frame.kept(), room) };
+            let (blocks, to, kept) = (input.at..input.at + len, output.bytes[before..].as_mut_ptr(), frame.kept());
+            output.at += if frame.window > FAR {
+                // Then it's faster to fetch what copies need before that. For this, they have to be prepared.
+                let (decoder, prepared) = &mut **self.prepared.get_or_insert_default();
+                prepared.start(frame.size == 0);
+                unsafe {
+                    decoder.prepare_all(Around { data: &bytes[blocks.clone()], before: blocks.start, after: input.end - blocks.end }, &self.earlier, prepared);
+                    prepared.copy(to, kept, self.decoder.recent(), true)
+                }
+            } else {
+                unsafe { self.decoder.run(bytes, blocks.clone(), to, kept, room) }
+            };
+            self.earlier.go_past(&bytes[blocks]);
             input.at += len;
             frame.is_done = has_last;
             frame.size += (output.at - before) as u64;
@@ -78,29 +102,27 @@ impl Zstd {
             }
         }
     }
+}
 
-    /// Reads the header of the next frame, after everything that's only for other programs. Returns false if it isn't there yet.
-    fn start_frame(&mut self, input: &mut Input) -> bool {
-        while input.at < input.end {
-            match FrameHeader::read(input.rest()) {
-                Some(FrameHeader::Skipped { len }) if len <= input.end - input.at => input.at += len,
-                Some(FrameHeader::Frame { len, window, has_checksum }) => {
-                    if window > MOST_WINDOW {
-                        broken("the data in zstd needs more than 128 MB of what came before, which only `--long` makes");
-                    }
-                    input.at += len;
-                    self.decoder.start_frame();
-                    self.frame = Some(Frame { window: window as usize, has_checksum, checksum: Checksum::default(), is_done: false, size: 0 });
-                    return true;
+/// Reads the header of the next frame, after everything that's only for other programs. Returns how far its copies can go back, and whether it has a checksum, or nothing if it isn't there yet.
+pub fn next_frame(input: &mut Input) -> Option<(usize, bool)> {
+    while input.at < input.end {
+        match FrameHeader::read(input.rest()) {
+            Some(FrameHeader::Skipped { len }) if len <= input.end - input.at => input.at += len,
+            Some(FrameHeader::Frame { len, window, has_checksum }) => {
+                if window > MOST_WINDOW {
+                    broken("the data in zstd needs more than 128 MB of what came before, which only `--long` makes");
                 }
-                _ => {
-                    require(!input.is_last, TOO_SHORT);
-                    return false;
-                }
+                input.at += len;
+                return Some((window as usize, has_checksum));
+            }
+            _ => {
+                require(!input.is_last, TOO_SHORT);
+                return None;
             }
         }
-        false
     }
+    None
 }
 
 /// Finds out where the frames of a file start, without decompressing them. Each of them can be decompressed on its own.
@@ -150,7 +172,7 @@ impl Frames {
 const PRIMES: [u64; 5] = [0x9e37_79b1_85eb_ca87, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x85eb_ca77_c2b2_ae63, 0x27d4_eb2f_1656_67c5];
 
 /// [XXH64](https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md), of which frames have the lower half.
-struct Checksum {
+pub struct Checksum {
     lanes: [u64; 4],
     /// What doesn't fill 32 bytes yet.
     rest: [u8; 32],
@@ -173,7 +195,7 @@ fn word(bytes: &[u8]) -> u64 {
 }
 
 impl Checksum {
-    fn add(&mut self, mut bytes: &[u8]) {
+    pub fn add(&mut self, mut bytes: &[u8]) {
         let before = (self.size % 32) as usize;
         self.size += bytes.len() as u64;
         if before > 0 {
@@ -199,6 +221,11 @@ impl Checksum {
             }
         }
         self.lanes = lanes;
+    }
+
+    /// Whether it's the one that the frame has.
+    pub fn compare(&self, expected: &[u8]) {
+        require(expected == &self.value().to_le_bytes()[..4], "the checksum of the data in zstd is wrong");
     }
 
     fn value(&self) -> u64 {

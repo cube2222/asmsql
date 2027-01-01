@@ -303,7 +303,7 @@ fn long_strings() {
 fn after_good_lines(good: &str, lines: &str, sql: &str) -> runtime::Result<Vec<Vec<Option<String>>>> {
     let mut results = vec![];
     for (piece, filtering) in [(1 << 20, Filtering::Together), (1 << 20, Filtering::First), (1, Filtering::Adaptive)] {
-        let lines_options = LineOptions { sample: good.lines().count(), piece, remote_piece: piece };
+        let lines_options = LineOptions { sample: good.lines().count(), piece, remote_piece: piece, ..Default::default() };
         let mut engine = with_lines(Options { threads: 1, filtering, ..Default::default() }, lines_options);
         engine.add("t", open(&engine, LineFormat::Json, &[&format!("{good}{lines}")], false).unwrap());
         results.push(engine.query(sql).map(|result| texts(cells(&result))));
@@ -400,7 +400,7 @@ fn broken_lines_with_filters() {
         let file: String = (0..rows).map(|id| line(id, if id == broken { "\"x\" 1" } else { "\"x\": 1" })).collect();
         for filtering in [Filtering::Adaptive, Filtering::First, Filtering::Together] {
             for piece in [10_000, 1 << 20] {
-                let mut engine = with_lines(Options { threads: 2, filtering, ..Default::default() }, LineOptions { sample: 1, piece, remote_piece: piece });
+                let mut engine = with_lines(Options { threads: 2, filtering, ..Default::default() }, LineOptions { sample: 1, piece, remote_piece: piece, ..Default::default() });
                 let good = line(7, "\"x\": 1");
                 // The order of the join depends on how many rows are expected, and only one of them doesn't need the broken value.
                 engine.add("t", open_as_they_are(&engine, LineFormat::Json, vec![(good + &file).into_bytes()], false).unwrap());

@@ -42,12 +42,15 @@ fn files_of_other_tools() {
             let path = directory.0.join(format!("{number}-{rows}.{format}"));
             fs::write(&path, rows_of(format, 0..rows)).unwrap();
             let compressed = compress(&path, tool);
-            for (threads, piece) in [(1, 1 << 20), (4, 1 << 20), (3, 50_000 + number * 1000), (2, 1 << 30)] {
-                let engine = with_lines(Options { threads, ..options() }, LineOptions { piece, ..Default::default() });
+            let usual = [(1, 1 << 20), (4, 1 << 20), (3, 50_000 + number * 1000), (2, 1 << 30)].map(|(threads, piece)| (threads, piece, None));
+            // Otherwise, whether threads share a frame depends on what was faster.
+            let shared = [(4, 1 << 20), (8, 60_000), (2, 200_000)].map(|(threads, piece)| (threads, piece, Some(true)));
+            for (threads, piece, shares_frames) in usual.into_iter().chain(shared.into_iter().filter(|_| tool.starts_with("zstd"))) {
+                let engine = with_lines(Options { threads, ..options() }, LineOptions { piece, shares_frames, ..Default::default() });
                 let same = |sql: &str| {
                     let [ours, theirs] = [&compressed, &path.display().to_string()].map(|file| engine.query(&sql.replace("t.file", &format!("'{file}'"))).map(|result| cells(&result)));
                     match (ours, theirs) {
-                        (Ok(ours), Ok(theirs)) => assert!(ours == theirs, "{sql} over {compressed}, with {tool}, {threads} threads and pieces of {piece} bytes"),
+                        (Ok(ours), Ok(theirs)) => assert!(ours == theirs, "{sql} over {compressed}, with {tool}, {threads} threads, pieces of {piece} bytes, and {shares_frames:?}"),
                         (ours, theirs) => assert_eq!(ours.map_err(|error| error.to_string().replace(&compressed, "")), theirs.map_err(|error| error.to_string().replace(&path.display().to_string(), ""))),
                     }
                 };
@@ -139,8 +142,14 @@ fn errors() {
     write("checksum.csv.gz", &changed);
     let whole = lines::compressed(good.as_bytes(), false, 1);
     write("short.csv.zst", &whole[..whole.len() * 2 / 3]);
+    write("good.csv", good.as_bytes());
+    let checked = compress(&directory.0.join("good.csv"), "zstd -19");
+    let mut changed = fs::read(checked).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    write("checksum.csv.zst", &changed);
     write("text.csv.gz", good.as_bytes());
-    for engine in [engine(), with_lines(Options { threads: 2, ..options() }, LineOptions { piece: 30_000, ..Default::default() })] {
+    let small = |threads, shares_frames| with_lines(Options { threads, ..options() }, LineOptions { piece: 30_000, shares_frames, ..Default::default() });
+    for engine in [engine(), small(2, None), small(3, Some(true)), small(8, Some(true))] {
         for name in ["bad.csv.gz", "files.csv.gz", "bad.csv.zst", "frames.csv.zst"] {
             check_errors_of(&engine, &[(&format!("SELECT sum(x) FROM '{folder}/{name}'"), &format!("{name}, {place}"))]);
         }
@@ -148,10 +157,11 @@ fn errors() {
             (&format!("SELECT sum(x) FROM '{folder}/short.csv.gz'"), "short.csv.gz: the compressed file ends too early"),
             (&format!("SELECT sum(x) FROM '{folder}/short.csv.zst'"), "short.csv.zst: the compressed file ends too early"),
             (&format!("SELECT sum(x) FROM '{folder}/checksum.csv.gz'"), "checksum.csv.gz: the checksum of the data in gzip is wrong"),
+            (&format!("SELECT sum(x) FROM '{folder}/checksum.csv.zst'"), "checksum.csv.zst: the checksum of the data in zstd is wrong"),
             (&format!("SELECT sum(x) FROM '{folder}/none.csv.gz'"), "there is no file"),
         ]);
         // Only the end is broken.
-        for name in ["short.csv.gz", "bad.csv.gz", "bad.csv.zst"] {
+        for name in ["short.csv.gz", "short.csv.zst", "bad.csv.gz", "bad.csv.zst"] {
             let result = engine.query(&format!("SELECT id FROM '{folder}/{name}' LIMIT 3")).unwrap();
             assert_eq!(result.rows.len(), 3);
         }
@@ -173,8 +183,8 @@ fn far_too_many_bytes() {
         run(format!("{line} | {tool} > {}", path(&format!("line.csv.{name}"))));
     }
     for name in ["gz", "zst"] {
-        for threads in [1, 4] {
-            let engine = make_engine(Options { threads, query_memory: 150 << 20, ..options() });
+        for (threads, shares_frames) in [(1, None), (4, None), (4, Some(true))] {
+            let engine = with_lines(Options { threads, query_memory: 150 << 20, ..options() }, LineOptions { shares_frames, ..Default::default() });
             let result = engine.query(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("lines.csv.{name}")))).unwrap();
             assert_eq!(rows(&result), [[Some(150_000_000), Some(1_050_000_000)]]);
             check_errors_of(&engine, &[(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("line.csv.{name}"))), "needs more than the limit of 150 MB")]);
@@ -192,25 +202,27 @@ fn a_limit_within_a_piece() {
     for id in 0..200_000 {
         writeln!(rows, "{id},{}", if id < 5000 { noise(&mut random) } else { "x".repeat(60) }).unwrap();
     }
-    let file = lines::compressed(rows.as_bytes(), true, 1);
     let (sender, done) = channel();
     std::thread::spawn(move || {
-        let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000 });
-        engine.add("t", lines::open_as_they_are(&engine, LineFormat::Csv { delimiter: Some(b',') }, vec![file], false).unwrap());
-        // With fewer rows, there's only one piece at a time.
-        for limit in (100_000..190_000).step_by(263) {
-            assert_eq!(engine.query(&format!("SELECT md5(s || id) FROM t LIMIT {limit}")).unwrap().rows.len(), limit);
-            sender.send(limit).unwrap();
+        for (is_gzip, step) in [(true, 263), (false, 1009)] {
+            let file = lines::compressed(rows.as_bytes(), is_gzip, 1);
+            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 50, piece: 20_000, remote_piece: 20_000, shares_frames: Some(true) });
+            engine.add("t", lines::open_as_they_are(&engine, LineFormat::Csv { delimiter: Some(b',') }, vec![file], false).unwrap());
+            // With fewer rows, there's only one piece at a time.
+            for limit in (100_000..190_000).step_by(step) {
+                assert_eq!(engine.query(&format!("SELECT md5(s || id) FROM t LIMIT {limit}")).unwrap().rows.len(), limit);
+                sender.send((is_gzip, limit)).unwrap();
+            }
         }
     });
     // Each query has its own time, because all of them together can take minutes on a busy machine.
-    let mut last = 0;
+    let mut last = (true, 0);
     loop {
         match done.recv_timeout(Duration::from_secs(100)) {
             Ok(limit) => last = limit,
-            Err(RecvTimeoutError::Timeout) => panic!("the query after the one with LIMIT {last} never ends"),
+            Err(RecvTimeoutError::Timeout) => panic!("the query after the one with {last:?} never ends"),
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    assert!(last > 189_000, "the query after the one with LIMIT {last} failed");
+    assert!(!last.0 && last.1 > 188_000, "the query after the one with {last:?} failed");
 }

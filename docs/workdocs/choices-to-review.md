@@ -133,6 +133,7 @@ What Kuba decides moves to [clarifications.md](../clarifications.md), and what K
 - **UUIDs in Parquet files are texts with small letters,** because there's no type for them. So `id = 'ABCD...'` with capital letters finds nothing, and in DuckDB and PostgreSQL it does.
 - **`http://` works as well as `https://`,** as in DuckDB. But if a server with `https://` says that the file is at an address with `http://`, that's an error.
 - **If a server can't send parts of a file, all of it is kept in memory.** More than the memory limit of a query is an error.
+- **A large `.csv.zst` or `.json.zst` takes more memory than before,** 233 instead of 103 MB for 773 MB of CSV, and with `zstd -1` also 11% more CPU time. In return, it's 2.8 to 3.5 times as fast on 8 cores. The other way was to keep one thread for it.
 - **`printf('%.2f', 2.675)` is 2.68,** because `2.675` is a decimal and gets rounded as one, like `round(2.675, 2)`. C and DuckDB first make a float of it, which is slightly smaller, and return 2.67.
 - **If a join makes far too many pairs of rows, it stops and the query starts again in another way,** once there are 32 million pairs and what's left would take at least four times as long as everything so far. Its files are read a second time then. If there's no better way after all, up to a fifth of the time was in vain.
 - **An average over a join can differ in the last digit from before,** if some tables are grouped before that. It's still calculated from the exact sum and count.

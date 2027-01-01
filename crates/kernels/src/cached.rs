@@ -71,6 +71,18 @@ pub fn zstd_copy(copier: zstd::Copier) -> zstd::CopyFn {
     unsafe { KERNELS[copier as usize].get_or_init(|| compile(|| copier.generate())).function() }
 }
 
+/// The kernel that turns sequences into small copies.
+pub fn zstd_split() -> zstd::SplitFn {
+    static KERNEL: OnceLock<Kernel> = OnceLock::new();
+    unsafe { KERNEL.get_or_init(|| compile(zstd::split)).function() }
+}
+
+/// The kernel that makes small copies, and with `is_far`, fetches what they need before that.
+pub fn zstd_small_copies(is_far: bool) -> zstd::SmallCopiesFn {
+    static KERNELS: [OnceLock<Kernel>; 2] = [const { OnceLock::new() }; 2];
+    unsafe { KERNELS[is_far as usize].get_or_init(|| compile(|| zstd::small_copies(if is_far { zstd::AHEAD } else { 0 }))).function() }
+}
+
 /// The kernel for a decoder. The first caller generates it. This runs several times for each batch and column. If it's
 /// inlined, most of finding the number happens while compiling.
 #[inline(always)]

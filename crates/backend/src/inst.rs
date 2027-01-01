@@ -535,6 +535,8 @@ instructions! { cpu;
     add_p_imm(p: P, imm: U12) -> (d: P) "add x{d}, x{p}, #{imm}" [0x91000000 | imm << 10 | p << 5 | d] { p + imm }
     sub_p_imm(p: P, imm: U12) -> (d: P) "sub x{d}, x{p}, #{imm}" [0xd1000000 | imm << 10 | p << 5 | d] { p.wrapping_sub(imm) }
     sub_p(p: P, i: Index) -> (d: P) "sub x{d}, x{p}, x{i}" [0xcb000000 | i << 16 | p << 5 | d] { p.wrapping_sub(i) }
+    sub_p_lsr(p: P, m: X, by: Shift64) -> (d: P)
+        "sub x{d}, x{p}, x{m}, lsr #{by}" [0xcb400000 | m << 16 | by << 10 | p << 5 | d] { p.wrapping_sub(m >> by) }
     /// Jumps if the comparison holds.
     branch_p(a: P, cond: Cond, b: P, to: Label) -> ()
         "cmp x{a}, x{b}\nb.{cond} {to}"
@@ -855,6 +857,8 @@ instructions! { cpu;
         "fdiv d{d}, d{n}, d{m}" [0x1e601800 | m << 16 | n << 5 | d] { floats::or_nan64(float(n) / float(m), &[n, m]) }
     ldr_d(p: P, off: Offset8) -> (t: D) "ldr d{t}, [x{p}, #{off}]" [0xfd400000 | off << 10 | p << 5 | t] { cpu.load(p + off) }
     str_d(t: D, p: P, off: Offset8) -> () "str d{t}, [x{p}, #{off}]" [0xfd000000 | off << 10 | p << 5 | t] { cpu.store(p + off, t) }
+    /// The high lane.
+    str_d_high(t: D2, p: P) -> () "st1 {{v{t}.d}}[1], [x{p}]" [0x4d008400 | p << 5 | t] { cpu.store(p, t[1]) }
 
     ldr_d_at(p: P, i: Index) -> (t: D)
         "ldr d{t}, [x{p}, x{i}, lsl #3]" [0xfc607800 | i << 16 | p << 5 | t] { cpu.load(p + i * 8) }
@@ -1118,6 +1122,8 @@ instructions! { cpu;
         "zip2 v{d}.8h, v{n}.8h, v{m}.8h" [0x4e407800 | m << 16 | n << 5 | d] { from_fn(|i| if i % 2 == 0 { n[4 + i / 2] } else { m[4 + i / 2] }) }
     zip1_4s(n: S4, m: S4) -> (d: S4) "zip1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e803800 | m << 16 | n << 5 | d] { [n[0], m[0], n[1], m[1]] }
     zip2_4s(n: S4, m: S4) -> (d: S4) "zip2 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e807800 | m << 16 | n << 5 | d] { [n[2], m[2], n[3], m[3]] }
+    zip1_2d(n: D2, m: D2) -> (d: D2) "zip1 v{d}.2d, v{n}.2d, v{m}.2d" [0x4ec03800 | m << 16 | n << 5 | d] { [n[0], m[0]] }
+    zip2_2d(n: D2, m: D2) -> (d: D2) "zip2 v{d}.2d, v{n}.2d, v{m}.2d" [0x4ec07800 | m << 16 | n << 5 | d] { [n[1], m[1]] }
     /// The even lanes of both, taking turns.
     trn1_4s(n: S4, m: S4) -> (d: S4) "trn1 v{d}.4s, v{n}.4s, v{m}.4s" [0x4e802800 | m << 16 | n << 5 | d] { [n[0], m[0], n[2], m[2]] }
     /// The low half of the lanes, with their sign extended.

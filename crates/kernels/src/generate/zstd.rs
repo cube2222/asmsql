@@ -10,12 +10,16 @@
 mod copy;
 mod huffman;
 mod sequences;
+mod small;
+mod split;
 
 pub use copy::{COPY_SLACK, Copier, CopyFn, CopyState, REPEAT, STEP};
 pub use huffman::{
     Huffman, HuffmanFn, MOST_IN_ROUND, PAIR_BITS, PairHuffman, PairHuffmanFn, PairStream, STRIDE, SYMBOLS, Stream, huffman, pair, pair_huffman,
 };
 pub use sequences::{Entry, LANES, Lane, Sequence, SequencesFn, sequences};
+pub use small::{AHEAD, LEAST_DISTANCE, MOST_IN_COPY, SMALL_SLACK, SmallCopiesFn, SmallCopy, small_copies};
+pub use split::{PARTS, SplitFn, SplitState, split};
 
 use backend::BitRange;
 

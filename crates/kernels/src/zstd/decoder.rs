@@ -6,6 +6,7 @@
 
 use super::{
     Around, BROKEN,
+    prepared::{Earlier, Prepared},
     format::{Block, BlockKind, Blocks, Literals, literals, sequence_count},
     tables::{Codes, KINDS, MOST_CODE_BITS, SIZES, USUAL_BITS, only, read_counts, usual_counts},
 };
@@ -160,6 +161,8 @@ struct Batch<'a> {
     sequences_len: usize,
     /// How many of [`Decoder::copies`] are in use.
     copies: usize,
+    /// Whether literals that weren't compressed are also copied to the buffer.
+    has_all_literals: bool,
 }
 
 /// Literals in four streams.
@@ -202,6 +205,12 @@ const fn first_state(kind: usize, table: usize) -> usize {
 /// Where the usual tables start.
 const USUAL: usize = first_state(KINDS - 1, TABLES);
 const USUAL_SIZE: usize = 64;
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Decoder::new()
+    }
+}
 
 impl Decoder {
     pub fn new() -> Self {
@@ -249,12 +258,47 @@ impl Decoder {
         let most = tasks.iter().map(Task::left).max().unwrap_or(0);
         self.reserve_literals(batch.literals_len + most + COPY_SLACK);
         unsafe {
-            self.decode_literals(&mut batch.coded);
-            self.decode_pairs(&mut batch.pairs);
-            self.decode_sequences(&mut batch.sequences, batch.sequences_len);
+            self.decode(&mut batch);
             batch.steps.iter().for_each(|step| self.output(step, &mut tasks[step.task]));
         }
         !batch.steps.is_empty()
+    }
+
+    /// Decodes all blocks in `around`, which are up to [`LANES`] of a frame, without the output before them. What's left to do goes to `prepared`.
+    ///
+    /// # Safety
+    /// As for [`run`](Self::run), only that there's no output.
+    pub unsafe fn prepare_all(&mut self, around: Around, earlier: &Earlier, prepared: &mut Prepared) {
+        self.start_frame();
+        earlier.restore(around.data, self);
+        self.least_pairs = 0.3;
+        // They go right to where they have to be in the end.
+        std::mem::swap(&mut self.literals, &mut prepared.literals);
+        let mut batch = Batch { has_all_literals: true, ..Batch::default() };
+        let mut task = Task::new(around, null_mut(), 0);
+        for (number, block) in Blocks::in_frame(around.data).enumerate() {
+            require(number < LANES, BROKEN);
+            let action = unsafe { self.prepare(&block, &mut task, &mut batch) };
+            batch.steps.push(Step { task: 0, is_first: false, action });
+        }
+        unsafe { self.decode(&mut batch) };
+        std::mem::swap(&mut self.literals, &mut prepared.literals);
+        for Step { action, .. } in &batch.steps {
+            match *action {
+                Action::Store(_) | Action::Copy { literals: Place::Page(_), .. } => unreachable!("they are in the buffer"),
+                Action::Repeat(byte, len) => prepared.repeat(byte, len),
+                Action::Copy { literals: Place::Buffer(start), literals_len, first_sequence, sequences } => prepared.add(start..start + literals_len, &self.sequences[first_sequence..][..sequences]),
+            }
+        }
+    }
+
+    /// Decodes the literals and sequences of these blocks.
+    unsafe fn decode(&mut self, batch: &mut Batch) {
+        unsafe {
+            self.decode_literals(&mut batch.coded);
+            self.decode_pairs(&mut batch.pairs);
+            self.decode_sequences(&mut batch.sequences, batch.sequences_len);
+        }
     }
 
     /// The next block is the first one of a frame, so it can't use earlier tables.
@@ -268,6 +312,11 @@ impl Decoder {
             self.start_frame();
         }
         match block.kind {
+            BlockKind::Stored if batch.has_all_literals => {
+                let start = self.reserve(batch, block.len);
+                self.literals[start..start + block.len].copy_from_slice(block.data);
+                return Action::Copy { literals: Place::Buffer(start), literals_len: block.len, first_sequence: 0, sequences: 0 };
+            }
             BlockKind::Stored => return Action::Store(block.data),
             BlockKind::Repeated => return Action::Repeat(block.data[0], block.len),
             BlockKind::Compressed => {}
@@ -275,7 +324,7 @@ impl Decoder {
         let (literals, rest) = literals(block.data);
         let (place, literals_len) = match literals {
             // See `run`.
-            Literals::Stored(bytes) if task.left() > task.readable.end.addr() - bytes.as_ptr().addr() => {
+            Literals::Stored(bytes) if batch.has_all_literals || task.left() > task.readable.end.addr() - bytes.as_ptr().addr() => {
                 let start = self.reserve(batch, bytes.len());
                 self.literals[start..start + bytes.len()].copy_from_slice(bytes);
                 (Place::Buffer(start), bytes.len())
@@ -329,15 +378,21 @@ impl Decoder {
         unsafe { from_raw_parts(copy.as_ptr().add(BEFORE_STREAMS), data.len()) }
     }
 
+    /// Builds the tables for this many literals. Returns how many bytes describe them.
+    pub(super) unsafe fn read_codes(&mut self, data: &[u8], literals: usize) -> usize {
+        self.last_codes = (self.last_codes + 1) % TABLES;
+        let codes = &mut self.codes[self.last_codes];
+        let len = unsafe { codes.read(data) };
+        if literals >= WORTH_PAIRS {
+            codes.add_pairs(self.least_pairs);
+        }
+        self.recent_codes = Some(self.last_codes);
+        len
+    }
+
     unsafe fn prepare_codes(&mut self, mut data: &[u8], task: &Task, output: Range<usize>, has_codes: bool, has_four: bool, batch: &mut Batch) {
         if has_codes {
-            self.last_codes = (self.last_codes + 1) % TABLES;
-            let codes = &mut self.codes[self.last_codes];
-            data = &data[unsafe { codes.read(data) }..];
-            if output.len() >= WORTH_PAIRS {
-                codes.add_pairs(self.least_pairs);
-            }
-            self.recent_codes = Some(self.last_codes);
+            data = &data[unsafe { self.read_codes(data, output.len()) }..];
         }
         if data.as_ptr().addr() - task.readable.start.addr() < before_stream(if has_four { output.len().div_ceil(4) } else { output.len() }) {
             data = self.copy(data, batch);
@@ -370,9 +425,25 @@ impl Decoder {
     }
 
     unsafe fn prepare_sequences(&mut self, data: &[u8]) -> Lane {
+        let data = unsafe { self.prepare_tables(data, [true; KINDS]) };
+        let mut lane = Lane { stream: data.as_ptr().wrapping_sub(7), left: bits_of(data), states: [0; 3], output: null_mut() };
+        let [literals, offset, len] = self.recent.map(|table| {
+            let Table { first, bits } = table.unwrap_or_else(|| broken(BROKEN));
+            first as u64 + unsafe { read_bits(&mut lane, bits as u64) }
+        });
+        lane.states = [literals, len, offset];
+        lane
+    }
+
+    /// Builds the tables of these kinds, unless the block uses earlier ones. Returns what comes after all of them.
+    pub(super) unsafe fn prepare_tables<'a>(&mut self, data: &'a [u8], wanted: [bool; KINDS]) -> &'a [u8] {
         let (modes, mut data) = (data[0], &data[1..]);
         for kind in 0..KINDS {
             let mode = modes >> (6 - 2 * kind) & 3;
+            if !wanted[kind] {
+                data = &data[match mode { 1 => 1, 2 => unsafe { read_counts(data).1 }, _ => 0 }..];
+                continue;
+            }
             let first = match mode {
                 0 => USUAL + kind * USUAL_SIZE,
                 1 | 2 => {
@@ -396,13 +467,7 @@ impl Decoder {
             };
             self.recent[kind] = Some(Table { first, bits });
         }
-        let mut lane = Lane { stream: data.as_ptr().wrapping_sub(7), left: bits_of(data), states: [0; 3], output: null_mut() };
-        let [literals, offset, len] = self.recent.map(|table| {
-            let Table { first, bits } = table.unwrap_or_else(|| broken(BROKEN));
-            first as u64 + unsafe { read_bits(&mut lane, bits as u64) }
-        });
-        lane.states = [literals, len, offset];
-        lane
+        data
     }
 
     /// Decodes the literals of all blocks, if possible those of two at once.
@@ -489,8 +554,9 @@ impl Decoder {
 
     /// Decodes the sequences of all blocks at once.
     unsafe fn decode_sequences(&mut self, sequences: &mut Vec<Sequences>, len: usize) {
-        if self.sequences.len() < len {
-            self.sequences.resize(len, Sequence::default());
+        // A kernel that goes through them also loads a bit more.
+        if self.sequences.len() <= len {
+            self.sequences.resize(len + 1, Sequence::default());
         }
         for block in sequences.iter_mut() {
             block.lane.output = unsafe { self.sequences.as_mut_ptr().add(block.first) };
@@ -531,16 +597,8 @@ impl Decoder {
                 task.copy.literals = start;
                 if *sequences > 0 {
                     let sequences = &self.sequences[*first_sequence..][..*sequences];
-                    task.copy.sequence = sequences.as_ptr();
                     let copier = choose(sequences, task.copy.recent);
-                    // This one needs the last 8 bytes. Each sequence has at least 3.
-                    let first = if copier == Copier::Near { sequences.len().min(3) } else { 0 };
-                    for (copier, count) in [(Copier::Short, first), (copier, sequences.len() - first)] {
-                        if count > 0 {
-                            let result = unsafe { cached::zstd_copy(copier)(&mut task.copy, count) };
-                            require(result == 0, BROKEN);
-                        }
-                    }
+                    unsafe { copy_sequences(&mut task.copy, sequences, copier) };
                 }
                 // What's left comes at the end.
                 let used = task.copy.literals as usize - start as usize;
@@ -552,8 +610,21 @@ impl Decoder {
     }
 }
 
+/// Copies what these sequences say, which isn't nothing.
+pub(super) unsafe fn copy_sequences(copy: &mut CopyState, sequences: &[Sequence], copier: Copier) {
+    copy.sequence = sequences.as_ptr();
+    // This one needs the last 8 bytes. Each sequence has at least 3.
+    let first = if copier == Copier::Near { sequences.len().min(3) } else { 0 };
+    for (copier, count) in [(Copier::Short, first), (copier, sequences.len() - first)] {
+        if count > 0 {
+            let result = unsafe { cached::zstd_copy(copier)(copy, count) };
+            require(result == 0, BROKEN);
+        }
+    }
+}
+
 /// Picks the kernel for these sequences, by looking at some of the first ones. A wrong choice only takes longer.
-fn choose(sequences: &[Sequence], mut recent: [u32; 3]) -> Copier {
+pub(super) fn choose(sequences: &[Sequence], mut recent: [u32; 3]) -> Copier {
     // The very first ones are often different.
     const SKIP: usize = 24;
     const LOOK_AT: usize = 100;

@@ -84,6 +84,21 @@ On the M4, on 2026-12-23, with queries written by hand before there was a compil
 - **Leaving a step early after every condition,** instead of only after the first and the last one.
 - **Always using the code that leaves early.** Where 10% of the rows passed, it was 18% slower, because the CPU can't predict it. So it's only used if fewer than 1 in 64 did in the batch before.
 
+### Wrong guesses cost more than instructions
+
+Measured for the copies of zstd, which have 3 to 300 bytes, on one core of a Graviton5 (2027-01-01). Each one has to be turned into copies of at most one vector, or of two. The time is for each of them, in a small C program:
+
+| | One vector at most | Two vectors at most |
+|---|---|---|
+| How many are longer, and need another branch | 7 to 42% | 0 to 4% |
+| One after the other | 1.9 to 3.5 ns | 1.6 to 2.2 ns |
+| Four independent ones at once, in vectors | 2.3 to 4.1 ns | **1.1 to 1.8 ns** |
+
+- **Always doing twice the work was faster,** because nobody can guess which ones are long. Copying a second vector each time takes 0.3 ns, and a wrong guess several times that.
+- **Four at once only pays off without such branches.** If each one is long in 7 to 15% of the cases, one of four is in 25 to 50%, and that's the worst case for guessing.
+- **Each copy needs something from the one before,** so a plain loop waits for itself. Cutting the list into four parts solves that, if only the first few of each part need to know what came before.
+- **Overflow checks prevent vector code.** A simple sum over a list only became vector code with `wrapping_add`, since our release builds check for overflows.
+
 ### Ways to group
 
 From the same prototype, with 20M rows in memory and 10 threads, in ms. "Adaptive" is close to what the engine does today:

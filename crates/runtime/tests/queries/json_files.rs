@@ -58,7 +58,7 @@ fn what_is_wrong() {
         let (rest, message) = wrong.split_at(wrong.rfind(": t").unwrap());
         let at = if rest.is_empty() { file.len() } else { file.rfind(rest).unwrap() };
         for piece in [1, 5, 1 << 20] {
-            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 1, piece, remote_piece: piece });
+            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 1, piece, remote_piece: piece, ..Default::default() });
             let result = lines::open_as_they_are(&engine, LineFormat::Json, vec![file.clone().into_bytes()], piece == 5).map(|table| engine.add("t", table)).and_then(|()| engine.query("SELECT sum(a) FROM t"));
             let message = format!("file 000, line {line} (byte {at}){message}");
             assert!(lines::error_of(result.map(|result| cells(&result))).starts_with(&message), "{file:?} in pieces of {piece} bytes should be: {message}");
@@ -67,7 +67,7 @@ fn what_is_wrong() {
     // Whatever comes later doesn't matter.
     for file in [array(",\n,{\"a\": 3}]"), array("\n"), array("]]"), array(",\n{\"a\": \n")] {
         for piece in [1, 1 << 20] {
-            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 1, piece, remote_piece: piece });
+            let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 1, piece, remote_piece: piece, ..Default::default() });
             engine.add("t", lines::open_as_they_are(&engine, LineFormat::Json, vec![file.clone().into_bytes()], false).unwrap());
             assert_eq!(rows(&engine.query("SELECT a FROM t LIMIT 1").unwrap()), [[Some(1)]], "{file:?}");
             assert!(matches!(engine.query("SELECT count(*) FROM t"), Err(Error::File(_))), "{file:?}");

@@ -23,12 +23,12 @@ On a 32 core 128 GB Graviton 5 instance ([details](docs/benchmarks-large.md))
 
 | Queries | DuckDB | DataFusion | ClickHouse | **asmsql** | vs next best |
 | --- | --- | --- | --- | --- | --- |
-| ClickBench | 8.14 s | 9.86 s | 4.67 s | 2.54 s | 1.8x |
-| TPC-H | 16.81 s | 32.96 s | - | 6.03 s | 2.8x |
-| TPC-H, without Q5* | 15.94 s | 31.20 s | 20.48 s | 5.65 s | 2.8x |
-| TPC-DS | 46.56 s | - | 166.77 s | 15.80 s | 2.9x |
-| TPC-DS, without Q72* | 45.84 s | 103.63 s | 156.26 s | 15.31 s | 3.0x |
-| Join Order Benchmark | 4.64 s | 24.08 s | 7.77 s | 2.16 s | 2.1x |
+| ClickBench | 8.14 s | 9.86 s | 4.67 s | 2.40 s | 1.9x |
+| TPC-H | 16.81 s | 32.96 s | - | 5.98 s | 2.8x |
+| TPC-H, without Q5* | 15.94 s | 31.20 s | 20.48 s | 5.60 s | 2.8x |
+| TPC-DS | 46.56 s | - | 166.77 s | 14.70 s | 3.2x |
+| TPC-DS, without Q72* | 45.84 s | 103.63 s | 156.26 s | 14.25 s | 3.2x |
+| Join Order Benchmark | 4.64 s | 24.08 s | 7.77 s | 2.06 s | 2.3x |
 
 On a MacBook Air M4 16GB 512GB ([details](docs/benchmarks-m4.md))
 

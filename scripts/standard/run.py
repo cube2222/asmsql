@@ -37,11 +37,13 @@ TIES = {
     "q18": "It has no order at all",
     "q22": "Few of the texts have a count of their own",
     "q25": "Several rows have the same second in `EventTime`",
+    "q31": "Several groups have the same count",
     "q32": "Nearly all groups have a single row",
     "q33": "Nearly all groups have a single row",
     "q39": "After the first 1,000 groups, many have the same count",
     "q40": "After the first 1,000 groups, many have the same count",
     "q41": "After the first 100 groups, many have the same count",
+    "q42": "After the first 10,000 groups, nearly all have the same count",
 }
 
 

@@ -28,6 +28,24 @@ backend ← extension ← kernels ← compiler ← runtime ← cli
 - **`kernels`** has generated code that several parts need: Snappy, zstd and gzip for Parquet and `COPY`, and reading numbers and dates for CSV, JSON and `CAST`.
 - Functions about expressions stay in `compiler`, because extensions don't have to know our expressions.
 
+### Crates for Parquet, CSV and JSON
+
+Planned on 2027-01-01. Today, they're folders in `runtime`, with 9,000 and 5,800 lines. Only a few places in the engine still know them, such as `COPY` and the list of formats. But they use a lot from both other crates, which has to move first. Each step is one or two commits that can be merged on their own, and only moves code unless it says something else.
+
+| Step | What moves | From |
+|---|---|---|
+| 1. **`kernels`: compression** | The kernels for Snappy, zstd and gzip, and everything around them: reading in pieces, writing for `COPY` | `compiler/src/{snappy,zstd,deflate}`, `runtime/src/{snappy,zstd,decompress,compress}` |
+| 2. **`kernels`: decoders** | Packed numbers, texts, levels, ranges of lists, picking values, and Bloom filters | `compiler/src/{decode,decode_text,levels,planes}.rs`, `runtime/src/{pick,bloom}.rs`, and a part of both `kernels.rs` |
+| 3. **Parquet without the engine** | Nothing yet. What it still has from there gets another place, or goes through the interface: `Outputs`, `Picked`, `SameTexts` and its options | Within `runtime` |
+| 4. **The crate `parquet`** | `runtime/src/parquet`. The engine starts without it, and `main` adds it with `with_format` | `runtime` |
+| 5. **`kernels`: numbers and dates in texts,** which `CAST` needs as well | Reading values, and looking for the marks of CSV and JSON | `compiler/src/lines`, and a few helpers from `text` |
+| 6. **The crate `lines`** | `runtime/src/lines`, in the same way as Parquet | `runtime` |
+
+- **What stays in `runtime`:** writing files with `COPY`, folders and `filename`, many files, S3 and pipes, dictionaries of texts with their functions, and everything that plans. It only knows formats by their names.
+- **In tests,** `Engine::new` is there over 250 times. They get a function that adds all formats, which is a single replacement.
+- **Speed:** a small function in another crate isn't inlined unless it says so. So after each step, `quick_check.py` runs, and after steps 4 and 6, all four benchmarks. If something gets more than 1% slower, it gets an `#[inline]`, or stays where it was.
+- **It's done** once the engine compiles, and answers queries over CSV files, with the line for Parquet left out of `main`. That becomes a test.
+
 ### A file format only knows its files
 
 ```rust

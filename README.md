@@ -11,7 +11,7 @@ Semantics-wise, it has a decent coverage of SQL syntax, including some less comm
 
 ## Why?
 
-Ever since I built [OctoSQL](https://github.com/cube2222/octosql), I had a dream of building a query engine that compiles the vast majority of its hot path to machine code - not just expressions, but also file decoding, grouping, hash table operations, functions, regexp matching, decompression, and so on. This was largely impossible as a single-person side-project while maintaining wide SQL coverage, without spending way too much side-project time on it.
+Ever since I built [OctoSQL](https://github.com/cube2222/octosql), I wanted to build a query engine that compiles the vast majority of its hot path to machine code - not just expressions, but also file decoding, grouping, hash table operations, functions, regexp matching, decompression, and so on. This was largely impossible as a single-person side-project while maintaining wide SQL coverage, without spending way too much side-project time on it.
 
 AI agents change that, and asmsql is purely agent-written, in a very hands-off way. However, don't be too discouraged by this - there's a lot of tests, including random ones, existing popular suites (TPC-H, TPC-DS, ClickBench, Join Order Benchmark, SQLStorm), and a lot of equivalence testing with other engines. Still, this is as of now a work in progress. If you want to use it, better do some randomized testing on your own queries.
 

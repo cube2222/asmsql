@@ -201,6 +201,21 @@ With 10,000 at once, PostgreSQL goes through the whole table.
 
 With 10 Gbit/s, sending 185 MB takes 150 ms, but the server prepares the next rows meanwhile. So rows are still faster for some queries then. By supplier, both are about the same with 5 Gbit/s.
 
+<a id="groups-before-a-join-measured"></a>
+**In a join, a table is replaced by its groups,** so most of what's true for a single table is true here as well. All tables are on the server. The best of three runs, in ms, alone on 2027-01-01:
+
+| | 1 Gbit/s: groups come | rows come | DuckDB, handing over | DuckDB without that | Same machine: groups come | rows come | DuckDB, handing over | DuckDB without that |
+|---|---|---|---|---|---|---|---|---|
+| `lineitem` by the nation of the supplier | 389 | 1,800 | 512 | 1,798 | 322 | 243 | 494 | 235 |
+| The same with a `LEFT JOIN` from the suppliers | 371 | 2,200 | 1,052 | 2,196 | 311 | 259 | 1,028 | 250 |
+| Only one nation, by supplier | 160 | 164 | 141 | 1,794 | 149 | 152 | 121 | 213 |
+| `orders` by year and priority, without a join | 196 | 562 | 567 | 568 | 118 | 74 | 71 | 72 |
+| TPC-H Q18, where it changes to rows | 1,600 | 1,700 | 1,873 | 2,376 | 253 | 224 | 1,885 | 306 |
+
+- **The keys of a join still go to the server.** For one nation, that leaves 400 of 10,000 suppliers, so nothing is left that groups could save. DuckDB doesn't do that, and needs 1,794 ms unless PostgreSQL does the join.
+- **On the same machine, groups are up to 59% slower** than rows, above all with little data.
+- **All 22 queries of TPC-H** return the same with and without groups. Only Q1, Q6 and Q18 use them. In most others, the largest table is joined by the number of an order or a part, and that has too many different values.
+
 **DuckDB 2.0.1 hands over whole queries** if its extension can translate everything in them: joins, groups, conditions and functions. Only the result comes back then, with a single `COPY`. The setting is `pg_enable_remote_pushdown`, and it's on by default. `pg_debug_show_queries` shows what it sends. If anything can't be translated, such as `approx_count_distinct`, it reads all pages in ranges, as before. A small table that's in DuckDB doesn't change that: its keys aren't passed on.
 
 | | Server, CPU time | Elapsed |

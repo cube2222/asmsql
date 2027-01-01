@@ -349,7 +349,8 @@ impl Table for RemoteTable {
         let mut conditions = wanted.conditions.clone();
         conditions.add_conditions(wanted.hints.clone());
         let schema = groups.schema(self.schema.facts.most_rows);
-        Some(Arc::new(GroupedTable { of: self, conditions, groups, schema }))
+        let keys = wanted.keys.iter().map(|key| key.rounding.is_none().then_some(key.column)).collect();
+        Some(Arc::new(GroupedTable { of: self, conditions, keys, groups, schema }))
     }
 
     fn has_large_decimals(&self) -> bool {
@@ -374,8 +375,19 @@ struct GroupedTable {
     of: Arc<RemoteTable>,
     /// All other rows make no difference.
     conditions: Hints,
+    /// The columns of the table that its first ones are, unless they are rounded.
+    keys: Vec<Option<usize>>,
     groups: Grouped,
     schema: Schema,
+}
+
+impl GroupedTable {
+    /// Together with what's only known by now, such as the keys of a join. That's the same for all rows of a group.
+    fn with_conditions(&self, hints: &Hints) -> Hints {
+        let mut all = self.conditions.clone();
+        all.add_conditions(hints.about(&|column| *self.keys.get(column)?));
+        all
+    }
 }
 
 impl Table for GroupedTable {
@@ -383,19 +395,24 @@ impl Table for GroupedTable {
         self.schema.clone()
     }
 
-    fn prepare<'s>(self: Arc<Self>, _: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
-        Box::pin(async move { self.of.decide(&self.conditions, memory).await })
+    fn prepare<'s>(self: Arc<Self>, hints: &'s Hints, memory: &'s dyn Memory) -> Preparing<'s> {
+        Box::pin(async move { self.of.decide(&self.with_conditions(hints), memory).await })
+    }
+
+    fn most_keys(&self) -> usize {
+        self.of.most_keys()
     }
 
     fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
         let RemoteTable { relation, .. } = &*self.of;
         let columns: Vec<usize> = with.wanted.columns.iter().map(|wanted| wanted.number).collect();
-        let mut plan = self.groups.plan(relation, &columns, self.of.filter(&self.conditions));
+        let conditions = self.with_conditions(&with.wanted.hints);
+        let mut plan = self.groups.plan(relation, &columns, self.of.filter(&conditions));
         for (number, wanted) in with.wanted.columns.iter().enumerate().filter(|(_, wanted)| wanted.ty.is_large()) {
             debug_assert!(plan.columns[number].reading.ty.can_be_large(), "{:?}", wanted.ty);
             plan.make_large(number);
         }
-        let plan = self.of.with_best_way(plan, &self.conditions, &with);
+        let plan = self.of.with_best_way(plan, &conditions, &with);
         self.of.clone().start(plan, with)
     }
 

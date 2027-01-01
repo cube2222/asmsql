@@ -188,9 +188,9 @@ impl Planner<'_> {
         (has_large, is_changed)
     }
 
-    /// Gives a query a plan that reads another table than before, some of whose columns can need 128 bits, and `others` certainly do. Returns whether that's possible.
-    pub(super) fn set_plan_with_table(&mut self, number: usize, mut plan: Plan, others: &dyn Fn(usize) -> bool) -> bool {
-        plan.tables_mut().into_iter().for_each(|(_, facts)| {
+    /// Gives a query a plan that reads another table than before, some of whose columns can need 128 bits, and `others` of it certainly do. Returns whether that's possible.
+    pub(super) fn set_plan_with_table(&mut self, number: usize, mut plan: Plan, table: usize, others: &dyn Fn(usize) -> bool) -> bool {
+        plan.tables_mut().into_iter().filter(|(origin, _)| **origin == Origin::Table(table)).for_each(|(_, facts)| {
             self.enlarge_columns(facts, others);
         });
         plan.with_types_of(&HashMap::new()).is_some_and(|(plan, types)| self.set_plan_with_types(number, plan, types))

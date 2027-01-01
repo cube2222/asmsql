@@ -148,7 +148,7 @@ The first three together made whole queries 15% faster on average, and none slow
 
 ## Decoding
 
-- **Short runs of dictionary codes** took almost half of the time of a simple query on ClickBench, where they have about 35 values. The CPU can't predict how many are left at the end of each. Now we always write 8 at once, which made such columns 15% faster.
+- **Short runs of dictionary codes** took almost half of the time of a simple query on ClickBench, where they have about 35 values. The CPU can't predict how many are left at the end of each. Now we always write 8 at once, which made such columns 15% faster. [Since 2027-01-01](#runs-of-codes), it's 16, in a loop of their own.
 - **Small functions can stop being inlined** once they're used in one more place. That happened twice, to the choice of a kernel and to the header of a run, which made columns with short runs 6 to 12% slower. It's easy to find by sampling which functions run, and hard to see in the code.
 - **Plain strings gain nothing if few rows are left,** because finding one means going through all lengths before it.
 - **A hash with the CPU's AES instructions** takes 2.4 ns for a string of 13 to 64 bytes, instead of 3.8 for our first one.
@@ -173,6 +173,32 @@ Such as a hash or a UUID that the file doesn't call one. The values stay in the 
 | `max(md5(b))` | 176 | 77 |
 
 UUIDs take the same time as before, because they become texts.
+
+<a id="runs-of-codes"></a>
+### Runs of codes
+
+Parquet stores codes as runs: either one code and how often it's repeated, or groups of 8 packed codes. What our benchmarks read, and the rows that are picked after a filter, on 2027-01-01:
+
+| | TPC-DS | ClickBench | TPC-H | Join Order Benchmark |
+|---|---|---|---|---|
+| Repeated runs that are read | 27.3M, 13 values on average | 4.9M, 42 values | 0.1M, 9 | 1.8M, 64 |
+| Packed ones | 1.4M, 224 values | 4.0M, 33 values | 0.7M, 247 | 3.2M, 207 |
+| The same for picking | 28.2M and 1.0M | 6.7M and 5.1M | 0.0M and 0.6M | 2.4M and 2.6M |
+
+- **In TPC-DS, 80% of the repeated runs have 9 to 16 values.** A ticket has about 12 items, all with the same customer, store and date. When picking, 88% of the runs have nothing that's wanted, and the others mostly as a whole.
+- **In ClickBench, both kinds take turns,** and 46% of the packed ones only have a single group.
+
+**A run took 20 to 30 cycles,** and wrong guesses about its length were only a smaller part of that. Samples of single instructions showed three other reasons:
+
+- **Two rounds of a loop for each run,** one for its header and one for its values. Now it's one. A repeated run always has the same number of bytes, so the next one can start before anybody knows how long this one is.
+- **Waiting for what was just written.** Which rows have a value was written as single bits into a byte in memory, and each row had to wait for the one before. That was 40% of the time of this function. Now 64 of them are collected in a register.
+- **Waiting for the header.** If the compiler makes a calculation out of the question which kind a run is, the place of the next header depends on it, and each run takes about 11 cycles more. So both kinds have a branch and a loop of their own.
+
+**TPC-DS takes 5.8% less CPU time in five rounds,** with Q88, Q34 and Q96 at 18 to 19% less, and 6.8% less with five times the data. Two builds of the version before differ by 0.2%. TPC-H and the Join Order Benchmark don't change, and in ClickBench, only single queries such as Q3 and Q30 do, by 6%.
+
+**What didn't help,** in a program with a switch for each: writing 24 values if many runs are longer, comparing 8 positions at once when picking, and collecting levels in a register as well. Unpacking short packed runs right there, without calling a kernel, is nothing in TPC-DS, but 3% in ClickBench. And if many single rows of short runs are wanted, reading everything is faster than going from one to the next, by 2 to 3% in Q75 and Q89.
+
+**Others** have branches for each run: [DuckDB](https://github.com/duckdb/duckdb/blob/main/extension/parquet/include/parquet_rle_bp_decoder.hpp) fills each one with its value, and [Velox](https://github.com/facebookincubator/velox/blob/main/velox/dwio/parquet/reader/RleBpDataDecoder.h) searches how many of the wanted rows are in it. [BtrBlocks](https://www.cs.cit.tum.de/fileadmin/w00cfj/dis/papers/btrblocks.pdf) always writes whole vectors, which made blocks with runs 76% faster. [Parquet-Select](https://www.microsoft.com/en-us/research/uploads/prod/2023/06/parquet-select-sigmod23.pdf) gets slower if both kinds take turns.
 
 ## Fields that a query doesn't use, in JSON and CSV
 

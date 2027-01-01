@@ -86,7 +86,7 @@ pub fn limited_sum(op: Arithmetic, value: Expr, offset: i64) -> Expr {
 }
 
 /// Calculates it right away if both sides are constants, unless that fails.
-pub(super) fn calculation(op: Arithmetic, left: Expr, right: Expr, ty: Type) -> Expr {
+pub fn calculation(op: Arithmetic, left: Expr, right: Expr, ty: Type) -> Expr {
     if is_null(&left) || is_null(&right) {
         return Expr::null(ty);
     }
@@ -841,7 +841,7 @@ fn without_digits(value: Expr, digits: u8) -> Expr {
 }
 
 /// The same number as another type.
-pub(super) fn converted(value: Expr, ty: Type) -> Expr {
+pub fn converted(value: Expr, ty: Type) -> Expr {
     if let Some(infinite) = infinite(&value, ty) {
         return infinite;
     }

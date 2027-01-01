@@ -102,12 +102,23 @@ fn about_null(expr: &Expr) -> Option<NullCondition> {
 /// With more values than this in a `NOT IN`, there would be too many conditions.
 const MOST_OTHERS: usize = 100;
 
-/// All of a filter as conditions of single columns, so that somebody else can check them. Nothing is left over, and nothing is only true because of others. `None` if that's not possible, or if
-/// something in the filter could fail.
-pub fn all_conditions(predicate: &Expr, input: &dyn Fn(usize) -> Bounds) -> Option<Hints> {
-    let [safe, others] = conjuncts(predicate, input);
+/// The same as a part of a filter, as conditions of single columns that somebody else can check. Nothing is left over, and nothing is only true because of others. `None` if that's not possible, or if
+/// it could fail.
+pub fn exactly(expr: &Expr, input: &dyn Fn(usize) -> Bounds) -> Option<Hints> {
     let mut all = Hints::default();
-    [safe, others].concat().iter().all(|expr| !expr.can_fail(input) && add_all(expr, &mut all)).then_some(all)
+    (!expr.can_fail(input) && add_all(expr, &mut all)).then_some(all)
+}
+
+/// All that has to be true for each row that passes these parts of a filter. It can also be true for others.
+pub fn hints_of(filter: &[Expr], input: &dyn Fn(usize) -> Bounds) -> Hints {
+    Hints {
+        conditions: conditions(filter, input),
+        text_conditions: text_conditions(filter, input),
+        key_conditions: key_conditions(filter, input),
+        text_key_conditions: text_key_conditions(filter, input),
+        null_conditions: null_conditions(filter, input),
+        ..Hints::default()
+    }
 }
 
 /// Adds a condition that's exactly the same as this one, if there is any.
@@ -374,14 +385,19 @@ mod tests {
             ExprKind::Not(inner) => value_of(inner, row).map(|value| !value),
             ExprKind::IsNull(inner) => Some(has_null(inner)),
             _ if has_null(expr) => None,
-            ExprKind::In { value, list } => match value.with_columns(&|column| row[column].clone().expect("none is null")).simplified(&|_| Bounds::UNKNOWN).kind {
-                ExprKind::Constant(number) => Some(list.contains(&number)),
-                other => panic!("{value:?} isn't known for {row:?}: {other:?}"),
-            },
-            _ => match expr.with_columns(&|column| row[column].clone().expect("none is null")).simplified(&|_| Bounds::UNKNOWN).kind {
-                ExprKind::Constant(number) => Some(number != 0),
-                other => panic!("{expr:?} isn't known for {row:?}: {other:?}"),
-            },
+            ExprKind::In { value, list } => Some(list.contains(&number_of(value, row))),
+            ExprKind::Compare { op, left, right } if !left.ty.is_text() => Some(op.holds(number_of(left, row), number_of(right, row))),
+            _ => Some(number_of(expr, row) != 0),
+        }
+    }
+
+    fn number_of(expr: &Expr, row: &[Option<Expr>; 6]) -> i64 {
+        if let ExprKind::Arithmetic { op, left, right } = &expr.kind {
+            return op.apply(number_of(left, row), number_of(right, row)) as i64;
+        }
+        match expr.with_columns(&|column| row[column].clone().expect("none is null")).simplified(&|_| Bounds::UNKNOWN).kind {
+            ExprKind::Constant(number) => number,
+            other => panic!("{expr:?} isn't known for {row:?}: {other:?}"),
         }
     }
 
@@ -409,16 +425,23 @@ mod tests {
                 let predicate = program.queries[program.root].plan.operators().into_iter().find_map(|plan| if let crate::Plan::Filter { predicate, .. } = plan { Some(predicate.clone()) } else { None });
                 // Some of them exclude each other, so there's no filter anymore.
                 let Some(predicate) = predicate else { continue };
-                let conditions = all_conditions(&predicate, &before);
-                if first == other && conditions.is_some() != *is_possible {
+                let (mut conditions, mut left) = (Hints::default(), vec![]);
+                for part in conjuncts(&predicate, &before).concat() {
+                    match exactly(&part, &before) {
+                        Some(exact) => conditions.add_conditions(exact),
+                        None => left.push(part),
+                    }
+                }
+                if first == other && left.is_empty() != *is_possible {
                     others.push((sql.clone(), predicate.clone()));
                 }
-                assert!(conditions.is_some() || !is_possible || !also_possible, "{sql}: {predicate:?}");
-                let Some(conditions) = conditions else { continue };
+                assert!(left.is_empty() || !is_possible || !also_possible, "{sql}: {predicate:?}");
+                let hints = hints_of(&left, &before);
                 for row in &rows {
                     let expected = value_of(&predicate, row) == Some(true);
                     passed += expected as usize;
-                    assert_eq!(holds(&conditions, row), expected, "{sql} for {row:?} with {conditions:?}");
+                    assert_eq!(holds(&conditions, row) && left.iter().all(|part| value_of(part, row) == Some(true)), expected, "{sql} for {row:?} with {conditions:?} and {left:?}");
+                    assert!(!expected || holds(&hints, row), "{sql} for {row:?} with {hints:?}");
                 }
             }
         }

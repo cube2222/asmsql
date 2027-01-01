@@ -104,12 +104,6 @@ impl RemoteTable {
         }
     }
 
-    /// How many different values a column has, by the statistics.
-    fn different(&self, column: usize) -> Option<f64> {
-        let known = self.relation.columns[self.columns[column].0].estimates.as_ref()?.different;
-        if known < 0.0 { Some(-known * self.relation.estimated_rows?) } else { Some(known).filter(|known| *known > 0.0) }
-    }
-
     /// Whether a list of so many keys is worth it as a condition for each range.
     fn is_worth_it(&self, column: usize, keys: usize) -> bool {
         let of_pages = self.relation.pages.map_or(0, |pages| pages.all as usize / PAGES_FOR_KEY);
@@ -336,15 +330,26 @@ impl Table for RemoteTable {
         self.start(plan, with)
     }
 
+    /// By the statistics.
+    fn different(&self, column: usize) -> Option<f64> {
+        let known = self.relation.columns[self.columns.get(column)?.0].estimates.as_ref()?.different;
+        if known < 0.0 { Some(-known * self.relation.estimated_rows?) } else { Some(known).filter(|known| *known > 0.0) }
+    }
+
+    fn is_exact(&self, conditions: &Hints) -> bool {
+        self.filter(conditions).is_exact()
+    }
+
     fn grouped(self: Arc<Self>, wanted: &Grouping) -> Option<Arc<dyn Table>> {
-        // All keys have to be in there, and not only their range.
-        let filter = self.filter(&wanted.conditions);
+        debug_assert!(self.is_exact(&wanted.conditions), "{:?}", wanted.conditions);
         let groups = Grouped::new(&self.relation, &self.columns, &wanted.keys, &wanted.partial)?;
-        if !filter.is_exact() || groups.are_too_many() {
+        if groups.are_too_many() {
             return None;
         }
+        let mut conditions = wanted.conditions.clone();
+        conditions.add_conditions(wanted.hints.clone());
         let schema = groups.schema(self.schema.facts.most_rows);
-        Some(Arc::new(GroupedTable { of: self, conditions: wanted.conditions.clone(), groups, schema }))
+        Some(Arc::new(GroupedTable { of: self, conditions, groups, schema }))
     }
 
     fn has_large_decimals(&self) -> bool {
@@ -367,7 +372,7 @@ impl Table for RemoteTable {
 /// Groups that the server makes of a table, for one range of pages after the other.
 struct GroupedTable {
     of: Arc<RemoteTable>,
-    /// Exactly these rows count.
+    /// All other rows make no difference.
     conditions: Hints,
     groups: Grouped,
     schema: Schema,

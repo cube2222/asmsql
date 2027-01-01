@@ -51,7 +51,7 @@ mod through;
 pub use explain::explain;
 pub use file_filters::filters_of_files;
 pub use group_first::{GroupingTables, KeyCount, ManyPairs};
-pub use group_there::{AskForGroups, GroupsOfTable};
+pub use group_there::{GroupsOfTable, MakesGroups};
 pub use rules::Optimization;
 pub use source::Source;
 

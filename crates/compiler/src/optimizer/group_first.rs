@@ -97,6 +97,10 @@ pub(super) struct Before {
 }
 
 impl Before {
+    pub(super) fn new(plan: Plan, outputs: Vec<usize>) -> Before {
+        Before { plan, outputs, pairs: None }
+    }
+
     /// The stored results that it reads.
     pub(super) fn results(&self) -> Vec<usize> {
         self.plan.tables().into_iter().flat_map(|(origin, _)| origin.stored()).collect()
@@ -310,7 +314,7 @@ impl Plan {
 impl Aggregate {
     /// Whether the order of the rows can decide about the result. For texts that each count once, that's where they first come, or which one is first if their own order says that they
     /// are the same. Subqueries about a single table promise that, and can be a join here, but a join in the query itself doesn't.
-    fn depends_on_order(&self) -> bool {
+    pub(super) fn depends_on_order(&self) -> bool {
         let is_sorted = |of: &TextOfRows| of.order.iter().any(|key| key.expr == of.text || key.expr == *collected(&of.text).0);
         match self {
             Aggregate::Concat(of) if of.is_distinct => !of.is_of_join && !is_sorted(of),

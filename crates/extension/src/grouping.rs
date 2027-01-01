@@ -5,8 +5,10 @@ use crate::Hints;
 /// What a query wants to know about the rows of a table. See [`Table::grouped`](crate::Table::grouped).
 #[derive(Clone, Debug)]
 pub struct Grouping {
-    /// Together, these are all of its filter. So exactly the rows count for which all of them are true, because nobody looks at them again.
+    /// Only rows count for which all of these are true. The table has said that it can check them [exactly](crate::Table::is_exact), because nobody looks at the rows again.
     pub conditions: Hints,
+    /// No other rows matter, but the engine still checks that. So all columns that it needs for that are keys.
+    pub hints: Hints,
     /// The columns that it groups by, each of them once. Without any, all rows are a single group.
     pub keys: Vec<usize>,
     pub partial: Vec<Partial>,

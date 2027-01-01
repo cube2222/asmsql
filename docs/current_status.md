@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** Parquet, CSV and JSON as [crates of their own](workdocs/extensions.md), of which only moving the readers is left, and [PostgreSQL](workdocs/postgresql.md) behind PgBouncer (both step 14). What's still missing [on disk](workdocs/spilling.md): a gap with `string_agg`, temporary tables, and windows without `PARTITION BY`. A [filter that removes nothing](workdocs/small-fixes.md) and makes common dashboards up to three times as slow, and two casts that aren't protected by a condition. Lists in Vortex files, as the first step of [arrays with a fixed length](workdocs/fixed-arrays.md). And measuring how much time unpacking takes (step 13).
 
-**The whole suite** passed on 2027-01-01, with 1,494 tests, after window functions on disk and the fix for a `FULL JOIN`. Two of them were only wrong themselves, and passed once they were corrected.
+**The whole suite** passed on 2027-01-01, with 1,500 tests, after Parquet became a crate of its own.
 
 **The last long run of the random tests** was on 2027-01-01, with 5,171 runs. It found a wrong result (the `FULL JOIN`) and two casts that fail although a condition protects them, which are being fixed. The next one comes after a few more merges.
 

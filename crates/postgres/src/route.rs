@@ -4,7 +4,7 @@ use crate::{
     stream::Stream,
     tls::{Peer, Tls},
 };
-use std::{io, net::SocketAddr, os::fd::{AsRawFd, RawFd}, path::PathBuf};
+use std::{io, net::SocketAddr, os::fd::{AsRawFd, RawFd}, path::PathBuf, time::{Duration, Instant}};
 use tokio::net::{TcpSocket, UnixStream};
 
 /// Where one server is, once its name is looked up.
@@ -35,6 +35,8 @@ pub struct Safety {
     pub peer: Option<Peer>,
     /// Nothing leaves this machine.
     is_local: bool,
+    /// How long TCP took to connect, so that's a round trip, without anything that the server has to do for us.
+    pub trip: Duration,
 }
 
 impl Safety {
@@ -67,24 +69,26 @@ fn notice_silence(socket: &impl AsRawFd) -> io::Result<()> {
 impl Route {
     pub async fn connect(&self) -> io::Result<Link> {
         let address = match &self.address {
-            Address::Socket(path) => return Ok(Link { stream: Stream::Socket(UnixStream::connect(path).await?), safety: Safety { peer: None, is_local: true } }),
+            Address::Socket(path) => return Ok(Link { stream: Stream::Socket(UnixStream::connect(path).await?), safety: Safety { peer: None, is_local: true, trip: Duration::ZERO } }),
             Address::Network(address) => *address,
         };
         let socket = if address.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
         socket.set_nodelay(true)?;
         socket.set_keepalive(true)?;
         notice_silence(&socket)?;
+        let start = Instant::now();
         let (mut stream, is_local) = (socket.connect(address).await?, address.ip().is_loopback());
+        let trip = start.elapsed();
         if let Some(tls) = &self.tls {
             if tls.is_possible(&mut stream).await? {
                 let (stream, peer) = tls.encrypt(stream).await?;
-                return Ok(Link { stream: Stream::Encrypted(Box::new(stream)), safety: Safety { peer: Some(peer), is_local } });
+                return Ok(Link { stream: Stream::Encrypted(Box::new(stream)), safety: Safety { peer: Some(peer), is_local, trip } });
             }
             if !self.may_be_plain {
                 return Err(io::Error::other("the server can't encrypt the connection, and `sslmode` wants that"));
             }
         }
-        Ok(Link { stream: Stream::Network(stream), safety: Safety { peer: None, is_local } })
+        Ok(Link { stream: Stream::Network(stream), safety: Safety { peer: None, is_local, trip } })
     }
 }
 

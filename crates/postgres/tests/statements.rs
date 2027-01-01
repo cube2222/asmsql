@@ -52,7 +52,8 @@ fn connected(server: &Postgres) -> usize {
 /// What the server writes down if somebody just leaves, or stops something.
 fn complaints(server: &Postgres) -> Vec<String> {
     let log = server.log();
-    log.lines().filter(|line| ["unexpected EOF", "could not", "canceling"].iter().any(|text| line.contains(text))).map(String::from).collect()
+    // At the start, somebody asks whether it's there already.
+    log.lines().filter(|line| !line.contains("starting up") && ["FATAL", "unexpected EOF", "could not", "canceling"].iter().any(|text| line.contains(text))).map(String::from).collect()
 }
 
 /// After a call, the server has nothing of ours anymore. It can take a moment until it has read that.
@@ -90,6 +91,25 @@ fn newest_data_over_one_connection() {
 }
 
 /// Whoever only wants the first rows usually has nothing to stop, and the next statement can use the connection.
+/// Whoever runs a server gets to know about everything that it calls fatal. So nothing of that may be left after a call.
+#[test]
+fn goodbye() {
+    let Some((server, on_server)) = start() else { return };
+    on_server("CREATE TABLE numbers AS SELECT n FROM generate_series(1, 10000) AS s(n)");
+    let socket = format!("postgres://trusted@/postgres?host={}&port={}", server.folder.display(), server.port);
+    for url in [socket, server.url("trusted")] {
+        for _ in 0..30 {
+            assert_eq!(run(format!("ATTACH '{url}' AS pg; SELECT count(*) FROM pg.numbers"), |_| {}), Ok(vec![one(10000)]), "{url}");
+            // The server has far more rows for this one, and has to be stopped.
+            let few = run(format!("ATTACH '{url}' AS pg; SELECT count(*) FROM (SELECT id FROM pg.t WHERE id % 3 = 1 LIMIT 5)"), |_| {});
+            assert_eq!(few, Ok(vec![one(5)]), "{url}");
+        }
+    }
+    thread::sleep(Duration::from_millis(200));
+    // That it was stopped is normal.
+    assert_eq!(complaints(&server).into_iter().filter(|line| !line.contains("canceling")).collect::<Vec<_>>(), [""; 0]);
+}
+
 #[test]
 fn after_the_first_rows() {
     let Some((server, on_server)) = start() else { return };

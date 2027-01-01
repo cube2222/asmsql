@@ -416,6 +416,17 @@ impl Connection {
         Canceller::new(self.route.clone(), self.session.process, self.session.key.clone())
     }
 
+    /// Closes it once the server has answered everything, but waits at most so long for that.
+    pub async fn close_after(mut self, most: Duration) {
+        // After a query that was stopped, the first answer is an error, and others can follow.
+        _ = timeout(most, async {
+            while !self.is_idle() && !self.is_over {
+                _ = self.next().await;
+            }
+        }).await;
+        self.close().await;
+    }
+
     /// Tells the server that we're done. Without this, it only notices that the connection is gone.
     pub async fn close(mut self) {
         write(self.wire.outgoing(), b'X', |_| {});

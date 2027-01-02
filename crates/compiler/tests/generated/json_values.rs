@@ -978,13 +978,14 @@ impl InLines {
     }
 }
 
-/// Whether an object or an array ends somewhere in this text.
+/// Whether an object or an array ends somewhere in this text. If a backslash isn't in a string, which is never valid, it can end anywhere, because kernels don't see a quote after any backslash.
 fn has_end(text: &[u8]) -> bool {
     let (mut depth, mut in_string, mut is_escaped) = (0, false, false);
     for byte in text {
         match byte {
             _ if is_escaped => is_escaped = false,
             b'\\' if in_string => is_escaped = true,
+            b'\\' => return true,
             b'"' => in_string = !in_string,
             b'{' | b'[' if !in_string => depth += 1,
             b'}' | b']' if !in_string => depth -= 1,

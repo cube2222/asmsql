@@ -183,10 +183,15 @@ def check_pages(data, start, metadata, type):
     return pages
 
 
+def is_unsigned(element):
+    """Whether these are numbers of 32 or 64 bits without a sign."""
+    return element.get(6) in (13, 14)
+
+
 def bound(data, element):
     """A value from the statistics."""
     type = element[1]
-    if type == INT64 and element.get(6) == 14:
+    if is_unsigned(element):
         return int.from_bytes(data, "little")
     if type == FIXED:
         return int.from_bytes(data, "big", signed=True)

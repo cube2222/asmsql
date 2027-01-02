@@ -1501,8 +1501,7 @@ impl<'a> SortedGroups<'a> {
         if let Some(on_disk) = self.on_disk
             && on_disk.has_ranges(writers.iter().flat_map(Writer::chunks), of_texts)?
         {
-            // The rows in memory have the addresses of these.
-            let (ranges, _texts) = rows::to_ranges(writers, options.threads, cancel)?;
+            let ranges = rows::to_ranges(writers, options.threads, cancel)?;
             let done = match sort::on_disk::parts_of(on_disk, ranges) {
                 Some((split, writers)) => in_parts(&adding, on_disk, split, writers, cancel)?,
                 None => vec![],

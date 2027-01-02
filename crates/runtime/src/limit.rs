@@ -67,6 +67,8 @@ struct Counter {
 struct AllLater {
     count: usize,
     bytes: usize,
+    /// How many threads are [about to write](QueryMemory::writing) something.
+    writing: usize,
     /// See [`QueryMemory::cancel_waiting`].
     cancel: Option<Cancel>,
 }
@@ -138,11 +140,10 @@ impl QueryMemory {
         self.most.load(Relaxed)
     }
 
-    /// Returns how much is in use after that.
-    fn add(&self, bytes: usize) -> usize {
-        let used = self.counter.used.fetch_add(bytes, Relaxed) + bytes;
-        self.most.fetch_max(used, Relaxed);
-        used
+    /// Returns whether there was so much left.
+    fn add(&self, bytes: usize, limit: usize) -> bool {
+        let before = self.counter.used.try_update(Relaxed, Relaxed, |used| Some(used + bytes).filter(|used| *used <= limit));
+        before.inspect(|before| _ = self.most.fetch_max(before + bytes, Relaxed)).is_ok()
     }
 
     /// Whether at least so many percent of it are in use, without what's only for writing.
@@ -170,43 +171,47 @@ impl QueryMemory {
     }
 
     pub fn reserve(&self, bytes: usize) -> Result<Reservation<'_>> {
-        self.take(bytes, self.limit_without_writing())?;
+        self.take(bytes)?;
         Ok(Reservation { memory: self, bytes })
     }
 
-    /// Only for what's gone as soon as it's written.
+    /// Only for what's gone as soon as it's written. It never waits for other threads that write something, because these may need memory for that as well.
     pub fn reserve_for_writing(&self, bytes: usize) -> Result<Reservation<'_>> {
-        self.take(bytes, self.limit)?;
+        self.take_or(bytes, self.limit, false)?;
         Ok(Reservation { memory: self, bytes })
     }
 
-    fn take(&self, bytes: usize, limit: usize) -> Result<()> {
-        if self.add(bytes) <= limit {
-            return Ok(());
-        }
-        self.counter.used.fetch_sub(bytes, Relaxed);
-        self.take_later(bytes, limit)
+    /// As long as this is there, others that need memory wait for this thread, because it's about to give back a lot by writing something. Until then, it may only take what's
+    /// [for writing](Self::reserve_for_writing).
+    pub fn writing(&self) -> Writing<'_> {
+        self.counter.later.lock().unwrap().writing += 1;
+        Writing(&self.counter)
+    }
+
+    fn take(&self, bytes: usize) -> Result<()> {
+        self.take_or(bytes, self.limit_without_writing(), true)
+    }
+
+    fn take_or(&self, bytes: usize, limit: usize, waits_for_writing: bool) -> Result<()> {
+        if self.add(bytes, limit) { Ok(()) } else { self.take_later(bytes, limit, waits_for_writing) }
     }
 
     /// If there's too little memory, but some comes back later, that's worth waiting for. It never takes forever, because whoever has that memory only waits for the disk.
     #[cold]
-    fn take_later(&self, bytes: usize, limit: usize) -> Result<()> {
+    fn take_later(&self, bytes: usize, limit: usize, waits_for_writing: bool) -> Result<()> {
         let mut is_there = false;
-        self.wait_until(|| {
-            is_there = self.add(bytes) <= limit;
-            if !is_there {
-                self.counter.used.fetch_sub(bytes, Relaxed);
-            }
+        self.wait_until(waits_for_writing, || {
+            is_there = self.add(bytes, limit);
             is_there
         })?;
         if is_there { Ok(()) } else { Err(Error::QueryMemory(self.limit)) }
     }
 
-    /// Waits until this is true, but only for as long as any memory comes back later.
-    fn wait_until(&self, mut is_enough: impl FnMut() -> bool) -> Result<()> {
+    /// Waits until this is true, but only for as long as any memory comes back later. That can include what other threads are about to write.
+    fn wait_until(&self, waits_for_writing: bool, mut is_enough: impl FnMut() -> bool) -> Result<()> {
         let mut later = self.counter.later.lock().unwrap();
         // The lock is there meanwhile, so nothing can come back between looking and waiting.
-        while !is_enough() && later.count > 0 {
+        while !is_enough() && (later.count > 0 || waits_for_writing && later.writing > 0) {
             if later.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
                 return Err(Error::Cancelled);
             }
@@ -217,7 +222,7 @@ impl QueryMemory {
 
     /// The same until less than so many percent of it are in use.
     pub fn wait_below(&self, percent: usize) -> Result<()> {
-        if self.is_over(percent) { self.wait_until(|| !self.is_over(percent)) } else { Ok(()) }
+        if self.is_over(percent) { self.wait_until(false, || !self.is_over(percent)) } else { Ok(()) }
     }
 
     /// For something that isn't there yet.
@@ -229,7 +234,7 @@ impl QueryMemory {
     /// doesn't return an error, see [`fail`].
     pub fn keep(&self, bytes: usize) {
         if bytes > 0 {
-            self.take(bytes, self.limit_without_writing()).unwrap_or_else(|error| fail(error));
+            self.take(bytes).unwrap_or_else(|error| fail(error));
             self.kept.fetch_add(bytes, Relaxed);
         }
     }
@@ -331,9 +336,19 @@ impl Drop for Later {
     }
 }
 
+/// See [`QueryMemory::writing`].
+pub struct Writing<'a>(&'a Counter);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.later.lock().unwrap().writing -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
 impl Memory for QueryMemory {
     fn take(&self, bytes: usize) -> extension::Result<()> {
-        QueryMemory::take(self, bytes, self.limit_without_writing())?;
+        QueryMemory::take(self, bytes)?;
         self.kept.fetch_add(bytes, Relaxed);
         Ok(())
     }
@@ -414,8 +429,19 @@ mod tests {
         memory.keep_for_writing(0);
         // Without anything that comes back, nobody waits.
         assert!(matches!(memory.reserve(601), Err(Error::QueryMemory(1000))) && memory.wait_below(10).is_ok());
+        // A thread that's about to write something gives back memory soon. But others that do so as well don't wait for it, because it could wait for them, too.
+        let writing = memory.writing();
+        assert!(memory.reserve_for_writing(601).is_err() && memory.wait_below(10).is_ok());
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| memory.reserve(601).map(Reservation::keep));
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!waiting.is_finished());
+            memory.give_back_reserved(400);
+            drop(writing);
+            assert!(matches!(waiting.join().unwrap(), Ok(601)));
+        });
         // And not if the query is cancelled.
-        let _never = memory.reserve(600).unwrap().for_later();
+        let _never = memory.reserve(399).unwrap().for_later();
         cancel.cancel();
         assert!(matches!(memory.reserve(1), Err(Error::Cancelled)) && matches!(memory.wait_below(10), Err(Error::Cancelled)));
     }

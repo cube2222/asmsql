@@ -39,6 +39,7 @@ impl Drop for TextChunk<'_> {
 
 // The pointers are to memory that it owns.
 unsafe impl Send for Texts<'_> {}
+unsafe impl Sync for Texts<'_> {}
 
 /// Texts that threads have left because others still have their addresses. They count until someone takes them.
 pub struct LeftTexts<'a> {

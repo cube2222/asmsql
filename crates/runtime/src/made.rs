@@ -277,6 +277,8 @@ impl<'a> Writer<'_, 'a> {
         let count = made.texts.len();
         self.ended = count;
         in_memory.fetch_add(size(made, count - 1), Relaxed);
+        // Each column gives back some memory, and the strings are last.
+        let _writing = memory.writing();
         let mut is_over = on_disk.from == 0 || memory.is_over(on_disk.from) || in_memory.load(Relaxed) > on_disk.most;
         while is_over && self.written < count {
             let bytes = size(made, self.written);

@@ -100,14 +100,14 @@ impl<'a> OnDisk<'a> {
     /// # Safety
     /// Their texts have to be there.
     unsafe fn write(&self, chunks: Vec<Chunk<'a>>) -> Result<Block> {
-        let rows = chunks.into_iter().map(|Chunk { memory, used, reservation, .. }| Rows { memory, bytes: used, reservation }).collect();
+        let rows = chunks.into_iter().map(|Chunk { memory, used, reservation, .. }| Rows { memory, bytes: used, reservation, texts: None }).collect();
         let block = unsafe { self.spill.write(rows, self.texts_at())? };
         self.spill.wait_for_memory(NEARLY_FULL)?;
         Ok(block)
     }
 
     fn read(&self, block: Block) -> Result<Chunk<'a>> {
-        let Rows { mut memory, bytes, reservation } = self.spill.read(block, self.texts_at())?;
+        let Rows { mut memory, bytes, reservation, .. } = self.spill.read(block, self.texts_at())?;
         if !self.with_room.is_empty() {
             // A text that could be replaced had a room for that, which isn't there anymore. 1 stands for none.
             for group in memory[..bytes / 8].chunks_exact_mut(self.size / 8) {

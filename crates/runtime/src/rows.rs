@@ -183,19 +183,21 @@ pub struct Chunk<'a> {
     /// Where rows start that are from somewhere else in the table than those before.
     starts: Vec<usize>,
     _reservation: Reservation<'a>,
+    /// See [`OnDiskRows::texts`].
+    _texts: Option<Arc<Texts<'a>>>,
 }
 
 impl<'a> Chunk<'a> {
     pub fn new(numbers: usize, memory: &'a QueryMemory) -> Result<Self> {
         let reservation = memory.reserve((numbers + CHUNK_SLACK) * 8)?;
-        Ok(Chunk { numbers: Vec::with_capacity(numbers + CHUNK_SLACK), starts: vec![0], _reservation: reservation })
+        Ok(Chunk { numbers: Vec::with_capacity(numbers + CHUNK_SLACK), starts: vec![0], _reservation: reservation, _texts: None })
     }
 
-    /// Rows that were on disk, or are the same as if they had been. Their texts come right after them.
-    pub fn from_disk(OnDiskRows { memory, bytes, reservation }: OnDiskRows<'a>) -> Self {
+    /// Rows that were on disk, or are the same as if they had been. Their texts are there for as long as they are.
+    pub fn from_disk(OnDiskRows { memory, bytes, reservation, texts }: OnDiskRows<'a>) -> Self {
         let mut memory = ManuallyDrop::new(memory);
         let numbers = unsafe { Vec::from_raw_parts(memory.as_mut_ptr().cast(), bytes / 8, memory.capacity()) };
-        Chunk { numbers, starts: vec![0], _reservation: reservation }
+        Chunk { numbers, starts: vec![0], _reservation: reservation, _texts: texts }
     }
 
     /// Without the reservation.
@@ -763,15 +765,13 @@ pub fn collect(shared: &Results, writers: Vec<Writer>, options: &Options, cancel
     Ok(rows.in_order(pieces).slice(*offset..shared.needed))
 }
 
-/// What each thread has left goes to its ranges as well. Their texts are in the second part.
-pub fn to_ranges<'a>(writers: Vec<Writer<'a>>, threads: usize, cancel: &Cancel) -> Result<(Vec<RangeWriter<'a, 'a>>, Vec<Texts<'a>>)> {
-    let done = in_parallel(threads.min(writers.len()).max(1), writers.into_iter(), cancel, || Ok(vec![]), |done, mut writer| {
-        let mut ranges = writer.ranges.take().expect("all writers have one");
-        ranges.take(&mut writer.chunks, &mut writer.texts)?;
-        done.push((ranges, writer.texts));
+/// What each thread has left goes to its ranges as well.
+pub fn to_ranges<'a>(writers: Vec<Writer<'a>>, threads: usize, cancel: &Cancel) -> Result<Vec<RangeWriter<'a, 'a>>> {
+    let done = in_parallel(threads.min(writers.len()).max(1), writers.into_iter(), cancel, || Ok(vec![]), |done, writer| {
+        done.push(writer.ranges.expect("all writers have one").finish(writer.chunks, writer.texts)?);
         Ok(())
     })?;
-    Ok(done.into_iter().flatten().unzip())
+    Ok(done.into_iter().flatten().collect())
 }
 
 /// How many numbers a thread passes on as one part, unless it's the last one.
@@ -827,8 +827,7 @@ impl<'t, 'a> PassingOn<'t, 'a> {
 
 /// The same if some rows are on disk.
 fn sorted_on_disk<'a>(shared: &Results<'a>, on_disk: &'a SortOnDisk<'a>, writers: Vec<Writer<'a>>, options: &Options, cancel: &Cancel) -> Result<Rows> {
-    // The rows in memory have the addresses of these.
-    let (ranges, _texts) = to_ranges(writers, options.threads, cancel)?;
+    let ranges = to_ranges(writers, options.threads, cancel)?;
     let (parts, texts) = match shared.windows() {
         Some((order, windows)) => {
             let calculation = sort::Calculation::new(shared, order, windows);

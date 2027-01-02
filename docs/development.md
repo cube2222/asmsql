@@ -51,10 +51,10 @@ Before the first version, we built the archive with exactly the settings of the 
 
 ## Starting without anything in memory
 
-A query needs 2 to 3 MB of the program's 36 MB. So release builds put the functions of typical queries at its start, which takes the first run of `SELECT 1` from 224 to 36 ms on a disk with 125 MB/s. Without that, they're all over the program, and the system reads nearly all of it in 240 pieces, one after the other.
+A query needs 2 to 3 MB of the program's 36 MB. So release builds put the functions of typical queries at its start, which takes the first run of `SELECT 1` from 224 to 36 ms on a disk with 125 MB/s, and saves [about 150 ms for other queries](research/20270102-cold-runs.md#loading-the-program). Without that, they're all over the program, and the system reads nearly all of it in 240 pieces, one after the other.
 
 - **`scripts/first_functions/list.txt`** says which ones these are, and `scripts/lld-cc.sh` tells the linker. It's only a hint. A function that isn't in there works as well, but is read on its own. So the list can be older than the code: after a day with very many changes, 6% of its functions were gone.
-- **`scripts/first_functions/remake.py <program>`** makes it again in two minutes, on Linux. With `--check`, it only says how many functions are missing.
+- **`scripts/first_functions/remake.py <program>`** makes it again in a few seconds, on Linux. With `--check`, it only says how many functions are missing. It runs 15 queries over tables of a shop that it makes itself. They are about what people do with any data, and never come from a benchmark, so that benchmarks stay a fair test.
 - **It also works on the Mac:** on a MacBook Air with an M4, a cold start takes 45 instead of 73 ms (medians of 10 rounds in turns, with `sudo purge` before each), and a warm one as long as before. 90% of the functions in the list are within 8.8 MB there, instead of 32.7. Nobody has looked into why the others are still spread out.
 - **To measure it,** take the program out of memory with `posix_fadvise(DONTNEED)` after `fdatasync`, and look at the page faults and the bytes read (`getrusage`), not only at the time. That doesn't work while the program is running, or for a file that was just written.
 

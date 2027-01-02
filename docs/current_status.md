@@ -24,7 +24,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 1. What's running now.
 2. Q72 and Q21 of TPC-DS are fast again, and we know why Q62 isn't. [Grouping before joins](research/20261228-planning.md) could gain far more: always grouping first takes 67 instead of 93 ms for a large Q62, and 67 instead of 104 for Q22, but the trials that decide about it hardly ever choose it. That needs a design of its own. A first attempt is parked as `d09edd2d`. Grouping on many cores comes when the machine with 32 cores runs the next time.
-3. The [interactive mode](architecture/overview.md) and the Homebrew tap are done. Both have to be tried on a Mac: option and cmd with the arrows and backspace in Terminal.app, iTerm2 and Ghostty, `asmsql > file`, Ctrl-C during a long query, Ctrl-Z and `fg`, and `crates/cli/tests/session.rs`. Remembering how a PostgreSQL server lets us in is done as well.
+3. The [interactive mode](architecture/overview.md) and the Homebrew tap are done. Option and cmd with the arrows work in Kuba's terminal. What's left to try on a Mac: backspace with them, other terminals, `asmsql > file`, Ctrl-C during a long query, Ctrl-Z and `fg`, and `crates/cli/tests/session.rs`. Remembering how a PostgreSQL server lets us in is done as well.
 4. The small changes that Kuba agreed to are done.
 5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
 6. A type for UUIDs is done.

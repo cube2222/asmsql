@@ -154,6 +154,8 @@ pub enum Error {
     /// The same if there's a disk for what doesn't fit, but not for this.
     #[error("the query needs more than the limit of {} MB of memory. {what}", .limit >> 20)]
     MustFit { limit: usize, what: MustFit },
+    #[error("the query needs more than the limit of {} MB of the disk", .0 >> 20)]
+    DiskLimit(u64),
     #[error("a text has more than 4 GB")]
     TextTooLong,
     #[error("a list has more than 4 GB")]
@@ -585,7 +587,7 @@ impl Engine {
         let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
         let recording = record.clone().map(|record| cancel.recording(record));
         let cancel = recording.as_ref().unwrap_or(cancel);
-        let memory = QueryMemory::new(self.options.query_memory);
+        let memory = QueryMemory::new(self.options.query_memory).with_disk(opened.bytes_on_disk(), self.options.spill.limit);
         // Without all files, some of the rows would have to be written twice if it starts again.
         let growing = if to.is_none() { self.only_files(statement, opened, cancel)? } else { None };
         let (mut tables, mut started) = (vec![], None);

@@ -448,6 +448,30 @@ fn what_has_to_fit() {
     }
 }
 
+/// How much of the disk a query may take at the same time. That includes temporary tables of the statements before it, as long as they're there.
+#[test]
+fn limits_of_the_disk() {
+    let table = table();
+    let run = |sql: &str, limit: Option<u64>| {
+        let fake = Arc::new(Fake::default());
+        let spill = SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), limit, ..Default::default() };
+        let result = query_in_time(&engine_with(40, spill, &table), sql, 60);
+        (result.map(|result| numbers(&result)), fake.written.load(Relaxed) as u64)
+    };
+    let groups = "SELECT count(*), sum(s) FROM (SELECT t, sum(v) AS s FROM t GROUP BY t)";
+    let other = "CREATE TEMP TABLE w AS SELECT v, k, t FROM t";
+    let (expected, of_groups) = run(groups, None);
+    let of_other = run(&format!("{other}; SELECT 1"), None).1;
+    // About half of what the groups write is there at the same time.
+    let most = of_other + of_groups / 4;
+    assert_eq!(run(groups, Some(most)).0.unwrap(), expected.unwrap());
+    assert_eq!(run(&format!("{other}; DROP TABLE w; {groups}"), Some(most)).0.unwrap(), run(groups, None).0.unwrap());
+    for (sql, limit) in [(groups, of_groups / 4), (&format!("{other}; SELECT 1"), of_other / 4), (&format!("{other}; {groups}"), most)] {
+        let error = run(sql, Some(limit)).0.unwrap_err();
+        assert!(matches!(error, Error::DiskLimit(most) if most == limit), "{sql}: {error}");
+    }
+}
+
 /// Results that other parts of the statement read, with too little memory for them. They have to be the same as with enough of it.
 #[test]
 fn stored_results_that_do_not_fit() {
@@ -787,6 +811,7 @@ fn uneven_tables() {
                 least: *random.pick(&[1, 64 << 10, 4 << 20]),
                 block: block..=block * *random.pick(&[1, 8]),
                 zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
+                limit: None,
             };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 100, 1000]));
             let what = format!("{threads} threads, {megabytes} MB, {groups:?}, from {}, at least {}, blocks of {:?}, zstd {:?}", spill.from, spill.least, spill.block, spill.zstd);
@@ -878,6 +903,7 @@ fn uneven_sorts() {
                 least: *random.pick(&[1, 64 << 10, 4 << 20]),
                 block: block..=block * *random.pick(&[1, 8]),
                 zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
+                limit: None,
             };
             let sort = SortOptions { part_size: *random.pick(&[100, 1 << 12, 1 << 16]), largest_range: *random.pick(&[usize::MAX, usize::MAX, 300_000, 5000]), ..Default::default() };
             let (threads, megabytes) = (1 + random.below(4), *random.pick(&[4, 10, 30, 100, 1000]));
@@ -1320,6 +1346,7 @@ fn uneven_joins() {
                 least: *random.pick(&[1, 64 << 10, 4 << 20]),
                 block: block..=block * *random.pick(&[1, 8]),
                 zstd: *random.pick(&[UseZstd::IfBusy, UseZstd::IfBusy, UseZstd::Always, UseZstd::Never]),
+                limit: None,
             };
             let is_random = random.below(2) == 0;
             let rule = if is_random { crate::orders::random_rule(random.next()) } else { JoinOptions::default().rule };

@@ -1,6 +1,6 @@
 //! The limit for the memory of a query.
 
-use crate::{Error, Result, broken::fail, schedule::Cancel};
+use crate::{Error, Result, broken::fail, schedule::Cancel, spill::DiskUse};
 pub use extension::{Buffer, Memory, ReadMemory};
 use extension::grouped;
 use std::{
@@ -20,6 +20,7 @@ pub struct QueryMemory {
     /// How much of the limit is only for writing something to disk. Otherwise, there could be nothing left for that, although it gives back much more.
     for_writing: AtomicUsize,
     must_fit: Mutex<Option<MustFit>>,
+    disk_use: Arc<DiskUse>,
     /// The first problem of the disk that rows went to.
     disk_error: Mutex<Option<Error>>,
 }
@@ -72,7 +73,16 @@ struct AllLater {
 
 impl QueryMemory {
     pub fn new(limit: usize) -> Self {
-        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), kept: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), must_fit: Mutex::default(), disk_error: Mutex::default() }
+        QueryMemory { counter: Arc::default(), most: AtomicUsize::new(0), kept: AtomicUsize::new(0), limit, for_writing: AtomicUsize::new(0), must_fit: Mutex::default(), disk_use: DiskUse::new(0, None).into(), disk_error: Mutex::default() }
+    }
+
+    /// The same with a limit for what's on the disk, where others have some of it already.
+    pub fn with_disk(self, used: u64, limit: Option<u64>) -> Self {
+        QueryMemory { disk_use: DiskUse::new(used, limit).into(), ..self }
+    }
+
+    pub fn disk_use(&self) -> &Arc<DiskUse> {
+        &self.disk_use
     }
 
     pub fn limit(&self) -> usize {

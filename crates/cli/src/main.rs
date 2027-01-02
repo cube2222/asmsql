@@ -23,7 +23,7 @@ use std::{
 };
 use table::{Look, printable_lines};
 
-const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--spill <folder>] [--sample <rows>] [--no-folders] [--no-init] [--union-by-name] [--time-zone <name>] <statements>
+const USAGE: &str = "usage: asmsql [--help] [--version] [--timing] [--record] [--without <optimization>] [--groups-first <always or never>] [--query-memory <megabytes>] [--spill <folder>] [--spill-limit <megabytes>] [--sample <rows>] [--no-folders] [--no-init] [--union-by-name] [--time-zone <name>] <statements>
 
 There can be several statements with semicolons in between: queries, COPY, CREATE VIEW, DROP VIEW, ATTACH, DESCRIBE,
 EXPLAIN and EXPLAIN ANALYZE. If one of them fails, those after it don't run. Views are gone at the end.
@@ -50,7 +50,8 @@ PARTITION_BY (a, b)), it's a folder with files such as 'a=1/b=2/data_0.parquet'.
 's3://bucket/result.parquet'.
 Groups, sorting, joins and the result may take half of the machine's memory, unless there's another limit. With --spill,
 groups, sorted rows and joined tables that don't fit go to a folder while the query runs. Its files have no names, and are
-gone after that. The result still has to fit, unless COPY writes it to a file.
+gone after that. They can take as much of the disk as there is, unless there's a limit as well with --spill-limit. The result
+still has to fit, unless COPY writes it to a file.
 Timestamps with a time zone are shown in the one of the machine, or in another one such as Europe/Warsaw.
 With --record, it says what it decided while the query ran. To see what a decision is worth, --without leaves out an
 optimization as it's called there, and --groups-first says whether rows are grouped before a join.";
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
     if let Some(folder) = take_value(&mut args, "--spill") {
         options.spill.to = Some(Arc::new(Folder(folder.into())));
     }
+    options.spill.limit = take_number(&mut args, "--spill-limit").map(|megabytes| (megabytes as u64) << 20);
     if let Some(rows) = take_number(&mut args, "--sample") {
         of_lines.sample = rows;
     }
@@ -154,6 +156,7 @@ fn main() -> ExitCode {
         match error {
             runtime::Error::QueryMemory(_) if !can_spill => eprintln!("With `--spill <folder>`, groups, sorted rows and joined tables that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit."),
             runtime::Error::QueryMemory(_) | runtime::Error::MustFit { .. } => eprintln!("`--query-memory <MB>` changes the limit."),
+            runtime::Error::DiskLimit(_) => eprintln!("`--spill-limit <MB>` changes the limit."),
             _ => {}
         }
         return ExitCode::FAILURE;

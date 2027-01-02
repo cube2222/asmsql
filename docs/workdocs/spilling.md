@@ -567,4 +567,4 @@ What follows is the design from before.
 ## Agreed
 
 - **The flag takes a folder,** as in `asmsql --spill /mnt/fast "..."`, and has no default. `/tmp` is in memory on many Linux systems, so writing there would do the opposite. If a query fails for lack of memory, the message mentions the flag.
-- **There's no limit for how much of the disk a query takes,** because it's all given back at the end. DuckDB takes up to 90% of what's free.
+- **By default, there's no limit for how much of the disk a query takes,** because it's all given back at the end. DuckDB takes up to 90% of what's free. `--spill-limit <megabytes>` sets one.

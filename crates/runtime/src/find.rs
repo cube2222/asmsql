@@ -66,6 +66,11 @@ impl Opened {
     pub fn stored_bytes(&self) -> usize {
         self.temporary.values().map(|(_, bytes)| bytes).sum()
     }
+
+    /// The same for the disk.
+    pub fn bytes_on_disk(&self) -> u64 {
+        self.temporary.values().map(|(table, _)| if let Table::Memory(table) = &**table { table.bytes_on_disk() } else { 0 }).sum()
+    }
 }
 
 #[derive(Clone)]

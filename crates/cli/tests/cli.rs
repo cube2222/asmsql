@@ -114,6 +114,8 @@ fn results_on_disk() {
     let folder = std::env::temp_dir();
     let output = run(&["--query-memory", "40", "--spill", folder.to_str().unwrap()]);
     assert!(output.status.success() && output.stdout == expected.stdout, "{}", String::from_utf8_lossy(&output.stderr));
+    let output = run(&["--query-memory", "40", "--spill", folder.to_str().unwrap(), "--spill-limit", "5"]);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "error: the query needs more than the limit of 5 MB of the disk\n`--spill-limit <MB>` changes the limit.\n");
 }
 
 #[test]

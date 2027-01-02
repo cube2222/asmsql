@@ -441,6 +441,10 @@ impl MemoryTable {
         MemoryTable { names, composite, numbers_rows: true, ..table }
     }
 
+    pub(crate) fn bytes_on_disk(&self) -> u64 {
+        self.on_disk.as_ref().map_or(0, |store| store.on_disk())
+    }
+
     /// For the results of queries that have some of these columns.
     pub(crate) fn without_rows(outputs: &[usize], all: &[Type]) -> Self {
         let mut columns = vec![None; all.len()];

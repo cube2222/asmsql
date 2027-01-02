@@ -5,7 +5,7 @@ asmsql is a command-line SQL query engine, which you can use to query data acros
 * JIT-compilation of the hot path into ARM64 machine code
   * a typical TPC-DS query uses ~56 machine code kernels, all compiled in around 2 ms
 * adaptive query plan adjustments based on live metrics
-* much better performance than other similar engines (DuckDB, DataFusion, clickhouse-local), see [benchmarks](#benchmarks)
+* comparable or better performance than other similar engines (DuckDB, DataFusion, clickhouse-local), see [benchmarks](#benchmarks)
 
 Semantics-wise, it has a decent coverage of SQL syntax, including some less common constructs - subqueries, window functions, recursive queries, joins with ASOF, JSON, time zones, even lambdas. See the full feature-set in [features](docs/features.md).
 

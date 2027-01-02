@@ -33,6 +33,25 @@ One numbered step per scan, in the order in which they ran. Details are indented
 - **Rare lines** (writing to disk, questions to PostgreSQL, a part that runs again, rules of the optimizer) are details of the step that they belong to, or a line of their own between steps, such as `pick next table`.
 - It fits into 100 columns. Longer details wrap with their indentation.
 
+## EXPLAIN and EXPLAIN ANALYZE
+
+`EXPLAIN` stays a tree, but with lines that show what belongs to what, and without the two sentences around it:
+
+```
+sort by sum(l_extendedprice * (1.00 - l_discount)) DESC
+└─ group by n_name: count(*), sum(l_extendedprice * (1.00 - l_discount))
+   └─ join (order picked at runtime) on l_orderkey = o_orderkey AND o_custkey = c_custkey AND c_nationkey = n_nationkey
+      ├─ scan lineitem   6,001,215 rows, 3/16 columns
+      ├─ scan orders     1,500,000 rows, 3/9 columns
+      │    where o_orderdate >= '1995-01-01'
+      ├─ scan customer   150,000 rows, 3/8 columns
+      │    where c_mktsegment = 'BUILDING'
+      └─ scan nation     25 rows, 2/4 columns
+           where n_name IN ('BRAZIL', 'FRANCE', 'GERMANY')
+```
+
+`EXPLAIN ANALYZE` prints this tree, then the steps as in `.record`, and then `total 34.1 ms, compile 3.0 ms (46 kernels)`.
+
 ## Wording
 
 It should read like the output of `psql`, DuckDB or `git`. Read Kuba's [guide to text that looks like AI](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) first. It's about interfaces, but sections 2 and 7 are about text, and its summary is the test for each string: does the person who uses the tool need it? If not, it goes.

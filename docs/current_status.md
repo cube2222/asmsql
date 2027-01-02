@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** the second half of [the interactive mode](workdocs/interactive.md), why three queries of TPC-DS got slower, and the small changes that Kuba agreed to.
 
-**The whole suite** passed on 2027-01-01, with 1,539 tests, after subqueries over lists became functions of the list. Two tests still expected a join there, and passed once they were changed. `scripts/on_disk.py` found no differences either, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
+**The whole suite** passed on 2027-01-02, with 1,563 tests, after sessions, tables in a terminal, and short runs of dictionary codes in one step each. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
 **The last long run of the random tests** was on 2027-01-01, the third one of that day, with 4,064 runs of 582 tests. It found no mistake in the engine. The next one comes after a few more merges.
 

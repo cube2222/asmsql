@@ -1,6 +1,6 @@
 //! PostgreSQL as a [kind of source](SourceKind) of the engine: `ATTACH 'postgres://...' AS shop`.
 
-use crate::{Environment, Error, Query, RemoteTable, Server, Settings, catalog::{self, LISTED, Name}, scan::{BEGIN, CONNECTIONS, Snapshot}};
+use crate::{Environment, Error, Memory, Query, RemoteTable, Server, Settings, catalog::{self, LISTED, Name}, scan::{BEGIN, CONNECTIONS, Snapshot}};
 use extension::{Asked, BoxFuture, GivenOption, Listed, Result, Setting, Source, SourceKind, SourceNames, Table, WrongOption, Zone};
 use std::sync::Arc;
 use tokio::runtime::Handle;
@@ -8,8 +8,11 @@ use tokio::runtime::Handle;
 /// How many connections somebody can ask for. PostgreSQL itself allows 100 for everybody, unless it's told otherwise.
 const MOST_CONNECTIONS: i64 = 64;
 
-/// It has nothing to remember.
-pub struct Postgres;
+#[derive(Default)]
+pub struct Postgres {
+    /// Where to write down how servers let us in, if at all.
+    pub memory: Option<Memory>,
+}
 
 impl From<Error> for extension::Error {
     fn from(error: Error) -> Self {
@@ -22,21 +25,30 @@ fn connections(option: &GivenOption) -> Option<usize> {
     if let Setting::Number(number @ 1..=MOST_CONNECTIONS) = option.setting { Some(number as usize) } else { None }
 }
 
+fn option<'a>(options: &'a [GivenOption], name: &str) -> Option<&'a GivenOption> {
+    options.iter().find(|option| option.name == name)
+}
+
 impl SourceKind for Postgres {
     fn names(&self) -> &'static SourceNames {
-        &SourceNames { schemes: &["postgres", "postgresql"], options: &[("connections", &[])], query: Some("postgres_query") }
+        &SourceNames { schemes: &["postgres", "postgresql"], options: &[("connections", &[]), ("remember", &[])], query: Some("postgres_query") }
     }
 
     fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
-        match options.iter().position(|option| connections(option).is_none()) {
-            Some(number) => Err(WrongOption { number, why: format!("It has to be a number from 1 to {MOST_CONNECTIONS}") }),
-            None => Ok(()),
+        for (number, option) in options.iter().enumerate() {
+            match option.name {
+                "remember" if option.setting.as_bool().is_none() => return Err(WrongOption { number, why: "It has to be true or false".into() }),
+                "connections" if connections(option).is_none() => return Err(WrongOption { number, why: format!("It has to be a number from 1 to {MOST_CONNECTIONS}") }),
+                _ => {}
+            }
         }
+        Ok(())
     }
 
     fn attach(&self, url: &str, options: &[GivenOption]) -> Result<Arc<dyn Source>> {
-        let server = Server::new(Settings::new(url, "asmsql", &Environment::of_process())?)?;
-        Ok(Arc::new(Database { server: Arc::new(server), connections: options.first().and_then(connections).unwrap_or(CONNECTIONS) }))
+        let remembers = option(options, "remember").and_then(|option| option.setting.as_bool()).unwrap_or(true);
+        let server = Server::new(Settings::new(url, "asmsql", &Environment::of_process())?)?.with_memory(self.memory.clone().filter(|_| remembers));
+        Ok(Arc::new(Database { server: Arc::new(server), connections: option(options, "connections").and_then(connections).unwrap_or(CONNECTIONS) }))
     }
 }
 

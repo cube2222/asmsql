@@ -21,7 +21,7 @@ part     about 256 KB of whole rows, as they came
 batch    a kernel for exactly these columns goes through the rows
 ```
 
-1. **Connecting** (`settings.rs`, `server.rs`, `login/`, `tls/`). Settings mean the same as for `psql`. The first connection finds out how the server lets us in, and all others send everything at once, without waiting until they're asked. Connections are kept for the next statement, without a transaction.
+1. **Connecting** (`settings.rs`, `server.rs`, `login/`, `tls/`). Settings mean the same as for `psql`. The first connection finds out how the server lets us in, and all others send everything at once, without waiting until they're asked. Connections are kept for the next statement, without a transaction. The next call [knows most of it as well](#what-the-next-call-knows).
 2. **The catalog** (`catalog.rs`). Types, keys and the number of pages are certain. The rest are estimates, which may decide what's faster, but never what's in the result. Types that we don't have are text (`types.rs`).
 3. **Conditions** (`conditions.rs`) have parameters, so nothing has to be escaped. Texts are compared by their bytes, with `COLLATE "C"`. `is_exact` says whether exactly the right rows come.
 4. **Scanning** (`scan.rs`). The next range is always on its way already, and ranges grow until they take 100 ms. If the first rows may be enough, there's only one connection, and nothing is asked for ahead.
@@ -44,6 +44,18 @@ The engine asks a table for another one, which has groups or only the first rows
 - **Left out is everything that could mean something else:** sums of floats, groups by floats, a `numeric` without a scale, and conditions that aren't exact. Columns of other conditions become keys, and we filter the groups.
 - **Too many groups:** if a range had more than a tenth of its rows as groups, the rows come, as groups with one row each. Nobody else notices that.
 - **Groups or rows:** groups save bytes, but hardly any work. So over a network they are faster, and on the same machine often slower. For tables with at least 80 MB, that's measured: after the first ranges with groups, 100 pages come as rows, and then 500 on each connection if that didn't take twice as long. If a page takes less than 85% of the time then, all others come as rows. ([Measurements](../research/20261230-postgresql.md#groups-or-rows))
+
+## What the next call knows
+
+`~/.local/state/asmsql/postgres_servers` has a line for each server and `sslmode`: which address has answered, whether it encrypts, and which way of logging in it wanted (`memory.rs`). That saves up to [two round trips](../research/20261230-postgresql.md#what-the-next-call-knows) for the first connection of a call. Whoever uses the engine as a library has to say where that file is, or there's none. `ATTACH ... (REMEMBER false)` turns it off.
+
+**It's as safe as without the file,** also if somebody changes it, or is in between by now. It only leads to one attempt before all others, where we don't wait for some answers. If that fails, everything goes on as if there was no file, and then it's corrected.
+
+- **Only addresses that the name still has** are used, so the name is looked up first, as always. An old address can be somebody else's by now.
+- **Nothing secret is sent early.** With SCRAM, it's the first message, which only has a random number. The proof that we know the password comes once the server has offered exactly the same as before. A plain password waits until the server asks for it. Queries only come early if the server lets everybody in, which anybody in between could also claim, and not if `require_auth` or `channel_binding` rule it out.
+- **Encryption can only start earlier.** If there was none the last time, we still ask for it. If there is none anymore and `sslmode` allows that, there's a warning before we log in, because somebody in between could be the reason.
+- **What we accept doesn't depend on the file:** certificates, the server's own proof, and what kind of server it is.
+- **Certificates aren't in there.** With `sslmode=require`, knowing the last one would save a third round trip. But then the file would say who gets our queries before they have proven that they know the password.
 
 ## What's compiled at runtime
 

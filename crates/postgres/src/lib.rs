@@ -3,7 +3,7 @@
 //! **The protocol** knows nothing about our engine, and only passes on what a server sends:
 //!
 //! - [`Settings`] come from a URL, and from all other places where `psql` looks as well.
-//! - [`Server`] connects, with as few round trips as possible.
+//! - [`Server`] connects, with as few round trips as possible. With a [`Memory`], the next call of a program knows how a server lets us in.
 //! - [`Connection`] sends queries, several at once if that's possible, and returns [`Rows`] as whole buffers.
 //! - [`Canceller`] stops what a connection does.
 //!
@@ -30,6 +30,7 @@ mod error;
 pub mod groups;
 pub mod kernels;
 mod login;
+mod memory;
 mod messages;
 pub mod read;
 mod route;
@@ -49,6 +50,7 @@ pub use cancel::Canceller;
 pub use connection::{Connection, Event, Parameter, Query, Session, Table, Transaction};
 pub use environment::Environment;
 pub use error::{Error, Result, ServerError};
+pub use memory::Memory;
 pub use messages::{Column, Format};
 pub use rows::{Rows, SLACK};
 pub use secret::Secret;

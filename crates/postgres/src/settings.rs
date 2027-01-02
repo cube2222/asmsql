@@ -120,6 +120,16 @@ pub enum Mode {
     VerifyFull,
 }
 
+impl Mode {
+    /// As they're called in settings. The first one is the default.
+    pub(crate) const NAMES: [(&str, Mode); 6] =
+        [("prefer", Mode::Prefer), ("disable", Mode::Disable), ("allow", Mode::Allow), ("require", Mode::Require), ("verify-ca", Mode::VerifyAuthority), ("verify-full", Mode::VerifyFull)];
+
+    pub(crate) fn name(self) -> &'static str {
+        Mode::NAMES.iter().find(|(_, mode)| *mode == self).expect("all of them are there").0
+    }
+}
+
 /// Whose certificates are fine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Roots {

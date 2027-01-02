@@ -12,7 +12,7 @@ type Rows = Vec<Vec<Option<String>>>;
 fn run(sql: String, mut after: impl FnMut(usize) + Send + 'static) -> Result<Vec<Rows>, String> {
     let (sender, result) = channel();
     thread::spawn(move || {
-        let (engine, mut all) = (Engine::new(Options { threads: 4, ..Options::default() }).with_source(Source), vec![]);
+        let (engine, mut all) = (Engine::new(Options { threads: 4, ..Options::default() }).with_source(Source::default()), vec![]);
         let result = engine.run_all(&sql, &Cancel::new(), |result| {
             all.push(result.rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect()).collect());
             after(all.len());
@@ -97,7 +97,7 @@ fn several_scripts() {
     on_server("CREATE VIEW \"Other\".\"Some\" AS SELECT id FROM few");
     on_server("CREATE TABLE parts (id int) PARTITION BY RANGE (id)");
     on_server("CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM (1) TO (10)");
-    let engine = Engine::new(Options { threads: 4, ..Options::default() }).with_source(Source);
+    let engine = Engine::new(Options { threads: 4, ..Options::default() }).with_source(Source::default());
     let mut session = engine.session();
     let mut rows = |sql: &str| {
         let result = session.query_with(sql, &Cancel::new()).unwrap_or_else(|error| panic!("{sql}: {error}"));

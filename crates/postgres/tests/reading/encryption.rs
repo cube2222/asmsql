@@ -61,9 +61,9 @@ fn make_certificates(folder: &Path) {
 }
 
 /// Like the versions before 18, it only takes P-256 for the keys of a connection.
-static SERVER: LazyLock<Option<Postgres>> = LazyLock::new(|| start("ssl_groups = 'prime256v1'"));
+pub static SERVER: LazyLock<Option<Postgres>> = LazyLock::new(|| start("ssl_groups = 'prime256v1'"));
 
-fn start(options: &str) -> Option<Postgres> {
+pub fn start(options: &str) -> Option<Postgres> {
     if Command::new("openssl").arg("version").output().is_err() {
         eprintln!("Left out, because there's no openssl for making certificates");
         return None;
@@ -72,7 +72,7 @@ fn start(options: &str) -> Option<Postgres> {
 }
 
 /// The same host with a name, and with settings.
-fn with(server: &Postgres, user: &str, host: &str, settings: &str) -> String {
+pub fn with(server: &Postgres, user: &str, host: &str, settings: &str) -> String {
     let password = if user == "trusted" { String::new() } else { format!(":{ENCODED}") };
     format!("postgres://{user}{password}@{host}/postgres?hostaddr=127.0.0.1&port={}&{settings}", server.port)
 }
@@ -291,14 +291,15 @@ async fn round_trips() {
     }
 }
 
-/// Somebody in between has a certificate of their own, and passes on everything else. Without a file, we can't know that it isn't the server, but the password only works for that certificate.
-#[tokio::test(flavor = "multi_thread")]
-async fn somebody_in_between() {
-    let Some(server) = &*SERVER else { return };
+/// Somebody in between with a certificate of their own, who passes on everything else. They can also say that encryption may start without asking. Returns their port, and what they have read.
+pub async fn in_between(server: &Postgres, is_direct: bool) -> (u16, Arc<Mutex<Vec<u8>>>) {
     let certificate = CertificateDer::from_pem_file(server.folder.join("alone.crt")).unwrap();
     let key = PrivateKeyDer::from_pem_file(server.folder.join("alone.key")).unwrap();
     let provider = Arc::new(default_provider());
-    let config = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![certificate], key).unwrap();
+    let mut config = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![certificate], key).unwrap();
+    if is_direct {
+        config.alpn_protocols = vec![b"postgresql".to_vec()];
+    }
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.add(CertificateDer::from_pem_file(server.folder.join("root.crt")).unwrap()).unwrap();
     let client = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
@@ -309,11 +310,18 @@ async fn somebody_in_between() {
     tokio::spawn(async move {
         while let Ok((mut from, _)) = listener.accept().await {
             let mut to = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-            let (mut request, mut answer) = ([0; 8], [0]);
-            from.read_exact(&mut request).await.unwrap();
+            let (mut request, mut answer) = ([0, 0, 0, 8, 4, 210, 22, 47], [0]);
+            // That's how encryption starts.
+            from.peek(&mut answer).await.unwrap();
+            let is_asked = answer != [22];
+            if is_asked {
+                from.read_exact(&mut request).await.unwrap();
+            }
             to.write_all(&request).await.unwrap();
             to.read_exact(&mut answer).await.unwrap();
-            from.write_all(&answer).await.unwrap();
+            if is_asked {
+                from.write_all(&answer).await.unwrap();
+            }
             let from = TlsAcceptor::from(Arc::new(config.clone())).accept(from).await.unwrap();
             let to = TlsConnector::from(Arc::new(client.clone())).connect(ServerName::try_from("db.test").unwrap(), to).await.unwrap();
             let ((mut from_client, mut to_client), (mut from_server, mut to_server)) = (split(from), split(to));
@@ -330,6 +338,14 @@ async fn somebody_in_between() {
             }
         }
     });
+    (own, read)
+}
+
+/// Without a file, we can't know that it isn't the server, but the password only works for that certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn somebody_in_between() {
+    let Some(server) = &*SERVER else { return };
+    let ((own, read), port) = (in_between(server, false).await, server.port);
     let through = |settings: &str| with(server, "scram", "db.test", settings).replace(&port.to_string(), &own.to_string());
     let remote = Server::new(settings(&through("sslmode=require"))).unwrap();
     let error = remote.connect(&[Query::new("SELECT 'something private'")]).await.err().unwrap();

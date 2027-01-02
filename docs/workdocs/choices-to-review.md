@@ -12,6 +12,10 @@ Kuba went through the important ones on 2027-01-01, and the other 110 were remov
 
 - **In a session, a file isn't read again completely if it looks the same as before:** a local one if its size, its times and its number are the same, and one on S3 or the web if its `ETag` or date is. So only a file that changes without changing any of these would give an old result, such as on some network drives. If a local file was changed less than two seconds ago, or if a web server says neither, it's always read again. Opening every file again each time would be safer, but on S3, that's a request for each file and query.
 
+- **If a PostgreSQL server used to encrypt and doesn't anymore, that's a warning, and not an error,** if `sslmode` allows it, which is the default. It comes before we log in, and once such a connection has worked, it doesn't come again. `sslmode=require` makes it an error, as always. An error by default would be safer, but then a server that was changed on purpose needs another URL.
+
+- **What's remembered about PostgreSQL servers doesn't have their certificates.** With `sslmode=require`, that would save a third round trip for the first connection of a call. But whoever can change that file, and is between us and the server, could then read our queries.
+
 - **What somebody types in a session stays in `~/.local/state/asmsql/history`,** which only they can read, as in `psql` and DuckDB. Statements with a password in a URL, or with the word `password` anywhere, aren't written there. Other secrets are, such as a key that's compared with a column.
 
 ## Waiting for Kuba

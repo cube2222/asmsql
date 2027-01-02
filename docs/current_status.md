@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** why three queries of TPC-DS got slower, and remembering how a PostgreSQL server lets us in.
+**Running now:** why three queries of TPC-DS got slower.
 
 **The whole suite** passed on 2027-01-02, with 1,579 tests, after the interactive mode. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
@@ -24,7 +24,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 1. What's running now.
 2. Why Q72, Q21 and Q62 of TPC-DS [got slower](benchmarks-large.md#what-has-changed-since). For Q72, it's probably one of three changes to joins with two inequalities: `5d5659ef`, `7b7c718c` or `51269660`. It also shows with a single core, so it doesn't need the large machine. Grouping on many cores does, and comes when it runs the next time.
-3. The [interactive mode](architecture/overview.md) and the Homebrew tap are done. Both have to be tried on a Mac: option and cmd with the arrows and backspace in Terminal.app, iTerm2 and Ghostty, `asmsql > file`, Ctrl-C during a long query, Ctrl-Z and `fg`, and `crates/cli/tests/session.rs`. Next comes remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
+3. The [interactive mode](architecture/overview.md) and the Homebrew tap are done. Both have to be tried on a Mac: option and cmd with the arrows and backspace in Terminal.app, iTerm2 and Ghostty, `asmsql > file`, Ctrl-C during a long query, Ctrl-Z and `fg`, and `crates/cli/tests/session.rs`. Remembering how a PostgreSQL server lets us in is done as well.
 4. The small changes that Kuba agreed to are done.
 5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
 6. The type `FLOAT[768]`, and then a type for UUIDs.

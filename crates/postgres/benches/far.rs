@@ -1,4 +1,4 @@
-//! How long whole calls take if the server is far away, by the time that a round trip takes. It starts a server of its own.
+//! How long whole calls take if the server is far away, by the time that a round trip takes, and with or without what an earlier call has written down about the server. It starts a server of its own.
 //!
 //! ```text
 //! cargo bench -p postgres --bench far
@@ -8,7 +8,7 @@
 mod common;
 
 use common::{ENCODED, Postgres, ask, far_away, open};
-use postgres::Postgres as Source;
+use postgres::{Memory, Postgres as Source};
 use runtime::{Cancel, Engine, Options};
 use std::{fs::Permissions, os::unix::fs::PermissionsExt, process::Command, time::{Duration, Instant}};
 use tokio::runtime::Runtime;
@@ -46,8 +46,18 @@ fn main() {
             ask(&mut connection, sql).await.unwrap();
         }
     });
-    let engine = Engine::new(Options::default()).with_source(Source);
-    for (how, user, settings) in [("without a password or TLS", "trusted".to_string(), "sslmode=disable"), ("with SCRAM and TLS", format!("scram:{ENCODED}"), "sslmode=require")] {
+    let root = format!("sslmode=verify-ca&sslrootcert={}/server.crt", server.folder.display());
+    let scram = format!("scram:{ENCODED}");
+    let memory = Memory::new(server.folder.join("memory/servers"), |warning| panic!("{warning}"));
+    for (how, user, settings, memory) in [
+        ("without a password or TLS", "trusted", "sslmode=disable", None),
+        ("without a password or TLS, and known from before", "trusted", "sslmode=disable", Some(&memory)),
+        ("with SCRAM and TLS", &scram, "sslmode=require", None),
+        ("with SCRAM and TLS, and known from before", &scram, "sslmode=require", Some(&memory)),
+        ("with SCRAM and a certificate that's checked", &scram, &root, None),
+        ("with SCRAM and a certificate that's checked, and known from before", &scram, &root, Some(&memory)),
+    ] {
+        let engine = Engine::new(Options::default()).with_source(Source { memory: memory.cloned() });
         println!("{how}, until the last result is there, and until the call is over, in ms:");
         let far = [10, 50].map(|trip| (format!("{trip} ms away"), runtime.block_on(far_away(server.port, Duration::from_millis(trip)))));
         let places = [&[("here".to_string(), server.port)][..], &far].concat();

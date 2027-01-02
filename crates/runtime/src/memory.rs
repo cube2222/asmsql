@@ -150,7 +150,7 @@ impl Chunk {
         let reservation = spill.memory().reserve_for_writing(bytes)?;
         let mut memory: Vec<u64> = Vec::with_capacity(bytes.div_ceil(8));
         unsafe { memory.as_mut_ptr().cast::<u8>().copy_from_nonoverlapping(self.values.as_ptr(), bytes) };
-        self.on_disk = Some(unsafe { spill.write(vec![BlockRows { memory, bytes, reservation }], texts_at(ty))? });
+        self.on_disk = Some(unsafe { spill.write(vec![BlockRows { memory, bytes, reservation, texts: None }], texts_at(ty))? });
         self.values = vec![];
         Ok(())
     }

@@ -3,7 +3,7 @@
 use super::{Block, Chosen, Rows, Spill, TextsAt};
 use crate::{Error, Options, Result, limit::QueryMemory, schedule::{Cancel, in_parallel}, text::Texts};
 use compiler::Bytes;
-use std::{mem::{replace, take}, ptr::null_mut, sync::atomic::Ordering::Relaxed};
+use std::{mem::{replace, take}, ptr::null_mut, sync::{Arc, atomic::Ordering::Relaxed}};
 
 /// Each thread keeps up to a block of each part that's on disk. All of these together can't have more than this part of the limit, so if that's small, there are fewer parts.
 const BLOCKS_SHARE: usize = 8;
@@ -167,6 +167,12 @@ impl<'r, 'a> PartWriter<'r, 'a> {
         Ok(vec![own])
     }
 
+    /// All rows in memory have the addresses of these texts, which are gone together with the last one of them.
+    pub fn with_texts(&mut self, texts: Texts<'a>) {
+        let texts = Arc::new(texts);
+        self.rows.iter_mut().flatten().for_each(|rows| rows.texts = Some(texts.clone()));
+    }
+
     /// Makes sure that so many more bytes fit into the last chunk of each part. `is_last_way` says whether that may also take the memory that's only for writing, because these rows are written soon.
     fn make_room(&mut self, new: &[usize], is_last_way: bool) -> Result<()> {
         for (part, bytes) in new.iter().enumerate().filter(|(_, bytes)| **bytes > 0) {
@@ -177,7 +183,7 @@ impl<'r, 'a> PartWriter<'r, 'a> {
                 let reservation = if is_last_way { memory.reserve_for_writing(capacity * 8)? } else { memory.reserve(capacity * 8)? };
                 let memory = Vec::with_capacity(capacity);
                 self.split.chosen.in_memory[part].fetch_add(memory.capacity() * 8, Relaxed);
-                all.push(Rows { memory, bytes: 0, reservation });
+                all.push(Rows { memory, bytes: 0, reservation, texts: None });
             }
         }
         Ok(())
@@ -188,6 +194,7 @@ impl<'r, 'a> PartWriter<'r, 'a> {
         let of_rows = self.bytes.iter().sum::<usize>().max(1);
         let first = self.split.chosen.choose(self.on_disk.memory, || 1.0 + texts.bytes() as f64 / of_rows as f64);
         let before = replace(&mut self.first, first);
+        let writing = self.on_disk.memory.writing();
         for part in first..self.bytes.len() {
             // Those that were just chosen can have far more than a block.
             let least = if part < before { *self.on_disk.options.spill.block.start() } else { self.split.block };
@@ -195,11 +202,13 @@ impl<'r, 'a> PartWriter<'r, 'a> {
                 self.write(part)?;
             }
         }
+        drop(writing);
         self.on_disk.spill.wait_for_memory(NEARLY_FULL)
     }
 
     /// Writes everything from some part on.
     pub fn write_from(&mut self, first: usize) -> Result<()> {
+        let _writing = self.on_disk.memory.writing();
         (first..self.bytes.len()).filter(|part| self.bytes[*part] > 0).collect::<Vec<_>>().into_iter().try_for_each(|part| self.write(part))
     }
 

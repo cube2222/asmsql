@@ -199,6 +199,18 @@ impl<'r, 'a> RangeWriter<'r, 'a> {
         }
         Ok(())
     }
+
+    /// The same for the last rows of the thread. Ranges on disk come last, so their rows are written as well. Otherwise, a few of them would keep all of these texts until the end.
+    pub fn finish(mut self, mut chunks: Vec<Chunk<'a>>, mut texts: Texts<'a>) -> Result<Self> {
+        self.take(&mut chunks, &mut texts)?;
+        if let Some((parts, ranges)) = self.parts.as_mut().zip(self.on_disk.ranges.get())
+            && texts.bytes() > 0
+        {
+            parts.write_from(ranges.split.chosen.first())?;
+            parts.with_texts(texts);
+        }
+        Ok(self)
+    }
 }
 
 /// Copies rows to their ranges. They still have the same texts.

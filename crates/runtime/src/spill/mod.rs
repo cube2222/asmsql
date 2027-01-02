@@ -27,6 +27,7 @@ use crate::{
     compress::deflate::Checksum,
     limit::{LOOK, QueryMemory, Reservation},
     schedule::Cancel,
+    text::Texts,
 };
 use compiler::{Bytes, TEXT_SLACK};
 pub use space::DiskUse;
@@ -210,12 +211,14 @@ impl Block {
 /// How many bytes the checksum has at the end of a block.
 const CHECKSUM: usize = 8;
 
-/// Some rows in memory. If they were on disk, their texts come after them.
+/// Some rows in memory, with their texts. If they were on disk, these come after them.
 pub struct Rows<'a> {
     pub memory: Vec<u64>,
     /// How many bytes they have. The rest of the memory can be anything.
     pub bytes: usize,
     pub reservation: Reservation<'a>,
+    /// What else has to be there for as long as they are, because their texts are in it.
+    pub texts: Option<Arc<Texts<'a>>>,
 }
 
 impl Rows<'_> {
@@ -352,6 +355,7 @@ impl<'a> Spill<'a> {
     /// # Safety
     /// The rows and their texts have to be there.
     pub unsafe fn write(&self, mut pieces: Vec<Rows<'a>>, texts: TextsAt) -> Result<Block> {
+        let _writing = self.memory.writing();
         let words = |rows: &mut Rows| {
             assert!(rows.bytes <= rows.memory.capacity() * 8);
             unsafe { from_raw_parts_mut(rows.memory.as_mut_ptr(), rows.bytes / 8) }
@@ -405,7 +409,7 @@ impl<'a> Spill<'a> {
         if is_split || form.before_zstd.is_some() {
             drop(pieces);
         } else {
-            for Rows { memory, bytes, reservation: own } in pieces {
+            for Rows { memory, bytes, reservation: own, .. } in pieces {
                 reservation.join(own);
                 rows.push((memory, bytes));
             }
@@ -529,7 +533,7 @@ impl<'a> Spill<'a> {
         }
         let moved = (all as u64 + of_rows as u64).wrapping_sub(address);
         texts.each(&mut memory[..of_rows / 8], |text| text.rest = text.rest.wrapping_add(moved));
-        Ok(Rows { memory, bytes: of_rows, reservation })
+        Ok(Rows { memory, bytes: of_rows, reservation, texts: None })
     }
 
     fn disk(&self) -> Result<Arc<dyn Disk>> {
@@ -545,12 +549,12 @@ impl<'a> Spill<'a> {
         Error::Io { name: format!("spilling to {}", self.place.name()), source }
     }
 
-    /// Waits for the IO threads until this is true.
     /// Waits until everything was written that is on its way.
     pub fn wait_until_written(&self) -> Result<()> {
         self.wait_until(|state| state.blocks.is_empty()).map(drop)
     }
 
+    /// Waits for the IO threads until this is true.
     fn wait_until(&self, is_enough: impl Fn(&State) -> bool) -> Result<MutexGuard<'_, State>> {
         let mut state = self.waiting.state.lock().unwrap();
         loop {

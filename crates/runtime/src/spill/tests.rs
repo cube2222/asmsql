@@ -1,4 +1,5 @@
-use super::*;
+use super::{*, parts::{PartWriter, RowsOnDisk, by_part}};
+use crate::Options;
 use std::{collections::HashMap, ops::Range, time::Instant};
 
 /// A disk in memory, with its problems.
@@ -100,14 +101,14 @@ fn write<'a>(spill: &Spill<'a>, memory: &'a QueryMemory, from: usize, count: usi
     let own: Vec<[String; 2]> = (from..from + count).map(texts).collect();
     let rows = rows(from, count, &own);
     // In several pieces.
-    let piece = |rows: &[u64]| Ok(Rows { memory: rows.to_vec(), bytes: size_of_val(rows), reservation: memory.reserve(size_of_val(rows))? });
+    let piece = |rows: &[u64]| Ok(Rows { memory: rows.to_vec(), bytes: size_of_val(rows), reservation: memory.reserve(size_of_val(rows))?, texts: None });
     let pieces = rows.chunks(ROW * (1 + count / 3)).map(piece).collect::<Result<_>>()?;
     unsafe { spill.write(pieces, TEXTS) }
 }
 
 fn check(loaded: &Rows, from: usize, count: usize) {
     assert_eq!(loaded.bytes, count * ROW * 8);
-    for (number, row) in (from..).zip(loaded.memory[..loaded.bytes / 8].chunks(ROW)) {
+    for (number, row) in (from..).zip(loaded.words().chunks(ROW)) {
         let texts_of_row = [1, 3].map(|at| unsafe { String::from_utf8(Bytes { first: row[at], rest: row[at + 1] }.bytes().to_vec()) }.unwrap());
         assert_eq!((row[0], texts_of_row), (number as u64, texts(number)));
     }
@@ -115,6 +116,31 @@ fn check(loaded: &Rows, from: usize, count: usize) {
 
 fn io() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap()
+}
+
+/// The texts of a thread are gone with the last row in memory that has one of them, and not only once everything is done.
+#[test]
+fn texts_go_with_their_rows() {
+    let (io, memory, cancel, options) = (io(), QueryMemory::new(4 << 20), Cancel::new(), Options::default());
+    let spill = Spill::new(Arc::new(fake(Problem::None)), UseZstd::Never, io.handle(), &memory, &cancel);
+    let on_disk = RowsOnDisk { spill: &spill, options: &options, memory: &memory, size: ROW * 8, texts: TEXTS.at.to_vec() };
+    let split = on_disk.split(2, 100, usize::MAX);
+    let mut writer = PartWriter::new(&on_disk, &split);
+    let (own, mut kept): (Vec<[String; 2]>, _) = ((0..200).map(texts).collect(), Texts::new(&memory));
+    let mut all = rows(0, 200, &own);
+    TEXTS.each(&mut all, |text| *text = unsafe { kept.keep(*text).unwrap() });
+    drop(own);
+    let half = all.len() / 2;
+    let places = writer.places(&[half * 8; 2]).unwrap();
+    all.chunks(half).zip(places).for_each(|(rows, to)| unsafe { to.copy_from_nonoverlapping(rows.as_ptr(), half) });
+    writer.write_from(1).unwrap();
+    writer.with_texts(kept);
+    spill.wait_until_written().unwrap();
+    let [first, mut second] = by_part([writer], 2).try_into().unwrap_or_else(|_| panic!("there are two"));
+    check(&first.rows[0], 0, 100);
+    drop(first);
+    assert_eq!(memory.used(), 0);
+    check(&on_disk.rows_of(Err(second.blocks.pop().unwrap())).unwrap(), 100, 100);
 }
 
 /// From several threads, in any order, on a real file and a slow one.
@@ -211,7 +237,7 @@ fn zstd_is_used_if_the_disk_is_busy() {
         let mut state = number as u64;
         let rows: Vec<u64> = (0..5000).map(|_| random::next(&mut state)).collect();
         let reservation = memory.reserve(size_of_val(&rows[..])).unwrap();
-        drop(unsafe { spill.write(vec![Rows { bytes: size_of_val(&rows[..]), memory: rows, reservation }], TextsAt { size: 40, at: &[] }).unwrap() });
+        drop(unsafe { spill.write(vec![Rows { bytes: size_of_val(&rows[..]), memory: rows, reservation, texts: None }], TextsAt { size: 40, at: &[] }).unwrap() });
     };
     let (tried, _) = with_disk(Duration::from_millis(200), random);
     assert!((1..20).contains(&tried), "{tried} of them");

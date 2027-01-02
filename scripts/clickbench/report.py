@@ -54,4 +54,5 @@ def main():
     print(table(["Query", *(f"{name}, hot" for name in own), *(f"{name}, cold" for name in own)], [[f"Q{query + 1}", *(form(hot(runs)[query]) for runs, _ in own.values()), *(form(cold(runs)[query]) for runs, _ in own.values())] for query in range(43)]))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -403,7 +403,7 @@ impl Origin<'_, '_> {
             _ => "strings",
         };
         let value: String = String::from_utf8_lossy(value).chars().take(50).collect();
-        let what = format!("column `{}` only has {kind} in the first rows, but this is `{value}`{}", names[column], if loses_zone { ". With a larger sample, the whole column could get a time zone" } else { "" });
+        let what = format!("column `{}` has {kind} in the first rows, but here `{value}`{}", names[column], if loses_zone { ". With a larger sample, the whole column could get a time zone" } else { "" });
         self.error(place, what)
     }
 

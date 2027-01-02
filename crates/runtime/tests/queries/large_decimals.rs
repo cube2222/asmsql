@@ -588,7 +588,7 @@ fn errors() {
         ("SELECT sum(x)::DECIMAL(18, 0) FROM t", "out of range"),
         ("SELECT sum(x)::DECIMAL(20, 1) FROM t", "out of range"),
         ("SELECT sum(x)::DECIMAL(38, 20) FROM t", "more than 38 digits"),
-        ("SELECT sum(x) % 0 FROM t", "divided by 0"),
+        ("SELECT sum(x) % 0 FROM t", "division by zero"),
         ("SELECT sum(x) * sum(x) FROM t", "more than 38 digits"),
         ("SELECT sum(x) * sum(x) * 0 FROM t", "more than 38 digits"),
     ]);

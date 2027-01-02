@@ -20,7 +20,7 @@ pub fn to_char(expr: &ast::Expr, value: &ast::Expr, format: &ast::Expr, scope: &
         return None;
     }
     let Some(format) = constant_text(format) else {
-        return Some(if is_null(format) { Ok(Expr::null(Type::Text)) } else { unsupported(format!("`{expr}`, because the format isn't a constant")) });
+        return Some(if is_null(format) { Ok(Expr::null(Type::Text)) } else { unsupported(format!("`{expr}` (format must be a constant)")) });
     };
     Some(NumberFormat::new(&format).map_or_else(|reason| unsupported(format!("the format `{format}` for a number: {reason}")), |format| formatted(value, format)))
 }

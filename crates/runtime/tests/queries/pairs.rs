@@ -172,12 +172,12 @@ fn unsupported_calls() {
     };
     for (item, reason) in [
         ("corr(a)", "corr(a)"),
-        ("corr(a, s)", "`s` is of VARCHAR"),
+        ("corr(a, s)", "`s` is VARCHAR"),
         ("corr(DISTINCT a, a)", "corr(DISTINCT a, a)"),
-        ("bit_and(s)", "it's of VARCHAR"),
-        ("bit_or(a > 1)", "it's of BOOLEAN"),
-        ("bit_or(1.5)", "it's of DECIMAL"),
-        ("product(s)", "it's of VARCHAR"),
+        ("bit_and(s)", "of VARCHAR"),
+        ("bit_or(a > 1)", "of BOOLEAN"),
+        ("bit_or(1.5)", "of DECIMAL"),
+        ("product(s)", "of VARCHAR"),
     ] {
         let given = error(&format!("SELECT {item} FROM t"));
         assert!(given.contains(reason), "{item}: {given}");

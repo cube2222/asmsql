@@ -7,7 +7,7 @@ pub enum Error {
     #[error("{0}")]
     Settings(String),
     /// No server has answered, or none of them is the right one. Has a reason for each address.
-    #[error("there's no connection to PostgreSQL: {0}")]
+    #[error("can't connect to PostgreSQL: {0}")]
     NotConnected(String),
     /// There's a server, but we can't log in. If it's the server that says no, that's an [`Error::Server`].
     #[error("can't log in to PostgreSQL: {0}")]
@@ -15,11 +15,11 @@ pub enum Error {
     #[error("{0}")]
     Server(Box<ServerError>),
     /// The server has sent something that makes no sense. The connection can't be used anymore.
-    #[error("the server doesn't speak the protocol of PostgreSQL as it should: {0}")]
+    #[error("unexpected answer from PostgreSQL: {0}")]
     Broken(String),
-    #[error("the connection to PostgreSQL broke: {0}")]
+    #[error("lost connection to PostgreSQL: {0}")]
     Lost(io::Error),
-    #[error("a row or a message of PostgreSQL has {bytes} bytes, and the limit is {limit}")]
+    #[error("row or message from PostgreSQL has {bytes} bytes, limit is {limit}")]
     TooLarge { bytes: usize, limit: usize },
     /// A table isn't there, or can't be read.
     #[error("{0}")]
@@ -69,8 +69,8 @@ impl ServerError {
                 "This server is a standby. It had to take over a change of the main server, and couldn't wait until the query is over. Trying again can help, and so does `hot_standby_feedback = on` or a longer \
                 `max_standby_streaming_delay` there",
             ),
-            "transaction blocks not allowed in statement pooling mode" => Some("That's PgBouncer, with `pool_mode = statement`. We need a transaction to see the same data in all tables, so it has to be `transaction` or `session`"),
-            "query_wait_timeout" => Some("That's PgBouncer, where all connections to this database were in use for too long. Each attached database needs one of its own, even if several are the same"),
+            "transaction blocks not allowed in statement pooling mode" => Some("PgBouncer runs with `pool_mode = statement`. Set it to `transaction` or `session`"),
+            "query_wait_timeout" => Some("All PgBouncer connections to this database are in use. Each attached database needs its own"),
             _ => None,
         }
     }
@@ -105,7 +105,7 @@ mod tests {
         let error = |message: &str| ServerError { code: "40001".into(), message: message.into(), detail: Some("User query might have needed to see row versions that must be removed.".into()), ..Default::default() }.to_string();
         let text = error("canceling statement due to conflict with recovery");
         assert!(text.contains("This server is a standby") && text.contains("`max_standby_streaming_delay` there\nDetail: User query"), "{text}");
-        assert!(error("query_wait_timeout").contains("That's PgBouncer"));
+        assert!(error("query_wait_timeout").contains("PgBouncer"));
         assert!(!error("could not serialize access due to concurrent update").contains("standby"));
     }
 }

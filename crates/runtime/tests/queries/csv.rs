@@ -84,11 +84,11 @@ fn values() {
         }
     }
     let message = error_of(query(10, COMMAS, "a,b\n1,x\n2,\"y\n3,z\n", "SELECT b FROM t"));
-    assert_eq!(message, "file 000, line 3 (byte 10): this value starts with a quote, but there's no other one that ends it");
+    assert_eq!(message, "file 000, line 3 (byte 10): missing closing quote");
     // The same if that's the first value of a file that's larger than the sample.
     let engine = with_lines(Options { ..options() }, LineOptions { sample: 10, ..Default::default() });
     let file = "\"a,b\n".to_string() + &"1,x\n".repeat(100_000);
-    assert!(error_of(open(&engine, COMMAS, &[file], false).map(|_| ())).contains("line 1 (byte 0): this value starts with a quote"));
+    assert!(error_of(open(&engine, COMMAS, &[file], false).map(|_| ())).contains("line 1 (byte 0): missing closing quote"));
 }
 
 #[test]
@@ -183,9 +183,9 @@ fn several_files() {
         ("\n\nB,C,A\ny,2.5,2\nz,3.5,3", Ok(["2 y 2.5", "3 z 3.5"])),
         ("d,c,b,a\n0,2.5,\"y\",2\n,3.5,z,3\n", Ok(["2 y 2.5", "3 z 3.5"])),
         ("a,b,c,d,e\n2,y,2.5,0,0\n3,z,3.5\n", Ok(["2 y 2.5", "3 z 3.5"])),
-        ("c,a\n2.5,2\n3.5,3\n", Err("there's no column `b`, which is in ")),
+        ("c,a\n2.5,2\n3.5,3\n", Err("column `b` of ")),
         ("x,y,z\n1,2,3\n", Err("the first line has other names than in ")),
-        ("\"c,a\n2.5,2\n3.5,3\n", Err("this value starts with a quote, but there's no other one that ends it")),
+        ("\"c,a\n2.5,2\n3.5,3\n", Err("missing closing quote")),
     ] {
         for piece in [1, 4, 1 << 20] {
             // Only the first file is in the sample.
@@ -259,7 +259,7 @@ fn timestamps() {
     assert_eq!(read(&["2024-01-05 10:11:12", "1"]).0, Type::Text);
     for wrong in ["2024-02-30 10:11:12", "2024-01-05 24:00:00", "2024-01-05 10:11:60", "10:11:12", "5"] {
         let message = error_of(read(&["2024-01-05 10:11:12", "", wrong]).1);
-        assert!(message.ends_with(&format!("column `x` only has timestamps in the first rows, but this is `{wrong}`")), "{message}");
+        assert!(message.ends_with(&format!("column `x` has timestamps in the first rows, but here `{wrong}`")), "{message}");
     }
 
     // With more than 6 digits in the sample, all of them count.
@@ -268,14 +268,14 @@ fn timestamps() {
     assert_eq!((ty, rows.unwrap()), (Type::TimestampNs, times.map(String::from).to_vec()));
     for values in [["2024-01-05 10:11:12.123456789", "", "3024-01-05 10:11:12"], ["3024-01-05 10:11:12", "2024-01-05 10:11:12.123456789", ""]] {
         let message = error_of(read(&values).1);
-        assert!(message.contains("nanoseconds, which reach from 1677 to 2262, in the first rows, but this is `3024-01-05 10:11:12`"), "{message}");
+        assert!(message.contains("nanoseconds, which reach from 1677 to 2262, in the first rows, but here `3024-01-05 10:11:12`"), "{message}");
     }
 
     // A time zone would be lost if there was none in the sample.
     for first in ["2024-01-05 10:11:12", "2024-01-05 10:11:12.123456789"] {
         for wrong in ["2024-01-05T10:11:12Z", "2024-01-05 10:11:12.000001Z", "2024-01-05 01:11:12+02:00", "2024-01-05 01:11:12-05", "2024-01-05 10:11Z"] {
             let message = error_of(read(&[first, "", "2024-01-05 10:11:13", wrong]).1);
-            assert!(message.ends_with(&format!("column `x` only has timestamps without a time zone in the first rows, but this is `{wrong}`. With a larger sample, the whole column could get a time zone")), "{message}");
+            assert!(message.ends_with(&format!("column `x` has timestamps without a time zone in the first rows, but here `{wrong}`. With a larger sample, the whole column could get a time zone")), "{message}");
             let (ty, rows) = read(&[first, wrong]);
             assert!(ty.zone().is_some() && rows.unwrap()[1].ends_with("+00"), "{wrong}");
         }

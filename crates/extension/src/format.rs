@@ -101,7 +101,7 @@ impl Setting {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WrongOption {
     pub number: usize,
-    /// A sentence of its own, such as "It has to be a text".
+    /// A sentence of its own, such as "It must be a text".
     pub why: String,
 }
 

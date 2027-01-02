@@ -74,7 +74,7 @@ pub fn any_like(expr: &ast::Expr, scope: &mut dyn Scope) -> Option<Result<Expr>>
         && constant_text(single).is_none()
     {
         if let ast::Expr::Subquery(_) = single {
-            return Some(unsupported(format!("`{expr}`, because the patterns are from a subquery. `EXISTS (SELECT 1 FROM ... WHERE text LIKE pattern)` works")));
+            return Some(unsupported(format!("`{expr}` (patterns from a subquery). Use `EXISTS (SELECT 1 FROM ... WHERE text LIKE pattern)`")));
         }
         return Some(match expression(single, scope) {
             Ok(list) if lists::values_of(list.ty).is_some() => of_list(expr, single, patterns.all).and_then(|expr| expression(&expr, scope)),
@@ -179,7 +179,7 @@ pub fn glob(expr: &ast::Expr, value: Expr, pattern: &str) -> Result<Expr> {
                     }
                 }
                 if !is_closed {
-                    return unsupported(format!("`{expr}`, because a `[` in the pattern has no `]`"));
+                    return unsupported(format!("`{expr}` (`[` without `]` in the pattern)"));
                 }
                 regex += &format!("[{}{set}]", if negated { "^" } else { "" });
             }

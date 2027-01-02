@@ -351,7 +351,7 @@ fn not_supported() {
     let engine = engine();
     let error = |sql: &str| run(&engine, sql).err().unwrap_or_else(|| panic!("{sql}")).to_string();
     for (step, reason) in [
-        ("SELECT max(n) FROM r", "an aggregate over `r` within `r` itself"),
+        ("SELECT max(n) FROM r", "an aggregate over `r` in its own recursive part"),
         ("SELECT max(n) FROM (SELECT n FROM r) AS t", "an aggregate over `r`"),
         ("SELECT n FROM r GROUP BY n HAVING count(*) > 1", "an aggregate over `r`"),
         ("SELECT t.n FROM (SELECT 1 AS n) AS t LEFT JOIN r ON r.n = t.n", "an outer join that also keeps rows without a match in `r`"),
@@ -360,16 +360,16 @@ fn not_supported() {
         ("SELECT n FROM (SELECT 1 AS n) AS t WHERE n NOT IN (SELECT n FROM r)", "a subquery in an expression that reads `r`"),
         ("SELECT n FROM r WHERE EXISTS (SELECT * FROM r AS q WHERE q.n > r.n)", "a subquery in an expression that reads `r`"),
         ("(SELECT 1 EXCEPT SELECT n FROM r)", "a right side of `EXCEPT` that reads `r`"),
-        ("SELECT n + 1 FROM r LIMIT 5", "`ORDER BY` and `LIMIT` have to be in the query around it"),
-        ("SELECT n + 0.5 FROM r", "`n` of `r` is INTEGER in the first part, and DECIMAL(12, 1) in the one that uses `r` itself. A `CAST`"),
-        ("SELECT 'x' FROM r", "`n` of `r` is INTEGER in the first part, and VARCHAR"),
-        ("SELECT n, n FROM r", "has 1 columns, and the other one 2"),
+        ("SELECT n + 1 FROM r LIMIT 5", "Put `ORDER BY` and `LIMIT` into the outer query"),
+        ("SELECT n + 0.5 FROM r", "`n` of `r` is INTEGER in the first part, but DECIMAL(12, 1) in the recursive part. Cast"),
+        ("SELECT 'x' FROM r", "`n` of `r` is INTEGER in the first part, but VARCHAR"),
+        ("SELECT n, n FROM r", "have 1 and 2 columns"),
     ] {
         let error = error(&format!("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL {step}) SELECT * FROM r"));
         assert!(error.contains(reason), "{step}: {error}");
     }
     assert!(error("WITH RECURSIVE r (n) AS (SELECT n + 1 FROM r) SELECT * FROM r").contains("unless it's a `UNION`"));
-    assert!(error("WITH RECURSIVE r (n) AS (SELECT n + 1 FROM r UNION ALL SELECT n FROM r) SELECT * FROM r").contains("without a first part"));
+    assert!(error("WITH RECURSIVE r (n) AS (SELECT n + 1 FROM r UNION ALL SELECT n FROM r) SELECT * FROM r").contains("without a non-recursive first part"));
     // Without the keyword, the name is a table.
     assert!(error("WITH r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT * FROM r").contains("there is no table `r`"));
 }

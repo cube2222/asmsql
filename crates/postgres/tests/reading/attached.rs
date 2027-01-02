@@ -31,8 +31,8 @@ fn errors() {
     let Some(data) = &*DATA else { return };
     let engine = data.engine(2);
     let error = |sql: &str| rows(&engine, &data.on_server(sql)).expect_err(sql);
-    assert_eq!(error("SELECT * FROM {missing}"), "there's no table `public.missing` in PostgreSQL");
-    assert_eq!(error("SELECT * FROM pg.a.b.c"), "`a.b.c` isn't a table in PostgreSQL. After the name of the database, there's a schema and a table");
+    assert_eq!(error("SELECT * FROM {missing}"), "there is no table `public.missing` in PostgreSQL");
+    assert_eq!(error("SELECT * FROM pg.a.b.c"), "`a.b.c` isn't a PostgreSQL table. Use `<database>.<schema>.<table>`");
     // One that only comes up while the rows are read.
     data.ask("CREATE VIEW broken AS SELECT id, 10 / (id - 250000) AS part FROM orders");
     for sql in ["SELECT sum(part) FROM {broken}", "SELECT part FROM {broken} WHERE id > 200000 ORDER BY part + 1 LIMIT 3"] {
@@ -64,7 +64,7 @@ fn arrays_with_several_dimensions() {
         ("SELECT id, declared FROM pg.squares WHERE declared = '{{5,6}}'", Ok(vec![["2", "{{5,6}}"]])),
         ("SELECT id, other FROM pg.squares WHERE id = 1", Ok(vec![["1", "[1, 2]"]])),
         ("SELECT id, o FROM postgres_query('pg', 'SELECT id, other::text AS o FROM squares') WHERE id < 3 ORDER BY id", Ok(vec![["1", "{1,2}"], ["2", "{{7,8}}"]])),
-        ("SELECT id, other FROM pg.squares", Err("the column `other` in PostgreSQL has an array with several dimensions")),
+        ("SELECT id, other FROM pg.squares", Err("the column `other` in PostgreSQL has a multidimensional array")),
     ] {
         // In `on_server`, braces are about names.
         let found = rows(&engine, &format!("ATTACH '{}' AS pg; {sql}", data.server.url("trusted")));

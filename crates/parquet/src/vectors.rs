@@ -288,7 +288,7 @@ impl<'a> VectorReader<'a> {
     fn add(&mut self, vector: &mut Vector, count: usize, level: u8, is_wanted: bool) {
         let before = vector.count * self.width;
         vector.count += count;
-        require(vector.count <= MOST, "a list has more than 4 GB");
+        require(vector.count <= MOST, "list is larger than 4 GB");
         if level < self.value {
             vector.has_nulls = true;
             return;

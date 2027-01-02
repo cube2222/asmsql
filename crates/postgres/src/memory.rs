@@ -27,7 +27,7 @@ use std::{
 };
 
 /// What's above all servers in the file.
-const HEADER: &str = "# How PostgreSQL servers have let us in, so that the next connection is faster: host, port, sslmode, address, encryption and login. This file can be removed at any time.\n";
+const HEADER: &str = "# Cached connection settings of PostgreSQL servers: host, port, sslmode, address, encryption and login. Safe to delete.\n";
 
 /// If there are more servers, those that haven't changed for the longest time are forgotten.
 const MOST_SERVERS: usize = 1000;
@@ -124,7 +124,7 @@ impl Memory {
 
     /// That it doesn't encrypt anymore.
     pub(crate) fn warn(&self, Remembered { name, port, .. }: &Remembered) {
-        (self.warn)(&format!("the connection to `{name}` on port {port} isn't encrypted, although the last one was. So everybody in between can read it. With `sslmode=require` in its URL, that's an error"));
+        (self.warn)(&format!("connection to `{name}` on port {port} isn't encrypted, but the last one was. Use `sslmode=require` in the URL to enforce encryption"));
     }
 
     /// Writes it down if it's new. If that isn't possible, the next call is as slow as this one.

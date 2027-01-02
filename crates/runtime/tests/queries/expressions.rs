@@ -1756,7 +1756,7 @@ fn only_rows_that_pass_can_fail() {
     ] {
         let error = run(sql).unwrap_err();
         assert!(matches!(error, Compiler(OutOfRange)), "{sql}: {error}");
-        assert_eq!(error.to_string(), "the result of a calculation or a cast is out of range for its type");
+        assert_eq!(error.to_string(), "result is out of range for its type");
     }
     for (sql, expected) in [
         ("SELECT max(i * i) FROM t WHERE k <> 2", "25"),

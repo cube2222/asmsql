@@ -340,8 +340,8 @@ pub fn relations(names: &[Name], results: &[Table]) -> Result<Vec<Relation>> {
 
 fn missing(name: &Name) -> Error {
     Error::Table(match &name.schema {
-        Some(schema) => format!("there's no table `{schema}.{}` in PostgreSQL", name.table),
-        None => format!("there's no table `{0}` in PostgreSQL, at least not in the schemas of its `search_path`. With the schema, it's `public.{0}`", name.table),
+        Some(schema) => format!("there is no table `{schema}.{}` in PostgreSQL", name.table),
+        None => format!("there is no table `{0}` in the `search_path` of PostgreSQL. Add its schema, e.g. `public.{0}`", name.table),
     })
 }
 
@@ -359,7 +359,7 @@ fn kind_of(letter: &str) -> Result<RelationKind> {
 fn relation(row: &mut Row, columns: Vec<Row>, indexes: Vec<Row>) -> Result<Relation> {
     let (schema, name, kind, can_read) = (row.text()?.to_string(), row.text()?.to_string(), row.text()?, row.is_true()?);
     if !can_read {
-        return Err(Error::Table(format!("we may not read `{schema}.{name}` in PostgreSQL. `GRANT SELECT` on the table, and `GRANT USAGE` on its schema, would allow it")));
+        return Err(Error::Table(format!("permission denied for `{schema}.{name}` in PostgreSQL. It needs `GRANT SELECT` on the table and `GRANT USAGE` on its schema")));
     }
     let kind = kind_of(kind)?;
     let has_pages = row.is_true()?;

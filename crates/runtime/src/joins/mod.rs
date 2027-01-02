@@ -256,7 +256,7 @@ impl Engine {
                 run.joins = with_large.get_or_init(|| large);
                 continue;
             }
-            match step.ok_or_else(|| compiler::Error::Unsupported("these joins, because no order for them was found".into()))? {
+            match step.ok_or_else(|| compiler::Error::Unsupported("these joins (no join order found)".into()))? {
                 JoinStep::ByRow(stage, by_row) => {
                     return run.by_row(&stage, &by_row);
                 }

@@ -255,7 +255,7 @@ pub fn part(expr: &ast::Expr, list: Expr, part: &Subscript, scope: &mut dyn Scop
     let mut place = |place: &ast::Expr| {
         let place = expression(place, scope)?;
         let is_whole = types::is_null(&place) || matches!(place.ty, Type::Int32 | Type::Int64);
-        if is_whole { types::cast(place, Type::Int64) } else { unsupported(format!("`{expr}`, because a place in a list has to be a whole number")) }
+        if is_whole { types::cast(place, Type::Int64) } else { unsupported(format!("`{expr}` (list index must be a whole number)")) }
     };
     match part {
         Subscript::Index { index } => {

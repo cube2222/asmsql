@@ -125,7 +125,7 @@ fn other_files_stay_closed() {
     }
 }
 
-/// A column of the files comes first, and then there's no other one.
+/// A column of the files comes first, and then missing closing quote.
 #[test]
 fn files_with_such_a_column() {
     let directory = Directory::new("own-file-names");

@@ -117,7 +117,7 @@ async fn catalog() {
         "GRANT SELECT ON secret.x TO scram",
     ]).await;
     let all = relations(&url, &["shop.orders", "\"no", "recent", "SHOP.Orders"]).await;
-    assert!(matches!(&all, Err(Error::Table(text)) if text.starts_with("there's no table `\"no` in PostgreSQL, at least not in the schemas")), "{all:?}");
+    assert!(matches!(&all, Err(Error::Table(text)) if text.starts_with("there is no table `\"no` in the `search_path` of PostgreSQL")), "{all:?}");
     let all = relations(&url, &["shop.orders", "Orders", "recent", "stored", "parts", "never_analyzed", "shop.ORDERS", "nobody", "old", "unchecked"]).await.unwrap();
     let [orders, capital, recent, stored, parts, never, again, nobody, old, unchecked] = &all[..] else { panic!() };
     assert_eq!((orders, &capital.columns[0].name[..], &capital.schema[..]), (again, "x", "public"));
@@ -155,14 +155,14 @@ async fn catalog() {
     // Others that inherit from it don't have to follow, and nobody has looked at the existing rows of the other one.
     assert!(!old.columns[0].is_never_null && !unchecked.columns[0].is_never_null);
 
-    for (table, expected) in [("nothing", "there's no table `nothing`"), ("shop.nothing", "there's no table `shop.nothing` in PostgreSQL"), ("numbers", "there's no table `numbers`")] {
+    for (table, expected) in [("nothing", "there is no table `nothing`"), ("shop.nothing", "there is no table `shop.nothing` in PostgreSQL"), ("numbers", "there is no table `numbers`")] {
         let error = relations(&url, &["recent", table]).await.unwrap_err();
         assert!(matches!(&error, Error::Table(text) if text.contains(expected)), "{error}");
     }
     let other = url.replace("trusted@", &format!("scram:{}@", crate::common::ENCODED));
     for table in ["shop.orders", "secret.x", "never_analyzed"] {
         let error = relations(&other, &[table]).await.unwrap_err().to_string();
-        assert!(error.contains("we may not read `") && error.contains("GRANT SELECT"), "{error}");
+        assert!(error.contains("permission denied for `") && error.contains("GRANT SELECT"), "{error}");
     }
     // It's only an error if somebody needs that column.
     let half = relations(&other, &["half"]).await.unwrap().remove(0);
@@ -312,7 +312,7 @@ async fn intervals_and_lists() {
         let empty = [Some(words(&[0])), None, Some([words(&[NULLS + 1, 0]), vec![0]].concat())];
         assert_eq!(bytes(&reader, column, 1), empty[match column { 3 => 1, 8 => 2, _ => 0 }], "column {column}");
     }
-    assert!(matches!(first("square").await, Err(Error::Value(text)) if text == "the column `x` in PostgreSQL has an array with several dimensions, and our lists only have one. As a text, it can be read, with `x::text` in `postgres_query`"));
+    assert!(matches!(first("square").await, Err(Error::Value(text)) if text == "the column `x` in PostgreSQL has a multidimensional array. Read it as text, with `x::text` in `postgres_query`"));
     let odd = relations(&url, &["odd"]).await.unwrap().remove(0);
     let odd = schema(&odd.columns, 1, zone());
     assert_eq!((&odd.names[..], &odd.unsupported[0].reason[..]), (&["y".to_string()][..], "is a list of decimals with more than 18 digits, which isn't supported"));
@@ -507,7 +507,7 @@ async fn unwilling_servers() {
     let (snapshot, relation) = self::snapshot(&url, "large").await;
     ask(&mut connection, "ALTER TABLE large ALTER COLUMN id TYPE bigint").await.unwrap();
     let error = rows(&snapshot, &everything(&relation)).await.unwrap_err();
-    assert!(matches!(&error, Error::Table(text) if text.contains("somebody has changed the columns")), "{error}");
+    assert!(matches!(&error, Error::Table(text) if text.contains("table changed while reading it")), "{error}");
     drop(snapshot);
     let (snapshot, relation) = self::snapshot(&url, "large").await;
     ask(&mut connection, "DROP TABLE large").await.unwrap();

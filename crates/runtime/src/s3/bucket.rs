@@ -216,12 +216,12 @@ impl Bucket {
             let status = answer.response.status();
             let mut refused = refused(status, &String::from_utf8_lossy(&answer.body(SMALL_BODY).await?));
             if status == StatusCode::FORBIDDEN && !signed {
-                refused.message += " (the request wasn't signed, because no credentials were found)";
+                refused.message += " (unsigned request: no credentials found)";
             }
             let temporary = status.is_server_error() || [StatusCode::TOO_MANY_REQUESTS, StatusCode::REQUEST_TIMEOUT].contains(&status);
             return Err(Failure { error: io::Error::other(refused), temporary, overloaded: true });
         }
-        Err(permanent("the server says again and again that the bucket is in another region"))
+        Err(permanent("too many redirects to other regions"))
     }
 }
 

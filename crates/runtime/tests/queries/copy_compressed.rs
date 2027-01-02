@@ -43,7 +43,7 @@ fn endings_and_options() {
     assert_eq!(decompressed(&directory.0.join("folder/a=2/data_0.json.gz")), b"{\"b\":3}\n");
     let folder = directory.0.display();
     let check = |sql: &str, error: &str| check_errors_of(&engine, &[(&sql.replace("{}", &folder.to_string()), error)]);
-    check("COPY t TO '{}/x.gz'", "its ending doesn't say which format");
+    check("COPY t TO '{}/x.gz'", "unknown file extension");
     check("COPY t TO '{}/x.csv' (COMPRESSION snappy)", "can be `gzip`, `zstd` or `none` for CSV");
     check("COPY t TO '{}/x.parquet' (COMPRESSION gzip)", "can be `snappy`, `zstd` or `none` for Parquet");
     check("COPY t TO '{}/x.csv.zst' (COMPRESSION_LEVEL 19)", "the option `COMPRESSION_LEVEL` for CSV files");

@@ -162,7 +162,7 @@ impl<'a> Copy<'a> {
     pub fn new(to: &'a CopyTo, options: &'a CopyOptions, threads: usize, memory: &'a QueryMemory, remote: Remote) -> Result<Self> {
         let folder = to.partitions.as_ref().map(|PartitionBy { overwrites, .. }| (to.ending(), *overwrites));
         let files: Box<dyn Files> = match folder {
-            _ if is_url(&to.file) => return Err(Error::File(format!("`{}`: servers on the web can't be written to, only S3 and this machine", to.file))),
+            _ if is_url(&to.file) => return Err(Error::File(format!("`{}`: can't write to HTTP servers, only to S3 and local files", to.file))),
             _ if to.file.starts_with("s3://") => Box::new(Uploads::new(&to.file, folder, options, memory.left() / 4, remote)?),
             None => Box::new(NewFiles::file(&to.file)?),
             Some((ending, overwrites)) => Box::new(NewFiles::folder(&to.file, ending, overwrites)?),

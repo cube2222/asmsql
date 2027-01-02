@@ -88,7 +88,7 @@ impl Kind {
                 b"null" => Kind::Nothing,
                 text => match Guess::new(text, zone) {
                     guess @ (Guess::Negative | Guess::Is(Type::Int64 | Type::UInt64 | Type::Float64 | Type::Boolean)) => Kind::Plain(guess),
-                    _ => return Err(Broken { at: place, what: "this isn't a value in JSON" }),
+                    _ => return Err(Broken { at: place, what: "invalid JSON value" }),
                 },
             },
         };
@@ -419,7 +419,7 @@ fn string<'a>(bytes: &'a [u8], place: usize, memory: &'a mut Unescaped) -> Read<
     let (end, escapes) = string_end(bytes, place + 1)?;
     check_end(bytes, end + 1)?;
     let text = &bytes[place + 1..end];
-    if escapes { unescape(text, memory).ok_or(Broken { at: place, what: "this string has an invalid escaped character" }) } else { Ok(text) }
+    if escapes { unescape(text, memory).ok_or(Broken { at: place, what: "invalid escape in this string" }) } else { Ok(text) }
 }
 
 /// Fails if a value can't end before this place. That can be a line that was cut off within a string, and goes on with the next one.
@@ -561,9 +561,9 @@ struct Object<'a> {
     is_first: bool,
 }
 
-const NOT_AN_OBJECT: &str = "there should be an object here, in curly brackets";
+const NOT_AN_OBJECT: &str = "expected an object in curly brackets";
 const NO_VALUE: &str = "there should be a value";
-const NO_SEPARATOR: &str = "there should be a comma or a closing bracket";
+const NO_SEPARATOR: &str = "expected a comma or a closing bracket";
 
 impl<'a> Object<'a> {
     /// The object in a line, or `None` if there's nothing in it.
@@ -572,8 +572,8 @@ impl<'a> Object<'a> {
         match bytes[at] {
             b'{' => Ok(Some(Object { bytes, at: at + 1, is_first: true })),
             b'\n' => Ok(None),
-            NO_COMMA => Err(Broken { at, what: "there should be a comma before this object" }),
-            AFTER_ARRAY => Err(Broken { at, what: "there's an object after the end of the array" }),
+            NO_COMMA => Err(Broken { at, what: "expected a comma before this object" }),
+            AFTER_ARRAY => Err(Broken { at, what: "object after the end of the array" }),
             _ => Err(Broken { at, what: NOT_AN_OBJECT }),
         }
     }
@@ -590,7 +590,7 @@ impl<'a> Object<'a> {
             b'}' => {
                 self.at = at;
                 let after = skip_spaces(bytes, at + 1);
-                return if bytes[after] == b'\n' { Ok(None) } else { Err(Broken { at: after, what: "there should be a line break after an object" }) };
+                return if bytes[after] == b'\n' { Ok(None) } else { Err(Broken { at: after, what: "expected a line break after an object" }) };
             }
             b',' if !self.is_first => at += 1,
             _ if self.is_first => {}
@@ -606,12 +606,12 @@ impl<'a> Object<'a> {
 fn find_key(bytes: &[u8], at: usize) -> Read<(Range<usize>, usize)> {
     let at = skip_spaces(bytes, at);
     if bytes[at] != b'"' {
-        return Err(Broken { at, what: if bytes[at] == b'\n' { NOT_AN_OBJECT } else { "there should be a key in quotes" } });
+        return Err(Broken { at, what: if bytes[at] == b'\n' { NOT_AN_OBJECT } else { "expected a key in quotes" } });
     }
     let (end, _) = string_end(bytes, at + 1)?;
     let colon = skip_spaces(bytes, end + 1);
     if bytes[colon] != b':' {
-        return Err(Broken { at: colon, what: "there should be a colon after the key" });
+        return Err(Broken { at: colon, what: "expected a colon after the key" });
     }
     let place = skip_spaces(bytes, colon + 1);
     if bytes[place] == b'\n' {
@@ -636,7 +636,7 @@ fn string_end(bytes: &[u8], start: usize) -> Read<(usize, bool)> {
         b'\\' => long_value_end(bytes, start - 1).map(|end| (end - 1, true)),
         _ => None,
     };
-    end.ok_or(Broken { at: start - 1, what: "this string has no end in the same line" })
+    end.ok_or(Broken { at: start - 1, what: "string isn't closed in the same line" })
 }
 
 /// Where a value ends.
@@ -691,8 +691,8 @@ fn nested_end(bytes: &[u8], start: usize) -> Read<usize> {
                         return Ok(at);
                     }
                 }
-                (b'}' | b']', _) => return Err(Broken { at, what: "this bracket closes one of the other kind" }),
-                (b'\n', _) => return Err(Broken { at: start, what: "this has no closing bracket in the same line" }),
+                (b'}' | b']', _) => return Err(Broken { at, what: "mismatched closing bracket" }),
+                (b'\n', _) => return Err(Broken { at: start, what: "bracket isn't closed in the same line" }),
                 _ => return Err(Broken { at, what: NO_SEPARATOR }),
             }
         }

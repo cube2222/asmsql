@@ -40,7 +40,7 @@ impl Engine {
         let schemas: Vec<_> = self.tables_of(statement, opened, cancel)?.iter().map(|table| table.schema()).collect();
         let program = statement.program(&schemas, &Known::default())?;
         if program.is_only_first() {
-            return Err(compiler::Error::Unsupported("`DESCRIBE` of a `PIVOT` without a list of values, because its columns depend on the rows".into()).into());
+            return Err(compiler::Error::Unsupported("`DESCRIBE` of a `PIVOT` without a list of values".into()).into());
         }
         let Program { queries, root, .. } = program;
         let rows = queries[root].result().into_iter().map(|(name, ty)| vec![name, ty.name()]).collect();

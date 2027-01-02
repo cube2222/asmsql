@@ -320,7 +320,7 @@ impl<'o> Known<'o> {
     }
 }
 
-const NO_END: &str = "this value starts with a quote, but there's no other one that ends it";
+const NO_END: &str = "missing closing quote";
 
 /// The delimiter or line break after a value.
 fn value_end(bytes: &[u8], start: usize, delimiter: u8, quote: Option<u8>) -> Read<usize> {
@@ -401,7 +401,7 @@ impl Format for Csv {
         let places = places.ok_or_else(|| (0, format!("the first line has other names than in {first}. {ADVICE}")))?;
         // No file has those after the header.
         if let Some(missing) = columns.iter().find(|column| !self.by_name && **column < header.len() && places[**column].is_none()) {
-            return Err((0, format!("there's no column `{}`, which is in {first}. {ADVICE}", header[*missing])));
+            return Err((0, format!("column `{}` of {first} is missing. {ADVICE}", header[*missing])));
         }
         Ok(Some(Box::new(Csv { columns: names.len(), places: Some(places), ..self.clone() })))
     }

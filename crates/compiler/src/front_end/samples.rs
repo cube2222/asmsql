@@ -157,7 +157,7 @@ pub fn with_samples_of_tables(mut tokens: Vec<TokenWithSpan>) -> Result<Vec<Toke
             continue;
         }
         if !is_percentage || seed.is_some() {
-            return unsupported(format!("`{written}` over several tables, unless it's a percentage. A subquery with all columns can have it, as in `FROM (SELECT * FROM a JOIN b USING (x)) USING SAMPLE 10`"));
+            return unsupported(format!("`{written}` over several tables, unless it's a percentage. Use `FROM (SELECT * FROM a JOIN b USING (x)) USING SAMPLE 10`"));
         }
         let condition = |rest: Option<Token>| [word("random"), Token::LParen, Token::RParen, Token::Mul, Token::Number("100".into(), false), Token::Lt, amount.clone()].into_iter().chain(rest);
         if keyword(&tokens[after.min(tokens.len() - 1)]) == Some(Keyword::WHERE) && after < using {
@@ -228,7 +228,7 @@ fn as_subquery(table: &mut TableFactor, sample: &ast::TableSample, place: Locati
     };
     let is_percentage = unit.as_ref().map_or(has_method, |unit| *unit == ast::TableSampleUnit::Percent);
     let mut subquery = if is_percentage {
-        let Some(percentage @ 0.0..=100.0) = constant(value) else { return unsupported(format!("`{sample}`, because a percentage is a number from 0 to 100")) };
+        let Some(percentage @ 0.0..=100.0) = constant(value) else { return unsupported(format!("`{sample}` (percentage must be between 0 and 100)")) };
         let mut subquery = parsed("SELECT * FROM t WHERE true");
         let SetExpr::Select(select) = &mut *subquery.body else { unreachable!("it's a `SELECT`") };
         select.selection = Some(ast::Expr::BinaryOp { left: Box::new(random), op: ast::BinaryOperator::Lt, right: Box::new(number(percentage / 100.0)) });

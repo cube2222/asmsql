@@ -158,7 +158,7 @@ fn texts_that_are_no_bytes() {
     let mut engine = make_engine(options());
     let texts = |values: &[&str]| MemoryColumn::text(&values.iter().map(|value| Some(value.to_string())).collect::<Vec<_>>());
     engine.add("t", MemoryTable::new(vec![("s".into(), texts(&["a", r"C:\temp", r"\x41"])), ("good".into(), texts(&["a", r"C:\\temp", r"\x41"]))]));
-    let hint = "to BLOB. `convert_to(s, 'UTF8')` takes a text as it is. `TRY_CAST` would give null instead";
+    let hint = "to BLOB. `convert_to(s, 'UTF8')` takes a text as it is. Use `TRY_CAST` to get NULL instead";
     for sql in [
         "SELECT s::BLOB FROM t",
         "SELECT count(*) FROM t WHERE s = X'41'",
@@ -177,17 +177,17 @@ fn texts_that_are_no_bytes() {
 
     // Everything else isn't for bytes, and says what to do instead.
     for (sql, part) in [
-        ("upper(X'41')", "`decode(b)` makes a text of it"),
-        ("X'41' LIKE 'A%'", "`decode(b)` makes a text of it"),
-        ("trim(X'41')", "`decode(b)` makes a text of it"),
-        ("X'41' ~ 'A'", "`decode(b)` makes a text of it"),
+        ("upper(X'41')", "Use `decode(b)`"),
+        ("X'41' LIKE 'A%'", "Use `decode(b)`"),
+        ("trim(X'41')", "Use `decode(b)`"),
+        ("X'41' ~ 'A'", "Use `decode(b)`"),
         ("X'41'::INTEGER", "casting BLOB to INTEGER"),
         ("X'41'::DATE", "casting BLOB to DATE"),
         ("X'41'::JSON", "casting BLOB to JSON"),
         ("5::BLOB", "casting INTEGER to BLOB"),
         ("'{}'::JSON::BLOB", "casting JSON to BLOB"),
         ("decode(X'41ff')", "aren't valid UTF-8"),
-        ("decode(5)", "is a INTEGER, and not a BLOB"),
+        ("decode(5)", "is INTEGER, not BLOB"),
         ("X'4'", "pairs of hexadecimal digits"),
         ("'a'::BINARY(5)", "the type BINARY(5)"),
         ("sum(X'41')", "sum"),

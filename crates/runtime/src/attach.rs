@@ -83,7 +83,7 @@ impl Attached {
             _ if let Asked::Table(_) = asked => Ok(()),
             Some(own) if own == function => Ok(()),
             Some(own) => unsupported(format!("`{function}` for `{source}`. Its function is `{own}`")),
-            None => unsupported(format!("`{function}` for `{source}`, because that takes no queries")),
+            None => unsupported(format!("`{function}` for `{source}` (can't run queries)")),
         }
     }
 }
@@ -124,7 +124,7 @@ impl Engine {
             match (&option[..], setting) {
                 // As in DuckDB, where it isn't always clear from the rest.
                 ("type", Setting::Text(ty)) if has_scheme(&kind, &ty.to_lowercase()) => continue,
-                ("type", _) => return unsupported("this `TYPE` of `ATTACH`, because its URL is of another one".into()),
+                ("type", _) => return unsupported("this `TYPE` of `ATTACH` (the URL has another one)".into()),
                 ("read_only", setting) if setting.as_bool() == Some(true) => continue,
                 ("read_only", _) => return unsupported("writing to something that was attached".into()),
                 _ => {}
@@ -132,7 +132,7 @@ impl Engine {
             let known = kind.names().options;
             let Some((own, _)) = known.iter().find(|(own, others)| own == option || others.contains(&&option[..])) else {
                 let known: Vec<&str> = known.iter().map(|(own, _)| *own).chain(["read_only", "type"]).collect();
-                return unsupported(format!("the option `{option}` of `ATTACH`. There are {}", known.join(", ")));
+                return unsupported(format!("the option `{option}` of `ATTACH`. Options: {}", known.join(", ")));
             };
             if given.iter().any(|other| other.name == *own) {
                 return unsupported(format!("`ATTACH` with `{own}` twice"));

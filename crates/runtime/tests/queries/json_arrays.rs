@@ -108,8 +108,8 @@ fn rows_from_arrays() {
             ("SELECT unnest('{\"a\": 1}'::JSON)", "cannot convert '{\"a\": 1}' to JSON[]"),
             ("SELECT * FROM t, json_each(CASE WHEN id = 3 THEN '\"abc\"'::JSON END)", "'\"abc\"' is neither an object nor an array in JSON"),
             ("SELECT json_object_keys(items) FROM t", "isn't an object in JSON"),
-            ("SELECT json_each(of) FROM t", "because it has 2 columns"),
-            ("SELECT unnest('[1]')", "is VARCHAR and not a list"),
+            ("SELECT json_each(of) FROM t", "(it has 2 columns)"),
+            ("SELECT unnest('[1]')", "of VARCHAR, which isn't a list"),
             ("SELECT * FROM json_each('[1', '$')", "cannot convert '[1' to JSON"),
         ]);
     }
@@ -140,10 +140,10 @@ fn several_values() {
     ]);
     for engine in engines() {
         check_errors_of(&engine, &[
-            ("SELECT json_extract(items, ['$[*]', 'a']) FROM t", "a path in a list can only lead to a single value"),
+            ("SELECT json_extract(items, ['$[*]', 'a']) FROM t", "each path in a list must lead to a single value"),
             ("SELECT items->'$[**]' FROM t", "the path `$[**]`"),
-            ("SELECT items #> 'a' FROM t", "only a constant such as"),
-            ("SELECT items #> '{1,2,3,4,5}' FROM t", "so many numbers"),
+            ("SELECT items #> 'a' FROM t", "must be a constant such as"),
+            ("SELECT items #> '{1,2,3,4,5}' FROM t", "numbers could also be keys"),
         ]);
     }
 }
@@ -191,10 +191,10 @@ fn making() {
         ("SELECT json_valid(json_group_array(of)), json_group_array(of)::JSON->4->>'$.k.k' FROM t", "true 2"),
     ]);
     check_errors_of(&engines()[1], &[
-        ("SELECT json_object('a')", "the last key has no value"),
+        ("SELECT json_object('a')", "last key has no value"),
         ("SELECT json_object(NULL, 1)", "the key of a value in JSON can't be null"),
         ("SELECT json_group_object(tags->>0, id) FROM t", "the key of a value in JSON can't be null"),
-        ("SELECT json_group_object(id) FROM t", "it needs a key and a value"),
+        ("SELECT json_group_object(id) FROM t", "needs a key and a value"),
     ]);
 }
 
@@ -285,9 +285,9 @@ fn operators_of_postgres() {
     check_errors_of(&engine, &[
         ("SELECT json_path_exists('[1]', '$[*] ? (@.size() > 1)')", "methods such as `size()` aren't supported"),
         ("SELECT '[1]'::JSON @@ '$[*]'", "there's no comparison"),
-        ("SELECT '[1]'::JSON @> x FROM (VALUES ('1')) t(x)", "it can only look for a constant"),
-        ("SELECT [1, 2] @> '1'", "it's about INTEGER[] and not JSON"),
-        ("SELECT '[1]'::JSON ? x FROM (VALUES ('1')) t(x)", "it can only look for constants"),
+        ("SELECT '[1]'::JSON @> x FROM (VALUES ('1')) t(x)", "searched value must be a constant"),
+        ("SELECT [1, 2] @> '1'", "of INTEGER[], which isn't JSON"),
+        ("SELECT '[1]'::JSON ? x FROM (VALUES ('1')) t(x)", "searched values must be constants"),
         ("SELECT '{\"a\": 1}' IS JSON WITH UNIQUE KEYS", "not supported"),
     ]);
 }
@@ -370,9 +370,9 @@ fn changing() {
         ("SELECT '[]'::JSON #- 'a'", "isn't a path such as"),
         ("SELECT json_set('5', '{a}', '1')", "is neither an object nor an array"),
         ("SELECT json_set('{}', '{a}', 'x')", "`x` isn't JSON"),
-        ("SELECT json_set('[1]', '$[*]', 5)", "can lead to several values"),
-        ("SELECT json_set('{}', k, '1') FROM (VALUES ('$.a')) t(k)", "a path is a constant or a list of texts, and not VARCHAR"),
-        ("SELECT '[1]'::JSON - 1.5", "neither a key nor a place"),
+        ("SELECT json_set('[1]', '$[*]', 5)", "leads to several values"),
+        ("SELECT json_set('{}', k, '1') FROM (VALUES ('$.a')) t(k)", "path must be a constant or a list of texts, not VARCHAR"),
+        ("SELECT '[1]'::JSON - 1.5", "isn't a key or an index"),
         ("SELECT '[1]'::JSON + 1", "calculating with JSON"),
     ]);
 }
@@ -381,17 +381,17 @@ fn changing() {
 #[test]
 fn no_jsonb() {
     check_errors_of(&engines()[1], &[
-        ("SELECT '1'::JSONB", "there's no type `JSONB`, only `JSON`, which compares values by how they're written"),
-        ("SELECT CAST(items AS JSONB[]) FROM t", "there's no type `JSONB`"),
-        ("SELECT TRY_CAST('1' AS JSONB)", "there's no type `JSONB`"),
-        ("SELECT * FROM json_to_recordset('[{\"a\": 1}]') AS x(a JSONB)", "there's no type `JSONB`"),
-        ("SELECT Jsonb_Agg(id) FROM t", "there's no `jsonb_agg`, only `json_agg`, because there's no type `JSONB`"),
-        ("SELECT to_jsonb(id) FROM t", "only `to_json`"),
-        ("SELECT id FROM t WHERE jsonb_typeof(items) = 'array'", "only `json_typeof`"),
-        ("SELECT jsonb_object_agg(id, id) OVER () FROM t", "only `json_object_agg`"),
-        ("SELECT * FROM jsonb_array_elements('[1]')", "only `json_array_elements`"),
-        ("SELECT id FROM t, jsonb_to_recordset(items) AS x(sku TEXT)", "only `json_to_recordset`"),
-        ("WITH a AS (SELECT (SELECT jsonb_set(of, '{k}', '1')) FROM t) SELECT * FROM a", "only `json_set`"),
+        ("SELECT '1'::JSONB", "there is no type `JSONB`. Use `JSON`, which compares values as text"),
+        ("SELECT CAST(items AS JSONB[]) FROM t", "there is no type `JSONB`"),
+        ("SELECT TRY_CAST('1' AS JSONB)", "there is no type `JSONB`"),
+        ("SELECT * FROM json_to_recordset('[{\"a\": 1}]') AS x(a JSONB)", "there is no type `JSONB`"),
+        ("SELECT Jsonb_Agg(id) FROM t", "there is no function `jsonb_agg`. Use `json_agg`"),
+        ("SELECT to_jsonb(id) FROM t", "Use `to_json`"),
+        ("SELECT id FROM t WHERE jsonb_typeof(items) = 'array'", "Use `json_typeof`"),
+        ("SELECT jsonb_object_agg(id, id) OVER () FROM t", "Use `json_object_agg`"),
+        ("SELECT * FROM jsonb_array_elements('[1]')", "Use `json_array_elements`"),
+        ("SELECT id FROM t, jsonb_to_recordset(items) AS x(sku TEXT)", "Use `json_to_recordset`"),
+        ("WITH a AS (SELECT (SELECT jsonb_set(of, '{k}', '1')) FROM t) SELECT * FROM a", "Use `json_set`"),
     ]);
 }
 

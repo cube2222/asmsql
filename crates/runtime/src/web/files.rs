@@ -97,7 +97,7 @@ impl Web {
         let error = |what: &str| Error::Io { name: url.into(), source: io::Error::new(io::ErrorKind::InvalidInput, what) };
         let without_fragment = url.split('#').next().expect("there's always a first part");
         if without_fragment.split('?').next().is_some_and(|path| path.contains('*')) {
-            return Err(error("wildcards don't work here, because servers can't say which files they have. There can be a list of URLs, as in `read_parquet(['https://...', 'https://...'])`"));
+            return Err(error("HTTP servers can't list files for wildcards. Use a list of URLs: `read_parquet(['https://...', 'https://...'])`"));
         }
         let place: Uri = utf8_percent_encode(without_fragment, &NOT_IN_URLS).to_string().parse().map_err(|_| error("this isn't a valid URL"))?;
         if place.authority().is_none_or(|authority| authority.as_str().contains('@')) {
@@ -108,7 +108,7 @@ impl Web {
     }
 
     fn is_too_large(&self) -> Failure {
-        permanent(format!("the server only sends the whole file, which needs more memory than the limit of {} MB allows", self.most >> 20))
+        permanent(format!("the server doesn't support range requests, and the whole file exceeds the memory limit of {} MB", self.most >> 20))
     }
 
     fn server(&self, url: &Uri) -> Result<Arc<Server>, Failure> {
@@ -176,7 +176,7 @@ impl Wanted {
     /// If the server can't send a part, maybe it can at least send all of it.
     fn or_everything(&mut self) -> Result<Option<Got>, Failure> {
         if let Wanted::Everything = self {
-            return Err(permanent("the server only sends parts of the file that nobody asked for"));
+            return Err(permanent("the server sent a wrong range of the file"));
         }
         *self = Wanted::Everything;
         Ok(None)
@@ -222,7 +222,7 @@ impl File {
             };
             return Err(Failure { error: io::Error::other(what), temporary: is_busy || starts_elsewhere, overloaded: is_busy });
         }
-        Err(permanent("the server says again and again that the file is somewhere else"))
+        Err(permanent("too many redirects"))
     }
 
     /// Finds out how large the file is, together with some of its bytes.
@@ -389,9 +389,9 @@ fn resolved(place: &Uri, next: &str) -> Result<Uri, Failure> {
         folders.push(next);
         format!("{scheme}://{authority}/{}", folders.join("/"))
     };
-    let whole: Uri = whole.parse().map_err(|_| permanent(format!("the server says that the file is at `{next}`, which isn't a valid URL")))?;
+    let whole: Uri = whole.parse().map_err(|_| permanent(format!("redirect to the invalid URL `{next}`")))?;
     if scheme == "https" && whole.scheme_str() != Some("https") {
-        return Err(permanent(format!("the server says that the file is at `{whole}`, where anybody could read and change it on the way")));
+        return Err(permanent(format!("redirect from HTTPS to unencrypted `{whole}`")));
     }
     Ok(whole)
 }
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(to("/c d").unwrap(), "https://a.com/c%20d");
         assert_eq!(to("c.csv").unwrap(), "https://a.com/x/c.csv");
         assert_eq!(to("./../../c/../d.csv").unwrap(), "https://a.com/c/../d.csv");
-        assert!(to("http://a.com/x").unwrap_err().contains("anybody could read"));
+        assert!(to("http://a.com/x").unwrap_err().contains("from HTTPS to unencrypted"));
     }
 
     #[test]

@@ -54,11 +54,11 @@ pub enum InFile {
 }
 
 /// What's wrong with a column that isn't the same in all files.
-pub const DIFFERENT: &str = "which isn't the same in all files";
+pub const DIFFERENT: &str = "which differs between files";
 
 /// What to do about it.
-pub const ADVICE: &str = "The option `union_by_name` allows that, and a filter about `filename` can leave out files like that";
-const ADVICE_FOR_NAMES: &str = "A filter about `filename` can leave out files like that";
+pub const ADVICE: &str = "Use `union_by_name`, or filter by `filename`";
+const ADVICE_FOR_NAMES: &str = "Filter by `filename` to skip such files";
 
 /// A column of a file, or a part of one, with the number of the first one that's stored for it.
 #[derive(Clone, Copy)]

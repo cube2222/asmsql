@@ -46,7 +46,7 @@ pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
     let (start, start_of_thread) = (Instant::now(), time_of_thread());
     let kernel = generate().try_allocate(Pool::ALL).and_then(|function| Kernel::try_new(&function));
     // Nothing else can tell before that how much code there will be. It takes thousands of columns or conditions.
-    let kernel = kernel.unwrap_or_else(|| fail(Error::Unsupported("so many columns, conditions or calculations at once. The code for them would get too large".into())));
+    let kernel = kernel.unwrap_or_else(|| fail(Error::Unsupported("so many columns, conditions or calculations in one query".into())));
     let time = start.elapsed();
     KERNELS.fetch_add(1, Relaxed);
     NANOSECONDS.fetch_add(time.as_nanos() as u64, Relaxed);

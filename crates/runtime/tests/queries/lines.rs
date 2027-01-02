@@ -432,7 +432,7 @@ fn errors_after_a_limit() {
         (LineFormat::Json, false, "{\"n\": 7000, \"i\" 5}", "colon"),
         (LineFormat::Json, true, "{\"n\": 7000, \"i\": \"x\"}", "`\"x\"`"),
         (LineFormat::Json, true, "{\"n\": 7000, \"i\" 5}", "colon"),
-        (LineFormat::Json, true, "null", "there should be an object here"),
+        (LineFormat::Json, true, "null", "expected an object"),
         (csv, false, "7000,x", "`x`"),
         (csv, false, "\"7000,5", "quote"),
     ] {
@@ -529,7 +529,7 @@ fn values_that_come_later() {
         let message = error_of(run(format, first, later));
         // Only what isn't a string at all is shown as it is in the file.
         let shown = if format == json && first.starts_with('"') { later.trim_matches('"') } else { later };
-        assert!(message.contains("column `x` only has") && message.contains(&format!("`{shown}`")) && message.contains("file 000"), "{later} after {first}: {message}");
+        assert!(message.contains("column `x` has ") && message.contains(&format!("`{shown}`")) && message.contains("file 000"), "{later} after {first}: {message}");
     }
 }
 

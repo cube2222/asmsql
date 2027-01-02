@@ -273,9 +273,9 @@ fn other_ways() {
     assert_eq!(shown(&plain.query(&format!("CREATE VIEW v AS SELECT c, a FROM read_parquet('{root}/*.parquet', union_by_name = true); SELECT a, 1 AS one, c FROM v")).unwrap()), [["1.0", "1", "NULL"], ["2.5", "1", "2024-01-01"]]);
     let error = |sql: &str, engine: &Engine| engine.query(&sql.replace('~', &root)).map(|result| shown(&result)).unwrap_err().to_string();
     let missing = error("SELECT b FROM '~/*.parquet'", &plain);
-    assert!(missing.contains("2.parquet doesn't have it. The option `union_by_name` allows that"), "{missing}");
+    assert!(missing.contains("2.parquet doesn't have it. Use `union_by_name`"), "{missing}");
     let missing = error("SELECT b FROM '~/*.csv'", &plain);
-    assert!(missing.contains("The option `union_by_name` allows that"), "{missing}");
+    assert!(missing.contains("Use `union_by_name`"), "{missing}");
     let missing = error("SELECT a, c FROM read_parquet('~/*.parquet', union_by_name = false)", &engine);
     assert!(missing.contains("`c`"), "{missing}");
 }

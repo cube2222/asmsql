@@ -513,7 +513,7 @@ impl Plan {
         // For all other types, it makes no difference for reading them.
         let digits = |(ty, modifier): (u32, i32)| if matches!(ty, 1700 | 1231) { modifier } else { -1 };
         if columns.iter().map(|column| (column.ty, digits((column.ty, column.modifier)))).ne(from.into_iter().map(|from| (from.0, digits(from)))) {
-            return Err(Error::Table("somebody has changed the columns of a table in PostgreSQL while we read it".into()));
+            return Err(Error::Table("columns of a PostgreSQL table changed while reading it".into()));
         }
         Ok(())
     }

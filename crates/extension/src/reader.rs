@@ -97,7 +97,7 @@ pub trait Chosen: Sync {
 
 /// What the query knows so far. A reader asks for that before it starts with something that takes a while, such as a batch.
 pub trait Progress: Send + Sync {
-    /// Whether nothing more is needed at all, because there are enough rows, or the query was cancelled. Then a reader returns without an error.
+    /// Whether nothing more is needed at all, because there are enough rows, or query cancelled. Then a reader returns without an error.
     fn is_stopped(&self) -> bool;
 
     /// Waits until then.

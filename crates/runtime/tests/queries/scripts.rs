@@ -55,12 +55,12 @@ fn before_everything_else() {
         ("SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
         ("CREATE VIEW v AS SELECT 1; COPY v TO 'x.csv'", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
         ("CREATE TEMP TABLE t AS SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
-        ("CREATE VIEW v AS SELECT * FROM my-file.csv", "in init.sql: `my-file.csv` needs quotes, as in `FROM 'my-file.csv'`"),
+        ("CREATE VIEW v AS SELECT * FROM my-file.csv", "in init.sql: `my-file.csv` needs quotes: `FROM 'my-file.csv'`"),
         ("DROP VIEW v", "in init.sql: there is no view `v`"),
     ] {
         assert_eq!(error(init, "SELECT 1"), expected, "{init}");
     }
-    assert_eq!(error("CREATE VIEW v AS SELECT 1", "CREATE VIEW v AS SELECT 2"), "not supported: a second view called `v`. `CREATE OR REPLACE VIEW` replaces the first one");
+    assert_eq!(error("CREATE VIEW v AS SELECT 1", "CREATE VIEW v AS SELECT 2"), "not supported: a second view called `v`. Use `CREATE OR REPLACE VIEW`");
     // A value that's wrong isn't about the view.
     assert!(!error("CREATE VIEW v AS SELECT 'x' AS s", "SELECT s::INTEGER FROM v").contains("init.sql"));
 }
@@ -78,13 +78,13 @@ fn several_statements() {
     check("SELECT ';' AS a; FROM t SELECT max(a) AS m; VALUES (5); (SELECT 6 AS b)", &["a: ;", "m: 3", "col0: 5", "b: 6"], None);
     check("", &[], None);
     // Nothing runs after an error, but what came before it did.
-    check("SELECT 1 AS a; SELECT 1 // (a - 1) AS b FROM t; SELECT 3 AS c", &["a: 1"], Some("divided by 0"));
+    check("SELECT 1 AS a; SELECT 1 // (a - 1) AS b FROM t; SELECT 3 AS c", &["a: 1"], Some("division by zero"));
     check("SELECT 1 AS a; SELECT nothing FROM t; SELECT 3 AS c", &["a: 1"], Some("`nothing`"));
     check("SELECT 1 AS a; CREATE VIEW v AS SELECT nothing FROM t; SELECT 3 AS c", &["a: 1"], Some("`nothing`"));
     // Mistakes in the syntax are found before.
     check("SELECT 1 AS a; SELECT FROM WHERE", &[], Some("Expected"));
     check("SELECT 1 AS a; INSERT INTO t VALUES (1)", &[], Some("a statement that starts with `INSERT`"));
-    check("CREATE TABLE x (a INTEGER)", &[], Some("`CREATE TEMP TABLE ... AS SELECT` makes a table"));
+    check("CREATE TABLE x (a INTEGER)", &[], Some("Use `CREATE TEMP TABLE ... AS SELECT`"));
 }
 
 #[test]
@@ -192,14 +192,14 @@ fn temporary_tables() {
     // They are gone after the script.
     assert!(rows(&engine, "SELECT * FROM x").unwrap_err().to_string().contains("there is no table `x`"));
     check_errors_of(&engine, &[
-        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a second table called `x`. `CREATE OR REPLACE TEMP TABLE` replaces the first one"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a second table called `x`. Use `CREATE OR REPLACE TEMP TABLE`"),
         ("CREATE TEMP TABLE x AS SELECT 1 AS a; DROP TABLE x; SELECT * FROM x", "there is no table `x`"),
         ("DROP TABLE t; SELECT 1", "there is no temporary table `t`"),
         ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE VIEW x AS SELECT 2 AS a; SELECT * FROM x", "a view and a table that are both called `x`"),
         ("CREATE VIEW x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a view and a table that are both called `x`"),
-        ("CREATE TEMP TABLE x (a INTEGER, b TEXT); SELECT 1", "Its rows and types come from a query"),
-        ("CREATE TEMP TABLE x (a, b) AS SELECT 1; SELECT 1", "2 names for its columns, but the query only returns 1"),
-        ("CREATE TABLE x AS SELECT 1; SELECT 1", "nothing is stored after the last statement"),
+        ("CREATE TEMP TABLE x (a INTEGER, b TEXT); SELECT 1", "without a query"),
+        ("CREATE TEMP TABLE x (a, b) AS SELECT 1; SELECT 1", "2 column names for a query with 1 columns"),
+        ("CREATE TABLE x AS SELECT 1; SELECT 1", "outside of a session"),
         ("CREATE TEMP TABLE x AS SELECT nothing FROM t; SELECT 1", "there is no column `nothing`"),
         ("CREATE TEMP TABLE x AS SELECT 1", "exactly one query"),
     ]);

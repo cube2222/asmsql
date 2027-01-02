@@ -1028,7 +1028,7 @@ impl<'a> Scan<'a> {
         let mut find_row = || {
             let mut bytes = joined.bytes();
             if bytes.len() > u32::MAX as usize {
-                return Err(self.error(file, joined.start, "this line has more than 4 GB"));
+                return Err(self.error(file, joined.start, "line is larger than 4 GB"));
             }
             if joined.ends_in == self.pieces.count(self.table.files[file].size)
                 && let Some((what, is_about_line)) = format.missing(self.files[file].split.end())

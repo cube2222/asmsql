@@ -182,7 +182,7 @@ fn many_arguments() {
     assert_eq!(number(&engine, &query(300, &|i| format!("nullif(x, {i})"))), Ok(5));
     assert_eq!(number(&engine, &query(300, &|i| format!("nullif(10 // (x - {}), -3)", i + 5))), Ok(11));
     let error = number(&engine, &query(4000, &|i| format!("nullif(y, {i})"))).unwrap_err();
-    assert_eq!(error, "not supported: so many columns, conditions or calculations at once. The code for them would get too large");
+    assert_eq!(error, "not supported: so many columns, conditions or calculations in one query");
     // Each of these texts can fail, so it repeats all conditions around it, and those have other texts in them.
     assert_eq!(number(&engine, &query(5, &|i| format!("nullif('a' || (x * {i}), 'a0')"))), Ok(8));
     assert!(matches!(engine.query(&query(100, &|i| format!("nullif('a' || (x * {i}), 'a0')"))), Err(runtime::Error::Compiler(Error::TooLarge))));
@@ -255,7 +255,7 @@ fn too_much_code() {
         columns(7500),
     ] {
         let error = engine.query(&sql).err().map(|error| error.to_string());
-        assert_eq!(error.as_deref(), Some("not supported: so many columns, conditions or calculations at once. The code for them would get too large"), "{sql:.200}");
+        assert_eq!(error.as_deref(), Some("not supported: so many columns, conditions or calculations in one query"), "{sql:.200}");
         // The engine still works.
         assert_eq!(number(&engine, "SELECT count(*) FROM t WHERE x > 5000"), Ok(999));
     }

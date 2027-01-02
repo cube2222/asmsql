@@ -878,7 +878,7 @@ fn single_lists() {
         ("array_length(NULL::INTEGER[], 1), array_length(NULL::INTEGER[])", "NULL; NULL"),
         // There's nothing in another dimension, as in PostgreSQL and DataFusion.
         ("array_length([1, 2], 2), array_length([1, 2], 0)", "NULL; NULL"),
-        ("array_length([[1, 2]], 2)", "error: not supported: `array_length([[1, 2]], 2)`, because lists only have one dimension"),
+        ("array_length([[1, 2]], 2)", "error: not supported: `array_length([[1, 2]], 2)` (lists have only one dimension)"),
         // The same goes for a list that's null. In DuckDB, these are false and true.
         ("1 = ANY(NULL::INTEGER[]), 1 <> ALL(NULL::INTEGER[])", "NULL; NULL"),
         // From the end, as in DuckDB. In PostgreSQL, there's never anything before the first value.
@@ -889,23 +889,23 @@ fn single_lists() {
         ("1.0 = ANY([1, 2]), 1.5 = ANY([1, 2]), 1.5 = ANY([1, NULL]), 1.5 <> ALL([1, 2]), 2 = ANY([1.0, 2.0])", "true; false; NULL; true; true"),
         ("'2020-01-02' = ANY([DATE '2020-01-02']), [1, 2] = [1.0, 2.0], [1, 2] < [1.5::DOUBLE]", "true; true; true"),
         ("[1, NULL]::VARCHAR[], ['1', '2']::BIGINT[], [NULL]::DATE[], [[], [1]]::VARCHAR[][]", "[1, NULL]; [1, 2]; [NULL]; [[], [1]]"),
-        ("['x']::INTEGER[]", "error: cannot convert 'x' to INTEGER. `TRY_CAST` would give null instead"),
+        ("['x']::INTEGER[]", "error: cannot convert 'x' to INTEGER. Use `TRY_CAST` to get NULL instead"),
         // Nothing that's for text works for lists.
         ("upper([1])", "error: not supported: upper([1])"),
         ("['a'] LIKE 'a'", "error: not supported: ['a'] LIKE 'a'"),
         ("['a'] = 'a'", "error: not supported: comparing `['a']` with `'a'`"),
         ("[1] = 1", "error: not supported: comparing INTEGER[] with INTEGER"),
         ("[1] + 1", "error: not supported: calculating with INTEGER[] and INTEGER"),
-        ("sum([1])", "error: not supported: `sum([1])`, because it's of INTEGER[]"),
-        ("median([1])", "error: not supported: `median([1])`, because it's of INTEGER[]"),
-        ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]`, because `5` is INTEGER, and neither a list, a struct nor JSON"),
-        ("[1]['x']", "error: not supported: `[1]['x']`, because a place in a list has to be a whole number"),
+        ("sum([1])", "error: not supported: `sum([1])` of INTEGER[]"),
+        ("median([1])", "error: not supported: `median([1])` of INTEGER[]"),
+        ("('{\"x\": 1}'::JSON)['x'], 5[1]", "error: not supported: `5[1]` (`5` is INTEGER, not a list, struct or JSON)"),
+        ("[1]['x']", "error: not supported: `[1]['x']` (list index must be a whole number)"),
         ("['{\"x\": [1, 7]}'::JSON][1]['x'][1]", "7"),
         // Arrays in JSON.
         ("'[1, null, \"3\"]'::JSON::INTEGER[], '[\"a b\", null, 1, {\"x\": [2]}]'::JSON::TEXT[], 'null'::JSON::TEXT[]", "[1, NULL, 3]; [a b, NULL, 1, '{\"x\": [2]}']; NULL"),
         ("'[1, null, {\"a\": \"b\"}]'::JSON::JSON[], '[[1], [], null]'::JSON::BIGINT[][]", "[1, null, {\"a\": \"b\"}]; [[1], [], NULL]"),
-        ("'[1, \"x\"]'::JSON::INTEGER[]", "error: cannot convert '\"x\"' to INTEGER. `TRY_CAST` would give null instead"),
-        ("'{\"a\": 1}'::JSON::INTEGER[]", "error: cannot convert '{\"a\": 1}' to JSON[]. `TRY_CAST` would give null instead"),
+        ("'[1, \"x\"]'::JSON::INTEGER[]", "error: cannot convert '\"x\"' to INTEGER. Use `TRY_CAST` to get NULL instead"),
+        ("'{\"a\": 1}'::JSON::INTEGER[]", "error: cannot convert '{\"a\": 1}' to JSON[]. Use `TRY_CAST` to get NULL instead"),
         ("TRY_CAST('[1, \"x\"]'::JSON AS INTEGER[]), TRY_CAST('5'::JSON AS INTEGER[])", "[1, NULL]; NULL"),
         // A list that's null is like an empty one, and the same goes for a null without a type. As in PostgreSQL.
         ("[1] || NULL, NULL::INTEGER[] || [1], NULL::INTEGER[] || NULL::INTEGER[], array_append(NULL::INTEGER[], 1), [1] || NULL::INTEGER", "[1]; [1]; NULL; [1]; [1, NULL]"),

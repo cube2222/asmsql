@@ -110,7 +110,7 @@ impl Reading {
             (Type::Text, None) if let Some(stored) = Self::parsed(*ty).filter(|stored| stored == ty) => Ok(Some(Check::Type(stored, nulls))),
             (Type::Int64, _) => Ok(Some(Check::Range(ty.limits()))),
             (Type::Float64, _) => Ok(None),
-            _ => Err(Error::Unreadable(format!("`ignore_errors` isn't supported for column `{name}`, because its type is {ty}"))),
+            _ => Err(Error::Unreadable(format!("`ignore_errors` isn't supported for column `{name}` of type {ty}"))),
         }
     }
 }
@@ -140,7 +140,7 @@ pub fn given_types(options: &Given, names: &[String], types: Types) -> Result<Ve
         ColumnTypes::ByName(all) => {
             for (name, given) in all {
                 let Some(number) = names.iter().position(|other| other.eq_ignore_ascii_case(name)) else {
-                    return Err(Error::Unreadable(format!("there's no column `{name}` for the type {given}. The files have {}", names.join(", "))));
+                    return Err(Error::Unreadable(format!("there is no column `{name}` for type {given}. Columns: {}", names.join(", "))));
                 };
                 found[number] = Some(types.named(given)?);
             }

@@ -156,7 +156,7 @@ impl MomentFormat {
         }
         let start = parts.iter().take_while(|part| **part == Part::Spaces).count();
         parts.drain(..start);
-        let empty = no_result(&format!("an empty string doesn't have the format `{shown}`"));
+        let empty = no_result(&format!("empty string doesn't match the format `{shown}`"));
         MomentFormat { parts, ty, default_year, first_short_year, shown: shown.into(), empty }
     }
 
@@ -286,7 +286,7 @@ impl MomentFormat {
         }
         let more = if text.len() > MOST_SHOWN { "..." } else { "" };
         let shown = String::from_utf8_lossy(&text[..text.len().min(MOST_SHOWN)]);
-        no_result(&format!("'{shown}{more}' doesn't have the format `{}`, or there's no such date or time. `try_strptime` would return null instead", self.shown))
+        no_result(&format!("'{shown}{more}' doesn't match the format `{}`, or isn't a valid date or time. Use `try_strptime` to get NULL instead", self.shown))
     }
 
     /// The most bytes that such an error has, without those of the text.

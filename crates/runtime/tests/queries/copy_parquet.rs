@@ -233,7 +233,7 @@ fn few_rows_and_mistakes() {
     check("COPY t TO '{}/x.parquet' (HEADER)", "the option `HEADER` for Parquet files");
     check("COPY t TO '{}/x.parquet' (COMPRESSION brotli)", "`brotli` for the option `COMPRESSION`");
     check("COPY t TO '{}/x.parquet' (ROW_GROUP_SIZE 0)", "a number of rows");
-    check("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/file.parquet'", "divided by 0");
+    check("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/file.parquet'", "division by zero");
     check("COPY (SELECT a * INTERVAL '-1 day' AS i FROM t) TO '{}/file.parquet'", "negative intervals");
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
     copy(&engine, "SELECT * FROM t WHERE a > 5", &path, "");

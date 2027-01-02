@@ -587,7 +587,7 @@ pub fn constant(number: &ast::Expr) -> Option<f64> {
 pub fn set_seed(expr: &ast::Expr, value: &ast::Expr) -> Result<Expr> {
     match constant(value) {
         Some(-1.0..=1.0) => Ok(Expr::null(Type::Int32)),
-        Some(_) => unsupported(format!("`{expr}`, because a seed is a number from -1 to 1")),
-        None => unsupported(format!("`{expr}`, because a seed has to be a constant number")),
+        Some(_) => unsupported(format!("`{expr}` (seed must be between -1 and 1)")),
+        None => unsupported(format!("`{expr}` (seed must be a constant number)")),
     }
 }

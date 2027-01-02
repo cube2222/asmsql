@@ -385,9 +385,9 @@ fn not_supported() {
     engine.add("t", MemoryTable::new(vec![("s".into(), MemoryColumn::text(&texts)), ("n".into(), MemoryColumn::int64(&[1, 2]))]));
     for (call, reason) in [
         ("string_agg(s)", "needs a value and a separator"),
-        ("string_agg(s, s)", "the separator isn't a constant"),
-        ("string_agg(DISTINCT s, ',' ORDER BY n)", "the order can only depend on that text"),
-        ("string_agg(DISTINCT s, ',') OVER (ORDER BY n ROWS 1 PRECEDING)", "only possible for whole partitions"),
+        ("string_agg(s, s)", "separator must be a constant"),
+        ("string_agg(DISTINCT s, ',' ORDER BY n)", "`ORDER BY` can only use the text itself"),
+        ("string_agg(DISTINCT s, ',') OVER (ORDER BY n ROWS 1 PRECEDING)", "only for whole partitions"),
         ("string_agg(*, ',')", ""),
         ("string_agg(s, ',' ORDER BY s LIMIT 1)", ""),
     ] {

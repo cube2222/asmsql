@@ -237,7 +237,7 @@ fn stopping_a_statement() {
     terminal.types("SELECT count(*) FROM range(1000000000000) r(x) WHERE x % 7 = 3; SELECT 1 AS never;\r");
     terminal.wait_until_it_runs();
     terminal.types("\x03");
-    terminal.wait_for("error: the query was cancelled\n> ");
+    terminal.wait_for("error: query cancelled\n> ");
     assert!(terminal.enter("SELECT a FROM t;").contains("       7\n1 row, "));
     assert!(!terminal.shown().contains(" never\n"));
     terminal.ends_after("\x04");

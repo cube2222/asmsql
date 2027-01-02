@@ -111,7 +111,7 @@ impl Scram {
         }
         let (Ok(salt), Ok(rounds)) = (BASE64_STANDARD.decode(salt), rounds.parse::<NonZeroU32>()) else { return broken("its answer for SCRAM has another form") };
         if rounds.get() > MOST_ROUNDS {
-            return Err(Error::Login(format!("the server wants {rounds} rounds for the password, which would take too long. We do up to {MOST_ROUNDS}")));
+            return Err(Error::Login(format!("SCRAM with {rounds} iterations, limit is {MOST_ROUNDS}")));
         }
         Ok(Challenge { all, nonce, salt, rounds })
     }
@@ -138,7 +138,7 @@ impl Expected {
         let proof = last_of_server.strip_prefix(b"v=").and_then(|proof| BASE64_STANDARD.decode(proof.split(|byte| *byte == b',').next()?).ok());
         match proof {
             Some(proof) if verify_slices_are_equal(&proof, self.0.as_ref()).is_ok() => Ok(()),
-            _ => Err(Error::Login("the server can't prove that it knows the password, so it could be somebody else".into())),
+            _ => Err(Error::Login("the server failed SCRAM verification: it doesn't know the password".into())),
         }
     }
 }

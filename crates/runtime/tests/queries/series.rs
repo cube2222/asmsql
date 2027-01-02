@@ -62,13 +62,13 @@ fn as_tables() {
         ("SELECT * FROM generate_series(1, (SELECT n FROM (VALUES (2)) t(n) WHERE n > 5))", ""),
     ]);
     check_errors(&[
-        ("SELECT * FROM generate_series(1, 10, 0)", "the step is 0"),
+        ("SELECT * FROM generate_series(1, 10, 0)", "step is 0"),
         ("SELECT * FROM generate_series(1.5, 4)", "whole numbers, dates and timestamps"),
-        ("SELECT * FROM generate_series(1, 4, 0.5)", "the step isn't a whole number"),
+        ("SELECT * FROM generate_series(1, 4, 0.5)", "step must be a whole number"),
         ("SELECT * FROM generate_series(DATE '2024-01-30', DATE '2024-02-02')", "without an interval"),
-        ("SELECT * FROM generate_series(DATE '2024-01-30', DATE '2024-02-02', 1)", "isn't an interval"),
-        ("SELECT * FROM generate_series(DATE '2024-01-30', DATE '2024-02-02', INTERVAL '0 days')", "the step is 0"),
-        ("SELECT * FROM generate_series(DATE '2024-01-31', DATE '2024-05-01', INTERVAL '1 month -31 days')", "other direction"),
+        ("SELECT * FROM generate_series(DATE '2024-01-30', DATE '2024-02-02', 1)", "must be an interval"),
+        ("SELECT * FROM generate_series(DATE '2024-01-30', DATE '2024-02-02', INTERVAL '0 days')", "step is 0"),
+        ("SELECT * FROM generate_series(DATE '2024-01-31', DATE '2024-05-01', INTERVAL '1 month -31 days')", "both positive and negative parts"),
         ("SELECT count(*) FROM generate_series(-9223372036854775808, 9223372036854775807)", "280 trillion"),
         ("SELECT * FROM generate_series(1, n) t, (VALUES (2)) u(n)", "`n`"),
     ]);
@@ -126,7 +126,7 @@ fn in_a_time_zone() {
         ("SELECT * FROM generate_series(TIMESTAMPTZ '2017-10-15 01:30:00-02', TIMESTAMPTZ '2017-10-12', INTERVAL '-1 day -7 hours')", "2017-10-15 01:30:00-02, 2017-10-13 18:30:00-03, 2017-10-12 11:30:00-03"),
     ]);
     for (query, expected) in [
-        ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26', TIMESTAMPTZ '2024-10-28', INTERVAL '1 day -1 hour')".to_string(), "in the other direction"),
+        ("SELECT * FROM generate_series(TIMESTAMPTZ '2024-10-26', TIMESTAMPTZ '2024-10-28', INTERVAL '1 day -1 hour')".to_string(), "both positive and negative parts"),
         (format!("SELECT range(m, m + INTERVAL '2 days', INTERVAL '1 day') {of_each_row}"), "or of days with a time zone, that depends on the row"),
     ] {
         let error = engine.query(&query).unwrap_err().to_string();
@@ -251,9 +251,9 @@ fn as_lists() {
     check_errors(&[
         ("SELECT range(9000000000)", "list"),
         ("SELECT range(k * 5000000000) FROM (VALUES (1)) t(k)", "list"),
-        ("SELECT generate_series(1, k, k) FROM (VALUES (1), (0)) t(k)", "0"),
-        ("SELECT range(1, k, k) FROM (VALUES (1), (0)) t(k)", "0"),
-        ("SELECT * FROM (VALUES (1), (0)) t(k), generate_series(1, k + 5, k)", "0"),
+        ("SELECT generate_series(1, k, k) FROM (VALUES (1), (0)) t(k)", "zero"),
+        ("SELECT range(1, k, k) FROM (VALUES (1), (0)) t(k)", "zero"),
+        ("SELECT * FROM (VALUES (1), (0)) t(k), generate_series(1, k + 5, k)", "zero"),
         ("SELECT range(d, d + 90, INTERVAL '1 month') FROM (VALUES (DATE '2024-02-28')) t(d)", "`unnest`"),
         ("SELECT len(generate_series(d, d + 90, INTERVAL '1 month')) FROM (VALUES (DATE '2024-02-28')) t(d)", "`unnest`"),
         ("SELECT count(*) FROM (VALUES (1)) t(k), range(k * 5000000000) s(i)", "4 billion"),

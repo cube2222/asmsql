@@ -64,12 +64,12 @@ fn schema_of_files() {
 fn errors() {
     let engine: Engine = engine();
     for (sql, reason) in [
-        ("map([1, 1], [2, 3])", "each key of a map has to be another one"),
-        ("map {'a': 1, 'a': 2}", "each key of a map has to be another one"),
+        ("map([1, 1], [2, 3])", "duplicate key in a map"),
+        ("map {'a': 1, 'a': 2}", "duplicate key in a map"),
         ("map([1, NULL], [2, 3])", "the key of a map can't be null"),
         ("map([1, 2], [3])", "a map needs as many values as keys"),
-        ("map_from_entries([(1, 2), (1, 3)])", "each key of a map has to be another one"),
-        ("map {1.4: 'x', 1.3: 'y'}::MAP(INTEGER, VARCHAR)", "each key of a map has to be another one"),
+        ("map_from_entries([(1, 2), (1, 3)])", "duplicate key in a map"),
+        ("map {1.4: 'x', 1.3: 'y'}::MAP(INTEGER, VARCHAR)", "duplicate key in a map"),
         ("map {'a': 1}::MAP(INTEGER, INTEGER)", "cannot convert"),
     ] {
         let error = engine.query(&format!("SELECT {sql}")).err().unwrap_or_else(|| panic!("{sql}"));

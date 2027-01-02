@@ -172,7 +172,7 @@ fn servers_that_go_away() {
         });
         // If everything was read from this one already, nothing is missing.
         match running.wait() {
-            Err(error) => assert!(error.contains("terminating connection") || error.contains("the connection to PostgreSQL broke") || error.contains("snapshot"), "{sql}, {which}: {error}"),
+            Err(error) => assert!(error.contains("terminating connection") || error.contains("lost connection to PostgreSQL") || error.contains("snapshot"), "{sql}, {which}: {error}"),
             Ok(rows) => assert!(sql == busy && rows[0][0][0].as_deref() == Some("333334000"), "{sql}, {which}: {rows:?}"),
         }
         // The engine can still do everything else.
@@ -186,8 +186,8 @@ fn servers_that_go_away() {
     let started = Instant::now();
     drop(server);
     let error = running.wait().unwrap_err();
-    assert!(error.contains("terminating connection") || error.contains("the connection to PostgreSQL broke"), "{error}");
+    assert!(error.contains("terminating connection") || error.contains("lost connection to PostgreSQL"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(20));
     let error = run(&engine, &format!("ATTACH '{url}' AS pg; SELECT count(*) FROM pg.large")).unwrap_err();
-    assert!(error.contains("there's no connection to PostgreSQL"), "{error}");
+    assert!(error.contains("can't connect to PostgreSQL"), "{error}");
 }

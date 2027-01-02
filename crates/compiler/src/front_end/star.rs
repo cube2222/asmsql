@@ -134,7 +134,7 @@ impl<'a> Star<'a> {
                 _ => return Err(Error::AmbiguousName(name.value.clone())),
             }
         }
-        if left.is_empty() && self.like.is_some() { unsupported("`* LIKE`, because no column has a name like that") } else { Ok(()) }
+        if left.is_empty() && self.like.is_some() { unsupported("`* LIKE` (no matching columns)") } else { Ok(()) }
     }
 
     /// What somebody wants in the place of a column.
@@ -339,7 +339,7 @@ impl Clauses<'_> {
             match &calls[..] {
                 [] => Ok(vec![(expr.clone(), alias.map(|alias| alias.value.clone()))]),
                 [call] => copies(expr, call, alias, tables),
-                _ => unsupported(format!("`{expr}`, because all `COLUMNS` in an expression have to be the same")),
+                _ => unsupported(format!("`{expr}` (all `COLUMNS` in an expression must be the same)")),
             }
         };
         let mut select = self.select.clone();
@@ -449,11 +449,11 @@ fn columns_of(call: &ast::Expr, tables: &TableScope) -> Result<(Vec<Listed>, Opt
             let regex = Regex::matches(&pattern, "").or_else(|reason| invalid(&pattern, reason))?;
             let mut columns = all()?;
             columns.retain(|column| regex.apply(column.name.as_bytes()) == 1);
-            return if columns.is_empty() { unsupported(format!("`{call}`, because no column has a name like that")) } else { Ok((columns, Some(pattern))) };
+            return if columns.is_empty() { unsupported(format!("`{call}` (no matching columns)")) } else { Ok((columns, Some(pattern))) };
         }
         _ => return unsupported(call),
     };
-    if columns.is_empty() { unsupported(format!("`{call}`, because there are no columns")) } else { Ok((columns, None)) }
+    if columns.is_empty() { unsupported(format!("`{call}` (no columns)")) } else { Ok((columns, None)) }
 }
 
 /// The name that an alias stands for: `\0` is the name of the column, and `\1` what the first group of the regular expression matched.
@@ -462,7 +462,7 @@ fn renamed(alias: &str, name: &str, pattern: Option<&str>) -> Result<String> {
     let mut result = parts.next().expect("there's always one").to_string();
     for part in parts {
         let Some(group) = part.chars().next().and_then(|char| char.to_digit(10)) else {
-            return unsupported(format!("the name `{alias}`, because `\\` needs the number of a group after it"));
+            return unsupported(format!("the name `{alias}` (`\\` needs a group number after it)"));
         };
         match (group, pattern) {
             (0, _) => result.push_str(name),

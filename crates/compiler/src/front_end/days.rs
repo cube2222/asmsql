@@ -33,7 +33,7 @@ pub fn overlaps(expr: &ast::Expr, periods: [&ast::Expr; 2], scope: &mut dyn Scop
     let written = [Some(first_start), Some(first_end).filter(|_| lengths[0].is_none()), Some(second_start), Some(second_end).filter(|_| lengths[1].is_none())];
     let moments = alternatives(&written, scope)?;
     if let Some(other) = moments.iter().find(|moment| !types::is_null(moment) && !is_moment(moment.ty) && !moment.ty.is_time_of_day()) {
-        return unsupported(format!("`{expr}` with {}, because it's about dates and times", other.ty));
+        return unsupported(format!("`{expr}` with {}, only with dates and times", other.ty));
     }
     let [first_start, first_end, second_start, second_end] = moments.try_into().expect("there are four");
     let [first, second] = lengths;
@@ -61,7 +61,7 @@ pub fn overlaps(expr: &ast::Expr, periods: [&ast::Expr; 2], scope: &mut dyn Scop
 pub fn day(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let value = day_or_time(expr, value, scope)?;
     if value.ty.is_time_of_day() {
-        return unsupported(format!("`{expr}` with TIME, because it's about dates and timestamps"));
+        return unsupported(format!("`{expr}` with TIME, only with dates and timestamps"));
     }
     Ok(value)
 }
@@ -75,7 +75,7 @@ fn day_or_time(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Re
     match value.ty {
         ty if is_moment(ty) || ty.is_time_of_day() => Ok(value),
         _ if types::is_null(&value) => Ok(Expr::null(Type::Timestamp)),
-        ty => unsupported(format!("`{expr}` with {ty}, because it's about dates and timestamps")),
+        ty => unsupported(format!("`{expr}` with {ty}, only with dates and timestamps")),
     }
 }
 
@@ -141,7 +141,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             match constant_text(format) {
                 Some(format) => formats::formatted(value, &formats::pieces(&format)?),
                 None if super::expression::is_null(format) => Ok(Expr::null(Type::Text)),
-                None => unsupported(format!("`{expr}`, because the format isn't a constant")),
+                None => unsupported(format!("`{expr}` (format must be a constant)")),
             }
         }
         ("to_char", [number, format]) if let Some(formatted) = number_formats::to_char(expr, number, format, scope) => formatted,
@@ -150,7 +150,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             match constant_text(format) {
                 Some(format) => formats::to_char(value, &format),
                 None if super::expression::is_null(format) => Ok(Expr::null(Type::Text)),
-                None => unsupported(format!("`{expr}`, because the format isn't a constant")),
+                None => unsupported(format!("`{expr}` (format must be a constant)")),
             }
         }
         ("strptime" | "try_strptime" | "to_date" | "to_timestamp", [value, format]) => {
@@ -163,7 +163,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
                 (None, "strptime" | "try_strptime") if super::expression::is_null(format) => Ok(Expr::null(Type::Timestamp)),
                 (None, "to_date") if super::expression::is_null(format) => Ok(Expr::null(Type::Date)),
                 (None, _) if super::expression::is_null(format) => Ok(Expr::null(Type::TimestampTz(session))),
-                (None, _) => unsupported(format!("`{expr}`, because the format isn't a constant")),
+                (None, _) => unsupported(format!("`{expr}` (format must be a constant)")),
                 (Some(formats), "to_date") => formats::read_as(value, &formats[0], Type::Date),
                 (Some(formats), "to_timestamp") => formats::read_as(value, &formats[0], Type::TimestampTz(session)),
                 (Some(formats), _) => formats::parsed(value, &formats, name == "try_strptime", session),
@@ -221,7 +221,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
                 Timed::Interval(width) => width.known(),
                 Timed::Value(_) => None,
             };
-            let Some(width) = width else { return unsupported(format!("`{expr}`, because the width isn't a constant")) };
+            let Some(width) = width else { return unsupported(format!("`{expr}` (width must be a constant)")) };
             let value = day_or_time(expr, value, scope)?;
             if value.ty.is_time_of_day() {
                 let value = types::as_time(value, Type::Time);
@@ -689,16 +689,16 @@ fn bucket(expr: &ast::Expr, width: dates::Interval, value: Expr, origin: Option<
         let origin = match origin {
             Some(Timed::Value(origin)) if !is_bin => of_date(DateFunction::Months, date(origin)),
             None => long(default_month),
-            _ => return unsupported(format!("`{expr}`, because months can't start in between")),
+            _ => return unsupported(format!("`{expr}` (months can't start in between)")),
         };
         if width.months < 0 || width.days != 0 || width.micros != 0 {
-            return unsupported(format!("`{expr}`, because the width has to be more than nothing, and either in months or in smaller units"));
+            return unsupported(format!("`{expr}` (width must be positive, and either in months or in smaller units)"));
         }
         let is_date = value.ty == Type::Date;
         let start = first_of_month(rounded_down(of_date(DateFunction::Months, date(value)), width.months, origin, Type::Int64));
         return Ok(if is_date && !is_bin { start } else { timestamp(start) });
     }
-    let Some(length) = width.length().filter(|length| *length > 0) else { return unsupported(format!("`{expr}`, because the width has to be more than nothing")) };
+    let Some(length) = width.length().filter(|length| *length > 0) else { return unsupported(format!("`{expr}` (width must be positive)")) };
     let origin = match origin {
         Some(Timed::Value(origin)) => origin,
         // It says how much later all of them start.

@@ -209,7 +209,7 @@ fn end_of(file: &File, len: usize) -> io::Result<End> {
     let metadata = file.metadata()?;
     // Others say that they're empty.
     if !metadata.is_file() {
-        return Err(io::Error::other("this isn't a normal file. A pipe can only be read if the query has its whole name"));
+        return Err(io::Error::other("not a regular file. Pipes need their full path, without wildcards"));
     }
     let size = metadata.len();
     let mut bytes = vec![0; size.min(len as u64) as usize];

@@ -260,7 +260,7 @@ fn in_a_recursion() {
     }
     // Those of the same length would have to be the same row.
     let error = engine.query("WITH RECURSIVE r AS (SELECT INTERVAL '1 month' AS i UNION SELECT i * 2 FROM r WHERE i < INTERVAL '5 years') SELECT i FROM r").unwrap_err();
-    assert!(error.to_string().contains("`UNION ALL` works"), "{error}");
+    assert!(error.to_string().contains("Use `UNION ALL`"), "{error}");
 }
 
 /// Whatever is printed can be read again, and so can other ways to write it. Texts that nothing needs can't fail.

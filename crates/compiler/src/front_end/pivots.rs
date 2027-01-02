@@ -494,7 +494,7 @@ impl Clauses<'_> {
                 };
                 let mut expr = value[0].clone();
                 if !filter_aggregates(&mut expr, &cell.condition) {
-                    return unsupported(format!("`{expr}` in a `PIVOT`, because it isn't an aggregate"));
+                    return unsupported(format!("`{expr}` in a `PIVOT` (must be an aggregate)"));
                 }
                 if let Some(otherwise) = &otherwise {
                     let mut call = expression("coalesce(1, 1)");

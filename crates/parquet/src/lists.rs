@@ -167,7 +167,7 @@ impl<'a> ListReader<'a> {
 
 #[cold]
 fn too_long() -> Error {
-    Error::Unreadable("a list has more than 4 GB".into())
+    Error::Unreadable("list is larger than 4 GB".into())
 }
 
 /// What the values of the innermost lists are read with. It never sees any nulls.

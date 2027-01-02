@@ -362,6 +362,21 @@ fn layout_of_a_join() {
 ");
 }
 
+/// Steps that run at the same time start after planning as well.
+#[test]
+fn steps_start_after_planning() {
+    let result = engine(|_| {}).query("SELECT count(*) FROM many JOIN few ON few.k = many.k JOIN more ON more.k = many.x").unwrap();
+    let (mut plan, mut steps) = (None, vec![]);
+    for entry in &result.record {
+        match entry.kind {
+            EntryKind::Between("plan") => plan = Some(entry.start + entry.time),
+            EntryKind::Step { .. } => steps.push(entry.start),
+            _ => {}
+        }
+    }
+    assert!(steps.len() == 3 && steps.iter().all(|start| *start >= plan.unwrap()), "{}", record_of(&result));
+}
+
 /// Each part has a heading, and steps are numbered through.
 #[test]
 fn layout_of_several_parts() {

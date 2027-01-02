@@ -91,9 +91,9 @@ fn encodings() {
         assert!(error(&format!("SELECT {wrong}")).contains("a text isn't valid base64"), "{wrong}");
     }
     for wrong in ["decode('abc', 'hex')", "decode('0g', 'hex')", "decode(s, 'hex') FROM t"] {
-        assert!(error(&format!("SELECT {wrong}")).contains("a text doesn't only have pairs of hexadecimal digits"), "{wrong}");
+        assert!(error(&format!("SELECT {wrong}")).contains("text isn't pairs of hexadecimal digits"), "{wrong}");
     }
-    assert!(error("SELECT encode('a', 'escape')").contains("There's `base64` and `hex`"));
+    assert!(error("SELECT encode('a', 'escape')").contains("Use `base64` or `hex`"));
 }
 
 #[test]
@@ -118,13 +118,13 @@ fn all_matches() {
     assert_eq!(column("regexp_count(s, '')"), "4|NULL|1|4|4|16|51");
     assert_eq!(column("regexp_count(s, 'T|É', 1, 'i')"), "1|NULL|0|0|0|0|2");
     assert_eq!(run("SELECT regexp_count('aaa', 'a*'), regexp_count('', 'a*'), regexp_count(NULL, 'a')").unwrap().concat(), ["1", "1", "NULL"]);
-    assert!(error("SELECT regexp_count('abc', 'b', 2)").contains("it only starts at the first character"));
+    assert!(error("SELECT regexp_count('abc', 'b', 2)").contains("can only start at the first character"));
 
     assert_eq!(column("regexp_split_to_array(s, '[^a-z0-9]+')"), "[a, b]|NULL|['']|[a, c]|[a, b]|['', 030, 12, 34, 567]|[the, quick, brown, fox, which, jumps, over, the, lazy, dog]");
     // Between all characters, but not at the start or the end.
     assert_eq!(run("SELECT regexp_split_to_array('aéb', ''), regexp_split_to_array('axxbc', 'x*'), regexp_split_to_array('xab', 'x*'), regexp_split_to_array('', ''), regexp_split_to_array('aXb', 'x', 'i')").unwrap().concat(), ["[a, é, b]", "[a, b, c]", "['', a, b]", "['']", "[a, b]"]);
     assert_eq!(column("array_length(string_split_regex(s, 'o'))"), "1|NULL|1|1|1|1|5");
-    assert!(error("SELECT regexp_split_to_array(s, d) FROM t").contains("the pattern isn't a constant"));
+    assert!(error("SELECT regexp_split_to_array(s, d) FROM t").contains("pattern must be a constant"));
 }
 
 #[test]

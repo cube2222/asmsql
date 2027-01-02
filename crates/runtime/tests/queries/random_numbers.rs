@@ -214,8 +214,8 @@ fn seeds() {
     assert_eq!(run(&engines[0], "SELECT setseed(0.5), random(); SELECT random()"), run(&engines[1], "SELECT setseed(0.5); SELECT random()"));
     assert_ne!(run(&engines[0], "SELECT setseed(0.5); SELECT random(); SELECT random()"), run(&engines[0], "SELECT setseed(0.5); SELECT random()"));
     check("SELECT setseed(1), setseed(-1.0)", "NULL NULL");
-    check_error("SELECT setseed(1.5)", "a seed is a number from -1 to 1");
-    check_error("SELECT setseed(id) FROM memory", "a seed has to be a constant number");
+    check_error("SELECT setseed(1.5)", "seed must be between -1 and 1");
+    check_error("SELECT setseed(id) FROM memory", "seed must be a constant number");
 }
 
 /// With a fixed seed, these are no accident: the numbers are spread evenly, and those of rows next to each other have nothing in common.
@@ -263,7 +263,7 @@ fn samples() {
     check("SELECT count(m.id), count(memory.k) FROM memory AS m TABLESAMPLE 5 ROWS, memory TABLESAMPLE 3 ROWS", "15 15");
     check("SELECT count(*) = count(DISTINCT id) + 0 * max(x) FROM (SELECT DISTINCT id, 1 AS x FROM memory) AS q TABLESAMPLE 50%", "true");
     check("WITH q AS (SELECT * FROM memory WHERE id < 100) SELECT count(*) FROM q TABLESAMPLE 7 ROWS", "7");
-    check_error("SELECT * FROM memory TABLESAMPLE 101%", "a percentage is a number from 0 to 100");
+    check_error("SELECT * FROM memory TABLESAMPLE 101%", "percentage must be between 0 and 100");
     // At the end of a query, but about what's in `FROM`.
     for sample in ["10%", "10 PERCENT", "(10%)", "BERNOULLI (10)", "system(10%)", "10 PERCENT (bernoulli)", "10% (system, 7)", "bernoulli(10%) REPEATABLE (5)"] {
         check(&format!("SELECT count(*) BETWEEN 1700 AND 2300 FROM memory USING SAMPLE {sample}"), "true");
@@ -279,9 +279,9 @@ fn samples() {
     check("SELECT count(*) FROM memory AS a JOIN memory AS b USING (id) USING SAMPLE 100%", "40000");
     check_error("SELECT 5 USING SAMPLE 10", "without `FROM`");
     check_error("SELECT * FROM memory AS a, memory AS b USING SAMPLE 10", "over several tables, unless it's a percentage");
-    check_error("SELECT * FROM memory USING SAMPLE 101%", "a percentage is a number from 0 to 100");
-    check_error("SELECT * FROM memory TABLESAMPLE BERNOULLI (-1)", "a percentage is a number from 0 to 100");
-    check_error("SELECT * FROM memory TABLESAMPLE BERNOULLI (k)", "a percentage is a number from 0 to 100");
+    check_error("SELECT * FROM memory USING SAMPLE 101%", "percentage must be between 0 and 100");
+    check_error("SELECT * FROM memory TABLESAMPLE BERNOULLI (-1)", "percentage must be between 0 and 100");
+    check_error("SELECT * FROM memory TABLESAMPLE BERNOULLI (k)", "percentage must be between 0 and 100");
 }
 
 #[test]

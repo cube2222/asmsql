@@ -37,25 +37,25 @@ fn all_forms() {
 fn what_is_wrong() {
     let array = |items: &str| format!("[\n{{\"a\": 1}},\n{{\"a\": 2}}{items}");
     for (file, line, wrong) in [
-        (array("\n{\"a\": 3}]"), 4, "{\"a\": 3: there should be a comma before this object"),
-        (array(",\n,{\"a\": 3}]"), 4, ",{\"a\": 3: there should be an object here, in curly brackets"),
-        (array(",\n]"), 4, "]: there should be an object here, in curly brackets"),
-        (array(",\nnull]"), 4, "null]: there should be an object here"),
-        (array(",\n[{}]]"), 4, "[{}]]: there should be an object here"),
-        (array("]\n]"), 4, "]: there should be an object here"),
-        (array("]\n{\"a\": 3}"), 4, "{\"a\": 3: there's an object after the end of the array"),
-        (array("] x"), 3, "x: there should be an object here"),
+        (array("\n{\"a\": 3}]"), 4, "{\"a\": 3: expected a comma before this object"),
+        (array(",\n,{\"a\": 3}]"), 4, ",{\"a\": 3: expected an object in curly brackets"),
+        (array(",\n]"), 4, "]: expected an object in curly brackets"),
+        (array(",\nnull]"), 4, "null]: expected an object"),
+        (array(",\n[{}]]"), 4, "[{}]]: expected an object"),
+        (array("]\n]"), 4, "]: expected an object"),
+        (array("]\n{\"a\": 3}"), 4, "{\"a\": 3: object after the end of the array"),
+        (array("] x"), 3, "x: expected an object"),
         (array("\n"), 4, ": the file ends before the array is closed"),
         (array(",\n {\"a\": [\n\n"), 4, "{\"a\": [: the file ends before this object is closed"),
-        (array(",\n{\"b\":\n4 5, \"a\": 3}]"), 5, "5, \"a\": 3}]: there should be a comma or a closing bracket"),
-        (array(",\n{\"b\": 1, \"a\": \"x\ny\"}]"), 4, "\"x: this string has no end in the same line"),
-        ("{\n\"a\": 1}\n5".into(), 3, "5: there should be an object here"),
-        ("{\n\"a\": 1}\n{\"a\": 1},".into(), 3, ",: there should be an object here"),
-        ("{\"a\": 1}{\"a\": 1}{\"a\" 1}".into(), 1, "1}: there should be a colon after the key"),
+        (array(",\n{\"b\":\n4 5, \"a\": 3}]"), 5, "5, \"a\": 3}]: expected a comma or a closing bracket"),
+        (array(",\n{\"b\": 1, \"a\": \"x\ny\"}]"), 4, "\"x: string isn't closed in the same line"),
+        ("{\n\"a\": 1}\n5".into(), 3, "5: expected an object"),
+        ("{\n\"a\": 1}\n{\"a\": 1},".into(), 3, ",: expected an object"),
+        ("{\"a\": 1}{\"a\": 1}{\"a\" 1}".into(), 1, "1}: expected a colon after the key"),
         ("{\"a\": 1}{\"a\": 1}{\"a\": 1".into(), 1, "{\"a\": 1: the file ends before this object is closed"),
-        ("[1, 2]\n[3, 4]\n".into(), 1, "1, 2]: there should be an object here"),
+        ("[1, 2]\n[3, 4]\n".into(), 1, "1, 2]: expected an object"),
     ] {
-        let (rest, message) = wrong.split_at(wrong.rfind(": t").unwrap());
+        let (rest, message) = wrong.split_at(wrong.rfind(": ").unwrap());
         let at = if rest.is_empty() { file.len() } else { file.rfind(rest).unwrap() };
         for piece in [1, 5, 1 << 20] {
             let mut engine = with_lines(Options { threads: 3, ..options() }, LineOptions { sample: 1, piece, remote_piece: piece, ..Default::default() });
@@ -122,7 +122,7 @@ fn files_of_other_tools() {
         check(file, engine.query(&sql(&format!("{file}.json"))), &expected[0]);
     }
     fs::write(path("other.json"), "[1, 2]").unwrap();
-    check_errors_of(&engine, &[(&format!("SELECT * FROM '{}'", path("other.json")), "there should be an object here")]);
+    check_errors_of(&engine, &[(&format!("SELECT * FROM '{}'", path("other.json")), "expected an object")]);
 }
 
 /// Files that aren't like the ones in the sample.
@@ -139,5 +139,5 @@ fn several_files() {
         assert_eq!(query(files, 1000).unwrap(), [[Some(1)], [Some(2)], [Some(3)]], "{files:?}");
     }
     assert_eq!(query(&[array, "{\"a\": 3}\n{\"a\": 4}\n"], 1).unwrap().len(), 4);
-    assert!(lines::error_of(query(&["{\"a\": 3}\n{\"a\": 4}\n", array], 1)).contains("file 001, line 1 (byte 0): there should be an object here"));
+    assert!(lines::error_of(query(&["{\"a\": 3}\n{\"a\": 4}\n", array], 1)).contains("file 001, line 1 (byte 0): expected an object"));
 }

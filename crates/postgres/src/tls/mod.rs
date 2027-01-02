@@ -84,7 +84,7 @@ impl Config {
                 }
                 from = Some(path.clone());
             }
-            Roots::None if has_to_check => return wrong("`sslmode` wants to know who the server is, and nothing says whose certificates are fine. There's `sslrootcert=system`, or `sslrootcert` with a file"),
+            Roots::None if has_to_check => return wrong("`sslmode` verifies the server, but there is no root certificate. Set `sslrootcert=system`, or `sslrootcert` to a file"),
             _ => {}
         }
         let roots = (!roots.is_empty()).then_some(roots);
@@ -103,8 +103,8 @@ fn authorities(path: &PathBuf) -> Result<Vec<CertificateDer<'static>>> {
     let read = CertificateDer::pem_file_iter(path).and_then(|certificates| certificates.collect::<std::result::Result<Vec<_>, _>>());
     match read {
         Ok(certificates) if !certificates.is_empty() => Ok(certificates),
-        Ok(_) => wrong(format!("there's no certificate in `{}`", path.display())),
-        Err(error) => wrong(format!("can't read certificates from `{}`, which say who the server may be: {error}. There's also `sslrootcert=system`, for the same ones that browsers trust", path.display())),
+        Ok(_) => wrong(format!("no certificate in `{}`", path.display())),
+        Err(error) => wrong(format!("can't read root certificates from `{}`: {error}. Use `sslrootcert=system` for those of the system", path.display())),
     }
 }
 
@@ -129,19 +129,19 @@ impl Tls {
             (0, _) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the server has closed it")),
             (_, [b'S']) => Ok(true),
             (_, [b'N']) => Ok(false),
-            (_, [b'E']) => Err(io::Error::other("the server has an error if it's asked for encryption")),
-            _ => Err(io::Error::other("the server doesn't speak the protocol of PostgreSQL")),
+            (_, [b'E']) => Err(io::Error::other("the server failed to negotiate SSL")),
+            _ => Err(io::Error::other("not a PostgreSQL server")),
         }
     }
 
     pub async fn encrypt(&self, stream: TcpStream) -> io::Result<(TlsStream<TcpStream>, Peer)> {
         let connected = TlsConnector::from(self.config.clone()).connect(self.name.clone(), stream).await;
-        let stream = connected.map_err(|error| io::Error::other(format!("there's no encryption: {}", why(&error))))?;
+        let stream = connected.map_err(|error| io::Error::other(format!("SSL error: {}", why(&error))))?;
         let session = stream.get_ref().1;
         let certificate = session.peer_certificates().and_then(|all| all.first()).expect("without a certificate, it fails").clone().into_owned();
         let knows_protocol = session.alpn_protocol() == Some(PROTOCOL);
         if self.is_direct && !knows_protocol {
-            return Err(io::Error::other("the server doesn't say that it's PostgreSQL, as `sslnegotiation=direct` needs it. That's possible from version 17 on"));
+            return Err(io::Error::other("the server doesn't support `sslnegotiation=direct`. It needs PostgreSQL 17 or later"));
         }
         let hash = Certificate::new(&certificate).and_then(Certificate::hash);
         Ok((stream, Peer { hash, certificate, knows_protocol }))
@@ -153,8 +153,8 @@ fn why(error: &io::Error) -> String {
     let Some(rustls::Error::InvalidCertificate(reason)) = error.get_ref().and_then(|error| error.downcast_ref()) else { return error.to_string() };
     match reason {
         CertificateError::Other(other) => other.0.to_string(),
-        CertificateError::Expired | CertificateError::ExpiredContext { .. } => "the certificate of the server has expired".into(),
-        CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => "the certificate of the server isn't good yet. Is the clock right?".into(),
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } => "the server's certificate has expired".into(),
+        CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => "the server's certificate isn't valid yet. Check the clock".into(),
         _ => error.to_string(),
     }
 }
@@ -211,13 +211,13 @@ impl ServerCertVerifier for Checker {
                 }
             }
             Err(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
-                return Err(other(format!("the certificate of the server isn't from anybody in {from}")));
+                return Err(other(format!("the server's certificate isn't signed by a CA in {from}")));
             }
             Err(rustls::Error::InvalidCertificate(CertificateError::Other(error))) => {
                 return Err(other(match error.to_string() {
-                    error if error == "CaUsedAsEndEntity" => format!("the certificate of the server is for an authority, and it isn't in {from} itself"),
-                    error if error == "UnsupportedCertVersion" => "the certificate of the server can't be checked, because it's one of version 1. Newer versions of `openssl` make better ones".into(),
-                    error => format!("the certificate of the server can't be checked: {error}"),
+                    error if error == "CaUsedAsEndEntity" => format!("the server's certificate is a CA certificate that isn't in {from}"),
+                    error if error == "UnsupportedCertVersion" => "the server's certificate has version 1, which can't be verified. Create a new one with a recent `openssl`".into(),
+                    error => format!("can't verify the server's certificate: {error}"),
                 }));
             }
             Err(error) => return Err(error),
@@ -230,7 +230,7 @@ impl ServerCertVerifier for Checker {
             };
             let is_right = parsed.is_ok_and(|parsed| verify_server_name(&parsed, host).is_ok()) || Certificate::new(server).is_some_and(|certificate| certificate.is_for(&name, is_address));
             if !is_right {
-                return Err(other(format!("the certificate of the server isn't for `{name}`, as `sslmode=verify-full` wants it")));
+                return Err(other(format!("the server's certificate isn't valid for `{name}`, but `sslmode=verify-full` requires it")));
             }
         }
         Ok(ServerCertVerified::assertion())

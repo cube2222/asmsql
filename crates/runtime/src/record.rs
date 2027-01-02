@@ -255,7 +255,15 @@ impl Recorder {
 
     /// For steps of the same part that run next to others.
     pub fn beside(&self) -> Recorder {
-        let track = Track { step: None, is_afterwards: false, ..self.track.lock().unwrap().clone() };
+        let track = self.track.lock().unwrap().clone();
+        // These steps are the end of planning, if nothing has run yet. But a step that others run within goes on.
+        if let Some(step) = track.step {
+            let entry = &mut self.record.written.lock().unwrap().entries[step];
+            if let EntryKind::Between(_) = entry.kind {
+                entry.finish(self.record.start.elapsed(), None);
+            }
+        }
+        let track = Track { step: None, is_afterwards: false, ..track };
         Recorder { record: self.record.clone(), track: Arc::new(Mutex::new(track)) }
     }
 

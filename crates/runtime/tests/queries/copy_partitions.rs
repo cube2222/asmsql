@@ -70,7 +70,7 @@ fn folders() {
     fs::write(folder.join("notes.txt"), "mine").unwrap();
     let before = files_in(&folder);
     let error = copy("t", "FORMAT csv, PARTITION_BY (a)").unwrap_err().to_string();
-    assert!(error.contains("the folder isn't empty") && files_in(&folder) == before, "{error}");
+    assert!(error.contains("folder isn't empty") && files_in(&folder) == before, "{error}");
     assert!(copy("(SELECT a, 1 // (v - 50) AS x FROM t)", "FORMAT csv, PARTITION_BY (a), OVERWRITE_OR_IGNORE").is_err() && files_in(&folder) == before);
     copy("(SELECT a + 1 AS a, v FROM t)", "FORMAT csv, PARTITION_BY (a), OVERWRITE_OR_IGNORE").unwrap();
     let found: Vec<(String, String)> = files_in(&folder).into_iter().map(|(path, file)| (path, String::from_utf8(file).unwrap())).collect();
@@ -95,7 +95,7 @@ fn mistakes() {
     let directory = Directory::new("copy-partitions-mistakes");
     let folder = directory.0.display().to_string();
     let mistakes = [
-        ("COPY t TO '{}/x' (PARTITION_BY (a))", "its ending doesn't say which format"),
+        ("COPY t TO '{}/x' (PARTITION_BY (a))", "unknown file extension"),
         ("COPY t TO '{}/x' (FORMAT csv, PARTITION_BY)", "the option `PARTITION_BY` without a column"),
         ("COPY t TO '{}/x' (FORMAT csv, PARTITION_BY ())", "in place of a name"),
         ("COPY t TO '{}/x' (FORMAT csv, PARTITION_BY (a, b))", "`b`"),
@@ -105,8 +105,8 @@ fn mistakes() {
         ("COPY t TO '{}/x' (FORMAT csv, PARTITION_BY (a), HEADER (a))", "for the option `HEADER`"),
         ("COPY t TO '{}/x/y' (FORMAT csv, PARTITION_BY (a))", "No such file or directory"),
         ("COPY t TO '/dev/null' (FORMAT csv, PARTITION_BY (a))", "not a directory"),
-        ("COPY (SELECT a, 1 // (v - 50) AS x FROM t) TO '{}/x' (FORMAT csv, PARTITION_BY (a))", "divided by 0"),
-        ("COPY (SELECT a, 1 // (v - 50) AS x FROM t) TO '{}/x' (FORMAT parquet, PARTITION_BY (a))", "divided by 0"),
+        ("COPY (SELECT a, 1 // (v - 50) AS x FROM t) TO '{}/x' (FORMAT csv, PARTITION_BY (a))", "division by zero"),
+        ("COPY (SELECT a, 1 // (v - 50) AS x FROM t) TO '{}/x' (FORMAT parquet, PARTITION_BY (a))", "division by zero"),
         // Names of folders can't be longer than 255 bytes.
         ("COPY (SELECT repeat('x', 300) AS a, v FROM t) TO '{}/x' (FORMAT csv, PARTITION_BY (a))", "File name too long"),
     ];

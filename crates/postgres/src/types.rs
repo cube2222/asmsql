@@ -96,7 +96,7 @@ fn decimal(ty: &RemoteType) -> Result<Reading, String> {
     let digits = digits.max(scale) - scale.min(0);
     let scale = scale.max(0);
     if scale > DIGITS {
-        return Err(format!("is a `{}`, and our decimals have at most {DIGITS} digits", ty.name));
+        return Err(format!("is a `{}`, but decimals have at most {DIGITS} digits", ty.name));
     }
     // With more digits, a value that's too large is an error while reading.
     let [digits, scale] = [digits.min(DIGITS) as u8, scale as u8];

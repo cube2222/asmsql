@@ -432,13 +432,13 @@ fn windows_in_the_order_of_the_table() {
 fn what_has_to_fit() {
     let table = table();
     for (sql, expected) in [
-        ("SELECT count(*), max(n) FROM (SELECT nth_value(v, 500000) OVER (ORDER BY k, v) AS n FROM t)", "All rows have to fit there, because these window functions have no `PARTITION BY`."),
-        ("SELECT count(*), sum(n) FROM (SELECT row_number() OVER (PARTITION BY v % 2 ORDER BY t, v) AS n FROM t)", "All 750,000 rows of one partition have to fit there"),
-        ("SELECT count(*), sum(n) FROM (SELECT rank() OVER (ORDER BY k % 2) AS n, t FROM t) WHERE t <> ''", "All 750,000 rows with the same place in the order of a window function have to fit there"),
-        ("SELECT count(*), sum(length(s)) FROM (SELECT k % 2 AS k, string_agg(t, ',' ORDER BY v) AS s FROM t GROUP BY 1)", "All 750,000 rows of one group have to fit there"),
-        ("SELECT median(v), median(v * k) FROM t", "All values have to fit there, because there's no `GROUP BY`"),
-        ("WITH RECURSIVE r AS (SELECT v, k, 1 AS n FROM t UNION ALL SELECT v, k, n + 1 FROM r WHERE n < 3) SELECT count(*), sum(v), sum(k) FROM r", "All rows of a `WITH RECURSIVE` have to fit there"),
-        ("SELECT count(*), max(b.t) FROM t AS a ASOF JOIN t AS b ON a.k = b.k AND a.v >= b.v", "The joined table `t` has to fit there"),
+        ("SELECT count(*), max(n) FROM (SELECT nth_value(v, 500000) OVER (ORDER BY k, v) AS n FROM t)", "these window functions can't spill to disk without `PARTITION BY`"),
+        ("SELECT count(*), sum(n) FROM (SELECT row_number() OVER (PARTITION BY v % 2 ORDER BY t, v) AS n FROM t)", "750,000 rows of one partition don't fit"),
+        ("SELECT count(*), sum(n) FROM (SELECT rank() OVER (ORDER BY k % 2) AS n, t FROM t) WHERE t <> ''", "750,000 rows with the same `ORDER BY` value in a window function don't fit"),
+        ("SELECT count(*), sum(length(s)) FROM (SELECT k % 2 AS k, string_agg(t, ',' ORDER BY v) AS s FROM t GROUP BY 1)", "750,000 rows of one group don't fit"),
+        ("SELECT median(v), median(v * k) FROM t", "this aggregate can't spill to disk without `GROUP BY`"),
+        ("WITH RECURSIVE r AS (SELECT v, k, 1 AS n FROM t UNION ALL SELECT v, k, n + 1 FROM r WHERE n < 3) SELECT count(*), sum(v), sum(k) FROM r", "`WITH RECURSIVE` can't spill to disk"),
+        ("SELECT count(*), max(b.t) FROM t AS a ASOF JOIN t AS b ON a.k = b.k AND a.v >= b.v", "table `t` can't spill to disk"),
     ] {
         let error = |spill: SpillOptions| query_in_time(&engine_with(20, spill, &table), sql, 60).map(|result| numbers(&result)).unwrap_err();
         let with_disk = error(SpillOptions { to: Some(Arc::new(Shared(Arc::default()))), ..Default::default() });
@@ -676,7 +676,7 @@ fn disks_with_problems() {
             let engine = engine_with(16, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table);
             let error = engine.query(groups).err().unwrap();
             let has_read = fake.read.load(Relaxed) > 0;
-            assert_eq!(error.to_string(), if has_read { message } else { "the query needs more than the limit of 16 MB of memory" });
+            assert_eq!(error.to_string(), if has_read { message } else { "query exceeded the memory limit of 16 MB" });
             had_problems += has_read as usize;
         }
         assert!(matches!(problem, Problem::Full(_)) || had_problems > 0, "all of them ran out of memory first");

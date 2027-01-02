@@ -686,7 +686,7 @@ impl Engine {
             Some(source) => (source, None),
             None => {
                 let (file, format) = self.of_unknown_format(name, cancel)?.ok_or_else(|| self.unknown(name))?;
-                let format = format.ok_or_else(|| Error::File(format!("{name}: this file starts like none that we can read")))?;
+                let format = format.ok_or_else(|| Error::File(format!("{name}: unknown file format")))?;
                 (FileSource { format, paths: vec![name.into()], options: FileOptions::default() }, Some(file))
             }
         };
@@ -730,7 +730,7 @@ impl Engine {
         if endings.is_empty() {
             return Error::File(format!("`{name}` is a file, but this engine has no file formats"));
         }
-        Error::File(format!("`{name}` is a file, but there's no format for its ending. There are some for {}", endings.join(", ")))
+        Error::File(format!("`{name}` has an unknown file extension. Known are {}", endings.join(", ")))
     }
 
     /// A file whose name doesn't say what's in there. Its first bytes do, if there's a format for them.

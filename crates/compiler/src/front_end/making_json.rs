@@ -69,7 +69,7 @@ pub fn value(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
 fn row(table: &ast::Ident, scope: &mut dyn Scope) -> Result<Option<Expr>> {
     let Some(Columns { supported, unsupported: others, .. }) = scope.row(table) else { return Ok(None) };
     if let Some(column) = others.first() {
-        return unsupported(format!("`{table}` as JSON, because of its column `{}`, {}", column.name, column.reason));
+        return unsupported(format!("`{table}` as JSON (column `{}`, {})", column.name, column.reason));
     }
     of_fields(supported.into_iter().map(|column| (Expr::text(column.name.as_bytes()), column.expr)).collect()).map(Some)
 }
@@ -110,7 +110,7 @@ pub fn with_keys(function: &ast::Function) -> Option<Vec<ast::Expr>> {
 /// `json_object('key', 1, 'other', 'a')`
 pub fn object(expr: &ast::Expr, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     if arguments.len() % 2 > 0 {
-        return unsupported(format!("`{expr}`, because the last key has no value"));
+        return unsupported(format!("`{expr}` (last key has no value)"));
     }
     of_fields(arguments.chunks(2).map(|pair| Ok((expression(&pair[0], scope)?, value(&pair[1], scope)?))).collect::<Result<_>>()?)
 }

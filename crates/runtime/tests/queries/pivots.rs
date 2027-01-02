@@ -99,10 +99,10 @@ fn names() {
 #[test]
 fn errors() {
     check_errors_of(&tables(), &[
-        ("PIVOT sales ON quarter USING amount", "isn't an aggregate"),
+        ("PIVOT sales ON quarter USING amount", "must be an aggregate"),
         ("PIVOT sales ON nothing USING sum(amount)", "nothing"),
         ("PIVOT sales ON quarter USING sum(amount) GROUP BY nothing", "nothing"),
-        ("DESCRIBE PIVOT sales ON quarter USING sum(amount)", "depend on the rows"),
+        ("DESCRIBE PIVOT sales ON quarter USING sum(amount)", "without a list of values"),
         ("PIVOT (SELECT i, i AS j FROM generate_series(1, 5000) AS t(i)) ON j USING count(*)", "more than 2000 columns"),
         ("UNPIVOT wide ON a, s", "choosing between"),
         ("UNPIVOT wide ON (a, b), s INTO NAME n VALUE v, w", "1 columns for 2 values"),

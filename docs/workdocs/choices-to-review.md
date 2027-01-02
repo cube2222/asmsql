@@ -22,6 +22,8 @@ Kuba went through the important ones on 2027-01-01, and the other 110 were remov
 
 - **All rows of a statement get the same time from `uuidv7()`,** which is when the statement started, as for `now()`. So its UUIDs come after those of earlier statements, but among themselves, they're in a random order, and sorting by them doesn't bring back the order of the rows. In PostgreSQL, each one is larger than the one before. In DuckDB, that's only so between milliseconds. Counting up would need an order of the rows that all threads know.
 
+- **`EXPLAIN ANALYZE` has one plan for the whole statement,** as it was before anything ran, and then the steps. Before, each part had a plan of its own, with what was known by then, such as the value of a subquery in a condition. That value is now a line of the step that has found it. The plan of each part could come back below its heading, but then most of it would be there twice.
+
 ## Waiting for Kuba
 
 What goes against a decision. Nothing at the moment.

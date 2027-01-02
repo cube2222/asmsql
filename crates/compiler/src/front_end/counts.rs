@@ -40,7 +40,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     let (value, count) = match (which, &list.args[..]) {
         (Which::Top, [FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), FunctionArg::Unnamed(FunctionArgExpr::Expr(count))]) => {
             let count = types::constant(&exact(count, scope)?).and_then(|count| usize::try_from(count).ok()).filter(|count| (1..1_000_000).contains(count));
-            let Some(count) = count else { return unsupported(format!("`{expr}`, because the number of values has to be a constant from 1 to 999,999")) };
+            let Some(count) = count else { return unsupported(format!("`{expr}` (number of values must be a constant from 1 to 999,999)")) };
             (value, Some(count))
         }
         (Which::Histogram | Which::Entropy, [FunctionArg::Unnamed(FunctionArgExpr::Expr(value))]) => (value, None),
@@ -51,12 +51,12 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     let mut value = value.without_small();
     if value.is_composite() || lists::values_of(value.ty).is_some() {
         if which != Which::Entropy {
-            return unsupported(format!("`{expr}`, because it's of {ty}"));
+            return unsupported(format!("`{expr}` of {ty}"));
         }
         value = structs::packed(value)?;
     }
     if intervals::has_parts(value.ty) {
-        return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+        return unsupported(format!("`{expr}` (equal intervals can look different)"));
     }
     let filter = function.filter.as_ref().map(|filter| passes(filter, scope)).transpose()?;
     let value = only_if(filter.as_ref(), value);

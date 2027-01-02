@@ -19,10 +19,10 @@ use sqlparser::{
 pub fn with_length(of: Type, len: u64, written: &DataType) -> Result<Type> {
     if !of.is_float() {
         // PostgreSQL ignores the length, but that would hide mistakes.
-        return unsupported(format!("the type {written}, because only FLOAT and DOUBLE can have a fixed length. There's {of}[] for any length"));
+        return unsupported(format!("the type {written} (only FLOAT and DOUBLE arrays have a fixed length). Use {of}[]"));
     }
     if !(1..=LONGEST_ARRAY as u64).contains(&len) {
-        return unsupported(format!("the type {written}, because an array has between 1 and {LONGEST_ARRAY} numbers"));
+        return unsupported(format!("the type {written} (length must be between 1 and {LONGEST_ARRAY})"));
     }
     Ok(Type::array(of, len as u32))
 }
@@ -50,7 +50,7 @@ pub fn cast(value: Expr, (of, len): (Type, u32), or_null: bool) -> Result<Expr> 
     let to = Type::array(of, len);
     let known = if let Type::Array((_, len)) = value.ty { Some(*len) } else { None };
     if known.is_some_and(|known| known != len) {
-        return if or_null { Ok(Expr::null(to)) } else { unsupported(format!("a cast from {} to {to}, because they have different lengths", value.ty)) };
+        return if or_null { Ok(Expr::null(to)) } else { unsupported(format!("a cast from {} to {to} (different lengths)", value.ty)) };
     }
     let (value, to_list) = (value.without_small(), Type::list(of));
     let list = if or_null { types::try_cast(value, to_list)? } else { types::cast(value, to_list)? };

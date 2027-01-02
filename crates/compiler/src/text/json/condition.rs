@@ -72,7 +72,7 @@ const MOST_LEVELS: usize = 100;
 impl Filter {
     /// Reads `(condition)` at the start of a text. Returns what comes after it as well.
     pub fn read(text: &str) -> Result<(Filter, &str), String> {
-        let inner = text.trim_start().strip_prefix('(').ok_or("a condition has to be in parentheses, as in `? (@ > 1)`")?;
+        let inner = text.trim_start().strip_prefix('(').ok_or("a condition needs parentheses: `? (@ > 1)`")?;
         let mut parser = Parser { rest: inner, level: 0 };
         let condition = parser.any()?;
         let text = inner[..inner.len() - parser.rest.len()].trim();
@@ -288,7 +288,7 @@ impl<'a> Parser<'a> {
 
     fn one(&mut self) -> Result<Condition, String> {
         if self.take("!") {
-            let condition = self.in_parentheses()?.ok_or("what comes after `!` has to be in parentheses")?;
+            let condition = self.in_parentheses()?.ok_or("`!` needs parentheses after it")?;
             return Ok(Condition::Not(condition.into()));
         }
         if let Some(condition) = self.in_parentheses()? {
@@ -417,7 +417,7 @@ mod tests {
             assert_eq!(texts.join(" "), found, "{condition}");
         }
         for (text, reason) in [
-            ("$ ? @ > 1", "has to be in parentheses"),
+            ("$ ? @ > 1", "needs parentheses"),
             ("$ ? (@ > )", "neither a path nor a constant"),
             ("$ ? (@)", "no comparison"),
             ("$ ? (@ > 1", "`)` is missing"),

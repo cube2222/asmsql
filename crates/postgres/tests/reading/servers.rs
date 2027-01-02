@@ -32,7 +32,7 @@ async fn ways_to_log_in() {
         assert_eq!((&error.code[..], error.is_fatal(), error.hint.as_deref()), ("28P01", true, Some("The password came from the URL.")));
         assert_eq!(error.message, format!("password authentication failed for user \"{user}\""));
         let none = refused(&server.url(user).replace(&format!(":{ENCODED}"), "")).await.to_string();
-        assert!(none.starts_with("can't log in to PostgreSQL: the server wants a password, and there's none."), "{none}");
+        assert!(none.starts_with("can't log in to PostgreSQL: no password supplied."), "{none}");
     }
     // The server doesn't want them.
     for user in ["encrypted", "nobody"] {
@@ -43,13 +43,13 @@ async fn ways_to_log_in() {
     assert_eq!((&error.code[..], &error.message[..]), ("3D000", "database \"nothing\" does not exist"));
 
     for (user, setting, expected) in [
-        ("trusted", "require_auth=scram-sha-256", "lets everybody in, and `require_auth` rules that out"),
-        ("trusted", "require_auth=!none", "lets everybody in, and"),
-        ("plain", "require_auth=md5,scram-sha-256", "wants the password itself, and"),
-        ("md5", "require_auth=scram-sha-256", "wants the password with MD5, and"),
-        ("scram", "require_auth=!scram-sha-256", "wants SCRAM, and"),
-        ("scram", "channel_binding=require", "can't be bound to the connection"),
-        ("trusted", "channel_binding=require", "doesn't bind the password"),
+        ("trusted", "require_auth=scram-sha-256", "doesn't ask for a password, which `require_auth` doesn't allow"),
+        ("trusted", "require_auth=!none", "doesn't ask for a password, which"),
+        ("plain", "require_auth=md5,scram-sha-256", "asks for a cleartext password, which"),
+        ("md5", "require_auth=scram-sha-256", "asks for an MD5 password, which"),
+        ("scram", "require_auth=!scram-sha-256", "asks for SCRAM, which"),
+        ("scram", "channel_binding=require", "`channel_binding=require` needs SSL"),
+        ("trusted", "channel_binding=require", "doesn't support channel binding"),
     ] {
         let error = refused(&format!("{}?{setting}", server.url(user))).await;
         assert!(matches!(&error, Error::Login(text) if text.contains(expected)), "{user}, {setting}: {error}");
@@ -460,7 +460,7 @@ async fn several_hosts() {
     for wanted in ["read-only", "standby"] {
         let error = refused(&hosts(&format!("target_session_attrs={wanted}"))).await;
         let text = error.to_string();
-        assert!(matches!(error, Error::NotConnected(_)) && text.contains("`127.0.0.1` on port 1: Connection refused") && text.contains(&format!("on port {}: it isn't the kind", server.port)), "{text}");
+        assert!(matches!(error, Error::NotConnected(_)) && text.contains("`127.0.0.1` on port 1: Connection refused") && text.contains(&format!("on port {}: doesn't match", server.port)), "{text}");
     }
     let read_only = hosts("options=-c%20default_transaction_read_only%3Don&target_session_attrs=");
     open(&(read_only.clone() + "read-only")).await;

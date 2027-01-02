@@ -228,7 +228,7 @@ pub fn arithmetic(op: Arithmetic, left: Expr, right: Expr) -> Result<Expr> {
         (l, Arithmetic::Divide, r) if let (Some((a, 0)), Some((b, 0))) = (digits(l), digits(r)) => Type::Decimal { digits: a.max(b), scale: 0 },
         (l, _, r) => {
             if op == Arithmetic::Divide {
-                return unsupported(format!("`//` with {l} and {r}, as it's only for whole numbers"));
+                return unsupported(format!("`//` with {l} and {r}, only with whole numbers"));
             }
             let (Some(l), Some(r)) = (digits(l), digits(r)) else { return unsupported(format!("calculating with {l} and {r}")) };
             return decimal(op, left, right, l, r);
@@ -490,7 +490,7 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (_, Uuid) | (Uuid, _) => uuids::cast(value, ty, false),
         // Numbers would need an order of their bytes, and engines don't agree on one.
         (_, Blob) => unsupported(format!("casting {} to {ty}", value.ty)),
-        (Blob, to) if to != Text => unsupported(format!("casting {} to {to}. `decode(b)` makes a text of it, if it's valid UTF-8", value.ty)),
+        (Blob, to) if to != Text => unsupported(format!("casting {} to {to}. Use `decode(b)` for UTF-8 text", value.ty)),
         (Json, Text) => Ok(value.as_text(ty)),
         (Json, to) if to.can_be_large() => cast(text_of_json(value), to),
         (Json, to) if can_parse(to) => Ok(Expr::json(json_cast(to), value)),
@@ -1317,7 +1317,7 @@ pub fn split_part([text, delimiter]: [Expr; 2], number: Expr) -> Result<Expr> {
         return Ok(Expr::null(Type::Text));
     }
     let is_zero = Expr::compare(Comparison::Eq, number.clone(), long(0));
-    unless(is_zero, "the parts of `split_part` are counted from 1, so there's none with the number 0", Expr::of_row(RowFunction::Split, vec![text, delimiter, number]))
+    unless(is_zero, "parts of `split_part` are counted from 1", Expr::of_row(RowFunction::Split, vec![text, delimiter, number]))
 }
 
 /// `concat_ws`: the text of all values that aren't null, with a separator between them.

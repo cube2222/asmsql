@@ -141,7 +141,7 @@ pub enum Error {
     #[error("{name}: {source}")]
     Io { name: String, source: io::Error },
     /// See [`compiler::PartitionBy::overwrites`].
-    #[error("{0}: the folder isn't empty. With `OVERWRITE_OR_IGNORE`, files with the same names are replaced, and all others stay")]
+    #[error("{0}: folder isn't empty. Use `OVERWRITE_OR_IGNORE` to replace files with the same names")]
     NotEmpty(String),
     /// Something in a file that we can't read.
     #[error("{0}")]
@@ -150,24 +150,24 @@ pub enum Error {
     #[doc(hidden)]
     #[error("{0}")]
     Detailed(Box<dyn Detailed>),
-    #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
+    #[error("query exceeded the memory limit of {} MB", .0 >> 20)]
     QueryMemory(usize),
     /// The same if there's a disk for what doesn't fit, but not for this.
-    #[error("the query needs more than the limit of {} MB of memory. {what}", .limit >> 20)]
+    #[error("query exceeded the memory limit of {} MB: {what}", .limit >> 20)]
     MustFit { limit: usize, what: MustFit },
-    #[error("the query needs more than the limit of {} MB of the disk", .0 >> 20)]
+    #[error("query exceeded the disk limit of {} MB", .0 >> 20)]
     DiskLimit(u64),
-    #[error("a text has more than 4 GB")]
+    #[error("text is larger than 4 GB")]
     TextTooLong,
-    #[error("a list has more than 4 GB")]
+    #[error("list is larger than 4 GB")]
     ListTooLong,
-    #[error("the lists or series of a table have more than 4 billion values in total, which is too many")]
+    #[error("more than 4 billion values in the lists or series of a table")]
     TooManyRows,
-    #[error("a series has more than 280 trillion values, which would take too long")]
+    #[error("series has more than 280 trillion values")]
     SeriesTooLong,
-    #[error("there has to be exactly one query")]
+    #[error("expected exactly one query")]
     NotASingleQuery,
-    #[error("the query was cancelled")]
+    #[error("query cancelled")]
     Cancelled,
     /// It's better to know all files before reading any of them, see [`growing`]. Then the statement starts again.
     #[doc(hidden)]
@@ -520,13 +520,13 @@ impl Engine {
         let first = paths.first().ok_or(Error::NoFiles)?.as_ref();
         let ending = first.extension().map(|ending| ending.to_string_lossy().to_lowercase()).unwrap_or_default();
         let format = self.formats.iter().find(|format| format.names().endings.contains(&&ending[..]));
-        let format = format.ok_or_else(|| Error::File(format!("{}: there's no format for files with this ending", first.display())))?;
+        let format = format.ok_or_else(|| Error::File(format!("{}: unknown file extension", first.display())))?;
         self.open_with(format.opener(&self.new_table()), paths.iter().map(|path| File::Local(path.as_ref().into())).collect())
     }
 
     /// The same for files from somewhere else, given the name of their format, and what a query could say about them.
     pub fn open_storage(&self, format: &str, options: &[GivenOption], files: Vec<Arc<dyn Storage>>) -> Result<Table> {
-        let format = self.formats.iter().find(|other| other.names().name == format).ok_or_else(|| Error::File(format!("there's no format `{format}`")))?;
+        let format = self.formats.iter().find(|other| other.names().name == format).ok_or_else(|| Error::File(format!("there is no format `{format}`")))?;
         self.open_with(format.opener(&NewTable { options, ..self.new_table() }), files.into_iter().map(File::Remote).collect())
     }
 

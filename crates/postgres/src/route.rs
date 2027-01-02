@@ -85,7 +85,7 @@ impl Route {
                 return Ok(Link { stream: Stream::Encrypted(Box::new(stream)), safety: Safety { peer: Some(peer), is_local, trip } });
             }
             if !self.may_be_plain {
-                return Err(io::Error::other("the server can't encrypt the connection, and `sslmode` wants that"));
+                return Err(io::Error::other("the server doesn't support SSL, but `sslmode` requires it"));
             }
         }
         Ok(Link { stream: Stream::Network(stream), safety: Safety { peer: None, is_local, trip } })

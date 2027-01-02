@@ -44,9 +44,9 @@ pub fn value(expr: &ast::Expr, function: &ast::Function, list: &ast::FunctionArg
     let arguments: Vec<&ast::Expr> = list.args.iter().filter_map(|argument| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) = argument { Some(argument) } else { None }).collect();
     let (value, by) = match (which, &arguments[..]) {
         (Which::Extreme { .. }, [value, by]) if keys.is_empty() => (value, Some(by)),
-        (Which::Extreme { .. }, _) => return unsupported(format!("`{expr}`, because it needs a value, and another one that says which row it's from")),
+        (Which::Extreme { .. }, _) => return unsupported(format!("`{expr}` (needs a value, and another one to choose its row by)")),
         (_, [value]) => (value, None),
-        _ => return unsupported(format!("`{expr}`, because it needs a single value")),
+        _ => return unsupported(format!("`{expr}` (needs a single value)")),
     };
     let value = exact(value, scope)?;
     let mut conditions = vec![];

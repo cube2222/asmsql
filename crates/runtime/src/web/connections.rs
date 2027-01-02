@@ -36,7 +36,7 @@ pub struct NotConnected(io::Error);
 
 impl fmt::Display for NotConnected {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "there's no connection to the server: {}", self.0)
+        write!(f, "can't connect to the server: {}", self.0)
     }
 }
 

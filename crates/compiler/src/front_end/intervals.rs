@@ -457,7 +457,7 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
 /// Lists are compared byte by byte, which would be wrong for intervals that have the same length, but other parts.
 pub fn check_key(ty: Type) -> Result<()> {
     match lists::values_of(ty) {
-        Some(PARTS | LARGE) => unsupported(format!("comparing, sorting or grouping {ty}, because intervals of the same length can look different")),
+        Some(PARTS | LARGE) => unsupported(format!("comparing, sorting or grouping {ty} (equal intervals can look different)")),
         Some(of) => check_key(of),
         None => Ok(()),
     }
@@ -759,11 +759,11 @@ pub fn arguments_by_name(expr: &ast::Expr, function: &ast::Function) -> Result<V
         let (place, value) = match argument {
             ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(value)) => (number, value),
             ast::FunctionArg::ExprNamed { name: ast::Expr::Identifier(name), arg: ast::FunctionArgExpr::Expr(value), .. } if let Some(place) = NAMES.iter().position(|other| name.value.eq_ignore_ascii_case(other)) => (place, value),
-            _ => return unsupported(format!("`{expr}`, because its arguments are called {}", NAMES.join(", "))),
+            _ => return unsupported(format!("`{expr}` (arguments: {})", NAMES.join(", "))),
         };
         match arguments.get_mut(place) {
             Some(argument @ None) => *argument = Some(value.clone()),
-            _ => return unsupported(format!("`{expr}`, because it has too many arguments")),
+            _ => return unsupported(format!("`{expr}` (too many arguments)")),
         }
     }
     Ok(arguments.into_iter().map(|argument| argument.unwrap_or_else(|| parsed_expr("0"))).collect())

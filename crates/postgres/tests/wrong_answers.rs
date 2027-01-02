@@ -132,7 +132,7 @@ async fn wrong_messages() {
         let cases: Vec<(&str, Vec<Vec<u8>>, &str)> = vec![
             ("nothing", vec![], "it"),
             ("closed", vec![vec![]], "the server has closed it"),
-            ("web", vec![b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()], "has 1414811696 bytes, and the limit"),
+            ("web", vec![b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec()], "has 1414811696 bytes, limit is"),
             ("short", vec![b"R\0\0\0\x03".to_vec()], "the length of a message is wrong"),
             ("negative", vec![b"R\xff\xff\xff\xff".to_vec()], "the length of a message is wrong"),
             ("cut", vec![message(b'R', &[0; 3])], "a message ends too early"),
@@ -141,9 +141,9 @@ async fn wrong_messages() {
             ("twice", vec![[authentication(0, b""), authentication(0, b"")].concat()], "lets us in before the login was over"),
             ("later", vec![[authentication(0, b""), authentication(3, b"")].concat()], "at the wrong time"),
             ("key", vec![[authentication(0, b""), message(b'K', &[0; 300])].concat()], "the key for cancelling"),
-            ("kerberos", vec![authentication(7, b"")], "Kerberos"),
-            ("unknown", vec![authentication(77, b"")], "with the number 77"),
-            ("mechanisms", vec![authentication(10, b"SCRAM-SHA-512\0OTHER\0\0")], "any of them: SCRAM-SHA-512, OTHER"),
+            ("kerberos", vec![authentication(7, b"")], "GSSAPI or SSPI"),
+            ("unknown", vec![authentication(77, b"")], "method 77"),
+            ("mechanisms", vec![authentication(10, b"SCRAM-SHA-512\0OTHER\0\0")], "methods: SCRAM-SHA-512, OTHER"),
             ("unended", vec![authentication(10, b"SCRAM-SHA-256\0")], "a text in a message has no end"),
             // It has to prove that it knows the password as well.
             ("skipped", vec![scram(), authentication(0, b"")], "before the login was over"),
@@ -157,14 +157,14 @@ async fn wrong_messages() {
             ("value-long", query(&[&started(), &message(b'D', b"\0\x02\0\0\0\x09abc\xff\xff\xff\xff"), &finished()]), "ends too early"),
             ("value-short", query(&[&started(), &message(b'D', b"\0\x02\0\0\0\x01abc\xff\xff\xff\xff"), &finished()]), "ends too early"),
             ("value-negative", query(&[&started(), &message(b'D', b"\0\x02\xff\xff\xff\xfe\xff\xff\xff\xff"), &finished()]), "negative length"),
-            ("huge-row", query(&[&started(), b"D\x7f\xff\xff\xff"]), "the limit is 1073741824"),
+            ("huge-row", query(&[&started(), b"D\x7f\xff\xff\xff"]), "limit is 1073741824"),
             ("columns", query(&[&message(b'1', b""), &message(b'2', b""), &message(b'T', &[255, 255])]), "negative number of columns"),
             ("columns-missing", query(&[&message(b'1', b""), &message(b'2', b""), &message(b'T', &[127, 255])]), "has no end"),
             ("ready-early", query(&[&started(), &ready]), "`Z` comes at the wrong time"),
             ("status", query(&[&started(), &message(b'C', b"\0"), &message(b'Z', b"?")]), "no kind of transaction"),
             ("copy", query(&[&started(), &message(b'H', b"\0\0\0")]), "wants to copy something"),
             ("control", query(&[&[7, 0, 0, 0, 4]]), "`\\u{7}` comes at the wrong time"),
-            ("cut-off", query(&[&started(), &row(), &row()[..9]]), "broke"),
+            ("cut-off", query(&[&started(), &row(), &row()[..9]]), "lost connection"),
         ];
         for (name, answers, expected) in cases {
             let is_nothing = answers.is_empty();
@@ -199,7 +199,7 @@ async fn who_gets_the_password() {
         };
         let client = async { connect(&url).await.err().unwrap().to_string() };
         let (sent, error) = tokio::join!(server, client);
-        assert!(sent == 0 && error.contains("the connection isn't encrypted"), "{sent}: {error}");
+        assert!(sent == 0 && error.contains("on an unencrypted connection"), "{sent}: {error}");
     }).await;
 }
 

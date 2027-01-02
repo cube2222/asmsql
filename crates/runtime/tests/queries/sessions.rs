@@ -43,14 +43,14 @@ fn names_after_errors() {
         ("FROM f", &[], Some("there is no table `f`")),
         // What couldn't be replaced stays, and so does what couldn't be dropped.
         ("CREATE OR REPLACE VIEW v AS SELECT nothing FROM t", &[], Some("in the view `v`: there is no column `nothing`")),
-        ("CREATE OR REPLACE TEMP TABLE x AS SELECT 1 // 0 AS a", &[], Some("divided by 0")),
-        ("SELECT 1 // 0; DROP VIEW v; DROP TABLE x", &[], Some("divided by 0")),
+        ("CREATE OR REPLACE TEMP TABLE x AS SELECT 1 // 0 AS a", &[], Some("division by zero")),
+        ("SELECT 1 // 0; DROP VIEW v; DROP TABLE x", &[], Some("division by zero")),
         ("SELECT v.a, x.a AS b FROM v, x", &["a b: 1 2"], None),
-        ("DROP VIEW v; DROP TABLE x; SELECT 1 // 0", &[], Some("divided by 0")),
+        ("DROP VIEW v; DROP TABLE x; SELECT 1 // 0", &[], Some("division by zero")),
         ("FROM v", &[], Some("there is no table `v`")),
         ("FROM x", &[], Some("there is no table `x`")),
         ("CREATE VIEW x AS SELECT 7 AS a; CREATE TEMP TABLE v AS SELECT 8 AS a; SELECT v.a, x.a AS b FROM v, x", &["a b: 8 7"], None),
-        ("CREATE VIEW x AS SELECT 7 AS a", &[], Some("a second view called `x`. `CREATE OR REPLACE VIEW` replaces the first one")),
+        ("CREATE VIEW x AS SELECT 7 AS a", &[], Some("a second view called `x`. Use `CREATE OR REPLACE VIEW`")),
         ("CREATE TEMP TABLE x AS SELECT 7 AS a", &[], Some("a view and a table that are both called `x`")),
     ]);
     // Another session knows nothing of that.
@@ -67,10 +67,10 @@ fn tables_without_temp() {
         ("CREATE TABLE IF NOT EXISTS x AS SELECT 2 AS a; CREATE TEMP TABLE IF NOT EXISTS x AS SELECT 2 AS a; FROM x", &["a: 1"], None),
         ("CREATE OR REPLACE TABLE x (b) AS SELECT 3; FROM x", &["b: 3"], None),
         ("DROP TABLE x; FROM x", &[], Some("there is no table `x`")),
-        ("CREATE TABLE x (a INTEGER)", &[], Some("Its rows and types come from a query, as in `CREATE TEMP TABLE x AS SELECT ...`")),
+        ("CREATE TABLE x (a INTEGER)", &[], Some("without a query. Use `CREATE TEMP TABLE x AS SELECT ...`")),
     ]);
     let (found, error) = results_in(&mut engine.single_call(), "CREATE TABLE x AS SELECT 1 AS a; FROM x");
-    assert!(found.is_empty() && error.as_ref().is_some_and(|error| error.contains("nothing is stored after the last statement")), "{error:?}");
+    assert!(found.is_empty() && error.as_ref().is_some_and(|error| error.contains("outside of a session")), "{error:?}");
 }
 
 /// Everything in a statement needs a place of its own, and views that were written in the same one, but in other scripts, would share theirs.
@@ -116,7 +116,7 @@ fn showing_tables() {
         ),
         ("SELECT * FROM \"Orders of 2026\", Small, \"select\", sort, order WHERE sort.a = 4", &["a a a a a: 1 2 3 4 5"], None),
         ("DROP VIEW small; show tables;", &["name kind: \"Orders of 2026\" view, order temporary table, \"select\" temporary table, sort temporary table, t table, u table"], None),
-        ("SHOW TABLES FROM x", &[], Some("`SHOW TABLES` of `x`, because nothing was attached with that name")),
+        ("SHOW TABLES FROM x", &[], Some("`SHOW TABLES` of `x` (not attached)")),
         ("SHOW DATABASES", &[], Some("`SHOW` of anything but `TABLES`")),
     ]);
 }

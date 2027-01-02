@@ -226,7 +226,7 @@ fn unusual_lines() {
     assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 4 (byte 65): there should be a value");
     let lines = broken.replace("\"b\": }", "\"b\": 1}");
     engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
-    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 5 (byte 77): there should be a key in quotes");
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 5 (byte 77): expected a key in quotes");
 
     engine.add("t", open(&engine, LineFormat::Json, &[&"{\"a\": 1}\n{\"a\": null}\n{\"a\": nullx}\n"], false).unwrap());
     assert!(error_of(engine.query("SELECT sum(a) FROM t")).contains("`nullx`"));
@@ -239,7 +239,7 @@ fn unusual_lines() {
     let lines = "{\"a\": 1, \"b\": 1}\n".repeat(3) + "{\"a\": 2, \"te";
     engine.add("t", open(&engine, LineFormat::Json, &[&lines], false).unwrap());
     assert_eq!(crate::common::rows(&engine.query("SELECT sum(a) FROM t").unwrap()), [[Some(5)]]);
-    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 4 (byte 60): this string has no end in the same line");
+    assert_eq!(error_of(engine.query("SELECT sum(b) FROM t")), "file 000, line 4 (byte 60): string isn't closed in the same line");
 
     for (file, at) in [("[[{\"a\": 1}]]", 1), ("{\"a\":\n}\n", 6), ("{\"a\": 1}\n5\n", 9), ("{\"a\": 1 \"b\": 2}", 8), ("{\"a\" 1}", 5), ("{a: 1}", 1), ("{\"a\": [1}\n", 9), ("{\"a\": 1,}", 8), ("{\"a\": yes}", 6)] {
         let message = error_of(select(file, "SELECT * FROM t"));
@@ -335,7 +335,7 @@ fn broken_lines() {
         ("a string without its last quote", r#"{"a": 1, "b": "TEXT, "c": 3}"#),
         ("a string without its first quote", r#"{"a": 1, "b": TEXT", "c": 3}"#),
         ("a key without quotes", r#"{"a": 1, b: "TEXT", "c": 3}"#),
-        ("two values", r#"{"a": 1 hello, "b": "TEXT", "c": 3}"#),
+        ("can't interpolate", r#"{"a": 1 hello, "b": "TEXT", "c": 3}"#),
         ("something after a string", r#"{"a": 1, "b": "TEXT" hello, "c": 3}"#),
         ("something between two fields", r#"{"a": 1, hello "b": "TEXT", "c": 3}"#),
         ("a word instead of a field", r#"{"a": 1, hello, "b": "TEXT", "c": 3}"#),
@@ -570,7 +570,7 @@ fn randomly_broken_lines() {
         let result = after_good_lines(good, &format!("{line}\n{next}\n"), &format!("SELECT {} FROM t {filter}", needed.join(", ")));
         match Strict::object(&line, &needed) {
             // The value itself can be of another type now, or have something like `\,` in it.
-            Ok(()) if matches!(&result, Err(Error::File(message)) if ["in the first rows", "invalid escaped"].iter().any(|text| message.contains(text))) => {}
+            Ok(()) if matches!(&result, Err(Error::File(message)) if ["in the first rows", "invalid escape"].iter().any(|text| message.contains(text))) => {}
             Ok(()) => {
                 fine += 1;
                 assert_eq!(result.unwrap_or_else(|error| panic!("{error}, but this is fine for {needed:?}: {line:?}")).len(), 3);

@@ -96,7 +96,7 @@ fn star_with_mistakes() {
         (format!("SELECT * EXCLUDE (a, A) {t}"), "`a` twice"),
         (format!("SELECT * EXCLUDE (a) REPLACE (1 AS a) {t}"), "`a` twice"),
         (format!("SELECT * EXCLUDE (a, b, c) {t}"), "without any columns"),
-        (format!("SELECT * LIKE 'z%' {t}"), "no column has a name like that"),
+        (format!("SELECT * LIKE 'z%' {t}"), "no matching columns"),
         (format!("SELECT * REPLACE (0 AS b) {t}, (VALUES (1)) AS u (b)"), "`b` is ambiguous"),
         (format!("SELECT z.* EXCLUDE (a) {t}"), "there is no column `z.*`"),
         (format!("SELECT count(* EXCLUDE (a)) {t}"), "not supported"),
@@ -152,10 +152,10 @@ fn columns_in_expressions() {
     let queries: Vec<(String, &str, &str)> = queries.iter().map(|(from, select, names, row)| (format!("SELECT {select} {from}"), *names, *row)).collect();
     check(&queries.iter().map(|(sql, names, row)| (&sql[..], *names, *row)).collect::<Vec<_>>());
     let queries = [
-        (format!("SELECT COLUMNS('z') {t}"), "no column has a name like that"),
+        (format!("SELECT COLUMNS('z') {t}"), "no matching columns"),
         (format!("SELECT COLUMNS('(') {t}"), "the regular expression `(`"),
         (format!("SELECT COLUMNS(['a', 'z']) {t}"), "there is no column `z`"),
-        (format!("SELECT COLUMNS('a') + COLUMNS('c') {t}"), "have to be the same"),
+        (format!("SELECT COLUMNS('a') + COLUMNS('c') {t}"), "must be the same"),
         (format!("SELECT COLUMNS('a') AS '\\1' {t}"), "groups"),
         (format!("SELECT COLUMNS(*) AS '\\1' {t}"), "without a regular expression"),
         (format!("SELECT COLUMNS(a) {t}"), "not supported"),
@@ -253,7 +253,7 @@ fn names_that_come_too_late() {
         ("SELECT t.p, a + 1 AS p FROM (VALUES (1)) AS t (a)", "there is no column `t.p`"),
         ("SELECT sum(a) AS p FROM (VALUES (1)) AS t (a) WHERE p > 1", "not supported"),
         ("SELECT sum(a) AS p, sum(p) FROM (VALUES (1)) AS t (a)", "not supported"),
-        ("SELECT row_number() OVER () AS p, sum(p) OVER () FROM (VALUES (1)) AS t (a)", "not within each other"),
+        ("SELECT row_number() OVER () AS p, sum(p) OVER () FROM (VALUES (1)) AS t (a)", "can't be nested"),
     ]);
 }
 
@@ -267,7 +267,7 @@ fn long_chains_of_names() {
     assert!(rows_of_sum[0].ends_with(" 402"), "{rows_of_sum:?}");
     let doubled = format!("SELECT a AS c0, {} FROM (VALUES (0)) AS t (a)", chain(60, &|i| format!("c{i} + c{i}")));
     let error = rows(&engine, &doubled).unwrap_err();
-    assert!(error.to_string().contains("too large to plan"), "{error}");
+    assert!(error.to_string().contains("too many nested"), "{error}");
 }
 
 // ---- `GROUP BY ALL` ----
@@ -298,7 +298,7 @@ fn group_by_all() {
         ("SELECT k, rank() OVER (ORDER BY sum(x), k) FROM a GROUP BY ALL", "SELECT k, rank() OVER (ORDER BY sum(x), k) FROM a GROUP BY k"),
         ("SELECT k, rank() OVER (ORDER BY k) FROM a GROUP BY ALL", "SELECT k, rank() OVER (ORDER BY k) FROM a GROUP BY k"),
     ]);
-    check_errors(&[("SELECT a + sum(b) FROM (VALUES (1, 2)) AS t (a, b) GROUP BY ALL", "column `a` is neither in `GROUP BY`")]);
+    check_errors(&[("SELECT a + sum(b) FROM (VALUES (1, 2)) AS t (a, b) GROUP BY ALL", "column `a` must be in `GROUP BY`")]);
 }
 
 // ---- Other ways to write something ----

@@ -1060,7 +1060,7 @@ impl RowGroup {
             while !reader.is_empty() {
                 let Some(page) = Page::parse(&mut reader, levels, codec)? else { continue };
                 if matches!(page.kind, PageKind::Dictionary) {
-                    require(pages.is_empty(), "there's a dictionary after other pages");
+                    require(pages.is_empty(), "dictionary after other pages");
                 } else {
                     rows += page.values;
                     require(expected.as_mut().is_none_or(|expected| expected.next() == Some(page.values)), OTHER_ROWS);

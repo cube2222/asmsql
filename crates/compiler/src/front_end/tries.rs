@@ -79,7 +79,7 @@ fn or_null(expr: &Expr) -> Option<Expr> {
 }
 
 fn no_way(expr: &ast::Expr) -> Result<Expr> {
-    unsupported(format!("`{expr}`, because `try` is only possible for casts, `strptime`, `decode` and sums of whole numbers"))
+    unsupported(format!("`{expr}` (`try` only works for casts, `strptime`, `decode` and sums of whole numbers)"))
 }
 
 fn is_strptime(function: &ast::Function) -> bool {

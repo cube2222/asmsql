@@ -100,9 +100,9 @@ impl Given {
     fn set(&mut self, option: &str, setting: Setting) -> Result<(), &'static str> {
         use Setting::*;
         const YES_OR_NO: &str = "It's `true` or `false`";
-        const TEXT: &str = "It has to be a text";
-        const TYPES: &str = "It has to be like `{'a': 'INTEGER'}`";
-        const BOTH: &str = "There can't be `columns` and `types`, because `columns` has types already";
+        const TEXT: &str = "It must be a text";
+        const TYPES: &str = "It must look like `{'a': 'INTEGER'}`";
+        const BOTH: &str = "`columns` and `types` can't be combined";
         let is_set = setting.as_bool().ok_or(YES_OR_NO);
         match (option, setting) {
             ("delim", Text(text)) => self.delimiter = Some(single_byte(&text)?.filter(|byte| !b"\"\r\n".contains(byte)).ok_or("It can't be empty, a quote, or a line break")?),
@@ -110,7 +110,7 @@ impl Given {
             // Two quotes are one, whichever character that is.
             ("escape", Text(text)) => match single_byte(&text)? {
                 Some(byte) if byte == self.quote.unwrap_or(Some(b'"')).unwrap_or(byte) => {}
-                _ => return Err("We only know the way where a quote in a text is written twice, so it has to be the same as `quote`, and come after it"),
+                _ => return Err("Only doubled quotes are supported, so it must be the same as `quote` and come after it"),
             },
             ("delim" | "quote" | "escape", _) => return Err(TEXT),
             ("header", _) => self.header = Some(is_set?),
@@ -120,7 +120,7 @@ impl Given {
             ("names", _) => return Err("It's a list of names"),
             ("nullstr", Text(null)) => self.nulls = vec![null],
             ("nullstr", List(nulls)) => self.nulls = nulls,
-            ("nullstr", _) => return Err("It's a text, or a list of them"),
+            ("nullstr", _) => return Err("It must be a text or a list of texts"),
             ("all_varchar", _) => self.all_text = is_set?,
             // Values that are missing at the end of a line are always null.
             ("null_padding", _) => _ = is_set?,
@@ -132,20 +132,20 @@ impl Given {
             ("columns" | "types", _) => return Err(TYPES),
             ("dateformat", Text(format)) => self.date_format = Some(format).filter(|format| format != "auto"),
             ("timestampformat", Text(format)) => self.timestamp_format = Some(format).filter(|format| format != "auto"),
-            ("dateformat" | "timestampformat", _) => return Err("It has to be a format such as `'%d.%m.%Y'`"),
+            ("dateformat" | "timestampformat", _) => return Err("It must be a format such as `'%d.%m.%Y'`"),
             ("sample_size", Number(-1)) => self.sample = Some(usize::MAX),
             ("sample_size", Number(rows @ 1..)) => self.sample = Some(rows as usize),
-            ("sample_size", _) => return Err("It's a number of rows, or -1 for all of them"),
+            ("sample_size", _) => return Err("It must be a number of rows, or -1 for all"),
             ("ignore_errors", _) => self.ignores_errors = is_set?,
             // What isn't given is always found out.
             ("auto_detect", _) => {
                 if is_set != Ok(true) {
-                    return Err("What isn't given is always found out from the first rows");
+                    return Err("Missing options are always detected");
                 }
             }
             // The start of a file says that as well.
             ("format", Text(name)) if ["auto", "newline_delimited", "nd", "array", "unstructured"].contains(&&name.to_lowercase()[..]) => {}
-            ("format", _) => return Err("There are `auto`, `newline_delimited`, `array` and `unstructured`, and we find out by ourselves which one it is"),
+            ("format", _) => return Err("Use `auto`, `newline_delimited`, `array` or `unstructured`"),
             _ => unreachable!("these are all of them"),
         }
         Ok(())
@@ -158,6 +158,6 @@ fn single_byte(text: &str) -> Result<Option<u8>, &'static str> {
         [] => Ok(None),
         b"\\t" => Ok(Some(b'\t')),
         [byte] => Ok(Some(*byte)),
-        _ => Err("We only support a single byte"),
+        _ => Err("It must be a single byte"),
     }
 }

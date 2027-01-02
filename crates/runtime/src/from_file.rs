@@ -38,7 +38,7 @@ impl RowLimit<'_> {
             return Ok(());
         }
         let Some(name) = self.name else { return Err(Error::NeedsAllFiles) };
-        Err(Error::File(format!("{name}: the table has more rows than the {} that it can have, going by what's known about it", grouped(self.most))))
+        Err(Error::File(format!("{name}: more rows than the expected maximum of {}", grouped(self.most))))
     }
 }
 

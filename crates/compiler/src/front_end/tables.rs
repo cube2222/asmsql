@@ -1004,7 +1004,7 @@ impl<'a> Source<'a> {
         // Within brackets, there can be other tables before these.
         let is_part = left.tree.tables().len() < inputs.count_tables();
         if is_part && around.outer.is_some_and(|outer| outer.table().is_some()) && !names.iter().all(|name| left.scope(around).has(name)) {
-            return unsupported("a subquery within brackets in `FROM` that uses the tables before it, and also the query around it");
+            return unsupported("a subquery in parentheses in `FROM` that uses the tables before it, and also the query around it");
         }
         let level = if is_part { Level::of_part(inputs, left.tree.clone()) } else { Level::new(std::mem::take(inputs), left.tree.clone()) }.with_numbers_of(around.outer);
         let can_be_best = can_be_best && names.iter().all(|name| left.scope(around).has(name) || random::is_row(name));
@@ -1038,7 +1038,7 @@ impl<'a> Source<'a> {
             return Ok(Some(Lateral { left: left.clone(), right: self.named(columns_with(names, columns), tree)?, on: None, best: None }));
         }
         if left.tree.tables().len() < inputs.count_tables() {
-            return unsupported(format!("`{}` of the tables before it within brackets in `FROM`", unnest.function.unwrap_or("unnest")));
+            return unsupported(format!("`{}` of the tables before it in parentheses in `FROM`", unnest.function.unwrap_or("unnest")));
         }
         let level = Level::new(std::mem::take(inputs), left.tree.clone());
         let columns = level.unnest(context, &repeated, keeps_rows, unnest.has_place);
@@ -1115,7 +1115,7 @@ impl<'a> Source<'a> {
             columns.hidden.extend(others);
         }
         if let (Some(name), Some(column)) = (self.columns.first(), columns.unsupported.first()) {
-            return unsupported(format!("`{name}` and so on as names for columns, because of `{}`, {}", column.name, column.reason));
+            return unsupported(format!("`{name}`, ... as column names (column `{}`, {})", column.name, column.reason));
         }
         if self.columns.len() > columns.supported.len() {
             return unsupported(format!("{} names for {} columns", self.columns.len(), columns.supported.len()));

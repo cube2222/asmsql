@@ -83,7 +83,7 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
         }
         [&b"client_encoding"[..], b"UTF8", b""].into_iter().for_each(|text| write_text(to, text));
     });
-    let password = || host.password.as_ref().ok_or_else(|| Error::Login(format!("the server wants a password, and there's none. It can be in the URL, in `PGPASSWORD` or in `~/.pgpass`{}", ignored_file(settings))));
+    let password = || host.password.as_ref().ok_or_else(|| Error::Login(format!("no password supplied. Set it in the URL, in `PGPASSWORD` or in `~/.pgpass`{}", ignored_file(settings))));
     let send_password = |wire: &mut Wire, password: &Password| write(wire.outgoing(), b'p', |to| write_text(to, password.secret.bytes()));
     let early = |wire: &mut Wire, queries: &mut &[u8], is_fine: bool| {
         if haste.is_early && is_fine {
@@ -134,27 +134,27 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
                 _ => return broken("it wants another way to log in than before"),
             },
             (b'R', stage) => match (fields.int32()?, stage) {
-                (0, Stage::Start) if !settings.logins.none => return refused("lets everybody in"),
+                (0, Stage::Start) if !settings.logins.none => return refused("doesn't ask for a password"),
                 (0, Stage::Start | Stage::Asked) => {
                     fields.end()?;
                     if settings.binding == Binding::Require && !is_bound {
-                        return Err(Error::Login("the server doesn't bind the password to the encrypted connection, as `channel_binding=require` wants it".into()));
+                        return Err(Error::Login("the server doesn't support channel binding, but `channel_binding=require` is set".into()));
                     }
                     Stage::Accepted
                 }
                 (0, _) => return broken("it lets us in before the login was over"),
-                (3, Stage::Start) if !settings.logins.password => return refused("wants the password itself"),
+                (3, Stage::Start) if !settings.logins.password => return refused("asks for a cleartext password"),
                 (3, Stage::Start) => {
                     fields.end()?;
                     if !safety.is_safe() {
-                        return Err(Error::Login("the server wants the password itself, but the connection isn't encrypted, so everybody in between could read it. `sslmode=require` encrypts it".into()));
+                        return Err(Error::Login("the server asks for a cleartext password on an unencrypted connection. Use `sslmode=require`".into()));
                     }
                     send_password(wire, password()?);
                     early(wire, &mut queries, true);
                     login = Login::Password;
                     Stage::Asked
                 }
-                (5, Stage::Start) if !settings.logins.md5 => return refused("wants the password with MD5"),
+                (5, Stage::Start) if !settings.logins.md5 => return refused("asks for an MD5 password"),
                 (5, Stage::Start) => {
                     let salt = fields.bytes(4)?.try_into().expect("there are four");
                     fields.end()?;
@@ -164,7 +164,7 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
                     login = Login::Md5;
                     Stage::Asked
                 }
-                (10, Stage::Start) if !settings.logins.scram => return refused("wants SCRAM"),
+                (10, Stage::Start) if !settings.logins.scram => return refused("asks for SCRAM"),
                 (10, Stage::Start) => {
                     let offered = names(fields)?;
                     let scram = Scram::new(mechanism(&offered, safety, settings.binding)?);
@@ -192,11 +192,11 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
                     Stage::Asked
                 }
                 (kind @ (2 | 7 | 9), Stage::Start) => {
-                    let name = if kind == 2 { "Kerberos 5" } else { "GSSAPI or SSPI, which is mostly Kerberos" };
-                    return Err(Error::Login(format!("the server wants {name}, which isn't supported. There are passwords, also with MD5 and SCRAM")));
+                    let name = if kind == 2 { "Kerberos 5" } else { "GSSAPI or SSPI" };
+                    return Err(Error::Login(format!("{name} authentication isn't supported. Supported are password, MD5 and SCRAM")));
                 }
                 (0..=12, _) => return broken("a message for logging in comes at the wrong time"),
-                (other, _) => return Err(Error::Login(format!("the server wants a way to log in that we don't know, with the number {other}"))),
+                (other, _) => return Err(Error::Login(format!("unknown authentication method {other}"))),
             },
             (b'K', Stage::Accepted) => {
                 session.process = fields.int32()?;
@@ -223,11 +223,11 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
 
 /// If `require_auth` rules something out.
 fn refused<T>(what: &str) -> Result<T> {
-    Err(Error::Login(format!("the server {what}, and `require_auth` rules that out")))
+    Err(Error::Login(format!("the server {what}, which `require_auth` doesn't allow")))
 }
 
 fn ignored_file(settings: &Settings) -> String {
-    settings.ignored_file.as_ref().map_or(String::new(), |path| format!(". `{0}` was ignored, because others can read it. `chmod 600 {0}` changes that", path.display()))
+    settings.ignored_file.as_ref().map_or(String::new(), |path| format!(". `{0}` was ignored because other users can read it. Run `chmod 600 {0}`", path.display()))
 }
 
 /// The kinds of SCRAM that a server can do.
@@ -249,8 +249,8 @@ fn mechanism(names: &[String], safety: &Safety, binding: Binding) -> Result<Boun
     // Not every certificate has a hash that both sides would calculate in the same way.
     match safety.peer.as_ref().and_then(|peer| peer.hash.as_ref()) {
         Some(hash) if has("SCRAM-SHA-256-PLUS") && binding != Binding::Disable => Ok(Bound::To(hash.clone())),
-        _ if binding == Binding::Require => Err(Error::Login("the password can't be bound to the connection, as `channel_binding=require` wants it. That needs encryption, a server from version 11 on, and a certificate that isn't for Ed25519".into())),
-        _ if !has("SCRAM-SHA-256") => Err(Error::Login(format!("the server wants one of these ways to log in, and we don't know any of them: {}", names.join(", ")))),
+        _ if binding == Binding::Require => Err(Error::Login("`channel_binding=require` needs SSL, PostgreSQL 11 or later, and a certificate that isn't Ed25519".into())),
+        _ if !has("SCRAM-SHA-256") => Err(Error::Login(format!("unsupported authentication methods: {}", names.join(", ")))),
         Some(_) if binding == Binding::Prefer => Ok(Bound::Refused),
         _ => Ok(Bound::No),
     }

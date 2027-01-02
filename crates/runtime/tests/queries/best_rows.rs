@@ -158,8 +158,8 @@ fn unsupported_calls() {
         ("first(*)", "needs a single value"),
         ("bool_and(a)", "`a` as a condition"),
         ("count_if(DISTINCT a > 1)", "count_if(DISTINCT a > 1)"),
-        ("arg_max(a, a) OVER (ORDER BY a)", "only possible for whole partitions"),
-        ("first(a ORDER BY a) OVER (ORDER BY a)", "only possible for whole partitions"),
+        ("arg_max(a, a) OVER (ORDER BY a)", "only for whole partitions"),
+        ("first(a ORDER BY a) OVER (ORDER BY a)", "only for whole partitions"),
     ] {
         let given = error(&format!("SELECT {item} FROM t"));
         assert!(given.contains(reason), "{item}: {given}");
@@ -207,7 +207,7 @@ fn values_that_can_fail() {
     // The condition is never true, but that isn't known before.
     let within = "CASE WHEN k * k = 3 AND arg_max(w * 4611686018427387904, w) > 3 THEN 1 END";
     assert_eq!(run(within, "GROUP BY k").unwrap(), [["NULL"], ["NULL"], ["NULL"]]);
-    let too_large = "the result of a calculation or a cast is out of range for its type";
+    let too_large = "result is out of range for its type";
     assert_eq!(run(&format!("{within}, arg_max(w * 4611686018427387904, w)"), "GROUP BY k").unwrap_err(), too_large);
 
     let parsed = "arg_max(CASE WHEN s::BIGINT > 1000000000048 THEN s || '!' ELSE substring(s, 1, 14) END, w)";

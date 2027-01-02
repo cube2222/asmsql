@@ -7,9 +7,6 @@
 mod common;
 mod conditions;
 mod files;
-#[path = "../../src/flat.rs"]
-#[allow(dead_code)]
-mod flat;
 #[path = "../broken/handmade.rs"]
 #[allow(dead_code)]
 mod handmade;

@@ -2,11 +2,10 @@
 
 use crate::{
     array::{Array, Ascending},
-    flat::u32_at,
     kernels::{LONGEST_SYMBOL, LONGEST_TOKEN},
     values::{Content, Decoded, Room, Text, Values},
 };
-use extension::{TEXT_SLACK, broken, require};
+use extension::{TEXT_SLACK, broken, flat::u32_at, require};
 use std::{ops::Range, sync::Arc};
 
 /// Texts right after each other, given where each one starts, and where the last one ends.

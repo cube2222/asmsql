@@ -18,6 +18,8 @@ Kuba went through the important ones on 2027-01-01, and the other 110 were remov
 
 - **What somebody types in a session stays in `~/.local/state/asmsql/history`,** which only they can read, as in `psql` and DuckDB. Statements with a password in a URL, or with the word `password` anywhere, aren't written there. Other secrets are, such as a key that's compared with a column.
 
+- **Columns in files are `FLOAT[768]` if the file says that all lists have the same length,** which our own Parquet files do, those of PyArrow and Polars, and Vortex. The plan had been to read them as `FLOAT[]`, as DuckDB does, but then the type would be lost with each `COPY TO`. Nobody checks the length or nulls in them while reading, only distances do, because that would take time and make files an error that work otherwise.
+
 ## Waiting for Kuba
 
 What goes against a decision. Nothing at the moment.

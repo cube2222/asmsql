@@ -35,7 +35,7 @@ batch    2,048 rows. A column is only read once something asks for it
 | Only some rows | Up to a 20th of them are unpacked one by one. For more, reading all is as fast |
 | Texts with a dictionary, runs, or few different values | Codes with entries, so a function only runs once for each entry. For a few rows, only their entries are decoded |
 | Which texts match `LIKE '%x%'` | A search in the codes, see [the notes](../research/20261230-vortex.md#patterns) (`patterns.rs`) |
-| Only the numbers of lists with floats, for distances between vectors | They're unpacked one after the other, and no list is made of them |
+| Only the numbers of lists with floats, also of those with a fixed length, for distances between vectors | They're unpacked one after the other, and no list is made of them |
 | Only how many values each list has, or the first or last ones | For the count, no value is read at all |
 | A number for each entry, in joins and groups by code | The number takes the place of the value, once for each run |
 

@@ -152,7 +152,7 @@ mod tests {
         assert!(of("SELECT upper(t[1]) FROM t").1.contains(&At(1)));
         assert_eq!(of("SELECT list_sort(a), a[1] FROM t"), (ListPart::All, vec![]));
         // Distances only need the numbers, unless something else needs the list.
-        for function in ["list_distance(v, [1, 2.5])", "list_dot_product(v, v)", "list_cosine_distance([1.2e-05, 2], v)"] {
+        for function in ["list_distance(v, [1, 2.5])", "list_dot_product(v, v)", "list_cosine_distance([1.2e-05, 2], v)", "v::FLOAT[2] <-> [1, 2.5]", "v::vector(2) <=> '[1, 2.5]'", "TRY_CAST(v AS FLOAT[2]) <#> [1, 2.5]::FLOAT[2]"] {
             for sql in ["SELECT {} FROM t", "SELECT max({}) FROM t", "SELECT 1 FROM t WHERE {} < 0.5", "SELECT 1 FROM t ORDER BY {} LIMIT 10"] {
                 let sql = sql.replace("{}", function);
                 assert!(ListQuestion::are_about_vectors(&of(&sql).1), "{sql} asks for {:?}", of(&sql).1);

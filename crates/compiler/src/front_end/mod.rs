@@ -2,6 +2,7 @@
 
 pub(crate) mod dates;
 mod array_of;
+mod arrays;
 mod as_of;
 mod attached;
 mod best_rows;

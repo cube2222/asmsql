@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{blobs, integers, intervals::{self, Interval, is_interval}, json, lists, maps, structs, unsigned, unsupported, zones};
+use super::{arrays, blobs, integers, intervals::{self, Interval, is_interval}, json, lists, maps, structs, unsigned, unsupported, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
@@ -438,7 +438,8 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         // This is only about the name.
         (from, to) if from.without_small() == to => Ok(value.without_small()),
         (_, Small(to)) => integers::cast(value, to, false),
-        (Small(_), _) => cast(value.without_small(), ty),
+        (_, Array(to)) => arrays::cast(value, *to, false),
+        (Small(_) | Array(_), _) => cast(value.without_small(), ty),
         _ if is_null(&value) => Ok(Expr::null(ty)),
         (Struct(_), Struct(to)) => structs::cast(value, to, false),
         (Struct(_), Text) => structs::as_text(value),
@@ -482,6 +483,8 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (List(_), List(to)) => lists::cast(value, *to, false),
         (List(_), Text) => lists::as_text(value),
         (Json, List(to)) => lists::of_json(value, *to, false),
+        // That's how vectors are usually written, such as `'[1, 2.5]'`.
+        (Text, List(of)) if of.is_float() => cast(cast(value, Json)?, ty),
         (List(_), _) | (_, List(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Text, Blob) => blobs::of_text(value),
         // Numbers would need an order of their bytes, and engines don't agree on one.
@@ -526,7 +529,8 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (from, to) if from == to => Ok(value),
         (from, to) if from.without_small() == to => Ok(value.without_small()),
         (_, Type::Small(to)) => integers::cast(value, to, true),
-        (Type::Small(_), _) => try_cast(value.without_small(), ty),
+        (_, Type::Array(to)) => arrays::cast(value, *to, true),
+        (Type::Small(_) | Type::Array(_), _) => try_cast(value.without_small(), ty),
         // Nothing would tell a number that only needs more than 64 bits from one that can't be converted.
         (Type::Text, to) if to.can_be_large() => Ok(Expr::text_to_large(value, to, true).as_small()),
         (Type::Json, to) if to.can_be_large() => try_cast(text_of_json(value), to),
@@ -540,6 +544,7 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (Type::Text, Type::Interval(kind)) => intervals::of_text(value, kind, true),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
         (Type::Json, Type::List(to)) => lists::of_json(value, *to, true),
+        (Type::Text, Type::List(of)) if of.is_float() => try_cast(try_cast(value, Type::Json)?, ty),
         (Type::List(_), Type::List(to)) => lists::cast(value, *to, true),
         // If calculating the value itself fails, that's still an error.
         (from, to) if cast(Expr::column(0, from), to)?.is_fallible() => cast_if_possible(value, to),
@@ -1439,10 +1444,10 @@ fn are_intervals<'a>(values: impl IntoIterator<Item = &'a Expr>) -> bool {
     others.peek().is_some() && others.all(|value| is_interval(value.ty))
 }
 
-/// Constants that aren't negative can have the same type as a `UBIGINT`.
-fn next_to_unsigned(value: Expr, others: &[Type]) -> Expr {
-    let value = if others.contains(&Type::UInt64) { value.without_small() } else { value };
-    let is_possible = others.contains(&Type::UInt64) && matches!(value.ty, Type::Int32 | Type::Int64) && constant(&value).is_some_and(|number| number >= 0);
+/// A value next to a `UBIGINT`. Constants that aren't negative can have the same type.
+fn next_to_unsigned(value: Expr) -> Expr {
+    let value = value.without_small();
+    let is_possible = matches!(value.ty, Type::Int32 | Type::Int64) && constant(&value).is_some_and(|number| number >= 0);
     if is_possible { unsigned::of_signed(value) } else { value }
 }
 
@@ -1456,8 +1461,9 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
         let in_rows = |values: Vec<Option<Expr>>| same_type_in_rows(values.into_iter().map(|value| value.unwrap_or(Expr::null(Type::Int32))).collect());
         return structs::alike(values.into_iter().map(Some).collect(), &in_rows);
     }
-    let all: Vec<Type> = values.iter().map(|value| value.ty).collect();
-    let values: Vec<Expr> = values.into_iter().map(|value| next_to_unsigned(value, &all)).collect();
+    // There can be thousands of values, so this is only looked at once.
+    let has_unsigned = values.iter().any(|value| value.ty == Type::UInt64);
+    let values: Vec<Expr> = if has_unsigned { values.into_iter().map(next_to_unsigned).collect() } else { values };
     if are_intervals(&values) {
         let kind = intervals::common_kind(values.iter());
         return values.into_iter().map(|value| intervals::as_kind(value, kind)).collect();
@@ -1471,8 +1477,8 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
     if has_struct(values.iter().flatten()) {
         return structs::alike(values, &alternatives);
     }
-    let all: Vec<Type> = values.iter().flatten().map(|value| value.ty).collect();
-    let values: Vec<Option<Expr>> = values.into_iter().map(|value| value.map(|value| next_to_unsigned(value, &all))).collect();
+    let has_unsigned = values.iter().flatten().any(|value| value.ty == Type::UInt64);
+    let values: Vec<Option<Expr>> = if has_unsigned { values.into_iter().map(|value| value.map(next_to_unsigned)).collect() } else { values };
     if are_intervals(values.iter().flatten()) {
         let kind = intervals::common_kind(values.iter().flatten());
         return values.into_iter().map(|value| value.map_or(Ok(Expr::null(Type::Interval(kind))), |value| intervals::as_kind(value, kind))).collect();

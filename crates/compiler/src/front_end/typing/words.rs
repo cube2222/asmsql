@@ -35,7 +35,7 @@ pub const FUNCTIONS: &[&str] = &[
     "json_extract", "json_extract_path", "json_extract_path_text", "json_extract_scalar", "json_extract_string", "json_group_array", "json_group_object", "json_insert", "json_keys",
     "json_merge_patch", "json_object", "json_object_agg", "json_object_keys", "json_path_exists", "json_path_query", "json_path_query_array", "json_path_query_first", "json_pretty",
     "json_query", "json_quote", "json_remove", "json_replace", "json_set", "json_strip_nulls", "json_type", "json_typeof", "json_valid", "json_value",
-    "kurtosis", "kurtosis_pop", "lag", "last",
+    "kurtosis", "kurtosis_pop", "l1_distance", "l2_distance", "lag", "last",
     "last_day", "last_value", "lcase", "lcm", "lead", "least", "left", "len", "length", "levenshtein", "list", "list_aggregate", "list_any_value", "list_append", "list_apply", "list_avg",
     "list_cat", "list_concat", "list_contains", "list_cosine_distance", "list_cosine_similarity", "list_count", "list_distance", "list_distinct", "list_dot_product", "list_element",
     "list_extract", "list_filter", "list_first", "list_grade_up", "list_has", "list_has_all", "list_has_any", "list_indexof", "list_inner_product", "list_intersect", "list_last", "list_length",

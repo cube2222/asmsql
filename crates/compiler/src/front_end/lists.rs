@@ -1,6 +1,6 @@
 //! Lists in SQL: `ARRAY[1, 2]`, `a[1]`, `a[2:3]`, `x = ANY(a)`, their order, and functions.
 
-use super::{expression::{Scope, expression, literal_of, string}, intervals, lambda::Items, maps, structs, types, unsupported};
+use super::{arrays, expression::{Scope, expression, literal_of, string}, intervals, lambda::Items, maps, structs, types, unsupported};
 use crate::{
     Comparison, ConstantText, Each, Expr, ExprKind, IntervalKind, JsonFunction, ListFunction, Result, RowFunction, TextFunction, Type,
     intervals::{simple_length, simple_pack_large, unpacked},
@@ -224,7 +224,11 @@ pub fn concat(left: Expr, right: Expr) -> Result<Expr> {
 
 /// How deep the values of a type are nested.
 fn depth(ty: Type) -> usize {
-    if let Type::List(of) = ty { 1 + depth(*of) } else { 0 }
+    match ty {
+        Type::List(of) => 1 + depth(*of),
+        Type::Array(_) => 1,
+        _ => 0,
+    }
 }
 
 /// `array_append`, or `array_prepend` if the value comes first. It can be null.
@@ -407,6 +411,7 @@ const FEW_VALUES: usize = 8;
 
 /// `x op ANY(list)`: whether that's true for any of its values. If it's not, but there are nulls, nobody knows.
 pub fn any(value: &ast::Expr, op: Comparison, list: Expr, scope: &mut dyn Scope) -> Result<Expr> {
+    let list = arrays::as_list(list);
     let Some(of) = values_of(list.ty) else { return unsupported(format!("`ANY` or `ALL` of {}", list.ty)) };
     any_of(value_for(value, of, scope)?, op, list)
 }

@@ -1,5 +1,6 @@
 //! Runs whole queries, and compares the results with DuckDB's.
 
+mod arrays;
 mod as_of;
 mod best_rows;
 mod blobs;

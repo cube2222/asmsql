@@ -9,6 +9,7 @@ compiler = { path = "../compiler" }
 extension = { path = "../extension" }
 kernels = { path = "../kernels" }
 aws-lc-rs = "1.18.1"
+base64 = "0.23.1"
 bytes = "1.12.2"
 crossbeam-channel = "0.5.17"
 futures-util = "0.3.34"

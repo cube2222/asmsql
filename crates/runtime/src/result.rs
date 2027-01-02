@@ -529,7 +529,7 @@ impl<'a> Value<'a> {
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
-            Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
+            Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::Array(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
             Type::Struct(_) | Type::Map(_) => panic!("a struct has several columns, and so does a map"),
         }
     }

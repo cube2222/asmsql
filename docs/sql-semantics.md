@@ -625,6 +625,22 @@ DataFusion has no JSON type.
   | `list_resize([1], NULL)` | None | `[]` | Not tested | Null |
 
 - **Distances between vectors** are a `FLOAT` if one side is a `FLOAT[]` and the other one only has numbers that are written in the query, also such as `1.2e-05`. In DuckDB, these make it a `DOUBLE`, while `0.000012` doesn't. With numbers that don't fit into a `FLOAT`, it's a `DOUBLE`.
+- **Arrays** are lists of floats whose length is a part of the type, such as `FLOAT[768]`, or `vector(768)` as in pgvector. All functions for lists take them. What these return is a list, unless it's one of the values.
+
+  | | pgvector | DuckDB | Ours |
+  |---|---|---|---|
+  | `[1, 2]::FLOAT[3]` | Error | Error | Error |
+  | `[1, NULL]::FLOAT[2]` | Error | Works, but all distances from it are errors | Error |
+  | `INTEGER[3]`, `TEXT[2]` | `INTEGER[]`, `TEXT[]` | Arrays as well | Error |
+  | `CASE` or `UNION` of `FLOAT[2]` and `FLOAT[3]`, or of `FLOAT[2]` and a list | `vector` | The length of one of them, so the other one fails | `FLOAT[]` |
+  | `[1, 2]::FLOAT[2] = [1, 2, 3]::FLOAT[3]` | False | Error | False |
+  | `v <-> '[1, 2]'`, `v <=> '[1, 2]'` | Works | Works | Works |
+  | `v <#> '[1, 2]'`, `v <+> '[1, 2]'` | Works | None | Works |
+  | A column of a Parquet file from PyArrow or Polars with lists of a fixed length | None | `FLOAT[]` | `FLOAT[2]` |
+
+  DuckDB was tried. What pgvector does is from its [README](https://github.com/pgvector/pgvector/blob/master/README.md) and its [source](https://github.com/pgvector/pgvector/blob/master/src/vector.c), and that `CASE` and `UNION` drop the length is how PostgreSQL treats all types with one.
+
+  The operators come after `+` and before comparisons, as in PostgreSQL. Two arrays with different lengths are an error while planning, and for lists, it's one for the first row where they differ. If a file says that all lists of a column have the same length, nobody checks that until a distance needs it.
 - **Lambdas** are `lambda x: x + 1`, as in DuckDB. DuckDB 2.0 has turned off `x -> x + 1` by default. We still take it, because it's how ClickHouse, Trino, Databricks and Snowflake write them, but only in functions that need a lambda. Everywhere else, `->` is about JSON. In `[i for x, i in a if x > 1]`, `i` is the place in the old list, as in DuckDB. DataFusion takes both ways, but only after `SET datafusion.sql_parser.dialect = 'duckdb'`, and PostgreSQL has no lambdas.
 - If a subquery in `FROM` is sorted, `array_agg(x)`, `string_agg` and `first` over it go by that order. It's the same in PostgreSQL and DuckDB. DataFusion goes by the order of the table.
 

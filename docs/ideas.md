@@ -64,10 +64,6 @@ Kuba hasn't decided on any of these.
 - Vortex: search compressed texts for patterns with several parts as well, such as `'%special%requests%'` and `'fur%'`. Today, that's only for [`'%x%'`](research/20261230-vortex.md#patterns).
 - Vortex: search texts with FSST for patterns, as those with OnPair.
 
-**SQL:**
-
-- Distances between vectors.
-
 **The interactive mode:**
 
 - A pager for long results, such as `less`. So far, only the first and last 20 rows are shown.

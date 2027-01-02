@@ -1,6 +1,6 @@
 //! What a Parquet file says about its columns, and the end of the file with that.
 
-use super::{index::{PagePlace, of_places}, thrift::Struct};
+use super::{arrow, index::{PagePlace, of_places}, thrift::Struct};
 use compiler::{SmallInt, StructFields, Type};
 use std::ops::RangeFrom;
 
@@ -41,7 +41,7 @@ impl Physical {
             Type::Interval(_) => Physical::Fixed(12),
             // Files can't have them as numbers with 64 bits, also if all of them would fit.
             Type::Decimal { digits: digits @ 19.., .. } | Type::LargeDecimal { digits, .. } => Physical::Fixed(bytes_for(digits)),
-            Type::List(of) => Physical::of(*of),
+            Type::List(of) | Type::Array((of, _)) => Physical::of(*of),
             _ => Physical::Int64,
         }
     }
@@ -105,7 +105,7 @@ impl Around {
 }
 
 /// What the fields of a struct are called. They have no names in a row, where these are the ones of DuckDB.
-fn names(of: &StructFields) -> impl Iterator<Item = (String, Type)> {
+pub fn names(of: &StructFields) -> impl Iterator<Item = (String, Type)> {
     of.fields.iter().enumerate().map(|(number, (name, ty))| (if name.is_empty() { format!("element{}", number + 1) } else { name.clone() }, *ty))
 }
 
@@ -122,7 +122,7 @@ impl Leaf {
         let mut column = || columns.next().expect("there are enough numbers");
         let within = |names: &[&str], around: Around| ([place.0.clone(), names.iter().map(|name| name.to_string()).collect()].concat(), [&place.1[..], &[around]].concat());
         match ty {
-            Type::List(of) => Leaf::add(within(&["list", "element"], Around::List { is_optional }), *of, true, columns, to),
+            Type::List(of) | Type::Array((of, _)) => Leaf::add(within(&["list", "element"], Around::List { is_optional }), *of, true, columns, to),
             Type::Map((key, value)) => {
                 Leaf::add(within(&["key_value", "key"], Around::List { is_optional }), *key, false, columns, to);
                 Leaf::add(within(&["key_value", "value"], Around::List { is_optional }), *value, true, columns, to);
@@ -141,7 +141,8 @@ impl Leaf {
 fn add_schema(name: &str, ty: Type, repetition: i32, are_texts: &mut impl Iterator<Item = bool>, elements: &mut Vec<Struct>) {
     let group = |repetition: i32, name: &str, children: usize| Struct::default().int(3, repetition).binary(4, name.as_bytes()).int(5, children as i32);
     match ty {
-        Type::List(of) => {
+        // That all of them have the same length is somewhere else, see [`arrow`].
+        Type::List(of) | Type::Array((of, _)) => {
             elements.push(group(repetition, name, 1).int(6, 3).structure(10, Struct::default().structure(3, Struct::default())));
             elements.push(group(REPEATED, "list", 1));
             add_schema("element", *of, OPTIONAL, are_texts, elements);
@@ -245,6 +246,7 @@ pub fn end(fields: &[Field], are_texts: &[bool], mut row_groups: Vec<RowGroup>, 
     let places: Vec<Vec<Part>> = row_groups.iter().map(|group| group.columns.iter().map(|column| add(of_places(&column.places, group.start))).collect()).collect();
 
     let root = Struct::default().binary(4, b"schema").int(5, fields.len() as i32);
+    let arrow = arrow::schema(fields, are_texts).map(|schema| vec![Struct::default().binary(1, arrow::KEY.as_bytes()).binary(2, schema.as_bytes())]);
     let (mut schema, mut are_texts) = (vec![root], are_texts.iter().copied());
     fields.iter().for_each(|Field { name, ty }| add_schema(name, *ty, OPTIONAL, &mut are_texts, &mut schema));
     let leaves = Leaf::of(fields);
@@ -256,6 +258,7 @@ pub fn end(fields: &[Field], are_texts: &[bool], mut row_groups: Vec<RowGroup>, 
         .structures(2, schema)
         .long(3, rows as i64)
         .structures(4, groups)
+        .maybe(arrow, |footer, arrow| footer.structures(5, arrow))
         .binary(6, concat!("asmsql version ", env!("CARGO_PKG_VERSION"), " (build 1)").as_bytes())
         .structures(7, orders)
         .finish();

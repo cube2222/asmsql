@@ -3,7 +3,6 @@
 use crate::{
     array::{Array, MOST_NESTED, Node, SMALLEST_TABLE, pieces, some_of},
     file::Fetched,
-    flat::Table,
     list_columns::ListColumn,
     numbers::{Column, Entries, Target},
     text_columns::{Given, TextColumn, TextEntries},
@@ -12,7 +11,7 @@ use crate::{
     types::{DType, Kind, Number, Path, Step},
     values::{Room, Values},
 };
-use extension::{Error, MOST_PLACES, Memory, Type, broken, fail, require};
+use extension::{Error, MOST_PLACES, Memory, Type, broken, fail, flat::Table, require};
 use std::{cell::RefCell, collections::{BTreeSet, HashMap}, ops::Range, rc::Rc, sync::Arc};
 
 pub struct Layout {

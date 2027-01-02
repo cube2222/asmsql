@@ -12,6 +12,8 @@ pub enum OfVectors {
     Dot,
     /// The square of the distance.
     SquaredDistance,
+    /// The sum of all differences, without their signs.
+    Differences,
     /// The cosine of the angle between them. NaN if one of them is all zeros.
     Cosine,
 }
@@ -29,6 +31,7 @@ impl OfVectors {
         let result = match self {
             OfVectors::Dot => sum(a, b, product),
             OfVectors::SquaredDistance => sum(a, b, |a, b| (a - b).powi(2)),
+            OfVectors::Differences => sum(a, b, |a, b| (a - b).abs()),
             OfVectors::Cosine => sum(a, b, product) / (sum(a, b, |a, _| a * a) * sum(a, b, |_, b| b * b)).sqrt(),
         };
         if of == Type::Float32 { (result as f32).to_bits() as i32 as i64 } else { result.to_bits() as i64 }
@@ -54,6 +57,17 @@ impl OfVectors {
                 OfVectors::SquaredDistance => {
                     let distance = if is_narrow { f.fsub_4s(a.cast::<S4>(), b.cast::<S4>()).cast() } else { f.fsub_2d(a, b) };
                     add(f, 0, distance, distance);
+                }
+                OfVectors::Differences => {
+                    let before = sums[0][stream];
+                    let sum = if is_narrow {
+                        let difference = f.fabd_4s(a.cast(), b.cast());
+                        f.fadd_4s(before.fixed().cast(), difference).cast()
+                    } else {
+                        let difference = f.fabd_2d(a, b);
+                        f.fadd_2d(before, difference)
+                    };
+                    f.set(before, sum);
                 }
                 OfVectors::Cosine => [(a, b), (a, a), (b, b)].into_iter().enumerate().for_each(|(number, (a, b))| add(f, number, a, b)),
             }

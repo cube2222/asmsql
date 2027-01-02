@@ -1,6 +1,6 @@
 //! Turns expressions in SQL into typed ones.
 
-use super::{Columns, Output, best_rows::{self, Which}, blobs, changing_json, counts, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, printed, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, template::filled, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
+use super::{Columns, Output, arrays, best_rows::{self, Which}, blobs, changing_json, counts, days, grouping::Keys, integers, intervals, json, lambda, level::Level, list_functions, lists, making_json, maps, math, outside::is_name, pairs, patterns, printed, quantiles::{self, Quantiles}, random, series::Series, sort_keys, star::Star, structs::{self, Parts}, subqueries::{self, Around}, summary, tables::TableScope, template::filled, tries, texts, types, unnest, unsigned, unsupported, windows, zones};
 use crate::{
     Aggregate, Arithmetic, BestRow, CalculatedLike, CalculatedRegex, Case, Comparison, ConstantText, Error, Expr, ExprKind, Precision, Regex, Result, RowFunction, SortKey, Spread, TextFunction, TextOfRows, Trim, Type, Zone, json_values::{Form, Shape}, parse_text,
     text::cannot_convert,
@@ -504,6 +504,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::AtAt => return json::matches(expr, left, right, scope),
         BinaryOperator::PGOverlap => return list_functions::overlap(expr, left, right, scope),
         BinaryOperator::AtArrow => return list_functions::contains(expr, left, right, scope),
+        _ if let Some((function, is_opposite)) = arrays::operator(op) => return list_functions::how_far(expr, [left, right], (function, is_opposite), scope),
         BinaryOperator::ArrowAt => return list_functions::contains(expr, right, left, scope),
         BinaryOperator::Question | BinaryOperator::QuestionPipe => return json::has_keys(expr, left, right, false, scope),
         BinaryOperator::QuestionAnd => return json::has_keys(expr, left, right, true, scope),
@@ -514,7 +515,7 @@ fn binary(expr: &ast::Expr, left: &ast::Expr, op: &BinaryOperator, right: &ast::
         BinaryOperator::And => return Ok(types::and(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::Or => return Ok(types::or(predicate(left, scope)?, predicate(right, scope)?)),
         BinaryOperator::StringConcat => {
-            let sides = [exact(left, scope)?, exact(right, scope)?];
+            let sides = [exact(left, scope)?, exact(right, scope)?].map(arrays::as_list);
             let is_list = sides.iter().any(|side| lists::values_of(side.ty).is_some());
             let sides = if is_list { sides } else { sides.map(Expr::without_small) };
             if let Some(joined) = changing_json::join(&sides[0], &sides[1]) {
@@ -1384,6 +1385,8 @@ pub fn type_in(ty: &DataType, zone: Zone) -> Result<Type> {
         }
         DataType::Map(key, value, _) => Ok(Type::map(type_in(key, zone)?, type_in(value, zone)?)),
         DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, None) | ast::ArrayElemTypeDef::Qualified(of, None)) => type_in(of, zone).map(Type::list),
+        DataType::Array(ast::ArrayElemTypeDef::SquareBracket(of, Some(len)) | ast::ArrayElemTypeDef::Qualified(of, Some(len))) => arrays::with_length(type_in(of, zone)?, *len, ty),
+        _ if let Some(vector) = arrays::vector(ty) => vector,
         DataType::Decimal(info) | DataType::Numeric(info) => match *info {
             ExactNumberInfo::None => Ok(decimal(18, 3)),
             ExactNumberInfo::Precision(digits @ 1..=38) => Ok(decimal(digits as u8, 0)),

@@ -180,7 +180,7 @@ fn columns_that_cannot_be_read() {
     assert_eq!(engine.query("SELECT small FROM t GROUP BY small").unwrap().rows.len(), 1);
 }
 
-/// UUIDs are texts for us. In files, they are 16 bytes, so everything that compares constants with what's in there has to change them first.
+/// Files have UUIDs as 16 bytes, which is how we store them, too. So statistics, Bloom filters and dictionaries work for them as for any bytes.
 #[test]
 fn uuids() {
     let directory = Directory::new("parquet-test-uuids");
@@ -191,19 +191,19 @@ fn uuids() {
     let constants = expected("", &[format!("SELECT u::VARCHAR, s.u::VARCHAR FROM '{root}/default.parquet' WHERE id = 12345")]);
     let [one, other] = [0, 1].map(|column| if let Some(Cell::Text(text)) = &constants[0][0][column] { text.clone() } else { panic!("there's one") });
     let queries: Vec<String> = [
-        "SELECT * FROM t", "SELECT id FROM t WHERE u = 'ONE'", "SELECT id, su FROM t WHERE su = 'OTHER' OR u = 'ONE'", "SELECT id FROM t WHERE u IN ('ONE', 'OTHER', 'x')", "SELECT id FROM t WHERE upper(u) = upper('ONE')",
-        "SELECT count(*) FROM t WHERE u = upper('ONE')", "SELECT count(*) FROM t WHERE u = 'ONE '", "SELECT count(*), min(sorted), max(sorted) FROM t WHERE sorted > 'c'", "SELECT count(*), max(id) FROM t WHERE sorted BETWEEN '1' AND '12'",
+        "SELECT * FROM t", "SELECT id FROM t WHERE u = 'ONE'", "SELECT id, su FROM t WHERE su = 'OTHER' OR u = 'ONE'", "SELECT id FROM t WHERE u IN ('ONE', 'OTHER', uuid_nil)", "SELECT id FROM t WHERE upper(u::VARCHAR) = upper('ONE')", "SELECT typeof(u), typeof(l) FROM t LIMIT 1",
+        "SELECT count(*) FROM t WHERE u = upper('ONE')", "SELECT count(*) FROM t WHERE u = replace('ONE', '-', '')", "SELECT count(*), min(sorted), max(sorted) FROM t WHERE sorted > FROM_C", "SELECT count(*), max(id) FROM t WHERE sorted BETWEEN FROM_1 AND '{12000000-0000-0000-0000-000000000000}'",
         "SELECT count(*) FROM t WHERE sorted < 'ONE'", "SELECT id FROM t WHERE sorted = 'OTHER'", "SELECT few, count(*), min(u) FROM t GROUP BY few", "SELECT count(u), min(u), max(u), count(DISTINCT u) FROM t", "SELECT id, u FROM t ORDER BY u LIMIT 20",
-        "SELECT id, u FROM t ORDER BY u DESC NULLS LAST LIMIT 20", "SELECT count(*) FROM t WHERE few = (SELECT few FROM t WHERE id = 7)", "SELECT a.id, b.id FROM t a JOIN t b ON a.u = b.su WHERE a.id < 100", "SELECT id, length(u), substring(u, 1, 8) FROM t WHERE u LIKE 'ab%'",
-        "SELECT count(*) FROM t WHERE l[1] = 'ONE'", "SELECT count(*) FROM t WHERE u IS NULL", "SELECT count(*) FROM t WHERE len(l) = 3 AND l[3] > '8'",
-    ].iter().map(|sql| sql.replace("ONE", &one).replace("OTHER", &other)).collect();
-    let with_table = |sql: &str, file: &str, text: &str| format!("WITH t AS (SELECT id, u{text} AS u, sorted{text} AS sorted, few{text} AS few, s.u{text} AS su, l{} AS l FROM '{root}/{file}.parquet') {sql}", if text.is_empty() { "" } else { "::VARCHAR[]" });
-    let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default", "::VARCHAR")).collect::<Vec<_>>());
+        "SELECT id, u FROM t ORDER BY u DESC NULLS LAST LIMIT 20", "SELECT count(*) FROM t WHERE few = (SELECT few FROM t WHERE id = 7)", "SELECT a.id, b.id FROM t a JOIN t b ON a.u = b.su WHERE a.id < 100", "SELECT id, length(u::VARCHAR), substring(u::VARCHAR, 1, 8) FROM t WHERE u::VARCHAR LIKE 'ab%'", "SELECT u::VARCHAR || 'x', u || 'x', hex(u::BLOB) FROM t WHERE id < 50",
+        "SELECT count(*) FROM t WHERE l[1] = 'ONE'", "SELECT count(*) FROM t WHERE u IS NULL", "SELECT count(*) FROM t WHERE len(l) = 3 AND l[3] > FROM_C", "SELECT uuid_extract_version(u), count(*) FROM t WHERE u IS NOT NULL AND substring(hex(u::BLOB), 17, 1) = '9' AND uuid_extract_version(u) < 10 GROUP BY 1",
+    ].iter().map(|sql| sql.replace("ONE", &one).replace("OTHER", &other).replace("uuid_nil", "'00000000-0000-0000-0000-000000000000'").replace("FROM_C", "'c0000000-0000-0000-0000-000000000000'").replace("FROM_1", "'10000000-0000-0000-0000-000000000000'")).collect();
+    let with_table = |sql: &str, file: &str| format!("WITH t AS (SELECT id, u, sorted, few, s.u AS su, l FROM '{root}/{file}.parquet') {sql}");
+    let of_duckdb = expected("", &queries.iter().map(|sql| with_table(sql, "default")).collect::<Vec<_>>());
     for file in ["default", "index", "split", "delta", "nothing_known", "duckdb", "duckdb_v2"] {
         for always in [false, true] {
             let engine = asking_always(always);
             for (sql, expected) in queries.iter().zip(&of_duckdb) {
-                check_any_order(&format!("{file}: {sql}"), &engine.query(&with_table(sql, file, "")).unwrap(), expected);
+                check_any_order(&format!("{file}: {sql}"), &engine.query(&with_table(sql, file)).unwrap_or_else(|error| panic!("{file}: {sql}: {error}")), expected);
             }
         }
     }

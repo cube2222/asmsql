@@ -3,7 +3,7 @@
 //!
 //! All of them work on groups of 8 values, because 8 bit-packed values always end at a whole byte.
 
-use super::{division::divide_down, intervals, large, texts::text_at, uuid};
+use super::{division::divide_down, intervals, large, texts::text_at};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, P, S4, Val, Var, X};
 use extension::{Bytes, ColumnType, calendar::DAY};
 use std::array::from_fn;
@@ -25,8 +25,6 @@ pub enum Decoder {
     /// Months, days and milliseconds with 32 bits each, as an [interval with parts](super::intervals). `extra` is memory for [`LONG`](super::intervals::LONG) bytes of
     /// each value. Those that are too long are empty.
     Intervals,
-    /// [UUIDs](uuid) with 16 bytes as texts. `extra` is memory for [`LEN`](uuid::LEN) bytes of each value.
-    Uuids,
     /// Texts with the same length, one right after the other. `extra` is their length, as 64 bits. They stay where they are.
     SameLength,
     /// The low halves of 64-bit integers. `extra` isn't used.
@@ -54,9 +52,7 @@ pub enum Conversion {
     Unsigned32,
     /// All of it is one, for a [`Type::UInt64`](extension::Type::UInt64).
     Unsigned64,
-    /// 16 bytes that become a text, see [`uuid`].
-    Uuid,
-    /// This many bytes, for a [`Type::Blob`](extension::Type::Blob).
+    /// This many bytes, for a [`Type::Blob`](extension::Type::Blob) or a [`Type::Uuid`](extension::Type::Uuid).
     Bytes(u32),
 }
 
@@ -113,13 +109,12 @@ impl Decoder {
                     Conversion::Time(unit) => unit as usize,
                     Conversion::Unsigned32 => 3,
                     Conversion::Unsigned64 => 4,
-                    Conversion::Uuid | Conversion::Bytes(_) => unreachable!("these are texts"),
+                    Conversion::Bytes(_) => unreachable!("these are texts"),
                 };
                 return (Self::OTHERS + 4) * 3 + number;
             }
             Decoder::Intervals => return (Self::OTHERS + 4) * 3 + 5,
-            Decoder::Uuids => return (Self::OTHERS + 4) * 3 + 6,
-            Decoder::SameLength => return (Self::OTHERS + 4) * 3 + 7,
+            Decoder::SameLength => return (Self::OTHERS + 4) * 3 + 6,
         };
         kind * 3 + ty as usize
     }
@@ -186,17 +181,6 @@ impl Decoder {
                     advance(f, out, size_of::<Bytes>());
                 });
             }
-            Decoder::Uuids => {
-                let left = f.lsl_x(groups, 3);
-                let left = f.variable(left);
-                repeat(&mut f, left, |f| {
-                    let bytes = f.ldur_q(input, 0);
-                    let result = uuid::write(f, bytes.cast(), extra);
-                    f.stp_x(result[0], result[1], out, 0);
-                    advance(f, input, uuid::IN_FILE);
-                    advance(f, out, size_of::<Bytes>());
-                });
-            }
             Decoder::SameLength => {
                 let (left, len) = (f.lsl_x(groups, 3), f.ldr_x(extra, 0));
                 let (left, len) = (f.variable(left), f.variable(len));
@@ -232,7 +216,7 @@ impl Decoder {
                     match conversion {
                         Conversion::Time(unit) => timestamps(f, unit, input, out),
                         Conversion::Unsigned32 | Conversion::Unsigned64 => unsigned(f, conversion, input, out),
-                        Conversion::Uuid | Conversion::Bytes(_) => unreachable!("these are texts"),
+                        Conversion::Bytes(_) => unreachable!("these are texts"),
                     }
                     advance(f, input, if conversion == Conversion::Time(TimeUnit::Julian) { 8 * 12 } else { 64 });
                     advance(f, out, 64);

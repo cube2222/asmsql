@@ -210,7 +210,7 @@ this thread    the checksum, and pieces for whoever looks for lines
 | Dictionary codes, delta-packed numbers | Bit width, and size of the values |
 | Strings | Way to store them, such as lengths first |
 | Decimals stored as bytes | How many bytes, and size of the values |
-| Intervals, UUIDs, bytes with a fixed length | - |
+| Intervals, bytes with a fixed length, such as UUIDs | - |
 | Nulls, and picking values | Size of the values |
 | Snappy | Short, medium or long pieces, or sorted numbers |
 | zstd | Step, blocks at once, and kind of data. For copies that were prepared, whether to fetch ahead |

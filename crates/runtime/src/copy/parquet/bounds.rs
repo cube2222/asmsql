@@ -44,7 +44,7 @@ impl<'a> Bounds<'a> {
             (Values::Long(numbers), Physical::Double) => of_floats(&mut numbers[some].iter().map(|bits| f64::from_bits(*bits as u64))),
             (Values::Small(numbers), _) => range(numbers[some].iter().copied()).map(|(min, max)| of_numbers((min as i64, max as i64))),
             (Values::Long(numbers), _) => range(numbers[some].iter().copied()).map(of_numbers),
-            (Values::Bytes(texts), Physical::Bytes) => range(some.map(|number| texts.get(number))).map(|(min, max)| Bounds::Texts { min, max }),
+            (Values::Bytes(texts), _) if physical == Physical::Bytes || ty == Type::Uuid => range(some.map(|number| texts.get(number))).map(|(min, max)| Bounds::Texts { min, max }),
             (Values::Bytes(texts), Physical::Fixed(len)) if matches!(ty, Type::Decimal { .. } | Type::LargeDecimal { .. }) => {
                 let number = |bytes: &[u8]| bytes.iter().fold(0i128, |number, byte| number << 8 | *byte as i128) << (128 - 8 * len) >> (128 - 8 * len);
                 range(some.map(|at| number(texts.get(at)))).map(|(min, max)| Bounds::Large { min, max })

@@ -11,7 +11,7 @@ use super::{
     metadata::{Encoding, Page, PageKind, Physical, RowGroup},
     thrift::{Field, Reader},
 };
-use kernels::{bloom::{BLOCK, hash, may_have, place}, generate::{decode::{Conversion, TimeUnit}, uuid}};
+use kernels::{bloom::{BLOCK, hash, may_have, place}, generate::{decode::{Conversion, TimeUnit}}};
 use extension::{Comparison, Hints, ReadMemory, Storage, Type, catch};
 use std::{
     ops::Range,
@@ -178,12 +178,6 @@ impl Values {
     }
 
     fn of_texts(texts: &[Arc<[u8]>], ty: Type, physical: Physical, conversion: Option<Conversion>) -> Option<Values> {
-        if conversion == Some(Conversion::Uuid) {
-            // None of them is equal to a text that looks different.
-            let mut all: Vec<Vec<u8>> = texts.iter().filter_map(|text| Some(uuid::from_text(text)?.to_vec())).collect();
-            all.sort_unstable();
-            return Some(Values::new(Wanted::Bytes(all)));
-        }
         if let (Some(Conversion::Bytes(_)), Physical::FixedBytes(size)) = (conversion, physical) {
             let mut all: Vec<Vec<u8>> = texts.iter().filter(|text| text.len() == size).map(|text| text.to_vec()).collect();
             all.sort_unstable();
@@ -205,7 +199,7 @@ impl Values {
             Some(Conversion::Time(TimeUnit::Milliseconds)) => (number % 1000 == 0).then_some(number / 1000),
             Some(Conversion::Unsigned32) => u32::try_from(number).ok().map(|number| number as i32 as i64),
             Some(Conversion::Unsigned64) => Some(number ^ i64::MIN),
-            Some(Conversion::Time(TimeUnit::Julian) | Conversion::Uuid | Conversion::Bytes(_)) => unreachable!("they have another physical type"),
+            Some(Conversion::Time(TimeUnit::Julian) | Conversion::Bytes(_)) => unreachable!("they have another physical type"),
         };
         match physical {
             Physical::Int32 => {

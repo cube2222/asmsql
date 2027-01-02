@@ -9,7 +9,8 @@
 //!
 //! An error in a row that isn't in the result doesn't count. Numbers are calculated after sorting in any case, but there are three things that can fail before that:
 //!
-//! - **Text that's [made](Expr::is_made)** is like a column of the table. Here, it gets a query of its own, over the rows that are left.
+//! - **Text that's [made](Expr::is_made)** is like a column of the table. Here, it gets a query of its own, over the rows that are left. That also goes for [UUIDs](super::uuid_keys)
+//!   that are put together from their halves, which can't fail, but would be made for all rows.
 //! - **Rows that `OFFSET` skips** are made like all others if nothing is sorted, or if all rows have the same key. So whatever can fail gets a query of its own as well.
 //! - **What a side of a `UNION ALL` calculates** is like a column for the query. Here, the sides return the columns for that and their number instead:
 //!
@@ -136,7 +137,7 @@ impl Plan {
     /// that, or if all rows are needed.
     fn with_late_columns(&self, carried: Option<usize>) -> Option<(Plan, Vec<Expr>)> {
         let Plan::Project { input, columns } = self else { unreachable!("the front end picks columns at the end") };
-        if !self.leaves_out_rows(carried) || !columns.iter().any(Expr::is_fallible) {
+        if !self.leaves_out_rows(carried) || !columns.iter().any(|column| column.is_fallible() || !column.find(Expr::is_of_halves).is_empty()) {
             return None;
         }
         let (_, bounds) = input.known();
@@ -248,9 +249,9 @@ impl Plan {
 }
 
 impl Expr {
-    /// Whether some of it is text that's made before it's known which rows are left, although that can fail. It doesn't count if that has to be there anyway.
+    /// Whether some of it is text that's made before it's known which rows are left, although that can fail or is a UUID. It doesn't count if that has to be there anyway.
     fn fails_early(&self, known: &[&Expr], bounds: &[Bounds]) -> bool {
-        !known.contains(&self) && if self.is_made() { self.is_fallible() && self.can_fail(&|number| bounds[number]) } else { self.parts().into_iter().any(|part| part.fails_early(known, bounds)) }
+        !known.contains(&self) && if self.is_made() { self.is_of_halves() || self.is_fallible() && self.can_fail(&|number| bounds[number]) } else { self.parts().into_iter().any(|part| part.fails_early(known, bounds)) }
     }
 }
 

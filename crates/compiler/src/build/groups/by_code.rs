@@ -86,12 +86,13 @@ pub fn by_code(level: &Level, table: &mut Table) -> Option<ByCode> {
 }
 
 impl Table<'_> {
-    /// The positions of a column and its codes. `None` if nothing else reads the column itself, because reading it could take longer than what's needed of it.
+    /// The positions of a column and its codes. `None` if nothing else reads the column itself, because reading it could take longer than what's needed of it. For a UUID, of which the keys are
+    /// [both halves](crate::optimizer), it's never much more.
     fn with_codes(&mut self, number: usize) -> Option<KeyWithCodes> {
         let own = Expr::column(number, self.all.columns[number].ty);
         let nullable = self.all.columns[number].bounds.nullable;
         let plain = PipelineColumn { number, ..PipelineColumn::plain(own.ty.stored(), nullable) };
-        let column = self.columns.iter().position(|column| *column == plain)?;
+        let column = self.columns.iter().position(|column| *column == plain).or_else(|| (own.ty == Type::Uuid).then(|| self.find_or_add(plain.clone())))?;
         let codes = self.find_or_add(PipelineColumn { codes_of: Some(column), ty: ColumnType::Int32, ..plain });
         Some(KeyWithCodes { number, ty: own.ty.stored(), column, codes, nullable })
     }

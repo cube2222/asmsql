@@ -289,18 +289,18 @@ async fn indexes_and_limits() {
     assert_eq!((relation.columns[2].order, relation.columns[3].order), (Order::Other, Order::Bytes));
     let numbers = |column, numbers: Vec<i64>| Hints { key_conditions: vec![KeyCondition { column, numbers: numbers.into() }], ..Hints::default() };
     let range = |column, from: i64, to: i64| Hints { conditions: vec![Condition { column, op: Comparison::Ge, constant: from }, Condition { column, op: Comparison::Le, constant: to }], ..Hints::default() };
-    let texts = |column, texts: Vec<&str>| Hints { text_key_conditions: vec![TextKeyCondition { column, texts: texts.into_iter().map(|text| text.as_bytes().into()).collect() }], ..Hints::default() };
+    let texts = |column, texts: Vec<&[u8]>| Hints { text_key_conditions: vec![TextKeyCondition { column, texts: texts.into_iter().map(Arc::from).collect() }], ..Hints::default() };
     let start = |column, text: &str| Hints { text_conditions: vec![TextCondition { column, range: TextRange::starting_with(text.as_bytes()), negated: false }], ..Hints::default() };
     const DAY: i64 = 19_723;
     let cases = [
         (numbers(0, vec![5]), true, 1),
         (numbers(0, vec![5, 77, 1000, 300_000]), true, 3),
         (range(1, DAY + 10, DAY + 10), true, 1000),
-        (texts(2, vec!["name 5", "name 7"]), true, 2),
+        (texts(2, vec![b"name 5", b"name 7"]), true, 2),
         // Its index has another order.
         (start(2, "name 1999"), false, 111),
         (start(3, "code 1999"), true, 111),
-        (texts(4, vec!["e4da3b7f-bbce-2345-d777-2b0674a318d5"]), true, 1),
+        (texts(4, vec![&0xe4da3b7fbbce2345d7772b0674a318d5u128.to_be_bytes()]), true, 1),
         (range(5, 100_000, 100_005), true, 6),
         (range(0, 1000, 150_000), false, 149_001),
     ];
@@ -337,7 +337,7 @@ async fn indexes_and_limits() {
     let never = Filter::new(&range(0, 5_000_000_000, i64::MAX), true, |number| (&relation.columns[number], &columns[number].1));
     assert!(never.is_never);
     let nothing = Hints { conditions: vec![Condition { column: 2, op: Comparison::Lt, constant: i64::MIN }], ..Hints::default() };
-    for hints in [nothing, numbers(0, vec![]), texts(4, vec!["not a uuid"]), texts(2, vec!["a\0"])] {
+    for hints in [nothing, numbers(0, vec![]), texts(4, vec![b"not a uuid"]), texts(2, vec![b"a\0"])] {
         assert!(Filter::new(&hints, true, |number| (&relation.columns[number], &columns[number].1)).is_never, "{hints:?}");
     }
 }

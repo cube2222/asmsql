@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{Kind, Shape, UUID_ROOM, generate::generate};
+use super::{Kind, Shape, generate::generate};
 use crate::{Rows, rows::SLACK};
 use extension::{BATCH, Bytes, ColumnBatch, SharedKernels, TEXT_SLACK};
 use std::ptr::null;
@@ -65,9 +65,7 @@ impl Reader {
     pub fn new(shape: Shape) -> Reader {
         // The type is the one that all of them are generated for.
         let function = unsafe { KERNELS.get(shape.clone(), generate) };
-        // The texts of UUIDs come after the values.
-        let texts = |kind: Kind| if kind == Kind::Uuid { BATCH * UUID_ROOM + TEXT_SLACK } else { 0 };
-        let column = |kind: Kind, nullable: bool| Column { values: vec![0; (BATCH * kind.width() + texts(kind)) / 8], valid: vec![0; if nullable { BATCH / 64 } else { 0 }] };
+        let column = |kind: Kind, nullable: bool| Column { values: vec![0; BATCH * kind.width() / 8], valid: vec![0; if nullable { BATCH / 64 } else { 0 }] };
         let columns = shape.fields.iter().map(|field| column(field.kind, field.nullable)).collect();
         // Whole numbers and texts never need a note.
         let noted = shape.fields.iter().filter(|field| !matches!(field.kind, Kind::Number { .. } | Kind::Boolean | Kind::Uuid | Kind::Bytes)).count();

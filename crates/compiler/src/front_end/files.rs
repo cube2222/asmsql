@@ -44,7 +44,7 @@ mod tests {
         let zone = Zone::utc();
         let others = [
             Type::Boolean, Type::Int32, Type::Int64, Type::UInt64, Type::Float32, Type::Float64, Type::Date, Type::Timestamp, Type::TimestampNs, Type::TimestampTz(zone), Type::TimestampTzNs(zone), Type::Time, Type::TimeNs,
-            Type::Interval(IntervalKind::Parts), Type::Interval(IntervalKind::Large), Type::Text, Type::Blob, Type::Json,
+            Type::Interval(IntervalKind::Parts), Type::Interval(IntervalKind::Large), Type::Text, Type::Blob, Type::Uuid, Type::Json,
         ];
         let simple: Vec<Type> = others.into_iter().chain(small).chain(decimals).collect();
         let composite = [Type::of_fields(StructFields { fields: vec![("a".into(), Type::Int32)], unsupported: vec![] }), Type::map(Type::Text, Type::Int64)];

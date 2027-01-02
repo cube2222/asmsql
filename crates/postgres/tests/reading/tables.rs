@@ -206,7 +206,7 @@ async fn types() {
         ("time", Type::Time, "'00:00', '12:34:56.789012', '24:00'", "(extract(epoch FROM x) * 1000000)::bigint::text"),
         ("timestamp", Type::Timestamp, "'1970-01-01', '2024-02-29 12:34:56.789012', '1500-01-01', '294246-01-01'", micros),
         ("timestamptz(3)", Type::TimestampTz(zone()), "'1970-01-01 00:00Z', '2024-02-29 12:34:56.789+05'", micros),
-        ("uuid", Type::Text, "'00000000-0000-0000-0000-000000000000', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "x::text"),
+        ("uuid", Type::Uuid, "'ffffffff-ffff-ffff-ffff-ffffffffffff', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "'[' || array_to_string(ARRAY(SELECT get_byte(uuid_send(x), n) FROM generate_series(0, 15) AS s(n)), ', ') || ']'"),
         ("json", Type::Json, "'{\"b\": 1,   \"a\": [1, 2]}', '1'", "x::text"),
         ("jsonb", Type::Json, "'{\"b\": 1,   \"a\": [1, 2]}', 'null'", "x::text"),
         ("color", Type::Text, "'red', 'green'", "x::text"),
@@ -303,7 +303,7 @@ async fn intervals_and_lists() {
         words(&[1, 1]),
         [words(&[2]), [0, f64::INFINITY.to_bits() + 1].map(u64::to_le_bytes).concat()].concat(),
         [words(&[1, 10]), b"{}".to_vec()].concat(),
-        [words(&[1, 44]), b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_vec()].concat(),
+        [words(&[1, 24]), 0xa0eebc999c0b4ef8bb6d6bb9bd380a11u128.to_be_bytes().to_vec()].concat(),
         [words(&[1, 20]), packed(0, 1, 0).unwrap()].concat(),
         [words(&[NULLS + 9, 1, 0, 0, 1, 1, 1, 1, 1, 1]), vec![0b1111_1101, 1]].concat(),
     ];

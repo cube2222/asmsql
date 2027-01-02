@@ -35,6 +35,25 @@ On the M4, on 2026-12-23:
 
 **The last one is the price.** But tens of thousands of groups and long tails are common in real data, and a few huge groups among different keys are rare. A limit of 20 didn't help.
 
+### UUIDs as keys
+
+On 2027-01-02, on a Graviton5 with 8 cores, with 10M random UUIDs in Parquet, in ms. Before, they were texts with 36 characters.
+
+| | As text | 16 bytes | Two numbers | DuckDB |
+|---|---:|---:|---:|---:|
+| `GROUP BY id`, 10M groups | 42 | 38 | 31 | 130 |
+| `GROUP BY user_id`, 1M groups | 46 | 40 | 29 | 144 |
+| `GROUP BY kind`, 1,000 groups in a dictionary | 8 | 8 | 8 | 44 |
+| `ORDER BY id LIMIT 1 OFFSET 5000000` | 63 | 55 | 29 | 268 |
+| Join of 1M users with 10M events | 63 | 44 | - | 141 |
+| Join of 10M events with themselves | 102 | 86 | - | 187 |
+| `id > '8...'` | 13 | 7 | - | 47 |
+| `COPY` of two columns to Parquet in memory | 1,033 | 152 | - | 341 |
+
+- **Two numbers need no access to other memory.** A text with more than 12 bytes is an address, which has to be copied with its bytes for each group, and followed to compare it. So keys of groups and sorts are both halves of a UUID, and the UUID is only put together for the rows that are left.
+- **With a dictionary, they'd be slower** (11 ms) if each row calculated its halves. So rows still find their group by the code, and only the entries are split.
+- **Joins still have bytes as keys.** If a file has both halves as columns of numbers, the two joins above take 36 and 73 ms instead of 45 and 84. But then the runtime has to put the keys together again for conditions that go to files and servers, such as Bloom filters. `count(DISTINCT id)` (34 ms) and `PARTITION BY id` (143 ms) could also use halves, and don't yet.
+
 ### Larger tables if all groups fit
 
 **Tried on 2026-12-27 and dropped.** The commit is parked as `5f3a4afd`, and the results are in `local/experiments/groups`.

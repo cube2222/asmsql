@@ -2,8 +2,7 @@
 //!
 //! - [Decimals](kernels::generate::large) with more than 18 digits, unless the statistics say that all of them fit in 64 bits.
 //! - [Intervals](kernels::generate::intervals).
-//! - [UUIDs](kernels::generate::uuid).
-//! - Bytes with a fixed length. These only need an address and a length for each value.
+//! - Bytes with a fixed length, such as UUIDs. These only need an address and a length for each value.
 
 use super::{
     column::{join, make_plain, packed, with_length},
@@ -11,13 +10,12 @@ use super::{
     metadata::{Encoding, Page, Physical, wide},
     strings::{BatchMemory, StringBuffers},
 };
-use kernels::{cached::decode, generate::{decode::{Conversion, Decoder}, intervals::{IN_FILE, LONG, is_cut}, large, uuid}};
+use kernels::{cached::decode, generate::{decode::{Conversion, Decoder}, intervals::{IN_FILE, LONG, is_cut}, large}};
 use extension::{Buffer, Bytes, ColumnType, Error, ROWS_PER_STEP, ReadMemory, Type, fail, require};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 
 /// How much memory one of them can need.
-const LONGEST: usize = uuid::LEN;
-const _: () = assert!(LONGEST >= LONG && LONGEST >= large::LONGEST);
+const LONGEST: usize = if LONG > large::LONGEST { LONG } else { large::LONGEST };
 
 /// What a reader keeps from one page to the next, and for the next row group.
 #[derive(Default)]
@@ -35,7 +33,6 @@ pub enum WideKind {
     Decimals(Physical),
     /// Whether their lengths are needed, and not only the parts. Then they have to fit in 64 bits.
     Intervals { needs_length: bool },
-    Uuids,
     /// With this many bytes each.
     Bytes(usize),
 }
@@ -45,17 +42,15 @@ impl WideKind {
         match self {
             WideKind::Decimals(physical) => physical,
             WideKind::Intervals { .. } => Physical::FixedBytes(IN_FILE),
-            WideKind::Uuids => Physical::FixedBytes(uuid::IN_FILE),
             WideKind::Bytes(len) => Physical::FixedBytes(len),
         }
     }
 }
 
-/// If the values of a column are intervals, UUIDs or bytes with a fixed length. For intervals, `needs_length` says whether [their lengths matter](WideKind::Intervals).
+/// If the values of a column are intervals or bytes with a fixed length. For intervals, `needs_length` says whether [their lengths matter](WideKind::Intervals).
 pub fn kind_of(ty: Type, conversion: Option<Conversion>, needs_length: bool) -> Option<WideKind> {
     match (ty, conversion) {
         (Type::Interval(_), _) => Some(WideKind::Intervals { needs_length }),
-        (_, Some(Conversion::Uuid)) => Some(WideKind::Uuids),
         (_, Some(Conversion::Bytes(len))) => Some(WideKind::Bytes(len as usize)),
         _ => None,
     }
@@ -109,7 +104,6 @@ impl<'a> WideNumbers<'a> {
             let (start, bytes) = packed(&mut self.content, count, size, &mut self.stored);
             let kernel = match self.kind {
                 WideKind::Intervals { .. } => Decoder::Intervals,
-                WideKind::Uuids => Decoder::Uuids,
                 WideKind::Decimals(_) => Decoder::BigEndian { ty: ColumnType::Text, bytes },
                 WideKind::Bytes(_) => unreachable!("these stay as they are"),
             };

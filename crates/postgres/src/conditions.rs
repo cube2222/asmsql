@@ -13,7 +13,7 @@ use crate::{
     kernels::{DAYS, Kind, MICROSECONDS},
     types::{Reading, Sent, quoted},
 };
-use extension::{ColumnType, Comparison, Condition, Hints, KeyCondition, NullCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, calendar, from_float_order};
+use extension::{ColumnType, Comparison, Condition, Hints, KeyCondition, NullCondition, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, UUID_LEN, calendar, from_float_order};
 use std::sync::Arc;
 
 /// With more keys than this, the server needs more time for them than it takes to send the rows of a range. Their smallest and largest one still count.
@@ -410,7 +410,7 @@ enum Holds {
     /// Its server has another encoding. Then only ASCII is certainly the same, and nobody knows the order.
     OtherTexts,
     Bytes,
-    /// As text, with small letters. The order of the bytes is the same as that of the texts.
+    /// Also bytes, but always as many.
     Uuids,
 }
 
@@ -447,14 +447,14 @@ impl Texts {
                 of(text.clone(), text, 25, 1009, holds)
             }
         }
-        .filter(|_| matches!(reading.ty, Type::Text | Type::Json | Type::Blob))
+        .filter(|_| matches!(reading.ty, Type::Text | Type::Json | Type::Blob | Type::Uuid))
     }
 
     /// A text as the server gets it. The inner one is `None` if no value can be equal to it, and the outer one if we can't say.
     fn key(&self, text: &[u8]) -> Option<Option<Vec<u8>>> {
         match self.holds {
             Holds::Bytes => Some(Some(text.to_vec())),
-            Holds::Uuids => Some(uuid(text).map(|bytes| bytes.to_vec())),
+            Holds::Uuids => Some((text.len() == UUID_LEN).then(|| text.to_vec())),
             // No text has a zero in it there.
             _ if str::from_utf8(text).is_err() || text.contains(&0) => Some(None),
             Holds::OtherTexts if !text.is_ascii() => None,
@@ -467,7 +467,8 @@ impl Texts {
         match self.holds {
             Holds::OtherTexts => End::Unknown,
             Holds::Bytes => End::Same(text.to_vec()),
-            Holds::Uuids => uuid(text).map_or(End::Unknown, |bytes| End::Same(bytes.to_vec())),
+            Holds::Uuids if text.len() != UUID_LEN => End::Unknown,
+            Holds::Uuids => End::Same(text.to_vec()),
             Holds::Texts if possible(text) == text.len() => End::Same(text.to_vec()),
             Holds::Texts => next_text(text).map_or(End::Last, End::Next),
         }
@@ -502,16 +503,6 @@ fn next_text(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// The bytes of a UUID that's written as we write them.
-fn uuid(text: &[u8]) -> Option<[u8; 16]> {
-    if text.len() != 36 || [8, 13, 18, 23].iter().any(|place| text[*place] != b'-') || text.iter().any(u8::is_ascii_uppercase) {
-        return None;
-    }
-    let digits: Vec<u8> = text.iter().enumerate().filter(|(place, _)| ![8, 13, 18, 23].contains(place)).map(|(_, digit)| (*digit as char).to_digit(16).map(|digit| digit as u8)).collect::<Option<_>>()?;
-    let bytes: Vec<u8> = digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect();
-    bytes.try_into().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,7 +528,5 @@ mod tests {
         }
         assert_eq!(next_text(b"\xff"), None);
         assert_eq!(next_text("\u{10ffff}\u{10ffff}".as_bytes().iter().chain(b"\xff").copied().collect::<Vec<_>>().as_slice()), None);
-        assert_eq!(uuid(b"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap()[..2], [0xa0, 0xee]);
-        assert!([&b"A0EEBC99-9c0b-4ef8-bb6d-6bb9bd380a11"[..], b"a0eebc99", b"g0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"].iter().all(|text| uuid(text).is_none()));
     }
 }

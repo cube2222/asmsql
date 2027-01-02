@@ -74,7 +74,7 @@ fn reading(ty: &RemoteType, zone: Zone) -> Result<Reading, String> {
         1184 => value(Type::TimestampTz(zone), Kind::Timestamp),
         1186 => Ok(Reading { ty: Type::Interval(IntervalKind::Parts), cast: "", from, sent: Sent::Other(Conversion::Interval) }),
         1700 => decimal(ty),
-        2950 => value(Type::Text, Kind::Uuid),
+        2950 => value(Type::Uuid, Kind::Uuid),
         // `name`, `text` and `varchar`.
         19 | 25 | 1043 => value(Type::Text, Kind::Bytes),
         114 => value(Type::Json, Kind::Bytes),

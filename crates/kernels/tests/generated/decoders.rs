@@ -3,7 +3,7 @@
 use backend::{Kernel, Pool};
 use extension::{Bytes, ColumnType, LARGEST, calendar::DAY};
 use kernels::{
-    generate::{decode::{Conversion, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit}, intervals::{LONG, MONTH, is_cut, simple_pack, unpacked}, large::{LONGEST, to_bytes as to_bytes_of_large}, uuid},
+    generate::{decode::{Conversion, DECODE_SLACK, DecodeFn, Decoder, DeltaState, MAX_CODE_WIDTH, MAX_DECIMAL_BYTES, TimeUnit}, intervals::{LONG, MONTH, is_cut, simple_pack, unpacked}, large::{LONGEST, to_bytes as to_bytes_of_large}},
 };
 use std::ops::Range;
 
@@ -56,7 +56,7 @@ fn run(decoder: Decoder, input: &[u8], extra: &mut [u8], tables: Option<Range<us
         Decoder::Expand { ty } | Decoder::Gather { ty } | Decoder::Split { ty } => ty,
         Decoder::Narrow | Decoder::Codes { .. } => ColumnType::Int32,
         Decoder::Widen => ColumnType::Int64,
-        Decoder::Intervals | Decoder::Uuids | Decoder::SameLength => ColumnType::Text,
+        Decoder::Intervals | Decoder::SameLength => ColumnType::Text,
     };
     // What comes after the input must not matter.
     let mut padded = vec![0xee; 1];
@@ -210,19 +210,6 @@ fn stored_intervals() {
 }
 
 #[test]
-fn stored_uuids() {
-    let mut random = Random(12);
-    let input: Vec<u8> = (0..VALUES * uuid::IN_FILE).map(|_| random.next() as u8).collect();
-    let mut memory = vec![0; VALUES * uuid::LEN];
-    let decoded = run(Decoder::Uuids, &input, &mut memory, Some(uuid::memory()));
-    for (bytes, text) in input.as_chunks::<{ uuid::IN_FILE }>().0.iter().zip(decoded.as_chunks::<16>().0) {
-        let text = unsafe { text.as_ptr().cast::<Bytes>().read_unaligned() };
-        assert_eq!(unsafe { text.bytes() }, uuid::to_text(*bytes));
-        assert_eq!(uuid::from_text(unsafe { text.bytes() }), Some(*bytes));
-    }
-}
-
-#[test]
 fn texts_with_the_same_length() {
     let mut random = Random(13);
     for len in [1usize, 2, 3, 7, 11, 12, 13, 16, 20, 32, 100] {
@@ -320,7 +307,7 @@ fn numbers_are_unique() {
         all.extend((0..=64).map(|width| Decoder::Delta { ty, width }.number()));
     }
     all.extend((0..=MAX_CODE_WIDTH).map(|width| Decoder::Codes { width }.number()));
-    all.extend([Decoder::Narrow, Decoder::Widen, Decoder::Intervals, Decoder::Uuids, Decoder::SameLength].map(Decoder::number));
+    all.extend([Decoder::Narrow, Decoder::Widen, Decoder::Intervals, Decoder::SameLength].map(Decoder::number));
     let units = [TimeUnit::Milliseconds, TimeUnit::Julian].map(Conversion::Time);
     all.extend(units.into_iter().chain([Conversion::Unsigned32, Conversion::Unsigned64]).map(|conversion| Decoder::Convert(conversion).number()));
     all.sort();

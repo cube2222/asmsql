@@ -79,7 +79,7 @@ fn each_row_of_a_table_has_its_own() {
         check_different(&format!("SELECT random() AS r FROM {table}"), ROWS);
         // Also if only some rows are read, or none of the other columns.
         check(&format!("SELECT count(*), count(DISTINCT r), count(DISTINCT id) FROM (SELECT id, s, random() AS r FROM {table} WHERE k = 3)"), "2858 2858 1429");
-        check(&format!("SELECT count(DISTINCT uuid()), count(DISTINCT gen_random_uuid()), min(length(uuidv4())) FROM {table}"), &format!("{ROWS} {ROWS} 36"));
+        check(&format!("SELECT count(DISTINCT uuid()), count(DISTINCT gen_random_uuid()), min(length(uuidv4()::VARCHAR)) FROM {table}"), &format!("{ROWS} {ROWS} 36"));
     }
 }
 
@@ -234,7 +234,9 @@ fn numbers_are_spread_evenly() {
         check(&format!("SELECT setseed(0.1); SELECT abs(corr(random(), random())) < 0.03, abs(corr(random(), id)) < 0.03 FROM {table}"), "true true");
     }
     // Every digit of a UUID that isn't fixed can be anything.
-    check("SELECT count(DISTINCT substring(u, 1, 2)), count(DISTINCT substring(u, 15, 1)), string_agg(DISTINCT substring(u, 20, 1), '' ORDER BY substring(u, 20, 1)), count(DISTINCT right(u, 2)) FROM (SELECT uuid() AS u FROM memory)", "256 1 89ab 256");
+    check("SELECT count(DISTINCT substring(u, 1, 2)), count(DISTINCT substring(u, 15, 1)), string_agg(DISTINCT substring(u, 20, 1), '' ORDER BY substring(u, 20, 1)), count(DISTINCT right(u, 2)) FROM (SELECT uuid()::VARCHAR AS u FROM memory)", "256 1 89ab 256");
+    check("SELECT count(DISTINCT substring(u, 16, 1)), string_agg(DISTINCT substring(u, 20, 1), '' ORDER BY substring(u, 20, 1)), count(DISTINCT right(u, 2)), count(DISTINCT left(u, 15)), min(substring(u, 15, 1)) FROM (SELECT uuidv7()::VARCHAR AS u FROM memory)", "16 89ab 256 1 7");
+    check("SELECT bool_and(uuid_extract_version(a) = 4 AND uuid_extract_version(b) = 7 AND uuid_extract_timestamp(b) = date_trunc('milliseconds', now())) FROM (SELECT uuid() AS a, uuidv7() AS b FROM memory)", "true");
 }
 
 #[test]
@@ -303,14 +305,14 @@ fn names_and_mistakes() {
     ] {
         check_error(sql, expected);
     }
-    check("SELECT typeof(random()), typeof(uuid())", "DOUBLE VARCHAR");
+    check("SELECT typeof(random()), typeof(uuid()), typeof(uuidv7()), typeof(uuid_string())", "DOUBLE UUID UUID VARCHAR");
 }
 
 #[test]
 fn explained() {
     let path = TABLES.directory.0.display();
-    let explained = run(&TABLES.engine(options()), &format!("EXPLAIN SELECT id, random() FROM '{path}/t.parquet' TABLESAMPLE 1% WHERE uuid() <> s ORDER BY random() LIMIT 5")).unwrap();
-    for part in ["first 5 rows by random()", "2 of 4 columns", "random() < 0.01", "uuid() <> s"] {
+    let explained = run(&TABLES.engine(options()), &format!("EXPLAIN SELECT id, random() FROM '{path}/t.parquet' TABLESAMPLE 1% WHERE uuid()::VARCHAR <> s ORDER BY random() LIMIT 5")).unwrap();
+    for part in ["first 5 rows by random()", "2 of 4 columns", "random() < 0.01", "uuid()::VARCHAR <> s"] {
         assert!(explained.contains(part), "`{part}` isn't in: {explained}");
     }
 }

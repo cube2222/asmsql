@@ -96,7 +96,7 @@ pub fn file(seed: u64) -> File {
     let others: Vec<String> = lists.iter().flat_map(|name| queries_for_lists(name, &mut random)).collect();
     queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));
     if has_vectors {
-        queries.extend(["SELECT list_dot_product(v, v) FROM t", "SELECT id, list_distance(v, v) AS d FROM t WHERE id % 7 < 3 ORDER BY d DESC LIMIT 20"].map(str::to_string));
+        queries.extend(["SELECT list_dot_product(v, v) FROM t", "SELECT id, list_distance(v, v) AS d FROM t WHERE id % 7 < 3 ORDER BY d DESC, id LIMIT 20"].map(str::to_string));
     }
     let others: Vec<String> = fields.iter().flat_map(|name| queries_for_fields(name, random.pick(&names).clone().as_str())).collect();
     queries.extend((0..others.len().min(3)).map(|_| random.pick(&others).clone()));

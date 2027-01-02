@@ -31,7 +31,7 @@ pub mod unnest;
 mod windows;
 mod zones;
 
-pub use extension::{Bounds, Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Estimate, Exact, Facts, float_order, from_float_order, Hints, IntervalKind, KeyCondition, MomentPattern, NullCondition, ReadAs, ROWS_PER_STEP, Schema, SHORT_TEXT, SmallInt, StructFields, TEXT_SLACK, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, UnsupportedColumn, Zone};
+pub use extension::{Bounds, Bytes, Column, ColumnBatch, ColumnType, Comparison, Condition, Estimate, Exact, Facts, float_order, from_float_order, Hints, IntervalKind, KeyCondition, MomentPattern, NullCondition, ReadAs, ROWS_PER_STEP, Schema, SHORT_TEXT, SmallInt, StructFields, TEXT_SLACK, TextCondition, TextEnd, TextKeyCondition, TextRange, Type, UnsupportedColumn, UUID_LEN, Zone};
 pub use build::{EarlyStage, CopiedLink, Fetching, JsonRows, JsonWay, LARGEST_KNOWN, LastStage, MOST_WORDS_TO_MOVE, MarkingStage, RunningStage, SampledTable, Series, SideColumn, SideScan, StoredEnd, StoredOrder, StoredStage, UnnestColumn, UnnestScan, facts_of_sides, size_for};
 pub use calendar::{DAY, DateFunction, civil, days};
 pub use optimizer::extremes::{ExtremeColumn, OverExtremes};

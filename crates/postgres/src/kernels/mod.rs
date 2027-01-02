@@ -44,7 +44,7 @@ pub enum Kind {
     /// Each of these has 2 bytes. With up to nine digits, the number is written with 4 bytes, and otherwise with 8, where larger ones are an error. With `is_large`, it's written as a
     /// [`Type::LargeDecimal`](extension::Type::LargeDecimal).
     Decimal { digits: u8, scale: u8, is_large: bool },
-    /// 16 bytes, which become a text with 36 characters.
+    /// 16 bytes, which stay where they are as well.
     Uuid,
     /// Any number of bytes, which stay where they are.
     Bytes,
@@ -67,15 +67,11 @@ impl Kind {
             Kind::Boolean => Some(1),
             Kind::Date => Some(4),
             Kind::Timestamp | Kind::Time => Some(8),
-            Kind::Uuid => Some(16),
+            Kind::Uuid => Some(extension::UUID_LEN),
             Kind::Decimal { .. } | Kind::Bytes => None,
         }
     }
 }
-
-/// The number of characters of a UUID, and how far the texts of two rows are apart. They come right after the values of the column.
-pub const UUID_TEXT: usize = 36;
-pub const UUID_ROOM: usize = 40;
 
 /// From 1970 to 2000, in days and in microseconds.
 pub const DAYS: i64 = 10_957;

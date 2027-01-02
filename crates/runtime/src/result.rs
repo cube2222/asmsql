@@ -1,7 +1,7 @@
 //! Results of queries.
 
 use crate::{Error, JoinedRows, MemoryTable, Note, Result, Type, Zone, kernels::Compiled, limit::QueryMemory, text::{Texts, free}};
-use compiler::{Bytes, ColumnType, blobs, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, write_interval, write_value};
+use compiler::{Bytes, ColumnType, blobs, ConstantText, Expr, OutputColumn, StructFields, intervals, large, lists::{Item, List, quoted, values_of, write_list, write_quoted}, parts_of_interval, unsigned, uuid, write_interval, write_value};
 use std::{any::Any, fmt, ops::Range, sync::{Arc, OnceLock}};
 
 /// What a result is about, for whoever shows it to people.
@@ -493,6 +493,7 @@ pub enum Value<'a> {
     /// Doesn't have to be valid UTF-8.
     Text(&'a [u8]),
     Blob(&'a [u8]),
+    Uuid(&'a [u8]),
     List(List<'a>),
     Struct(Struct<'a>),
     Structs(Structs<'a>),
@@ -507,6 +508,7 @@ impl<'a> Value<'a> {
             Type::Interval(_) => Value::Interval(intervals::unpacked(bytes)),
             Type::LargeDecimal { scale, .. } => Value::LargeDecimal(large::from_bytes(bytes), scale),
             Type::Blob => Value::Blob(bytes),
+            Type::Uuid => Value::Uuid(bytes),
             _ => Value::Text(bytes),
         }
     }
@@ -529,7 +531,7 @@ impl<'a> Value<'a> {
             Type::Decimal { scale, .. } => Value::Decimal(number, scale),
             Type::Float32 => Value::Float32(f32::from_bits(number as u32)),
             Type::Float64 => Value::Float64(f64::from_bits(number as u64)),
-            Type::Text | Type::Blob | Type::Json | Type::List(_) | Type::Array(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
+            Type::Text | Type::Blob | Type::Uuid | Type::Json | Type::List(_) | Type::Array(_) | Type::LargeDecimal { .. } => panic!("text has two numbers"),
             Type::Struct(_) | Type::Map(_) => panic!("a struct has several columns, and so does a map"),
         }
     }
@@ -557,6 +559,7 @@ impl fmt::Display for Value<'_> {
             Value::Float64(value) => (value.to_bits() as i64, Type::Float64),
             Value::Text(text) => return f.write_str(&String::from_utf8_lossy(text)),
             Value::Blob(bytes) => return f.write_str(&String::from_utf8_lossy(&blobs::written(bytes))),
+            Value::Uuid(bytes) => return f.write_str(&uuid::written(bytes)),
             Value::List(list) => return write_list(f, list),
             Value::LargeDecimal(number, scale) => return large::write(f, number, scale),
         };

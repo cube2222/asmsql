@@ -57,6 +57,7 @@ Agents only edit this section. A new rule replaces an old one where possible.
 - An agent that waits for the machine puts everything that it needs into one script, and is only woken up once all of it is done.
 - Within one folder, only run one cargo command at a time, and don't change code meanwhile. A second one would only wait for the first.
 - Subagents never change a commit that they've passed on, and never push.
+- All agents share one scratch folder. So each one makes a folder of its own in there, and only deletes that. Scripts that are needed again go to `local/`. (2027-01-02: one agent emptied it for all)
 - All workspaces share one history, so changing or moving a commit also moves the work of others that's on top of it. Before a `jj rebase`, look at what's there with `jj log -r 'descendants(<commit>)'`, and never use `jj new -A`.
 - A wrong estimate may make a query slower, but never its result wrong. And no optimization may make a query fail that would work as it's written.
 - If code only runs from a certain size on, that size is an option, so that tests with small tables get there.

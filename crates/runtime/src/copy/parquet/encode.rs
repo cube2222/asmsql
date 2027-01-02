@@ -117,7 +117,7 @@ pub fn row_group(leaves: &[Leaf], pieces: &[(&Piece, Range<usize>)], options: &P
 
 /// How the values of a result with this type are collected, given how they were last time.
 pub fn start_of(ty: Type, are_different: bool) -> Values {
-    if matches!(ty, Type::Text | Type::Blob | Type::Json) && !are_different { Values::Repeated(Numbered::default(), vec![]) } else { values_for(ty) }
+    if matches!(ty, Type::Text | Type::Blob | Type::Uuid | Type::Json) && !are_different { Values::Repeated(Numbered::default(), vec![]) } else { values_for(ty) }
 }
 
 /// The same for values in lists.
@@ -454,6 +454,9 @@ impl Flat {
 /// The same values the way the file has them, if that's different.
 fn stored(values: Values, ty: Type, physical: Physical) -> Values {
     let Physical::Fixed(len) = physical else { return values };
+    if ty == Type::Uuid {
+        return values;
+    }
     let mut fixed = Texts::default();
     let mut interval = |[months, days, micros]: [i64; 3]| {
         // If that's more milliseconds than there's room for, whole days of them are among the days.

@@ -54,6 +54,6 @@ pub const FUNCTIONS: &[&str] = &[
     "strptime", "struct_concat", "struct_keys", "struct_pack", "struct_update", "struct_values", "substr", "substring", "suffix", "sum", "tan", "tanh", "time_bucket", "timestampadd", "timezone",
     "timezone_hour", "timezone_minute", "to_base64", "to_bin", "to_binary", "to_char", "to_date", "to_days", "to_hex", "to_hours", "to_json", "to_json_string", "to_microseconds",
     "to_milliseconds", "to_minutes", "to_months", "to_seconds", "to_timestamp", "to_varchar", "to_years", "today", "transform", "translate", "trim", "trunc", "truncate", "try", "try_divide",
-    "try_strptime", "typeof", "ucase", "unix_timestamp", "unnest", "upper", "uuid", "uuid_generate_v4", "uuid_string", "uuidv4", "var", "var_pop", "var_samp", "variance", "varp", "version",
+    "try_strptime", "typeof", "ucase", "unix_timestamp", "unnest", "upper", "uuid", "uuid_extract_timestamp", "uuid_extract_version", "uuid_generate_v4", "uuid_string", "uuidv4", "uuidv7", "var", "var_pop", "var_samp", "variance", "varp", "version",
     "week", "weekday", "weekofyear", "xor", "year", "zeroifnull",
 ];

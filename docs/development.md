@@ -43,11 +43,20 @@ scripts/add_workspace.sh <name>                                    # a copy of t
 
 People install asmsql with `brew install cube2222/asmsql/asmsql`, which builds the newest version from source. The formula is in [homebrew-asmsql](https://github.com/cube2222/homebrew-asmsql), and a clone of that in `local/homebrew-asmsql`. Its settings let it use the login for this repository. For a new version, which only Kuba decides about:
 
-1. Set the `version` in `Cargo.toml`, run the whole suite, and push `main`.
+1. Run `scripts/first_functions/remake.py target/release/asmsql`, so that [cold starts](#starting-without-anything-in-memory) stay fast. Set the `version` in `Cargo.toml`, run the whole suite, and push `main`.
 2. `jj tag set v0.2.0 -r main` and `jj git push --tag v0.2.0`.
 3. Download `https://github.com/cube2222/asmsql/archive/refs/tags/v0.2.0.tar.gz`, and put its name and `sha256sum` into `Formula/asmsql.rb`. Push that with `git`.
 
 Before the first version, we built the archive with exactly the settings of the formula: `CARGO_PROFILE_RELEASE_DEBUG=0 cargo install --locked --root=<folder> --path=crates/cli`. That's worth doing again if something about the build has changed.
+
+## Starting without anything in memory
+
+A query needs 2 to 3 MB of the program's 36 MB. So release builds put the functions of typical queries at its start, which takes the first run of `SELECT 1` from 224 to 36 ms on a disk with 125 MB/s. Without that, they're all over the program, and the system reads nearly all of it in 240 pieces, one after the other.
+
+- **`scripts/first_functions/list.txt`** says which ones these are, and `scripts/lld-cc.sh` tells the linker. It's only a hint. A function that isn't in there works as well, but is read on its own. So the list can be older than the code: after a day with very many changes, 6% of its functions were gone.
+- **`scripts/first_functions/remake.py <program>`** makes it again in two minutes, on Linux. With `--check`, it only says how many functions are missing.
+- **On the Mac, nobody has tried it yet.** `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$PWD/scripts/lld-cc.sh cargo build --release` should do the same there. After `sudo purge`, compare `time asmsql --no-init 'SELECT 1'` with a usual build. If it helps, the same line belongs into `.cargo/config.toml`.
+- **To measure it,** take the program out of memory with `posix_fadvise(DONTNEED)` after `fdatasync`, and look at the page faults and the bytes read (`getrusage`), not only at the time. That doesn't work while the program is running, or for a file that was just written.
 
 ## Measuring
 

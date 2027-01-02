@@ -4,7 +4,7 @@
 
 use super::schema::{Field, names};
 use base64::prelude::{BASE64_STANDARD, Engine};
-use compiler::{SmallInt, Type};
+use compiler::{SmallInt, Type, UUID_LEN};
 
 /// What it's called in the file.
 pub const KEY: &str = "ARROW:schema";
@@ -49,7 +49,13 @@ fn of_field(name: &str, ty: Type, is_optional: bool, are_texts: &mut impl Iterat
             (kind, details, vec![])
         }
     };
-    field(name, kind, details, children, is_optional)
+    let mut field = field(name, kind, details, children, is_optional);
+    if ty == Type::Uuid {
+        // These are 16 bytes with a name. The second entry would have more about the type.
+        let entry = |key: &str, value: &str| Table(vec![(0, Value::Text(key.into())), (1, Value::Text(value.into()))]);
+        field.0.push((6, Value::Tables(vec![entry("ARROW:extension:name", "arrow.uuid"), entry("ARROW:extension:metadata", "")])));
+    }
+    field
 }
 
 fn field(name: &str, kind: u8, details: Vec<(usize, Value)>, children: Vec<Table>, is_optional: bool) -> Table {
@@ -81,6 +87,7 @@ fn of_value(ty: Type, is_text: bool) -> (u8, Vec<(usize, Value)>) {
         Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => (7, vec![(0, Value::I32(digits as i32)), (1, Value::I32(scale as i32)), (2, Value::I32(128))]),
         Type::Text | Type::Json if is_text => (5, vec![]),
         Type::Text | Type::Json | Type::Blob => (4, vec![]),
+        Type::Uuid => (15, vec![(0, Value::I32(UUID_LEN as i32))]),
         // In days.
         Type::Date => (8, vec![(0, Value::I16(0))]),
         Type::Time => time(micros),

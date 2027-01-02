@@ -9,7 +9,7 @@ use crate::{
     json_values::{Form, Shape},
     large::{self, LargeKind},
     lists::{Fold, ListKind, ListOrder, ListRow, write_list},
-    printed,
+    printed, uuid,
 };
 
 fn sign_of(op: Arithmetic, is_float: bool) -> &'static str {
@@ -68,6 +68,7 @@ impl Expr {
                 }
                 Type::Interval(_) => quoted(&simple_text(text.bytes())),
                 Type::Blob => bytes_in_sql(text.bytes()),
+                Type::Uuid => quoted(uuid::written(text.bytes()).as_bytes()),
                 _ => quoted(text.bytes()),
             },
             ExprKind::Concat(parts) => parts.iter().map(|part| part.within(column)).collect::<Vec<_>>().join(" || "),
@@ -340,6 +341,7 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
     let constant = |text: &[u8]| match value.ty {
         Type::LargeDecimal { scale, .. } => large::printed(large::from_bytes(text), scale),
         Type::Blob => bytes_in_sql(text),
+        Type::Uuid => quoted(uuid::written(text).as_bytes()),
         _ => quoted(text),
     };
     match function {
@@ -363,12 +365,12 @@ fn of_text(function: &TextFunction, value: &Expr, column: Names) -> String {
         TextFunction::Regex(regex) if regex.is_condition() => format!("{within} ~ '{}'", regex.pattern()),
         TextFunction::Regex(regex) => format!("regexp({text}, '{}')", regex.pattern()),
         TextFunction::Parse { ty, .. } => format!("{within}::{}", ty.name()),
-        TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } | TextFunction::ReadBytes => format!("{within}::{}", function.ty().name()),
+        TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } | TextFunction::ReadBytes | TextFunction::ReadUuid => format!("{within}::{}", function.ty().name()),
         TextFunction::IntervalPart { part: IntervalPart::Months, .. } => format!("months({text})"),
         TextFunction::IntervalPart { part: IntervalPart::Days, .. } => format!("days({text})"),
         TextFunction::IntervalPart { part: IntervalPart::Micros, .. } => format!("time({text})"),
         TextFunction::IntervalLength => format!("microseconds({text})"),
-        TextFunction::IntervalText { .. } => format!("{within}::VARCHAR"),
+        TextFunction::IntervalText { .. } | TextFunction::UuidText => format!("{within}::VARCHAR"),
         TextFunction::Csv(_) => format!("csv({text})"),
         TextFunction::PathPart => format!("url_encode({text})"),
         TextFunction::Prefix(64) if matches!(value.ty, Type::Interval(_)) => format!("microseconds({text})"),

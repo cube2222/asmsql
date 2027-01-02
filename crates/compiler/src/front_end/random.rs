@@ -1,4 +1,4 @@
-//! `random()` and `uuid()`.
+//! `random()`, `uuid()` and `uuidv7()`.
 //!
 //! There's no generator. A random number is calculated from the number of the row, the number of the call, and a seed for the whole statement:
 //!
@@ -25,10 +25,10 @@ use super::{
     expression::{Scope, integer},
     statement::{TableNames, parsed},
     subqueries::id,
-    types::{self, float, float_calculation}, unsigned, unsupported,
+    types::{self, float, float_calculation}, unsigned, unsupported, uuids,
     walk::{walk, walk_mut},
 };
-use crate::{Arithmetic, Expr, Result, RowFunction, SubqueryId, Type, random_bits};
+use crate::{Arithmetic, Expr, Result, SubqueryId, Type, random_bits};
 use sqlparser::{
     ast::{self, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, SelectItem, SetExpr, SetOperator, SetQuantifier, TableAlias, TableFactor, Visitor, VisitorMut},
     tokenizer::Location,
@@ -36,7 +36,7 @@ use sqlparser::{
 use std::{collections::{HashMap, HashSet}, hash::{BuildHasher, RandomState}, ops::ControlFlow};
 
 /// All of these functions.
-const FUNCTIONS: [&str; 4] = ["random", "uuid", "gen_random_uuid", "uuidv4"];
+const FUNCTIONS: [&str; 5] = ["random", "uuid", "gen_random_uuid", "uuidv4", "uuidv7"];
 
 /// What comes before the name of one once it has a number.
 pub const NUMBERED: &str = "numbered ";
@@ -524,7 +524,8 @@ pub fn value(name: &str, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Resu
     if name != format!("{NUMBERED}random") {
         // Nothing else has these numbers.
         let halves = [argument(0), !argument(0)].map(|half| bits(row.clone(), random_bits(half, seed)));
-        return Ok(Expr::of_row(RowFunction::Uuid, halves.into()));
+        // All of a statement have the same time.
+        return Ok(uuids::new(halves, (name == format!("{NUMBERED}uuidv7")).then(|| scope.around().context.now)));
     }
     // A float has room for 53 bits, so all of them are equally far apart.
     let bits = types::calculation(Arithmetic::And, bits(row, random_bits(argument(0), seed)), types::long((1 << f64::MANTISSA_DIGITS) - 1), Type::Int64);

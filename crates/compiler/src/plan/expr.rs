@@ -311,6 +311,7 @@ impl Expr {
             ExprKind::Text(text) if ty.is_text() => Expr { ty, ..Expr::text(&function.apply_text(text.bytes())) },
             // The length of an interval, which is only null if one of the others is as well.
             ExprKind::OfRow { function: RowFunction::Interval, values } if function == TextFunction::Prefix(64) => values[0].clone(),
+            ExprKind::OfRow { function: RowFunction::Uuid, mut values } if let Some(half) = [TextFunction::Prefix(64), TextFunction::SecondHalf].iter().position(|half| *half == function) => values.swap_remove(half),
             ExprKind::Text(text) => Expr::constant(function.apply(text.bytes()), ty),
             _ => Expr { ty, kind: ExprKind::OfText { function: function.clone(), value: Box::new(text) } },
         })
@@ -428,6 +429,7 @@ impl Expr {
             Type::Json => text.as_text(ty),
             // Its value is no number.
             Type::Blob => Expr::of_text(TextFunction::ReadBytes, text),
+            Type::Uuid => Expr::of_text(TextFunction::ReadUuid, text),
             _ => Expr::of_text(TextFunction::Parse { ty, explains }, text),
         }
     }

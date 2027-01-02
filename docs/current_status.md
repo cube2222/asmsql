@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), a type for UUIDs, and [cold runs](workdocs/cold-runs.md), where no file is in memory yet.
+**Running now:** [cold runs](workdocs/cold-runs.md), where no file is in memory yet: the program starts faster now, and ClickBench Q24 is next. What's left for [spilling](workdocs/spilling.md#whats-left-to-do) waits until then, so that the cold runs get more of the machine. (Kuba)
 
 **The whole suite** passed on 2027-01-02, with 1,603 tests, after the type `FLOAT[n]`. Only `spilling::texts_of_groups_in_groups` failed once: it needs more than its memory limit in about 5% of all runs on a busy machine. That was so before, and is being fixed. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
@@ -27,7 +27,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 3. The [interactive mode](architecture/overview.md) and the Homebrew tap are done. Both have to be tried on a Mac: option and cmd with the arrows and backspace in Terminal.app, iTerm2 and Ghostty, `asmsql > file`, Ctrl-C during a long query, Ctrl-Z and `fg`, and `crates/cli/tests/session.rs`. Remembering how a PostgreSQL server lets us in is done as well.
 4. The small changes that Kuba agreed to are done.
 5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
-6. A type for UUIDs.
+6. A type for UUIDs is done.
 7. [What makes us faster than DuckDB](research/20270102-what-makes-us-fast.md) is measured, also with our optimizations switched off one by one. It has a list of [what we could still gain](research/20270102-what-makes-us-fast.md#what-we-could-still-gain). The most promising is keeping more threads busy in queries with many small steps.
 8. [ClickBench by its own rules](clickbench.md) has shown that we're slower than DuckDB and ClickHouse if nothing is in memory yet, which Kuba pointed out. Nearly all of that is from [two causes](workdocs/cold-runs.md): loading our own program, and Q24. After that, grouping before joins, if tokens permit.
 9. After the limit is reset on January 7: reading a pipe without keeping it in memory, `VARIANT` columns of Parquet files as JSON (Kuba), and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.

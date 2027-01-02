@@ -1,9 +1,9 @@
 //! The function that goes through rows.
 
-use super::{DAYS, Field, Kind, MICROSECONDS, Shape, UUID_ROOM, UUID_TEXT};
+use super::{DAYS, Field, Kind, MICROSECONDS, Shape};
 use crate::rows::SLACK;
-use backend::{B16, BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
-use extension::{BATCH, SHORT_TEXT, calendar};
+use backend::{BitRange, Builder, Cond, Function, Label, Mask, P, Val, Var, X};
+use extension::{SHORT_TEXT, UUID_LEN, calendar};
 
 /// Goes through rows until one is broken, or until there are enough of them. Takes:
 ///
@@ -233,45 +233,16 @@ impl Reader {
         f.str_x_at(value, to, self.at);
     }
 
-    /// Each half of a byte becomes a character, and there are four hyphens in between.
+    /// As a [`Bytes`](extension::Bytes), which needs an address for so many.
     fn uuid(&mut self, f: &mut Builder, to: Var<P>) {
-        const NONE: u8 = 255;
-        let hyphens = |places: &[usize]| {
-            let mut bytes = [0; 16];
-            places.iter().for_each(|place| bytes[*place] = b'-');
-            bytes
-        };
-        let bytes = f.ldur_q(self.from, self.offset + 4).cast::<B16>();
-        let (digits, low) = (f.constant::<B16>(*b"0123456789abcdef"), f.constant::<B16>([15; 16]));
-        let (high, low) = (f.ushr_16b(bytes, 4), f.and::<B16>(bytes, low));
-        let [first, second] = [f.zip1_16b(high, low), f.zip2_16b(high, low)].map(|places| f.tbl_16b(digits, places));
-        // All 32 characters, moved to where they belong: 8, 4, 4, 4 and 12.
-        let places = f.constant::<B16>([0, 1, 2, 3, 4, 5, 6, 7, NONE, 8, 9, 10, 11, NONE, 12, 13]);
-        let start = f.tbl_16b(first, places);
-        let between = f.constant::<B16>(hyphens(&[8, 13]));
-        let start = f.orr::<B16>(start, between);
-        let middle = f.ext_16b(first, second, 14);
-        let places = f.constant::<B16>([0, 1, NONE, 2, 3, 4, 5, NONE, 6, 7, 8, 9, 10, 11, 12, 13]);
-        let middle = f.tbl_16b(middle, places);
-        let between = f.constant::<B16>(hyphens(&[2, 7]));
-        let middle = f.orr::<B16>(middle, between);
-        let last = f.umov_x_high(second.cast());
-        let last = f.lsr_x(last, 32);
-
-        let (texts, room) = (f.constant::<X>((16 * BATCH) as u64), f.constant::<X>(UUID_ROOM as u64));
-        let texts = f.add_p(to, texts);
-        let text = f.madd_p(texts, self.at.fixed(), room);
-        f.stp_q(start, middle, text, 0);
-        f.str_w(last, text, 32);
-        // The size and the first four characters.
-        let first = f.fmov_x_d(start.cast());
-        let first = f.lsl_x(first, 32);
-        let size = f.constant::<X>(UUID_TEXT as u64);
+        let value = f.add_p_imm(self.from, self.offset + 4);
+        let (start, size) = (f.ldr_w(value, 0), f.constant::<X>(UUID_LEN as u64));
+        let first = f.lsl_x(start, 32);
         let first = f.orr_x(first, size);
         let nothing = f.constant::<P>(0);
-        let address = f.distance(text, nothing);
-        let place = f.add_p_scaled(to, self.at.fixed(), 4);
-        f.stp_x(first, address, place, 0);
+        let address = f.distance(value, nothing);
+        let to = f.add_p_scaled(to, self.at.fixed(), 4);
+        f.stp_x(first, address, to, 0);
     }
 
     /// As a [`Bytes`](extension::Bytes).

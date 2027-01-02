@@ -60,6 +60,7 @@ mod texts;
 mod ties;
 mod tries;
 pub(crate) mod types;
+pub mod typing;
 mod unnest;
 mod unsigned;
 mod values;

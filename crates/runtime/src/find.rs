@@ -35,7 +35,7 @@ pub struct Opened {
     /// By the names of the tables, only for the current script. Files may have changed until the next one.
     tables: HashMap<String, Found>,
     /// What's known about files longer than that.
-    kept: Arc<Kept>,
+    pub kept: Arc<Kept>,
     /// Temporary tables by their names in lowercase, and how much memory each one takes.
     pub temporary: HashMap<String, (Arc<Table>, usize)>,
     /// The tables that later statements need.

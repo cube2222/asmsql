@@ -66,7 +66,7 @@ mod wanted;
 mod web;
 
 pub use batch::Filtering;
-pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, Finished, Init, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, typing, Finished, Init, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy, rows_by_code};
 pub use recursion::RoundOptions;
@@ -104,7 +104,7 @@ use file_table::NewFiles;
 use find::{File, Opened};
 use growing::GrowingTable;
 pub use limit::MustFit;
-pub use session::Session;
+pub use session::{Beside, Session};
 use limit::{QueryMemory, ReadMemory};
 pub use formats::SQL_TYPES;
 use kept::{Kept, KeptOf};
@@ -569,10 +569,6 @@ impl Engine {
     /// How much memory files may take that are read as a whole when they are opened.
     fn memory_for_files(&self) -> usize {
         self.options.memory / 8 * 7
-    }
-
-    fn usual_notes(&self) -> Notes {
-        if self.options.record { Notes::Short } else { Notes::None }
     }
 
     fn can_spill(&self) -> bool {

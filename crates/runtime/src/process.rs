@@ -4,8 +4,8 @@ use crate::{attach::finish_all, copy::remove_unfinished, s3::cancel_unfinished};
 use std::{mem::zeroed, ptr::{null, null_mut}, sync::atomic::{AtomicBool, Ordering::Relaxed}};
 
 /// Makes Ctrl-C and other signals that end the process first remove files that `COPY` hasn't finished, also on S3, and let sources finish that were attached. This is for programs to call when they
-/// start, before there are other threads.
-pub fn clean_up_at_signals() {
+/// start, before there are other threads. `goes_on` gets each signal first, and if it returns true, nothing else happens.
+pub fn clean_up_at_signals(goes_on: impl Fn(i32) -> bool + Send + 'static) {
     unsafe {
         let mut signals = zeroed();
         libc::sigemptyset(&mut signals);
@@ -21,7 +21,12 @@ pub fn clean_up_at_signals() {
         libc::pthread_sigmask(libc::SIG_BLOCK, &signals, null_mut());
         std::thread::spawn(move || {
             let mut signal = 0;
-            libc::sigwait(&signals, &mut signal);
+            loop {
+                libc::sigwait(&signals, &mut signal);
+                if !goes_on(signal) {
+                    break;
+                }
+            }
             // After that, no `COPY` that reads from a source is running anymore.
             finish_all();
             remove_unfinished();

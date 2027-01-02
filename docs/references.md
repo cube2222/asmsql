@@ -196,6 +196,10 @@ All of these are for our notes about [vectors](research/20270101-vectors.md). Mo
 - [DuckDB on jemalloc](https://duckdb.org/docs/current/internals/jemalloc) (only excerpts). DuckDB's Linux builds use it by default. Part of why we [compared allocators](research/20261228-graviton.md#other-allocators).
 - **How others deal with files that nobody trusts,** all read by an agent, some of them only in parts, for the plan for a [safe Parquet reader](research/20261228-file-formats.md#parquet-files-that-nobody-trusts): the [security model](https://parquet.apache.org/docs/asf/security/) of the Parquet format, which is nearly our rule, those of [Arrow's C++ library](https://arrow.apache.org/docs/cpp/security.html), [DuckDB](https://duckdb.org/security) and [Rust's `arrow-rs`](https://github.com/apache/arrow-rs/blob/main/SECURITY.md), how [Arrow](https://arrow.apache.org/docs/developers/cpp/fuzzing.html) and [zstd](https://github.com/facebook/zstd/blob/dev/tests/fuzz/README.md) test with random files, and the [code of Google's Snappy](https://github.com/google/snappy/blob/1.2.2/snappy.cc).
 
+## The interactive mode
+
+- [`rustyline`](https://docs.rs/rustyline/19.0.0) (version 19.0.0, large parts of the source). We use it for editing. What it can't do: a prompt for further lines, its own [words](../crates/cli/src/words.rs) for SQL, and telling cmd with an arrow apart from option in terminals that send `ESC [1;9C`. Broken UTF-8 is an error there that ends a session if nobody looks for it, and without its feature `buffer-redux`, what comes right after a line is lost.
+
 ## SQL in other databases
 
 For [functions that they call differently](sql-semantics.md#names-from-other-databases). Only the parts about these functions.

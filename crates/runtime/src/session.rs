@@ -7,18 +7,22 @@
 //! **Files can change between two scripts, but not within one.** So each script finds them again, and then what was [kept](crate::kept) of those that are still the same is used again.
 
 use crate::{
-    Cancel, Engine, Error, QueryResult, Result,
+    Cancel, Engine, Error, QueryResult, Result, Table,
     attach::Call,
     find::Opened,
     kept::Kept,
+    pipes::is_pipe,
+    program::Notes,
 };
-use compiler::{Command, ScriptOptions, Entry, Init, Names, Statement, with_levels};
+use compiler::{Command, FileSource, InSource, ScriptOptions, Entry, Init, Names, Statement, with_levels};
 use std::{collections::{HashMap, VecDeque}, sync::Arc};
 
 pub struct Session<'e> {
     engine: &'e Engine,
     /// Whether it can have more than one script.
     is_lasting: bool,
+    /// Whether results say what was decided. At first, that's as in the [`Options`](crate::Options).
+    pub records: bool,
     names: Names,
     opened: Opened,
 }
@@ -36,7 +40,7 @@ impl Engine {
 
     fn new_session(&self, is_lasting: bool) -> Session<'_> {
         let kept = Kept::new(if is_lasting { self.options.kept_files } else { 0 });
-        Session { engine: self, is_lasting, names: Names::default(), opened: Opened::new(Arc::new(kept)) }
+        Session { engine: self, is_lasting, records: self.options.record, names: Names::default(), opened: Opened::new(Arc::new(kept)) }
     }
 
     /// Runs a single query in a session of its own. There can be statements before it that return nothing, such as `CREATE VIEW`.
@@ -53,7 +57,18 @@ impl Engine {
     pub fn run_all(&self, sql: &str, cancel: &Cancel, pass_on: impl FnMut(QueryResult)) -> Result<()> {
         self.single_call().run(sql, cancel, pass_on)
     }
+}
 
+impl<'e> Session<'e> {
+    /// Whether what doesn't fit into memory goes to a disk.
+    pub fn can_spill(&self) -> bool {
+        self.engine.can_spill()
+    }
+
+    /// For another thread, while this one waits for the next script.
+    pub fn beside(&self) -> Beside<'e> {
+        Beside { engine: self.engine, names: self.names.clone(), temporary: self.opened.temporary.clone(), kept: self.opened.kept.clone() }
+    }
 }
 
 impl Session<'_> {
@@ -128,10 +143,10 @@ impl Session<'_> {
     }
 
     fn run_command(&mut self, command: &Command, later: &VecDeque<Entry>, cancel: &Cancel) -> Result<Option<QueryResult>> {
-        let (engine, opened) = (self.engine, &mut self.opened);
+        let (engine, opened, notes) = (self.engine, &mut self.opened, if self.records { Notes::Short } else { Notes::None });
         match command {
-            Command::Query(statement) => engine.run_statement(statement, None, engine.can_spill(), engine.usual_notes(), opened, cancel).map(Some),
-            Command::Copy { statement, to } => engine.run_statement(statement, Some(to), false, engine.usual_notes(), opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
+            Command::Query(statement) => engine.run_statement(statement, None, engine.can_spill(), notes, opened, cancel).map(Some),
+            Command::Copy { statement, to } => engine.run_statement(statement, Some(to), false, notes, opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
             Command::Views { check, .. } => check.as_ref().map_or(Ok(()), |check| engine.check_view(check, later, opened, cancel)).map(|()| None),
             Command::DropView(_) => Ok(None),
             Command::Table { name, columns, statement } => engine.store_table(name, columns, statement, opened, cancel).map(|()| None),
@@ -157,5 +172,55 @@ impl Drop for Session<'_> {
         // A signal still waits for them.
         let _call = (!attached.is_empty()).then(|| Call::new(&Cancel::new()));
         self.engine.finish_sources(attached);
+    }
+}
+
+/// What another thread can find out about tables while a session waits for its next script. It knows everything that the session has made so far, except for what was attached. Both share what's
+/// [kept](crate::kept) of files, so the next script doesn't have to open those again.
+pub struct Beside<'e> {
+    engine: &'e Engine,
+    names: Names,
+    temporary: HashMap<String, (Arc<Table>, usize)>,
+    kept: Arc<Kept>,
+}
+
+impl Beside<'_> {
+    /// The names of all views, temporary tables, and things that were attached, in their order.
+    pub fn tables(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.names.all().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// The functions in `FROM` that read a file or send a query somewhere.
+    pub fn table_functions(&self) -> Vec<&'static str> {
+        let of_formats = self.engine.formats.iter().flat_map(|format| format.names().functions).copied();
+        of_formats.chain(self.engine.sources.iter().filter_map(|kind| kind.names().query)).collect()
+    }
+
+    /// Whether the end of a path says what's in the file.
+    pub fn is_file(&self, path: &str) -> bool {
+        FileSource::of(path, &self.engine.formats).is_some()
+    }
+
+    /// Opens a table with all of its files, and returns the names of its columns. It's called as in `FROM`, also with quotes or as a function. `None` if that doesn't work, or if it isn't only about
+    /// this machine: each request can cost money, and what comes out of a pipe is gone after that.
+    pub fn columns(&self, table: &str, cancel: &Cancel) -> Option<Vec<String>> {
+        let mut opened = Opened::new(self.kept.clone());
+        opened.temporary = self.temporary.clone();
+        let mut session = Session { engine: self.engine, is_lasting: true, records: false, names: self.names.clone(), opened };
+        let entries = session.entries(&format!("DESCRIBE FROM {table}")).ok()?;
+        if !entries.iter().filter_map(|entry| entry.command.statement()).flat_map(|statement| statement.tables()).all(|table| self.is_here(table)) {
+            return None;
+        }
+        let mut columns = vec![];
+        session.run_entries(entries, cancel, |result| columns.extend(result.rows.iter().filter_map(|mut row| Some(row.next()??.to_string())))).ok()?;
+        Some(columns)
+    }
+
+    fn is_here(&self, table: &str) -> bool {
+        let is_local = |path: &str| !path.contains("://") && !is_pipe(path);
+        let source = FileSource::of(table, &self.engine.formats);
+        InSource::of(table).is_none() && source.map_or_else(|| is_local(table), |source| source.paths.iter().all(|path| is_local(path)))
     }
 }

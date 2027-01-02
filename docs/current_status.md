@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), what makes us faster than DuckDB, and a type for UUIDs.
 
-**The whole suite** passed on 2027-01-02, with 1,598 tests, after Q72 and Q21 of TPC-DS got faster again. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
+**The whole suite** passed on 2027-01-02, with 1,603 tests, after the type `FLOAT[n]`. Only `spilling::texts_of_groups_in_groups` failed once: it needs more than its memory limit in about 5% of all runs on a busy machine. That was so before, and is being fixed. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
 **The last long run of the random tests** was on 2027-01-02, on the interactive mode. It found the query above, and otherwise only tests that were too strict. The next one comes after a few more merges.
 

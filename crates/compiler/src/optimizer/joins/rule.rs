@@ -170,11 +170,11 @@ impl Joins {
     }
 
     /// If the joins form a cycle, the rows that share the keys of a stage can be far too many. Then this adds those that the table and another one both get from others, see
-    /// [`Progress::possible`].
+    /// [`Progress::possible`]. A table that's read again still has what it got when it was stored before.
     fn with_more_keys(&self, stage: &Stage, progress: &Progress, estimates: &dyn Estimates) -> Option<Stage> {
-        let Stage { table, again, ref keys, .. } = *stage;
+        let Stage { table, ref keys, .. } = *stage;
         let mut after = progress.clone();
-        if again || keys.is_empty() || !progress.has_single() || !after.add(stage) || !after.is_compared_later(table) || after.has_links(table) {
+        if keys.is_empty() || !progress.has_single() || !after.add(stage) || !after.is_compared_later(table) || after.has_links(table) {
             return None;
         }
         let own = &self.keys_of(table) | &after.gained;

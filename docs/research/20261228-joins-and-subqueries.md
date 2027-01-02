@@ -49,6 +49,10 @@ Source: `cargo bench -p cli --bench orders`
 
 One key has to be left out, and compared later. TPC-DS Q59 joins the sums of two years by week, and by the id of the store, which each sum only has through another table. Looking up only the week gives 200 pairs for each row. Once a row has found its only match in a table, it also has that one's keys, so the id can be a part of the next lookup. In a small copy of Q59, that takes 9 instead of 32 ms of CPU time. TPC-DS Q72 takes 136 instead of 190, Q85 59 instead of 75, and the others in TPC-DS, TPC-H and the Join Order Benchmark as long as before. (Graviton5 with 8 cores, 2026-12-29)
 
+**A table can be stored twice,** and then it has to get the longer key the second time. With more data, Q72 first stores the sales by order, so that they can filter the returns for its outer join. Until 2027-01-02, it then only stored them by item. So each row of the inventory was compared with all sales of its item, and only then by week. At scale factor 10, it now takes 246 instead of 366 ms. (Graviton5 with 8 cores)
+
+**What would help Q72 even more** is to read only the weeks that the sales have: 108 ms, if the query says so itself. Most of `inventory` is skipped then. But that's a filter by another key than the one that a table is looked up by, which [few queries could use](#tried-and-dropped).
+
 ### What's from papers, and what's our own
 
 - **All lookups before any copies:** proven for joins without cycles by [Umbra's authors](https://db.in.tum.de/~birler/papers/diamond.pdf).
@@ -207,6 +211,19 @@ So `EXISTS` and `IN` number the rows if they only look into a list, and all othe
 ### With an inequality
 
 **A single one doesn't need pairs.** For `(SELECT sum(t.x) FROM t WHERE t.y < o.y)`, we sort the outer values, add each row of `t` to the first one that it counts for, and at the end each group to the next one. With 1M rows in `t` and 5,000 outer ones, that takes 29 ms. All pairs take 3,174, and DuckDB 15,525. With 2 outer rows per key, pairs are faster (23 against 36 ms).
+
+**Finding where a range ends** is faster with a plain search for each row if there are few rows for each key, and in other ways if there are many. CPU time of the plain search, compared with what we do:
+
+| Rows for each key | One inequality, and hardly any row matches | Two, in any order | Two, in the order of time |
+|---|---|---|---|
+| 9 | -14% | | |
+| 14 to 16 | -3 to -9% | +5% | +8% |
+| 64 | | +8% | +21% |
+| 141 | -4 to -7% | | |
+| 256 | | +40% | +68% |
+| 1,024 | | +70% | +113% |
+
+If it's always near one end of the range, as in the second column, the CPU can predict the plain search. Nobody knows that before, so we leave it as it is. (4 to 14M stored rows, Graviton5 with 8 cores, 2027-01-02)
 
 **For two,** DuckDB has a [join](https://duckdb.org/2022/05/27/iejoin) that sorts both tables, and goes through one of them with a bitmap of the other one's rows. We only sort the smaller one, and find its matches with a [pyramid of the largest numbers](../architecture/joins-and-subqueries.md#how-a-join-runs). For 5M sessions and 2,000 incidents, that takes 222 ms of CPU time, and DuckDB 4,665. If one more incident lasts all month, it's 286 against 65,051. (Graviton5 with 8 cores, 2026-12-28)
 

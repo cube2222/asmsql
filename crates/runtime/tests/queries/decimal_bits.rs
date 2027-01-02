@@ -111,6 +111,31 @@ fn unknown_values() {
     }
 }
 
+/// A sum of whole numbers is at most as large as the largest one times the number of rows. So hardly any calculation with one needs 128 bits.
+#[test]
+fn sums_of_whole_numbers() {
+    // Seven times this, and with three more digits, is just below 2^63.
+    const MOST: i64 = 1_317_624_576_693_539;
+    let mut engine = engine();
+    for (name, value) in [("fits", MOST), ("negative", -MOST), ("too_much", MOST + 1), ("too_low", -MOST - 1), ("half", MOST / 2)] {
+        engine.add(name, MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[0, 1, 2, 3, 4, 5, 6])), ("x".into(), MemoryColumn::int64(&[value; 7]))]));
+    }
+    engine.add("twice", MemoryTable::new(vec![("k".into(), MemoryColumn::int64(&[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]))]));
+    for (from, total, is_large) in [
+        ("fits", "9223372036854773.000", false),
+        ("negative", "-9223372036854773.000", false),
+        ("too_much", "9223372036854780.000", true),
+        ("too_low", "-9223372036854780.000", true),
+        ("half JOIN twice USING (k)", "9223372036854766.000", false),
+        ("fits JOIN twice USING (k)", "18446744073709546.000", true),
+    ] {
+        check(&engine, &format!("SELECT sum(x) * 1.000 FROM {from}"), &[total], is_large);
+        check(&engine, &format!("SELECT sum(CASE WHEN k < 9 THEN x ELSE 0 END) * 1.000 FROM {from}"), &[total], is_large);
+        check(&engine, &format!("SELECT sum(s) * 1.000 FROM (SELECT k, sum(x) AS s FROM {from} GROUP BY k)"), &[total], is_large);
+        check(&engine, &format!("SELECT DISTINCT sum(x) OVER () * 1.000 FROM {from}"), &[total], is_large);
+    }
+}
+
 /// Products that may need 128 bits are never made if they're only added up. Both factors are split into a high and a low part for that, or only one of them if they have few digits.
 #[test]
 fn sums_of_products() {

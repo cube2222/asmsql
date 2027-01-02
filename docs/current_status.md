@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** why three queries of TPC-DS got slower. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and first a query that needs more than its memory limit in one of 60 runs. And [the type `FLOAT[n]`](workdocs/fixed-arrays.md).
+**Running now:** the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), and [the type `FLOAT[n]`](workdocs/fixed-arrays.md).
 
 **The whole suite** passed on 2027-01-02, with 1,596 tests, after the small changes that Kuba had agreed to, and remembering how PostgreSQL servers let us in. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
@@ -23,7 +23,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 **Order,** agreed with Kuba on 2027-01-01, for a week with a limited number of tokens:
 
 1. What's running now.
-2. Why Q72, Q21 and Q62 of TPC-DS [got slower](benchmarks-large.md#what-has-changed-since). For Q72, it's probably one of three changes to joins with two inequalities: `5d5659ef`, `7b7c718c` or `51269660`. It also shows with a single core, so it doesn't need the large machine. Grouping on many cores does, and comes when it runs the next time.
+2. Q72 and Q21 of TPC-DS are fast again, and we know why Q62 isn't. [Grouping before joins](research/20261228-planning.md) could gain far more: always grouping first takes 67 instead of 93 ms for a large Q62, and 67 instead of 104 for Q22, but the trials that decide about it hardly ever choose it. That needs a design of its own. A first attempt is parked as `d09edd2d`. Grouping on many cores comes when the machine with 32 cores runs the next time.
 3. The [interactive mode](architecture/overview.md) and the Homebrew tap are done. Both have to be tried on a Mac: option and cmd with the arrows and backspace in Terminal.app, iTerm2 and Ghostty, `asmsql > file`, Ctrl-C during a long query, Ctrl-Z and `fg`, and `crates/cli/tests/session.rs`. Remembering how a PostgreSQL server lets us in is done as well.
 4. The small changes that Kuba agreed to are done.
 5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
@@ -70,7 +70,7 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 
 **The history was rewritten on 2026-12-30,** because three papers had to be removed. So all commits from before have other IDs now. `local/rewrite-20261230/ids.tsv` has the old and the new ones, and there is a backup on the remote machine.
 
-**Parked commits,** which nobody may abandon: `bf887e96` (a draft of the type `FLOAT[768]`), `bbd5c6a8` (counters that say what each thread does and when, for measuring), `e3260aa1` (when each part of a statement could start, and how many threads are busy, also for measuring), `dd215d18` (the trial of running up to three parts at the same time), `9a703458` (which kernel or function each thread spends its time in, for measuring; before Parquet was a crate, `bf51a125`), `3ddf7254` (how long each scan spends on each column, for measuring), `b74b4d57` (reading stored results in batches, for step 8), `60f8744c` (moving conditions into queries that are used several times), and `5f3a4afd` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
+**Parked commits,** which nobody may abandon: `d09edd2d` (longer trials for grouping before a join), `bf887e96` (a draft of the type `FLOAT[768]`), `bbd5c6a8` (counters that say what each thread does and when, for measuring), `e3260aa1` (when each part of a statement could start, and how many threads are busy, also for measuring), `dd215d18` (the trial of running up to three parts at the same time), `9a703458` (which kernel or function each thread spends its time in, for measuring; before Parquet was a crate, `bf51a125`), `3ddf7254` (how long each scan spends on each column, for measuring), `b74b4d57` (reading stored results in batches, for step 8), `60f8744c` (moving conditions into queries that are used several times), and `5f3a4afd` ([larger tables for groups](research/20261228-grouping-and-sorting.md#larger-tables-if-all-groups-fit), which made our benchmark slower).
 
 ## Layout
 

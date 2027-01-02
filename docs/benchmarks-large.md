@@ -68,8 +68,18 @@ What got faster the most, in ms:
 
 - **Q11 is as fast as before.** It got slower with the smaller pieces of partitions in `41163dcf`, as did Q32 of ClickBench.
 - **Q32 is still 11 to 16% slower than before that.** With `235fdd31`, its two rounds were 46.7 and 61.8 ms, so it also varies more.
-- **Q72 got 23% slower between `13832b0b` and `76afffce`,** and hardly changed since. It isn't about many cores: with a single one, it's 36%. In the profile of `76afffce`, finding where a range ends (`Searcher::run` in `joins/search.rs`) takes 3.5 s of CPU time over all 32 cores. In `13832b0b`, the function that did this, `Checker::candidates`, took 2.5. Which change in between it was is open. We only profiled these two versions, and not the newest one.
-- **Q21 and Q62 got 17 and 13% slower after `235fdd31`,** so after 2026-12-30. We don't know why yet.
+
+Why the other three got slower was found out on 2027-01-02, with 8 cores and scale factor 10. With 32 cores, nothing was measured again yet. In ms:
+
+| | Before it got slower | `c9bd3f0f` | Now |
+|---|---|---|---|
+| Q72, without the filter for `cd_marital_status` | 427 | 476 | 274 |
+| Q21 | 14.6 | 16.6 | 14.7 |
+| Q62, with ten times as many rows in `web_sales` | 93 | 93 | 93 |
+
+- **Q72 looked at far too many pairs.** For each row of the inventory, it went through all sales of the item, and only then compared the week. That was always the case, but since `5d5659ef`, finding these sales takes twice as long. With a tenth of the data, that only shows without one of the filters, because an item has too few sales otherwise. Now they're [stored by item and week](research/20261228-joins-and-subqueries.md#when-joins-form-a-cycle), so Q72 itself takes 246 instead of 366 ms. The search itself [stays as it is](research/20261228-joins-and-subqueries.md#with-an-inequality).
+- **Q21 calculated with 128 bits since `5222c6f9`,** because of `sum(x) * 1.000`. A sum of whole numbers counted as anything that fits into 64 bits. Now it's at most the largest value times the number of rows, which is small enough here.
+- **Q62 doesn't group its rows before the joins anymore since `24f573a8`,** although that would be faster. Other changes have made up for it since then, and with groups it could take 67 ms. We [don't have a good fix yet](research/20261228-planning.md#when-it-pays-off).
 
 <!-- Everything from here is written by scripts/standard/report.py -->
 

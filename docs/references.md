@@ -203,6 +203,7 @@ All of these are for our notes about [vectors](research/20270101-vectors.md). Mo
 ## The interactive mode
 
 - [`rustyline`](https://docs.rs/rustyline/19.0.0) (version 19.0.0, large parts of the source). We use it for editing. What it can't do: a prompt for further lines, its own [words](../crates/cli/src/words.rs) for SQL, and telling cmd with an arrow apart from option in terminals that send `ESC [1;9C`. Broken UTF-8 is an error there that ends a session if nobody looks for it, and without its feature `buffer-redux`, what comes right after a line is lost.
+- [LLM UI Smells & How to Avoid Them](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) (from Kuba, all of it). Text should say what its reader needs, and nothing about how the program works inside or what a label already says. We use it for everything that `asmsql` prints.
 
 ## SQL in other databases
 

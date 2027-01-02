@@ -35,13 +35,29 @@ One numbered step per scan, in the order in which they ran. Details are indented
 
 ## Wording
 
-It should read like the output of `psql`, DuckDB or `perf`, and not like something that an AI wrote:
+It should read like the output of `psql`, DuckDB or `git`. Read Kuba's [guide to text that looks like AI](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb) first. It's about interfaces, but sections 2 and 7 are about text, and its summary is the test for each string: does the person who uses the tool need it? If not, it goes.
 
-- Labels and numbers, no sentences. `skipped 3/13 row groups`, not "3 of the 13 row groups were left out, because ...".
-- The usual terms of databases: scan, build, probe, group, sort, spill.
-- No explanations of how to read it, no "which", no "so that", no remarks.
+- **Labels and numbers, no sentences.** `skipped 3/13 row groups`, not "3 of the 13 row groups were left out, because ...".
+- **The usual terms:** scan, build, probe, group, sort, spill.
+- **Nothing about how asmsql works inside,** unless somebody asked for exactly that, as with `.record`.
+- **No text that repeats the label next to it,** and none that explains how to read something.
+- **No "which", "so that", "as in", no asides, no lists of three for the sound of it.**
 
-The same goes for `.help`, `--help`, `EXPLAIN` and errors. They're short texts that somebody reads while working.
+Some of today's texts:
+
+| Now | New |
+|---|---|
+| `asmsql 0.1.0, .help shows what there is besides SQL` | `asmsql 0.1.0. Type .help for help.` |
+| `.help  shows this` | `.help  Show this help` |
+| `.quit  ends the session, and so do exit, quit and Ctrl-D` | `.quit  Exit (also Ctrl-D)` |
+| `.read <file>  runs the statements in a file` | `.read FILE  Run SQL from a file` |
+| `.record on/off  shows what was decided while each statement ran` | `.record on/off  Show how each query ran` |
+| `.timing on/off  shows how much code was generated for each result, and how long that took` | `.timing on/off  Show compile time` |
+| `12.3ms in total. Generated 9 kernels in 1.2ms, added up over all threads.` | `total 12.3 ms, compile 1.2 ms (9 functions)` |
+
+`scripts/clickbench/asmsql-partitioned/query` reads that last line.
+
+The same goes for `--help`, `EXPLAIN` and all errors. An error says what's wrong and, if there's one, the option or the cast that helps.
 
 ## Steps
 

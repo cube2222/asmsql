@@ -62,5 +62,5 @@ Agents only edit this section. A new rule replaces an old one where possible.
 - A wrong estimate may make a query slower, but never its result wrong. And no optimization may make a query fail that would work as it's written.
 - If code only runs from a certain size on, that size is an option, so that tests with small tables get there.
 - When you try a query by hand, consider adding it to the end-to-end suite.
-- What `asmsql` prints, such as help, errors and the record, reads like the output of `psql`, DuckDB or `git`: short labels, the usual terms, no explanations. Avoid everything that sounds like an AI, in the words and in how sentences are built. (Kuba)
+- What `asmsql` prints, such as help, errors and the record, reads like the output of `psql`, DuckDB or `git`: short labels, the usual terms, no explanations. Nothing that sounds like an AI, in the words or in how sentences are built, see [this guide](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb). (Kuba)
 - Of SQLStorm, only read the queries in `local/sqlstorm/open`.

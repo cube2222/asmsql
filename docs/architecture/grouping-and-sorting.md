@@ -36,6 +36,7 @@ That's with 4 threads and [TPC-H](../development.md#data-and-tools) at scale fac
 
 - **Sums take 64 bits** if the statistics prove that they fit. Otherwise, the low and the high halves of the values have a sum each, so only the final total [can overflow](../clarifications.md#numbers). For decimals, that total has [128 bits](../../crates/compiler/src/large.rs) unless it's proven that 64 are enough. The planner decides that right before a query runs (`optimizer/large_decimals.rs`), and a join [before its last step](joins-and-subqueries.md#how-many-bits-sums-have).
 - **Text keys have a hash next to them,** which is compared first. They're copied when a group is added, and then only their address moves.
+- **UUIDs are two numbers,** both as keys of groups and for sorting. They become UUIDs again after the `LIMIT`. ([`optimizer/uuid_keys.rs`](../../crates/compiler/src/optimizer/uuid_keys.rs))
 
 **If the keys have dictionaries,** rows find their group by their codes, before all of this. ([`groups/by_code.rs`](../../crates/runtime/src/groups/by_code.rs))
 

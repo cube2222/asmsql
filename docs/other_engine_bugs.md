@@ -45,6 +45,7 @@ Bugs that we came across in other engines and libraries while testing ours.
 | [`round` with negative digits](#round-with-a-negative-number-of-digits-is-wrong-for-large-floats) | Both | Last digit wrong | None found |
 | [`COPY` to the output of the process](#copy-to-the-output-removes-what-was-written-before) | DuckDB | Earlier lines are lost | [Related](https://github.com/duckdb/duckdb/issues/2296) |
 | [`json_merge_patch` of an array or a number](#json_merge_patch-keeps-nulls-if-the-first-value-isnt-an-object) | DuckDB | Nulls stay | [Fixed](https://github.com/duckdb/duckdb/issues/29550), after 2.0.1 |
+| [`uuid_extract_version` of an unusual UUID](#uuid_extract_version-is-wrong-from-10-on) | DuckDB | Another number | [Fixed](https://github.com/duckdb/duckdb/issues/29571), after 2.0.1 |
 | [Very long conditions](#very-long-conditions-end-the-process) | DataFusion | The process ends | [Open](https://github.com/apache/datafusion/issues/22936) |
 | [Aggregate that isn't used](#an-aggregate-that-isnt-used-can-cause-an-internal-error) | DuckDB | Internal error | None found |
 | [`\B` in regular expressions](#b-in-regular-expressions-causes-an-internal-error) | DuckDB | Internal error | [In RE2](https://github.com/google/re2/issues/677), open |
@@ -438,6 +439,19 @@ SELECT json_merge_patch('[1]', '{"a": 1, "b": null}');  -- {"a":1,"b":null}, but
 - **When:** the first value is anything but an object. Within an object, it's right.
 - **Found:** 2026-12-29, while we built the same function.
 - **Issue:** [#29550](https://github.com/duckdb/duckdb/issues/29550), closed. The [fix](https://github.com/duckdb/duckdb/pull/29558) is from 2026-12-28.
+
+### `uuid_extract_version` is wrong from 10 on
+
+DuckDB:
+
+```sql
+SELECT uuid_extract_version('00000000-0000-a000-8000-000000000000'::UUID);  -- 49, but should be 10
+```
+
+- **Right:** the version is a number with four bits, so it's 10 as in PostgreSQL.
+- **When:** the digit is a letter. The result is the distance between the letter and `0` in ASCII. No such version is in use, so only random bytes have one.
+- **Found:** 2027-01-02, while we compared a file with random UUIDs.
+- **Issue:** [#29571](https://github.com/duckdb/duckdb/issues/29571), closed. The [fix](https://github.com/duckdb/duckdb/pull/29575) is from 2026-12-14.
 
 ### `COPY` to the output removes what was written before
 

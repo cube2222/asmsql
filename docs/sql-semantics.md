@@ -276,6 +276,29 @@ They agree on how bytes are compared: one after the other, from 0 to 255, and sh
 - **`substring` with a negative start** counts from the end, as for texts. In PostgreSQL, these are bytes before the first one.
 - **Not built, because hardly anybody needs it:** casts from and to numbers, `get_byte`, `position`, `overlay` and `trim` of bytes, and `encode(b, 'escape')`. PostgreSQL has all of them.
 
+## UUIDs
+
+They are 16 bytes, in the order of the texts that stand for them. Asked on 2027-01-02:
+
+| | PostgreSQL | DuckDB | DataFusion | Ours |
+|---|---|---|---|---|
+| The type `UUID` | Yes | Yes | No, they're texts, or 16 bytes from a Parquet file | Yes |
+| How a text can look | Any case, `{}` around it, a hyphen after any four digits or none | The same, but with hyphens anywhere | - | Like PostgreSQL |
+| How they're printed | Small letters, with hyphens | The same | The same | The same |
+| `id = 'A0EE...'`, `IN`, `UNION` or `CASE` with such a text | The text becomes a UUID, or it's an error | The same. In `IN`, a wrong one doesn't matter if another one is found | - | Like PostgreSQL |
+| `id = s` with a column | Error | The text becomes a UUID | - | Like DuckDB |
+| `CASE` or `coalesce` with a column of texts | Error | Error | - | The text becomes a UUID |
+| `id \|\| 'x'`, `concat(id, 'x')` | Text | Text | - | Text |
+| `upper(id)`, `length(id)`, `id LIKE 'a%'`, `id ~ 'a'` | Error | Error | - | Error, which says that `id::VARCHAR` works |
+| From and to `BLOB` | Error | Works | - | Works, and other than 16 bytes are an error |
+| `min(id)` | Error | Works | - | Works |
+| `uuid_extract_version(id)` | `SMALLINT`, and null if the UUID isn't one of the standard | `UINTEGER`, never null, and [wrong from 10 on](other_engine_bugs.md#uuid_extract_version-is-wrong-from-10-on) | - | Like PostgreSQL |
+| `uuid_extract_timestamp(id)` | For versions 1 and 7, and otherwise null | Only for version 7, and otherwise an error | - | Like PostgreSQL |
+| `uuidv7()` | The time of each call, always larger than the one before | The time of each call | - | The time when the statement started, which all of its rows share |
+
+- **CSV and JSON files only have texts,** so columns with UUIDs stay texts there, unless the query says otherwise: `id::UUID`, or `columns = {'id': 'UUID'}`. Then it also doesn't matter how they're written.
+- **`uuid_string()` and `generate_uuid()`** return texts, as in Snowflake and BigQuery.
+
 ## Numbers as text
 
 Only PostgreSQL has `to_char` for numbers, and we return exactly the same for everything that we support. We've compared 5,400 combinations of formats and numbers.
@@ -740,11 +763,10 @@ PostgreSQL has none. DataFusion can parse them, but not run them. We return the 
 | `setseed(0.5)` | Works | Works | - | Works |
 | The same result after `setseed` with several threads | Yes, but only the main process calls it | No, only with one | - | Yes |
 | `random(1, 10)` | Works | Error | Error | Error |
-| `gen_random_uuid()`, `uuidv4()` | Works | Works | - | Works, as text |
-| `uuid()` | - | Works | Works | Works, as text |
-| `uuidv7()` | Works | Works | - | Error |
+| `gen_random_uuid()`, `uuidv4()`, `uuidv7()` | Works | Works | - | Works |
+| `uuid()` | - | Works | Works, as text | Works |
 
-**UUIDs in Parquet files** are texts for us as well, always with small letters. So a comparison with a constant in capital letters finds nothing, while DuckDB and PostgreSQL have a type for them where that's the same UUID.
+What these return is in the part [about UUIDs](#uuids).
 
 - **There's no generator with a state.** A number is [calculated from the row](../crates/compiler/src/front_end/random.rs), the call and a seed for the statement. So nothing depends on which thread gets to a row first. That's only certain for rows of tables, though, and for joins and groups of these. The rows of something like `EXCEPT ALL` are numbered as they come.
 - `setseed` also counts for the other calls in its own statement, and for all statements after it.

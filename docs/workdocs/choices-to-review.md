@@ -20,6 +20,8 @@ Kuba went through the important ones on 2027-01-01, and the other 110 were remov
 
 - **Columns in files are `FLOAT[768]` if the file says that all lists have the same length,** which our own Parquet files do, those of PyArrow and Polars, and Vortex. The plan had been to read them as `FLOAT[]`, as DuckDB does, but then the type would be lost with each `COPY TO`. Nobody checks the length or nulls in them while reading, only distances do, because that would take time and make files an error that work otherwise.
 
+- **All rows of a statement get the same time from `uuidv7()`,** which is when the statement started, as for `now()`. So its UUIDs come after those of earlier statements, but among themselves, they're in a random order, and sorting by them doesn't bring back the order of the rows. In PostgreSQL, each one is larger than the one before. In DuckDB, that's only so between milliseconds. Counting up would need an order of the rows that all threads know.
+
 ## Waiting for Kuba
 
 What goes against a decision. Nothing at the moment.

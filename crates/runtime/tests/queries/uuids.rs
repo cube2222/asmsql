@@ -2,7 +2,7 @@
 
 use super::common::{Cell, Directory, InTime, Random, Row, all_on_disk, check_any_order, duckdb, expected, grouping_engines, make_engine, options, results, sorting_engines};
 use compiler::uuid;
-use runtime::{Engine, MemoryColumn, MemoryTable, Options, Type, Zone};
+use runtime::{ByCode, Engine, GroupOptions, MemoryColumn, MemoryTable, Options, Type, Zone, rows_by_code};
 use std::{path::Path, process::Command};
 
 const ID: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
@@ -125,6 +125,9 @@ fn the_same_as_in_duckdb() {
         "SELECT n % 5, arg_max(a, n), first(b ORDER BY n), list(a ORDER BY n), string_agg(a, ',' ORDER BY n) FROM t GROUP BY n % 5",
         "SELECT a, n % 2, count(*) FROM t GROUP BY ROLLUP (a, n % 2)", "SELECT a, count(*) FROM t GROUP BY a HAVING count(*) > 1 ORDER BY a LIMIT 20", "SELECT quantile_disc(a, 0.5), mode(a) FROM t WHERE a = (SELECT max(a) FROM t)",
         "SELECT a::VARCHAR, count(*) FROM t GROUP BY a", "SELECT substring(a::VARCHAR, 1, 2), count(*), min(a) FROM t GROUP BY 1",
+        "SELECT a, count(*) FROM t GROUP BY a HAVING a > '80000000-0000-0000-0000-000000000000' OR count(*) > 1", "SELECT n % 3, a FROM t GROUP BY 1, 2 ORDER BY a DESC, 1 LIMIT 40 OFFSET 3", "SELECT b, count(*), min(a) FROM (SELECT DISTINCT a, b FROM t) GROUP BY b",
+        "SELECT c, count(*), max(a) FROM (SELECT a, count(*) AS c FROM t GROUP BY a) GROUP BY c", "SELECT a, string_agg(n, ',' ORDER BY n DESC), median(n), count(*) FILTER (WHERE b > a) FROM t GROUP BY a", "SELECT upper(a::VARCHAR)::UUID AS x, count(*) FROM t GROUP BY x ORDER BY x LIMIT 30",
+        "SELECT DISTINCT ON (a) a, b, n FROM t ORDER BY a, n", "SELECT b, n + 1, [a] FROM t ORDER BY a DESC NULLS LAST, b, n LIMIT 25", "SELECT count(*), max(r) FROM (SELECT a, rank() OVER (ORDER BY count(*) DESC) AS r FROM t GROUP BY a)", "SELECT a IS NULL, a = '00000000-0000-0000-0000-000000000000', count(*) FROM t GROUP BY a",
         // Sorted rows come in any order here, so there are numbers for their places.
         "SELECT a, n, row_number() OVER (ORDER BY a, n), rank() OVER (ORDER BY a DESC NULLS FIRST), lag(b) OVER (ORDER BY a, n) FROM t",
         "SELECT n, count(*) OVER (PARTITION BY a), sum(n) OVER (PARTITION BY a ORDER BY b, n), first_value(b) OVER (PARTITION BY a ORDER BY n), max(b) OVER (PARTITION BY n % 7) FROM t",
@@ -154,6 +157,32 @@ fn the_same_as_in_duckdb() {
             }
         }
     }
+}
+
+/// Hash tables and sorting only see both halves, and the values of a dictionary are still found by their codes.
+#[test]
+fn halves_as_keys() {
+    let directory = Directory::new("halves-of-uuids");
+    let root = directory.0.display().to_string();
+    let (table, _) = table(&mut Random(3), 3000);
+    let mut engine = make_engine(Options { record: true, groups: GroupOptions { by_code: ByCode::Always, ..Default::default() }, ..options() });
+    engine.add("t", table);
+    let splits = |sql: &str| {
+        let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        result.record.iter().any(|note| note.text.contains("has halves of UUIDs as its keys"))
+    };
+    for sql in ["SELECT a, count(*) FROM t GROUP BY a", "SELECT DISTINCT a, n % 2 FROM t", "SELECT n FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a LIMIT 5", "SELECT a, sum(n) AS s FROM t GROUP BY a ORDER BY s LIMIT 5"] {
+        assert!(splits(sql), "{sql}");
+    }
+    // The bytes have to come along anyway, or conditions come from the keys.
+    for sql in ["SELECT a FROM t ORDER BY a", "SELECT t.n FROM t JOIN t AS u ON t.a = u.b", "SELECT a::VARCHAR AS s, count(*) FROM t GROUP BY s"] {
+        assert!(!splits(sql), "{sql}");
+    }
+    engine.query(&format!("COPY (SELECT ('00000000-0000-0000-0000-00000000000' || i % 7)::UUID AS id, i FROM range(50000) AS r(i)) TO '{root}/few.parquet'")).unwrap();
+    let before = rows_by_code();
+    let result = text(&engine, &format!("SELECT id, count(*), sum(i) FROM '{root}/few.parquet' GROUP BY id ORDER BY sum(i) LIMIT 2"));
+    assert_eq!(result, "00000000-0000-0000-0000-000000000006|7142|178546429\n00000000-0000-0000-0000-000000000000|7143|178553571");
+    assert!(rows_by_code() >= before + 40_000);
 }
 
 #[test]

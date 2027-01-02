@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** reading filters first and short cold queries, deciding better when to [group before a join](research/20261228-planning.md), and the last fixes for spilling.
 
-**The whole suite** passed on 2027-01-02, with 1,614 tests, after the cold runs. Seven of them failed at first, and ran again with the fix. `spilling::texts_of_groups_in_groups` fails in about 5% of all runs on a busy machine, because it needs more than its memory limit. That's fixed in the work on spilling, which isn't merged yet. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
+**The whole suite** passed on 2027-01-02, with 1,623 tests, after the new record and texts. `spilling::texts_of_groups_in_groups` fails in about 5% of all runs on a busy machine, because it needs more than its memory limit. That's fixed in the work on spilling, which isn't merged yet. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
 **The last long run of the random tests** was on 2027-01-02, on the interactive mode. It found the query above, and otherwise only tests that were too strict. The next one comes after a few more merges.
 

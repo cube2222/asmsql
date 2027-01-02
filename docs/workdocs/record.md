@@ -53,7 +53,7 @@ Some of today's texts:
 | `.read <file>  runs the statements in a file` | `.read FILE  Run SQL from a file` |
 | `.record on/off  shows what was decided while each statement ran` | `.record on/off  Show how each query ran` |
 | `.timing on/off  shows how much code was generated for each result, and how long that took` | `.timing on/off  Show compile time` |
-| `12.3ms in total. Generated 9 kernels in 1.2ms, added up over all threads.` | `total 12.3 ms, compile 1.2 ms (9 functions)` |
+| `12.3ms in total. Generated 9 kernels in 1.2ms, added up over all threads.` | `total 12.3 ms, compile 1.2 ms (9 kernels)` |
 
 `scripts/clickbench/asmsql-partitioned/query` reads that last line.
 

@@ -205,7 +205,7 @@ pub fn columns(item: &ast::Expr, scope: &mut dyn Scope) -> Result<Option<Columns
 /// The value of one in `SELECT`, which is a column of the rows by now.
 pub fn value(expr: &ast::Expr, scope: &dyn Scope) -> Result<Expr> {
     let known = scope.around().level.and_then(|level| level.known(expr));
-    known.map_or_else(|| unsupported(format!("`{expr}` here, because `unnest` can only be in `SELECT`, `ORDER BY` and `FROM`, and not within each other")), Ok)
+    known.map_or_else(|| unsupported(format!("`{expr}` here (`unnest` is only allowed in `SELECT`, `ORDER BY` and `FROM`, and can't be nested)")), Ok)
 }
 
 /// Those of a query, each of them once, but not those in its subqueries.
@@ -299,7 +299,7 @@ impl Clauses<'_> {
         match call {
             _ if let Some(parts) = PartsOfJson::of(call) => match <[Expr; 1]>::try_from(lists_of(call, scope)?) {
                 Ok([list]) => Ok(list),
-                Err(_) => unsupported(format!("`{call}` in `SELECT`, because it has {} columns", if let PartsOfJson::Both(_) = parts { 2 } else { 1 })),
+                Err(_) => unsupported(format!("`{call}` in `SELECT` (it has {} columns)", if let PartsOfJson::Both(_) = parts { 2 } else { 1 })),
             },
             _ => {
                 let (value, levels) = levels_of(call)?;
@@ -330,7 +330,7 @@ fn checked(expr: &ast::Expr, value: Expr) -> Result<Expr> {
         Some(_) => Ok(value),
         None if value.ty == Type::Json => lists::of_json(value, Type::Json, false),
         None if value.kind == ExprKind::Null => Ok(Expr::list(value.ty, &[])),
-        None => unsupported(format!("`unnest({expr})`, because `{expr}` is {} and not a list", value.ty)),
+        None => unsupported(format!("`unnest({expr})` of {}, which isn't a list", value.ty)),
     }
 }
 

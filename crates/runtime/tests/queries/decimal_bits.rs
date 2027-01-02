@@ -28,13 +28,12 @@ fn engine() -> Engine {
 /// The rows of a query in any order, and whether something had 128 bits. Fails if any part ran twice.
 fn run(engine: &Engine, sql: &str) -> (Vec<String>, bool) {
     let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-    let notes: Vec<&str> = result.record.iter().map(|note| &note.text[..]).collect();
-    let runs_twice = |note: &&str| ["runs again", "so it stops", "runs without them", "isn't possible yet"].iter().any(|text| note.contains(text));
-    assert!(!notes.iter().any(runs_twice), "{sql}: {notes:#?}");
+    let runs_twice = has_given_up(&result, |why| matches!(why, GaveUp::ManyPairs | GaveUp::Failed(_)));
+    assert!(!runs_twice && !details(&result).any(|detail| matches!(detail, Detail::Planner(Decision::NoLargeDecimals { .. }))), "{sql}: {}", record_of(&result));
     let text = |value: Option<runtime::Value>| value.map_or("NULL".to_string(), |value| value.to_string());
     let mut rows: Vec<String> = result.rows.iter().map(|row| row.map(text).collect::<Vec<_>>().join(" ")).collect();
     rows.sort();
-    (rows, notes.iter().any(|note| note.contains("128 bits")))
+    (rows, has_large_decimals(&result))
 }
 
 fn check(engine: &Engine, sql: &str, expected: &[&str], is_large: bool) {
@@ -162,7 +161,9 @@ fn sums_of_products() {
             check(&engine, &sql, &[&expected], true);
             // With a window, the rows run on their own, and it's decided after `EXPLAIN` how many bits there are.
             let plan = rows(&engine, &format!("EXPLAIN {sql}")).unwrap().1.join("\n");
-            assert!(plan.contains(split) || sql.contains("OVER"), "{plan}");
+            // Without line breaks.
+            let words: Vec<&str> = plan.split_whitespace().filter(|word| *word != "│").collect();
+            assert!(words.join(" ").contains(split) || sql.contains("OVER"), "{plan}");
         }
     }
 }
@@ -183,7 +184,7 @@ fn many_files() {
         check(&engine, &format!("SELECT sum(few) FROM {table}"), &["13500"], false);
         check(&engine, &format!("SELECT sum(many) FROM {table}"), &["13500000.00"], true);
         let result = engine.query(&format!("SELECT sum(few), count(*) FROM {table}")).unwrap();
-        assert!(result.record.iter().any(|note| note.text.contains("while others were still being searched for")), "{:?}", result.record);
+        assert!(details(&result).any(|detail| matches!(detail, Detail::WhileListing { .. })), "{}", record_of(&result));
     }
 }
 

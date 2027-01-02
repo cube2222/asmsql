@@ -76,7 +76,7 @@ fn moment(zone: Zone, local: Expr) -> Expr {
 pub fn at_time_zone(expr: &ast::Expr, zone: &str, value: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     if string(value).is_some() {
         // PostgreSQL takes it as a moment, which is rarely what was meant.
-        return unsupported(format!("`{expr}`, because `{value}` could be a local time or a moment. `TIMESTAMP {value}` and `TIMESTAMPTZ {value}` say which one it is"));
+        return unsupported(format!("`{expr}` (ambiguous type of `{value}`). Use `TIMESTAMP {value}` or `TIMESTAMPTZ {value}`"));
     }
     let (zone, value, session) = (named(zone)?, days::day(expr, value, scope)?, scope.around().context.zone);
     match value.ty {

@@ -35,7 +35,6 @@ Most of the gain is from Q24, which took 8.2 s cold on 16 cores, and takes 0.57 
 
 - The timers of DuckDB, DataFusion and us don't include the start of the process. Hot, `SELECT 1` as a whole process took us 1.8 ms in the morning, DataFusion 4.3 and DuckDB 28.5, on 16 cores. ClickBench adds a cold start to the cold times.
 - Our time includes finding and opening the files. The others make their tables before their timers start.
-- From one second on, `asmsql --timing` only has one digit after the point.
 - On the Mac, all engines ran one after the other without a break, and we were the last. So if it got hot, that was to our disadvantage.
 
 **The score** is ClickBench's: (10 ms + time) / (10 ms + best time), as a geometric mean over all queries. Lower is better, and 1 means the fastest in every query. In the tables for each machine, the best times are only from the four engines there.

@@ -617,9 +617,9 @@ fn little(bytes: &[u8], number: usize, size: usize) -> u64 {
 /// Stops because of an encoding that can't be read.
 pub fn unsupported(name: &str) -> ! {
     let help = match name {
-        "vortex.pco" | "vortex.zstd" | "vortex.zstd_buffers" => "Files that were written without the \"compact\" option don't have it",
+        "vortex.pco" | "vortex.zstd" | "vortex.zstd_buffers" => "Write the file without the \"compact\" option",
         "vortex.variant" | "vortex.parquet.variant" => "It's for values of any type",
-        _ => "It isn't one of those that every version of Vortex can read. A file that was written without `preview`, `unstable` or other additions doesn't have it",
+        _ => "It isn't part of the stable format. Write the file without `preview`, `unstable` or other additions",
     };
     fail(Error::Unreadable(format!("it's stored as `{name:.60}`, which can't be read yet. {help}")))
 }

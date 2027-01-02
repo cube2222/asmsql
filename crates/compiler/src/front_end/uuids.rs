@@ -52,7 +52,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         // As for all functions, that's only for constants.
         Type::Text if matches!(value.kind, ExprKind::Text(_)) => of(cast(value, Type::Uuid, false)?, scope),
         _ if types::is_null(&value) => of(Expr::null(Type::Uuid), scope),
-        ty => unsupported(format!("`{expr}`, because that's a {ty}, and not a UUID")),
+        ty => unsupported(format!("`{expr}` of {ty}, which isn't a UUID")),
     }))
 }
 

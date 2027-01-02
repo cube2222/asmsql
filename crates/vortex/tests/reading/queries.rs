@@ -303,7 +303,7 @@ fn other_columns() {
     let missing = format!("SELECT \"{only_in_first}\" FROM t");
     assert!(!compare(&engine, &missing, &of_both(&vortex), &of_both(&parquet)));
     let error = result_of(&engine, &missing.replace("FROM t", &format!("FROM {}", of_both(&vortex)))).unwrap_err();
-    assert!(error.contains("which isn't the same in all files: it's VARCHAR in"), "{error}");
+    assert!(error.contains("which differs between files: it's VARCHAR in"), "{error}");
     for sql in ["SELECT count(*) FROM t", "SELECT few, count(*) FROM t GROUP BY few ORDER BY few"] {
         assert!(compare(&engine, sql, &of_both(&vortex), &of_both(&parquet)), "{sql} has to work");
     }

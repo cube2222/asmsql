@@ -3,7 +3,7 @@
 
 use crate::common::make_engine;
 use super::{
-    common::{Cell, TOO_LONG, all_on_disk, cells, check_any_order, options, query_in_time},
+    common::{Cell, TOO_LONG, all_on_disk, cells, check_any_order, options, query_in_time, waited_for},
     joins::tpch_query,
     orders::{random_rule, with_last},
 };
@@ -136,9 +136,9 @@ fn every_query_on_disk() {
         for (way, engine) in &ways {
             let compare = || {
                 let result = query_in_time(engine, sql, 60).unwrap_or_else(|error| panic!("fails: {error}"));
-                let loaded: Vec<&str> = result.record.iter().filter_map(|note| note.text.split_once("which are loaded: ")).map(|(_, tables)| tables).collect();
+                let loaded = waited_for(&result);
                 waited.fetch_add(!loaded.is_empty() as usize, Relaxed);
-                in_parts.fetch_add(loaded.iter().flat_map(|tables| tables.split(", ")).any(|table| !table.ends_with(" in 1 parts")) as usize, Relaxed);
+                in_parts.fetch_add(loaded.into_iter().flatten().any(|(_, parts)| *parts > 1) as usize, Relaxed);
                 same(&result);
             };
             let Err(panic) = catch_unwind(AssertUnwindSafe(compare)) else {

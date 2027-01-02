@@ -22,7 +22,7 @@ pub enum Error {
     #[error("the result is out of range")]
     OutOfRange,
     /// See [`Memory`](crate::Memory).
-    #[error("the query needs more than the limit of {} MB of memory", .0 >> 20)]
+    #[error("query exceeded the memory limit of {} MB", .0 >> 20)]
     QueryMemory(usize),
     /// One of the engine. Whoever gets it only passes it on.
     #[error("the engine has failed")]

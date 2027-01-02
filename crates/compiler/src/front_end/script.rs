@@ -255,7 +255,7 @@ impl<'a> Script<'a> {
         if tokens.take("attach") {
             let attach = attached::parse(tokens)?;
             if self.names.attached.contains(&attach.name) {
-                return unsupported("`ATTACH` with the same name twice. `DETACH` makes room for another one");
+                return unsupported("`ATTACH` with the same name twice. Use `DETACH` first");
             }
             return self.push(Command::Attach(attach));
         } else if tokens.take("detach") {
@@ -284,7 +284,7 @@ impl<'a> Script<'a> {
                 Token::Word(word) if word.quote_style.is_none() => format!("starts with `{word}`"),
                 _ => "doesn't start with a word".into(),
             };
-            return unsupported(format!("a statement that {start}. There are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `ATTACH`, `DETACH`, `COPY ... TO`, `SHOW TABLES`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
+            return unsupported(format!("a statement that {start}. Supported are queries, `CREATE VIEW`, `CREATE TEMP TABLE`, `DROP`, `ATTACH`, `DETACH`, `COPY ... TO`, `SHOW TABLES`, `DESCRIBE`, `SUMMARIZE` and `EXPLAIN`"));
         };
         self.push(command)
     }
@@ -338,17 +338,17 @@ impl<'a> Script<'a> {
         let is_temporary = tokens.take("temporary") || tokens.take("temp");
         let is_table = tokens.take("table");
         if is_table && !is_temporary && !self.options.is_session {
-            return unsupported("`CREATE TABLE`, because nothing is stored after the last statement. `CREATE TEMP TABLE ... AS SELECT` makes a table that's there until then");
+            return unsupported("`CREATE TABLE` outside of a session. Use `CREATE TEMP TABLE ... AS SELECT`");
         }
         // Views are gone after the script in any case.
         if !is_table && !tokens.take("view") {
-            return unsupported("`CREATE` of anything but views and temporary tables, because nothing is stored after the last statement");
+            return unsupported("`CREATE` of anything but views and temporary tables");
         }
         let unless_there = tokens.take("if") && tokens.expect("not")? && tokens.expect("exists")?;
         let name = tokens.name()?;
         let has_columns = tokens.peek().is_some_and(|token| token.token == Token::LParen);
         let columns = match if has_columns { tokens.names() } else { Ok(vec![]) } {
-            Err(_) if is_table => return unsupported(format!("`CREATE TEMP TABLE {name}` with types. Its rows and types come from a query, as in `CREATE TEMP TABLE {name} AS SELECT ...`")),
+            Err(_) if is_table => return unsupported(format!("`CREATE TEMP TABLE {name}` without a query. Use `CREATE TEMP TABLE {name} AS SELECT ...`")),
             columns => columns?,
         };
         tokens.expect("as")?;
@@ -359,7 +359,7 @@ impl<'a> Script<'a> {
         }
         if is_there && !replaces {
             let what = if is_table { "table" } else { "view" };
-            return if unless_there { Ok(()) } else { unsupported(format!("a second {what} called `{name}`. `CREATE OR REPLACE {kind}` replaces the first one")) };
+            return if unless_there { Ok(()) } else { unsupported(format!("a second {what} called `{name}`. Use `CREATE OR REPLACE {kind}`")) };
         }
         if is_table {
             // Those before are about what was there before.
@@ -408,7 +408,7 @@ impl<'a> Script<'a> {
         match self.names.attached.contains(&name.value.to_lowercase()) {
             true => self.push(Command::Detach(name.value.to_lowercase())),
             false if if_there => Ok(()),
-            false => unsupported(format!("`DETACH` of `{name}`, because nothing was attached with that name")),
+            false => unsupported(format!("`DETACH` of `{name}` (not attached)")),
         }
     }
 
@@ -420,7 +420,7 @@ impl<'a> Script<'a> {
         let of = if tokens.take("from") || tokens.take("in") { Some(tokens.name()?) } else { None };
         tokens.expect_end()?;
         if let Some(name) = of.as_ref().filter(|name| !self.names.attached.contains(&name.value.to_lowercase())) {
-            return unsupported(format!("`SHOW TABLES` of `{name}`, because nothing was attached with that name"));
+            return unsupported(format!("`SHOW TABLES` of `{name}` (not attached)"));
         }
         let mut views: Vec<String> = self.names.views.values().map(|view| view.name.clone()).collect();
         views.sort();
@@ -479,7 +479,7 @@ impl<'a> Script<'a> {
             match left.next() {
                 Some(name) if let Some(view) = self.names.views.get(name).filter(|_| !needed.contains(name)) => {
                     if around.iter().any(|(_, other)| *other == name) {
-                        return unsupported(format!("the view `{name}`, because it uses itself"));
+                        return unsupported(format!("the view `{name}` (it uses itself)"));
                     }
                     around.push((std::mem::replace(&mut left, view.tables.iter()), name));
                 }

@@ -79,7 +79,7 @@ const KEYWORDS: &[(&str, &str, Use)] = &[
 pub struct Known(BTreeMap<&'static str, (Vec<u8>, Origin)>);
 
 /// Some characters mean something else in a URL.
-const ENCODING: &str = "In a name or a password, `%`, `@`, `/`, `:`, `?`, `&` and `#` have to be written as `%25`, `%40`, `%2F`, `%3A`, `%3F`, `%26` and `%23`";
+const ENCODING: &str = "In names and passwords, write `%`, `@`, `/`, `:`, `?`, `&` and `#` as `%25`, `%40`, `%2F`, `%3A`, `%3F`, `%26` and `%23`";
 
 /// `%40` becomes `@`. `None` if it's something else after the `%`.
 fn decoded(text: &str) -> Option<Vec<u8>> {
@@ -127,11 +127,11 @@ impl Known {
             let (name, port) = match host.strip_prefix('[').map(|rest| rest.split_once(']')) {
                 Some(Some((name, ""))) => (name, ""),
                 Some(Some((name, port))) if port.starts_with(':') => (name, &port[1..]),
-                Some(_) => return wrong("an IPv6 address in the URL needs brackets around it, as in `[::1]:5432`"),
+                Some(_) => return wrong("IPv6 addresses in the URL need brackets: `[::1]:5432`"),
                 None => host.split_once(':').unwrap_or((host, "")),
             };
             if port.contains(':') {
-                return wrong(format!("a host in the URL has more than one `:`. An IPv6 address needs brackets around it, as in `[::1]:5432`. {ENCODING}"));
+                return wrong(format!("host in the URL has more than one `:`. IPv6 addresses need brackets: `[::1]:5432`. {ENCODING}"));
             }
             names.push(part(name, "a host")?);
             ports.push(port.as_bytes().to_vec());
@@ -179,7 +179,7 @@ impl Known {
         for (keyword, value, line) in settings {
             // Whatever is written there could be a part of a password.
             let Some((keyword, _, usage)) = KEYWORDS.iter().find(|(other, ..)| *other == keyword).filter(|(keyword, ..)| !keyword.starts_with("service")) else {
-                return wrong(format!("{origin} has something in line {line} that isn't a setting for a service"));
+                return wrong(format!("invalid setting in line {line} of {origin}"));
             };
             check(keyword, *usage, &value, &origin)?;
             self.0.entry(keyword).or_insert((value, origin.clone()));
@@ -221,21 +221,21 @@ impl Known {
         let Some(text) = self.text(keyword)? else { return Ok(choices[0].1) };
         match choices.iter().find(|(name, _)| *name == text) {
             Some((_, choice)) => Ok(*choice),
-            None => wrong(format!("`{keyword}` from {} has to be one of {}", self.0[keyword].1, choices.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", "))),
+            None => wrong(format!("`{keyword}` from {} must be one of {}", self.0[keyword].1, choices.iter().map(|(name, _)| format!("`{name}`")).collect::<Vec<_>>().join(", "))),
         }
     }
 
     pub fn settings(self, application: &str, environment: &Environment) -> Result<Settings> {
-        let Some(user) = self.text("user")?.or(environment.user.clone()) else { return wrong("nothing says as which user to log in. It can be in the URL, as in `postgres://user@host/database`") };
+        let Some(user) = self.text("user")?.or(environment.user.clone()) else { return wrong("no user name. Set it in the URL: `postgres://user@host/database`") };
         let database = self.text("dbname")?.unwrap_or(user.clone());
         let (hosts, ignored_file) = self.hosts(&user, &database, environment)?;
         let patience = match self.text("connect_timeout")?.map(|text| text.trim().parse::<i64>()) {
             None => Some(PATIENCE),
             Some(Ok(seconds)) => u64::try_from(seconds).ok().filter(|seconds| *seconds > 0).map(Duration::from_secs),
-            Some(Err(_)) => return wrong(format!("`connect_timeout` from {} has to be a number of seconds", self.0["connect_timeout"].1)),
+            Some(Err(_)) => return wrong(format!("`connect_timeout` from {} must be a number of seconds", self.0["connect_timeout"].1)),
         };
         if self.choice("gssencmode", &[("prefer", false), ("disable", false), ("require", true)])? {
-            return wrong(format!("`gssencmode=require` from {} isn't supported, because we can't encrypt anything with Kerberos. There's `sslmode`", self.0["gssencmode"].1));
+            return wrong(format!("`gssencmode=require` from {} isn't supported. Use `sslmode`", self.0["gssencmode"].1));
         }
         let wanted = [
             ("any", Wanted::Any), ("read-write", Wanted::ReadWrite), ("read-only", Wanted::ReadOnly), ("primary", Wanted::Primary), ("standby", Wanted::Standby), ("prefer-standby", Wanted::PreferStandby),
@@ -263,7 +263,7 @@ impl Known {
         let count = addresses.as_ref().or(names.as_ref()).map_or(1, Vec::len);
         for (keyword, list) in [("host", &names), ("port", &ports)] {
             if list.as_ref().is_some_and(|list| list.len() != count && (keyword == "host" || list.len() > 1)) {
-                return wrong(format!("there are {count} servers, so there have to be as many values for `{keyword}`"));
+                return wrong(format!("`{keyword}` needs {count} values, one for each server"));
             }
         }
         // A single port is for all of them.
@@ -280,7 +280,7 @@ impl Known {
             };
             let address: Option<IpAddr> = match of(&addresses, number).map(|address| address.parse()).transpose() {
                 Ok(address) => address,
-                Err(_) => return wrong(format!("`hostaddr` from {} has to be an IP address", self.0["hostaddr"].1)),
+                Err(_) => return wrong(format!("`hostaddr` from {} must be an IP address", self.0["hostaddr"].1)),
             };
             let socket = |folder: PathBuf| folder.join(format!(".s.PGSQL.{port}"));
             // And what the host is called in the file with passwords.
@@ -310,11 +310,11 @@ impl Known {
         let is_public = self.value("sslrootcert").is_some_and(|(value, _)| value == b"system");
         let mode = if is_public && self.value("sslmode").is_none() { Mode::VerifyFull } else { self.choice("sslmode", &Mode::NAMES)? };
         if is_public && mode != Mode::VerifyFull {
-            return wrong("`sslrootcert=system` needs `sslmode=verify-full`, because anybody can get a certificate from these authorities, for a host of their own");
+            return wrong("`sslrootcert=system` needs `sslmode=verify-full`");
         }
         let is_direct = self.choice("sslnegotiation", &[("postgres", false), ("direct", true)])?;
         if is_direct && mode < Mode::Require {
-            return wrong("`sslnegotiation=direct` needs `sslmode=require` or more. Otherwise, a server that can't do it would get everything without encryption");
+            return wrong("`sslnegotiation=direct` needs `sslmode=require` or stricter");
         }
         let roots = match (self.path("sslrootcert", environment), &environment.home) {
             _ if is_public => Roots::Public,
@@ -327,7 +327,7 @@ impl Known {
         let most = if self.value("ssl_max_protocol_version").is_some() { self.choice("ssl_max_protocol_version", &versions)? } else { 3 };
         let [has_1_2, has_1_3] = [2, 3].map(|version| (least..=most).contains(&version));
         if !has_1_2 && !has_1_3 {
-            return wrong("there's no version of TLS left. We have 1.2 and 1.3, because all before that aren't safe");
+            return wrong("no TLS version left. Supported are 1.2 and 1.3");
         }
         Ok(Encryption { mode, is_direct, roots, versions: TlsVersions { has_1_2, has_1_3 }, sends_name: self.choice("sslsni", &[("1", true), ("0", false)])? })
     }
@@ -339,16 +339,16 @@ impl Known {
         let origin = &self.0["require_auth"].1;
         let all: Vec<&str> = text.split(',').map(str::trim).collect();
         if all.iter().any(|name| !NAMES.contains(&name.strip_prefix('!').unwrap_or(name))) {
-            return wrong(format!("`require_auth` from {origin} has something that isn't a way to log in. These are {}", NAMES.join(", ")));
+            return wrong(format!("`require_auth` from {origin} has an unknown method. Known are {}", NAMES.join(", ")));
         }
         let excludes = all[0].starts_with('!');
         if all.iter().any(|name| name.starts_with('!') != excludes) {
-            return wrong(format!("`require_auth` from {origin} has names with and without a `!`, and only one of both is possible"));
+            return wrong(format!("`require_auth` from {origin} mixes methods with and without `!`"));
         }
         let is_fine = |name: &str| all.iter().any(|other| other.trim_start_matches('!') == name) != excludes;
         let logins = Logins { none: is_fine("none"), password: is_fine("password"), md5: is_fine("md5"), scram: is_fine("scram-sha-256") };
         if logins == (Logins { none: false, password: false, md5: false, scram: false }) {
-            return wrong(format!("`require_auth` from {origin} leaves no way to log in that's supported. These are none, password, md5 and scram-sha-256"));
+            return wrong(format!("`require_auth` from {origin} allows no supported method. Supported are none, password, md5 and scram-sha-256"));
         }
         Ok(logins)
     }
@@ -359,8 +359,8 @@ fn check(keyword: &str, usage: Use, value: &[u8], origin: &Origin) -> Result<()>
     let is_usual = matches!((keyword, value), (_, b"") | ("replication", b"0" | b"false" | b"off" | b"no") | ("sslcertmode", b"allow" | b"disable") | ("min_protocol_version", b"3.0"));
     let why = match keyword {
         _ if is_usual || matches!(usage, Use::Yes | Use::Left) => return Ok(()),
-        "sslcert" | "sslkey" | "sslpassword" | "sslcertmode" => ", because we can't log in with a certificate",
-        "sslcrl" | "sslcrldir" => ", because we don't check whether a certificate was revoked",
+        "sslcert" | "sslkey" | "sslpassword" | "sslcertmode" => " (client certificates)",
+        "sslcrl" | "sslcrldir" => " (certificate revocation)",
         _ => "",
     };
     wrong(format!("`{keyword}` from {origin} isn't supported{why}"))

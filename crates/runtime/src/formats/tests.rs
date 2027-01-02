@@ -119,8 +119,8 @@ fn broken_files() {
     let folder = folder("broken");
     let row = [1_i64, 2].map(i64::to_le_bytes).concat();
     let files = [
-        ("empty", vec![], "there's no line with the names of the columns"),
-        ("no_names", [7; 5000].to_vec(), "there's no line with the names of the columns"),
+        ("empty", vec![], "no header with column names"),
+        ("no_names", [7; 5000].to_vec(), "no header with column names"),
         ("no_text", b"a \xff\n".to_vec(), "the names of the columns aren't text"),
         ("half_a_row", [b"a b\n", &row[..], &row[..8]].concat(), "it ends within a row"),
         ("half_a_number", [b"a b\n", &row[..13]].concat(), "it ends within a row"),
@@ -361,7 +361,7 @@ fn memory_of_what_was_prepared() {
         engine.run_all(&format!("{query}; {query}; {query}"), &Cancel::new(), |result| count += result.rows.len()).map(|()| count).map_err(|error| error.to_string())
     };
     assert_eq!(run(40 << 20), Ok(3));
-    assert_eq!(run(100 << 20), Err("the query needs more than the limit of 64 MB of memory".into()));
+    assert_eq!(run(100 << 20), Err("query exceeded the memory limit of 64 MB".into()));
     // If the query ends early, the files are several tables, one after the other. Each of them is gone before the next one needs memory.
     // The first one has far more rows than all others, so each time, it asks for too few files.
     for file in 0..200 {
@@ -464,7 +464,7 @@ fn more_rows_than_a_table_says() {
                 match result {
                     Ok(rows) if difference >= 0 => assert_eq!(rows, [[expected]], "{sql}"),
                     Ok(_) => assert_eq!(difference, -5, "{sql}"),
-                    Err(error) => assert_eq!(error.to_string(), format!("{path}: the table has more rows than the {} that it can have, going by what's known about it", 5 + difference), "{sql}"),
+                    Err(error) => assert_eq!(error.to_string(), format!("{path}: more rows than the expected maximum of {}", 5 + difference), "{sql}"),
                 }
             }
         }
@@ -730,7 +730,7 @@ fn slow_parts() {
             });
             from_server("SELECT sum(a) FROM t", threads, slow(1000, 100, None), &cancel)
         });
-        assert_eq!(cancelled, Err("the query was cancelled".into()));
+        assert_eq!(cancelled, Err("query cancelled".into()));
         assert!(started.elapsed() < Duration::from_secs(30), "it has waited for all of them");
     }
 }

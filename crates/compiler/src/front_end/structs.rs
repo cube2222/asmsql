@@ -87,7 +87,7 @@ pub fn row(values: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
 /// A row of a table or a subquery, as in `SELECT t FROM t`.
 pub fn row_of_table(name: &Ident, columns: Columns) -> Result<Expr> {
     if let Some(column) = columns.unsupported.first() {
-        return unsupported(format!("`{name}` as a struct, because of its column `{}`, {}", column.name, column.reason));
+        return unsupported(format!("`{name}` as a struct (column `{}`, {})", column.name, column.reason));
     }
     // The names can come twice in a subquery, where only the first one can be used.
     let mut fields: Vec<(String, Expr)> = vec![];
@@ -120,7 +120,7 @@ fn named_arguments(expr: &ast::Expr, function: &ast::Function, others: usize, sc
         FunctionArg::Unnamed(FunctionArgExpr::Expr(ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Assignment, right })) if let ast::Expr::Identifier(name) = &**left => {
             Ok((name.value.clone(), exact(right, scope)?))
         }
-        _ => unsupported(format!("`{expr}`, because its fields need names, as in `a := 1`")),
+        _ => unsupported(format!("`{expr}` (fields need names: `a := 1`)")),
     });
     Ok((first, named.collect::<Result<_>>()?))
 }
@@ -161,7 +161,7 @@ fn within(other: Expr, value: Expr) -> Result<Expr> {
 fn argument(expr: &ast::Expr, value: Expr) -> Result<Expr> {
     match value.ty {
         Type::Struct(_) => Ok(value),
-        ty => unsupported(format!("`{expr}`, because it's about {ty} and not a struct")),
+        ty => unsupported(format!("`{expr}` of {ty}, which isn't a struct")),
     }
 }
 
@@ -172,7 +172,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("named_struct", [_, ..]) if arguments.len().is_multiple_of(2) => {
             let field = |pair: &[ast::Expr]| match constant_text(&pair[0]) {
                 Some(name) => Ok((name, exact(&pair[1], scope)?)),
-                None => unsupported(format!("`{expr}`, because the names of fields have to be constants")),
+                None => unsupported(format!("`{expr}` (field names must be constants)")),
             };
             arguments.chunks(2).map(field).collect::<Result<_>>().and_then(make)
         }
@@ -231,17 +231,17 @@ pub fn at(expr: &ast::Expr, value: Expr, place: &ast::Expr) -> Result<Expr> {
         (Some(name), _) => field(&value, &name).unwrap_or_else(|| no_field(expr, &name, of)),
         (_, Some(number)) if !of.have_names() => match usize::try_from(number).ok().filter(|number| (1..=of.fields.len()).contains(number)) {
             Some(number) => Ok(nth(value, number - 1)),
-            None => unsupported(format!("`{expr}`, because the row has {} values", of.fields.len())),
+            None => unsupported(format!("`{expr}` (row has {} values)", of.fields.len())),
         },
-        (_, Some(_)) => unsupported(format!("`{expr}`, because the fields of a struct have names")),
-        _ => unsupported(format!("`{expr}`, because only a constant can say which field of a struct it is")),
+        (_, Some(_)) => unsupported(format!("`{expr}` (struct fields have names)")),
+        _ => unsupported(format!("`{expr}` (field must be a constant)")),
     }
 }
 
 pub fn no_field<T>(expr: &ast::Expr, name: &str, of: &StructFields) -> Result<T> {
     let names: Vec<String> = of.fields.iter().map(|(name, _)| format!("`{name}`")).collect();
-    let others = if of.have_names() { format!("Its fields are {}", names.join(", ")) } else { "Its fields have no names".into() };
-    unsupported(format!("`{expr}`, because the struct has no field `{name}`. {others}"))
+    let others = if of.have_names() { format!("Fields: {}", names.join(", ")) } else { "The fields have no names".into() };
+    unsupported(format!("`{expr}` (no field `{name}`). {others}"))
 }
 
 /// All fields as columns, as in `s.*`.
@@ -344,14 +344,14 @@ pub fn cast(value: Expr, to: &StructFields, or_null: bool) -> Result<Expr> {
     let to_type = || Type::of_fields(to.clone());
     if !of.have_names() || !to.have_names() {
         if fields.len() != to.fields.len() {
-            return unsupported(format!("casting {from} to {}, which has another number of fields", to_type()));
+            return unsupported(format!("casting {from} to {} (different number of fields)", to_type()));
         }
         let fields = fields.into_iter().zip(&to.fields).map(|((_, value), (name, ty))| Ok((name.clone(), cast(value, *ty)?))).collect::<Result<_>>()?;
         return Ok(put_together(is_there, fields));
     }
     let is_same = |name: &str, other: &str| name.eq_ignore_ascii_case(other);
     if !to.fields.iter().any(|(name, _)| fields.iter().any(|(other, _)| is_same(name, other))) {
-        return unsupported(format!("casting {from} to {}, because they have no field in common", to_type()));
+        return unsupported(format!("casting {from} to {} (no common field)", to_type()));
     }
     let field = |(name, ty): &(String, Type)| {
         let found = fields.iter().find(|(other, _)| is_same(name, other)).map(|(_, value)| value.clone());
@@ -364,7 +364,7 @@ pub fn cast(value: Expr, to: &StructFields, or_null: bool) -> Result<Expr> {
 /// The fields of an object in JSON. Everything else that isn't null is an error, or null if `or_null`. Fields that aren't there are null.
 pub fn of_json(value: Expr, to: &StructFields, or_null: bool) -> Result<Expr> {
     if !to.have_names() {
-        return unsupported(format!("casting JSON to {}, because its fields have no names", Type::of_fields(to.clone())));
+        return unsupported(format!("casting JSON to {} (fields have no names)", Type::of_fields(to.clone())));
     }
     let has_shape = JsonFunction { path: [].into(), form: Form::Is(Shape::Object) };
     let has_shape = if or_null { Expr::json_or_null(has_shape, value.clone()) } else { Expr::json(has_shape, value.clone()) };

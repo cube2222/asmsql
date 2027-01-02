@@ -196,7 +196,7 @@ impl Form {
 /// `format(...)` and `printf(...)`.
 pub fn value(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     let Some((pattern, values)) = arguments.split_first() else { return unsupported(expr) };
-    let Some(pattern) = constant_text(pattern) else { return unsupported(format!("`{expr}`, because what it looks like isn't a constant")) };
+    let Some(pattern) = constant_text(pattern) else { return unsupported(format!("`{expr}` (format must be a constant)")) };
     let style = if name == "printf" { Style::Printf } else if pattern.contains(['{', '}']) || !pattern.contains('%') { Style::Braces } else { Style::Postgres };
     let mut texts = vec![];
     let because = |reason: String| format!("`{expr}`: {reason}");

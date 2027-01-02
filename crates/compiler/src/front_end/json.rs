@@ -80,7 +80,7 @@ pub fn fields(expr: &ast::Expr, root: &ast::Expr, chain: &[AccessExpr], scope: &
         _ => None,
     };
     let Some(path) = chain.iter().map(step).collect() else { return unsupported(expr) };
-    if value.ty == Type::Json { find(value, path, Form::Json) } else { unsupported(format!("`{expr}`, because `{root}` is {}, and neither a list, a struct nor JSON", value.ty)) }
+    if value.ty == Type::Json { find(value, path, Form::Json) } else { unsupported(format!("`{expr}` (`{root}` is {}, not a list, struct or JSON)", value.ty)) }
 }
 
 fn place(number: i128) -> Step {
@@ -92,7 +92,7 @@ fn steps(expr: &ast::Expr, step: &ast::Expr) -> Result<Vec<Step>> {
     Ok(match (constant_text(step), integer(step)) {
         (Some(text), _) => steps_of(&text)?,
         (_, Some(number)) => vec![place(number)],
-        _ => return unsupported(format!("`{expr}`, because only constants can say where a value in JSON is")),
+        _ => return unsupported(format!("`{expr}` (path must be constant)")),
     })
 }
 
@@ -111,7 +111,7 @@ pub fn access(expr: &ast::Expr, value: &ast::Expr, step: &ast::Expr, form: Form,
     let ast::Expr::Array(ast::Array { elem: paths, .. }) = step else { return find(json, steps(expr, step)?, form) };
     let find = |path: &ast::Expr| {
         let function = JsonFunction { path: steps(expr, path)?.into(), form };
-        if function.has_several() { unsupported(format!("`{expr}`, because a path in a list can only lead to a single value")) } else { find(json.clone(), function.path.to_vec(), form) }
+        if function.has_several() { unsupported(format!("`{expr}` (each path in a list must lead to a single value)")) } else { find(json.clone(), function.path.to_vec(), form) }
     };
     let found = paths.iter().map(find).collect::<Result<Vec<_>>>()?;
     let ty = Type::list(JsonFunction { path: [].into(), form }.ty());
@@ -125,7 +125,7 @@ pub fn json_of(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Re
     match value.ty {
         Type::Json => Ok(value),
         _ if types::is_null(&value) || value.ty == Type::Text => types::cast(value, Type::Json),
-        ty => unsupported(format!("`{expr}`, because it's about {ty} and not JSON")),
+        ty => unsupported(format!("`{expr}` of {ty}, which isn't JSON")),
     }
 }
 
@@ -154,7 +154,7 @@ pub fn at_keys(expr: &ast::Expr, value: &ast::Expr, keys: &[ast::Expr], form: Fo
         [keys] if matches!(expr, ast::Expr::BinaryOp { .. }) => constant_text(keys).and_then(|keys| texts_of_array(&keys)),
         keys => keys.iter().map(constant_text).collect::<Option<Vec<String>>>(),
     };
-    let Some(keys) = keys else { return unsupported(format!("`{expr}`, because only a constant such as `'{{a,0,b}}'` can say where a value in JSON is")) };
+    let Some(keys) = keys else { return unsupported(format!("`{expr}` (path must be a constant such as `'{{a,0,b}}'`)")) };
     at_any(expr, json_of(expr, value, scope)?, keys, form)
 }
 
@@ -166,7 +166,7 @@ fn at_any(expr: &ast::Expr, json: Expr, keys: Vec<String>, form: Form) -> Result
         steps.extend(key.parse().ok().map(position));
         paths = steps.into_iter().flat_map(|step| paths.iter().map(move |path: &Vec<Step>| [&path[..], &[step.clone()]].concat())).collect();
         if paths.len() > MOST_PATHS {
-            return unsupported(format!("`{expr}`, because so many numbers could all be keys as well"));
+            return unsupported(format!("`{expr}` (numbers could also be keys)"));
         }
     }
     // At most one of them leads anywhere.
@@ -388,7 +388,7 @@ pub fn simple_value(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope
     let path = steps(expr, path)?;
     let json = json_of(expr, value, scope)?;
     if (JsonFunction { path: path.clone().into(), form: Form::Text }).has_several() {
-        return unsupported(format!("`{expr}`, because the path can lead to several values"));
+        return unsupported(format!("`{expr}` (path leads to several values)"));
     }
     let kind = find(json.clone(), path.clone(), Form::PlainKind)?;
     let has_others = types::one_of_texts(kind, [&b"array"[..], b"object"].map(Into::into).to_vec());
@@ -412,7 +412,7 @@ pub fn exists(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut
 
 /// `value @@ '$.a > 5'`: whether a condition is true for a value. Null if that's unknown.
 pub fn matches(expr: &ast::Expr, value: &ast::Expr, condition: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
-    let Some(condition) = constant_text(condition) else { return unsupported(format!("`{expr}`, because the condition isn't a constant")) };
+    let Some(condition) = constant_text(condition) else { return unsupported(format!("`{expr}` (condition must be a constant)")) };
     let json = json_of(expr, value, scope)?;
     let filter = Filter::alone(&condition).or_else(|reason| unsupported(format!("the condition `{condition}`: {reason}")))?;
     Ok(Expr::json(JsonFunction { path: [Step::Filter(filter.into())].into(), form: Form::Holds }, json))
@@ -424,7 +424,7 @@ pub fn contains(expr: &ast::Expr, value: &ast::Expr, wanted: &ast::Expr, scope: 
     match json_of(expr, wanted, scope)?.kind {
         ExprKind::Null => Ok(Expr::null(Type::Boolean)),
         ExprKind::Text(wanted) => Ok(has(json, Contains::new(wanted.bytes()))),
-        _ => unsupported(format!("`{expr}`, because it can only look for a constant")),
+        _ => unsupported(format!("`{expr}` (searched value must be a constant)")),
     }
 }
 
@@ -432,12 +432,12 @@ pub fn contains(expr: &ast::Expr, value: &ast::Expr, wanted: &ast::Expr, scope: 
 pub fn contains_at_top(expr: &ast::Expr, value: &ast::Expr, wanted: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let json = expression(value, scope)?;
     if !matches!(json.ty, Type::Json | Type::Text) && !types::is_null(&json) {
-        return unsupported(format!("`{expr}`, because it's about {} and not JSON", json.ty));
+        return unsupported(format!("`{expr}` of {}, which isn't JSON", json.ty));
     }
     match json_of(expr, wanted, scope)?.kind {
         ExprKind::Null => Ok(Expr::null(Type::Boolean)),
         ExprKind::Text(wanted) => Ok(has(types::cast(json, Type::Json)?, Contains::at_top(wanted.bytes()))),
-        _ => unsupported(format!("`{expr}`, because it can only look for a constant")),
+        _ => unsupported(format!("`{expr}` (searched value must be a constant)")),
     }
 }
 
@@ -452,7 +452,7 @@ pub fn has_keys(expr: &ast::Expr, value: &ast::Expr, keys: &ast::Expr, has_all: 
         (_, ast::Expr::Array(ast::Array { elem, .. })) => elem.iter().map(constant_text).collect(),
         (_, keys) => constant_text(keys).and_then(|keys| texts_of_array(&keys)),
     };
-    let Some(texts) = texts else { return unsupported(format!("`{expr}`, because it can only look for constants")) };
+    let Some(texts) = texts else { return unsupported(format!("`{expr}` (searched values must be constants)")) };
     let json = json_of(expr, value, scope)?;
     let mut all = Expr::constant(has_all as i64, Type::Boolean);
     for key in texts {

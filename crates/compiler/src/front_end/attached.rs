@@ -21,7 +21,7 @@ pub struct Attach {
 
 /// Everything after `ATTACH`. The URL or an option can have a password, so the errors never say what's there. Only names of options are fine.
 pub(super) fn parse(mut tokens: Tokens) -> Result<Attach> {
-    let without = |what: &str| unsupported(format!("`ATTACH` without {what}. It's written as `ATTACH 'postgres://...' AS shop`"));
+    let without = |what: &str| unsupported(format!("`ATTACH` without {what}. Use `ATTACH 'postgres://...' AS shop`"));
     tokens.take("database");
     let url = match tokens.peek().map(|token| token.token.clone()) {
         Some(Token::SingleQuotedString(url)) => url,
@@ -44,7 +44,7 @@ pub(super) fn parse(mut tokens: Tokens) -> Result<Attach> {
                 Some(Token::SingleQuotedString(text)) => Setting::Text(text),
                 Some(Token::Word(word)) => word.value.parse().map_or(Setting::Text(word.value), Setting::Bool),
                 Some(Token::Comma | Token::RParen) => Setting::Bool(true),
-                _ => return unsupported(format!("this value for `{option}` of `ATTACH`. It has to be a constant")),
+                _ => return unsupported(format!("this value for `{option}` of `ATTACH`. It must be a constant")),
             };
             if !matches!(tokens.peek().map(|token| &token.token), Some(Token::Comma | Token::RParen)) {
                 tokens.skip();
@@ -58,7 +58,7 @@ pub(super) fn parse(mut tokens: Tokens) -> Result<Attach> {
             }
         }
     }
-    if tokens.peek().is_some() { unsupported("`ATTACH` with something else after it. Maybe there's no semicolon in between") } else { Ok(Attach { url, name, options }) }
+    if tokens.peek().is_some() { unsupported("`ATTACH` followed by something else. Is a semicolon missing?") } else { Ok(Attach { url, name, options }) }
 }
 
 /// A better error if a statement can't be read because there's no semicolon before an `ATTACH`. The usual one could show its URL.
@@ -67,7 +67,7 @@ pub(super) fn is_missing_semicolon(tokens: &[TokenWithSpan], error: Error) -> Er
     let is = |token: &Token, name: &str| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(name));
     let is_quoted = |token: &Token| matches!(token, Token::SingleQuotedString(_)) || matches!(token, Token::Word(word) if word.quote_style.is_some());
     let is_attach = |at: usize| is(words[at], "attach") && words[at + 1..].iter().find(|token| !is(token, "database")).is_some_and(|url| is_quoted(url));
-    if (1..words.len()).any(is_attach) { Error::Unsupported("`ATTACH` within another statement. Maybe there's no semicolon before it".into()) } else { error }
+    if (1..words.len()).any(is_attach) { Error::Unsupported("`ATTACH` within another statement. Is a semicolon missing?".into()) } else { error }
 }
 
 /// Makes a single name of each table of something that was attached, and of each query for it. Without another one, such a table is called by the last part of it, and `shop.public.orders.id` and `public.orders.id` are
@@ -134,11 +134,11 @@ fn query_of(table: &TableFactor, attached: &HashSet<String>, functions: &[&str])
     }
     let text = |arg: &FunctionArg| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) = arg { constant_text(value) } else { None };
     let [Some(source), Some(query)] = &args.iter().map(text).collect::<Vec<_>>()[..] else {
-        return unsupported(format!("`{own}` without exactly two constant texts, as in `{own}('shop', 'SELECT 1')`: the name of something that was attached, and a query for it"));
+        return unsupported(format!("`{own}` without two constant strings. Use `{own}('shop', 'SELECT 1')`, with the name of an attached database and a query"));
     };
     let source = source.to_lowercase();
     if !attached.contains(&source) {
-        return unsupported(format!("`{own}` for `{source}`, because nothing was attached with that name"));
+        return unsupported(format!("`{own}` for `{source}` (not attached)"));
     }
     let name = InSource { source, asked: Asked::Query(query.clone()), function: own.clone(), number: 0 };
     let alias = alias.clone().unwrap_or_else(|| TableAlias { explicit: true, name: Ident::new(own), columns: vec![], at: None });

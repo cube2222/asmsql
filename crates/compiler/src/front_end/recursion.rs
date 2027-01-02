@@ -64,7 +64,7 @@ impl RoundOf<'_> {
     /// For what would only see the last round, although it sounds like all of them. PostgreSQL has an error there as well.
     pub fn unsupported<T>(&self, what: &str) -> Result<T> {
         let name = &self.0.alias.name;
-        unsupported(format!("{what} `{name}` within `{name}` itself, where it only has the rows of the round before"))
+        unsupported(format!("{what} `{name}` in its own recursive part"))
     }
 }
 
@@ -92,10 +92,10 @@ impl<'a> Recursion<'a> {
         let is_first = |side: &Side| side.body.last_rounds().iter().all(|round| round.id() != of.id());
         let parts = if let Body::Set(operation) = Body::new(&subquery.query, &named)? { operation.split(is_first) } else { None };
         let Some([first, next]) = parts else {
-            return unsupported(format!("`{name}` within itself, unless it's a `UNION` of a first part and one that uses `{name}`. `ORDER BY` and `LIMIT` have to be in the query around it"));
+            return unsupported(format!("`{name}` within itself, unless it's a `UNION` of a first and a recursive part. Put `ORDER BY` and `LIMIT` into the outer query"));
         };
         if first.is_empty() {
-            return unsupported(format!("`{name}` without a first part that doesn't use `{name}` itself"));
+            return unsupported(format!("`{name}` without a non-recursive first part"));
         }
         if next.is_empty() {
             return of.unsupported("a subquery in an expression that reads");
@@ -149,7 +149,7 @@ impl<'a> Recursion<'a> {
         }
         let is_all = self.first.is_all();
         if !is_all && types.iter().any(|ty| ty.stored_types().into_iter().any(has_parts)) {
-            return unsupported(format!("`UNION` in `{}`, because it has intervals that can look different although they have the same length. `UNION ALL` works", self.of.0.alias.name));
+            return unsupported(format!("`UNION` of intervals in `{}`. Use `UNION ALL`", self.of.0.alias.name));
         }
         let only = |part: &SetOperation, mut sides: Vec<Query>, can_repeat: bool| if can_repeat && sides.len() == 1 { sides.remove(0) } else { part.combined(context, sides) };
         let first = context.add(only(&self.first, first, is_all));
@@ -163,7 +163,7 @@ impl<'a> Recursion<'a> {
     fn other_type(&self, number: usize, column: &str, first: Type, next: Type) -> Error {
         let alias = &self.of.0.alias;
         let column = alias.columns.get(number).map_or(column, |column| &column.name.value);
-        Error::DifferentRounds(format!("`{column}` of `{}` is {first} in the first part, and {next} in the one that uses `{0}` itself. A `CAST` in one of them can make both the same", alias.name))
+        Error::DifferentRounds(format!("column `{column}` of `{}` is {first} in the first part, but {next} in the recursive part. Cast one of them", alias.name))
     }
 }
 

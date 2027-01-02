@@ -96,14 +96,14 @@ fn bucket(expr: &ast::Expr, ends: [&ast::Expr; 3], count: &ast::Expr, scope: &mu
     };
     let (are_same, has_none) = (compare(Comparison::Eq, &low, &high)?, compare(Comparison::Lt, &count, &long(1))?);
     if constant(&low).is_some() && constant(&low) == constant(&high) || constant(&count).is_some_and(|count| count < 1) {
-        return Err(Error::NoResult("a `width_bucket` needs at least one part, and two different ends".into()));
+        return Err(Error::NoResult("`width_bucket` needs at least one bucket and two different bounds".into()));
     }
     let after = types::arithmetic(Arithmetic::Add, count.clone(), long(1))?;
     let up = either(compare(Comparison::Lt, &value, &low)?, long(0), either(compare(Comparison::Ge, &value, &high)?, after.clone(), from([&value, &low], [&high, &low])?));
     let down = either(compare(Comparison::Gt, &value, &low)?, long(0), either(compare(Comparison::Le, &value, &high)?, after, from([&low, &value], [&low, &high])?));
     let bucket = either(compare(Comparison::Lt, &low, &high)?, up, down);
     let is_null = [&value, &low, &high, &count].into_iter().map(|part| part.clone().is_null()).reduce(types::or).expect("there are four");
-    let bucket = unless(types::or(are_same, has_none), "a `width_bucket` needs at least one part, and two different ends", bucket)?;
+    let bucket = unless(types::or(are_same, has_none), "`width_bucket` needs at least one bucket and two different bounds", bucket)?;
     Ok(Expr::case(is_null, Expr::null(Type::Int64), bucket))
 }
 

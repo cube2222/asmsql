@@ -8,17 +8,18 @@ use crate::{
     Part, Result, Table,
     batch::{Batch, Columns, Filtering, Filters},
     limit::QueryMemory,
+    record::{self, Detail},
     schedule::{Cancel, Stop},
     sink::{BATCH, NO_STATE, Sink},
     text::Texts,
 };
-use compiler::{Bytes, Estimates, Finished, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage};
-use extension::grouped;
+use compiler::{Bytes, Estimates, Finished, JoinStep, KeyRows, Left, ROWS_PER_STEP, SampledTable, Stage};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::Arc,
+    time::Instant,
 };
 
 /// About how many of the rows that pass a filter have their keys looked up.
@@ -38,8 +39,31 @@ const NOTHING: f64 = 0.5;
 
 /// What the rule can ask about the tables of a query.
 pub struct Asked<'r, 'a> {
-    pub run: &'r Run<'a>,
-    pub samples: &'r Samples<'a>,
+    run: &'r Run<'a>,
+    samples: &'r Samples<'a>,
+    /// Since then, and what was found out, for the record.
+    since: Instant,
+    found: RefCell<Vec<(Left, usize)>>,
+}
+
+impl<'r, 'a> Asked<'r, 'a> {
+    pub fn new(run: &'r Run<'a>, samples: &'r Samples<'a>) -> Self {
+        Asked { run, samples, since: Instant::now(), found: RefCell::default() }
+    }
+
+    /// Says what was found out, and what that led to.
+    pub fn say_picked(&self, step: Option<&JoinStep>) {
+        let found = self.found.take();
+        let Some(recorder) = self.run.cancel.recorder().filter(|_| !found.is_empty()) else { return };
+        let picked: Vec<usize> = match step {
+            Some(JoinStep::Store(stages)) => stages.iter().map(|stage| stage.table).collect(),
+            Some(JoinStep::Mark(stage) | JoinStep::Last(stage) | JoinStep::ByRow(stage, _)) => vec![stage.table],
+            None => vec![],
+        };
+        let has_choice = found.iter().any(|(left, _)| left.table != found[0].0.table);
+        let of_table = |(Left { table, checked }, rows): (Left, usize)| record::RowsLeft { table: self.run.names[table].clone(), after: self.run.names_of(checked), rows, is_picked: has_choice && picked.contains(&table) };
+        recorder.between(if step.is_some() { "pick next table" } else { "check filter" }, self.since, Detail::Left(found.into_iter().map(of_table).collect()));
+    }
 }
 
 /// The samples that were taken so far, by the number of the table. There are several if it's made of others, because these can be very
@@ -110,10 +134,9 @@ impl Estimates for Asked<'_, '_> {
             samples.map_or(most, |samples| samples.iter_mut().map(|sample| sample.rows_left(self.run, left.table, &left.checked)).sum::<f64>().min(most))
         };
         let rows: Vec<f64> = left.iter().map(rows).collect();
-        self.run.cancel.note(|| {
-            let each = left.iter().zip(&rows).map(|(left, rows)| format!("{} {}", self.run.names[left.table], grouped(rows.round() as usize))).collect::<Vec<_>>();
-            format!("  about how many rows are left: {}", each.join(", "))
-        });
+        if self.run.cancel.recorder().is_some() {
+            self.found.borrow_mut().extend(left.iter().cloned().zip(rows.iter().map(|rows| rows.round() as usize)));
+        }
         rows
     }
 

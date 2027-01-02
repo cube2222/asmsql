@@ -5,7 +5,13 @@ use crate::{
     handmade::{Chunk, Page, ZSTD, chunk, data_page, delta, dictionary, file, levels, list_page, numbers, repeated, texts, zstd},
     parquet_writer::{BYTE_ARRAY, DELTA_BYTE_ARRAY, INT64, PLAIN, RLE_DICTIONARY},
 };
-use runtime::{Error, Options};
+use extension::Share;
+use runtime::{Error, Options, QueryResult};
+
+/// How many threads could read, each time that these weren't all.
+fn threads_of(result: &QueryResult) -> Vec<Share> {
+    details(result).filter_map(|detail| if let Detail::FewerThreads { threads, .. } = detail { Some(*threads) } else { None }).collect()
+}
 
 /// The same page, but with this many zeros in it. In zstd, 128 KB of them take 4 bytes.
 fn with_zeros(page: Page, len: usize) -> Page {
@@ -103,17 +109,16 @@ fn many_columns_with_a_small_limit() {
         let of_all = table.schema().names.iter().map(|name| format!("min(\"{name}\"), count(\"{name}\")")).collect::<Vec<_>>().join(", ");
         engine.add("t", table);
         let result = engine.query(&format!("SELECT {} FROM t", columns.unwrap_or(&of_all))).unwrap();
-        let notes: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("threads read")).collect();
-        (texts_of(&result), notes)
+        (texts_of(&result), threads_of(&result))
     };
-    let (expected, notes) = run(4000, None);
-    assert_eq!(notes, [""; 0]);
-    let (found, notes) = run(400, None);
+    let (expected, threads) = run(4000, None);
+    assert_eq!(threads, []);
+    let (found, threads) = run(400, None);
     assert!(found == expected);
-    assert!(notes.len() == 1 && notes[0].starts_with("only 1 of 4 threads"), "{notes:?}");
+    assert_eq!(threads, [Share::new(1, 4)]);
     // That's enough for a few columns with all threads.
-    let (_, notes) = run(400, Some("max(\"UserID\"), max(\"URL\")"));
-    assert_eq!(notes, [""; 0]);
+    let (_, threads) = run(400, Some("max(\"UserID\"), max(\"URL\")"));
+    assert_eq!(threads, []);
 }
 
 fn texts_of(result: &runtime::QueryResult) -> Vec<String> {
@@ -161,10 +166,10 @@ fn many_fields_with_a_small_limit() {
     let run = |megabytes: usize, sql: &str| {
         let engine = make_engine(Options { threads: 4, query_memory: megabytes << 20, record: true, ..Default::default() });
         let result = engine.query(&format!("{sql} '{}'", path.display())).unwrap();
-        (rows(&result), result.record.iter().filter(|note| note.text.contains("threads read")).count())
+        (rows(&result), threads_of(&result).len())
     };
-    let (expected, notes) = run(1000, &sql);
-    assert_eq!(notes, 0);
+    let (expected, times) = run(1000, &sql);
+    assert_eq!(times, 0);
     assert_eq!(run(50, &sql), (expected, 1));
     // That's enough for a few fields with all threads.
     assert_eq!(run(50, "SELECT sum(c3), sum(c8) FROM").1, 0);

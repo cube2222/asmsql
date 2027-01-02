@@ -148,6 +148,9 @@ impl Planner<'_> {
             let names = self.program.queries[number].names.clone();
             round = self.add(Query::new(Plan::without_known(round, (Origin::Stored(all), known.clone())), names));
         }
+        if self.options.takes_notes {
+            self.program.queries[round].label = Some(format!("{} (round {})", self.name_of_query(number), self.states[number].rounds.0 + 1));
+        }
         self.set_rounds(number, Rounds::SoFar { all, last, next: Some(round) });
         self.states[number].round_started = Some(Instant::now());
         true
@@ -246,7 +249,7 @@ impl Planner<'_> {
                     let rows = |part: usize| self.results[&part].stored.facts.most_rows;
                     let mut plan = self.program.queries[next].plan.clone();
                     plan.last_round_comes_last();
-                    let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, filter: None, large: None, then: Then::Repeat { all, done: rows(all) - rows(last), is_distinct, look_at: self.first_look(number), endless_after: self.endless_after(number) } };
+                    let part = Part { number: self.parts, plan, names: vec![], sides: vec![], description: None, first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, filter: None, large: None, then: Then::Repeat { all, done: rows(all) - rows(last), is_distinct, look_at: self.first_look(number), endless_after: self.endless_after(number) } };
                     return Some((part, Running { of: For::Rounds(number), columns: vec![], can_fail, rows: 0 }));
                 }
                 queries.sort_by_key(|query| self.likely_rows(*query));
@@ -507,7 +510,7 @@ impl Planner<'_> {
         let mut plan = self.program.queries[number].plan.clone();
         plan.tables_mut().into_iter().for_each(|(origin, facts)| self.stop_here(origin, facts));
         let columns = self.program.queries[number].outputs.clone();
-        let part = Part { number: self.parts, plan, first_of_each: None, is_repeated: false, numbered: None, enough: Some(enough), counts_pairs: false, filter: None, large: None, then };
+        let part = Part { number: self.parts, plan, names: vec![], sides: vec![], description: None, first_of_each: None, is_repeated: false, numbered: None, enough: Some(enough), counts_pairs: false, filter: None, large: None, then };
         Some((part, Running { of, columns, can_fail, rows }))
     }
 

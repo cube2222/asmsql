@@ -24,7 +24,7 @@ impl Planner<'_> {
         }
         let Some(plan) = query.plan.with_halves_as_keys().or_else(|| query.plan.sorted_by_halves()) else { return false };
         self.set_plan(number, plan);
-        self.note(|planner| format!("query {number} has halves of UUIDs as its keys: {}", planner.describe(&planner.program.queries[number].plan)));
+        self.changed("UUIDs as two integers", number);
         true
     }
 }

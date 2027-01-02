@@ -126,6 +126,5 @@ for query in queries:
         compare(sql, {count: used[count] for count in counts[-2:]})
         continue
     plan = subprocess.run([asmsql, views(sql) + "EXPLAIN ANALYZE " + sql], capture_output=True, text=True).stdout.replace(folder + "/", "")
-    # Not how the plan was made, only what ran, and when.
-    lines = [line for line in plan.splitlines() if re.match(r" *[\d,.]+ ms", line) and " changed query " not in line or " in total" in line]
-    print("\n".join(line[:240] for line in lines))
+    # Not the plan, only what ran, and when.
+    print(plan[re.search(r"^ +step +rows", plan, re.M).start():])

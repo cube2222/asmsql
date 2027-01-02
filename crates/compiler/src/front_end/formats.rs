@@ -428,7 +428,7 @@ pub fn any_pieces(format: &str) -> Result<Vec<Piece>> {
 pub fn to_char(value: Expr, format: &str) -> Result<Expr> {
     let pieces = any_pieces(format)?;
     if !format.contains('%') && pieces.contains(&Piece::Zone) {
-        return unsupported(format!("`TZ` in the format `{format}`, because we don't know abbreviations such as `CEST`. `OF` is the offset"));
+        return unsupported(format!("`TZ` in the format `{format}`. Use `OF` for the offset"));
     }
     formatted(value, &pieces)
 }

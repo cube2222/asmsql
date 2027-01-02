@@ -207,20 +207,20 @@ fn uuids() {
             }
         }
     }
-    let notes = |file: &str, condition: &str| {
+    let recorded = |file: &str, condition: &str| {
         let result = asking_always(true).query(&format!("SELECT id FROM '{root}/{file}.parquet' WHERE {condition}")).unwrap();
-        (rows(&result).len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
+        (rows(&result).len(), record_of(&result))
     };
-    let (count, record) = notes("index", &format!("u = '{one}'"));
-    assert!(count == 1 && record.contains("Bloom filters ruled out 2 of 3 row groups"), "{record}");
+    let (count, record) = recorded("index", &format!("u = '{one}'"));
+    assert!(count == 1 && record.contains("skipped 2/3 row groups by Bloom filter"), "{record}");
     // The smallest and largest ones in the footer leave a single row group, and those of the page index most of its rows.
-    let (count, record) = notes("index", &format!("sorted = '{one}'"));
-    assert!(count == 1 && record.contains("1 of 3 row groups") && record.contains("page index"), "{record}");
+    let (count, record) = recorded("index", &format!("sorted = '{one}'"));
+    assert!(count == 1 && record.contains("1/3 row groups") && record.contains("page index"), "{record}");
     // DuckDB writes Bloom filters for columns with a dictionary.
     let smallest = &expected("", &[format!("SELECT min(few)::VARCHAR FROM '{root}/default.parquet'")])[0][0][0];
     let Some(Cell::Text(smallest)) = smallest else { panic!("there's one") };
-    let (count, record) = notes("duckdb", &format!("few = '{}ffff-ffffffffffff'", &smallest[..19]));
-    assert!(count == 0 && record.contains("ruled out"), "{record}");
+    let (count, record) = recorded("duckdb", &format!("few = '{}ffff-ffffffffffff'", &smallest[..19]));
+    assert!(count == 0 && record.contains("skipped "), "{record}");
 }
 
 /// Bytes with a fixed length are a `BLOB`, and all functions of the file, such as statistics and Bloom filters, work for them as well.
@@ -254,14 +254,14 @@ fn bytes_with_a_fixed_length() {
             }
         }
     }
-    let notes = |condition: &str| {
+    let recorded = |condition: &str| {
         let result = asking_always(true).query(&format!("SELECT id FROM '{root}/index.parquet' WHERE {condition}")).unwrap();
-        (result.rows.len(), result.record.iter().map(|note| note.text.clone()).collect::<Vec<_>>().join(", "))
+        (result.rows.len(), record_of(&result))
     };
-    let (count, record) = notes(&format!("hash = {one}"));
-    assert!(count == 1 && record.contains("Bloom filters ruled out 2 of 3 row groups"), "{record}");
-    let (count, record) = notes(&format!("sorted = {one}"));
-    assert!(count == 1 && record.contains("1 of 3 row groups") && record.contains("page index"), "{record}");
+    let (count, record) = recorded(&format!("hash = {one}"));
+    assert!(count == 1 && record.contains("skipped 2/3 row groups by Bloom filter"), "{record}");
+    let (count, record) = recorded(&format!("sorted = {one}"));
+    assert!(count == 1 && record.contains("1/3 row groups") && record.contains("page index"), "{record}");
 }
 
 /// What the footer proves about the values has to hold for all row groups, not only the first ones.

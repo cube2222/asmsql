@@ -462,7 +462,7 @@ fn any_expression(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
         ast::Expr::AtTimeZone { timestamp, time_zone } => match constant_text(time_zone) {
             Some(zone) => zones::at_time_zone(expr, &zone, timestamp, scope),
             None if is_null(time_zone) => Ok(Expr::null(Type::Timestamp)),
-            None => unsupported(format!("`{expr}`, because the time zone isn't a constant")),
+            None => unsupported(format!("`{expr}` (time zone must be a constant)")),
         },
         _ => unsupported(expr),
     }
@@ -555,9 +555,9 @@ pub fn like(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape: Op
     if is_null(escape) {
         return Ok(Expr::null(Type::Boolean));
     }
-    let Some(escape) = constant_text(escape) else { return unsupported(format!("`{expr}`, because the escape character isn't a constant")) };
+    let Some(escape) = constant_text(escape) else { return unsupported(format!("`{expr}` (escape character must be a constant)")) };
     let mut chars = escape.chars();
-    let (first, None) = (chars.next(), chars.next()) else { return unsupported(format!("`{expr}`, because there can only be one escape character")) };
+    let (first, None) = (chars.next(), chars.next()) else { return unsupported(format!("`{expr}` (only one escape character allowed)")) };
     let matches = Expr::like(value, pattern.clone(), first, ignores_case);
     first.map_or(Ok(matches.clone()), |escape| types::unless_escaped_end(&pattern, escape, matches))
 }
@@ -603,7 +603,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         return unnest::value(expr, scope);
     }
     if name == "array" && let FunctionArguments::Subquery(_) = function.args {
-        return unsupported(format!("`{expr}`, because it needs a single column, and with `DISTINCT`, the order can only be about that"));
+        return unsupported(format!("`{expr}` (needs a single column, and with `DISTINCT`, `ORDER BY` can only use that)"));
     }
     // Some come without brackets.
     let is_only_name = matches!(function.args, FunctionArguments::None);
@@ -678,7 +678,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
                 Some(Some(1)) if name == "array_length" => Ok(lists::length(list)),
                 // As in PostgreSQL and DataFusion. There's nothing in any other one.
                 Some(Some(_)) if name == "array_length" && is_flat => Ok(Expr::null(Type::Int64)),
-                _ => unsupported(format!("`{expr}`, because lists only have one dimension")),
+                _ => unsupported(format!("`{expr}` (lists have only one dimension)")),
             }
         }
         ("array_contains" | "list_contains" | "array_has" | "list_has", [list, value]) if let Some(list) = list_argument(list, scope)? => lists::contains(list, value, scope),
@@ -694,13 +694,13 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         }
         ("array_to_string", [list, separator, null @ ..]) if null.len() <= 1 && let Some(list) = list_argument(list, scope)? => {
             let (null, separator) = (null.first().filter(|null| !is_null(null)), constant_text(separator));
-            let (Some(separator), true) = (separator, null.is_none_or(|null| constant_text(null).is_some())) else { return unsupported(format!("`{expr}`, because only a constant can be between the values")) };
+            let (Some(separator), true) = (separator, null.is_none_or(|null| constant_text(null).is_some())) else { return unsupported(format!("`{expr}` (separator must be a constant)")) };
             lists::to_string(list, &separator, null.and_then(constant_text).as_deref())
         }
         ("string_to_array", [value, separator, null @ ..]) if null.len() <= 1 => {
             let (null, constant) = (null.first().filter(|null| !is_null(null)), constant_text(separator));
             if constant.is_none() && !is_null(separator) || null.is_some_and(|null| constant_text(null).is_none()) {
-                return unsupported(format!("`{expr}`, because only a constant can split a text"));
+                return unsupported(format!("`{expr}` (separator must be a constant)"));
             }
             Ok(lists::of_string(text(expr, value, scope)?, constant.as_deref().map(str::as_bytes), null.and_then(constant_text).as_deref().map(str::as_bytes)))
         }
@@ -883,8 +883,8 @@ pub fn text(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Resul
 /// Something needs a text, but gets another type.
 pub fn no_text(expr: &ast::Expr, ty: Type) -> Result<Expr> {
     match ty {
-        Type::Blob => unsupported(format!("`{expr}`, because it's for texts, and that's a {ty}. `decode(b)` makes a text of it, if it's valid UTF-8, and `hex(b)` its digits")),
-        Type::Uuid => unsupported(format!("`{expr}`, because it's for texts, and that's a {ty}. `id::VARCHAR` makes a text of it")),
+        Type::Blob => unsupported(format!("`{expr}` of {ty}. Use `decode(b)` for UTF-8 text, or `hex(b)`")),
+        Type::Uuid => unsupported(format!("`{expr}` of {ty}. Cast it: `id::VARCHAR`")),
         _ => unsupported(expr),
     }
 }
@@ -908,7 +908,7 @@ fn trim(expr: &ast::Expr, value: &ast::Expr, characters: Option<&ast::Expr>, [st
                 None => value,
             })
         }
-        _ => unsupported(format!("`{expr}`, because the characters aren't a constant")),
+        _ => unsupported(format!("`{expr}` (characters must be a constant)")),
     }
 }
 
@@ -1111,7 +1111,7 @@ fn distinct(left: &ast::Expr, op: Comparison, right: &ast::Expr, scope: &mut dyn
 fn compared(left: &ast::Expr, op: Comparison, right: &ast::Expr, sides: (Side, Side)) -> Result<Expr> {
     match sides {
         (Side::Value(left_value), Side::Value(right_value)) => types::compare(op, left_value, right_value).or_else(|error| if is_text_of_json(left) || is_text_of_json(right) {
-            unsupported(format!("comparing `{left}` with `{right}`, because `->>` returns text. With `->`, it's converted first, and a cast works as well"))
+            unsupported(format!("comparing `{left}` with `{right}` (`->>` returns text). Use `->` or a cast"))
         } else {
             Err(error)
         }),
@@ -1377,14 +1377,14 @@ pub fn type_in(ty: &DataType, zone: Zone) -> Result<Type> {
         DataType::Time(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::Time),
         DataType::Time(Some(9), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::TimeNs),
         DataType::Custom(name, arguments) if name.to_string().eq_ignore_ascii_case("time_ns") && arguments.is_empty() => Ok(Type::TimeNs),
-        DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => unsupported(format!("{ty}, because without a date, an offset doesn't say what the local time is elsewhere. There's `TIME` without one")),
+        DataType::Time(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone) => unsupported(format!("{ty}. Use `TIME`")),
         DataType::Float(ExactNumberInfo::None) | DataType::Real | DataType::Float4 => Ok(Type::Float32),
         DataType::Double(ExactNumberInfo::None) | DataType::DoublePrecision | DataType::Float8 => Ok(Type::Float64),
         _ if let Some(day) = day_type(ty, zone) => Ok(day),
         DataType::Struct(fields, _) => {
             let field = |field: &ast::StructField| match (&field.field_name, &field.options) {
                 (Some(name), None) => Ok((name.value.clone(), type_in(&field.field_type, zone)?)),
-                _ => unsupported(format!("the type {ty}, because its fields need names")),
+                _ => unsupported(format!("the type {ty} (fields need names)")),
             };
             let fields = fields.iter().map(field).collect::<Result<Vec<_>>>()?;
             if fields.is_empty() { unsupported("a struct without any fields") } else { Ok(Type::with_fields(fields)) }
@@ -1559,7 +1559,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
     if let Some((ast::FunctionArgumentClause::Limit(count), others)) = list.clauses.split_last() && Joins::named(&name) == Some(Joins::Values) {
         // As in DuckDB for `max(x, 3)`.
         let Some(count @ 1..1_000_000) = integer(count) else {
-            return unsupported(format!("`{expr}`, because the number of values has to be a constant from 1 to 999,999"));
+            return unsupported(format!("`{expr}` (number of values must be a constant from 1 to 999,999)"));
         };
         let list = ast::FunctionArgumentList { clauses: others.to_vec(), ..list.clone() };
         let function = ast::Function { args: FunctionArguments::List(list), ..function.clone() };
@@ -1636,7 +1636,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         if value.ty.is_float() {
             // Their sums have 64 bits, also for smaller ones.
             types::cast(value, Type::Float64).map(aggregate)
-        } else if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}`, because it's of {}", value.ty)) }
+        } else if is_possible { Ok(aggregate(value)) } else { unsupported(format!("`{expr}` of {}", value.ty)) }
     };
     // The average is a float at first.
     let mut average_of = None;
@@ -1658,7 +1658,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
         }
         "sum" | "avg" if let Ok(value) = &value && intervals::has_parts(value.ty) => {
             if is_distinct {
-                return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+                return unsupported(format!("`{expr}` (equal intervals can look different)"));
             }
             let parts = intervals::Interval::of(value.clone()).null_together();
             let is_average = name == "avg";
@@ -1672,7 +1672,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Sc
             let is_unsigned = value.ty == Type::UInt64;
             let value = if is_unsigned { unsigned::bits(value) } else { value };
             if !matches!(value.ty, Type::Int32 | Type::Int64) {
-                return unsupported(format!("`{expr}`, because it's of {}", value.ty));
+                return unsupported(format!("`{expr}` of {}", value.ty));
             }
             // A bit is in all of them if none has the opposite one.
             let (value, result) = if name == "bit_and" { (opposite_bits(value), ResultOf::OppositeBits) } else { (value, ResultOf::Itself) };
@@ -1781,9 +1781,9 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     let (value, other) = match (&list.args[..], joins) {
         ([FunctionArg::Unnamed(FunctionArgExpr::Expr(value))], Joins::Values | Joins::Json) => (value, None),
         ([FunctionArg::Unnamed(FunctionArgExpr::Expr(value)), FunctionArg::Unnamed(FunctionArgExpr::Expr(other))], Joins::Texts | Joins::JsonWithKeys) => (value, Some(other)),
-        (_, Joins::Texts) => return unsupported(format!("`{expr}`, because it needs a value and a separator")),
-        (_, Joins::JsonWithKeys) => return unsupported(format!("`{expr}`, because it needs a key and a value")),
-        _ => return unsupported(format!("`{expr}`, because it needs a single value")),
+        (_, Joins::Texts) => return unsupported(format!("`{expr}` (needs a value and a separator)")),
+        (_, Joins::JsonWithKeys) => return unsupported(format!("`{expr}` (needs a key and a value)")),
+        _ => return unsupported(format!("`{expr}` (needs a single value)")),
     };
     let (is_distinct, keys) = distinct_and_order(expr, function, list)?;
     let has_json = matches!(joins, Joins::Json | Joins::JsonWithKeys);
@@ -1791,7 +1791,7 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
     let ty = value.ty;
     let mut value = value.without_small();
     if is_distinct && intervals::has_parts(value.ty) {
-        return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+        return unsupported(format!("`{expr}` (equal intervals can look different)"));
     }
     if joins == Joins::Values {
         structs::check(value.ty)?;
@@ -1802,7 +1802,7 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
             let separator = match text(expr, separator, scope).or_else(|error| if value.ty == Type::Blob { blobs::expected(expr, separator, scope) } else { Err(error) })?.kind {
                 ExprKind::Text(separator) => separator,
                 ExprKind::Null => ConstantText::new(b""),
-                _ => return unsupported(format!("`{expr}`, because the separator isn't a constant")),
+                _ => return unsupported(format!("`{expr}` (separator must be a constant)")),
             };
             match value.ty {
                 Type::Blob => (value.clone().as_text(Type::Text), separator, ResultOf::Bytes),
@@ -1831,7 +1831,7 @@ fn text_of_rows(expr: &ast::Expr, function: &ast::Function, list: &ast::Function
         for key in sort_keys(expression(key, scope)?, options)? {
             // A text that comes more than once could have several places otherwise.
             if is_distinct && key.expr.in_terms_of(std::slice::from_ref(&value)).is_none() {
-                return unsupported(format!("`{expr}`, because each text only counts once, so the order can only depend on that text"));
+                return unsupported(format!("`{expr}` (with `DISTINCT`, `ORDER BY` can only use the text itself)"));
             }
             if !key.expr.columns().is_empty() && order.iter().all(|other| other.expr != key.expr) {
                 order.push(key);

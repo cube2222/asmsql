@@ -3,9 +3,10 @@
 use crate::{
     Error,
     limit::QueryMemory,
+    record::Detail,
     schedule::{Helpers, Stop},
 };
-use extension::{BoxFuture, Bound, Helping, Part, Progress, Start};
+use extension::{BoxFuture, Bound, Helping, Part, Progress, Share, Start};
 use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering::Relaxed},
@@ -59,8 +60,8 @@ impl Progress for ScanProgress {
         self.stop.end_before(number);
     }
 
-    fn note(&self, text: &dyn Fn() -> String) {
-        self.stop.note(text);
+    fn note(&self, detail: &dyn Fn() -> extension::Detail) {
+        self.stop.note(detail);
     }
 }
 
@@ -86,7 +87,7 @@ impl Helping for Giving<'_> {
 pub fn note_given(given: &AtomicUsize, stop: &Stop) {
     let given = given.load(Relaxed);
     if given > 0 {
-        stop.note(|| format!("parts of row groups went to {given} other thread{}", if given == 1 { "" } else { "s" }));
+        stop.note(|| Detail::Helped(given));
     }
 }
 
@@ -94,7 +95,7 @@ pub fn note_given(given: &AtomicUsize, stop: &Stop) {
 pub fn fitting(threads: usize, each: usize, memory: &QueryMemory, stop: &Stop) -> usize {
     let fitting = threads.min((memory.left() / 2 / each.max(1)).max(1));
     if fitting < threads {
-        stop.note(|| format!("only {fitting} of {threads} threads read, because each one needs about {} MB", each.div_ceil(1 << 20)));
+        stop.note(|| Detail::FewerThreads { threads: Share::new(fitting, threads), memory: each });
     }
     fitting
 }

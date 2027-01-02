@@ -40,7 +40,7 @@ impl Planner<'_> {
         let Some((rows, columns)) = changed.as_ref().unwrap_or(&query.plan).with_late_columns(carried) else {
             let Some(plan) = changed else { return false };
             self.set_plan(number, plan);
-            self.note(|planner| format!("query {number} calculates what can fail only for the rows that are left: {}", planner.describe(&planner.program.queries[number].plan)));
+            self.changed("calculating late", number);
             return true;
         };
         let first_of_each = self.program.queries[number].first_of_each.take();
@@ -51,7 +51,7 @@ impl Planner<'_> {
         // Otherwise, both would run together again.
         self.states[rows].is_separate = true;
         self.set_plan(number, Plan::Project { input: Box::new(Plan::Scan { origin: Origin::Query(rows), facts }), columns });
-        self.note(|planner| format!("query {number} calculates what can fail after query {rows}, only for the rows that are left: {}", planner.describe(&planner.program.queries[number].plan)));
+        self.changed("calculating late", number);
         true
     }
 }

@@ -11,6 +11,7 @@ use crate::{
     kernels::{Field, Shape},
     types::{Reading, quoted},
 };
+use extension::Detail;
 use futures_util::FutureExt;
 use std::{
     collections::VecDeque,
@@ -512,7 +513,7 @@ impl Plan {
         // For all other types, it makes no difference for reading them.
         let digits = |(ty, modifier): (u32, i32)| if matches!(ty, 1700 | 1231) { modifier } else { -1 };
         if columns.iter().map(|column| (column.ty, digits((column.ty, column.modifier)))).ne(from.into_iter().map(|from| (from.0, digits(from)))) {
-            return Err(Error::Table("somebody has changed the columns of a table in PostgreSQL while we read it".into()));
+            return Err(Error::Table("columns of a PostgreSQL table changed while reading it".into()));
         }
         Ok(())
     }
@@ -613,12 +614,12 @@ struct Ranges {
     /// As long as it isn't known what's faster.
     trial: Option<Trial>,
     /// What came out of it, for the record.
-    note: Option<String>,
+    decided: Option<Detail>,
 }
 
 impl Ranges {
     fn new(pages: Option<Pages>, parts: usize, connections: u64, size: u64) -> Ranges {
-        Ranges { pages, parts, next: 0, size, is_done: false, connections, returned: vec![], as_rows: false, trial: None, note: None }
+        Ranges { pages, parts, next: 0, size, is_done: false, connections, returned: vec![], as_rows: false, trial: None, decided: None }
     }
 
     /// Takes the next one.
@@ -650,7 +651,7 @@ impl Ranges {
         if let Some(trial) = &mut self.trial {
             let Some(as_rows) = trial.finished(range.as_rows, time.as_secs_f64() / (end - range.first) as f64) else { return };
             let [groups, rows] = trial.times();
-            self.note = Some(format!("a page takes {groups:.1} µs as groups and {rows:.1} µs as rows, so {} come from now on", if as_rows { "rows" } else { "groups" }));
+            self.decided = Some(Detail::Other(format!("{groups:.1} µs per page as groups, {rows:.1} µs as rows, continue with {}", if as_rows { "rows" } else { "groups" })));
             (self.as_rows, self.trial) = (self.as_rows || as_rows, None);
         }
         let size = ((end - range.first) as f64 * TIME.as_secs_f64() / time.as_secs_f64().max(1e-4)) as u64;
@@ -882,8 +883,8 @@ impl Scan {
     }
 
     /// Something that it has just decided, for the record.
-    pub fn take_note(&mut self) -> Option<String> {
-        self.ranges.note.take()
+    pub fn take_decided(&mut self) -> Option<Detail> {
+        self.ranges.decided.take()
     }
 
     /// Goes on with a connection that something has come from.

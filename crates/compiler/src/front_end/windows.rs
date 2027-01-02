@@ -101,7 +101,7 @@ impl Names {
         let Some(name) = &window.window_name else { return Ok(window) };
         let WindowSpec { partition_by, order_by, window_frame, .. } = self.find(name)?.clone();
         if !window.partition_by.is_empty() || window_frame.is_some() || !order_by.is_empty() && !window.order_by.is_empty() {
-            return unsupported(format!("`({window})`, because `{name}` can only be followed by what it doesn't have itself"));
+            return unsupported(format!("`({window})` (`{name}` already has such a clause)"));
         }
         let order_by = if order_by.is_empty() { window.order_by } else { order_by };
         Ok(WindowSpec { window_name: None, partition_by, order_by, window_frame: window.window_frame })
@@ -267,7 +267,7 @@ fn without_mark(bound: &WindowFrameBound) -> (WindowFrameBound, Excluded) {
 /// The value of a window function, which is a column of the rows by now.
 pub fn value(expr: &ast::Expr, scope: &dyn Scope) -> Result<Expr> {
     let known = scope.around().level.and_then(|level| level.known(expr));
-    known.map_or_else(|| unsupported(format!("`{expr}` here, because window functions can only be in `SELECT`, `QUALIFY` and `ORDER BY`, and not within each other")), Ok)
+    known.map_or_else(|| unsupported(format!("`{expr}` here (window functions are only allowed in `SELECT`, `QUALIFY` and `ORDER BY`, and can't be nested)")), Ok)
 }
 
 /// The window functions of a query, each of them once, but not those in its subqueries.
@@ -497,7 +497,7 @@ impl Call {
         let mut order: Vec<SortKey> = vec![];
         let frame = if has_limits(window) {
             // Also if the key is the same in all rows of a partition, because they can still be outside of the frame.
-            let [key] = &window.order_by[..] else { return unsupported(format!("`({window})`, because offsets of `RANGE` need a single key to add them to")) };
+            let [key] = &window.order_by[..] else { return unsupported(format!("`({window})` (`RANGE` offset needs exactly one `ORDER BY` key)")) };
             let key = sort_key(expression(&key.expr, scope)?, &key.options)?;
             // Nulls are only in the frame of each other.
             order.push(SortKey { expr: key.expr.clone().is_null(), descending: key.nulls_first, nulls_first: false });
@@ -525,7 +525,7 @@ impl Call {
             if frame != Frame::WHOLE {
                 aggregates.parts = aggregates.parts.into_iter().map(Aggregate::in_frame).collect();
                 if aggregates.parts[0].needs_groups() {
-                    return unsupported(format!("`{expr}`, because that's only possible for whole partitions"));
+                    return unsupported(format!("`{expr}` (only for whole partitions)"));
                 }
             }
             Of::Aggregates(aggregates, frame)
@@ -612,7 +612,7 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
             let parts = expression(parts, scope)?;
             match types::constant(&parts) {
                 Some(parts @ 1..) => Some(WindowValue::Ntile(parts)),
-                _ => return unsupported(format!("`{expr}`, because the number of parts has to be a constant that's larger than 0")),
+                _ => return unsupported(format!("`{expr}` (number of parts must be a positive constant)")),
             }
         }
         _ => None,
@@ -626,7 +626,7 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
     };
     let whole = |number: &ast::Expr, scope: &mut dyn Scope| {
         let number = expression(number, scope)?;
-        if types::is_null(&number) || matches!(number.ty, Type::Int32 | Type::Int64) { Ok(number) } else { unsupported(format!("`{expr}`, because it needs a whole number")) }
+        if types::is_null(&number) || matches!(number.ty, Type::Int32 | Type::Int64) { Ok(number) } else { unsupported(format!("`{expr}` (needs a whole number)")) }
     };
     match (&name[..], &arguments[..]) {
         ("first_value" | "first" | "arbitrary", [value]) => of(WindowPlace::First, value, ignores_nulls, scope),
@@ -635,7 +635,7 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
         ("nth_value", [value, number]) => {
             let number = whole(number, scope)?;
             if types::constant(&number).is_some_and(|number| number < 1) {
-                return unsupported(format!("`{expr}`, because rows are counted from 1"));
+                return unsupported(format!("`{expr}` (rows are counted from 1)"));
             }
             of(WindowPlace::Nth(number), value, ignores_nulls, scope)
         }
@@ -643,7 +643,7 @@ fn value_of(expr: &ast::Expr, plain: ast::Function, nulls: Option<NullTreatment>
             let rows = others.first().map_or(Ok(Expr::constant(1, Type::Int32)), |rows| whole(rows, scope))?;
             let otherwise = others.get(1).copied();
             if ignores_nulls && types::constant(&rows).is_none() {
-                return unsupported(format!("`{expr}`, because the number of rows has to be a constant if nulls are ignored"));
+                return unsupported(format!("`{expr}` (with `IGNORE NULLS`, the number of rows must be a constant)"));
             }
             let rows = if name == "lag" { rows } else { types::negative(rows)? };
             let mut values = alternatives(&[Some(*value), otherwise], scope)?.into_iter();
@@ -679,7 +679,7 @@ fn frame(window: &WindowSpec, scope: &mut dyn Scope, key: Option<(&SortKey, usiz
         WindowFrameUnits::Groups => FrameUnits::Groups,
     };
     if units == FrameUnits::Groups && !has_order {
-        return unsupported(format!("`({window})`, because groups need an order"));
+        return unsupported(format!("`({window})` (`GROUPS` needs `ORDER BY`)"));
     }
     let (last, excluded) = without_mark(frame.end_bound.as_ref().unwrap_or(&WindowFrameBound::CurrentRow));
     // As in standard SQL, this doesn't depend on the numbers.
@@ -691,7 +691,7 @@ fn frame(window: &WindowSpec, scope: &mut dyn Scope, key: Option<(&SortKey, usiz
         WindowFrameBound::Following(None) => 4,
     };
     if place(&frame.start_bound) > place(&last) || place(&frame.start_bound) == 4 || place(&last) == 0 {
-        return unsupported(format!("`({window})`, because the frame ends before it starts"));
+        return unsupported(format!("`({window})` (frame ends before it starts)"));
     }
     let mut end = |bound: &WindowFrameBound, is_start: bool| {
         let (offset, is_before) = match bound {
@@ -703,14 +703,14 @@ fn frame(window: &WindowSpec, scope: &mut dyn Scope, key: Option<(&SortKey, usiz
         if let Some((key, among)) = key {
             let has_current_row = is_before == is_start;
             let Some((key, limit, is_next)) = limit(key, offset, is_before, has_current_row, scope)? else {
-                return unsupported(format!("`({window})`, because offsets of `RANGE` have to be constants that aren't negative, and that can be added to the key"));
+                return unsupported(format!("`({window})` (`RANGE` offset must be a non-negative constant that fits the key)"));
             };
             return Ok(FrameEnd::Limit(Box::new(FrameLimit { key, among, limit, is_after: is_start == is_next, has_current_row })));
         }
         let value = expression(offset, scope)?;
         match types::constant(&value).filter(|_| matches!(value.ty, Type::Int32 | Type::Int64)) {
             Some(offset @ 0..) => Ok(FrameEnd::Offset(if is_before { -offset } else { offset })),
-            _ => unsupported(format!("`({window})`, because the number of rows has to be a constant that isn't negative")),
+            _ => unsupported(format!("`({window})` (number of rows must be a non-negative constant)")),
         }
     };
     let (start, end) = (end(&frame.start_bound, true)?, end(&last, false)?);
@@ -739,7 +739,7 @@ fn limit(key: &SortKey, offset: &ast::Expr, is_before: bool, has_current_row: bo
         // Around a change of the offset, a day before a moment can be later than a day before the next one. So the frame would have to move back.
         let has_days = interval.known().is_some_and(|known| known.months != 0 || known.days != 0);
         if has_days && value.ty.zone().is_some_and(|zone| zone.only_offset().is_none()) {
-            return unsupported(format!("a frame with `{offset}` for timestamps with a time zone, because not all days have the same length. A number of hours works, and so does casting them to TIMESTAMP"));
+            return unsupported(format!("a frame with `{offset}` for timestamps with a time zone (days differ in length). Use hours, or cast to TIMESTAMP"));
         }
         let limit = days::moved(value.clone(), if op == Arithmetic::Subtract { interval.negated() } else { interval });
         // A date becomes a timestamp if the interval has a time.

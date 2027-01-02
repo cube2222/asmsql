@@ -137,7 +137,7 @@ pub fn best_by(on: Option<&Expr>, [left, right]: [&BTreeSet<usize>; 2], between_
     }
     let [(by, is_largest)] = &found[..] else {
         let count = if found.is_empty() { "without an inequality" } else { "with several inequalities" };
-        return unsupported(format!("an `ASOF JOIN` {count} between both tables. It needs exactly one, such as `a.time >= b.time`"));
+        return unsupported(format!("an `ASOF JOIN` {count} between both tables. Use exactly one, such as `a.time >= b.time`"));
     };
     if by.ty.is_text() && by.ty != Type::Text {
         return unsupported(format!("an `ASOF JOIN` by {}", by.ty.name()));

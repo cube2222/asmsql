@@ -1,6 +1,6 @@
 //! The type `UUID`, compared with DuckDB. What PostgreSQL returns is written here, where it's something else or where DuckDB can't do it.
 
-use super::common::{Cell, Directory, InTime, Random, Row, all_on_disk, check_any_order, duckdb, expected, grouping_engines, make_engine, options, results, sorting_engines};
+use super::common::{Cell, Directory, InTime, Random, Row, all_on_disk, check_any_order, duckdb, expected, grouping_engines, is_changed_by, make_engine, options, results, sorting_engines};
 use compiler::uuid;
 use runtime::{ByCode, Engine, GroupOptions, MemoryColumn, MemoryTable, Options, Type, Zone, rows_by_code};
 use std::{path::Path, process::Command};
@@ -57,19 +57,19 @@ fn what_is_an_error() {
         (format!("SELECT '{ID}-'::UUID"), "to UUID"),
         (format!("SELECT ' {ID}'::UUID"), "to UUID"),
         ("SELECT X'0011'::UUID".into(), "a UUID has exactly 16 bytes"),
-        (format!("SELECT '{ID}'::UUID LIKE 'a0%'"), "`id::VARCHAR` makes a text of it"),
-        (format!("SELECT '{ID}'::UUID ~ 'a0'"), "`id::VARCHAR` makes a text of it"),
-        (format!("SELECT upper('{ID}'::UUID)"), "`id::VARCHAR` makes a text of it"),
-        ("SELECT replace(uuid(), '-', '')".into(), "`id::VARCHAR` makes a text of it"),
-        (format!("SELECT length('{ID}'::UUID)"), "`id::VARCHAR` makes a text of it"),
-        (format!("SELECT substring('{ID}'::UUID, 1, 3)"), "`id::VARCHAR` makes a text of it"),
+        (format!("SELECT '{ID}'::UUID LIKE 'a0%'"), "Cast it: `id::VARCHAR`"),
+        (format!("SELECT '{ID}'::UUID ~ 'a0'"), "Cast it: `id::VARCHAR`"),
+        (format!("SELECT upper('{ID}'::UUID)"), "Cast it: `id::VARCHAR`"),
+        ("SELECT replace(uuid(), '-', '')".into(), "Cast it: `id::VARCHAR`"),
+        (format!("SELECT length('{ID}'::UUID)"), "Cast it: `id::VARCHAR`"),
+        (format!("SELECT substring('{ID}'::UUID, 1, 3)"), "Cast it: `id::VARCHAR`"),
         (format!("SELECT '{ID}'::UUID::BIGINT"), "casting UUID to BIGINT"),
         ("SELECT 1::UUID".into(), "casting INTEGER to UUID"),
         ("SELECT DATE '2024-01-01'::UUID".into(), "casting DATE to UUID"),
         (format!("SELECT '{ID}'::UUID = 1"), "comparing"),
         (format!("SELECT sum('{ID}'::UUID)"), "sum"),
-        ("SELECT uuid_extract_version(5)".into(), "that's a INTEGER, and not a UUID"),
-        ("SELECT uuid_extract_version(s) FROM t".into(), "that's a VARCHAR, and not a UUID"),
+        ("SELECT uuid_extract_version(5)".into(), "of INTEGER, which isn't a UUID"),
+        ("SELECT uuid_extract_version(s) FROM t".into(), "of VARCHAR, which isn't a UUID"),
     ] {
         let error = engine.query(&sql).err().unwrap_or_else(|| panic!("{sql} doesn't fail")).to_string();
         assert!(error.contains(part), "{sql}: {error}");
@@ -169,7 +169,7 @@ fn halves_as_keys() {
     engine.add("t", table);
     let splits = |sql: &str| {
         let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        result.record.iter().any(|note| note.text.contains("has halves of UUIDs as its keys"))
+        is_changed_by(&result, "UUIDs as two integers")
     };
     for sql in ["SELECT a, count(*) FROM t GROUP BY a", "SELECT DISTINCT a, n % 2 FROM t", "SELECT n FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a LIMIT 5", "SELECT a, sum(n) AS s FROM t GROUP BY a ORDER BY s LIMIT 5"] {
         assert!(splits(sql), "{sql}");

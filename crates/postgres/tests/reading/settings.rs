@@ -214,26 +214,26 @@ fn errors() {
         ("postgres://h/x?password=x&hunter2", "has no value"),
         ("postgres://h/x?password=x&hunter2=5", "a setting that PostgreSQL doesn't know"),
         ("postgres://h/x?sslmod=require", "a setting called `sslmod` that"),
-        ("postgres://h/x?service=nothing", "there's no service `nothing`. It could be in `"),
+        ("postgres://h/x?service=nothing", "there is no service `nothing` in `"),
         ("postgres://h/x?service=no-sign", "line 2 of `"),
-        ("postgres://h/x?service=space", "something in line 4 that isn't a setting"),
-        ("postgres://h/x?service=within", "something in line 6 that isn't a setting"),
+        ("postgres://h/x?service=space", "invalid setting in line 4"),
+        ("postgres://h/x?service=within", "invalid setting in line 6"),
         ("postgres://h/x?service=ldap", "LDAP"),
-        ("postgres://h/x?service=unsupported", "don't check whether a certificate was revoked"),
-        ("postgres://h/x?sslcert=x", "`sslcert` from the URL isn't supported, because we can't log in with a certificate"),
+        ("postgres://h/x?service=unsupported", "certificate revocation"),
+        ("postgres://h/x?sslcert=x", "`sslcert` from the URL isn't supported (client certificates)"),
         ("postgres://h/x?requirepeer=postgres", "isn't supported"),
-        ("postgres://h/x?gssencmode=require", "Kerberos"),
-        ("postgres://h/x?sslmode=always", "`sslmode` from the URL has to be one of `prefer`, `disable`"),
+        ("postgres://h/x?gssencmode=require", "Use `sslmode`"),
+        ("postgres://h/x?sslmode=always", "`sslmode` from the URL must be one of `prefer`, `disable`"),
         ("postgres://h/x?ssl=yes", "a setting called `ssl` that"),
         ("postgres://h/x?sslrootcert=system&sslmode=require", "needs `sslmode=verify-full`"),
-        ("postgres://h/x?sslnegotiation=direct", "needs `sslmode=require` or more"),
-        ("postgres://h/x?ssl_max_protocol_version=TLSv1.1&ssl_min_protocol_version=TLSv1", "no version of TLS left"),
-        ("postgres://h/x?require_auth=gss", "no way to log in that's supported"),
-        ("postgres://h/x?require_auth=md5,!none", "with and without a `!`"),
-        ("postgres://h/x?require_auth=magic", "isn't a way to log in"),
+        ("postgres://h/x?sslnegotiation=direct", "needs `sslmode=require` or stricter"),
+        ("postgres://h/x?ssl_max_protocol_version=TLSv1.1&ssl_min_protocol_version=TLSv1", "no TLS version left"),
+        ("postgres://h/x?require_auth=gss", "no supported method"),
+        ("postgres://h/x?require_auth=md5,!none", "with and without `!`"),
+        ("postgres://h/x?require_auth=magic", "unknown method"),
         ("postgres://h/x?connect_timeout=soon", "a number of seconds"),
         ("postgres://h/x?hostaddr=h", "an IP address"),
-        ("postgres://a,b/x?port=1,2,3", "there are 2 servers"),
+        ("postgres://a,b/x?port=1,2,3", "needs 2 values, one for each server"),
         ("postgres://h:0/x", "from 1 to 65535"),
         ("postgres://h:65536/x", "from 1 to 65535"),
         ("postgres://[::1/x", "brackets"),
@@ -249,7 +249,7 @@ fn errors() {
     let settings = Settings::new("postgres://anna:hunter2@h/x", "test", &environment).unwrap();
     assert!(!format!("{settings:?} {:#?}", settings).contains("hunter2") && format!("{settings:?}").contains("(secret)"));
     let nobody = Environment { user: None, ..home.with(&[]) };
-    assert!(Settings::new("postgres://h", "test", &nobody).unwrap_err().to_string().contains("as which user"));
+    assert!(Settings::new("postgres://h", "test", &nobody).unwrap_err().to_string().contains("no user name"));
     // A variable that's unsafe to ignore is an error, and others don't matter.
     assert!(Settings::new("postgres://h", "test", &home.with(&[("PGSSLCRL", "x")])).unwrap_err().to_string().contains("`sslcrl` from `PGSSLCRL` isn't supported"));
     assert!(Settings::new("postgres://h", "test", &home.with(&[("PGSSLCERT", "x")])).is_ok());

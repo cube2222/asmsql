@@ -41,9 +41,9 @@ use split::{After, Before, Joined, Piece, STATES, Split, State};
 use futures_util::{StreamExt, stream};
 use kernels::{decompress::{self, Decompressor}, generate::lines::{Converter, LINES_SLACK, NullsFn}};
 use extension::{
-    BoxFuture, Budget, BufferPool, Bytes, Column, Counted, Detailed, Error, Estimate, Facts, Fetch, Fetched, FileFormat, GivenOption, Memory, Names, NeededFiles,
+    BoxFuture, Budget, BufferPool, Bytes, Column, Counted, Detail, Detailed, Error, Estimate, Facts, Fetch, Fetched, FileFormat, GivenOption, Memory, Names, NeededFiles,
     NewTable, OpenFile, Opener, Part, PassOn, Progress, ReadAs, ReadMemory, ReadWith, Reader, Reading, Result, START_MEMORY, Sample, Schema, Storage, Table, Thread,
-    Wanted, WrongOption, catch, grouped,
+    Share, Wanted, WrongOption, catch,
 };
 use std::{
     any::Any,
@@ -757,10 +757,10 @@ impl LineTable {
     }
 
     /// For the record of a statement: how much of it a scan reads, unless it ends early.
-    fn reading(&self, needed: &[bool]) -> String {
-        let bytes: u64 = self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| file.size).sum();
+    fn reading(&self, needed: &[bool]) -> Detail {
+        let bytes = self.files.iter().zip(needed).filter(|(_, needed)| **needed).map(|(file, _)| file.size).sum();
         let count = needed.iter().filter(|needed| **needed).count();
-        format!("  reading {}{}: {} of {} files, {:.1} MB", self.files[0].storage.name(), if self.files.len() > 1 { " and others" } else { "" }, grouped(count), grouped(self.files.len()), bytes as f64 / 1e6)
+        Detail::Read { files: Share::new(count, self.files.len()), pieces: None, columns: None, bytes }
     }
 
     /// Makes the pieces one at a time, because a large file can have many small ones, and often the first ones are enough. Those of [streams](Self::streams) aren't there.
@@ -1028,7 +1028,7 @@ impl<'a> Scan<'a> {
         let mut find_row = || {
             let mut bytes = joined.bytes();
             if bytes.len() > u32::MAX as usize {
-                return Err(self.error(file, joined.start, "this line has more than 4 GB"));
+                return Err(self.error(file, joined.start, "line is larger than 4 GB"));
             }
             if joined.ends_in == self.pieces.count(self.table.files[file].size)
                 && let Some((what, is_about_line)) = format.missing(self.files[file].split.end())

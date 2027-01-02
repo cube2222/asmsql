@@ -56,7 +56,7 @@ pub use plan::{
 };
 pub use print::{NumberForm, parts_of_interval, printed, unsigned, write_interval, write_value};
 pub use zones::{Stretches, ZoneFunction, ZoneKind, printed_offset};
-pub use optimizer::{AddedFilter, ComparingPairs, FrontEnd, GroupingTables, MadeTable, KeyCount, LargePlan, Later, Linking, CanHelp, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
+pub use optimizer::{AddedFilter, ComparingPairs, Decision, Description, FrontEnd, GaveUp, GroupingTables, MadeTable, KeyCount, LargePlan, Later, Linking, CanHelp, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files, short_names};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};
@@ -74,15 +74,15 @@ pub use windows::{AddedUp, KeyEnd, MOST_LEVELS, WindowFn, WindowKernel, WindowSt
 pub enum Error {
     #[error(transparent)]
     Syntax(#[from] sqlparser::parser::ParserError),
-    #[error("`{0}` needs quotes, as in `FROM '{0}'`")]
+    #[error("`{0}` needs quotes: `FROM '{0}'`")]
     NeedsQuotes(String),
-    #[error("a `/*` without quotes starts a comment, so paths such as `'folder/*.csv'` need them")]
+    #[error("`/*` starts a comment. Put the path in quotes: `'folder/*.csv'`")]
     StartsComment,
     #[error("not supported: {0}")]
     Unsupported(String),
-    #[error("there's no type `JSONB`, only `JSON`, which compares values by how they're written")]
+    #[error("there is no type `JSONB`. Use `JSON`, which compares values as text")]
     NoJsonb,
-    #[error("there's no `{name}`, only `{other}`, because there's no type `JSONB`. `JSON` compares values by how they're written")]
+    #[error("there is no function `{name}`. Use `{other}`, where values are compared as text")]
     NoJsonbFunction { name: String, other: String },
     #[error("in {name}: {error}")]
     InFile { name: String, error: Box<Error> },
@@ -90,41 +90,41 @@ pub enum Error {
     UnknownView(String),
     #[error("there is no temporary table `{0}`")]
     UnknownTemporary(String),
-    #[error("the table has {0} names for its columns, but the query only returns {1}")]
+    #[error("{0} column names for a query with {1} columns")]
     TooManyNames(usize, usize),
     #[error("there is no column `{0}`")]
     UnknownColumn(String),
-    #[error("the name `{0}` is ambiguous, because several tables or columns have it")]
+    #[error("`{0}` is ambiguous")]
     AmbiguousName(String),
-    #[error("the name `{name}` is ambiguous, because several columns of {of} have it. In there, all but one of them need another name, such as with `AS`, or can be left out")]
+    #[error("`{name}` is ambiguous: {of} has several columns with that name. Rename them with `AS`")]
     SameNames { name: String, of: String },
-    #[error("column `{0}` is neither in `GROUP BY` nor in an aggregate")]
+    #[error("column `{0}` must be in `GROUP BY` or in an aggregate")]
     NotGrouped(String),
     #[error("there is no window `{0}`")]
     UnknownWindow(String),
-    #[error("one side of `UNION`, `INTERSECT` or `EXCEPT` has {0} columns, and the other one {1}")]
+    #[error("the sides of `UNION`, `INTERSECT` or `EXCEPT` have {0} and {1} columns")]
     DifferentColumns(usize, usize),
     #[error("{0}")]
     DifferentRounds(String),
-    #[error("a recursion never ends, because its second part always returns rows, whatever is in the ones before. A `LIMIT` in the query around it can stop it")]
+    #[error("infinite recursion: the recursive part always returns rows. Add a condition to it, or a `LIMIT` to the outer query")]
     Endless,
-    #[error("a `CASE`, `coalesce`, `AND` or `OR` is too large to plan. Its conditions are repeated within each text or list in it that can fail, and there are too many of these within each other")]
+    #[error("too many nested `CASE`, `coalesce`, `AND` or `OR` around texts or lists that can fail")]
     TooLarge,
-    #[error("expressions or subqueries are too deep, because more than {most} of them are within each other. Any number of conditions with `AND` or `OR` in between only counts as one", most = front_end::DEEPEST)]
+    #[error("expressions or subqueries are nested more than {most} levels deep", most = front_end::DEEPEST)]
     TooDeep,
-    #[error("a subquery that's used as a value has more than one row")]
+    #[error("scalar subquery returned more than one row")]
     SeveralRows,
-    #[error("the result of a sum doesn't fit in 64 bits")]
+    #[error("sum doesn't fit in 64 bits")]
     SumOverflow,
-    #[error("the result of a calculation or a cast is out of range for its type")]
+    #[error("result is out of range for its type")]
     OutOfRange,
-    #[error("a number is divided by 0")]
+    #[error("division by zero")]
     DivisionByZero,
-    #[error("cannot convert {0}. `TRY_CAST` would give null instead")]
+    #[error("cannot convert {0}. Use `TRY_CAST` to get NULL instead")]
     NotConverted(String),
     #[error("{0}")]
     NoResult(String),
-    #[error("{0} isn't valid JSON. To compare a value in JSON with text, use `->>`")]
+    #[error("{0} isn't valid JSON. Use `->>` to compare JSON with text")]
     NotJson(String),
 }
 

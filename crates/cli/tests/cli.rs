@@ -68,7 +68,7 @@ fn tables_in_a_terminal() {
     let folder = std::env::temp_dir();
     let long = format!("SELECT WatchID, UserID, URLHash, RefererHash, SearchPhrase FROM '{}' ORDER BY ALL LIMIT 900000", data("hits/hits_0.parquet"));
     let [in_memory, on_disk] = [&[][..], &["--query-memory", "40", "--spill", folder.to_str().unwrap()]].map(|args| without_time(in_terminal(100, false, &[args, &[&long]].concat())));
-    assert!(in_memory == on_disk && in_memory.contains("… 899,960 rows in between") && in_memory.lines().count() == 45, "{in_memory}\n{on_disk}");
+    assert!(in_memory == on_disk && in_memory.contains("… 899,960 more rows") && in_memory.lines().count() == 45, "{in_memory}\n{on_disk}");
 }
 
 #[test]
@@ -89,10 +89,10 @@ fn groups() {
     let output = asmsql(&["--query-memory", "0", &sql]);
     let text = String::from_utf8(output.stderr).unwrap();
     // With an idea what to do about it, but only if that isn't done already.
-    assert!(text.starts_with("error: the query needs more than the limit of 0 MB of memory\nWith `--spill <folder>`, "), "{text}");
+    assert!(text.starts_with("error: query exceeded the memory limit of 0 MB\nhint: use --spill DIR "), "{text}");
     let folder = std::env::temp_dir();
     let output = asmsql(&["--query-memory", "0", "--spill", folder.to_str().unwrap(), &sql]);
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: the query needs more than the limit of 0 MB of memory\n`--query-memory <MB>` changes the limit.\n");
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: query exceeded the memory limit of 0 MB\nhint: raise the limit with --query-memory MB\n");
 }
 
 #[test]
@@ -119,12 +119,12 @@ fn results_on_disk() {
     let expected = run(&[]);
     assert!(expected.status.success() && expected.stdout.iter().filter(|byte| **byte == b'\n').count() == 900_001);
     let too_large = String::from_utf8(run(&["--query-memory", "40"]).stderr).unwrap();
-    assert!(too_large.starts_with("error: the query needs more than"), "{too_large}");
+    assert!(too_large.starts_with("error: query exceeded the memory limit"), "{too_large}");
     let folder = std::env::temp_dir();
     let output = run(&["--query-memory", "40", "--spill", folder.to_str().unwrap()]);
     assert!(output.status.success() && output.stdout == expected.stdout, "{}", String::from_utf8_lossy(&output.stderr));
     let output = run(&["--query-memory", "40", "--spill", folder.to_str().unwrap(), "--spill-limit", "5"]);
-    assert_eq!(String::from_utf8_lossy(&output.stderr), "error: the query needs more than the limit of 5 MB of the disk\n`--spill-limit <MB>` changes the limit.\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "error: query exceeded the disk limit of 5 MB\nhint: raise the limit with --spill-limit MB\n");
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn errors() {
     for (sql, message) in [
         ("SELECT count(*) FROM nothing", "error: there is no table `nothing`\n"),
         ("SELECT count(*) FROM 'nothing.parquet'", "error: there is no file `nothing.parquet`\n"),
-        (&format!("SELECT sum(URL) FROM '{hits}'"), "error: not supported: `sum(URL)`, because it's of VARCHAR\n"),
+        (&format!("SELECT sum(URL) FROM '{hits}'"), "error: not supported: `sum(URL)` of VARCHAR\n"),
         (&format!("SELECT sum(nope) FROM '{hits}'"), "error: there is no column `nope`\n"),
     ] {
         let output = asmsql(&[sql]);
@@ -172,7 +172,7 @@ fn what_runs_before_each_call() {
     let error = run(&["SELECT 1"]);
     assert!(error.starts_with(&format!("error: in {}: ", file.display())) && error.contains("Line: 2"), "{error}");
     // Nobody else should read passwords.
-    let warning = format!("warning: others can read {0}, which has a password. `chmod 600 {0}` changes that.\n", file.display());
+    let warning = format!("warning: {0} has a password and is readable by other users. Run `chmod 600 {0}`.\n", file.display());
     for (sql, has_password) in [("ATTACH 'x://me:secret@there/shop' AS shop", true), ("ATTACH 'x://there/shop?password=secret' AS shop", true), ("ATTACH 'x://me@there:5432/shop' AS shop", false)] {
         write(sql, 0o600);
         let error = run(&["SELECT 1"]);
@@ -250,7 +250,7 @@ fn files_with_lines() {
     let later = format!("SELECT * FROM '{}'", directory.join("later.csv").display());
     assert_eq!(String::from_utf8(asmsql(&[&later]).stdout).unwrap(), "x\n1\n2\nx\n");
     let message = String::from_utf8(asmsql(&["--sample", "2", &later]).stderr).unwrap();
-    assert!(message.ends_with("later.csv, line 4 (byte 6): column `x` only has whole numbers in the first rows, but this is `x`\n"), "{message}");
+    assert!(message.ends_with("later.csv, line 4 (byte 6): column `x` has whole numbers in the first rows, but here `x`\n"), "{message}");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -296,12 +296,12 @@ fn file_names_without_quotes() {
         ("SELECT count(*) FROM nothing.parquet", "error: there is no file `nothing.parquet`\n"),
         ("SELECT count(*) FROM 'no*.csv'", "error: there is no file `no*.csv`\n"),
         ("SELECT count(*) FROM orders.xyz", "error: there is no table `orders.xyz`\n"),
-        ("SELECT count(*) FROM my-file.csv", "error: `my-file.csv` needs quotes, as in `FROM 'my-file.csv'`\n"),
-        ("SELECT count(*) FROM orders.csv JOIN 2024.csv USING (id)", "error: `2024.csv` needs quotes, as in `FROM '2024.csv'`\n"),
-        ("SELECT count(*) FROM (SELECT * FROM logs/a.csv)", "error: `logs/a.csv` needs quotes, as in `FROM 'logs/a.csv'`\n"),
-        ("SELECT count(*) FROM ../a-b/x.json.gz", "error: `../a-b/x.json.gz` needs quotes, as in `FROM '../a-b/x.json.gz'`\n"),
-        ("DESCRIBE s3://bucket/a.parquet", "error: `s3://bucket/a.parquet` needs quotes, as in `FROM 's3://bucket/a.parquet'`\n"),
-        ("SELECT count(*) FROM logs/*.csv", "error: a `/*` without quotes starts a comment, so paths such as `'folder/*.csv'` need them\n"),
+        ("SELECT count(*) FROM my-file.csv", "error: `my-file.csv` needs quotes: `FROM 'my-file.csv'`\n"),
+        ("SELECT count(*) FROM orders.csv JOIN 2024.csv USING (id)", "error: `2024.csv` needs quotes: `FROM '2024.csv'`\n"),
+        ("SELECT count(*) FROM (SELECT * FROM logs/a.csv)", "error: `logs/a.csv` needs quotes: `FROM 'logs/a.csv'`\n"),
+        ("SELECT count(*) FROM ../a-b/x.json.gz", "error: `../a-b/x.json.gz` needs quotes: `FROM '../a-b/x.json.gz'`\n"),
+        ("DESCRIBE s3://bucket/a.parquet", "error: `s3://bucket/a.parquet` needs quotes: `FROM 's3://bucket/a.parquet'`\n"),
+        ("SELECT count(*) FROM logs/*.csv", "error: `/*` starts a comment. Put the path in quotes: `'folder/*.csv'`\n"),
         ("SELECT 5 AS n /* never ends", "error: sql parser error: Unexpected EOF while in a multi-line comment at Line: 1, Column: 28\n"),
     ] {
         assert_eq!(run(sql), expected, "{sql}");
@@ -321,7 +321,7 @@ fn several_statements() {
     let (code, output, _) = run("SELECT 1 AS a; SELEC 2");
     assert_eq!((code, &output[..]), (Some(1), ""));
     assert_eq!(run("DESCRIBE SELECT 1.5 AS x").1, "column_name\tcolumn_type\nx\tDECIMAL(2,1)\n");
-    assert!(run("EXPLAIN SELECT count(*) FROM range(10)").1.contains("total: count(*)"));
+    assert!(run("EXPLAIN SELECT count(*) FROM range(10)").1.contains("aggregate: count(*)"));
 }
 
 /// What another program writes to us is a file, too.

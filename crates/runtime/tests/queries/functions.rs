@@ -405,8 +405,8 @@ fn functions_of_text() {
     };
     assert_eq!(wrong("SELECT substring(s, 1, n) FROM t"), "the length of a substring is negative");
     assert_eq!(wrong("SELECT substring(s, 1, -1) FROM t"), "the length of a substring is negative");
-    assert_eq!(wrong("SELECT split_part(s, ',', n) FROM t"), "the parts of `split_part` are counted from 1, so there's none with the number 0");
-    assert_eq!(wrong("SELECT split_part(s, ',', 0) FROM t"), "the parts of `split_part` are counted from 1, so there's none with the number 0");
+    assert_eq!(wrong("SELECT split_part(s, ',', n) FROM t"), "parts of `split_part` are counted from 1");
+    assert_eq!(wrong("SELECT split_part(s, ',', 0) FROM t"), "parts of `split_part` are counted from 1");
     for sql in ["repeat(s, 1000000000000)", "repeat(s, n * 100000000)", "repeat('x', 10000000000)", "repeat(s, 500000000)", "lpad(s, i * 1000000000000, 'ab')"] {
         assert_eq!(wrong(&format!("SELECT {sql} FROM t WHERE i IN (1, 6)")), "`repeat` would make a text of more than 1 GB", "{sql}");
     }

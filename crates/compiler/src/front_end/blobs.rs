@@ -23,7 +23,7 @@ pub fn of_text(value: Expr) -> Result<Expr> {
 /// `X'00ff'`
 pub fn of_digits(digits: &str) -> Result<Expr> {
     if !Encoding::Hex.simple_is_encoded(digits.as_bytes()) {
-        return unsupported(format!("`X'{digits}'`. It needs pairs of hexadecimal digits"));
+        return unsupported(format!("`X'{digits}'` (must be pairs of hexadecimal digits)"));
     }
     Ok(known(&Encoding::Hex.simple_decode(digits.as_bytes())))
 }
@@ -70,7 +70,7 @@ pub fn expected(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> R
         _ if types::is_null(&known) => Ok(Expr::null(Type::Blob)),
         Type::Blob => Ok(known),
         _ if string(value).is_some() => types::cast(known, Type::Blob),
-        ty => unsupported(format!("`{expr}`, because `{value}` is a {ty}, and not a BLOB")),
+        ty => unsupported(format!("`{expr}` (`{value}` is {ty}, not BLOB)")),
     }
 }
 
@@ -83,5 +83,5 @@ pub fn is_utf8(encoding: &ast::Expr) -> bool {
 pub fn characters(bytes: Expr, or_null: bool) -> Result<Expr> {
     let text = bytes.as_text(Type::Text);
     let is_right = Expr::of_text(TextFunction::IsUtf8, text.clone());
-    if or_null { Ok(Expr::case(is_right, text, Expr::null(Type::Text))) } else { unless(is_right.negated(), "bytes aren't valid UTF-8, so they are no text", text) }
+    if or_null { Ok(Expr::case(is_right, text, Expr::null(Type::Text))) } else { unless(is_right.negated(), "bytes aren't valid UTF-8", text) }
 }

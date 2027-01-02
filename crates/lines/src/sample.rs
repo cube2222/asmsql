@@ -295,7 +295,7 @@ async fn read_file(LineFile { storage, size }: &LineFile, lines: usize, start: O
                     return Ok(());
                 }
                 found += add(&mut bytes, output.to_vec());
-                require(found > 0 || bytes.len() < LONGEST_LINE, "there's no end of a line in the first GB of the compressed file");
+                require(found > 0 || bytes.len() < LONGEST_LINE, "no line break in the first GB of the compressed file");
             }
             // There may be more.
             is_whole = false;

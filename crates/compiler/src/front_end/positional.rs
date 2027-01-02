@@ -39,7 +39,7 @@ pub fn as_full_joins(query: &mut ast::Query, new_place: &mut dyn FnMut() -> Loca
             continue;
         }
         if !table.joins.iter().all(is_positional) {
-            return unsupported("a `POSITIONAL JOIN` next to other joins. A subquery can have one of them");
+            return unsupported("a `POSITIONAL JOIN` next to other joins. Put one of them into a subquery");
         }
         has_any = true;
         number_rows(&mut table.relation, new_place());

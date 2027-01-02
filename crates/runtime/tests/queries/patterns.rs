@@ -119,15 +119,15 @@ fn what_does_not_work() {
     let mut engine = make_engine(Options { threads: 2, ..Default::default() });
     engine.add("t", table(&[TestColumn::new("x", Type::Int64, vec![Some(1)], false), text_column("s", &[Some("a".into())])]));
     check_errors_of(&engine, &[
-        ("SELECT s LIKE ANY (SELECT 'a%') FROM t", "`EXISTS (SELECT 1 FROM ... WHERE text LIKE pattern)` works"),
-        ("SELECT s GLOB s FROM t", "its pattern isn't a constant"),
-        ("SELECT s GLOB '[a' FROM t", "has no `]`"),
+        ("SELECT s LIKE ANY (SELECT 'a%') FROM t", "Use `EXISTS (SELECT 1 FROM ... WHERE text LIKE pattern)`"),
+        ("SELECT s GLOB s FROM t", "pattern must be a constant"),
+        ("SELECT s GLOB '[a' FROM t", "`[` without `]`"),
         ("SELECT x FROM t FETCH FIRST 2 ROWS WITH TIES", "without an `ORDER BY`"),
         ("SELECT x FROM t ORDER BY x FETCH FIRST 2 PERCENT ROWS ONLY", "only a number of rows"),
-        ("SELECT * FROM t ORDER BY 1 FETCH FIRST 2 ROWS WITH TIES", "it isn't clear which column that is"),
+        ("SELECT * FROM t ORDER BY 1 FETCH FIRST 2 ROWS WITH TIES", "ambiguous column"),
         ("SELECT * FROM t JOIN t AS u USING (x) POSITIONAL JOIN t AS v", "next to other joins"),
-        ("SELECT try(9223372036854775807 * x) FROM t", "only possible for casts"),
-        ("SELECT try(coalesce(s::INTEGER, 0)) FROM t", "only possible for casts"),
+        ("SELECT try(9223372036854775807 * x) FROM t", "only works for casts"),
+        ("SELECT try(coalesce(s::INTEGER, 0)) FROM t", "only works for casts"),
         ("SELECT '170141183460469231731687303715884105727'::HUGEINT", "cannot convert"),
         ("SELECT 5::UHUGEINT", "the type UHUGEINT"),
     ]);

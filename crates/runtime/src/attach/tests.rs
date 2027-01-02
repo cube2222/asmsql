@@ -97,7 +97,7 @@ impl Source for Attached {
                     Asked::Table(name) => (&name.last().expect("it has a name")[..], ""),
                     Asked::Query(query) => query.split_once(char::is_whitespace).unwrap_or((query, "")),
                 };
-                let (parts, fails) = last.trim_start_matches("fails_").parse().map(|parts| (parts, last.starts_with("fails_").then_some(1))).map_err(|_| Error::Unreadable(format!("there's no table `{last}`")))?;
+                let (parts, fails) = last.trim_start_matches("fails_").parse().map(|parts| (parts, last.starts_with("fails_").then_some(1))).map_err(|_| Error::Unreadable(format!("there is no table `{last}`")))?;
                 server.open.fetch_add(1, SeqCst);
                 Ok(Arc::new(OnServer(Arc::new(FromServer { parts, fails, ..FromServer::default() }), server.clone(), more.into())) as _)
             };
@@ -191,7 +191,7 @@ fn what_goes_wrong() {
     let engine = server.engine();
     let with_error = |sql: &str| run(&engine, sql).unwrap_err();
     // The source is always finished, and passwords never show up.
-    assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.nothing")), "there's no table `nothing`");
+    assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.nothing")), "there is no table `nothing`");
     assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
     assert_eq!(with_error(&format!("{ATTACH}SELECT sum(a) FROM one.fails_5")), "the server is gone");
     assert_eq!(server.take().last().unwrap(), "one: finish, 0 open");
@@ -201,12 +201,12 @@ fn what_goes_wrong() {
         ("ATTACH 'other://me:secret@x' AS o", "`ATTACH` of this kind of URL. There's `server://`, `srv://`"),
         ("ATTACH 'me:secret' AS o", "`ATTACH` of anything but a URL. There's `server://`, `srv://`"),
         ("ATTACH 'server://x' AS o (CONNECTIONS 0)", "this value for `connections` of `ATTACH`. There has to be at least one"),
-        ("ATTACH 'server://x' AS o (SPEED 1)", "the option `speed` of `ATTACH`. There are connections, schema, read_only, type"),
+        ("ATTACH 'server://x' AS o (SPEED 1)", "the option `speed` of `ATTACH`. Options: connections, schema, read_only, type"),
         ("ATTACH 'server://x' AS o (THREADS 1, CONNECTIONS 2)", "`ATTACH` with `connections` twice"),
         ("ATTACH 'server://x' AS o (READ_ONLY false)", "writing to something that was attached"),
-        ("ATTACH 'server://x' AS o (TYPE other)", "this `TYPE` of `ATTACH`, because its URL is of another one"),
-        ("ATTACH 'server://x' AS o; ATTACH 'server://y' AS O", "`ATTACH` with the same name twice. `DETACH` makes room for another one"),
-        ("ATTACH 'server://x'", "`ATTACH` without `AS` after the URL. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'server://x' AS o (TYPE other)", "this `TYPE` of `ATTACH` (the URL has another one)"),
+        ("ATTACH 'server://x' AS o; ATTACH 'server://y' AS O", "`ATTACH` with the same name twice. Use `DETACH` first"),
+        ("ATTACH 'server://x'", "`ATTACH` without `AS` after the URL. Use `ATTACH 'postgres://...' AS shop`"),
     ] {
         assert_eq!(with_error(&format!("{sql}; SELECT 1")), format!("not supported: {expected}"), "{sql}");
     }
@@ -215,7 +215,7 @@ fn what_goes_wrong() {
     server.take();
     assert!(with_error(&format!("{ATTACH}SELECT * FROM 'one.csv'")).contains("one.csv"));
     assert_eq!(server.take().len(), 2);
-    assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.csv")), "there's no table `csv`");
+    assert_eq!(with_error(&format!("{ATTACH}SELECT * FROM one.csv")), "there is no table `csv`");
     assert_eq!(rows_of(&engine, "SELECT 1"), [[Some("1".to_string())]]);
 }
 
@@ -244,13 +244,13 @@ fn before_everything_else() {
         ("CREATE TEMP TABLE t AS SELECT * FROM wrong", "in the view `wrong` of init.sql: there is no column `b`"),
         ("CREATE VIEW v AS SELECT * FROM wrong", "in the view `v` or one that it uses: there is no column `b`"),
         ("SELECT nope FROM few", "there is no column `nope`"),
-        ("ATTACH 'server://x' AS one", "not supported: `ATTACH` with the same name twice. `DETACH` makes room for another one"),
+        ("ATTACH 'server://x' AS one", "not supported: `ATTACH` with the same name twice. Use `DETACH` first"),
     ] {
         assert_eq!(run(sql), Err(expected.into()), "{sql}");
     }
     for (init, expected) in [
         ("ATTACH 'other://me:secret@x' AS one", "not supported: `ATTACH` of this kind of URL. There's `server://`, `srv://`"),
-        ("ATTACH \"server://me:secret@x\" AS one", "not supported: `ATTACH` without single quotes around the URL. Double quotes are for names. It's written as `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH \"server://me:secret@x\" AS one", "not supported: `ATTACH` without single quotes around the URL. Double quotes are for names. Use `ATTACH 'postgres://...' AS shop`"),
     ] {
         assert_eq!(with(init, "SELECT 5"), Err(format!("in init.sql: {expected}")));
     }
@@ -308,10 +308,10 @@ fn queries_for_a_source() {
     assert_eq!(run("SELECT x + y FROM server_query('one', '1 twins') AS t(x, y) ORDER BY 1 DESC LIMIT 1"), Ok((2 * NUMBERS - 2).to_string()));
     assert_eq!(run("SELECT max(a) FROM server_query('one', '1 twins')"), Ok((NUMBERS - 1).to_string()));
     for (sql, expected) in [
-        ("SELECT * FROM server_query('two', '1')", "not supported: `server_query` for `two`, because nothing was attached with that name"),
-        ("SELECT * FROM server_query('one')", "not supported: `server_query` without exactly two constant texts, as in `server_query('shop', 'SELECT 1')`: the name of something that was attached, and a query for it"),
-        ("SELECT * FROM (SELECT 'x' AS s), server_query('one', s)", "not supported: `server_query` without exactly two constant texts, as in `server_query('shop', 'SELECT 1')`: the name of something that was attached, and a query for it"),
-        ("SELECT * FROM server_query('one', 'nothing')", "there's no table `nothing`"),
+        ("SELECT * FROM server_query('two', '1')", "not supported: `server_query` for `two` (not attached)"),
+        ("SELECT * FROM server_query('one')", "not supported: `server_query` without two constant strings. Use `server_query('shop', 'SELECT 1')`, with the name of an attached database and a query"),
+        ("SELECT * FROM (SELECT 'x' AS s), server_query('one', s)", "not supported: `server_query` without two constant strings. Use `server_query('shop', 'SELECT 1')`, with the name of an attached database and a query"),
+        ("SELECT * FROM server_query('one', 'nothing')", "there is no table `nothing`"),
         ("SELECT sum(a) FROM server_query('one', 'fails_3')", "the server is gone"),
     ] {
         assert_eq!(run(sql), Err(expected.into()), "{sql}");
@@ -332,28 +332,28 @@ fn queries_for_a_source() {
 fn passwords_stay_secret() {
     let engine = Server::default().engine();
     for (sql, expected) in [
-        ("ATTACH \"server://me:secret@x/shop\" AS o", "`ATTACH` without single quotes around the URL. Double quotes are for names. It's written as `ATTACH 'postgres://...' AS shop`"),
-        ("ATTACH server://me:secret@x/shop AS o", "`ATTACH` without a URL in single quotes. It's written as `ATTACH 'postgres://...' AS shop`"),
-        ("ATTACH secret", "`ATTACH` without a URL in single quotes. It's written as `ATTACH 'postgres://...' AS shop`"),
-        ("ATTACH 'a' AS 'server://me:secret@x'", "`ATTACH` without a name after `AS`. It's written as `ATTACH 'postgres://...' AS shop`"),
-        ("ATTACH 'a' AS o.secret", "`ATTACH` without a name after `AS`. It's written as `ATTACH 'postgres://...' AS shop`"),
-        ("ATTACH 'a' 'server://me:secret@x'", "`ATTACH` without `AS` after the URL. It's written as `ATTACH 'postgres://...' AS shop`"),
-        ("ATTACH 'a' AS o 'secret'", "`ATTACH` with something else after it. Maybe there's no semicolon in between"),
+        ("ATTACH \"server://me:secret@x/shop\" AS o", "`ATTACH` without single quotes around the URL. Double quotes are for names. Use `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH server://me:secret@x/shop AS o", "`ATTACH` without a URL in single quotes. Use `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH secret", "`ATTACH` without a URL in single quotes. Use `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' AS 'server://me:secret@x'", "`ATTACH` without a name after `AS`. Use `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' AS o.secret", "`ATTACH` without a name after `AS`. Use `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' 'server://me:secret@x'", "`ATTACH` without `AS` after the URL. Use `ATTACH 'postgres://...' AS shop`"),
+        ("ATTACH 'a' AS o 'secret'", "`ATTACH` followed by something else. Is a semicolon missing?"),
         ("ATTACH 'a' AS o ('secret')", "`ATTACH` with an option that has no name"),
-        ("ATTACH 'a' AS o (schema -'secret')", "this value for `schema` of `ATTACH`. It has to be a constant"),
+        ("ATTACH 'a' AS o (schema -'secret')", "this value for `schema` of `ATTACH`. It must be a constant"),
         ("ATTACH 'a' AS o (schema 'x' 'secret')", "`ATTACH` without `,` or `)` after the option `schema`"),
         ("ATTACH 'a:secret' AS o", "`ATTACH` of anything but a URL. There's `server://`, `srv://`"),
         ("ATTACH 'secret://x' AS o", "`ATTACH` of this kind of URL. There's `server://`, `srv://`"),
-        ("ATTACH 'server://x' AS o (TYPE 'secret')", "this `TYPE` of `ATTACH`, because its URL is of another one"),
+        ("ATTACH 'server://x' AS o (TYPE 'secret')", "this `TYPE` of `ATTACH` (the URL has another one)"),
         ("ATTACH 'server://x' AS o (READ_ONLY 'secret')", "writing to something that was attached"),
         ("ATTACH 'server://x' AS o (CONNECTIONS 'secret')", "this value for `connections` of `ATTACH`. There has to be at least one"),
-        ("ATTACH 'server://x' AS \"a secret\"; ATTACH 'server://x' AS \"a secret\"", "`ATTACH` with the same name twice. `DETACH` makes room for another one"),
+        ("ATTACH 'server://x' AS \"a secret\"; ATTACH 'server://x' AS \"a secret\"", "`ATTACH` with the same name twice. Use `DETACH` first"),
         // Without a semicolon, it belongs to the statement before.
-        ("SELECT 1\nATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
-        ("SELECT * FROM x.csv ATTACH DATABASE \"server://me:secret@x\" AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
-        ("CREATE VIEW v AS SELECT 1 ATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
-        ("ATTACH 'server://x' AS a ATTACH 'server://me:secret@x' AS b", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
-        ("EXPLAIN ATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Maybe there's no semicolon before it"),
+        ("SELECT 1\nATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Is a semicolon missing?"),
+        ("SELECT * FROM x.csv ATTACH DATABASE \"server://me:secret@x\" AS o", "`ATTACH` within another statement. Is a semicolon missing?"),
+        ("CREATE VIEW v AS SELECT 1 ATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Is a semicolon missing?"),
+        ("ATTACH 'server://x' AS a ATTACH 'server://me:secret@x' AS b", "`ATTACH` within another statement. Is a semicolon missing?"),
+        ("EXPLAIN ATTACH 'server://me:secret@x' AS o", "`ATTACH` within another statement. Is a semicolon missing?"),
     ] {
         assert_eq!(run(&engine, sql).unwrap_err(), format!("not supported: {expected}"), "{sql}");
     }
@@ -418,11 +418,11 @@ fn in_a_session() {
     assert_eq!(run_in(&mut session, "SELECT count(*) FROM few"), Ok("3".into()));
     assert_eq!(run_in(&mut session, "SELECT count(*) FROM v"), Err("there is no table `one.2`".into()));
     for (sql, expected) in [
-        ("DETACH one", "not supported: `DETACH` of `one`, because nothing was attached with that name"),
+        ("DETACH one", "not supported: `DETACH` of `one` (not attached)"),
         ("DETACH DATABASE IF EXISTS one; SELECT a FROM one.\"2\"", "there is no table `one.2`"),
         // If one statement fails, nothing after it was done.
-        ("ATTACH 'server://x/one' AS one; SELECT 1 // 0; ATTACH 'server://x/two' AS two", "divided by 0"),
-        ("DETACH two", "nothing was attached with that name"),
+        ("ATTACH 'server://x/one' AS one; SELECT 1 // 0; ATTACH 'server://x/two' AS two", "division by zero"),
+        ("DETACH two", "not attached"),
     ] {
         let error = run_in(&mut session, sql).unwrap_err();
         assert!(error.contains(expected), "{sql}: {error}");
@@ -457,5 +457,5 @@ fn showing_tables() {
     assert_eq!(rows("ATTACH 'server://x/away' AS away; CREATE VIEW v AS SELECT 1 AS a; SHOW TABLES").unwrap(), [&["v: view"][..], &away, &tables].concat());
     assert_eq!(rows("SHOW TABLES FROM one").unwrap(), tables);
     assert_eq!(rows("SHOW TABLES FROM away").unwrap_err(), "nobody answers");
-    assert_eq!(rows("SHOW TABLES FROM two").unwrap_err(), "not supported: `SHOW TABLES` of `two`, because nothing was attached with that name");
+    assert_eq!(rows("SHOW TABLES FROM two").unwrap_err(), "not supported: `SHOW TABLES` of `two` (not attached)");
 }

@@ -17,6 +17,7 @@ use crate::{
     Options, Result,
     kernels::key_finder,
     limit::{QueryMemory, Reservation},
+    record::Detail,
     batch::TextKernels,
     memory::{self, StoredValues},
     schedule::{Cancel, Stop, in_parallel},
@@ -25,6 +26,7 @@ use crate::{
     text::Texts,
 };
 use compiler::{Bounds, ColumnBatch, ColumnType, KeyFindFn, KeyFinder, KeyShape, KeyState, filter_bits};
+use extension::Share;
 use std::{
     collections::HashMap,
     ops::Range,
@@ -494,8 +496,7 @@ impl<'a> Collecting<'a> {
         let (parts, texts): (Vec<_>, Vec<_>) = done.into_iter().flatten().unzip();
         let parts = by_part(parts.into_iter().flatten(), chosen.parts());
         if first < parts.len() {
-            let [written, before] = self.rows.spill.written().map(|bytes| bytes.div_ceil(1 << 20));
-            cancel.note(|| format!("  {} of {} partitions of the next table went to disk, {before} MB so far, and {written} after compressing them", parts.len() - first, parts.len()));
+            cancel.note(|| Detail::spilled("partitions", Share::new(parts.len() - first, parts.len()), self.rows.spill.written()));
         }
         Ok(InPartitions { parts, first, texts: texts.into_iter().flatten().collect(), without_key: without_key.into_inner().unwrap() })
     }
@@ -602,7 +603,7 @@ impl<'a> TableOnDisk<'a> {
             }
             Ok(())
         })?;
-        cancel.note(|| format!("  a partition of {} rows was too large, and got {} smaller ones", all / layout.size(), parts.len()));
+        cancel.note(|| Detail::SplitAgain { what: "partition", rows: all / layout.size(), parts: parts.len() });
         let largest = parts.iter().map(|part| part.bytes().0).max().unwrap_or(0);
         let unit = |(number, rows): (usize, OfPart<'a>)| {
             let first = start + number * size;

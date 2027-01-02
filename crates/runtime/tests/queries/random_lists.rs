@@ -327,7 +327,7 @@ fn lists_in_only_some_files() {
     assert_eq!(run([same, "i AS id, [i::INTEGER] AS l"], "SELECT l FROM t WHERE id = 1"), Ok(vec![vec![list("[1, NULL]")], vec![list("[1]")]]));
     for other in ["i AS id, i AS l", "i AS id, [[i]] AS l", "i AS id, ['a'] AS l", "i AS id"] {
         let error = run([same, other], "SELECT l FROM t").unwrap_err();
-        let expected = if other.contains("'a'") { "b.parquet, but converting 'a' to BIGINT isn't possible" } else { "column `l`, which isn't the same in all files" };
+        let expected = if other.contains("'a'") { "b.parquet, but converting 'a' to BIGINT isn't possible" } else { "column `l`, which differs between files" };
         assert!(error.contains(expected), "{other}: {error}");
         assert_eq!(run([same, other], "SELECT count(*), max(id) FROM t"), Ok(vec![vec![Some(Cell::Number(6)), Some(Cell::Number(2))]]));
     }

@@ -9,12 +9,14 @@ use crate::{
     Result, Rows, Type,
     copy::{RowWriter, Target},
     limit::{QueryMemory, Reservation},
+    record::Detail,
     memory::{Bounded, Chunk, MORSEL, MemoryTable, Stretch, wider},
     schedule::{Cancel, Stop},
     spill::Spill,
     text::{Texts, free},
 };
 use compiler::{Bytes, ConstantText, OutputColumn};
+use extension::Share;
 use std::{any::Any, ops::Range, slice::from_raw_parts_mut, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}}};
 
 /// How stored results are made. Anything but the default is only for tests, so that small tables also have several chunks.
@@ -155,8 +157,7 @@ impl<'a> Making<'a> {
         let (written, count) = (chunks.iter().filter(|chunk| chunk.is_on_disk()).count(), chunks.len());
         let store = self.on_disk.as_ref().filter(|_| written > 0).map(|on_disk| on_disk.spill.store().clone());
         if let Some(store) = &store {
-            let [bytes, before] = store.written().map(|bytes| bytes.div_ceil(1 << 20));
-            cancel.note(|| format!("  {written} of {count} chunks of this result went to disk. All results have written {before} MB there so far, which are {bytes} after compressing them"));
+            cancel.note(|| Detail::spilled("chunks of the result", Share::new(written, count), store.written()));
         }
         let mut table = MemoryTable::of_threads(&self.columns, self.types(), columns, stretches, self.options.gathered, store);
         let mut reservation = self.memory.nothing();

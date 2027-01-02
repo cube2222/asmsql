@@ -203,7 +203,7 @@ fn condition(expr: &ast::Expr, condition: Expr) -> Result<Expr> {
         Type::Boolean => Ok(condition),
         _ if types::is_null(&condition) => Ok(Expr::null(Type::Boolean)),
         ty if types::is_number(ty) => types::cast(condition, Type::Boolean),
-        ty => unsupported(format!("`{expr}`, because {ty} isn't a condition")),
+        ty => unsupported(format!("`{expr}` ({ty} isn't a condition)")),
     }
 }
 
@@ -226,7 +226,7 @@ fn reduced(expr: &ast::Expr, values: &ast::Expr, next: &ast::Expr, start: Option
     let result = own_columns(1);
     let (items, next) = loop {
         if ty.is_composite() {
-            return unsupported(format!("`{expr}`, because its result has the type {ty}"));
+            return unsupported(format!("`{expr}` (result has type {ty})"));
         }
         if start.is_none() && values_of(list.ty) != Some(ty) {
             list = lists::cast(list, ty, false)?;
@@ -268,7 +268,7 @@ fn inside(expr: &Expr, own: usize, arguments: usize, others: &RefCell<Vec<Expr>>
 /// The planner would have to know about these.
 fn check(expr: &ast::Expr, part: &Expr) -> Result<()> {
     let is_large = |part: &Expr| part.ty.is_large() || matches!(part.kind, ExprKind::LargeConstant(_));
-    if part.find(is_large).is_empty() { Ok(()) } else { unsupported(format!("`{expr}`, because its lambda is about decimals that need more than 64 bits")) }
+    if part.find(is_large).is_empty() { Ok(()) } else { unsupported(format!("`{expr}` (lambda uses decimals with more than 64 bits)")) }
 }
 
 /// A lambda in a query.
@@ -280,14 +280,14 @@ struct Lambda<'e> {
 impl<'e> Lambda<'e> {
     /// `least` is how many names it needs. One more can stand for the place.
     fn new(expr: &ast::Expr, lambda: &'e ast::Expr, least: usize) -> Result<Self> {
-        let ast::Expr::Lambda(LambdaFunction { params, body, .. }) = lambda else { return unsupported(format!("`{expr}`, because `{lambda}` isn't a lambda, such as `lambda x: x + 1`")) };
+        let ast::Expr::Lambda(LambdaFunction { params, body, .. }) = lambda else { return unsupported(format!("`{expr}` (`{lambda}` isn't a lambda such as `lambda x: x + 1`)")) };
         let names: Vec<&Ident> = params.iter().map(|LambdaFunctionParameter { name, .. }| name).collect();
         if !(least..=least + 1).contains(&names.len()) {
             let arguments = if least == 1 { "a value" } else { "the result so far and the next value" };
-            return unsupported(format!("`{expr}`, because its lambda gets {arguments}, and maybe the place"));
+            return unsupported(format!("`{expr}` (lambda takes {arguments}, and optionally the index)"));
         }
         if walk(&**body, &mut Subqueries).is_break() {
-            return unsupported(format!("`{expr}`, because there's a subquery in its lambda"));
+            return unsupported(format!("`{expr}` (subquery in a lambda)"));
         }
         Ok(Lambda { names, body })
     }

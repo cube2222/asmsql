@@ -162,7 +162,7 @@ async fn servers_that_change() {
     file.trips(&proxy, &url("require")).await;
     change(("scram-sha-256", false)).await;
     let error = file.call(&url("require"), "SELECT 5").await.unwrap_err();
-    assert!(error.to_string().contains("can't encrypt the connection") && file.warnings() == 0, "{error}");
+    assert!(error.to_string().contains("doesn't support SSL") && file.warnings() == 0, "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -208,7 +208,7 @@ async fn no_second_attempt() {
     assert!(matches!(error, Error::Server(error) if error.code == "28P01"));
     assert_eq!(proxy.seen.take().0, 1);
     let error = file.call(&format!("{url}&target_session_attrs=standby"), "SELECT 5").await.unwrap_err();
-    assert!(error.to_string().contains("it isn't the kind of server"), "{error}");
+    assert!(error.to_string().contains("doesn't match `target_session_attrs`"), "{error}");
     assert_eq!(proxy.seen.take().0, 1);
 }
 

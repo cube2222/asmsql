@@ -89,7 +89,7 @@ impl Options {
         let mut given: Vec<(String, Option<Given>)> = vec![];
         let is_expected = tokens.take("with");
         if !tokens.take_token(&Token::LParen) {
-            return if is_expected || tokens.peek().is_some() { tokens.unexpected("options in brackets, such as `(FORMAT csv)`") } else { Ok(Options(given)) };
+            return if is_expected || tokens.peek().is_some() { tokens.unexpected("options in parentheses, such as `(FORMAT csv)`") } else { Ok(Options(given)) };
         }
         loop {
             let name = tokens.name()?.value.to_lowercase();
@@ -128,7 +128,7 @@ impl Options {
             None => Ok(None),
             Some((_, Some(Given::Text(text)))) => Ok(Some(text)),
             Some((name, None)) => unsupported(format!("the option `{name}` without a value")),
-            Some((name, Some(Given::Names(_)))) => unsupported(format!("brackets for the option `{name}`")),
+            Some((name, Some(Given::Names(_)))) => unsupported(format!("parentheses for the option `{name}`")),
         }
     }
 
@@ -163,14 +163,14 @@ impl Options {
             None => Ok(None),
             Some("\\t") => Ok(Some(b'\t')),
             Some(text) if let [byte] = text.as_bytes() && byte.is_ascii() && !matches!(byte, b'\n' | b'\r' | 0) => Ok(Some(*byte)),
-            Some(other) => unsupported(format!("`{other}` for the option `{}`, which has to be a single ASCII character, and no line break", names[0].to_uppercase())),
+            Some(other) => unsupported(format!("`{other}` for the option `{}` (must be a single ASCII character, not a line break)", names[0].to_uppercase())),
         }
     }
 
     /// Whatever is left doesn't exist for this format.
     fn end(self, format: &str, others: &str) -> Result<()> {
         match self.0.first() {
-            Some((name, _)) => unsupported(format!("the option `{}` for {format}. Those that exist are {others}, and `PARTITION_BY` for a folder with files", name.to_uppercase())),
+            Some((name, _)) => unsupported(format!("the option `{}` for {format}. Options: {others}, `PARTITION_BY`", name.to_uppercase())),
             None => Ok(()),
         }
     }
@@ -218,7 +218,7 @@ impl CopyTo {
                 "csv" | "tsv" => "csv".into(),
                 "json" | "jsonl" | "ndjson" => "json".into(),
                 "parquet" => "parquet".into(),
-                _ => return unsupported(format!("`COPY` to `{file}`, because its ending doesn't say which format it should have. An option can: `(FORMAT csv)`, `(FORMAT json)` or `(FORMAT parquet)`")),
+                _ => return unsupported(format!("`COPY` to `{file}` (unknown file extension). Add `(FORMAT csv)`, `(FORMAT json)` or `(FORMAT parquet)`")),
             },
         };
         let compression = Compression::parse(&mut given, by_name, format == "parquet")?;
@@ -317,21 +317,20 @@ impl CopyTo {
 
     /// For people.
     pub fn describe(&self) -> String {
-        let character = |byte: u8| if byte == b'\t' { "a tab".into() } else { format!("`{}`", byte as char) };
+        let character = |byte: u8| if byte == b'\t' { "tab".into() } else { format!("'{}'", byte as char) };
         let format = match &self.format {
-            CopyFormat::Csv(options) => format!("CSV with {} between the values, and {} header", character(options.delimiter), if options.has_header { "a" } else { "no" }),
-            CopyFormat::Json => "JSON with an object in each line".into(),
-            CopyFormat::Parquet(options) => format!("Parquet with {} rows in each row group", grouped(options.row_group)),
+            CopyFormat::Csv(options) => format!("CSV, delimiter {}, {}", character(options.delimiter), if options.has_header { "header" } else { "no header" }),
+            CopyFormat::Json => "JSON lines".into(),
+            CopyFormat::Parquet(options) => format!("Parquet, {} rows per row group", grouped(options.row_group)),
         };
-        let where_it_helps = if let CopyFormat::Parquet(_) = self.format { " where that helps" } else { "" };
         let compression = match self.compression {
-            Compression::None => String::new(),
-            Compression::Snappy => format!(", compressed with Snappy{where_it_helps}"),
-            Compression::Gzip => format!(", compressed with gzip{where_it_helps}"),
-            Compression::Zstd => format!(", compressed with zstd{where_it_helps}"),
+            Compression::None => "",
+            Compression::Snappy => ", Snappy",
+            Compression::Gzip => ", gzip",
+            Compression::Zstd => ", zstd",
         };
-        let partitions = self.partitions.as_ref().map_or(String::new(), |partitions| format!(", with a folder for each {}", partitions.columns.join(" and ")));
-        format!("write the rows to {} as {format}{compression}{partitions}", self.file)
+        let partitions = self.partitions.as_ref().map_or(String::new(), |partitions| format!(", partitioned by {}", partitions.columns.join(", ")));
+        format!("write {} ({format}{compression}{partitions})", self.file)
     }
 }
 
@@ -351,7 +350,7 @@ impl PartitionBy {
         }
         if !self.keeps_columns {
             if taken.len() == columns.len() {
-                return unsupported("`PARTITION_BY` all columns, because then the files have none. With `WRITE_PARTITION_COLUMNS`, they have the same ones");
+                return unsupported("`PARTITION_BY` all columns. Add `WRITE_PARTITION_COLUMNS` to keep them in the files");
             }
             let mut stays = (0..columns.len()).map(|number| !taken.contains(&number));
             columns.retain(|_| stays.next() == Some(true));
@@ -456,7 +455,7 @@ fn json_line(names: Vec<String>, columns: Vec<Expr>) -> Result<Expr> {
 /// The query of `COPY (SELECT ...) TO`, `COPY a TO`, or `COPY a (x, y) TO`, and what comes after `TO`.
 pub(super) fn split(mut tokens: Tokens) -> Result<(Vec<TokenWithSpan>, Tokens)> {
     if ["select", "from", "with", "values", "table"].iter().any(|word| tokens.is_next(word)) {
-        return unsupported("`COPY` of a query without brackets. It should be `COPY (SELECT ...) TO 'file.csv'`");
+        return unsupported("`COPY` of a query without parentheses. Use `COPY (SELECT ...) TO 'file.csv'`");
     }
     let mut depth = 0;
     let to = tokens.rest().iter().position(|token| {
@@ -467,16 +466,16 @@ pub(super) fn split(mut tokens: Tokens) -> Result<(Vec<TokenWithSpan>, Tokens)> 
         }
         depth == 0 && matches!(&token.token, Token::Word(word) if word.quote_style.is_none() && ["to", "from"].iter().any(|other| word.value.eq_ignore_ascii_case(other)))
     });
-    let Some(to) = to else { return tokens.unexpected("a query in brackets or the name of a table, and then `TO` and a file") };
+    let Some(to) = to else { return tokens.unexpected("a query in parentheses or the name of a table, and then `TO` and a file") };
     let (before, after) = tokens.rest().split_at(to);
     let mut after = Tokens::new(after);
     if after.take("from") {
-        return unsupported("`COPY ... FROM`, because nothing is stored. Queries can read files right away, as in `SELECT * FROM 'a.csv'`");
+        return unsupported("`COPY ... FROM`. Read files directly: `SELECT * FROM 'a.csv'`");
     }
     after.expect("to")?;
     let mut before = Tokens::new(before);
     if before.peek().is_none() {
-        return before.unexpected("a query in brackets or the name of a table");
+        return before.unexpected("a query in parentheses or the name of a table");
     }
     // `a (x, y)`
     let first = before.rest();

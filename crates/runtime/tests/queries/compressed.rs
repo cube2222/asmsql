@@ -26,7 +26,7 @@ fn compress(path: &Path, tool: &str) -> String {
         "zstd" => ("zst", format!("zstd -qf {path}")),
         "zstd -19" => ("zst", format!("zstd -qf -19 --check {path}")),
         "pzstd" => ("zst", format!("pzstd -qf -p 3 {path} -o {path}.zst")),
-        _ => unreachable!("there's no other one"),
+        _ => unreachable!("missing closing quote"),
     };
     assert!(Command::new("sh").args(["-c", &command]).status().unwrap().success(), "{command}");
     format!("{path}.{ending}")
@@ -187,7 +187,7 @@ fn far_too_many_bytes() {
             let engine = with_lines(Options { threads, query_memory: 150 << 20, ..options() }, LineOptions { shares_frames, ..Default::default() });
             let result = engine.query(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("lines.csv.{name}")))).unwrap();
             assert_eq!(rows(&result), [[Some(150_000_000), Some(1_050_000_000)]]);
-            check_errors_of(&engine, &[(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("line.csv.{name}"))), "needs more than the limit of 150 MB")]);
+            check_errors_of(&engine, &[(&format!("SELECT count(*), sum(a) FROM '{}'", path(&format!("line.csv.{name}"))), "exceeded the memory limit of 150 MB")]);
         }
     }
 }

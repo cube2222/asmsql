@@ -1,13 +1,15 @@
 //! Test data, and DuckDB to compare with.
 
 use compiler::DAY;
+pub use compiler::{Decision, GaveUp};
 use ::lines::{CsvFormat, JsonFormat, LineOptions};
 use extension::{GivenOption, Setting};
 use parquet::{ParquetFormat, ParquetOptions};
 use runtime::{
-    ByCode, Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, SortOptions, SpillOptions, Storage, Strategy, Table,
-    Type, UseZstd, Value, Zone,
+    ByCode, Cancel, ColumnType, Engine, Filtering, Folder, GroupOptions, MergeEarly, OptimizerOptions, Options, QueryResult, SortOptions, SpillOptions, Storage,
+    Strategy, Table, Type, UseZstd, Value, Zone, lines_of_record,
 };
+pub use runtime::{Detail, EntryKind};
 use std::{
     io::Write,
     ops::{Deref, DerefMut},
@@ -1120,9 +1122,51 @@ pub fn check(query: &str, ours: runtime::Result<runtime::QueryResult>, expected:
 type SplitRow = (Row, Vec<Float>);
 type Float = Option<(bool, f64)>;
 
-/// What the engine has written down while the query ran, if it did.
-pub fn note_of(result: &runtime::QueryResult) -> String {
-    result.record.iter().map(|note| format!("\n{}", note.text)).collect()
+/// How the query ran, if the engine has recorded that.
+pub fn record_of(result: &QueryResult) -> String {
+    lines_of_record(&result.record, 200).into_iter().map(|line| format!("\n{}", line.text)).collect()
+}
+
+/// Everything that was said about its steps.
+pub fn details(result: &QueryResult) -> impl Iterator<Item = &Detail> {
+    result.record.iter().flat_map(|entry| &entry.details)
+}
+
+/// What each of its parts does, in one line.
+pub fn plans(result: &QueryResult) -> Vec<&str> {
+    result.record.iter().filter_map(|entry| if let EntryKind::Part { plan, .. } = &entry.kind { Some(&plan[..]) } else { None }).collect()
+}
+
+/// Whether a rule has changed any part of it.
+pub fn is_changed_by(result: &QueryResult, name: impl ToString) -> bool {
+    let name = name.to_string();
+    details(result).any(|detail| matches!(detail, Detail::Planner(Decision::Changed { rule, .. }) if *rule == name))
+}
+
+/// Whether any part was in vain for such a reason.
+pub fn has_given_up(result: &QueryResult, is_it: fn(&GaveUp) -> bool) -> bool {
+    details(result).any(|detail| matches!(detail, Detail::Planner(Decision::GaveUp { why, .. }) if is_it(why)))
+}
+
+/// Whether some decimals, or sums of whole numbers, had 128 bits.
+pub fn has_large_decimals(result: &QueryResult) -> bool {
+    is_changed_by(result, "128-bit decimals") || details(result).any(|detail| matches!(detail, Detail::LargeDecimals { .. }))
+}
+
+/// What was left out of its files: how much, out of how much, and by what.
+pub fn skipped(result: &QueryResult) -> Vec<(usize, usize, &'static str)> {
+    let skipped = details(result).filter_map(|detail| if let Detail::Scan(extension::Detail::Skipped(skipped)) = detail { Some(skipped) } else { None });
+    skipped.flatten().map(|skipped| (skipped.share.count, skipped.share.of, skipped.by)).collect()
+}
+
+/// What went to disk, such as `partitions`.
+pub fn spilled(result: &QueryResult) -> Vec<&'static str> {
+    details(result).filter_map(|detail| if let Detail::Spilled { what, .. } = detail { Some(*what) } else { None }).collect()
+}
+
+/// Which tables were loaded from the disk for rows that have waited for them, and in how many parts. Once for each time that this has happened.
+pub fn waited_for(result: &QueryResult) -> Vec<&Vec<(String, usize)>> {
+    details(result).filter_map(|detail| if let Detail::Waiting { tables, .. } = detail { Some(tables) } else { None }).collect()
 }
 
 /// Compares rows in any order. Floats in columns that are called `about...` are differences of larger numbers, and only have to be [about](about) the same. Rounding them wouldn't help, because what's left
@@ -1147,7 +1191,7 @@ pub fn check_any_order(query: &str, ours: &runtime::QueryResult, expected: &[Row
     let differs = rows.iter().zip(&expected).position(|pair| !same(&pair));
     if let Some(differs) = differs.or((rows.len() != expected.len()).then_some(rows.len().min(expected.len()))) {
         let (ours, theirs) = (rows.get(differs), expected.get(differs));
-        let notes = note_of(result);
+        let notes = record_of(result);
         panic!("{query}: {} rows instead of {}, and row {differs} is {ours:?} instead of {theirs:?}{notes}", rows.len(), expected.len());
     }
 }

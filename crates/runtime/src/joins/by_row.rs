@@ -25,7 +25,9 @@ impl Run<'_> {
             self.table_mut(rows.table).find_same_rows(&columns, joins.can_be_missing(rows.table), options, memory, cancel)?;
         }
         let last = joins.last_stage(stage, &self.finished, false, Some(by_row))?;
+        cancel.start(|| self.describe(stage, None, Some(self.names_of(by_row.tables.iter().map(|rows| rows.table)).join(", "))));
         let groups = self.last(stage, &last, Some(by_row))?;
+        cancel.recorder().inspect(|recorder| recorder.finish_reading(groups.len()));
         let columns = by_row.columns();
         let outputs: Vec<usize> = (0..columns.len()).collect();
         let _reservation = memory.reserve(groups.len() * columns.iter().map(|column| column.ty.stored().width() + 1).sum::<usize>())?;

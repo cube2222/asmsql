@@ -19,6 +19,7 @@ use crate::{
     ColumnBuffers, Engine, Error, Result, Table,
     batch::TextKernels,
     converted::Casts,
+    record::Detail,
     file_columns::Folders,
     file_table::FileTable,
     from_file::RowLimit,
@@ -30,7 +31,7 @@ use crate::{
     sink::Sink,
 };
 use compiler::{Column, Estimate, Facts, Hashing, Origin, Part, Pipelines, Plan, Scan, Schema, Then};
-use extension::{ADVICE, Budget, DIFFERENT, Fetched, OpenFile, Progress, ReadWith, Reader, Reading, Taken, grouped};
+use extension::{ADVICE, Budget, DIFFERENT, Fetched, OpenFile, Progress, ReadWith, Reader, Reading, Taken};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     sync::{
@@ -466,7 +467,7 @@ impl Engine {
         self.io.block_on(fetching).unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
         // If finding the files has failed, that's why the others stopped.
         let (files, chunks) = found?;
-        stop.note(|| format!("  read {} files in {} parts, while others were still being searched for and opened", grouped(files), grouped(chunks)));
+        stop.note(|| Detail::WhileListing { files, batches: chunks });
         note_given(given, stop);
         let (sinks, mut buffers): (Vec<S>, Vec<_>) = workers?.into_iter().map(|(sink, buffers, _)| (sink, buffers)).unzip();
         self.column_buffers.lock().unwrap().append(&mut buffers);

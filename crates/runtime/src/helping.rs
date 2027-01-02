@@ -7,7 +7,7 @@ use std::{fmt, sync::{Arc, Mutex}};
 
 /// What tables of a statement make, which are tables as well. Their numbers come after those of the statement.
 #[derive(Clone, Default)]
-pub struct MadeTables(Arc<Mutex<Vec<(Arc<Table>, String)>>>);
+pub struct MadeTables(Arc<Mutex<Vec<Arc<Table>>>>);
 
 impl MadeTables {
     /// How to ask a table of a statement that has so many. Only those that aren't made of files can do anything themselves.
@@ -17,11 +17,7 @@ impl MadeTables {
     }
 
     pub fn table(&self, number: usize) -> Arc<Table> {
-        self.0.lock().unwrap()[number].0.clone()
-    }
-
-    pub fn name(&self, number: usize) -> String {
-        self.0.lock().unwrap()[number].1.clone()
+        self.0.lock().unwrap()[number].clone()
     }
 }
 
@@ -43,12 +39,12 @@ impl Asking {
 
 impl Asking {
     fn add(&self, made: FileTable, what: &str) -> MadeTable {
-        let (made, name): (Table, String) = (made.into(), format!("{what} {}", self.name));
-        let source: Source = made.source(name.clone());
+        let made: Table = made.into();
+        let source: Source = made.source(format!("{what} of {}", self.name));
         let source = if self.explains { source.with_columns(&made.schema()) } else { source };
         let mut all = self.made.0.lock().unwrap();
         let of_table = MadeTable { number: self.tables + all.len(), source, facts: made.facts() };
-        all.push((Arc::new(made), name));
+        all.push(Arc::new(made));
         of_table
     }
 }
@@ -69,10 +65,10 @@ impl CanHelp for Asking {
     }
 
     fn grouped(&self, wanted: &Grouping) -> Option<MadeTable> {
-        Some(self.add(self.table().grouped(wanted)?, "groups of"))
+        Some(self.add(self.table().grouped(wanted)?, "groups"))
     }
 
     fn first_rows(&self, wanted: &FirstRows) -> Option<MadeTable> {
-        Some(self.add(self.table().first_rows(wanted)?, "first rows of"))
+        Some(self.add(self.table().first_rows(wanted)?, "first rows"))
     }
 }

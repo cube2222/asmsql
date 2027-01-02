@@ -7,7 +7,7 @@
 //! IO tasks only start a read once there's room for it in the memory budget. Workers never wait for
 //! anything but the queue.
 
-use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::Record};
+use crate::{Error, Result, bound::{Bound, SharedBound, Start}, broken::catch, record::{Detail, Record, Recorder, Scanning}};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, select};
 use extension::{Budget, BufferPool, Fetch, Fetched, Part};
 use futures_util::{Stream, StreamExt};
@@ -35,8 +35,8 @@ struct Signal {
     notify: Notify,
     /// Another one that counts as well.
     outer: Option<Cancel>,
-    /// Everything that runs for a query has this, so what it decides can be written down here.
-    record: Option<Arc<Record>>,
+    /// Everything that runs for a query has this, so it can say here what it does and decides.
+    recorder: Option<Recorder>,
 }
 
 impl Cancel {
@@ -46,19 +46,35 @@ impl Cancel {
 
     /// One that's cancelled together with this one, but not the other way around. For something that can be tried again if it fails.
     pub(crate) fn inner(&self) -> Self {
-        Cancel(Arc::new(Signal { outer: Some(self.clone()), record: self.0.record.clone(), ..Signal::default() }))
+        Cancel(Arc::new(Signal { outer: Some(self.clone()), recorder: self.0.recorder.clone(), ..Signal::default() }))
+    }
+
+    /// The same for steps that run next to others.
+    pub(crate) fn beside(&self) -> Self {
+        Cancel(Arc::new(Signal { outer: Some(self.clone()), recorder: self.0.recorder.as_ref().map(Recorder::beside), ..Signal::default() }))
     }
 
     /// The same, with a record of what's decided from then on.
     pub(crate) fn recording(&self, record: Arc<Record>) -> Self {
-        Cancel(Arc::new(Signal { outer: Some(self.clone()), record: Some(record), ..Signal::default() }))
+        Cancel(Arc::new(Signal { outer: Some(self.clone()), recorder: Some(Recorder::new(record)), ..Signal::default() }))
     }
 
-    /// Writes something down, if anyone wants to know.
-    pub(crate) fn note(&self, text: impl FnOnce() -> String) {
-        if let Some(record) = &self.0.record {
-            record.note(text());
+    /// Adds something to the current step, if anyone wants to know.
+    pub(crate) fn note<D: Into<Detail>>(&self, detail: impl FnOnce() -> D) {
+        if let Some(recorder) = self.recorder() {
+            recorder.note(detail().into());
         }
+    }
+
+    /// From here on, it reads another table.
+    pub(crate) fn start(&self, step: impl FnOnce() -> Scanning) {
+        if let Some(recorder) = self.recorder() {
+            recorder.start(step());
+        }
+    }
+
+    pub(crate) fn recorder(&self) -> Option<&Recorder> {
+        self.0.recorder.as_ref()
     }
 
     pub fn cancel(&self) {
@@ -128,8 +144,8 @@ impl Stop {
     }
 
     /// See [`Cancel::note`].
-    pub(crate) fn note(&self, text: impl FnOnce() -> String) {
-        self.cancel.note(text);
+    pub(crate) fn note<D: Into<Detail>>(&self, detail: impl FnOnce() -> D) {
+        self.cancel.note(detail);
     }
 
     /// Rows after this aren't good enough anymore, going by the key with this number. `None` rules out all of them.
@@ -197,7 +213,7 @@ impl Stop {
         self.enough.cancel();
     }
 
-    /// Whether nothing more is needed. Not if the query was cancelled, which is an error.
+    /// Whether nothing more is needed. Not if query cancelled, which is an error.
     pub fn has_enough(&self) -> bool {
         self.enough.is_cancelled()
     }

@@ -1595,8 +1595,8 @@ fn copies_count_for_sums() {
     let run = |a: usize, b: usize, sql: &str| run(&[("a", vec![("k", keys(a)), ("v", MemoryColumn::int64(&vec![large; a]))]), ("b", vec![("k", keys(b))])], sql);
     for sql in ["SELECT sum(v) FROM a JOIN b USING (k)", "SELECT sum(v) FROM a JOIN b USING (k) GROUP BY k", "SELECT max(v), sum(v + 1) - 6 FROM a JOIN b USING (k) GROUP BY b.k HAVING count(*) > 0"] {
         assert_eq!(run(2, 3, sql).unwrap().last().unwrap().last(), Some(&Some(6 * large as i128)), "{sql}");
-        assert_eq!(run(2, 4, sql).unwrap_err(), "the result of a sum doesn't fit in 64 bits", "{sql}");
-        assert_eq!(run(4, 2, sql).unwrap_err(), "the result of a sum doesn't fit in 64 bits", "{sql}");
+        assert_eq!(run(2, 4, sql).unwrap_err(), "sum doesn't fit in 64 bits", "{sql}");
+        assert_eq!(run(4, 2, sql).unwrap_err(), "sum doesn't fit in 64 bits", "{sql}");
     }
 }
 
@@ -2528,7 +2528,7 @@ fn stored_tables_need_memory() {
         ("SELECT count(*) FROM a JOIN b USING (k) WHERE a.s = b.s", 20),
     ] {
         assert_eq!(run(200, sql).unwrap(), [[Some(ROWS as i128)]], "{sql}");
-        assert_eq!(run(too_little, sql).unwrap_err(), format!("the query needs more than the limit of {too_little} MB of memory"), "{sql}");
+        assert_eq!(run(too_little, sql).unwrap_err(), format!("query exceeded the memory limit of {too_little} MB"), "{sql}");
     }
     // Only a few rows are stored.
     assert_eq!(run(5, "SELECT count(*) FROM a JOIN b USING (s) WHERE a.k < 100 AND b.k < 1000").unwrap(), [[Some(100)]]);

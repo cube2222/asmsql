@@ -99,7 +99,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     // Everything else has to be known.
     let plain = ast::Function { within_group: vec![], ..function.clone() };
     let (is_distinct, []) = distinct_and_order(&ast::Expr::Function(plain.clone()), &plain, list)? else {
-        return unsupported(format!("`{expr}`, because its order comes after `WITHIN GROUP`"));
+        return unsupported(format!("`{expr}` (put `ORDER BY` after `WITHIN GROUP`)"));
     };
     let mut arguments = vec![];
     for argument in &list.args {
@@ -107,10 +107,10 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
         arguments.push(argument);
     }
     let (value, options) = match &function.within_group[..] {
-        [] if arguments.is_empty() => return unsupported(format!("`{expr}`, because it needs a value")),
+        [] if arguments.is_empty() => return unsupported(format!("`{expr}` (needs a value)")),
         [] => (arguments.remove(0), ast::OrderByOptions::default()),
         [ast::OrderByExpr { expr: value, options, .. }] => (value, options.clone()),
-        _ => return unsupported(format!("`{expr}`, because it can only have one order")),
+        _ => return unsupported(format!("`{expr}` (only one `ORDER BY` allowed)")),
     };
     let value = exact(value, scope)?;
     let is_simple = !value.clone().without_small().is_composite();
@@ -126,10 +126,10 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     let is_unsigned = value.ty == Type::UInt64;
     let value = if is_unsigned && !is_rounded && !matches!(which, Which::Discrete | Which::MostOften) { types::converted_float(value, Type::Float64) } else { value };
     if lists::values_of(value.ty).is_some() {
-        return unsupported(format!("`{expr}`, because it's of {}", value.ty));
+        return unsupported(format!("`{expr}` of {}", value.ty));
     }
     if intervals::has_parts(value.ty) && matches!(which, Which::MostOften) {
-        return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+        return unsupported(format!("`{expr}` (equal intervals can look different)"));
     }
     // The order of its bytes is the one of its length, so an interval is a key itself.
     let key = SortKey { expr: value.clone(), ..sort_key(value, &options)? };
@@ -152,7 +152,7 @@ pub fn aggregates(expr: &ast::Expr, function: &ast::Function, list: &ast::Functi
     let has_middle = types::has_middle(ty);
     let is_discrete = which == Which::Discrete || is_unsigned && is_rounded || which == Which::Median { is_approximate: false } && !has_middle;
     if !is_discrete && !has_middle {
-        return unsupported(format!("`{expr}`, because there's nothing between two values of {ty}"));
+        return unsupported(format!("`{expr}` (can't interpolate {ty})"));
     }
     let (mut parts, mut from) = (vec![], vec![]);
     for fraction in fractions {
@@ -193,7 +193,7 @@ fn fraction(expr: &ast::Expr, of: &ast::Expr, scope: &mut dyn Scope) -> Result<F
         (ExprKind::Constant(number), Type::Float32) => Fraction::of_float(f32::from_bits(*number as u32)),
         (ExprKind::Constant(number), Type::Decimal { scale, .. }) => 10u64.checked_pow(scale as u32).and_then(|of| Fraction::new(u64::try_from(*number).ok()?, of)),
         (ExprKind::Constant(number), Type::Int32 | Type::Int64) => u64::try_from(*number).ok().and_then(|number| Fraction::new(number, 1)),
-        _ => return unsupported(format!("`{expr}`, because `{of}` isn't a constant number")),
+        _ => return unsupported(format!("`{expr}` (`{of}` must be a constant number)")),
     };
-    fraction.map_or_else(|| unsupported(format!("`{expr}`, because `{of}` isn't between 0 and 1")), Ok)
+    fraction.map_or_else(|| unsupported(format!("`{expr}` (`{of}` must be between 0 and 1)")), Ok)
 }

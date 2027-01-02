@@ -1,24 +1,23 @@
-//! `EXPLAIN`: says in words how a statement runs, for people who don't know anything about this code.
+//! `EXPLAIN`: the plan of a statement as a tree, where each line gets its rows from those below it:
 //!
 //! ```text
-//! first 5 rows by s DESC
-//!   group by n_name: sum(o_totalprice)
-//!     join on c_custkey = o_custkey AND n_nationkey = c_nationkey
-//!       read orders.parquet: 1,500,000 rows, 3 of 9 columns
-//!         where o_orderdate >= '1998-01-01'
+//! top 5 by s DESC
+//! └─ group by n_name: sum(o_totalprice)
+//!    └─ join (order picked at runtime) on c_custkey = o_custkey AND n_nationkey = c_nationkey
+//!       ├─ scan orders     1,500,000 rows, 3/9 columns
+//!       │    where o_orderdate >= '1998-01-01'
 //!       ...
 //! ```
 //!
-//! That's the plan before anything runs, but after all rules. Plans change while they run, so `EXPLAIN ANALYZE` shows each part of the statement as it really was, together
-//! with what was decided meanwhile.
+//! That's the plan before anything runs, but after all rules. Plans change while they run, so `EXPLAIN ANALYZE` also has the steps that really ran, which come from the record of the statement.
 
-use super::{For, FrontEnd, OptimizerOptions, Planner, Source, Then};
-use crate::{Added, Aggregate, Constants, CopyTo, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::all_to_sql};
-use extension::grouped;
+use super::{FrontEnd, OptimizerOptions, Planner, Source, For, record::says_something};
+use crate::{Added, Constants, CopyTo, Error, Estimate, Expr, ExprKind, Facts, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Rounds, Side, plan::{aggregates_to_sql, all_to_sql}};
+use extension::{Share, counted, grouped, width_of, wrapped};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-/// The lines of the plan. The tables have to know what their columns are called.
-pub fn explain(front_end: &FrontEnd, to: Option<&CopyTo>, sources: Vec<Source>, options: &OptimizerOptions) -> Result<Vec<String>, Error> {
+/// The lines of the plan, which are at most so wide. The tables have to know what their columns are called.
+pub fn explain(front_end: &FrontEnd, to: Option<&CopyTo>, sources: Vec<Source>, options: &OptimizerOptions, width: usize) -> Result<Vec<String>, Error> {
     let mut planner = Planner::new(front_end, sources, options)?;
     planner.optimize();
     // That's only certain where nothing else has to run before.
@@ -27,144 +26,173 @@ pub fn explain(front_end: &FrontEnd, to: Option<&CopyTo>, sources: Vec<Source>, 
             planner.enlarge_decimals(number);
         }
     }
-    Ok(planner.explained(to))
+    Ok(planner.explained(to, width))
 }
 
 /// What's known about names, so that a query that others use many times is only looked at once.
 #[derive(Default)]
-struct Names {
+pub(super) struct Names {
     of_queries: RefCell<HashMap<usize, Rc<Vec<String>>>>,
 }
 
-/// Text for one of the tables of a plan.
-struct Lines(Vec<String>);
+/// A line of the tree, and everything that it gets its rows from.
+struct Node {
+    text: String,
+    /// How large a table is. That's in a column of its own.
+    size: Option<String>,
+    details: Vec<String>,
+    below: Vec<Node>,
+}
 
-impl Lines {
-    fn add(&mut self, depth: usize, text: impl AsRef<str>) {
+impl Node {
+    fn new(text: impl Into<String>, below: Vec<Node>) -> Node {
+        Node { text: text.into(), size: None, details: vec![], below }
+    }
+
+    /// With a filter that runs before anything else.
+    fn filtered(self, filter: Option<String>) -> Node {
+        match filter {
+            Some(filter) => Node::new(format!("filter {filter}"), vec![self]),
+            None => self,
+        }
+    }
+
+    /// `first` is what's in front of its first line, and `rest` of all others. `name` is how much room its text has, if its size is next to those of others.
+    fn print(&self, (first, rest): (&str, &str), name: usize, width: usize, lines: &mut Vec<String>) {
         /// Nobody reads more than that, and the order of a list of structs takes many functions.
         const LONGEST: usize = 2000;
-        let text = text.as_ref();
-        let end = text.char_indices().nth(LONGEST).map(|(end, _)| end);
-        self.0.push(format!("{}{}{}", "  ".repeat(depth), &text[..end.unwrap_or(text.len())], if end.is_some() { " ..." } else { "" }));
+        let cut = |text: &str| text.char_indices().nth(LONGEST).map_or(text.to_string(), |(end, _)| format!("{} ...", &text[..end]));
+        let size = self.size.as_ref().map_or(String::new(), |size| format!("{}   {size}", " ".repeat(name.saturating_sub(width_of(&self.text)))));
+        // What comes after the first line is within the line to what's below.
+        let within = format!("{rest}{}", if self.below.is_empty() { "  " } else { "│    " });
+        let mut add = |first: &str, rest: &str, text: &str| {
+            let room = width.saturating_sub(width_of(rest));
+            lines.extend(wrapped(&cut(text), room).into_iter().enumerate().map(|(number, line)| format!("{}{line}", if number == 0 { first } else { rest })));
+        };
+        add(first, &format!("{within}  "), &(self.text.clone() + &size));
+        self.details.iter().for_each(|detail| add(&within, &format!("{within}  "), detail));
+        let name = self.below.iter().filter(|node| node.size.is_some()).map(|node| width_of(&node.text)).max().unwrap_or(0);
+        for (number, node) in self.below.iter().enumerate() {
+            let (branch, line) = if number + 1 == self.below.len() { ("└─ ", "   ") } else { ("├─ ", "│  ") };
+            node.print((&format!("{rest}{branch}"), &format!("{rest}{line}")), name, width, lines);
+        }
     }
 }
 
+/// What everything in the tree needs to know.
+struct Explaining<'a> {
+    /// Queries that are read several times have a tree of their own.
+    is_shared: &'a dyn Fn(usize) -> bool,
+    names: Names,
+}
+
 impl Planner<'_> {
-    fn explained(&self, to: Option<&CopyTo>) -> Vec<String> {
-        let (names, mut lines) = (Names::default(), Lines(vec![]));
-        lines.add(0, "Each line gets its rows from the lines below it that are further to the right.");
-        lines.add(0, "");
+    /// The plan before anything runs, for [`explain`] of a statement that runs as well.
+    pub fn tree(&mut self, width: usize) -> Vec<String> {
+        self.optimize();
+        self.explained(None, width)
+    }
+
+    fn explained(&self, to: Option<&CopyTo>, width: usize) -> Vec<String> {
         let mut uses: HashMap<usize, usize> = HashMap::new();
         let order = self.order();
         order.iter().flat_map(|number| self.program.queries[*number].plan.queries()).for_each(|inner| *uses.entry(inner).or_default() += 1);
         let is_shared = |number: usize| uses.get(&number).is_some_and(|uses| *uses > 1);
-        if let Some(to) = to {
-            lines.add(0, to.describe());
+        let explaining = Explaining { is_shared: &is_shared, names: Names::default() };
+        let root = self.explain_query(self.program.root, &explaining);
+        let root = if let Some(to) = to { Node::new(to.describe(), vec![root]) } else { root };
+        let values = self.program.first.iter().map(|first| Node::new("scalar subquery", vec![self.explain_plan(&self.program.queries[first.query].plan, true, &explaining)]));
+        let shared = order.iter().filter(|number| is_shared(**number)).map(|number| Node::new(format!("{} (used {} times)", self.name_of_query(*number), uses[number]), vec![self.explain_query(*number, &explaining)]));
+        let mut lines = vec![];
+        for (number, tree) in [root].into_iter().chain(values).chain(shared).enumerate() {
+            lines.extend((number > 0).then(String::new));
+            tree.print(("", ""), 0, width, &mut lines);
         }
-        self.explain_query(self.program.root, &is_shared, &names, to.is_some() as usize, &mut lines);
-        for first in &self.program.first {
-            lines.add(0, "");
-            lines.add(0, "Before that, a subquery whose value is needed:");
-            self.explain_plan(&self.program.queries[first.query].plan, true, &is_shared, &names, 1, &mut lines);
-        }
-        for number in order.iter().copied().filter(|number| is_shared(*number)) {
-            lines.add(0, "");
-            lines.add(0, format!("Subquery {number}, which is only calculated once for {} uses:", uses[&number]));
-            self.explain_query(number, &is_shared, &names, 1, &mut lines);
-        }
-        if order.iter().any(|number| self.program.queries[*number].plan.tables().len() > 2) {
-            lines.add(0, "");
-            lines.add(0, "The order of the joins is chosen while the query runs, from how many rows are really left. EXPLAIN ANALYZE shows it.");
-        }
-        lines.0
+        lines
     }
 
-    /// A part of the statement as it runs, with everything that's below it.
-    pub(super) fn explain_part(&self, number: usize, plan: &Plan, of: &For, then: &Then) -> String {
-        let (names, mut lines) = (Names::default(), Lines(vec![]));
-        lines.add(0, format!("part {number}, {}:", self.purpose(of, then)));
-        self.explain_plan(plan, matches!(of, For::Constant(_)), &|_| true, &names, 1, &mut lines);
-        lines.0.join("\n")
+    fn explain_query(&self, number: usize, explaining: &Explaining) -> Node {
+        self.explain_plan(&self.program.queries[number].plan, false, explaining)
     }
 
-    fn explain_query(&self, number: usize, is_shared: &dyn Fn(usize) -> bool, names: &Names, depth: usize, lines: &mut Lines) {
-        self.explain_plan(&self.program.queries[number].plan, false, is_shared, names, depth, lines);
-    }
-
-    /// If it's the plan of a `value`, it ends after two rows, because these are an error. That doesn't have to be explained.
-    fn explain_plan(&self, plan: &Plan, is_value: bool, is_shared: &dyn Fn(usize) -> bool, names: &Names, mut depth: usize, lines: &mut Lines) {
-        let mut operators = plan.operators();
-        let mut limit = None;
-        while let Some(operator) = operators.pop() {
+    fn explain_plan(&self, plan: &Plan, is_value: bool, explaining: &Explaining) -> Node {
+        let names = &explaining.names;
+        let of = self.names_of(plan.source(), names);
+        let column = |number: usize| of[number].clone();
+        let mut node = match plan.source() {
+            Plan::Join { inputs, tree } => {
+                let starts: Vec<usize> = (0..inputs.len()).map(|input| inputs[..input].iter().map(JoinInput::width).sum()).collect();
+                let join = Join { inputs, starts, column: &column, plan, names: self.names_of_tables(plan) };
+                let order = if plan.tables().len() > 2 { " (order picked at runtime)" } else { "" };
+                self.explain_tree(tree, vec![], order, &join, explaining)
+            }
+            Plan::Scan { origin, facts } => {
+                let filter = plan.table_filter().map(|filter| filter.to_sql(&column));
+                self.explain_origin((origin, &self.name_of(origin)), facts, plan, filter, explaining)
+            }
+            _ => unreachable!("it starts with tables"),
+        };
+        let mut order = None;
+        for operator in plan.operators() {
             let Some(input) = operator.input() else { continue };
             // A filter of a table is a part of reading it.
-            if matches!(operator, Plan::Project { .. }) || matches!(operator, Plan::Filter { .. }) && matches!(input, Plan::Scan { .. }) {
+            if !says_something(operator, is_value) || matches!(operator, Plan::Filter { .. }) && matches!(input, Plan::Scan { .. }) {
                 continue;
             }
             let of = self.names_of(input, names);
             let column = |number: usize| of[number].clone();
             let list = |exprs: &mut dyn Iterator<Item = String>| exprs.collect::<Vec<_>>().join(", ");
             let text = match operator {
-                Plan::Limit { offset: 0, rows: Some(2), .. } if is_value => continue,
                 Plan::Limit { offset, rows, .. } => {
-                    let text = match (offset, rows) {
-                        (0, Some(count)) => format!("first {}", count_of(*count)),
-                        (offset, Some(count)) => format!("{} after the first {}", count_of(*count), grouped(*offset)),
-                        (offset, None) => format!("all rows after the first {}", grouped(*offset)),
-                    };
-                    if let Plan::Sort { .. } = input {
-                        limit = Some(text);
-                        continue;
+                    let sorted = order.take();
+                    let offset = if *offset > 0 { format!("offset {}", grouped(*offset)) } else { String::new() };
+                    match (rows, sorted) {
+                        // The sort only keeps the first ones.
+                        (Some(rows), Some(keys)) => {
+                            node = node.below.pop().expect("it's what the sort reads");
+                            format!("top {} by {keys}{}{offset}", grouped(*rows), if offset.is_empty() { "" } else { ", " })
+                        }
+                        (Some(rows), None) => format!("limit {}{}{offset}", grouped(*rows), if offset.is_empty() { "" } else { " " }),
+                        (None, _) => offset,
                     }
-                    text
                 }
-                Plan::Sort { keys, .. } => format!("{} by {}", limit.take().unwrap_or_else(|| "sort".into()), list(&mut keys.iter().map(|key| key.to_sql(&column)))),
-                Plan::Filter { predicate, .. } => format!("only where {}", predicate.to_sql(&column)),
+                Plan::Sort { keys, .. } => {
+                    let keys = list(&mut keys.iter().map(|key| key.to_sql(&column)));
+                    format!("sort by {}", order.insert(keys))
+                }
+                Plan::Filter { predicate, .. } => format!("filter {}", predicate.to_sql(&column)),
                 Plan::Aggregate { keys, sets, aggregates, .. } => {
-                    let of_groups = list(&mut aggregates.iter().map(|aggregate: &Aggregate| aggregate.to_sql(&column)));
+                    let of_groups = aggregates_to_sql(aggregates, &column);
                     let keys = list(&mut keys.iter().map(|key| key.to_sql(&column)));
                     match (keys.is_empty(), of_groups.is_empty(), sets.len()) {
-                        (true, _, 0) => format!("total: {of_groups}"),
-                        (false, true, 0) => format!("different values of {keys}"),
+                        (true, _, 0) => format!("aggregate: {of_groups}"),
+                        (false, true, 0) => format!("distinct {keys}"),
                         (_, _, 0) => format!("group by {keys}: {of_groups}"),
-                        (_, _, sets) => format!("group by {sets} different sets of {keys}: {of_groups}"),
+                        (_, _, sets) => format!("group by {sets} grouping sets of {keys}: {of_groups}"),
                     }
                 }
-                Plan::Window { keys, functions, .. } => format!("for each row: {}", list(&mut functions.iter().map(|function| function.to_sql(keys, &column)))),
-                Plan::Scan { .. } | Plan::Join { .. } | Plan::Project { .. } => continue,
+                Plan::Window { keys, functions, .. } => format!("window: {}", list(&mut functions.iter().map(|function| function.to_sql(keys, &column)))),
+                Plan::Scan { .. } | Plan::Join { .. } | Plan::Project { .. } => unreachable!("they don't say anything"),
             };
-            lines.add(depth, text);
-            depth += 1;
+            node = Node::new(text, vec![node]);
         }
-        let of = self.names_of(plan.source(), names);
-        let column = |number: usize| of[number].clone();
-        match plan.source() {
-            Plan::Join { inputs, tree } => {
-                let starts: Vec<usize> = (0..inputs.len()).map(|input| inputs[..input].iter().map(JoinInput::width).sum()).collect();
-                let join = Join { inputs, starts, column: &column };
-                self.explain_tree(tree, vec![], &join, plan, is_shared, names, depth, lines);
-            }
-            Plan::Scan { origin, facts } => {
-                let filter = plan.table_filter().map(|filter| filter.to_sql(&column));
-                self.explain_origin(origin, facts, plan, filter, is_shared, names, depth, lines);
-            }
-            _ => unreachable!("it starts with tables"),
-        }
+        node
     }
 
-    /// `filter` is what the rows of this part of the tree have to pass.
-    fn explain_tree(&self, tree: &JoinTree, filter: Vec<&Expr>, join: &Join, plan: &Plan, is_shared: &dyn Fn(usize) -> bool, names: &Names, depth: usize, lines: &mut Lines) {
+    /// `filter` is what the rows of this part of the tree have to pass, and `order` comes after the kind of the join.
+    fn explain_tree(&self, tree: &JoinTree, filter: Vec<&Expr>, order: &str, join: &Join, explaining: &Explaining) -> Node {
         let to_sql = |conditions: &[&Expr]| all_to_sql(conditions.iter().copied(), join.column);
         match tree {
             JoinTree::Table(input) => {
                 let JoinInput::Table { origin, facts, .. } = &join.inputs[*input] else { unreachable!("only tables are in the tree") };
                 let filter = (!filter.is_empty()).then(|| to_sql(&filter));
-                self.explain_origin(origin, facts, plan, filter, is_shared, names, depth, lines);
+                let number = join.plan.numbers_of_tables().iter().position(|number| number == input).expect("it's a table");
+                self.explain_origin((origin, &join.names[number]), facts, join.plan, filter, explaining)
             }
             JoinTree::Inner { parts, on } => {
                 let conditions: Vec<&Expr> = filter.into_iter().chain(on.iter().flat_map(|on| on.conjuncts())).collect();
                 if let [only] = &parts[..] {
-                    return self.explain_tree(only, conditions, join, plan, is_shared, names, depth, lines);
+                    return self.explain_tree(only, conditions, order, join, explaining);
                 }
                 // Those about a single table are next to it.
                 let part_of = |condition: &&Expr| {
@@ -172,115 +200,88 @@ impl Planner<'_> {
                     parts.iter().position(|part| matches!(part, JoinTree::Table(input) if !tables.is_empty() && tables.iter().all(|table| table == input)))
                 };
                 let (own, others): (Vec<&Expr>, Vec<&Expr>) = conditions.iter().copied().partition(|condition| part_of(condition).is_none());
-                lines.add(depth, if own.is_empty() { "join, with every combination of rows".into() } else { format!("join on {}", to_sql(&own)) });
-                for (number, part) in parts.iter().enumerate() {
+                let below = parts.iter().enumerate().map(|(number, part)| {
                     let filter = others.iter().copied().filter(|condition| part_of(condition) == Some(number)).collect();
-                    self.explain_tree(part, filter, join, plan, is_shared, names, depth + 1, lines);
-                }
+                    self.explain_tree(part, filter, "", join, explaining)
+                });
+                Node::new(if own.is_empty() { format!("cross join{order}") } else { format!("join{order} on {}", to_sql(&own)) }, below.collect())
             }
             JoinTree::Other { kind, left, right, on } => {
-                if !filter.is_empty() {
-                    lines.add(depth, format!("only where {}", to_sql(&filter)));
-                }
-                let depth = depth + !filter.is_empty() as usize;
                 let on = on.as_ref().map_or(String::new(), |on| format!(" on {}", on.to_sql(join.column)));
-                lines.add(depth, match kind {
-                    JoinKind::Left => format!("left join{on}"),
-                    JoinKind::Full => format!("full join{on}"),
-                    JoinKind::Single => format!("the only match{on}. Several are an error"),
-                    JoinKind::Semi => format!("only rows with a match{on}"),
-                    JoinKind::Anti => format!("only rows without a match{on}"),
-                    JoinKind::Mark(_) => format!("whether there's a match{on}"),
-                    JoinKind::In(_, value) => format!("whether there's a match for {}{on}", value.to_sql(join.column)),
-                    JoinKind::Best(best) => format!("only the match with the {} {}{on}", if best.is_largest { "largest" } else { "smallest" }, best.by.to_sql(join.column)),
-                });
-                for side in [left, right] {
-                    self.explain_tree(side, vec![], join, plan, is_shared, names, depth + 1, lines);
-                }
+                let word = super::record::word_for(kind);
+                let text = match kind {
+                    JoinKind::In(_, value) => format!("{word} join{order} for {}{on}", value.to_sql(join.column)),
+                    JoinKind::Best(best) => format!("{word} join{order} to {} {}{on}", if best.is_largest { "largest" } else { "smallest" }, best.by.to_sql(join.column)),
+                    _ => format!("{word} join{order}{on}"),
+                };
+                let below = [left, right].map(|side| self.explain_tree(side, vec![], "", join, explaining));
+                Node::new(text, below.into()).filtered((!filter.is_empty()).then(|| to_sql(&filter)))
             }
         }
     }
 
     /// `filter` is what's done with its rows right away.
-    fn explain_origin(&self, origin: &Origin, facts: &Facts, plan: &Plan, filter: Option<String>, is_shared: &dyn Fn(usize) -> bool, names: &Names, depth: usize, lines: &mut Lines) {
-        let rows = || if facts.estimated_rows == Estimate(facts.most_rows) { count_of(facts.most_rows) } else { format!("about {}", count_of(facts.estimated_rows.0)) };
+    fn explain_origin(&self, (origin, name): (&Origin, &str), facts: &Facts, plan: &Plan, filter: Option<String>, explaining: &Explaining) -> Node {
         // These come with rows of their own.
-        if let Origin::Query(number) = origin && !is_shared(*number) {
-            if let Some(filter) = &filter {
-                lines.add(depth, format!("only where {filter}"));
-            }
-            return self.explain_query(*number, is_shared, names, depth + filter.is_some() as usize, lines);
+        if let Origin::Query(number) = origin && !(explaining.is_shared)(*number) {
+            return self.explain_query(*number, explaining).filtered(filter);
         }
-        lines.add(depth, match origin {
-            Origin::Table(number) => {
-                let needs = plan.needs_of_tables(vec![vec![]; plan.tables().len()]);
-                let source = &self.sources[*number];
-                // The others aren't in the files.
-                let own = facts.columns.len() - source.hidden;
-                let needed = needs.iter().find(|needs| std::ptr::eq(needs.origin, origin)).map_or(0, |needs| needs.columns.iter().filter(|column| **column < own).count());
-                format!("read {}: {}, {needed} of {own} columns", source.name, rows())
-            }
-            Origin::Query(number) => format!("the result of subquery {number}"),
-            Origin::Stored(part) => format!("the result of part {part}: {}", rows()),
-            Origin::Union { sides, compared } => format!("{} of {} sides, one after the other", if compared.is_some() { "the rows that make a difference" } else { "all rows" }, sides.len()),
-            Origin::Unnested(of) => match of.added {
-                Added::Lists => {
-                    let of_side = self.names_of_origin(&of.side.origin, &of.side.facts, names);
-                    format!("a row for each value of {}", of.lists.iter().filter(|list| list.kind != ExprKind::Null).map(|list| list.to_sql(&|number| of_side[number].clone())).collect::<Vec<_>>().join(" and "))
-                }
-                Added::Series(_) | Added::Months(..) => "a row for each value of a series".into(),
-            },
-            Origin::Chosen(_) => format!("only the needed rows of a table, by their places: {}", rows()),
-            Origin::Constants(constants) => match &**constants {
-                Constants { rows: 1, columns } if columns.is_empty() => "a single row".into(),
-                Constants { rows: count, .. } => format!("{} from the statement itself", count_of(*count)),
-            },
-            Origin::Progression(of) => format!("a series with {} values, which are calculated when they're needed", grouped(of.rows)),
-            Origin::Recursion(recursion) => format!("repeat until there are no {}rows", if recursion.is_distinct { "new " } else { "more " }),
-            Origin::LastRound(_) => "the rows of the round before".into(),
-            Origin::Joined => "the joined rows".into(),
-        });
-        if let Some(filter) = filter {
-            lines.add(depth + 1, format!("where {filter}"));
-        }
-        let depth = depth + 1;
-        let mut explain_side = |side: &Side| {
-            let of_side = self.names_of_origin(&side.origin, &side.facts, names);
+        let about = if facts.estimated_rows == Estimate(facts.most_rows) { "" } else { "~" };
+        let rows = || Some(format!("{about}{}", counted(facts.estimated_rows.0, "row")));
+        let explain_side = |side: &Side| {
+            let of_side = self.names_of_origin(&side.origin, &side.facts, &explaining.names);
             let filter = side.filter.as_ref().map(|filter| filter.to_sql(&|number| of_side[number].clone()));
             // What's needed of a table depends on the side, so it's looked up in a plan of its own.
             let plan = Plan::Project { input: Box::new(Plan::Scan { origin: side.origin.clone(), facts: side.facts.clone() }.filtered(side.filter.clone())), columns: side.columns.clone() };
             let Plan::Scan { origin, facts } = plan.source() else { unreachable!("it's a table") };
-            self.explain_origin(origin, facts, &plan, filter, is_shared, names, depth, lines);
+            self.explain_origin((origin, &self.name_of(origin)), facts, &plan, filter, explaining)
         };
-        match origin {
-            Origin::Union { sides, .. } => sides.iter().for_each(explain_side),
-            Origin::Unnested(of) => explain_side(&of.below()),
+        let scan = format!("scan {name}");
+        let (text, size, below) = match origin {
+            Origin::Table(number) => {
+                let needs = plan.needs_of_tables(vec![vec![]; plan.tables().len()]);
+                // The others aren't in the files.
+                let own = facts.columns.len() - self.sources[*number].hidden;
+                let needed = needs.iter().find(|needs| std::ptr::eq(needs.origin, origin)).map_or(0, |needs| needs.columns.iter().filter(|column| **column < own).count());
+                (scan, rows().map(|rows| format!("{rows}, {} columns", Share::new(needed, own))), vec![])
+            }
+            Origin::Stored(_) => (scan, rows(), vec![]),
+            Origin::Constants(constants) => match &**constants {
+                Constants { rows, .. } => ("values".into(), Some(counted(*rows, "row")), vec![]),
+            },
+            Origin::Progression(of) => ("generate_series".into(), Some(counted(of.rows, "row")), vec![]),
+            Origin::Query(_) | Origin::LastRound(_) | Origin::Joined => (scan, None, vec![]),
+            Origin::Union { sides, compared } => (if compared.is_some() { "union of different rows".into() } else { "union all".into() }, None, sides.iter().map(explain_side).collect()),
+            Origin::Unnested(of) => {
+                let of_side = self.names_of_origin(&of.side.origin, &of.side.facts, &explaining.names);
+                let lists = of.lists.iter().filter(|list| list.kind != ExprKind::Null).map(|list| list.to_sql(&|number| of_side[number].clone()));
+                let text = if of.added == Added::Lists { format!("unnest {}", lists.collect::<Vec<_>>().join(", ")) } else { "generate_series for each row".into() };
+                (text, None, vec![explain_side(&of.below())])
+            }
             Origin::Chosen(chosen) => {
                 let (of, places) = (Side::whole(chosen.of.clone(), facts.clone()), Side::whole(chosen.by.clone(), chosen.places.clone()));
-                [of, places].iter().for_each(explain_side);
+                ("read rows by number".into(), rows(), [of, places].iter().map(explain_side).collect())
             }
             Origin::Recursion(recursion) => {
-                if let Rounds::First(first) = recursion.rounds {
-                    lines.add(depth, "first:");
-                    self.explain_query(first, is_shared, names, depth + 1, lines);
-                }
-                lines.add(depth, "then, in each round:");
-                self.explain_query(recursion.next, is_shared, names, depth + 1, lines);
+                let first = if let Rounds::First(first) = recursion.rounds { Some(Node::new("first part", vec![self.explain_query(first, explaining)])) } else { None };
+                let each = Node::new("each round", vec![self.explain_query(recursion.next, explaining)]);
+                (format!("recursive union{}", if recursion.is_distinct { "" } else { " all" }), None, first.into_iter().chain([each]).collect())
             }
-            _ => {}
-        }
+        };
+        Node { text, size, details: filter.map(|filter| format!("where {filter}")).into_iter().collect(), below }
     }
 
     // ---- Names ----
 
     /// What the columns are called that come out of an operator.
-    fn names_of(&self, plan: &Plan, names: &Names) -> Vec<String> {
+    pub(super) fn names_of(&self, plan: &Plan, names: &Names) -> Vec<String> {
         match plan {
             Plan::Scan { origin, facts } => self.names_of_origin(origin, facts, names),
             Plan::Join { inputs, .. } => {
+                let mut tables = self.names_of_tables(plan).into_iter();
                 let of_input = |input: &JoinInput| match input {
-                    JoinInput::Table { origin, facts, .. } => (self.name_of_table(origin), self.names_of_origin(origin, facts, names)),
-                    JoinInput::Present(_) | JoinInput::Match => (String::new(), vec!["(whether there's a match)".into()]),
+                    JoinInput::Table { origin, facts, .. } => (tables.next().expect("there's one for each of them"), self.names_of_origin(origin, facts, names)),
+                    JoinInput::Present(_) | JoinInput::Match => (String::new(), vec!["(match)".into()]),
                 };
                 let all: Vec<(String, Vec<String>)> = inputs.iter().map(of_input).collect();
                 let mut count: HashMap<&String, usize> = HashMap::new();
@@ -293,7 +294,7 @@ impl Planner<'_> {
             Plan::Aggregate { input, keys, sets, aggregates } => {
                 let of = self.names_of(input, names);
                 let column = |number: usize| of[number].clone();
-                let set = (!sets.is_empty()).then(|| "(which keys it has)".to_string());
+                let set = (!sets.is_empty()).then(|| "(grouping set)".to_string());
                 keys.iter().map(|key| key.to_sql(&column)).chain(set).chain(aggregates.iter().map(|aggregate| aggregate.to_sql(&column))).collect()
             }
             Plan::Window { input, kept, keys, functions } => {
@@ -316,18 +317,18 @@ impl Planner<'_> {
             Origin::Union { sides, .. } => {
                 let mut found = sides.first().map_or(vec![], |side| self.names_of_side(side, names));
                 // For `EXCEPT` and the like, one column says which side a row is from.
-                let is_side = |column: usize| sides.len() > 1 && sides.iter().all(|side| matches!(side.columns[column].kind, ExprKind::Constant(_)));
-                found.iter_mut().enumerate().filter(|(column, _)| is_side(*column)).for_each(|(_, name)| *name = "(which side it's from)".into());
+                let is_side = |column: usize| sides.len() > 1 && sides.iter().all(|side| matches!(side.columns[column].kind, ExprKind::Constant(_) | ExprKind::Text(_)));
+                found.iter_mut().enumerate().filter(|(column, _)| is_side(*column)).for_each(|(_, name)| *name = "(side)".into());
                 found
             }
             Origin::Unnested(of) => {
                 let of_side = self.names_of_origin(&of.side.origin, &of.side.facts, names);
-                let of_lists = of.lists.iter().map(|list| format!("(a value of {})", list.to_sql(&|number| of_side[number].clone())));
-                let values = if of.added == Added::Lists { of_lists.collect() } else { vec!["(a value of the series)".into()] };
+                let of_lists = of.lists.iter().map(|list| format!("unnest({})", list.to_sql(&|number| of_side[number].clone())));
+                let values = if of.added == Added::Lists { of_lists.collect() } else { vec!["generate_series".into()] };
                 [self.names_of_side(&of.side, names), values, vec!["ordinality".into()]].concat()
             }
             Origin::Chosen(chosen) => self.names_of_origin(&chosen.of, facts, names),
-            Origin::Progression(_) => vec!["(a value of the series)".into(), "ordinality".into()],
+            Origin::Progression(_) => vec!["generate_series".into(), "ordinality".into()],
             Origin::Recursion(recursion) => match recursion.rounds {
                 Rounds::First(first) => self.names_of_query(first, names).to_vec(),
                 Rounds::SoFar { .. } => vec![],
@@ -366,23 +367,9 @@ impl Planner<'_> {
         found
     }
 
-    /// For telling apart columns with the same name.
-    fn name_of_table(&self, origin: &Origin) -> String {
-        match origin {
-            Origin::Table(number) => {
-                let name = &self.sources[*number].name;
-                let file = name.rsplit('/').next().expect("there's always a part");
-                file.split('.').next().expect("there's always a part").to_string()
-            }
-            Origin::Query(number) => format!("subquery {number}"),
-            Origin::Stored(part) => format!("part {part}"),
-            _ => String::new(),
-        }
-    }
-
     /// For later parts that read the result of this one.
     pub(super) fn remember_names(&mut self, part: usize, of: &For) {
-        if let Some(query) = self.query_of(of) {
+        if let Some(query) = self.query_of(of).map(|query| self.recursion_from(query).unwrap_or(query)) {
             let found = self.names_of_query(query, &Names::default()).to_vec();
             self.names_of_parts.insert(part, found);
         }
@@ -391,6 +378,9 @@ impl Planner<'_> {
 
 /// What the conditions of a join are about.
 struct Join<'a> {
+    plan: &'a Plan,
+    /// What its tables are called, in the order of [`Plan::tables`].
+    names: Vec<String>,
     inputs: &'a [JoinInput],
     /// The number of the first column of each input.
     starts: Vec<usize>,
@@ -401,9 +391,4 @@ impl Join<'_> {
     fn input_of(&self, column: usize) -> usize {
         self.starts.partition_point(|start| *start <= column) - 1
     }
-}
-
-/// Such as `1 row` or `1,500 rows`.
-fn count_of(number: usize) -> String {
-    format!("{} row{}", grouped(number), if number == 1 { "" } else { "s" })
 }

@@ -142,7 +142,7 @@ struct Ranges<'s, 'a, 'q> {
 pub fn windows_in_ranges<'a>(calculation: &Calculation<'a, '_>, on_disk: &SortOnDisk<'a>, writers: Vec<RangeWriter<'_, 'a>>, cancel: &Cancel) -> Result<(Vec<Vec<i64>>, Vec<Texts<'a>>)> {
     let Calculation { shared, windows, partition, fields, .. } = calculation;
     let (shared, words): (&Results, usize) = (shared, partition.order.words);
-    let Some((splitters, parts)) = ranges_of(on_disk, writers, "rows for window functions", cancel) else { return Ok((vec![], vec![])) };
+    let Some((splitters, parts)) = ranges_of(on_disk, writers, "window ranges", cancel) else { return Ok((vec![], vec![])) };
     let (all, memory): (usize, &QueryMemory) = (parts.iter().map(|part| part.bytes().0).sum::<usize>() / 8 / words, shared.memory);
     let levels = calculation.levels();
     let mut ranges = Ranges {

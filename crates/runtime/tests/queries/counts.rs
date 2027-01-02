@@ -70,7 +70,7 @@ fn moments_and_entropy() {
     assert_eq!(run("SELECT round(geomean(x) FILTER (WHERE x > 1), 9), round(geomean(x) OVER (), 9) FROM (VALUES (2), (8), (1)) AS t (x) GROUP BY x HAVING x = 8"), "8.0 8.0");
     check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[
         ("SELECT approx_top_k(x, 0) FROM (VALUES (1)) AS t (x)", "a constant from 1 to 999,999"),
-        ("SELECT histogram([x]) FROM (VALUES (1)) AS t (x)", "it's of INTEGER[]"),
-        ("SELECT entropy(x) OVER (ORDER BY x) FROM (VALUES (1)) AS t (x)", "only possible for whole partitions"),
+        ("SELECT histogram([x]) FROM (VALUES (1)) AS t (x)", "of INTEGER[]"),
+        ("SELECT entropy(x) OVER (ORDER BY x) FROM (VALUES (1)) AS t (x)", "only for whole partitions"),
     ]);
 }

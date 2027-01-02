@@ -29,7 +29,7 @@ fn statements_and_commands() {
     let home = home("statements");
     fs::write(home.join("more.sql"), "CREATE VIEW two AS FROM v WHERE a < 3;\nSELECT count(*) AS n FROM two;\nSELECT * FROM nothing; SELECT 5;").unwrap();
     let mut terminal = Terminal::start(&home, 120, &[]);
-    assert_eq!(terminal.shown(), format!("asmsql {}, .help shows what there is besides SQL\n> ", env!("CARGO_PKG_VERSION")));
+    assert_eq!(terminal.shown(), format!("asmsql {}. Type .help for help.\n> ", env!("CARGO_PKG_VERSION")));
     assert_eq!(terminal.enter("CREATE VIEW v AS SELECT range AS a FROM range(5); CREATE TABLE t AS FROM v WHERE a > 1;"), "");
     // It only runs once there's a semicolon that isn't in a text.
     terminal.types("SELECT sum(a) AS s, ';\r' AS b\rFROM t");
@@ -66,22 +66,27 @@ error: there is no table `nothing`
 ".trim_start_matches('\n'));
     assert_eq!(terminal.enter("SELEC 1;").lines().next().unwrap().split("with `").next().unwrap(), "error: not supported: a statement that starts ");
     assert_eq!(terminal.enter(".read nothing.sql"), "error: nothing.sql: No such file or directory (os error 2)\n");
-    assert_eq!(terminal.enter("\\d t"), "error: there's no command \\d. .help shows those that there are\n");
-    assert_eq!(terminal.enter(".timing"), "timings are on\n");
-    assert!(terminal.enter("SELECT 1;").contains(" in total. Generated "));
-    assert_eq!(terminal.enter(".timing"), "timings are off\n");
-    assert_eq!(terminal.enter(".record on"), "records are on\n");
-    assert!(terminal.enter("SELECT count(*) FROM t WHERE a > 2;").lines().count() > 5);
-    assert_eq!(terminal.enter(".record"), "records are off\n");
+    assert_eq!(terminal.enter("\\d t"), "error: unknown command \\d. Type .help for help.\n");
+    assert_eq!(terminal.enter(".timing"), "Timing is on.\n");
+    let shown = terminal.enter("SELECT 1;");
+    assert!(shown.lines().last().is_some_and(|line| line.starts_with("1 row, ") && line.contains(", compile ") && line.contains(" CPU (")), "{shown}");
+    assert_eq!(terminal.enter(".timing off"), "Timing is off.\n");
+    assert_eq!(terminal.enter(".record on"), "Record is on.\n");
+    let shown = terminal.enter("SELECT count(*) FROM t WHERE a > 2;");
+    assert!(shown.contains("\n1  scan t → filter → aggregate "), "{shown}");
+    // How far it got before it failed.
+    let shown = terminal.enter("SELECT sum((a || 'x')::INTEGER) FROM t;");
+    assert!(shown.contains("\n1  scan t → aggregate ") && shown.lines().last().unwrap().starts_with("error: cannot convert "), "{shown}");
+    assert_eq!(terminal.enter(".record"), "Record is off.\n");
     let help = terminal.enter("help");
-    assert!(help.starts_with(".help           shows this\n"), "{help}");
-    assert!(help.contains("\n.timing on|off  shows how much code"), "{help}");
+    assert!(help.starts_with(".help           Show this help\n"), "{help}");
+    assert!(help.contains("\n.timing on/off  Show compile time\n"), "{help}");
     assert_eq!(terminal.enter(""), "");
     // Several lines at once, where tabs don't complete anything.
     assert_eq!(terminal.enter("\x1b[200~SELECT 1 AS a;\n\tSELECT\t2 AS b;\n\x1b[201~").matches(" row, ").count(), 2);
     // That's not UTF-8.
     terminal.types(b"SELECT '\xff");
-    terminal.wait_for("error: this wasn't UTF-8\n> ");
+    terminal.wait_for("error: input is not valid UTF-8\n> ");
     assert!(terminal.enter("SELECT count(*) AS n FROM t;").contains("      3\n"));
     assert!(terminal.ends_after("quit;\r").success());
     fs::remove_dir_all(home).unwrap();
@@ -232,7 +237,7 @@ fn stopping_a_statement() {
     terminal.types("SELECT count(*) FROM range(1000000000000) r(x) WHERE x % 7 = 3; SELECT 1 AS never;\r");
     terminal.wait_until_it_runs();
     terminal.types("\x03");
-    terminal.wait_for("error: the query was cancelled\n> ");
+    terminal.wait_for("error: query cancelled\n> ");
     assert!(terminal.enter("SELECT a FROM t;").contains("       7\n1 row, "));
     assert!(!terminal.shown().contains(" never\n"));
     terminal.ends_after("\x04");
@@ -298,7 +303,7 @@ fn scripts() {
     fs::write(home.join("x.csv"), "a\n1\n2\n").unwrap();
     let asmsql = env!("CARGO_BIN_EXE_asmsql");
     let missing = "error: there is no table `nothing`\n";
-    let usage = "usage: asmsql [<options>] [<statements>]\n`asmsql --help` says more.\n";
+    let usage = "usage: asmsql [OPTIONS] [SQL]\nTry `asmsql --help` for more information.\n";
     for (shell, code, out, errors) in [
         ("asmsql < a.sql", 0, "a\n7\n\nb\n8\n", ""),
         ("asmsql -f a.sql", 0, "a\n7\n\nb\n8\n", ""),

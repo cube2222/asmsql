@@ -531,8 +531,8 @@ fn handmade() {
 #[test]
 fn not_supported() {
     let error = |name| read_all(handmade::with_encoding(name)).remove(0).unwrap_err();
-    assert_eq!(error("vortex.pco"), "x.vortex, column `value`: it's stored as `vortex.pco`, which can't be read yet. Files that were written without the \"compact\" option don't have it");
-    let other = "It isn't one of those that every version of Vortex can read. A file that was written without `preview`, `unstable` or other additions doesn't have it";
+    assert_eq!(error("vortex.pco"), "x.vortex, column `value`: it's stored as `vortex.pco`, which can't be read yet. Write the file without the \"compact\" option");
+    let other = "It isn't part of the stable format. Write the file without `preview`, `unstable` or other additions";
     assert_eq!(error("fastlanes.delta"), format!("x.vortex, column `value`: it's stored as `fastlanes.delta`, which can't be read yet. {other}"));
 
     let bytes = handmade::with_types(&[("any", 11, &[]), ("large", 4, &[50, 2]), ("fine", 3, &[7]), ("negative", 4, &[5, 254])]);

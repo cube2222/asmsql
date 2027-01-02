@@ -99,19 +99,19 @@ async fn modes() {
         ("trusted", "disable", Ok("none"), Ok("none")),
         ("trusted", "allow", Ok("none"), Ok("none")),
         ("trusted", "prefer", tls, Ok("none")),
-        ("trusted", "require", tls, Err("can't encrypt the connection")),
-        ("trusted", &checked, tls, Err("can't encrypt the connection")),
-        ("trusted", &checked_name, tls, Err("can't encrypt the connection")),
+        ("trusted", "require", tls, Err("doesn't support SSL")),
+        ("trusted", &checked, tls, Err("doesn't support SSL")),
+        ("trusted", &checked_name, tls, Err("doesn't support SSL")),
         // Only with encryption.
         ("encrypted", "disable", Err("no encryption (28000)"), Err("no encryption (28000)")),
         ("encrypted", "allow", tls, Err("no encryption (28000)")),
         ("encrypted", "prefer", tls, Err("no encryption (28000)")),
-        ("encrypted", "require", tls, Err("can't encrypt the connection")),
+        ("encrypted", "require", tls, Err("doesn't support SSL")),
         // Only without.
         ("open", "disable", Ok("none"), Ok("none")),
         ("open", "allow", Ok("none"), Ok("none")),
         ("open", "prefer", Ok("none"), Ok("none")),
-        ("open", "require", Err("SSL encryption (28000)"), Err("can't encrypt the connection")),
+        ("open", "require", Err("SSL encryption (28000)"), Err("doesn't support SSL")),
         ("nobody", "prefer", Err("SSL encryption (28000)"), Err("no encryption (28000)")),
     ] {
         for (server, expected) in [(server, expected), (&without, expected_without)] {
@@ -166,8 +166,8 @@ async fn certificates() {
     let own = |name: &str| format!("sslrootcert={folder}/{name}.crt");
     let missing = format!("sslrootcert={folder}/missing.crt");
     // Who is allowed, for which host, and what happens with `verify-ca` and `verify-full`.
-    let unknown = Err("the certificate of the server isn't from anybody in `");
-    let name = Err("isn't for `");
+    let unknown = Err("the server's certificate isn't signed by a CA in `");
+    let name = Err("isn't valid for `");
     let cases: Vec<(&str, String, &str, [std::result::Result<(), &str>; 2])> = vec![
         ("usual", root.clone(), "db.test", [Ok(()), Ok(())]),
         ("usual", root.clone(), "DB.Test", [Ok(()), Ok(())]),
@@ -179,8 +179,8 @@ async fn certificates() {
         ("usual", root.clone(), "other", [Ok(()), name]),
         ("usual", root.clone(), "not a name", [Ok(()), Ok(())]),
         ("usual", own("alone"), "db.test", [unknown, unknown]),
-        ("usual", missing.clone(), "db.test", [Err("can't read certificates from"), Err("can't read certificates from")]),
-        ("usual", format!("sslrootcert={folder}/usual.key"), "db.test", [Err("there's no certificate in"), Err("there's no certificate in")]),
+        ("usual", missing.clone(), "db.test", [Err("can't read root certificates from"), Err("can't read root certificates from")]),
+        ("usual", format!("sslrootcert={folder}/usual.key"), "db.test", [Err("no certificate in"), Err("no certificate in")]),
         ("rsa", root.clone(), "db.test", [Ok(()), Ok(())]),
         ("p-384", root.clone(), "db.test", [Ok(()), Ok(())]),
         ("between", root.clone(), "db.test", [Ok(()), Ok(())]),
@@ -196,13 +196,13 @@ async fn certificates() {
         ("expired", root.clone(), "db.test", [Err("has expired"), Err("has expired")]),
         ("alone", own("alone"), "db.test", [Ok(()), Ok(())]),
         ("alone", own("alone"), "a.test", [Ok(()), name]),
-        ("alone", root.clone(), "db.test", [Err("is for an authority, and it isn't in `"), Err("is for an authority, and it isn't in `")]),
+        ("alone", root.clone(), "db.test", [Err("is a CA certificate that isn't in `"), Err("is a CA certificate that isn't in `")]),
         ("alone-expired", own("alone-expired"), "db.test", [Err("has expired"), Err("has expired")]),
         ("pss", own("pss"), "db.test", [Ok(()), Ok(())]),
-        ("first-version", root.clone(), "db.test", [Err("one of version 1"), Err("one of version 1")]),
+        ("first-version", root.clone(), "db.test", [Err("has version 1"), Err("has version 1")]),
         ("first-version", own("first-version"), "db.test", [Ok(()), Ok(())]),
         ("first-expired", own("first-expired"), "db.test", [Err("has expired"), Err("has expired")]),
-        ("first-later", own("first-later"), "db.test", [Err("isn't good yet"), Err("isn't good yet")]),
+        ("first-later", own("first-later"), "db.test", [Err("isn't valid yet"), Err("isn't valid yet")]),
         ("ed25519", root.clone(), "db.test", [Ok(()), Ok(())]),
     ];
     let mut current = "";
@@ -222,7 +222,7 @@ async fn certificates() {
                 let bound = attempt(&with(&server, "scram", "localhost", &format!("{versions}&channel_binding=require"))).await;
                 match bound {
                     Ok(mut connection) => assert_eq!(crate::common::value(&mut connection, "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()").await, version, "{certificate}"),
-                    Err(error) => assert!(*certificate == "ed25519" && error.to_string().contains("a certificate that isn't for Ed25519"), "{certificate}: {error}"),
+                    Err(error) => assert!(*certificate == "ed25519" && error.to_string().contains("a certificate that isn't Ed25519"), "{certificate}: {error}"),
                 }
                 attempt(&with(&server, "scram", "localhost", &versions)).await.unwrap_or_else(|error| panic!("{certificate}: {error}"));
             }
@@ -238,7 +238,7 @@ async fn certificates() {
     }
     // With a file, `require` looks at it as well, and with public authorities, it can only be a server that everybody knows.
     let error = attempt(&with(&server, "scram", "db.test", &format!("sslmode=require&{}", own("usual")))).await.err().unwrap().to_string();
-    assert!(error.contains("isn't from anybody in"), "{error}");
+    assert!(error.contains("isn't signed by a CA in"), "{error}");
     let home = server.folder.join("home");
     fs::create_dir_all(home.join(".postgresql")).unwrap();
     let environment = Environment { home: Some(home.clone()), ..Environment::default() };
@@ -248,11 +248,11 @@ async fn certificates() {
             // No name is checked in both of them.
             let settings = Settings::new(&with(&server, "scram", "nobody.test", &format!("sslmode={mode}")), "tests", &environment).unwrap();
             let result = Server::new(settings).unwrap().connect(&[]).await.map(|_| ()).map_err(|error| error.to_string());
-            assert!(if is_right { result.is_ok() } else { result.as_ref().is_err_and(|error| error.contains("isn't from anybody in")) }, "{file}, {mode}: {result:?}");
+            assert!(if is_right { result.is_ok() } else { result.as_ref().is_err_and(|error| error.contains("isn't signed by a CA in")) }, "{file}, {mode}: {result:?}");
         }
     }
     let error = attempt(&with(&server, "scram", "db.test", "sslrootcert=system")).await.err().unwrap().to_string();
-    assert!(error.contains("isn't from anybody in public authorities"), "{error}");
+    assert!(error.contains("isn't signed by a CA in public authorities"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -360,19 +360,19 @@ async fn somebody_in_between() {
         remote.connect(&[]).await.unwrap();
     }
     let error = attempt(&through(&format!("sslmode=verify-ca&sslrootcert={}/root.crt", server.folder.display()))).await.err().unwrap();
-    assert!(error.to_string().contains("it isn't in `"), "{error}");
+    assert!(error.to_string().contains("that isn't in `"), "{error}");
 }
 
 /// Everybody in between could have written what comes before the encryption.
 #[tokio::test]
 async fn before_encryption() {
     for (answer, expected) in [
-        (&b"E\0\0\0\x20SFATAL\0Mcall this number\0\0"[..], "the server has an error if it's asked for encryption"),
-        (b"HTTP/1.1 400 Bad Request", "doesn't speak the protocol"),
-        (b"N", "can't encrypt the connection"),
+        (&b"E\0\0\0\x20SFATAL\0Mcall this number\0\0"[..], "the server failed to negotiate SSL"),
+        (b"HTTP/1.1 400 Bad Request", "not a PostgreSQL server"),
+        (b"N", "doesn't support SSL"),
         (b"", "the server has closed it"),
         // Something that wasn't encrypted, right after the answer.
-        (b"SR\0\0\0\x08\0\0\0\0Z\0\0\0\x05I", "there's no encryption"),
+        (b"SR\0\0\0\x08\0\0\0\0Z\0\0\0\x05I", "SSL error"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("postgres://anna:{ENCODED}@127.0.0.1:{}/x?sslmode=require", listener.local_addr().unwrap().port());

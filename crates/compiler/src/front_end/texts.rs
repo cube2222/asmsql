@@ -27,7 +27,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
         ("sha512", [value]) => of(TextFunction::Digest(DigestKind::Sha512), value, scope),
         ("glob", [value, pattern]) if let Some(pattern) = constant_text(pattern) => text(expr, value, scope).and_then(|value| patterns::glob(expr, value, &pattern)),
         ("glob", [_, pattern]) if is_null(pattern) => Ok(Expr::null(Type::Boolean)),
-        ("glob", [_, _]) => unsupported(format!("`{expr}`, because its pattern isn't a constant")),
+        ("glob", [_, _]) => unsupported(format!("`{expr}` (pattern must be a constant)")),
         ("levenshtein", [first, second]) => [first, second].map(|value| text(expr, value, scope)).into_iter().collect::<Result<_>>().map(|texts| Expr::of_row(RowFunction::Levenshtein, texts)),
         // With a single argument, both are the ones of DuckDB.
         ("encode", [value]) => text(expr, value, scope).map(|value| value.as_text(Type::Blob)),
@@ -71,7 +71,7 @@ pub fn contains(expr: &ast::Expr, texts: [&ast::Expr; 2], [at_start, at_end]: [b
 }
 
 fn encoding_of(expr: &ast::Expr, name: &ast::Expr) -> Result<Encoding> {
-    constant_text(name).and_then(|name| Encoding::new(&name)).map_or_else(|| unsupported(format!("`{expr}`. There's `base64` and `hex`")), Ok)
+    constant_text(name).and_then(|name| Encoding::new(&name)).map_or_else(|| unsupported(format!("`{expr}`. Use `base64` or `hex`")), Ok)
 }
 
 fn encoded(expr: &ast::Expr, value: &ast::Expr, encoding: Encoding, scope: &mut dyn Scope) -> Result<Expr> {
@@ -88,14 +88,14 @@ fn encoded(expr: &ast::Expr, value: &ast::Expr, encoding: Encoding, scope: &mut 
 /// The bytes, as a `BLOB`.
 fn decoded(value: Expr, encoding: Encoding) -> Result<Expr> {
     let is_wrong = Expr::of_text(TextFunction::IsEncoded(encoding), value.clone()).negated();
-    let error = if encoding == Encoding::Base64 { "a text isn't valid base64" } else { "a text doesn't only have pairs of hexadecimal digits" };
+    let error = if encoding == Encoding::Base64 { "a text isn't valid base64" } else { "text isn't pairs of hexadecimal digits" };
     unless(is_wrong, error, Expr::of_text(TextFunction::Decode(encoding), value).as_text(Type::Blob))
 }
 
 /// Something that's made from all matches of a constant pattern.
 fn of_all_matches(expr: &ast::Expr, value: Expr, pattern: &ast::Expr, options: Option<&ast::Expr>, regex: impl Fn(&str, &str) -> std::result::Result<Regex, String>) -> Result<Expr> {
-    let Some(pattern) = constant_text(pattern) else { return unsupported(format!("`{expr}`, because the pattern isn't a constant")) };
-    let Some(options) = options.map_or(Some(String::new()), constant_text) else { return unsupported(format!("`{expr}`, because the options aren't constant")) };
+    let Some(pattern) = constant_text(pattern) else { return unsupported(format!("`{expr}` (pattern must be a constant)")) };
+    let Some(options) = options.map_or(Some(String::new()), constant_text) else { return unsupported(format!("`{expr}` (options must be constant)")) };
     let regex = regex(&pattern, &options).or_else(|reason| invalid(&pattern, reason))?;
     Ok(Expr::of_text(TextFunction::Regex(regex.into()), value))
 }
@@ -103,7 +103,7 @@ fn of_all_matches(expr: &ast::Expr, value: Expr, pattern: &ast::Expr, options: O
 /// `regexp_count(value, pattern, start, options)`
 fn counted(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, others: &[ast::Expr], scope: &mut dyn Scope) -> Result<Expr> {
     if others.first().is_some_and(|start| integer(start) != Some(1)) {
-        return unsupported(format!("`{expr}`, because it only starts at the first character"));
+        return unsupported(format!("`{expr}` (can only start at the first character)"));
     }
     of_all_matches(expr, text(expr, value, scope)?, pattern, others.get(1), Regex::count)
 }
@@ -229,7 +229,7 @@ pub fn similar(expr: &ast::Expr, value: &ast::Expr, pattern: &ast::Expr, escape:
     let escape = match escape.map(constant_text) {
         None => Some('\\'),
         Some(Some(text)) if text.chars().count() <= 1 => text.chars().next(),
-        _ => return unsupported(format!("`{expr}`, because the escape character isn't a single constant one")),
+        _ => return unsupported(format!("`{expr}` (`ESCAPE` must be a single constant character)")),
     };
     of_regex(expr, value, &[pattern], Ok(CalculatedRegex::similar(escape)), scope)
 }

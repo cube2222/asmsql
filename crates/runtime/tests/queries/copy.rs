@@ -166,9 +166,9 @@ fn statements() {
     assert_eq!(files_in(&directory), ["a.csv", "a.tsv", "b.txt", "c.csv", "d.csv", "e.csv"]);
 
     let plan = results("EXPLAIN COPY (SELECT a FROM t WHERE a > 1 ORDER BY a) TO '{}/none.csv' (DELIMITER '\\t')").remove(0);
-    assert!(plan.contains(&format!("write the rows to {folder}/none.csv as CSV with a tab between the values, and a header,   sort by a,     read t")), "{plan}");
+    assert!(plan.contains(&format!("write {folder}/none.csv (CSV, delimiter tab, header), └─ sort by a,    └─ scan t")), "{plan}");
     let ran = results("EXPLAIN ANALYZE COPY (SELECT a FROM t WHERE a > 1) TO '{}/f.csv'").remove(0);
-    assert!(ran.contains("and 2 rows") && ran.contains("wrote 2 rows"), "{ran}");
+    assert!(ran.contains("scan t → filter → write") && ran.contains(" 2   "), "{ran}");
     assert_eq!(file("f.csv"), "a\n2\n3\n");
     // Which columns there are is only known once a part of it has run.
     assert_eq!(results("COPY (PIVOT (SELECT a, s || 'y' AS s, a % 2 AS odd FROM t) ON s USING max(a) ORDER BY odd) TO '{}/g.csv'"), ["2"]);
@@ -185,8 +185,8 @@ fn mistakes() {
     fs::write(directory.0.join("protected.csv"), "old\n1\n").unwrap();
     fs::set_permissions(directory.0.join("protected.csv"), fs::Permissions::from_mode(0o444)).unwrap();
     let mistakes = [
-        ("COPY t TO '{}/x.abc'", "its ending doesn't say which format"),
-        ("COPY t TO '{}/x'", "its ending doesn't say which format"),
+        ("COPY t TO '{}/x.abc'", "unknown file extension"),
+        ("COPY t TO '{}/x'", "unknown file extension"),
         ("COPY t TO '{}/x.csv' (FORMAT xml)", "writing files with the format `xml`"),
         ("COPY t TO '{}/x.csv' (COLOR 'red')", "the option `COLOR` for CSV files"),
         ("COPY t TO '{}/x.csv' (HEADER maybe)", "`maybe` for the option `HEADER`"),
@@ -196,22 +196,22 @@ fn mistakes() {
         ("COPY t TO '{}/x.csv' (DELIMITER ',', DELIMITER ';')", "the option `DELIMITER` twice"),
         ("COPY t TO '{}/x.csv' (DELIMITER '\"')", "the same character"),
         ("COPY t TO '{}/x.csv' (NULL 'a,b')", "in the option `NULL`"),
-        ("COPY t TO '{}/x.csv' HEADER", "in place of options in brackets"),
+        ("COPY t TO '{}/x.csv' HEADER", "in place of options in parentheses"),
         ("COPY t TO '{}/x.csv' (HEADER) more", "in place of the end"),
         ("COPY t TO x", "in place of the name of a file in quotes"),
         ("COPY t", "and then `TO` and a file"),
         ("COPY TO '{}/x.csv'", "in place of a query"),
-        ("COPY SELECT a FROM t TO '{}/x.csv'", "without brackets"),
-        ("COPY t FROM '{}/x.csv'", "nothing is stored"),
+        ("COPY SELECT a FROM t TO '{}/x.csv'", "without parentheses"),
+        ("COPY t FROM '{}/x.csv'", "Read files directly"),
         ("COPY nothing TO '{}/x.csv'", "`nothing`"),
         ("COPY (SELECT b FROM t) TO '{}/x.csv'", "`b`"),
         ("COPY t TO '{}/missing/x.csv'", "No such file or directory"),
         ("COPY t TO '{}/folder.csv'", "directory"),
         ("DESCRIBE COPY t TO '{}/x.csv'", ""),
         // An error in a row leaves the old file as it was.
-        ("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/old.csv'", "divided by 0"),
-        ("COPY (SELECT 1 // (a - 3) AS x FROM t ORDER BY x) TO '{}/old.csv'", "divided by 0"),
-        ("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/x.csv'", "divided by 0"),
+        ("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/old.csv'", "division by zero"),
+        ("COPY (SELECT 1 // (a - 3) AS x FROM t ORDER BY x) TO '{}/old.csv'", "division by zero"),
+        ("COPY (SELECT 1 // (a - 3) AS x FROM t) TO '{}/x.csv'", "division by zero"),
         ("COPY t TO '/dev/full' (FORMAT csv)", "No space left on device"),
     ];
     let mistakes: Vec<(String, &str)> = mistakes.iter().map(|(sql, error)| (sql.replace("{}", &folder), *error)).collect();
@@ -340,7 +340,7 @@ fn pipes() {
     found.sort();
     assert!(found == numbers[1..99_990] && count.unwrap() == 99_989);
     let (text, count) = copy("fails", "SELECT 1 // (a - 99999) AS a FROM t");
-    assert!(text.is_empty() && count.unwrap_err().to_string().contains("divided by 0"));
+    assert!(text.is_empty() && count.unwrap_err().to_string().contains("division by zero"));
 }
 
 /// A query that's cancelled while a thread waits for others.

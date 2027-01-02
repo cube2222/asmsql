@@ -44,7 +44,7 @@ pub fn calculated<const N: usize>(sides: [Expr; N], calculate: impl FnOnce([Expr
     let result = calculate(sides.map(Expr::without_small))?;
     match to {
         Some(to) if types::is_number(result.ty) => {
-            let error = format!("a result doesn't fit in {to}. It has more room if one of the numbers is cast to INTEGER");
+            let error = format!("result doesn't fit in {to}. Cast one of the numbers to INTEGER");
             fitted(types::cast(result, to.stored())?, to, Some(&error))
         }
         _ => Ok(result),

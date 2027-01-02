@@ -12,7 +12,7 @@
 //! Of long results, only the first and last rows are there, and nothing else of them becomes text. Of wide ones, long texts are cut, and if that isn't enough, columns in the middle are left out.
 
 use crate::print::Unprinted;
-use runtime::{QueryResult, ResultKind, Type, grouped};
+use runtime::{QueryResult, ResultKind, Type, counted, grouped};
 use std::{
     env,
     fmt::{self, Write as _},
@@ -45,23 +45,29 @@ pub struct Look {
 impl Look {
     /// The terminal that everything is printed to. `None` if it's something else, such as a file.
     pub fn of_output() -> Option<Look> {
-        if !io::stdout().is_terminal() {
-            return None;
-        }
+        io::stdout().is_terminal().then(|| Look::of_terminal(libc::STDOUT_FILENO))
+    }
+
+    /// The same for errors and records.
+    pub fn of_errors() -> Option<Look> {
+        io::stderr().is_terminal().then(|| Look::of_terminal(libc::STDERR_FILENO))
+    }
+
+    fn of_terminal(number: i32) -> Look {
         let mut size = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
-        let is_known = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0;
+        let is_known = unsafe { libc::ioctl(number, libc::TIOCGWINSZ, &mut size) } == 0 && size.ws_col > 0;
         let is_set = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
         let has_colors = !is_set("NO_COLOR") && env::var_os("TERM").is_some_and(|terminal| terminal != "dumb");
-        Some(Look { width: if is_known { size.ws_col as usize } else { 80 }, has_colors })
+        Look { width: if is_known { size.ws_col as usize } else { 80 }, has_colors }
     }
 
     /// Something that isn't a part of the values themselves. It's less bright than the usual color, because what gray looks like depends on the theme, and some of them make it invisible.
-    fn gray(&self, text: &str) -> String {
+    pub fn gray(&self, text: &str) -> String {
         if self.has_colors && !text.is_empty() { format!("\x1b[2m{text}\x1b[22m") } else { text.into() }
     }
 
-    /// Prints a result, and how long it took.
-    pub fn print(&self, out: &mut impl Write, result: &QueryResult, time: Duration) -> Result<(), Unprinted> {
+    /// Prints a result, and how long it took. With `timing`, also how long it took to compile.
+    pub fn print(&self, out: &mut impl Write, result: &QueryResult, time: Duration, timing: bool) -> Result<(), Unprinted> {
         let all = result.rows.len();
         if result.kind == ResultKind::Lines {
             return result.rows.each_in(0..all, |row| Ok(writeln!(out, "{}", printable(&row[0].as_ref().map_or(String::new(), |line| line.to_string())))?));
@@ -85,7 +91,7 @@ impl Look {
         writeln!(out, "{}", widths.map(|width| "─".repeat(width + 2)).collect::<Vec<_>>().join("┼"))?;
         for row in 0..shown.iter().map(Range::len).sum() {
             if is_long && row == ENDS {
-                writeln!(out, " {}", self.gray(&format!("… {} rows in between", grouped(all - 2 * ENDS))))?;
+                writeln!(out, " {}", self.gray(&format!("… {} more rows", grouped(all - 2 * ENDS))))?;
             }
             let cell = |column: &Column, width: usize, is_last: bool| match &column.values[row] {
                 Some(value) => column.padded(value, width, is_last, |value| value.into()),
@@ -93,10 +99,11 @@ impl Look {
             };
             writeln!(out, " {}", line(&cell))?;
         }
-        let rows = format!("{} {}, {}", grouped(all), if all == 1 { "row" } else { "rows" }, shown_time(time));
+        let rows = format!("{}, {}", counted(all, "row"), shown_time(time));
+        let compiled = if timing { format!(", {}", result.compiled) } else { String::new() };
         let left_out = columns.len() - places.iter().filter(|place| matches!(place, Place::Column(..))).count();
-        let more = if left_out > 0 { format!(", without {left_out} of {} columns", columns.len()) } else { String::new() };
-        Ok(writeln!(out, "{}", self.gray(&(rows + &more)))?)
+        let more = if left_out > 0 { format!(", {left_out} of {} columns not shown", columns.len()) } else { String::new() };
+        Ok(writeln!(out, "{}", self.gray(&(rows + &compiled + &more)))?)
     }
 
     fn columns(&self, result: &QueryResult, shown: &[Range<usize>]) -> Result<Vec<Column>, Unprinted> {
@@ -310,7 +317,7 @@ mod tests {
     fn shown(sql: &str, width: usize, has_colors: bool) -> String {
         let mut out = vec![];
         let result = engine().query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert!(Look { width, has_colors }.print(&mut out, &result, Duration::from_micros(12_340)).is_ok());
+        assert!(Look { width, has_colors }.print(&mut out, &result, Duration::from_micros(12_340), false).is_ok());
         String::from_utf8(out).unwrap()
     }
 
@@ -370,7 +377,7 @@ mod tests {
  F       │  729413 │ … │ true
  NULL    │       2 │ … │ false
  O       │    NULL │ … │ NULL
-3 rows, 12.3 ms, without 2 of 5 columns
+3 rows, 12.3 ms, 2 of 5 columns not shown
 ");
     }
 
@@ -382,7 +389,7 @@ mod tests {
             let step = if first < last { 1 } else { -1 };
             let numbers = |start: i64| (0..20).map(|row| (start + step * row).to_string()).collect::<Vec<_>>();
             assert_eq!((&lines[3..23], &lines[24..44]), (&numbers(first)[..], &numbers(last - 19 * step)[..]), "{sql}");
-            assert_eq!((&lines[23][..], &lines[44..]), ("… 99,960 rows in between", &["100,000 rows, 12.3 ms".to_string()][..]), "{sql}");
+            assert_eq!((&lines[23][..], &lines[44..]), ("… 99,960 more rows", &["100,000 rows, 12.3 ms".to_string()][..]), "{sql}");
         }
         // A single row doesn't have to be left out.
         assert_eq!([41, 42].map(|rows| shown(&format!("SELECT x FROM generate_series(1, {rows}) AS s(x)"), 80, false).lines().count()), [45, 45]);
@@ -390,7 +397,7 @@ mod tests {
         let columns = (0..50).map(|number| format!("{number} AS c{number}")).collect::<Vec<_>>().join(", ");
         assert_eq!(shown(&format!("DESCRIBE SELECT {columns}"), 80, false).lines().count(), 54);
         let plan = shown(&format!("EXPLAIN SELECT {columns} FROM texts WHERE s = 'x'"), 40, false);
-        assert!(plan.starts_with("Each line gets its rows from the lines below it that are further to the right.\n\n") && plan.contains("where s = 'x'") && !plan.contains("12.3 ms"), "{plan}");
+        assert!(plan.starts_with("scan texts") && plan.contains("where s = 'x'") && !plan.contains("12.3 ms"), "{plan}");
     }
 
     /// Nothing from a file gets to the terminal that isn't a character of its own, neither values nor names.

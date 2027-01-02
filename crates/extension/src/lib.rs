@@ -20,6 +20,7 @@ mod grouping;
 mod kernels;
 mod memory;
 mod reader;
+mod record;
 pub mod sample;
 mod source;
 mod statistics;
@@ -44,7 +45,8 @@ pub use format::{Content, FileFormat, GivenOption, MomentTexts, Names, NewTable,
 pub use grouping::{Grouping, Key, Partial, Rounding, TimeUnit};
 pub use kernels::{Compiled, SharedKernels, compile, time_of_thread, working_time};
 pub use memory::{Buffer, Counted, Memory, ReadMemory, Taken, Unlimited};
-pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, START_MEMORY, Thread, grouped};
+pub use reader::{BestPieces, Chosen, Helping, NeededFiles, Own, Part, PassOn, Progress, ReadWith, Reader, Reading, START_MEMORY, Thread};
+pub use record::{Detail, Share, Skipped, counted, grouped, in_ms, megabytes, width_of, wrapped};
 pub use source::{Asked, Listed, Source, SourceKind, SourceNames};
 pub use statistics::{InPieces, Piece, Statistics};
 pub use storage::{BoxFuture, End, FileBytes, InMemory, Storage, USUAL_END};

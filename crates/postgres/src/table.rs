@@ -10,7 +10,7 @@ use crate::{
     scan::{CONNECTIONS, MOST_BY_INDEX, Part as Rows, Plan, Scan, Snapshot},
     types::{Reading as ReadingColumn, readable, schema},
 };
-use extension::{Comparison, Counted, Estimate, FEW_KEYS, Fetch, FirstRows, Grouping, Hints, Memory, NeededFiles, NullCondition, OrderedBy, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Taken, Thread, Zone};
+use extension::{Comparison, Counted, Detail, Estimate, FEW_KEYS, Fetch, FirstRows, Grouping, Hints, Memory, NeededFiles, NullCondition, OrderedBy, Part, PassOn, Preparing, ReadWith, Reader, Reading, Result, Schema, Table, Taken, Thread, Zone};
 use futures_util::{StreamExt, stream};
 use std::{collections::BTreeSet, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use tokio::sync::Notify;
@@ -258,19 +258,19 @@ impl RemoteTable {
 
     /// The same plan, but read in the way that was [decided on](Self::decide) for these conditions.
     fn with_best_way(&self, mut plan: Plan, hints: &Hints, with: &ReadWith) -> Plan {
-        let how = match self.known_way(&plan.filter, hints) {
+        let by = match self.known_way(&plan.filter, hints) {
             Some(Way::Index) => {
                 plan.use_index();
-                ""
+                None
             }
             Some(Way::Parts) => {
                 plan.use_index_for_parts(self.many_keys(hints).map_or(vec![], |keys| self.parts(hints, &keys)));
-                ", some keys at a time"
+                Some("keys")
             }
-            _ if plan.has_ranges() => ", some pages at a time",
-            _ => "",
+            _ if plan.has_ranges() => Some("pages"),
+            _ => None,
         };
-        with.progress.note(&|| format!("PostgreSQL is asked for `{}`{how}", plan.description()));
+        with.progress.note(&|| Detail::Query { sql: plan.description(), by });
         plan
     }
 
@@ -298,8 +298,8 @@ impl RemoteTable {
                     in_use.less.notified().await;
                 }
                 let next = scan.next().await;
-                if let Some(note) = scan.take_note() {
-                    progress.note(&|| note.clone());
+                if let Some(decided) = scan.take_decided() {
+                    progress.note(&|| decided.clone());
                 }
                 match next {
                     Ok(Some(rows)) => {
@@ -539,7 +539,7 @@ impl Table for FirstRowsTable {
     fn read<'s>(self: Arc<Self>, _: NeededFiles, with: ReadWith<'s>) -> Reading<'s> {
         let columns = self.of.reading(&with);
         let plan = if self.has_index.get() == Some(&true) { self.plan_with_index(&columns) } else { self.plan(&columns) };
-        with.progress.note(&|| format!("PostgreSQL is asked for `{}`{}", plan.description(), if plan.has_ranges() { ", some pages at a time" } else { "" }));
+        with.progress.note(&|| Detail::Query { sql: plan.description(), by: plan.has_ranges().then_some("pages") });
         self.of.clone().start(plan, with)
     }
 

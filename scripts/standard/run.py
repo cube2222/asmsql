@@ -20,7 +20,6 @@ BIN = ROOT / "local/tools/bin"
 os.environ["XDG_CONFIG_HOME"] = "/nothing"
 ENGINES = ["asmsql", "duckdb", "datafusion", "clickhouse"]
 BENCHMARKS = ["clickbench", "tpch", "tpcds", "job"]
-UNITS = {"ns": 1e-6, "µs": 1e-3, "ms": 1.0, "s": 1000.0}
 
 # What standard SQL expects, but isn't ClickHouse's default.
 CLICKHOUSE = {
@@ -125,7 +124,7 @@ def command(engine, tables, sql, runs, show):
 def times(engine, out, err, runs):
     """The milliseconds of each run, or none if there aren't enough."""
     if engine == "asmsql":
-        found = [float(number) * UNITS[unit] for number, unit in re.findall(r"^([\d.]+)(ns|µs|ms|s) in total", err, re.M)]
+        found = [float(number.replace(",", "")) for number in re.findall(r"^total ([\d.,]+) ms", err, re.M)]
     elif engine == "duckdb":
         found = [float(seconds) * 1000 for seconds in re.findall(r"Run Time \(s\): real ([\d.]+)", out)]
     elif engine == "datafusion":

@@ -97,6 +97,7 @@ impl Expr {
                     (LargeKind::Text { .. }, [value]) => format!("{value}::VARCHAR"),
                     (LargeKind::Abs { .. }, _) => function("abs", values),
                     (LargeKind::Piece { number }, _) => function(&format!("piece_{number}"), values),
+                    (LargeKind::Pieces { .. }, [first, ..]) if let Some(sum) = sum_of_pieces(first) => sum,
                     (LargeKind::Pieces { .. }, _) => function("from_pieces", values),
                     (_, [value, ..]) => value.clone(),
                     _ => unreachable!("they have values"),
@@ -129,7 +130,7 @@ impl Expr {
             }
             ExprKind::Place => "the place in the table".into(),
             ExprKind::Null => "NULL".into(),
-            ExprKind::Unknown => "(a subquery)".into(),
+            ExprKind::Unknown => "(subquery)".into(),
             ExprKind::Case { condition, then, otherwise } => match &condition.kind {
                 _ if otherwise.kind == ExprKind::Null && is_about_json(condition) => of(then),
                 ExprKind::Not(inner) if matches!(&inner.kind, ExprKind::IsNull(value) if value == then) => format!("coalesce({}, {})", of(then), of(otherwise)),
@@ -222,6 +223,18 @@ impl SortKey {
     }
 }
 
+/// A large decimal is added up in [pieces](crate::large). Given the text of the first sum, this is the one of all of them.
+fn sum_of_pieces(first: &str) -> Option<String> {
+    first.strip_prefix("sum(piece_0(")?.strip_suffix("))").map(|value| format!("sum({value})"))
+}
+
+/// The texts of some aggregates, where those of pieces are a single one.
+pub fn aggregates_to_sql(aggregates: &[Aggregate], column: Names) -> String {
+    let texts = aggregates.iter().map(|aggregate| aggregate.to_sql(column));
+    let is_first = |text: &String| !text.strip_prefix("sum(piece_").is_some_and(|rest| !rest.starts_with('0'));
+    texts.filter(is_first).map(|text| sum_of_pieces(&text).unwrap_or(text)).collect::<Vec<_>>().join(", ")
+}
+
 impl Aggregate {
     pub fn to_sql(&self, column: Names) -> String {
         let of = |expr: &Expr| expr.to_sql(column);
@@ -231,7 +244,7 @@ impl Aggregate {
             Aggregate::ApproximateCount { of: value, precision: Precision::InFrame } => format!("count(DISTINCT {})", of(value)),
             Aggregate::ApproximateCount { of: value, .. } => format!("approx_count_distinct({})", of(value)),
             Aggregate::Sum(value) => format!("sum({})", of(value)),
-            Aggregate::LargeSum(value) => format!("sum({}) with 128 bits", of(value)),
+            Aggregate::LargeSum(value) => format!("sum({})::DECIMAL(38)", of(value)),
             Aggregate::Average(value) => format!("avg({})", of(value)),
             Aggregate::Min(value) => format!("min({})", of(value)),
             Aggregate::Max(value) => format!("max({})", of(value)),

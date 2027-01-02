@@ -123,13 +123,13 @@ fn same_names() {
     ] {
         assert_eq!(rows(&engine, &sql(query)).unwrap_or_else(|error| panic!("{query}: {error}")).1.join("|"), expected, "{query}");
     }
-    let of_q = "the name `id` is ambiguous, because several columns of `q` have it. In there, all but one of them need another name, such as with `AS`, or can be left out";
+    let of_q = "`id` is ambiguous: `q` has several columns with that name. Rename them with `AS`";
     let errors: Vec<(String, &str)> = [
         ("SELECT id FROM (BOTH) AS q", of_q),
         ("SELECT q.id FROM (BOTH) AS q", of_q),
-        ("WITH q AS (BOTH) SELECT ID FROM q", "the name `ID` is ambiguous, because several columns of `q` have it"),
+        ("WITH q AS (BOTH) SELECT ID FROM q", "`ID` is ambiguous: `q` has several columns with that name"),
         ("CREATE VIEW q AS BOTH; SELECT id FROM q", of_q),
-        ("SELECT id FROM (BOTH)", "several columns of the subquery have it"),
+        ("SELECT id FROM (BOTH)", "the subquery has several columns with that name"),
         ("SELECT id FROM (VALUES (1, 2)) AS q (id, id)", of_q),
         ("SELECT id FROM (SELECT 1 AS id, 2 AS id UNION ALL SELECT 3, 4) AS q", of_q),
         // Also if both are the same.

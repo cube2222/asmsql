@@ -461,7 +461,7 @@ fn stored(values: Values, ty: Type, physical: Physical) -> Values {
     let mut interval = |[months, days, micros]: [i64; 3]| {
         // If that's more milliseconds than there's room for, whole days of them are among the days.
         let (days, micros) = if micros / 1000 <= u32::MAX as i64 { (days, micros) } else { (days + micros / DAY, micros % DAY) };
-        let part = |number: i64| u32::try_from(number).map(u32::to_le_bytes).unwrap_or_else(|_| fail(Error::Unsupported("negative intervals in Parquet files. As text, they can be written".into())));
+        let part = |number: i64| u32::try_from(number).map(u32::to_le_bytes).unwrap_or_else(|_| fail(Error::Unsupported("negative intervals in Parquet files. Cast them to VARCHAR".into())));
         fixed.push(&[months, days, micros / 1000].map(part).concat());
     };
     match (&values, ty) {

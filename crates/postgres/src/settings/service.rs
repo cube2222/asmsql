@@ -25,7 +25,7 @@ pub fn read(name: &str, given: Option<PathBuf>, environment: &Environment) -> Re
         }
     }
     let files: Vec<String> = files.iter().map(|file| format!("`{}`", file.display())).collect();
-    wrong(format!("there's no service `{name}`. It could be in {}", files.join(", ")))
+    wrong(format!("there is no service `{name}` in {}", files.join(", ")))
 }
 
 fn find(name: &str, content: &[u8], file: &Path) -> Result<Option<Found>> {

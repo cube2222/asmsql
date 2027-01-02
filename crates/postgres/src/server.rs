@@ -265,7 +265,7 @@ impl Server {
                         Ok(connection) => return Ok(connection),
                         Err(Failed::Everywhere(error)) => return Err(error),
                         Err(Failed::Here(reason) | Failed::TooQuick(reason)) => reason,
-                        Err(Failed::WrongKind) => "it isn't the kind of server that `target_session_attrs` wants".into(),
+                        Err(Failed::WrongKind) => "doesn't match `target_session_attrs`".into(),
                     };
                     // The name says nothing about which of its addresses it was.
                     let address = match (&host.place, &address) {
@@ -459,7 +459,7 @@ async fn addresses(host: &Host, patience: Option<Duration>) -> io::Result<Vec<Ad
     if let Ok(address) = name.parse::<IpAddr>() {
         return Ok(vec![Address::Network((address, port).into())]);
     }
-    let found = in_time(patience, lookup_host((&name[..], port))).await.ok_or(io::Error::new(io::ErrorKind::TimedOut, "looking up its address takes too long"))??;
+    let found = in_time(patience, lookup_host((&name[..], port))).await.ok_or(io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
     let addresses: Vec<Address> = found.map(Address::Network).collect();
     if addresses.is_empty() { Err(io::Error::new(io::ErrorKind::NotFound, "it has no address")) } else { Ok(addresses) }
 }

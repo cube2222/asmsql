@@ -37,10 +37,10 @@ use runs::Definition;
 use search::Searches;
 use kernels::generate::{decode::Conversion, lists::values_of};
 use extension::{
-    BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, End, Error, Facts, Fetch, Fetched, FileBytes, FileFormat, GivenOption, InPieces, ListPart, ListQuestion,
+    BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, Detail, End, Error, Facts, Fetch, Fetched, FileBytes, FileFormat, GivenOption, InPieces, ListPart, ListQuestion,
     ListValue, ListValues, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch, ReadMemory, ReadWith,
-    Reader, Reading, Result, START_MEMORY, Schema, SeveralFiles, Start, Statistics, Storage, StoredColumn, StructFields, Table, TableColumns, Thread, Type, USUAL_END,
-    UnsupportedColumn, Values as ColumnValues, Wanted, WantedColumn, WrongOption, Zone, grouped, reading, require, sample,
+    Reader, Reading, Result, START_MEMORY, Schema, SeveralFiles, Share, Skipped, Start, Statistics, Storage, StoredColumn, StructFields, Table, TableColumns, Thread, Type, USUAL_END,
+    UnsupportedColumn, Values as ColumnValues, Wanted, WantedColumn, WrongOption, Zone, reading, require, sample,
 };
 use std::{
     any::Any,
@@ -140,11 +140,11 @@ impl Skipping {
     }
 
     /// For the record of a statement: what it has found out.
-    pub fn results(&self) -> impl Iterator<Item = String> {
-        let of_searches = self.searches.as_ref().and_then(|searches| searches.result());
-        let unread = self.unread.load(Relaxed);
-        let unread = (unread > 0).then(|| format!("{:.1} MB weren't read, because it's known which pages have the rows", unread as f64 / 1e6));
-        of_searches.into_iter().chain(self.pages.as_ref().and_then(|pages| pages.result())).chain(self.keys.as_ref().and_then(|keys| keys.result())).chain(unread)
+    pub fn results(&self) -> impl Iterator<Item = Detail> {
+        let of_searches = self.searches.iter().flat_map(|searches| searches.results());
+        let skipped: Vec<Skipped> = of_searches.chain(self.pages.as_ref().and_then(|pages| pages.result())).chain(self.keys.as_ref().and_then(|keys| keys.result())).collect();
+        let unread = self.unread.load(Relaxed) as u64;
+        (!skipped.is_empty()).then_some(Detail::Skipped(skipped)).into_iter().chain((unread > 0).then_some(Detail::SkippedBytes(unread)))
     }
 }
 
@@ -558,7 +558,7 @@ impl Reader for ParquetReader<'_> {
 
     fn finish(&self, fetched: usize) {
         if self.with.wanted.hints.best.is_some() && fetched < self.count {
-            self.with.progress.note(&|| format!("{fetched} of {} row groups were read, because the others have nothing that comes early enough", self.count));
+            self.with.progress.note(&|| Detail::Skipped(vec![Skipped { share: Share::new(self.count - fetched, self.count), what: "row groups", by: "LIMIT" }]));
         }
         self.skipping.results().for_each(|result| self.with.progress.note(&|| result.clone()));
     }
@@ -862,11 +862,10 @@ impl ParquetTable {
     }
 
     /// For the record of a statement: how much of it a scan reads.
-    fn reading(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> String {
-        let bytes: u64 = morsels.iter().flat_map(|(_, fetch)| &fetch.ranges).map(|range| range.end - range.start).sum();
-        let (columns, more) = (wanted.columns.len(), self.files.len() - 1);
-        let files = if more > 0 { format!(" and {} more files", grouped(more)) } else { String::new() };
-        format!("  reading {}{files}: {} of {} row groups, {columns} of {} columns, {:.1} MB", self.files[0].storage.name(), grouped(morsels.len()), grouped(self.row_groups().count()), self.columns.len(), bytes as f64 / 1e6)
+    fn reading(&self, wanted: &Wanted, morsels: &[(Morsel, Fetch)]) -> Detail {
+        let bytes = morsels.iter().flat_map(|(_, fetch)| &fetch.ranges).map(|range| range.end - range.start).sum();
+        let (files, pieces) = (self.files.len(), Share::new(morsels.len(), self.row_groups().count()));
+        Detail::Read { files: Share::new(files, files), pieces: Some(pieces), columns: Some(Share::new(wanted.columns.len(), self.columns.len())), bytes }
     }
 
     fn parts_of(&self, group: &RowGroup) -> usize {

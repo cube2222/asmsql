@@ -673,7 +673,7 @@ fn queries_start_before_all_files_are_found() {
     let engine = engine_of(&server, 4);
     server.answer(|_| NOW);
     let result = engine.query("SELECT x, count(*), sum(id) FROM 's3://bucket/csv/*.csv' GROUP BY x").unwrap();
-    assert!(result.record.iter().any(|note| note.text.contains("while others were still being searched for")), "{:?}", result.record);
+    assert!(details(&result).any(|detail| matches!(detail, Detail::WhileListing { .. })), "{}", record_of(&result));
 }
 
 /// What the first files are like is only a guess about the others. If it's wrong, the result is still the same as with all files.
@@ -730,14 +730,14 @@ fn files_that_are_not_like_the_first_ones() {
         assert_eq!(query(sql).unwrap(), expected, "{sql}");
     }
     for (sql, expected) in [
-        ("SELECT a, s FROM 's3://bucket/larger/*.parquet'", "column `a` is INTEGER in s3://bucket/larger/0000.parquet, and BIGINT in s3://bucket/larger/0300.parquet, but not all of its values fit. The option `union_by_name` allows that"),
+        ("SELECT a, s FROM 's3://bucket/larger/*.parquet'", "column `a` is INTEGER in s3://bucket/larger/0000.parquet, and BIGINT in s3://bucket/larger/0300.parquet, but not all of its values fit. Use `union_by_name`"),
         ("SELECT sum(a) FROM 's3://bucket/other/*.parquet'", "column `a` is INTEGER in s3://bucket/other/0000.parquet, and VARCHAR in s3://bucket/other/0300.parquet, but converting 'text' to INTEGER isn't possible"),
-        ("SELECT max(more) FROM 's3://bucket/missing/*.parquet'", "and s3://bucket/missing/0300.parquet doesn't have it. The option `union_by_name` allows that, and a filter about `filename` can leave out files like that"),
-        ("SELECT sum(a) FROM 's3://bucket/text/*.csv'", "s3://bucket/text/0299.csv, line 3 (byte 8): column `a` only has whole numbers in the first rows, but this is `x`"),
-        ("SELECT sum(b) FROM 's3://bucket/column/*.csv'", "s3://bucket/column/0299.csv, line 1 (byte 0): there's no column `b`, which is in s3://bucket/column/0000.csv"),
-        ("SELECT * FROM 's3://bucket/keys/*/*.csv'", "column `k`, which isn't the same in all files: it's BIGINT in s3://bucket/keys/k=0/x.csv, and s3://bucket/keys/z/x.csv doesn't have it"),
+        ("SELECT max(more) FROM 's3://bucket/missing/*.parquet'", "and s3://bucket/missing/0300.parquet doesn't have it. Use `union_by_name`, or filter by `filename`"),
+        ("SELECT sum(a) FROM 's3://bucket/text/*.csv'", "s3://bucket/text/0299.csv, line 3 (byte 8): column `a` has whole numbers in the first rows, but here `x`"),
+        ("SELECT sum(b) FROM 's3://bucket/column/*.csv'", "s3://bucket/column/0299.csv, line 1 (byte 0): column `b` of s3://bucket/column/0000.csv is missing"),
+        ("SELECT * FROM 's3://bucket/keys/*/*.csv'", "column `k`, which differs between files: it's BIGINT in s3://bucket/keys/k=0/x.csv, and s3://bucket/keys/z/x.csv doesn't have it"),
         ("SELECT count(*) FROM 's3://bucket/keys/*/*.csv' WHERE k = 7", "s3://bucket/keys/z/x.csv doesn't have it"),
-        ("SELECT max(k) FROM 's3://bucket/types/*/*.csv'", "column `k`, which isn't the same in all files: it's BIGINT in s3://bucket/types/k=0/x.csv, and it's `y` in s3://bucket/types/k=y/x.csv"),
+        ("SELECT max(k) FROM 's3://bucket/types/*/*.csv'", "column `k`, which differs between files: it's BIGINT in s3://bucket/types/k=0/x.csv, and it's `y` in s3://bucket/types/k=y/x.csv"),
     ] {
         let error = query(sql).unwrap_err().to_string();
         assert!(error.contains(expected), "{sql}: {error}");

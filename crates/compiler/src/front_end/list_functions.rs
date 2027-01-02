@@ -58,7 +58,7 @@ pub fn function(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &m
             Ok(of_list(ListKind::Slice(from, to), list))
         }),
         ("aggregate" | "aggr", 2..) => {
-            let Some(name) = constant_text(&arguments[1]) else { return Some(unsupported(format!("`{expr}`, because the name of the aggregate isn't a constant"))) };
+            let Some(name) = constant_text(&arguments[1]) else { return Some(unsupported(format!("`{expr}` (name of the aggregate must be a constant)"))) };
             let name = name.to_lowercase();
             of_one(&name, list(0), &|list| aggregate(expr, &name, list, &arguments[2..])?.map_or_else(|| unsupported(expr), Ok))
         }
@@ -170,7 +170,7 @@ fn order(expr: &ast::Expr, name: &str, options: &[ast::Expr]) -> Result<ListOrde
         match (constant_text(option).map(|option| option.to_uppercase()).as_deref(), number) {
             (Some(direction @ ("ASC" | "DESC")), 0) if name != "reverse_sort" => order.descending = direction == "DESC",
             (Some(nulls @ ("NULLS FIRST" | "NULLS LAST")), _) => order.nulls_first = nulls == "NULLS FIRST",
-            _ => return unsupported(format!("`{expr}`, because `{option}` isn't an order")),
+            _ => return unsupported(format!("`{expr}` (`{option}` isn't a sort order)")),
         }
     }
     Ok(order)
@@ -179,7 +179,7 @@ fn order(expr: &ast::Expr, name: &str, options: &[ast::Expr]) -> Result<ListOrde
 fn sorted(expr: &ast::Expr, list: Expr, order: ListOrder) -> Result<Expr> {
     let of = values_of(list.ty).expect("it's a list");
     if intervals::has_parts(of) {
-        return unsupported(format!("`{expr}`, because intervals of the same length can look different"));
+        return unsupported(format!("`{expr}` (equal intervals can look different)"));
     }
     let kind = ListKind::Sorted(order);
     if list.is_composite() {
@@ -222,7 +222,7 @@ pub fn flat(expr: &ast::Expr, list: Expr) -> Result<Expr> {
 pub fn overlap(expr: &ast::Expr, left: &ast::Expr, right: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let [left, right] = [exact(left, scope)?, exact(right, scope)?].map(arrays::as_list);
     if let Some(other) = [&left, &right].into_iter().find(|side| !types::is_null(side) && values_of(side.ty).is_none()) {
-        return unsupported(format!("`{expr}`, because it's about {} and not a list", other.ty));
+        return unsupported(format!("`{expr}` of {}, which isn't a list", other.ty));
     }
     if [&left, &right].into_iter().any(types::is_null) { Ok(Expr::null(Type::Boolean)) } else { common(expr, "has_any", left, right) }
 }
@@ -338,7 +338,7 @@ pub fn aggregate(expr: &ast::Expr, name: &str, list: Expr, others: &[ast::Expr])
             lists::item(sorted, place)
         }
         ("string_agg" | "group_concat" | "listagg", separator) if separator.len() <= 1 => {
-            let Some(separator) = separator.first().map_or(Some(",".into()), constant_text) else { return unsupported(format!("`{expr}`, because the separator isn't a constant")) };
+            let Some(separator) = separator.first().map_or(Some(",".into()), constant_text) else { return unsupported(format!("`{expr}` (separator must be a constant)")) };
             string_agg(list.clone(), &separator)?
         }
         (_, []) if let Some((of_sample, is_root)) = spread(name) => {
@@ -394,7 +394,7 @@ fn extreme(expr: &ast::Expr, list: Expr, largest: bool, if_there_are: &dyn Fn(i6
     }
     let kind = ListKind::Fold(Fold::Extreme { largest });
     if values_of(of).is_none() {
-        return if intervals::has_parts(of) { unsupported(format!("`{expr}`, because intervals of the same length can look different")) } else { Ok(if_there_are(1, of_list(kind, list))) };
+        return if intervals::has_parts(of) { unsupported(format!("`{expr}` (equal intervals can look different)")) } else { Ok(if_there_are(1, of_list(kind, list))) };
     }
     intervals::check_key(of)?;
     let keys = lists::each_value(list, Type::Text, &|list| Ok(lists::sort_key_with_list(list)))?;
@@ -460,7 +460,7 @@ pub fn how_far(expr: &ast::Expr, sides: [&ast::Expr; 2], (function, is_opposite)
     if let (Type::Array((_, length)), Type::Array((_, other))) = (first.ty, second.ty)
         && length != other
     {
-        return unsupported(format!("`{expr}` of {} and {}, because both vectors need the same length", first.ty, second.ty));
+        return unsupported(format!("`{expr}` of {} and {} (vectors must have the same length)", first.ty, second.ty));
     }
     vectors(expr, sides, function, is_opposite, [as_list(expr, first)?.without_small(), as_list(expr, second)?.without_small()])
 }

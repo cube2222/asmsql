@@ -86,7 +86,7 @@ impl Opener for Tiny {
             let start = file.read(vec![(start, buffer)]).await.map_err(failed)?.remove(0);
             // Anybody can have made the file, so everything has to be checked that the code below relies on.
             let broken = |what: &str| Error::Unreadable(format!("{}: {what}", file.name()));
-            let len = start.iter().position(|byte| *byte == b'\n').ok_or_else(|| broken("there's no line with the names of the columns"))?;
+            let len = start.iter().position(|byte| *byte == b'\n').ok_or_else(|| broken("no header with column names"))?;
             let names = str::from_utf8(&start[..len]).map_err(|_| broken("the names of the columns aren't text"))?;
             let header = Header { names: names.split(' ').map(Into::into).collect(), len: len + 1 };
             if !(size as usize - header.len).is_multiple_of(header.row()) {

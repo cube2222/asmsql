@@ -28,7 +28,7 @@ pub use joins::{BestMatch, JoinInput, JoinKind, JoinTree, conditions_of};
 pub(crate) use needed::{MOST_PARTS, if_not_true, if_true};
 pub use numbers::{Arithmetic, NO_RESULT, TOO_LARGE};
 pub use ranks::{Fraction, Rank};
-pub use sql::all_to_sql;
+pub use sql::{aggregates_to_sql, all_to_sql};
 pub use conversions::{conversion_can_fail, converted, power_of_ten};
 pub use windows::{Excluded, Frame, FrameEnd, FrameLimit, FrameUnits, WindowFunction, WindowPlace, WindowValue, are_in_table_order};
 

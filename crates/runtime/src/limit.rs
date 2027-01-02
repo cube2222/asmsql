@@ -42,16 +42,16 @@ pub enum MustFit {
 impl fmt::Display for MustFit {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            MustFit::Table(name) => write!(f, "The joined table `{name}` has to fit there, because this kind of join can't use the disk"),
-            MustFit::Windows => write!(f, "All rows have to fit there, because these window functions have no `PARTITION BY`. Only row numbers, ranks, running totals, and values of rows nearby can use the disk then, and only if all of them have the same order"),
-            MustFit::Values => write!(f, "All values have to fit there, because there's no `GROUP BY` for this aggregate"),
-            MustFit::Recursion => write!(f, "All rows of a `WITH RECURSIVE` have to fit there"),
-            MustFit::Rows(count, of) => write!(f, "All {} rows {of} have to fit there", grouped(*count)),
+            MustFit::Table(name) => write!(f, "table `{name}` can't spill to disk for this kind of join"),
+            MustFit::Windows => write!(f, "these window functions can't spill to disk without `PARTITION BY`"),
+            MustFit::Values => write!(f, "this aggregate can't spill to disk without `GROUP BY`"),
+            MustFit::Recursion => write!(f, "`WITH RECURSIVE` can't spill to disk"),
+            MustFit::Rows(count, of) => write!(f, "{} rows {of} don't fit", grouped(*count)),
         }
     }
 }
 
-/// How often a thread that waits looks if the query was cancelled.
+/// How often a thread that waits looks if query cancelled.
 pub const LOOK: Duration = Duration::from_millis(20);
 
 /// What's in use. [IO threads](Later) can have it for longer than the query.

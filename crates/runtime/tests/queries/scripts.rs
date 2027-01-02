@@ -55,12 +55,12 @@ fn before_everything_else() {
         ("SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
         ("CREATE VIEW v AS SELECT 1; COPY v TO 'x.csv'", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
         ("CREATE TEMP TABLE t AS SELECT 1", "in init.sql: not supported: anything but `ATTACH` and `CREATE VIEW` in a file that runs at the start"),
-        ("CREATE VIEW v AS SELECT * FROM my-file.csv", "in init.sql: `my-file.csv` needs quotes, as in `FROM 'my-file.csv'`"),
+        ("CREATE VIEW v AS SELECT * FROM my-file.csv", "in init.sql: `my-file.csv` needs quotes: `FROM 'my-file.csv'`"),
         ("DROP VIEW v", "in init.sql: there is no view `v`"),
     ] {
         assert_eq!(error(init, "SELECT 1"), expected, "{init}");
     }
-    assert_eq!(error("CREATE VIEW v AS SELECT 1", "CREATE VIEW v AS SELECT 2"), "not supported: a second view called `v`. `CREATE OR REPLACE VIEW` replaces the first one");
+    assert_eq!(error("CREATE VIEW v AS SELECT 1", "CREATE VIEW v AS SELECT 2"), "not supported: a second view called `v`. Use `CREATE OR REPLACE VIEW`");
     // A value that's wrong isn't about the view.
     assert!(!error("CREATE VIEW v AS SELECT 'x' AS s", "SELECT s::INTEGER FROM v").contains("init.sql"));
 }
@@ -78,13 +78,13 @@ fn several_statements() {
     check("SELECT ';' AS a; FROM t SELECT max(a) AS m; VALUES (5); (SELECT 6 AS b)", &["a: ;", "m: 3", "col0: 5", "b: 6"], None);
     check("", &[], None);
     // Nothing runs after an error, but what came before it did.
-    check("SELECT 1 AS a; SELECT 1 // (a - 1) AS b FROM t; SELECT 3 AS c", &["a: 1"], Some("divided by 0"));
+    check("SELECT 1 AS a; SELECT 1 // (a - 1) AS b FROM t; SELECT 3 AS c", &["a: 1"], Some("division by zero"));
     check("SELECT 1 AS a; SELECT nothing FROM t; SELECT 3 AS c", &["a: 1"], Some("`nothing`"));
     check("SELECT 1 AS a; CREATE VIEW v AS SELECT nothing FROM t; SELECT 3 AS c", &["a: 1"], Some("`nothing`"));
     // Mistakes in the syntax are found before.
     check("SELECT 1 AS a; SELECT FROM WHERE", &[], Some("Expected"));
     check("SELECT 1 AS a; INSERT INTO t VALUES (1)", &[], Some("a statement that starts with `INSERT`"));
-    check("CREATE TABLE x (a INTEGER)", &[], Some("`CREATE TEMP TABLE ... AS SELECT` makes a table"));
+    check("CREATE TABLE x (a INTEGER)", &[], Some("Use `CREATE TEMP TABLE ... AS SELECT`"));
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn views() {
         ("CREATE VIEW v AS SELECT a FROM t UNION ALL SELECT a FROM u; SELECT a, count(*) FROM v GROUP BY a HAVING count(*) > 1 ORDER BY a", "2 2, 3 2"),
         ("CREATE VIEW v AS SELECT a, row_number() OVER (ORDER BY a DESC) AS n FROM t; SELECT a FROM v WHERE n = (SELECT max(n) FROM v)", "1"),
         ("CREATE VIEW v AS SELECT COLUMNS('a|b') FROM u; SELECT a, (SELECT sum(b) FROM v WHERE v.a >= t.a) FROM t ORDER BY a", "1 90, 2 90, 3 70"),
-        ("CREATE VIEW v AS SELECT 1 AS a; EXPLAIN SELECT * FROM v WHERE false", "Each line gets its rows from the lines below it that are further to the right., , 0 rows from the statement itself,   where false"),
+        ("CREATE VIEW v AS SELECT 1 AS a; EXPLAIN SELECT * FROM v WHERE false", "values   0 rows,   where false"),
     ] {
         match rows(&engine, sql) {
             Ok((_, rows)) => assert_eq!(rows.join(", "), expected, "{sql}"),
@@ -192,14 +192,14 @@ fn temporary_tables() {
     // They are gone after the script.
     assert!(rows(&engine, "SELECT * FROM x").unwrap_err().to_string().contains("there is no table `x`"));
     check_errors_of(&engine, &[
-        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a second table called `x`. `CREATE OR REPLACE TEMP TABLE` replaces the first one"),
+        ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a second table called `x`. Use `CREATE OR REPLACE TEMP TABLE`"),
         ("CREATE TEMP TABLE x AS SELECT 1 AS a; DROP TABLE x; SELECT * FROM x", "there is no table `x`"),
         ("DROP TABLE t; SELECT 1", "there is no temporary table `t`"),
         ("CREATE TEMP TABLE x AS SELECT 1 AS a; CREATE VIEW x AS SELECT 2 AS a; SELECT * FROM x", "a view and a table that are both called `x`"),
         ("CREATE VIEW x AS SELECT 1 AS a; CREATE TEMP TABLE x AS SELECT 2 AS a; SELECT * FROM x", "a view and a table that are both called `x`"),
-        ("CREATE TEMP TABLE x (a INTEGER, b TEXT); SELECT 1", "Its rows and types come from a query"),
-        ("CREATE TEMP TABLE x (a, b) AS SELECT 1; SELECT 1", "2 names for its columns, but the query only returns 1"),
-        ("CREATE TABLE x AS SELECT 1; SELECT 1", "nothing is stored after the last statement"),
+        ("CREATE TEMP TABLE x (a INTEGER, b TEXT); SELECT 1", "without a query"),
+        ("CREATE TEMP TABLE x (a, b) AS SELECT 1; SELECT 1", "2 column names for a query with 1 columns"),
+        ("CREATE TABLE x AS SELECT 1; SELECT 1", "outside of a session"),
         ("CREATE TEMP TABLE x AS SELECT nothing FROM t; SELECT 1", "there is no column `nothing`"),
         ("CREATE TEMP TABLE x AS SELECT 1", "exactly one query"),
     ]);
@@ -256,53 +256,53 @@ fn explaining() {
     let engine = engine();
     let check = |sql: &str, expected: &str| {
         let plan = plan(&engine, &format!("EXPLAIN {sql}"));
-        let lines = plan.strip_prefix("Each line gets its rows from the lines below it that are further to the right.\n\n").unwrap();
-        assert_eq!(lines, expected.trim_end().trim_start_matches('\n'), "{sql}");
+        assert_eq!(plan, expected.trim_end().trim_start_matches('\n'), "{sql}");
     };
     check("SELECT s, sum(a * 2) AS total FROM t WHERE a > 1 AND s LIKE 'x%' GROUP BY s HAVING count(*) > 1 ORDER BY total DESC LIMIT 5", "
-first 5 rows by sum(a * 2) DESC
-  only where count(*) > 1
-    group by s: sum(a * 2), count(*)
-      read t: 3 rows, 2 of 2 columns
-        where a > 1 AND s LIKE 'x%'
+top 5 by sum(a * 2) DESC
+└─ filter count(*) > 1
+   └─ group by s: sum(a * 2), count(*)
+      └─ scan t   3 rows, 2/2 columns
+           where a > 1 AND s LIKE 'x%'
 ");
     check("SELECT t.a, b FROM t JOIN u ON t.a = u.a WHERE b > (SELECT avg(a) FROM t) AND coalesce(s, 'none') <> 'y'", "
 join on t.a = u.a
-  read t: 3 rows, 2 of 2 columns
-    where CASE WHEN s IS NOT NULL THEN s <> 'y' ELSE true END
-  read u: 3 rows, 2 of 2 columns
-    where b::DOUBLE > (a subquery)
+├─ scan t   3 rows, 2/2 columns
+│    where CASE WHEN s IS NOT NULL THEN s <> 'y' ELSE true END
+└─ scan u   3 rows, 2/2 columns
+     where b::DOUBLE > (subquery)
 
-Before that, a subquery whose value is needed:
-  total: avg(a)
-    read t: 3 rows, 1 of 2 columns
+scalar subquery
+└─ aggregate: avg(a)
+   └─ scan t   3 rows, 1/2 columns
 ");
     check("WITH RECURSIVE r AS (SELECT 1 AS i UNION ALL SELECT i * 2 FROM r WHERE i < 100) SELECT i FROM r EXCEPT SELECT a FROM t LIMIT 1", "
-first 1 row
-  only where max((which side it's from)) = 0
-    group by i: max((which side it's from))
-      all rows of 2 sides, one after the other
-        repeat until there are no more rows
-          first:
-            a single row
-          then, in each round:
-            the rows of the round before
-              where i < 100
-        read t: 3 rows, 1 of 2 columns
+limit 1
+└─ filter max((side)) = 0
+   └─ group by i: max((side))
+      └─ union all
+         ├─ recursive union all
+         │  ├─ first part
+         │  │  └─ values   1 row
+         │  └─ each round
+         │     └─ scan last round
+         │          where i < 100
+         └─ scan t   3 rows, 1/2 columns
 ");
     check("SELECT max(trunc(a / 2)), sum(ln(a / 2)) FROM t WHERE log10(a) < 5 AND a / 2 IN (0.5, 1.5) AND make_timestamp(a)::TIME > '10:00'", "
-total: max(trunc(a::DOUBLE * 0.5)), sum(ln(a::DOUBLE * 0.5))
-  read t: 3 rows, 1 of 2 columns
-    where log10(a::DOUBLE) < 5.0 AND (a::DOUBLE * 0.5) IN (0.5, 1.5) AND ((a * 1) % 86400000000) > '10:00:00'
+aggregate: max(trunc(a::DOUBLE * 0.5)), sum(ln(a::DOUBLE * 0.5))
+└─ scan t   3 rows, 1/2 columns
+     where log10(a::DOUBLE) < 5.0 AND (a::DOUBLE * 0.5) IN (0.5, 1.5) AND ((a * 1) % 86400000000)
+       > '10:00:00'
 ");
     check("SELECT i->>'sku' AS sku, count(*) FROM (SELECT s::JSON AS j FROM t) t, unnest(j->'items') AS u(i) WHERE (i->>'n')::INT > 3 AND json_contains(j, '\"vip\"') GROUP BY 1", "
-group by (a value of s->'items'->'$[*]')->>'sku': count(*)
-  a row for each value of s->'items'->'$[*]'
-    where (a value of s->'items'->'$[*]')->>'n'::INTEGER > 3 AND json_contains(s, '\"vip\"')
-    read t: 3 rows, 1 of 2 columns
+group by unnest(s->'items'->'$[*]')->>'sku': count(*)
+└─ unnest s->'items'->'$[*]'
+   │    where unnest(s->'items'->'$[*]')->>'n'::INTEGER > 3 AND json_contains(s, '\"vip\"')
+   └─ scan t   3 rows, 1/2 columns
 ");
     let ran = plan(&engine, "EXPLAIN ANALYZE SELECT t.a, sum(b) FROM t JOIN u ON t.a = u.a WHERE b > (SELECT avg(a) FROM t) GROUP BY t.a");
-    for expected in ["ms in total, and 2 rows. ", "part 0, a constant:", "    total: avg(a)", "part 0 has 1 row, after ", "part 1, the result:", "join on t.a = u.a", "part 1 has 2 rows, after "] {
+    for expected in ["group by t.a: sum(b)\n└─ join on t.a = u.a\n", "\nscalar subquery\n└─ aggregate: avg(a)\n", "\n   scalar subquery  ", "\n1  scan t → aggregate ", "\n     value 2.0\n", "\n   main query  ", "\n\ntotal ", " kernels)"] {
         assert!(ran.contains(expected), "`{expected}` isn't in {ran}");
     }
 }

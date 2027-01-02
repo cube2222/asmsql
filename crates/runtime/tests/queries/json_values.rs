@@ -274,19 +274,19 @@ fn errors() {
         Err(Error::Compiler(error)) => error.to_string(),
         other => panic!("{sql} should fail, but it's {:?}", other.map(|result| cells(&result))),
     };
-    assert_eq!(fails("SELECT s::JSON FROM t WHERE id = 1"), "cannot convert '{\"a\": 1' to JSON. `TRY_CAST` would give null instead");
-    assert_eq!(fails("SELECT s->'a' FROM t WHERE id = 2"), "cannot convert an empty string. `TRY_CAST` would give null instead");
+    assert_eq!(fails("SELECT s::JSON FROM t WHERE id = 1"), "cannot convert '{\"a\": 1' to JSON. Use `TRY_CAST` to get NULL instead");
+    assert_eq!(fails("SELECT s->'a' FROM t WHERE id = 2"), "cannot convert an empty string. Use `TRY_CAST` to get NULL instead");
     // Any of the errors.
     assert!(fails("SELECT count(*) FROM t WHERE s->>'a' = '1'").starts_with("cannot convert "));
-    assert_eq!(fails("SELECT '[1,]'::JSON"), "cannot convert '[1,]' to JSON. `TRY_CAST` would give null instead");
+    assert_eq!(fails("SELECT '[1,]'::JSON"), "cannot convert '[1,]' to JSON. Use `TRY_CAST` to get NULL instead");
     for (sql, reason) in [
-        ("n->s", "only constants"), ("n->id", "only constants"), ("n->'$x'", "the path `$x`"), ("n->'$[**]'", "the path `$[**]`"), ("id->'a'", "INTEGER and not JSON"), ("s.a", "no column `s.a`"), ("s['a']", "neither a list, a struct nor JSON"),
+        ("n->s", "path must be constant"), ("n->id", "path must be constant"), ("n->'$x'", "the path `$x`"), ("n->'$[**]'", "the path `$[**]`"), ("id->'a'", "of INTEGER, which isn't JSON"), ("s.a", "no column `s.a`"), ("s['a']", "not a list, struct or JSON"),
         ("nothing->'a'", "no column `nothing`"), ("nothing.a.b", "no column `nothing.a.b`"), ("n->'a' + 1", "calculating with JSON"), ("sum(n)", "JSON"), ("n[1:2]", "not supported"), ("5::JSON", "casting INTEGER to JSON"),
     ] {
         let error = fails(&format!("SELECT {sql} FROM t"));
         assert!(error.contains(reason), "{sql}: {error}");
     }
-    assert!(fails("SELECT n.a, count(*) FROM t GROUP BY id").contains("`n` is neither in `GROUP BY`"));
+    assert!(fails("SELECT n.a, count(*) FROM t GROUP BY id").contains("`n` must be in `GROUP BY`"));
     // Only what's needed can fail.
     let rows = engine.query("SELECT s::JSON, TRY_CAST(s AS JSON) FROM t WHERE id = 0 OR id > 7").unwrap();
     assert_eq!(lines::texts(cells(&rows)), [["{\"a\": 1}"; 2].map(|text| Some(text.to_string()))]);
@@ -617,11 +617,11 @@ fn comparing_values() {
     for (sql, reason) in [
         ("n.word::INTEGER", "cannot convert '\"x y\"' to INTEGER"), ("n.list::DOUBLE", "cannot convert '[1, 2]' to DOUBLE"), ("n.bad::DATE", "cannot convert '\"2020-13-31\"' to DATE"), ("n.huge::BIGINT", "cannot convert '18446744073709551616' to BIGINT"),
         ("n.five::DATE", "cannot convert '5' to DATE"), ("'[1]'::JSON::INTEGER", "cannot convert '[1]' to INTEGER"),
-        ("n.word = 5", "cannot convert '\"x y\"' to DOUBLE. `TRY_CAST` would give null instead"), ("n.list <> 5", "cannot convert '[1, 2]' to DOUBLE"), ("n.word IN (5, '\"x\"')", "cannot convert '\"x y\"' to DOUBLE"),
-        ("n.word = 'x y'", "'x y' isn't valid JSON. To compare a value in JSON with text, use `->>`"), ("n.word IN (5, 'x')", "'x' isn't valid JSON"), ("n.day >= '2020-01-01'", "isn't valid JSON"), ("'' <> n.empty", "an empty string isn't valid JSON"),
+        ("n.word = 5", "cannot convert '\"x y\"' to DOUBLE. Use `TRY_CAST` to get NULL instead"), ("n.list <> 5", "cannot convert '[1, 2]' to DOUBLE"), ("n.word IN (5, '\"x\"')", "cannot convert '\"x y\"' to DOUBLE"),
+        ("n.word = 'x y'", "'x y' isn't valid JSON. Use `->>` to compare JSON with text"), ("n.word IN (5, 'x')", "'x' isn't valid JSON"), ("n.day >= '2020-01-01'", "isn't valid JSON"), ("'' <> n.empty", "an empty string isn't valid JSON"),
         ("n.word = n->>'word'", "cannot convert 'x y' to JSON"), ("n.word = i", "cannot convert '\"x y\"' to DOUBLE"),
         ("n.word = true", "cannot convert '\"x y\"' to BOOLEAN"), ("NOT n.list", "cannot convert '[1, 2]' to BOOLEAN"), ("n.bad < DATE '2020-01-31'", "cannot convert '\"2020-13-31\"' to DATE"), ("n.five = DATE '2020-01-31'", "cannot convert '5' to DATE"),
-        ("n->>'five' > 0", "With `->`, it's converted first"), ("n->>'five' = 5", "With `->`, it's converted first"), ("sum(n.five)", "because it's of JSON"),
+        ("n->>'five' > 0", "Use `->` or a cast"), ("n->>'five' = 5", "Use `->` or a cast"), ("sum(n.five)", "of JSON"),
     ] {
         let Err(Error::Compiler(error)) = engine.query(&format!("SELECT {sql} FROM t")) else { panic!("{sql} should fail") };
         assert!(error.to_string().contains(reason), "{sql}: {error}");
@@ -654,5 +654,5 @@ fn errors_while_sorting() {
         assert_eq!(lines::texts(cells(&engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}")))), expected, "{sql}");
     }
     let Err(Error::Compiler(error)) = engine.query("SELECT id, n.x::INTEGER FROM t ORDER BY id LIMIT 10") else { panic!("this should fail") };
-    assert_eq!(error.to_string(), "cannot convert '\"value 4\"' to INTEGER. `TRY_CAST` would give null instead");
+    assert_eq!(error.to_string(), "cannot convert '\"value 4\"' to INTEGER. Use `TRY_CAST` to get NULL instead");
 }

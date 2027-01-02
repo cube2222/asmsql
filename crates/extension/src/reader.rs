@@ -4,7 +4,7 @@
 //! parts (a stream) → fetching, as far ahead as there's room → threads: Reader::run → PassOn → the query
 //! ```
 
-use crate::{Bound, BoxFuture, Budget, BufferPool, Error, Fetch, Fetched, Memory, ReadBatch, ReadMemory, Result, Start, Wanted, WantedColumn};
+use crate::{Bound, BoxFuture, Budget, BufferPool, Detail, Error, Fetch, Fetched, Memory, ReadBatch, ReadMemory, Result, Start, Wanted, WantedColumn};
 use futures_core::stream::BoxStream;
 use std::{any::Any, ops::Range, sync::Arc};
 
@@ -97,7 +97,7 @@ pub trait Chosen: Sync {
 
 /// What the query knows so far. A reader asks for that before it starts with something that takes a while, such as a batch.
 pub trait Progress: Send + Sync {
-    /// Whether nothing more is needed at all, because there are enough rows, or the query was cancelled. Then a reader returns without an error.
+    /// Whether nothing more is needed at all, because there are enough rows, or query cancelled. Then a reader returns without an error.
     fn is_stopped(&self) -> bool;
 
     /// Waits until then.
@@ -115,15 +115,8 @@ pub trait Progress: Send + Sync {
     /// A row of this morsel can't be read. That's only an error if the rows before it aren't enough, and the first such error counts. So nobody needs what comes after it.
     fn fail_at(&self, number: usize, error: Error);
 
-    /// Writes something down for whoever wants to know how the query ran.
-    fn note(&self, text: &dyn Fn() -> String);
-}
-
-/// A number for people, such as 1,500,000. That's for [notes](Progress::note).
-pub fn grouped(number: usize) -> String {
-    let digits = number.to_string();
-    let is_start = |at: usize| at > 0 && (digits.len() - at) % 3 == 0;
-    digits.char_indices().flat_map(|(at, digit)| is_start(at).then_some(',').into_iter().chain([digit])).collect()
+    /// Adds a line about this scan to the record of the statement. It's only called if somebody wants to see that.
+    fn note(&self, detail: &dyn Fn() -> Detail);
 }
 
 /// How much of the memory for files a query should use at first, if they are local. Reading further ahead makes queries slightly slower.

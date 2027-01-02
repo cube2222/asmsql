@@ -25,7 +25,7 @@ fn formats() {
         ("SELECT format('{} {}', 1)", "there's no value number 2"),
         ("SELECT format('{:e}', 1.5)", "it can only have `{}`"),
         ("SELECT format('}')", "a `}` without a `{`"),
-        ("SELECT format(s, 1) FROM (SELECT 'a' AS s)", "isn't a constant"),
+        ("SELECT format(s, 1) FROM (SELECT 'a' AS s)", "must be a constant"),
         ("SELECT printf('%d', 1.5)", "isn't a whole number"),
         ("SELECT format('%I', 'a')", "it can only have `%s`"),
         ("SELECT printf('%0$d', 1)", "numbered from 1 on"),
@@ -46,7 +46,7 @@ fn operators_for_lists() {
     // Only DataFusion has these.
     assert_eq!(run("SELECT list_sort(array_union([1, NULL, 1], [2, NULL])), array_except([1, NULL, 1, 3], [2, 3]), array_except([1, NULL, 1, 3], [2, NULL]), array_except([1], [1]), array_union(['a'], ['b', 'a'])"), "[1, 2, NULL] [1, NULL] [1, 3] [] [a, b]");
     assert_eq!(run("SELECT array_union(l, [5]), array_except(l, [2]), array_except([2], l) FROM (VALUES ([1, 2]), ([2, NULL]), (NULL), ([])) AS t (l)"), "[1, 2, 5] [1] []|[2, 5, NULL] [NULL] []|NULL NULL NULL|[5] [] [2]");
-    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[("SELECT 'a' && 'b'", "it's about VARCHAR and not a list"), ("SELECT 5 @> 6", "INTEGER and not JSON")]);
+    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[("SELECT 'a' && 'b'", "of VARCHAR, which isn't a list"), ("SELECT 5 @> 6", "of INTEGER, which isn't JSON")]);
 }
 
 #[test]
@@ -59,5 +59,5 @@ fn other_functions() {
     // As in PostgreSQL.
     assert_eq!(run("SELECT make_interval(1, 2, 3, 4, 5, 6, 7.5), make_interval(days => 10, hours => 5), make_interval(secs => 1.5), make_interval()"), "1 year 2 months 25 days 05:06:07.5 10 days 05:00:00 00:00:01.5 00:00:00");
     assert_eq!(run("SELECT DATE '2024-01-31' + make_interval(months => n), DATE '2024-01-31' + make_interval(0, 0, n) FROM (VALUES (1), (13)) AS t (n)"), "2024-02-29 00:00:00 2024-02-07 00:00:00|2025-02-28 00:00:00 2024-05-01 00:00:00");
-    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[("SELECT make_interval(1, 2, 3, 4, 5, 6, 7, 8)", "too many arguments"), ("SELECT make_interval(foo => 5)", "its arguments are called years, months")]);
+    check_errors_of(&make_engine(Options { threads: 1, ..Default::default() }), &[("SELECT make_interval(1, 2, 3, 4, 5, 6, 7, 8)", "too many arguments"), ("SELECT make_interval(foo => 5)", "(arguments: years, months,")]);
 }

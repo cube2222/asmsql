@@ -11,6 +11,7 @@ use crate::{
     Options, Result,
     copy::InTurns,
     limit::{MustFit, QueryMemory},
+    record::Detail,
     rows::{Chunk, Results},
     schedule::{Cancel, in_parallel},
     sink::GroupKernel,
@@ -18,6 +19,7 @@ use crate::{
     text::Texts,
 };
 use compiler::{KeyEnd, Order, Output, Place, SortedGroups, Windows};
+use extension::Share;
 use std::{ops::Range, sync::{Mutex, OnceLock}};
 
 /// With a `LIMIT`, threads usually only keep the best rows. If these could take more than this part of the limit, all rows are collected, because then they can go to disk.
@@ -237,7 +239,7 @@ struct Done<'s, 'a> {
 
 /// The result of all rows, in several parts, and their texts. It's empty if the rows [go to a file](Results::sorted_to). Each thread's rows have to be in its writer.
 pub fn sorted<'a>(shared: &Results<'a>, on_disk: &SortOnDisk<'a>, writers: Vec<RangeWriter<'_, 'a>>, cancel: &Cancel) -> Result<(Vec<Vec<i64>>, Vec<Texts<'a>>)> {
-    let Some((splitters, all)) = ranges_of(on_disk, writers, "sorted rows", cancel) else { return Ok((vec![], vec![])) };
+    let Some((splitters, all)) = ranges_of(on_disk, writers, "sorted ranges", cancel) else { return Ok((vec![], vec![])) };
     let size = on_disk.order.words * 8;
     let count = all.iter().map(|range| range.bytes().0 / size).sum::<usize>();
     let end = shared.query.limit.map_or(count, |limit| limit.saturating_add(shared.query.offset).min(count));
@@ -355,7 +357,7 @@ pub fn each_range<'a>(
             let (ranges, all, round) = split_range(on_disk, range, round, cancel)?;
             each_range(on_disk, ranges.splitters.as_ref().expect("it's sorted"), all, round, (in_blocks, needs), take, cancel)?;
         } else {
-            let must_fit = (part.is_none() && needed > left).then(|| MustFit::Rows(of_rows / on_disk.rows.size, "with the same place in the order of a window function"));
+            let must_fit = (part.is_none() && needed > left).then(|| MustFit::Rows(of_rows / on_disk.rows.size, "with the same `ORDER BY` value in a window function"));
             on_disk.rows.memory.needs(must_fit, || take(read_together(on_disk, range, cancel)?))?;
         }
     }
@@ -363,13 +365,12 @@ pub fn each_range<'a>(
 }
 
 /// What all threads have of each range. `None` if there aren't any rows.
-pub fn ranges_of<'r, 'a>(on_disk: &'r SortOnDisk<'a>, writers: Vec<RangeWriter<'r, 'a>>, what: &str, cancel: &Cancel) -> Option<(&'r Splitters, Vec<OfPart<'a>>)> {
+pub fn ranges_of<'r, 'a>(on_disk: &'r SortOnDisk<'a>, writers: Vec<RangeWriter<'r, 'a>>, what: &'static str, cancel: &Cancel) -> Option<(&'r Splitters, Vec<OfPart<'a>>)> {
     let Ranges { splitters, split: Split { chosen, .. }, .. } = on_disk.ranges.get()?;
     let (first, parts) = (chosen.first(), chosen.parts());
     let all = by_part(writers.into_iter().filter_map(|writer| writer.parts), parts);
     if first < parts {
-        let [written, before] = on_disk.rows.spill.written().map(|bytes| bytes.div_ceil(1 << 20));
-        cancel.note(|| format!("  {} of {parts} ranges of {what} went to disk, {before} MB so far, and {written} after compressing them", parts - first));
+        cancel.note(|| Detail::spilled(what, Share::new(parts - first, parts), on_disk.rows.spill.written()));
     }
     Some((splitters.as_ref().expect("they're sorted"), all))
 }
@@ -476,7 +477,7 @@ fn split_range<'a>(on_disk: &SortOnDisk<'a>, range: OfPart<'a>, round: usize, ca
     let largest = all.iter().map(|range| range.bytes().0).max().unwrap_or(0);
     // If that hardly helped, it doesn't the next time, either. Then it just has to fit.
     let round = if largest > of_rows / 4 * 3 { MOST_ROUNDS } else { round + 1 };
-    cancel.note(|| format!("  a range of {} rows was too large, and got {} smaller ones", of_rows / 8 / order.words, all.len()));
+    cancel.note(|| Detail::SplitAgain { what: "range", rows: of_rows / 8 / order.words, parts: all.len() });
     Ok((ranges, all, round))
 }
 

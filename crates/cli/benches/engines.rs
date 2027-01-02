@@ -1461,9 +1461,9 @@ fn compiling(query: &Query) -> String {
     let sql = query.over_files();
     let output = Command::new(env!("CARGO_BIN_EXE_asmsql")).args(["--timing", &sql]).output().unwrap();
     let text = String::from_utf8(output.stderr).unwrap();
-    // "Generated 3 kernels in 120.5µs, added up over all threads."
-    let (_, text) = text.split_once("Generated ").expect("it prints statistics");
-    text.split(',').next().unwrap().replace(" kernels", "")
+    // "total 12.3 ms, compile 1.2 ms CPU (3 kernels)"
+    let (time, count) = text.split_once("compile ").and_then(|(_, text)| text.split_once(" CPU (")).expect("it prints statistics");
+    format!("{} in {time}", count.split(' ').next().unwrap())
 }
 
 const MONEY: Type = Type::Decimal { digits: 15, scale: 2 };

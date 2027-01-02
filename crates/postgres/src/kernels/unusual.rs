@@ -26,14 +26,14 @@ impl fmt::Display for Wrong {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
             Wrong::Broken => "has a value that isn't sent as it should be",
-            Wrong::NotANumber => "has `NaN`, which our decimals can't be. As a float, it can: `x::float8`",
-            Wrong::Infinite => "has an infinite value, which our decimals can't be. As a float, it can: `x::float8`",
+            Wrong::NotANumber => "has `NaN`, which decimals don't support. Cast it: `x::float8`",
+            Wrong::Infinite => "has an infinite value, which decimals don't support. Cast it: `x::float8`",
             Wrong::TooManyDigits => "has a value with more digits than its type has",
             Wrong::TooPrecise => "has a value with more digits after the point than its type has",
-            Wrong::TooLate => "has a timestamp after the year 294246, which is too late for us",
-            Wrong::InfiniteInterval => "has an infinite interval, and ours can't be infinite",
-            Wrong::LongInterval => "has an interval above 292,000 years, which is too long for us",
-            Wrong::SeveralDimensions => "has an array with several dimensions, and our lists only have one. As a text, it can be read, with `x::text` in `postgres_query`",
+            Wrong::TooLate => "has a timestamp after the year 294246, which isn't supported",
+            Wrong::InfiniteInterval => "has an infinite interval, which isn't supported",
+            Wrong::LongInterval => "has an interval above 292,000 years, which isn't supported",
+            Wrong::SeveralDimensions => "has a multidimensional array. Read it as text, with `x::text` in `postgres_query`",
             Wrong::LongList => "has an array with more than 4 GB",
         })
     }

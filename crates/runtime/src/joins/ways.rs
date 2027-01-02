@@ -9,12 +9,12 @@ use crate::{
     Result,
     batch::{Columns, Filters},
     groups::before::{EarlyGroups, EarlyWorker},
+    record::Detail,
     kernels::working_time,
     schedule::{Cancel, Stop},
     sink::{BATCH, Sink},
 };
 use compiler::EarlyStage;
-use extension::grouped;
 use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -249,8 +249,11 @@ impl Choice {
     pub fn note(&self, cancel: &Cancel) {
         cancel.note(|| {
             let state = self.state.lock().unwrap();
-            let time = |time: Option<f64>| time.map_or("not measured".into(), |time| format!("{:.1} ns for each", time * 1e9));
-            format!("  {} rows were looked up ({}), and {} were grouped first ({})", grouped(state.rows[0]), time(state.usual.time()), grouped(state.rows[1]), time(state.early))
+            Detail::Probed { rows: state.rows[0], time: state.usual.time().map(|time| time * 1e9) }
+        });
+        cancel.note(|| {
+            let state = self.state.lock().unwrap();
+            Detail::GroupedFirst { rows: state.rows[1], time: state.early.map(|time| time * 1e9) }
         });
     }
 }

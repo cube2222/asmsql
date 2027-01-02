@@ -141,8 +141,8 @@ impl<'a> Clauses<'a> {
         };
         // All others were turned into a limit.
         if let Some(fetch) = fetch {
-            let reason = if fetch.with_ties || fetch.percent { "only a number of rows is" } else { "there's a `LIMIT` as well, and only one of them is" };
-            return unsupported(format!("`{fetch}`, because {reason} possible"));
+            let reason = if fetch.with_ties || fetch.percent { "only a number of rows is supported" } else { "already has a `LIMIT`" };
+            return unsupported(format!("`{fetch}` ({reason})"));
         }
         let own: Vec<&ast::Cte> = with.iter().flat_map(|with| &with.cte_tables).collect();
 
@@ -650,7 +650,7 @@ fn sorted_by(key: &ast::Expr, scope: &mut AliasScope) -> Result<Expr> {
     match integer(key) {
         Some(position) => Ok(at(position, scope.outputs)?.expr.clone()),
         // Whoever writes `ORDER BY 'name'` means something else.
-        None if is_literal(key) => unsupported(format!("sorting by the constant `{key}`, which makes no difference")),
+        None if is_literal(key) => unsupported(format!("sorting by the constant `{key}`")),
         None => expression(key, scope),
     }
 }

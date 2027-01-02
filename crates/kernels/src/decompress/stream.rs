@@ -111,7 +111,7 @@ pub fn next_frame(input: &mut Input) -> Option<(usize, bool)> {
             Some(FrameHeader::Skipped { len }) if len <= input.end - input.at => input.at += len,
             Some(FrameHeader::Frame { len, window, has_checksum }) => {
                 if window > MOST_WINDOW {
-                    broken("the data in zstd needs more than 128 MB of what came before, which only `--long` makes");
+                    broken("zstd window larger than 128 MB (`--long`)");
                 }
                 input.at += len;
                 return Some((window as usize, has_checksum));

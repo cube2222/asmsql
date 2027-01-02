@@ -79,16 +79,16 @@ impl Series {
             (Type::Int32 | Type::Int64, None) => (Type::Int64, Step::Fixed(long(1)), Finish::Same),
             (Type::Int32 | Type::Int64, Some(step)) => match expression(step, scope)? {
                 step if types::is_null(&step) || matches!(step.ty, Type::Int32 | Type::Int64) => (Type::Int64, Step::Fixed(types::cast(step, Type::Int64)?), Finish::Same),
-                _ => return unsupported(format!("`{expr}`, because the step isn't a whole number")),
+                _ => return unsupported(format!("`{expr}` (step must be a whole number)")),
             },
             (ty, Some(step)) if types::is_moment(ty) => days_between(expr, ty, step, scope)?,
             (ty, None) if types::is_moment(ty) => return unsupported(format!("`{expr}` without an interval as the step")),
-            (ty, _) => return unsupported(format!("`{expr}` with {ty}, because it's about whole numbers, dates and timestamps")),
+            (ty, _) => return unsupported(format!("`{expr}` with {ty}, only with whole numbers, dates and timestamps")),
         };
         let known = |value: Expr| value.simplified(&|_| Bounds { nullable: true, ..Bounds::ANY });
         let step = if let Step::Fixed(step) = step { Step::Fixed(known(step)) } else { step };
         if let Step::Fixed(step) = &step && types::constant(step) == Some(0) {
-            return unsupported(format!("`{expr}`, because the step is 0"));
+            return unsupported(format!("`{expr}` (step is 0)"));
         }
         if [&start, &stop].into_iter().any(|end| types::infinite(end, end.ty).is_some()) {
             return Err(Error::NoResult(INFINITE.into()));
@@ -197,7 +197,7 @@ impl Series {
         }
         let Step::Fixed(step) = &self.step else {
             let (Some(start), Some(stop), Step::Calendar(step)) = (types::constant(&self.start), types::constant(&self.stop), &self.step) else {
-                return unsupported("a list of months, or of days with a time zone, that depends on the row. In `FROM` or `unnest`, that works");
+                return unsupported("a list of months, or of days with a time zone, that depends on the row. Use it in `FROM` or `unnest`");
             };
             let Some(values) = self.after_each_other(start, stop, *step) else { return unsupported(format!("a list of more than {MOST_STEPS} months, or days with a time zone")) };
             return Ok(Expr::list(self.ty, &values.into_iter().map(|value| Some(Item::Number(value))).collect::<Vec<_>>()));
@@ -295,12 +295,12 @@ fn days_between(expr: &ast::Expr, ends: Type, step: &ast::Expr, scope: &mut dyn 
         Some(text) => intervals::constant(&text)?,
         None => match intervals::timed(step, scope)? {
             Timed::Interval(interval) => interval,
-            Timed::Value(_) => return unsupported(format!("`{expr}`, because the step isn't an interval")),
+            Timed::Value(_) => return unsupported(format!("`{expr}` (step must be an interval)")),
         },
     };
     let Some(known) = interval.known() else {
         if interval.has_months() || ends.zone().is_some() && types::constant(&interval.days) != Some(0) {
-            return unsupported(format!("`{expr}`, because a number of months has to be a constant here, and also one of days with a time zone"));
+            return unsupported(format!("`{expr}` (steps of months, or of days with a time zone, must be constant)"));
         }
         let length = interval.length().cast(Type::Int64);
         return Ok((ty, Step::Fixed(types::arithmetic(Arithmetic::Multiply, length, long(per_micro(ty)))?), finish));
@@ -313,7 +313,7 @@ fn days_between(expr: &ast::Expr, ends: Type, step: &ast::Expr, scope: &mut dyn 
     }
     let signs = [known.months, known.days, known.micros].map(i64::signum);
     if signs.contains(&1) && signs.contains(&-1) {
-        return unsupported(format!("`{expr}`, because a part of the step goes in the other direction"));
+        return unsupported(format!("`{expr}` (step has both positive and negative parts)"));
     }
     let units = |micros: Option<i64>| micros.and_then(|micros| micros.checked_mul(per_micro(ty))).ok_or_else(too_long);
     let (days, micros) = (units(known.days.checked_mul(DAY))?, units(Some(known.micros))?);

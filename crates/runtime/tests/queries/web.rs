@@ -114,16 +114,16 @@ fn mistakes() {
     for (sql, expected) in [
         ("SELECT * FROM '~/good/missing.parquet'", "/good/missing.parquet: the server doesn't have this file (HTTP status 404 Not Found)"),
         ("SELECT * FROM '~/secret/small.csv'", "HTTP status 403 Forbidden"),
-        ("SELECT * FROM '~/confused/small.csv'", "the server only sends parts of the file that nobody asked for"),
-        ("SELECT * FROM '~/confused/small.parquet'", "the server only sends parts of the file that nobody asked for"),
+        ("SELECT * FROM '~/confused/small.csv'", "the server sent a wrong range of the file"),
+        ("SELECT * FROM '~/confused/small.parquet'", "the server sent a wrong range of the file"),
         ("SELECT * FROM '~/huge/small.csv'", "the server says that the file has 18446744073709551615 bytes"),
-        ("SELECT * FROM '~/loop/small.csv'", "again and again that the file is somewhere else"),
+        ("SELECT * FROM '~/loop/small.csv'", "too many redirects"),
         ("SELECT max(s) FROM '~/replaced/large.parquet'", "the file was replaced while reading it"),
-        ("SELECT * FROM '~/good/*.parquet'", "wildcards don't work here"),
+        ("SELECT * FROM '~/good/*.parquet'", "can't list files for wildcards"),
         ("SELECT * FROM 'https://user:password@localhost/x.csv'", "URLs with a user and a password aren't supported yet"),
         ("SELECT * FROM 'http://127.0.0.1:1/x.csv'", "refused"),
         ("SELECT * FROM 'https:///x.csv'", "isn't a valid URL"),
-        ("COPY (SELECT 1 AS a) TO '~/good/x.parquet'", "servers on the web can't be written to"),
+        ("COPY (SELECT 1 AS a) TO '~/good/x.parquet'", "can't write to HTTP servers"),
     ] {
         let error = engine().query(&sql.replace('~', &server.url)).map(|result| shown(&result)).unwrap_err().to_string();
         assert!(error.contains(expected), "{sql}: {error}");
@@ -131,14 +131,14 @@ fn mistakes() {
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     // What has to be kept in memory counts.
     let small = make_engine(Options { query_memory: 4 << 20, threads: 1, ..options() });
-    for (way, expected) in [("whole", "which needs more memory than the limit of 4 MB allows"), ("pieces", "which needs more memory than the limit of 4 MB allows"), ("until-closed", "which needs more memory than the limit of 4 MB allows")] {
+    for (way, expected) in [("whole", "exceeds the memory limit of 4 MB"), ("pieces", "exceeds the memory limit of 4 MB"), ("until-closed", "exceeds the memory limit of 4 MB")] {
         let error = small.query(&format!("SELECT count(*) FROM '{}/{way}/large.csv'", server.url)).unwrap_err().to_string();
         assert!(error.contains(expected), "{way}: {error}");
     }
     // The same if each of them would fit.
     let two = |count: &str| small.query(&format!("SELECT {count} FROM read_csv(['{0}/whole/large.csv.gz', '{0}/whole/large.csv.gz?again'])", server.url));
     assert!(2 * server.size("large.csv.gz") > 4 << 20 && server.size("large.csv.gz") < 4 << 20);
-    assert!(two("count(*)").unwrap_err().to_string().contains("which needs more memory than the limit of 4 MB allows"));
+    assert!(two("count(*)").unwrap_err().to_string().contains("exceeds the memory limit of 4 MB"));
     assert_eq!(shown(&small.query(&format!("SELECT count(*) FROM '{}/good/large.csv'", server.url)).unwrap()), [["100000"]]);
 }
 

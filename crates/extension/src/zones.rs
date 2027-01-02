@@ -96,7 +96,7 @@ impl Zone {
                 let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
                 Changes::read(name, &bytes).ok_or_else(|| format!("{} is broken", path.display()))?
             }
-            None => Some(name).filter(|_| or_rule).and_then(Changes::of_rule).ok_or_else(|| format!("there's no time zone `{name}`"))?,
+            None => Some(name).filter(|_| or_rule).and_then(Changes::of_rule).ok_or_else(|| format!("there is no time zone `{name}`"))?,
         };
         // Other names of the same one are the same zone.
         let same = known.values().find(|zone| zone.0.name == changes.name).copied();

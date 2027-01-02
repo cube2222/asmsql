@@ -99,7 +99,7 @@ fn failures() {
         assert_eq!(server.file("x.csv").unwrap()[..], *b"old");
         server.assert_no_uploads();
     };
-    check(error("COPY (SELECT range // (range - 1900000) AS x FROM range(2000000)) TO 's3://bucket/x.csv'"), "divided by 0");
+    check(error("COPY (SELECT range // (range - 1900000) AS x FROM range(2000000)) TO 's3://bucket/x.csv'"), "division by zero");
     assert!(server.changed().iter().any(|change| change.contains("partNumber")), "it already had some parts");
     // That's known before the query runs.
     server.answer(|_| Answer::Status(403));
@@ -202,7 +202,7 @@ fn partitions() {
     // One that fails in the middle.
     server.answer(|_| NOW);
     let error = engine.query("COPY (SELECT id // (id - 19000) AS x, id % 3 AS k FROM t) TO 's3://bucket/new' (FORMAT csv, PARTITION_BY (k))").unwrap_err();
-    assert!(error.to_string().contains("divided by 0"));
+    assert!(error.to_string().contains("division by zero"));
     assert!(on_server("new/").is_empty());
     server.assert_no_uploads();
 }

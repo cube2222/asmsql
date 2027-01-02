@@ -384,14 +384,14 @@ fn groups_need_memory() {
     let sql = "SELECT k, count(*) FROM t GROUP BY k";
     assert_eq!(run(1000, sql).unwrap().rows.len(), 1_000_000);
     let error = run(12, sql).unwrap_err();
-    assert_eq!(error.to_string(), "the query needs more than the limit of 12 MB of memory");
+    assert_eq!(error.to_string(), "query exceeded the memory limit of 12 MB");
     // Only the groups count, not the rows.
     assert_eq!(run(12, "SELECT count(*) FROM t WHERE k < 1000 GROUP BY k").unwrap().rows.len(), 1000);
     assert_eq!(run(12, "SELECT count(DISTINCT k % 1000), sum(k) FROM t").unwrap().rows.len(), 1);
     // Those of all stages do.
     for sql in ["SELECT count(DISTINCT k) FROM t", "SELECT k % 10, count(DISTINCT k) FROM t GROUP BY k % 10", "SELECT DISTINCT k FROM t"] {
         assert!(run(1000, sql).is_ok());
-        assert_eq!(run(12, sql).unwrap_err().to_string(), "the query needs more than the limit of 12 MB of memory", "{sql}");
+        assert_eq!(run(12, sql).unwrap_err().to_string(), "query exceeded the memory limit of 12 MB", "{sql}");
     }
     let sql = "SELECT k, count(DISTINCT k % 7) FROM t GROUP BY k HAVING count(DISTINCT k % 7) > 1";
     // How much it takes depends on how many groups of the first stage are gone before the next one grows.
@@ -444,7 +444,7 @@ fn texts_of_groups_need_memory() {
     let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, ..Default::default() }, sql);
     let sql = "SELECT \"all\", count(*) FROM t GROUP BY \"all\" HAVING count(*) > 1";
     assert_eq!(run(1000, sql).unwrap().rows.len(), 0);
-    assert_eq!(run(20, sql).unwrap_err().to_string(), "the query needs more than the limit of 20 MB of memory");
+    assert_eq!(run(20, sql).unwrap_err().to_string(), "query exceeded the memory limit of 20 MB");
     for sql in [
         "SELECT few, count(*) FROM t GROUP BY few",
         // Every row has the best text of its group so far.
@@ -478,7 +478,7 @@ fn rows_need_memory() {
     let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, ..Default::default() }, sql);
     for sql in ["SELECT k FROM t", "SELECT k FROM t ORDER BY k"] {
         assert_eq!(run(1000, sql).unwrap().rows.len(), 1_000_000);
-        assert_eq!(run(5, sql).unwrap_err().to_string(), "the query needs more than the limit of 5 MB of memory");
+        assert_eq!(run(5, sql).unwrap_err().to_string(), "query exceeded the memory limit of 5 MB");
     }
     assert_eq!(run(5, "SELECT k FROM t ORDER BY k DESC LIMIT 1000").unwrap().rows.len(), 1000);
     assert_eq!(run(5, "SELECT k FROM t WHERE k > 5 LIMIT 1000").unwrap().rows.len(), 1000);
@@ -524,7 +524,7 @@ fn strings_need_memory() {
     let run = |megabytes: usize, sql| query(columns(), Options { query_memory: megabytes << 20, threads: 2, ..Default::default() }, sql);
     for sql in ["SELECT s FROM t ORDER BY s", "SELECT s, k FROM t ORDER BY k", "SELECT s FROM t"] {
         assert_eq!(run(1000, sql).unwrap().rows.len(), ROWS);
-        assert_eq!(run(30, sql).unwrap_err().to_string(), "the query needs more than the limit of 30 MB of memory");
+        assert_eq!(run(30, sql).unwrap_err().to_string(), "query exceeded the memory limit of 30 MB");
     }
     for sql in ["SELECT s FROM t ORDER BY s LIMIT 1000", "SELECT s, k FROM t ORDER BY k LIMIT 1000", "SELECT s FROM t LIMIT 1000"] {
         assert_eq!(run(10, sql).unwrap().rows.len(), 1000, "{sql}");

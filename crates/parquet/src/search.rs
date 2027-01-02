@@ -12,7 +12,7 @@ use super::{
     thrift::{Field, Reader},
 };
 use kernels::{bloom::{BLOCK, hash, may_have, place}, generate::{decode::{Conversion, TimeUnit}}};
-use extension::{Comparison, Hints, ReadMemory, Storage, Type, catch};
+use extension::{Comparison, Hints, ReadMemory, Share, Skipped, Storage, Type, catch};
 use std::{
     ops::Range,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -138,13 +138,12 @@ impl Searches {
     }
 
     /// For the record of a statement.
-    pub fn result(&self) -> Option<String> {
-        let part = |success: &Success, what: &str| {
+    pub fn results(&self) -> impl Iterator<Item = Skipped> {
+        let part = |success: &Success, by: &'static str| {
             let (asked, left_out) = (success.asked.load(Relaxed), success.left_out.load(Relaxed));
-            (asked > 0).then(|| format!("{what} ruled out {left_out} of {asked} row group{}", if asked == 1 { "" } else { "s" }))
+            (asked > 0).then(|| Skipped { share: Share::new(left_out, asked), what: "row groups", by })
         };
-        let parts: Vec<String> = [part(&self.filters, "Bloom filters"), part(&self.dictionaries, "dictionaries")].into_iter().flatten().collect();
-        (!parts.is_empty()).then(|| parts.join(", "))
+        part(&self.filters, "Bloom filter").into_iter().chain(part(&self.dictionaries, "dictionary"))
     }
 }
 

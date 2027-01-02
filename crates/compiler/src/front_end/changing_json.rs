@@ -42,7 +42,7 @@ pub fn without(expr: &ast::Expr, value: Expr, other: Expr) -> Result<Expr> {
         Type::Text => Ok(change(JsonChange::WithoutKeys, vec![nested(value, Shape::Either)?, lists::make(vec![other])?])),
         Type::Int32 | Type::Int64 | Type::UInt64 => Ok(change(JsonChange::Without(Path::Texts), vec![nested(value, Shape::Array)?, lists::make(vec![types::cast(other, Type::Text)?])?])),
         ty if lists::values_of(ty) == Some(Type::Text) || lists::fits_any(&other) => Ok(change(JsonChange::WithoutKeys, vec![nested(value, Shape::Either)?, Expr { ty: Type::list(Type::Text), ..other }])),
-        ty => unsupported(format!("`{expr}`, because {ty} is neither a key nor a place")),
+        ty => unsupported(format!("`{expr}` ({ty} isn't a key or an index)")),
     }
 }
 
@@ -54,7 +54,7 @@ fn is_of_texts(path: &ast::Expr) -> bool {
 /// A path as in PostgreSQL: `'{a,b,0}'`, or a list of texts.
 fn texts_path(expr: &ast::Expr, path: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     if let Some(text) = constant_text(path) {
-        let Some(keys) = json::texts_of_array(&text) else { return unsupported(format!("`{expr}`, because `{text}` isn't a path such as `{{a,b,0}}`")) };
+        let Some(keys) = json::texts_of_array(&text) else { return unsupported(format!("`{expr}` (`{text}` isn't a path such as `{{a,b,0}}`)")) };
         return Ok(list(&keys));
     }
     let path = expression(path, scope)?;
@@ -62,7 +62,7 @@ fn texts_path(expr: &ast::Expr, path: &ast::Expr, scope: &mut dyn Scope) -> Resu
         _ if types::is_null(&path) => Ok(path),
         ty if lists::values_of(ty) == Some(Type::Text) => Ok(path),
         _ if lists::fits_any(&path) => Ok(list(&[])),
-        ty => unsupported(format!("`{expr}`, because a path is a constant or a list of texts, and not {ty}")),
+        ty => unsupported(format!("`{expr}` (path must be a constant or a list of texts, not {ty})")),
     }
 }
 
@@ -74,7 +74,7 @@ pub fn without_path(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope
 
 /// A path as in DuckDB: `$.a[0]`, `/a/0`, or a key. `None` if it's the value itself. Something can be added at `[#]`, which is the end of an array.
 fn marked_path(expr: &ast::Expr, path: &ast::Expr) -> Result<Option<Expr>> {
-    let Some(text) = constant_text(path) else { return unsupported(format!("`{expr}`, because only a constant can say where a value in JSON is")) };
+    let Some(text) = constant_text(path) else { return unsupported(format!("`{expr}` (path must be a constant)")) };
     let mut steps: Vec<String> = vec![];
     if let Some(keys) = text.strip_prefix('/') {
         steps.extend(keys.split('/').map(|key| format!("/{}", key.replace("~1", "/").replace("~0", "~"))));
@@ -84,7 +84,7 @@ fn marked_path(expr: &ast::Expr, path: &ast::Expr) -> Result<Option<Expr>> {
             steps.push(match step {
                 Step::Key(key) => format!(".{key}"),
                 Step::Position(position) => format!("[{position}"),
-                _ => return unsupported(format!("`{expr}`, because the path can lead to several values")),
+                _ => return unsupported(format!("`{expr}` (path leads to several values)")),
             });
         }
         steps.extend(is_at_end.then(|| "[#".into()));
@@ -99,7 +99,7 @@ fn new_value(expr: &ast::Expr, value: &ast::Expr, scope: &mut dyn Scope) -> Resu
         return making_json::to_json(new);
     }
     types::cast(new, Type::Json).map_err(|error| match error {
-        Error::NotConverted(_) if let Some(text) = constant_text(value) => Error::Unsupported(format!("`{expr}`, because `{text}` isn't JSON. A string needs quotes in there, or `to_json({value})`")),
+        Error::NotConverted(_) if let Some(text) = constant_text(value) => Error::Unsupported(format!("`{expr}` (`{text}` isn't JSON). Use double quotes for a string, or `to_json({value})`")),
         error => error,
     })
 }

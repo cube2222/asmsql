@@ -18,9 +18,9 @@ fn without_parquet() {
     // Writing it is a part of the engine.
     engine.query(&format!("COPY (SELECT 1 AS a) TO '{parquet}'")).unwrap();
     let error = |sql: String| rows(&engine, &sql).unwrap_err().to_string();
-    assert_eq!(error(format!("SELECT * FROM '{parquet}'")), format!("`{parquet}` is a file, but there's no format for its ending. There are some for .json, .jsonl, .ndjson, .csv, .tsv"));
+    assert_eq!(error(format!("SELECT * FROM '{parquet}'")), format!("`{parquet}` has an unknown file extension. Known are .json, .jsonl, .ndjson, .csv, .tsv"));
     assert_eq!(error(format!("SELECT * FROM '{}'", path("nothing.parquet"))), format!("there is no table `{}`", path("nothing.parquet")));
-    assert!(engine.open(&[&parquet]).is_err_and(|error| error.to_string().contains("there's no format for files with this ending")));
+    assert!(engine.open(&[&parquet]).is_err_and(|error| error.to_string().contains("unknown file extension")));
     assert_eq!(error(format!("SELECT * FROM read_parquet('{parquet}')")), "there is no table `read_parquet`");
     // The same engine with it.
     let engine = Engine::new(options()).with_format(parquet::ParquetFormat::default());

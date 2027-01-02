@@ -24,7 +24,7 @@ impl History {
         match read(&folder, &path) {
             Ok((file, statements)) => (History { file: Some(file) }, statements),
             Err(error) => {
-                eprintln!("warning: {}: {error}. So the next session won't know what was typed in this one", path.display());
+                eprintln!("warning: can't save the history to {}: {error}", path.display());
                 (History { file: None }, vec![])
             }
         }

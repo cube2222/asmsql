@@ -68,7 +68,7 @@ Without a statement, it starts a session, where views, temporary tables, and wha
 
 ```
 ~> asmsql
-asmsql 0.1.0, .help shows what there is besides SQL
+asmsql 0.1.0. Type .help for help.
 > CREATE VIEW urgent AS FROM 'orders.parquet' WHERE o_orderpriority = '1-URGENT';
 > SELECT year(o_orderdate) AS year, count(*) AS orders, median(o_totalprice) AS median_price
 FROM urgent GROUP BY ALL ORDER BY year LIMIT 3;
@@ -84,7 +84,7 @@ FROM urgent GROUP BY ALL ORDER BY year LIMIT 3;
 
 Statements can also come from a file, with `asmsql -f report.sql` or `asmsql < report.sql`.
 
-Queries are planned further while they run, so `EXPLAIN ANALYZE` first shows the query, and then what was done and when:
+Queries are planned further while they run. `EXPLAIN ANALYZE` shows the plan, and then the steps that ran:
 
 ```
 ~> asmsql "EXPLAIN ANALYZE
@@ -95,26 +95,31 @@ JOIN nation.parquet ON c_nationkey = n_nationkey
 WHERE o_orderdate >= DATE '1998-01-01' AND c_mktsegment = 'BUILDING'
 GROUP BY nation ORDER BY total DESC LIMIT 5"
 plan
-8.19 ms in total, and 5 rows. 34 kernels were generated in 1.61 ms, added up over all threads.
+top 5 by sum(o_totalprice) DESC
+└─ group by n_name: count(*), sum(o_totalprice)
+   └─ join (order picked at runtime) on o_custkey = c_custkey AND c_nationkey = n_nationkey
+      ├─ scan orders     1,500,000 rows, 3/9 columns
+      │    where o_orderdate >= '1998-01-01'
+      ├─ scan customer   150,000 rows, 3/8 columns
+      │    where c_mktsegment = 'BUILDING'
+      └─ scan nation     25 rows, 2/4 columns
 
-     0.80 ms  part 0, the result:
-                first 5 rows by sum(o_totalprice) DESC
-                  group by n_name: count(*), sum(o_totalprice)
-                    join on o_custkey = c_custkey AND c_nationkey = n_nationkey
-                      read orders.parquet: 1,500,000 rows, 3 of 9 columns
-                        where o_orderdate >= '1998-01-01'
-                      read customer.parquet: 150,000 rows, 3 of 8 columns
-                        where c_mktsegment = 'BUILDING'
-                      read nation.parquet: 25 rows, 2 of 4 columns
-     1.00 ms    reading nation.parquet: 1 of 1 row groups, 2 of 4 columns, 0.0 MB
-     1.37 ms    nation.parquet is stored, 25 rows with at most 1 for a key
-     1.43 ms    reading customer.parquet: 2 of 2 row groups, 3 of 8 columns, 0.8 MB
-     2.72 ms  Bloom filters ruled out 0 of 2 row groups, dictionaries ruled out 0 of 4 row groups
-     3.01 ms    customer.parquet, looked up in nation.parquet, is stored, 30,142 rows with at most 1 for a key
-     3.04 ms    orders.parquet, looked up in customer.parquet, comes last, grouped by the rows of nation.parquet
-     3.52 ms    reading orders.parquet: 13 of 13 row groups, 3 of 9 columns, 17.7 MB
-     7.96 ms    1,500,000 rows were looked up (2.5 ns for each), and 0 were grouped first (not measured)
-     8.12 ms  part 0 has 5 rows, after 7.32 ms
+   step                                                        rows      time     start
+   plan                                                                2.3 ms    0.0 ms
+1  scan nation → build                                           25    0.8 ms    2.3 ms
+     1/1 row groups, 2/4 columns, 0.0 MB
+     max 1 row per key
+2  scan customer → filter → probe nation → build             30,142    7.0 ms    3.2 ms
+     2/2 row groups, 3/8 columns, 0.8 MB
+     skipped 0/2 row groups by Bloom filter, 0/4 by dictionary
+     max 1 row per key
+3  scan orders → filter → probe customer → group by nation       25   14.2 ms   11.2 ms
+     13/13 row groups, 3/9 columns, 17.7 MB
+     1,500,000 probes, 1.8 ns each
+     0 rows pre-aggregated (not measured)
+4  sort → limit 5                                                 5    2.4 ms   25.3 ms
+
+total 27.8 ms, compile 2.0 ms CPU (35 kernels)
 ```
 
 ## Installation

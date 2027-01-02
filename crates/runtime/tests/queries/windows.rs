@@ -45,7 +45,7 @@ fn growing_texts() {
     let result = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i) FROM (VALUES (1, 'a')) t(i, s)").unwrap();
     assert_eq!(result.names, ["string_agg(s, ',') OVER (ORDER BY i)"]);
     let error = engine.query("SELECT string_agg(s, ',') OVER (ORDER BY i ROWS 1 PRECEDING EXCLUDE CURRENT ROW) FROM (VALUES (1, 'a')) t(i, s)").err().unwrap().to_string();
-    assert!(error.contains("only possible for whole partitions"), "{error}");
+    assert!(error.contains("only for whole partitions"), "{error}");
 }
 
 /// Aggregates over all rows of a partition, which are groupings that are joined with their own rows.
@@ -655,7 +655,7 @@ fn functions_that_fail_in_some_rows() {
     let columns = [("a", [5, 7]), ("b", [0, 2]), ("large", [i64::MAX, 1])];
     engine.add("t", table(&columns.map(|(name, values)| TestColumn::new(name, Type::Int64, values.map(Some).to_vec(), false))));
     let run = |columns: &str| engine.query(&format!("SELECT {columns} FROM t"));
-    for (function, error) in [("first_value(a % b) OVER (ORDER BY a)", "a number is divided by 0"), ("lag(large + 1) OVER (ORDER BY a)", "the result of a calculation or a cast is out of range for its type")] {
+    for (function, error) in [("first_value(a % b) OVER (ORDER BY a)", "division by zero"), ("lag(large + 1) OVER (ORDER BY a)", "result is out of range for its type")] {
         // The condition is never true, but that isn't known before.
         let within = format!("CASE WHEN a % 3 = 0 THEN {function} END");
         assert_eq!(rows(&run(&within).unwrap()), [[None], [None]]);

@@ -69,6 +69,7 @@ use crate::{
     copy::Target,
     limit::{MustFit, QueryMemory, Reservation},
     memory::{self, StoredValues},
+    record::{Detail, Scanning, Sorted},
     recursion::Feeds,
     rows,
     schedule::{self, Cancel, Stop, in_parallel},
@@ -82,7 +83,6 @@ use compiler::{
     AtOnce, Best, Bounds, ByRow, ByRows, Choosing, ColumnSource, Estimates, Finished, JoinRule, JoinStep, Joins, Keeps, KeyCount, Kind, LastStage, EarlyStage, Left, Pipelines, LinkKind,
     MarkingStage, PairFilter, RunningStage, Scan, Stage, StoredEnd, StoredOrder, StoredStage,
 };
-use extension::grouped;
 use copies::{Copies, PairCount};
 use ends::Ends;
 use estimates::{Asked, Samples};
@@ -240,11 +240,13 @@ impl Engine {
         loop {
             // Rows of tables on disk don't have the same numbers all the time.
             let choosing = Choosing { rule, at_once: *at_once, by_row: if run.is_split() { ByRows::Never } else { *by_row } };
-            let asked = Asked { run: &run, samples: &samples };
+            let asked = Asked::new(&run, &samples);
             let step = run.joins.next_step(&run.finished, choosing, &asked);
+            asked.say_picked(step.as_ref());
             if let Some(JoinStep::Last(stage) | JoinStep::ByRow(stage, _)) = &step
                 && !run.is_filter_worth_it(stage, &asked)
             {
+                asked.say_picked(None);
                 return Err(Error::InVain);
             }
             if let Some(JoinStep::Last(stage) | JoinStep::ByRow(stage, _)) = &step
@@ -254,25 +256,19 @@ impl Engine {
                 run.joins = with_large.get_or_init(|| large);
                 continue;
             }
-            match step.ok_or_else(|| compiler::Error::Unsupported("these joins, because no order for them was found".into()))? {
+            match step.ok_or_else(|| compiler::Error::Unsupported("these joins (no join order found)".into()))? {
                 JoinStep::ByRow(stage, by_row) => {
-                    cancel.note(|| format!("  {} comes last, grouped by the rows of {}", run.describe(&stage), run.names_of(by_row.tables.iter().map(|rows| rows.table))));
                     return run.by_row(&stage, &by_row);
                 }
                 JoinStep::Last(stage) => {
                     let last = run.joins.last_stage(&stage, &run.finished, *running && !run.is_split(), None)?;
-                    let totals = last.running.map_or(String::new(), |RunningStage { table, is_between, .. }| {
-                        let ends = if is_between { "from its first match to its last one" } else { "from one match on" };
-                        format!(", without any pairs: each row counts for the rows of {} {ends}", names[table])
-                    });
-                    cancel.note(|| format!("  {} comes last{totals}", run.describe(&stage)));
+                    cancel.start(|| run.describe(&stage, None, None));
+                    last.running.iter().for_each(|RunningStage { table, is_between, .. }| cancel.note(|| Detail::RunningTotals { table: names[*table].clone(), is_between: *is_between }));
                     return run.last(&stage, &last, None);
                 }
                 JoinStep::Mark(stage) => {
                     let table = stage.marks.expect("it marks its rows");
                     let rows = run.mark(&stage, table)?;
-                    let what = if run.finished.last().is_some_and(|finished| finished.is_stored) { "finds the best matches for" } else { "marks" };
-                    cancel.note(|| format!("  {} {what} rows of {}, {} are left", run.describe(&stage), names[table], grouped(rows)));
                     if run.is_enough(table, rows) {
                         return nothing();
                     }
@@ -282,11 +278,6 @@ impl Engine {
                     let stored = stored?;
                     let finished = &stored.finished;
                     let rows = finished.rows;
-                    let sorted = finished.end.as_ref().map_or("", |end| match end.distance {
-                        Some(0..) => ", sorted for periods that never overlap",
-                        _ => ", sorted for two inequalities",
-                    });
-                    cancel.note(|| format!("  {} is stored, {} rows with at most {} for a key{sorted}", run.describe(stage), grouped(rows), grouped(finished.most_matches)));
                     run.add(stored);
                     if run.is_enough(stage.table, rows) {
                         return nothing();
@@ -308,10 +299,15 @@ impl Engine {
         let rule: JoinRule = Arc::new(move |joins, finished, estimates| joins.smallest_first(finished, Some(last), estimates));
         let choosing = Choosing { rule: &rule, at_once: self.options.joins.at_once, by_row: ByRows::Never };
         loop {
-            let step = joins.next_step(&run.finished, choosing, &Asked { run: &run, samples: &samples });
+            let asked = Asked::new(&run, &samples);
+            let step = joins.next_step(&run.finished, choosing, &asked);
+            asked.say_picked(step.as_ref());
             let is_about = |stage: &Stage| stage.table == last || stage.marks == Some(last);
             match step {
-                Some(JoinStep::Last(stage)) if stage.table == last && !stage.again => return run.feed(&stage, rows),
+                Some(JoinStep::Last(stage)) if stage.table == last && !stage.again => {
+                    cancel.start(|| run.describe(&stage, None, None));
+                    return run.feed(&stage, rows);
+                }
                 Some(JoinStep::Mark(stage)) if !is_about(&stage) => {
                     let table = stage.marks.expect("it marks its rows");
                     let left = run.mark(&stage, table)?;
@@ -324,7 +320,6 @@ impl Engine {
                         let stored = stored?;
                         let finished = &stored.finished;
                         let left = finished.rows;
-                        cancel.note(|| format!("  {} is stored for all rounds, {} rows with at most {} for a key", run.describe(stage), grouped(left), grouped(finished.most_matches)));
                         run.add(stored);
                         if run.is_enough(stage.table, left) {
                             return Ok(true);
@@ -412,9 +407,7 @@ impl Run<'_> {
         let input = LastTable { run: self, stage, last, early: early.as_ref().zip(shared.as_ref()) };
         // Groups by rows still need the others of their columns.
         let to = self.to.filter(|_| by_row.is_none());
-        let rows = self.engine.run(&input, &pipelines, to, self.memory, self.cancel).map_err(|error| self.with_counts(error))?;
-        shared.iter().for_each(|shared| shared.choice.note(self.cancel));
-        Ok(rows)
+        self.engine.run(&input, &pipelines, to, self.memory, self.cancel).map_err(|error| self.with_counts(error))
     }
 
     /// If there are far too many pairs, the planner has to know more about the tables to find something better.
@@ -527,18 +520,32 @@ impl Run<'_> {
         })
     }
 
-    fn names_of(&self, tables: impl IntoIterator<Item = usize>) -> String {
-        tables.into_iter().map(|table| self.names[table].as_str()).collect::<Vec<_>>().join(", ")
+    fn names_of(&self, tables: impl IntoIterator<Item = usize>) -> Vec<String> {
+        tables.into_iter().map(|table| self.names[table].clone()).collect()
     }
 
-    fn describe(&self, stage: &Stage) -> String {
-        let mut text = self.names[stage.table].clone();
-        for (word, tables) in [("looked up in", &stage.lookups), ("filtered by", &stage.filters)] {
-            if !tables.is_empty() {
-                text += &format!(", {word} {},", self.names_of(tables.iter().copied()));
-            }
-        }
-        text
+    /// What a stage does, for the record. `and_then` is what happens with its rows, if it isn't the last one. That can have `groups`, which are for the rows of some tables.
+    fn describe(&self, stage: &Stage, and_then: Option<String>, groups: Option<String>) -> Scanning {
+        let name = self.tables[stage.table].first_name(&self.names[stage.table]);
+        let of_link = |table: usize| {
+            let link = &self.joins.links[self.joins.link_between(stage.table, table)?];
+            Some(match link.kind {
+                LinkKind::Left if link.right == table => "left",
+                LinkKind::Left => "right",
+                LinkKind::Full => "full",
+                LinkKind::Single => "single",
+                LinkKind::Semi => "semi",
+                LinkKind::Anti => "anti",
+                LinkKind::Mark => "mark",
+                LinkKind::Best { .. } => "asof",
+            })
+        };
+        let filter = (!stage.again && self.joins.tables[stage.table].is_filtered()).then(|| "filter".to_string());
+        let filters = stage.filters.iter().map(|table| format!("filter by {}", self.names[*table]));
+        let probes = stage.lookups.iter().map(|table| format!("probe {}{}", self.names[*table], of_link(*table).map_or(String::new(), |kind| format!(" ({kind})"))));
+        let is_last = and_then.is_none();
+        let then = filter.into_iter().chain(filters).chain(probes).chain(and_then).collect();
+        Scanning { table: if stage.again { format!("stored {name}") } else { name.into() }, then, is_last, groups }
     }
 }
 
@@ -547,10 +554,13 @@ impl<'a> Run<'a> {
     /// after it stop. The ones before it still go on, because the first one decides what happens.
     #[allow(clippy::type_complexity)]
     fn stored_at_once(&self, stages: &[Stage]) -> Result<Vec<Result<NewTable<'a>>>> {
+        let start = |stage: &Stage, cancel: &Cancel| cancel.start(|| self.describe(stage, Some("build".into()), None));
         if let [stage] = stages {
+            start(stage, self.cancel);
             return Ok(vec![self.store(stage, stages, self.cancel)]);
         }
-        let cancels: Vec<Cancel> = stages.iter().map(|_| self.cancel.inner()).collect();
+        let cancels: Vec<Cancel> = stages.iter().map(|_| self.cancel.beside()).collect();
+        stages.iter().zip(&cancels).for_each(|(stage, cancel)| start(stage, cancel));
         // Each has a thread that waits for it, also if there are fewer for the work.
         let results = in_parallel(stages.len(), stages.iter().enumerate(), self.cancel, || Ok(vec![]), |results, (number, stage)| {
             let result = self.store(stage, stages, &cancels[number]);
@@ -641,8 +651,8 @@ impl<'a> Run<'a> {
     fn each_round(&self, (waits_for, first, kept): (&[(usize, usize)], Option<usize>, bool), is_alone: bool, waiting: &mut Waiting, stop: &Stop, cancel: &Cancel, run: &mut dyn FnMut(Round<'_, 'a>, &mut Waiting) -> Result<()>) -> Result<()> {
         let on_disk = |table: usize| &self.on_disk.iter().find(|(number, _)| *number == table).expect("it's on disk").1;
         cancel.note(|| {
-            let of_tables = waits_for.iter().map(|(table, rounds)| format!("{} in {rounds} parts", self.names[*table])).collect::<Vec<_>>().join(" and ");
-            format!("  {} rows wait for the rest of other tables, which are loaded: {of_tables}", grouped(waiting.count()))
+            let tables = waits_for.iter().map(|(table, rounds)| (self.names[*table].clone(), *rounds)).collect();
+            Detail::Waiting { rows: waiting.count(), tables }
         });
         let matches = &waiting.deferring().matches;
         let round_of = |number: usize, combination: usize| matches[number].round_in(combination);
@@ -727,7 +737,14 @@ impl<'a> Run<'a> {
 
     /// Reads a table, and stores the rows that are left. `at_once` are all stages that do that right now.
     fn store(&self, stage: &Stage, at_once: &[Stage], cancel: &Cancel) -> Result<NewTable<'a>> {
-        self.stored_rows(stage, at_once, cancel).map_err(|error| self.with_counts(error))
+        let stored = self.stored_rows(stage, at_once, cancel).map_err(|error| self.with_counts(error))?;
+        let Finished { rows, most_matches, end, .. } = &stored.finished;
+        cancel.recorder().inspect(|recorder| {
+            let sorted = end.as_ref().map(|end| if matches!(end.distance, Some(0..)) { Sorted::SeparateRanges } else { Sorted::Ranges });
+            recorder.note(Detail::Keys { most_rows: *most_matches, sorted });
+            recorder.finish(Some(*rows));
+        });
+        Ok(stored)
     }
 
     fn stored_rows(&self, stage: &Stage, at_once: &[Stage], cancel: &Cancel) -> Result<NewTable<'a>> {
@@ -757,7 +774,7 @@ impl<'a> Run<'a> {
         let must_fit = self.spill.is_some() && collecting.is_none();
         let before = (memory.must_fit(), memory.used());
         if must_fit {
-            memory.set_must_fit(Some(MustFit::Table(self.names[stage.table].clone())));
+            memory.set_must_fit(Some(MustFit::Table(self.names[stage.table].split(" #").next().unwrap_or_default().into())));
         }
         let stop = Stop::new(cancel);
         // Each row comes once for each match that it carries. In memory, that's only the number of the key, and the pairs are made at the end.
@@ -872,9 +889,14 @@ impl<'a> Run<'a> {
 
     /// Reads a table to mark the rows of a stored one that have a match. Returns how many of the latter are left.
     fn mark(&mut self, stage: &Stage, stored: usize) -> Result<usize> {
-        if self.joins.link_between(stage.table, stored).is_some_and(|link| self.joins.links[link].finds_best) {
-            return self.find_best(stage, stored);
-        }
+        let finds_best = self.joins.link_between(stage.table, stored).is_some_and(|link| self.joins.links[link].finds_best);
+        self.cancel.start(|| self.describe(stage, Some(format!("{} {}", if finds_best { "find matches for" } else { "mark" }, self.names[stored])), None));
+        let rows = if finds_best { self.find_best(stage, stored) } else { self.find_any(stage, stored) }?;
+        self.cancel.recorder().inspect(|recorder| recorder.finish(Some(rows)));
+        Ok(rows)
+    }
+
+    fn find_any(&mut self, stage: &Stage, stored: usize) -> Result<usize> {
         let (link, marks, rows, reservation, elsewhere) = self.marks(stage, stored)?;
         for (table, elsewhere) in elsewhere {
             self.table_mut(table).elsewhere.as_mut().expect("some of its rows are on disk").0 = elsewhere;
@@ -1098,6 +1120,7 @@ impl LastTable<'_, '_> {
         };
         let mut workers = run.engine.scan(&run.tables[self.stage.table], &early.scan, Part::All, stop, run.memory, new_worker)?;
         workers.iter_mut().try_for_each(|worker| worker.finish())?;
+        shared.choice.note(run.cancel);
         if !workers.iter().any(|worker| worker.has_groups()) {
             return Ok(workers.into_iter().map(ways::Worker::into_rest).collect());
         }

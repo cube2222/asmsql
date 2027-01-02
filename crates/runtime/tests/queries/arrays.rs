@@ -41,10 +41,10 @@ fn types_and_casts() {
     }
     let wrong = "needs exactly 3 numbers, and no nulls";
     for (sql, expected) in [
-        ("[1, 2]::FLOAT[3]", wrong), ("'[1, 2]'::vector(3)", wrong), ("[1, 2, NULL]::FLOAT[3]", wrong), ("[1, 2]::FLOAT[2]::FLOAT[3]", "a cast from FLOAT[2] to FLOAT[3], because they have different lengths"), ("[x, 1]::FLOAT[3] FROM (VALUES (1), (2)) AS t(x)", wrong),
+        ("[1, 2]::FLOAT[3]", wrong), ("'[1, 2]'::vector(3)", wrong), ("[1, 2, NULL]::FLOAT[3]", wrong), ("[1, 2]::FLOAT[2]::FLOAT[3]", "a cast from FLOAT[2] to FLOAT[3] (different lengths)"), ("[x, 1]::FLOAT[3] FROM (VALUES (1), (2)) AS t(x)", wrong),
         ("[1, 2, x]::FLOAT[3] FROM (VALUES (1), (NULL)) AS t(x)", wrong),
-        ("[1, 2, 3]::INTEGER[3]", "only FLOAT and DOUBLE can have a fixed length"), ("['a']::VARCHAR[1]", "There's VARCHAR[] for any length"),
-        ("[1]::FLOAT[0]", "between 1 and 100000 numbers"), ("[1]::FLOAT[100001]", "between 1 and 100000 numbers"), ("[1]::vector(a)", "vector(a)"), ("'1, 2'::FLOAT[2]", ""), ("5::FLOAT[1]", ""),
+        ("[1, 2, 3]::INTEGER[3]", "only FLOAT and DOUBLE arrays have a fixed length"), ("['a']::VARCHAR[1]", "Use VARCHAR[]"),
+        ("[1]::FLOAT[0]", "between 1 and 100000)"), ("[1]::FLOAT[100001]", "between 1 and 100000)"), ("[1]::vector(a)", "vector(a)"), ("'1, 2'::FLOAT[2]", ""), ("5::FLOAT[1]", ""),
     ] {
         let error = run(&engine, sql).expect_err(sql);
         assert!(error.contains(expected), "{sql}: {error}");
@@ -67,7 +67,7 @@ fn distances() {
         assert_eq!(run(&engine, sql).unwrap_or_else(|error| panic!("{sql}: {error}")), expected, "{sql}");
     }
     for (sql, expected) in [
-        ("[1, 2]::FLOAT[2] <-> [1, 2, 3]::FLOAT[3]", "of FLOAT[2] and FLOAT[3], because both vectors need the same length"), ("[1, 2]::FLOAT[2] <-> [1, 2, 3]", "both vectors need the same length"), ("[1, 2]::FLOAT[2] <=> [1, NULL]", "a vector can't have nulls in it"), ("[1, 2] <-> 'abc'", ""), ("'[1]' <-> '[2]'", ""),
+        ("[1, 2]::FLOAT[2] <-> [1, 2, 3]::FLOAT[3]", "of FLOAT[2] and FLOAT[3] (vectors must have the same length)"), ("[1, 2]::FLOAT[2] <-> [1, 2, 3]", "both vectors need the same length"), ("[1, 2]::FLOAT[2] <=> [1, NULL]", "a vector can't have nulls in it"), ("[1, 2] <-> 'abc'", ""), ("'[1]' <-> '[2]'", ""),
         ("1 <-> 2", "instead of a list"), ("['a'] <=> ['b']", "VARCHAR[]"),
     ] {
         let error = run(&engine, sql).expect_err(sql);

@@ -45,7 +45,7 @@ fn checked(keys: Expr, values: Expr, or_null: bool) -> Result<Expr> {
     let checks = [
         (differs(lists::length(values.clone())), "a map needs as many values as keys"),
         (lists::has_nulls(keys.clone()), "the key of a map can't be null"),
-        (differs(lists::length(list_functions::distinct(keys.clone().without_small())?)), "each key of a map has to be another one"),
+        (differs(lists::length(list_functions::distinct(keys.clone().without_small())?)), "duplicate key in a map"),
     ];
     if or_null {
         let is_wrong = checks.into_iter().map(|(is_wrong, _)| is_wrong).fold(is_null, |any, is_wrong| Expr::or(any, is_wrong));
@@ -87,7 +87,7 @@ fn of_entries(expr: &ast::Expr, list: Expr) -> Result<Expr> {
         return Ok(if types::is_null(&list) { Expr::null(Type::map(Type::Int32, Type::Int32)) } else { put_together(empty(), empty()) });
     }
     let of = values_of(list.ty).and_then(structs::fields_of).filter(|of| of.fields.len() == 2);
-    let Some(of) = of else { return unsupported(format!("`{expr}` of {}, because it needs a list of keys and values", list.ty)) };
+    let Some(of) = of else { return unsupported(format!("`{expr}` of {} (must be a list of keys and values)", list.ty)) };
     let mut parts = list.stored().into_iter().skip(1);
     let mut next = |field: usize| Expr::each_stored(Type::list(of.fields[field].1), &mut |_| parts.next().expect("there's one for each part"));
     let keys = next(0);
@@ -113,7 +113,7 @@ fn argument(expr: &ast::Expr, map: &ast::Expr, scope: &mut dyn Scope) -> Result<
     match parts_of(map.ty) {
         Some(_) => Ok(map),
         None if types::is_null(&map) => Ok(Expr::null(Type::map(Type::Int32, Type::Int32))),
-        None => unsupported(format!("`{expr}`, because it's about {} and not a map", map.ty)),
+        None => unsupported(format!("`{expr}` of {}, which isn't a map", map.ty)),
     }
 }
 

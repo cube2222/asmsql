@@ -37,8 +37,8 @@ impl SourceKind for Postgres {
     fn check(&self, options: &[GivenOption]) -> std::result::Result<(), WrongOption> {
         for (number, option) in options.iter().enumerate() {
             match option.name {
-                "remember" if option.setting.as_bool().is_none() => return Err(WrongOption { number, why: "It has to be true or false".into() }),
-                "connections" if connections(option).is_none() => return Err(WrongOption { number, why: format!("It has to be a number from 1 to {MOST_CONNECTIONS}") }),
+                "remember" if option.setting.as_bool().is_none() => return Err(WrongOption { number, why: "It must be true or false".into() }),
+                "connections" if connections(option).is_none() => return Err(WrongOption { number, why: format!("It must be a number from 1 to {MOST_CONNECTIONS}") }),
                 _ => {}
             }
         }
@@ -64,8 +64,8 @@ fn name(parts: Vec<String>) -> Result<Name> {
         Ok([table]) => Ok(Name { schema: None, table }),
         Err(parts) => match <[String; 2]>::try_from(parts) {
             Ok([schema, table]) => Ok(Name { schema: Some(schema), table }),
-            Err(parts) if parts.is_empty() => Err(Error::Table("that's a database in PostgreSQL, and not a table. A table is `<database>.<schema>.<table>`".into()).into()),
-            Err(parts) => Err(Error::Table(format!("`{}` isn't a table in PostgreSQL. After the name of the database, there's a schema and a table", parts.join("."))).into()),
+            Err(parts) if parts.is_empty() => Err(Error::Table("that's a PostgreSQL database, not a table. Use `<database>.<schema>.<table>`".into()).into()),
+            Err(parts) => Err(Error::Table(format!("`{}` isn't a PostgreSQL table. Use `<database>.<schema>.<table>`", parts.join("."))).into()),
         },
     }
 }

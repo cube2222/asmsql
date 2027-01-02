@@ -145,24 +145,24 @@ impl FileSource {
             Some((None, path)) => match setting(path) {
                 Some(Setting::Text(path)) => vec![path],
                 Some(Setting::List(paths)) if !paths.is_empty() => paths,
-                _ => return unsupported(format!("`{path}` in `{function}`. There has to be a path or a list of paths")),
+                _ => return unsupported(format!("`{path}` in `{function}`. Use a path or a list of paths")),
             },
             _ => return unsupported(format!("`{function}` without a path")),
         };
         let names = format.names();
         let (mut options, mut given, mut own_args) = (FileOptions::default(), vec![], vec![]);
         for arg in args {
-            let (Some(name), value) = arg? else { return unsupported(format!("`{function}` with a second path. Several of them are a list, as in `{function}(['a', 'b'])`")) };
+            let (Some(name), value) = arg? else { return unsupported(format!("`{function}` with a second path. Use a list: `{function}(['a', 'b'])`")) };
             let own = names.options.iter().find(|(own, others)| *own == name || others.contains(&&name[..])).map(|(own, _)| *own);
             let Some(option) = own.or_else(|| COMMON.into_iter().find(|common| *common == name)) else {
                 let all: Vec<&str> = names.options.iter().map(|(name, _)| *name).chain(COMMON).collect();
-                return unsupported(format!("the option `{name}` of `{function}`. There are {}", all.join(", ")));
+                return unsupported(format!("the option `{name}` of `{function}`. Options: {}", all.join(", ")));
             };
             if given.contains(&option) {
                 return unsupported(format!("`{function}` with `{option}` twice"));
             }
             given.push(option);
-            let Some(setting) = setting(value) else { return wrong(function, (&name, value), "It has to be a constant") };
+            let Some(setting) = setting(value) else { return wrong(function, (&name, value), "It must be a constant") };
             if own.is_some() {
                 options.own.push(GivenOption { name: option, setting });
                 own_args.push((name, value));

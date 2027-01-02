@@ -1,8 +1,9 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
-use crate::{Error, fail};
+use crate::{Error, counted, fail, in_ms};
 use backend::{Function, Kernel, Pool};
 use std::{
+    fmt,
     cell::Cell,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
@@ -22,6 +23,13 @@ pub struct Compiled {
 static KERNELS: AtomicUsize = AtomicUsize::new(0);
 static NANOSECONDS: AtomicU64 = AtomicU64::new(0);
 
+impl fmt::Display for Compiled {
+    /// The time is that of all threads together, so it can be longer than the statement.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "compile {} CPU ({})", in_ms(self.time), counted(self.kernels, "kernel"))
+    }
+}
+
 impl Compiled {
     /// Since the process started.
     pub fn so_far() -> Self {
@@ -38,7 +46,7 @@ pub fn compile(generate: impl FnOnce() -> Function) -> Kernel {
     let (start, start_of_thread) = (Instant::now(), time_of_thread());
     let kernel = generate().try_allocate(Pool::ALL).and_then(|function| Kernel::try_new(&function));
     // Nothing else can tell before that how much code there will be. It takes thousands of columns or conditions.
-    let kernel = kernel.unwrap_or_else(|| fail(Error::Unsupported("so many columns, conditions or calculations at once. The code for them would get too large".into())));
+    let kernel = kernel.unwrap_or_else(|| fail(Error::Unsupported("so many columns, conditions or calculations in one query".into())));
     let time = start.elapsed();
     KERNELS.fetch_add(1, Relaxed);
     NANOSECONDS.fetch_add(time.as_nanos() as u64, Relaxed);

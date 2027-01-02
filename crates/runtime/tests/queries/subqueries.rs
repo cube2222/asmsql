@@ -998,7 +998,7 @@ fn filters_by_keys_that_fail_for_other_rows() {
             ));
             let result = run(20).unwrap_or_else(|error| panic!("{key} with {join}: {error}"));
             assert_eq!(rows(&result), [[Some(20), Some(200), Some(30)]], "{key} with {join}");
-            let is_filtered = result.record.iter().any(|note| note.text.contains("(many semi"));
+            let is_filtered = plans(&result).iter().any(|plan| plan.contains("(many semi"));
             assert_eq!(is_filtered, can_filter, "{key} with {join}");
             // This one isn't ruled out.
             assert!(matches!(run(21), Err(Error::Compiler(error)) if error.is_about_row()), "{key} with {join}");
@@ -1947,7 +1947,7 @@ fn pairs_that_only_a_subquery_connects() {
     assert_eq!(count("SELECT count(*) FROM a, b WHERE a.v % 10 = b.v % 10 AND EXISTS (SELECT * FROM l WHERE l.a = a.id AND l.b = b.id)"), expected(&|a, b| a % 10 == b % 10));
     assert_eq!(count("SELECT count(b.id) FROM a LEFT JOIN b ON b.id IN (SELECT l.b FROM l WHERE l.a = a.id)"), expected(&|_, _| true));
     let without = engine(OptimizerOptions { without: [Optimization::TablesBetween].into(), ..Default::default() });
-    assert_eq!(without.query("SELECT count(*) FROM a JOIN b ON b.id IN (SELECT l.b FROM l WHERE l.a = a.id)").unwrap_err().to_string(), "the query needs more than the limit of 60 MB of memory");
+    assert_eq!(without.query("SELECT count(*) FROM a JOIN b ON b.id IN (SELECT l.b FROM l WHERE l.a = a.id)").unwrap_err().to_string(), "query exceeded the memory limit of 60 MB");
 }
 
 /// Everything else, for which the values of the outer rows are needed.
@@ -2027,11 +2027,11 @@ fn errors_that_no_outer_row_needs() {
     // The sum of the second part doesn't fit, but it isn't red.
     let sums = "SELECT k, (SELECT sum(x) FROM sales WHERE sales.k = parts.k) FROM parts";
     assert_eq!(run(&format!("{sums} WHERE is_red = 1")).unwrap(), [[Some(1), Some(11)], [Some(3), Some(7)]]);
-    assert_eq!(run(sums).unwrap_err(), "the result of a sum doesn't fit in 64 bits");
+    assert_eq!(run(sums).unwrap_err(), "sum doesn't fit in 64 bits");
     // The same two levels down, where another sum fails.
     let nested = "SELECT k, (SELECT max(x) FROM sales WHERE sales.k = parts.k AND x > (SELECT sum(y) FROM more WHERE more.m = sales.m)) FROM parts";
     assert_eq!(run(&format!("{nested} WHERE is_red = 1")).unwrap(), [[Some(1), Some(6)], [Some(3), Some(7)]]);
-    assert_eq!(run(nested).unwrap_err(), "the result of a sum doesn't fit in 64 bits");
+    assert_eq!(run(nested).unwrap_err(), "sum doesn't fit in 64 bits");
     // A condition that fails for the third part, whose group is gone by then. So it can't be checked before grouping.
     let groups = "(SELECT k, count(*) AS n FROM sales GROUP BY k HAVING count(*) > 1) AS t";
     assert_eq!(run(&format!("SELECT k FROM {groups} WHERE 10 // (k - 3) <> 0 ORDER BY k")).unwrap(), [[Some(1)], [Some(2)]]);
@@ -2046,7 +2046,7 @@ fn several_rows_for_a_value() {
     let numbers = |values: &[i32]| MemoryColumn::int32(values);
     engine.add("a", MemoryTable::new(vec![("k".into(), numbers(&[1, 2, 3]))]));
     engine.add("b", MemoryTable::new(vec![("k".into(), numbers(&[1, 3, 3])), ("x".into(), numbers(&[10, 30, 31]))]));
-    let several = "a subquery that's used as a value has more than one row";
+    let several = "scalar subquery returned more than one row";
     let run = |sql: &str| engine.query(sql).map(|result| rows(&result)).map_err(|error| error.to_string());
     assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k) FROM a").unwrap_err(), several);
     assert_eq!(run("SELECT k, (SELECT x FROM b WHERE b.k = a.k AND x < 31) FROM a").unwrap(), [[Some(1), Some(10)], [Some(2), None], [Some(3), Some(30)]]);
@@ -2308,7 +2308,7 @@ fn rows_with_windows_keep_the_order_of_a_subquery() {
 fn errors() {
     let mut engine = engine();
     engine.add("t", MemoryTable::new(vec![("x".into(), MemoryColumn::int32(&[1, 2, i32::MAX])), ("y".into(), MemoryColumn::int32(&[1, 1, 2]))]));
-    let several = "a subquery that's used as a value has more than one row";
+    let several = "scalar subquery returned more than one row";
     for (sql, expected) in [
         ("SELECT (SELECT x FROM t)", several),
         // Also if no row needs it.
@@ -2318,7 +2318,7 @@ fn errors() {
         // Nothing runs if there's a mistake anywhere else.
         ("SELECT nothing, (SELECT x FROM t) FROM t", "there is no column `nothing`"),
         ("SELECT * FROM (SELECT max(x) AS x FROM t) AS s WHERE s.y = 1", "there is no column `s.y`"),
-        ("SELECT x FROM t WHERE x > (SELECT max(x + 1) FROM t)", "the result of a calculation or a cast is out of range for its type"),
+        ("SELECT x FROM t WHERE x > (SELECT max(x + 1) FROM t)", "result is out of range for its type"),
     ] {
         assert_eq!(engine.query(sql).unwrap_err().to_string(), expected, "{sql}");
     }
@@ -2340,7 +2340,7 @@ fn stored_results_need_memory() {
         engine.query("SELECT max(x) FROM (SELECT x FROM t LIMIT 900000) WHERE x > 5").map(|result| rows(&result)).map_err(|error| error.to_string())
     };
     assert_eq!(run(200).unwrap(), [[Some(899_999)]]);
-    assert_eq!(run(4).unwrap_err(), "the query needs more than the limit of 4 MB of memory");
+    assert_eq!(run(4).unwrap_err(), "query exceeded the memory limit of 4 MB");
 }
 
 /// Each of them fits, but not all together. They stay because two queries read each one.
@@ -2355,7 +2355,7 @@ fn several_stored_results_need_memory() {
         engine.query(&format!("WITH {} SELECT {}", named.join(", "), values.join(" + "))).map(|result| rows(&result)).map_err(|error| error.to_string())
     };
     assert_eq!(run(200).unwrap(), [[Some(6 * 899_999)]]);
-    assert_eq!(run(35).unwrap_err(), "the query needs more than the limit of 35 MB of memory");
+    assert_eq!(run(35).unwrap_err(), "query exceeded the memory limit of 35 MB");
 }
 
 /// A subquery with a limit for each outer row stores its rows before it knows which ones are the first. So `WHERE` has to come first,

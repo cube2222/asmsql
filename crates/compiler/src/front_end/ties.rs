@@ -52,7 +52,7 @@ fn item_of(key: &Expr, select: &ast::Select, written: &str) -> Result<Option<Exp
     Ok(match (key, integer(key)) {
         (_, Some(number)) => match usize::try_from(number - 1).ok().and_then(|number| select.projection.get(number)) {
             Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) => Some(expr.clone()),
-            _ => return unsupported(format!("`{written}` with `ORDER BY {number}`, because it isn't clear which column that is")),
+            _ => return unsupported(format!("`{written}` with `ORDER BY {number}` (ambiguous column)")),
         },
         (Expr::Identifier(name), None) => select.projection.iter().find_map(|item| match item {
             SelectItem::ExprWithAlias { expr, alias } if alias.value.eq_ignore_ascii_case(&name.value) => Some(expr.clone()),
@@ -110,7 +110,7 @@ pub fn as_condition(query: &mut ast::Query, new_place: &mut dyn FnMut() -> Locat
         for key in &mut keys {
             if let Some(number) = integer(&key.expr) {
                 let name = usize::try_from(number - 1).ok().and_then(|number| name_of(select?.projection.get(number)?));
-                let Some(name) = name else { return unsupported(format!("`{written}` with `ORDER BY {number}`, because that column has no name")) };
+                let Some(name) = name else { return unsupported(format!("`{written}` with `ORDER BY {number}` (column has no name)")) };
                 key.expr = Expr::Identifier(name.clone());
             }
         }

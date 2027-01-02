@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** [the interactive mode](workdocs/interactive.md), and why three queries of TPC-DS got slower.
+**Running now:** the second half of [the interactive mode](workdocs/interactive.md), why three queries of TPC-DS got slower, and the small changes that Kuba agreed to.
 
 **The whole suite** passed on 2027-01-01, with 1,539 tests, after subqueries over lists became functions of the list. Two tests still expected a join there, and passed once they were changed. `scripts/on_disk.py` found no differences either, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
@@ -31,7 +31,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 7. If tokens permit: what makes us faster than DuckDB. (Kuba) [Where the time goes](research/20261230-where-the-time-goes.md) says how much each operator takes, but not why ours take less. So for about ten queries (the largest leads, typical ones, and some where we're hardly faster), switch off our optimizations one by one, and see what each brings. Then compare what's left per row: decompressing, decoding, filtering, hashing and adding up. The result is a note with a short answer for each query, and ideas for what we could still gain.
 8. After the limit is reset on January 7: reading a pipe without keeping it in memory, `VARIANT` columns of Parquet files as JSON (Kuba), and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.
 
-**At most two agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used.
+**At most three agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used.
 
 **Steps 1 to 5, 7, 9 to 12 and 14 are done:** the features that were missing for everyday queries, all types, files in and out, long runs of random tests, and [extensions](architecture/extensions.md), with [PostgreSQL](architecture/postgresql.md) and [Vortex](architecture/vortex.md) as the first ones. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for numbers and intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
 

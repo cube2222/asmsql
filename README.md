@@ -26,10 +26,10 @@ On a 32 core 128 GB Graviton 5 instance ([details](docs/benchmarks-large.md))
 | ClickBench (hot)\*\* | 9.86 s | 10.02 s | 4.06 s | **3.03 s** | 1.3x |
 | ClickBench (cold)\*\* | 123.96 s | 182.84 s | **122.23 s** | 125.26 s | 0.98x |
 | ClickBench score\*\* | 2.20 | 1.94 | 1.26 | **1.05** | |
-| TPC-H | 16.81 s | 32.96 s | - | **5.98 s** | 2.8x |
-| TPC-H, without Q5* | 15.94 s | 31.20 s | 20.48 s | **5.60 s** | 2.8x |
-| TPC-DS | 46.56 s | - | 166.77 s | **14.70 s** | 3.2x |
-| TPC-DS, without Q72* | 45.84 s | 103.63 s | 156.26 s | **14.25 s** | 3.2x |
+| TPC-H, SF100\*\*\* | 16.81 s | 32.96 s | - | **5.98 s** | 2.8x |
+| TPC-H, SF100, without Q5* | 15.94 s | 31.20 s | 20.48 s | **5.60 s** | 2.8x |
+| TPC-DS, SF100\*\*\* | 46.56 s | - | 166.77 s | **14.70 s** | 3.2x |
+| TPC-DS, SF100, without Q72* | 45.84 s | 103.63 s | 156.26 s | **14.25 s** | 3.2x |
 | Join Order Benchmark | 4.64 s | 24.08 s | 7.77 s | **2.06 s** | 2.3x |
 
 On a MacBook Air M4 16GB 512GB ([details](docs/benchmarks-m4.md))
@@ -39,13 +39,17 @@ On a MacBook Air M4 16GB 512GB ([details](docs/benchmarks-m4.md))
 | ClickBench (hot)\*\* | 23.94 s | 32.96 s | 11.35 s | **8.36 s** | 1.4x |
 | ClickBench (cold)\*\* | 27.80 s | 38.98 s | **17.28 s** | 17.97 s | 0.96x |
 | ClickBench score\*\* | 2.08 | 2.42 | 1.41 | **1.06** | |
-| TPC-H | 0.45 s | 0.67 s | not measured | **0.27 s** | 1.7x |
-| TPC-DS | 1.81 s | 3.53 s | not measured | **1.23 s** | 1.5x |
+| TPC-H, SF1\*\*\* | 0.45 s | 0.67 s | not measured | **0.27 s** | 1.7x |
+| TPC-DS, SF1\*\*\* | 1.81 s | 3.53 s | not measured | **1.23 s** | 1.5x |
 | Join Order Benchmark | 5.33 s | 56.12 s | not measured | **2.64 s** | 2.0x |
 
-\* Some queries don't finish in reasonable times on some engines, so full results are shown without the respective engine, and partial results exclude the time from all engines.
+These are totals, and we don't win every single query. With cold files, another engine is faster in most of ClickBench's.
 
-\*\* All 100M rows, run with [ClickBench](https://github.com/ClickHouse/ClickBench)'s own scripts ([details](docs/clickbench.md)). Hot is the better of two runs with the files in memory, and cold is the first run, with nothing in memory. The score is ClickBench's combined one, where lower is better, calculated among these four engines. It weighs hot three times as much as cold, and includes the time each engine takes to start, which the cold times above don't.
+\* Without the query that one of the engines doesn't finish in a reasonable time.
+
+\*\* All 100M rows, with [ClickBench](https://github.com/ClickHouse/ClickBench)'s own scripts ([details](docs/clickbench.md)). Its score combines hot and cold times and the start of each engine, and lower is better.
+
+\*\*\* Derived from TPC-H and TPC-DS, and not comparable to their official results. As with the Join Order Benchmark, queries are repeated in one process, with files in memory.
 
 While the project tries to avoid benchmaxxing, and there's many heavily optimized patterns that appear nowhere in the above benchmarks, the above **were** used to guide optimization work.
 

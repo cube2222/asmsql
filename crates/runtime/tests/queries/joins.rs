@@ -660,12 +660,12 @@ fn query_about_one_side(sizes: &[Size], random: &mut Random) -> JoinQuery {
 
 /// Tables with a condition that all of their pairs have to be compared for, and other tables that are joined with these before, after or around it.
 fn query_comparing_pairs(sizes: &[Size], random: &mut Random) -> JoinQuery {
-    let few = |random: &mut Random, most: f64| {
-        let possible: Vec<usize> = (0..sizes.len()).filter(|table| sizes[*table].rows as f64 <= most).collect();
+    let few = |random: &mut Random| {
+        let possible: Vec<usize> = (0..sizes.len()).filter(|table| sizes[*table].rows <= 300).collect();
         if possible.is_empty() { (0..sizes.len()).min_by_key(|table| sizes[*table].rows).unwrap() } else { *random.pick(&possible) }
     };
-    let (first, second) = (few(random, 300.0), few(random, 300.0));
-    let mut rows = (sizes[first].rows * sizes[second].rows) as f64;
+    let (first, second) = (few(random), few(random));
+    let mut rows = (sizes[first].rows.max(1) * sizes[second].rows.max(1)) as f64;
     let compared = |random: &mut Random| match random.below(12) {
         0 => "x0.s || x1.t > 'key 2'".into(),
         1 => "x1.s LIKE '%' || x0.i || '%'".into(),
@@ -693,13 +693,23 @@ fn query_comparing_pairs(sizes: &[Size], random: &mut Random) -> JoinQuery {
     }
     let (first_table, second_table) = (format!("{} AS x0", NAMES[first]), format!("{} AS x1", NAMES[second]));
     let has_second = !["SEMI JOIN", "ANTI JOIN"].contains(&kind);
-    // The other tables, each with how it's joined with one of these.
+    // The other tables, each with how it's joined with one of these. `None` if there would be too many rows, which take DuckDB too long.
     let mut names = vec!["x0".to_string()];
-    let mut join = |number: usize, to: &str, random: &mut Random| -> (String, String, String) {
+    let mut join = |number: usize, to: &str, random: &mut Random| -> Option<(String, String, String)> {
         let name = format!("x{number}");
         let has_key = random.below(4) > 0;
-        let table = few(random, if has_key { 100_000.0 / rows.max(1.0) * sizes[0].different as f64 } else { 50_000.0 / rows.max(1.0) });
-        rows *= if has_key { sizes[table].matches().max(1.0) } else { sizes[table].rows as f64 };
+        // All rows so far can have the key that a third of a skewed table has.
+        let with = |table: usize| {
+            let Size { rows: count, different, is_skewed } = sizes[table];
+            let matches = count as f64 / if !has_key { 1.0 } else if is_skewed { 3.0 } else { different as f64 };
+            rows * matches.max(1.0)
+        };
+        let possible: Vec<usize> = (0..sizes.len()).filter(|table| with(*table) <= 500_000.0).collect();
+        if possible.is_empty() {
+            return None;
+        }
+        let table = *random.pick(&possible);
+        rows = with(table);
         let of = random.pick(&KEYS);
         let on = match random.below(3) {
             _ if has_key => format!("{to}.{} = {name}.{}", random.pick(of), random.pick(of)),
@@ -708,26 +718,24 @@ fn query_comparing_pairs(sizes: &[Size], random: &mut Random) -> JoinQuery {
             _ => "true".into(),
         };
         let on = if random.below(3) == 0 { format!("{on} AND {name}.v % 3 <> 1") } else { on };
-        (random.pick(&["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "SEMI JOIN", "ANTI JOIN"]).to_string(), format!("{} AS {name}", NAMES[table]), on)
+        Some((random.pick(&["JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "SEMI JOIN", "ANTI JOIN"]).to_string(), format!("{} AS {name}", NAMES[table]), on))
     };
     let mut sql = first_table;
     let is_around = random.below(4) == 0;
-    if !is_around && random.below(2) == 0 {
-        let (kind, table, on) = join(2, "x0", random);
+    if !is_around && random.below(2) == 0 && let Some((kind, table, on)) = join(2, "x0", random) {
         sql = format!("{sql} {kind} {table} ON {on}");
         names.extend((!["SEMI JOIN", "ANTI JOIN"].contains(&&kind[..])).then(|| "x2".into()));
     }
     sql = format!("{sql} {kind} {second_table} ON {on}");
     names.extend(has_second.then(|| "x1".into()));
-    if is_around {
-        let (kind, table, on) = join(2, random.pick(&names).clone().as_str(), random);
+    if is_around && let Some((kind, table, on)) = join(2, random.pick(&names).clone().as_str(), random) {
         // Its own rows are the ones that stay.
         let kind = if kind.starts_with("LEFT") { "LEFT JOIN" } else { "JOIN" };
         sql = format!("{table} {kind} ({sql}) ON {on}");
         names.push("x2".into());
     }
     for number in 3..3 + random.below(3) {
-        let (kind, table, on) = join(number, random.pick(&names).clone().as_str(), random);
+        let Some((kind, table, on)) = join(number, random.pick(&names).clone().as_str(), random) else { continue };
         sql = format!("{sql} {kind} {table} ON {on}");
         names.extend((!["SEMI JOIN", "ANTI JOIN"].contains(&&kind[..])).then(|| format!("x{number}")));
     }

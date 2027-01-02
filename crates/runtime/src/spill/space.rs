@@ -1,4 +1,4 @@
-//! Where blocks are in a file. Once nobody needs a block anymore, others use its space, so that the file only gets as large as what's needed at the same time. These places are still in the
+//! Where blocks are in a file. Once nobody needs a block anymore, others use its space, so that the file hardly gets larger than what's needed at the same time. These places are still in the
 //! page cache, so writing there again is as cheap as it gets. A block only gives its space back once it was read, and that waits until it was written. So a late write never lands on another block.
 //!
 //! If nobody uses it again, the system would still write it to the disk at some time. So it's told now and then that nobody needs these places, by punching holes. If something is just being
@@ -109,30 +109,36 @@ impl Space {
 mod tests {
     use super::*;
 
-    /// Blocks never overlap, and all of the space is used again.
+    /// Blocks never overlap, all of the space is used again, and the system soon knows which places nobody needs.
     #[test]
     fn space_is_used_again() {
         let mut state = 1;
         let mut below = |n: u64| random::next(&mut state) % n;
         let (mut space, mut blocks, mut used, mut most) = (Space::default(), BTreeMap::<u64, u64>::new(), 0, 0);
+        // What takes space on the disk, which is everything that was written since it was a hole for the last time.
+        let mut on_disk = BTreeSet::new();
         for step in 0..20_000 {
             if blocks.is_empty() || below(100) < if step / 1000 % 2 == 0 { 60 } else { 40 } {
                 let size = 1 + below(if step % 3 == 0 { 100 } else { 10 });
                 let start = space.take(size << 13) >> 13;
                 assert!(blocks.range(..start + size).next_back().is_none_or(|(other, len)| other + len <= start), "two blocks have the same place");
                 blocks.insert(start, size);
+                on_disk.extend(start..start + size);
                 used += size;
                 most = most.max(used);
             } else {
                 let start = *blocks.keys().nth(below(blocks.len() as u64) as usize).unwrap();
                 let size = blocks.remove(&start).unwrap();
                 for (start, size) in space.give_back(start << 13, size << 13) {
+                    (start >> 13..(start + size) >> 13).for_each(|place| _ = on_disk.remove(&place));
                     space.add(start, size);
                 }
                 used -= size;
             }
             assert_eq!(space.used() >> 13, used);
-            assert!(space.end >> 13 <= 2 * most, "{} for at most {most}", space.end);
+            assert!((on_disk.len() as u64) < used + (MANY >> 13), "{} on disk for {used}", on_disk.len());
+            // With only a few blocks, all gaps can be too small for the next one.
+            assert!(space.end >> 13 <= 2 * most + 100, "{} for at most {most}", space.end >> 13);
         }
         for (start, size) in blocks {
             space.give_back(start << 13, size << 13).into_iter().for_each(|(start, size)| space.add(start, size));

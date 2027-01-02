@@ -372,7 +372,12 @@ fn random_windows() {
         for (name, mut engine) in sorting_engines() {
             engine.add("t", table(&columns));
             for (query, expected) in queries.iter().zip(&expected) {
-                check(&format!("{name}, seed {seed}: {query}"), engine.query(query), expected);
+                let ours = engine.query(query);
+                // A sum can be too large in a row that `QUALIFY` leaves out afterwards.
+                if query.contains("QUALIFY") && matches!(ours, Err(runtime::Error::Compiler(Error::SumOverflow))) {
+                    continue;
+                }
+                check(&format!("{name}, seed {seed}: {query}"), ours, expected);
                 compared += 1;
             }
         }

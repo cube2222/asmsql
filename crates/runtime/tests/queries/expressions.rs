@@ -1620,6 +1620,8 @@ fn compare(queries: &[Query], setup: &str, engines: &[(&str, InTime)]) -> usize 
             (Err(Compiler(OutOfRange | SumOverflow | DivisionByZero | NotConverted(_) | compiler::Error::NoResult(_))), Err(_)) => {}
             (Err(Compiler(TooLarge)), _) => _ = too_large.fetch_add(1, Relaxed),
             (Err(error), Ok(_)) => panic!("{query}: {error}, but not in DuckDB"),
+            // What's added up doesn't have to fit in the type that it has on its own.
+            (Ok(_), Err(error)) if error.contains("Overflow in") && queries[i].ours.contains("sum(") => {}
             (Ok(_), Err(error)) => panic!("{query}: should have failed with {error}"),
             (Err(error), Err(expected)) => panic!("{query}: {error} instead of {expected}"),
         }

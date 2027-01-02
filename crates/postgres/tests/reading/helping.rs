@@ -277,8 +277,10 @@ fn compare_made(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: 
     let count = number("QUERIES", 100) as usize;
     for number in 0..count {
         let (sql, (engine, always_rows)) = (query(&mut random), &engines[number % engines.len()]);
-        // Some of them can't be calculated anywhere, for example because a product doesn't fit in a `SMALLINT`.
-        if rows(engine, &data.in_files(&sql)).is_err() {
+        // Some of them can't be calculated, for example because a product doesn't fit in a `SMALLINT`. Not every way notices that, because `count` only needs a value if it could be null, and less is
+        // known about that on the server.
+        let is_too_large = |engine| rows(engine, &data.on_server(&sql)).is_err_and(|error| error.contains("doesn't fit in SMALLINT"));
+        if rows(engine, &data.in_files(&sql)).is_err() || is_too_large(engine) || is_too_large(always_rows) {
             impossible += 1;
             continue;
         }

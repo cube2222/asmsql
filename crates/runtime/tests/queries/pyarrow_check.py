@@ -63,7 +63,7 @@ def is_fine(bounds, found, longest):
 
 def check_filter(may_have, values, element, where):
     """A Bloom filter has to know all values of a column, and only few others."""
-    type, is_unsigned = element[1], element.get(6) == 14
+    type, is_unsigned = element[1], parquet_rules.is_unsigned(element)
     assert type in (parquet_rules.INT32, parquet_rules.INT64, parquet_rules.BYTE_ARRAY), where
     values = pc.unique(physical(values).drop_null()).to_pylist()
 
@@ -72,7 +72,8 @@ def check_filter(may_have, values, element, where):
             data = value.encode() if isinstance(value, str) else value
         else:
             value = int(value.scaleb(element[7])) if isinstance(value, decimal.Decimal) else value
-            data = struct.pack("<i" if type == parquet_rules.INT32 else "<Q" if is_unsigned else "<q", value)
+            form = "i" if type == parquet_rules.INT32 else "q"
+            data = struct.pack("<" + (form.upper() if is_unsigned else form), value)
         return may_have(xxhash.xxh64_intdigest(data))
 
     # Python is slow, so these are only some of them.

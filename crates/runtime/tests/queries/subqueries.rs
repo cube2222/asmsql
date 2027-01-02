@@ -1189,7 +1189,7 @@ fn functions_of_lists() {
         // `ARRAY(...)`
         "SELECT id, ARRAY(SELECT v + 1 FROM unnest(g.l) AS u(v)), ARRAY(SELECT v FROM unnest(g.l) AS u(v) WHERE v > g.x), ARRAY(SELECT v * g.k FROM unnest(g.n) AS u(v) WHERE v < 5) FROM g",
         "SELECT id, ARRAY(SELECT v FROM unnest(g.l) AS u(v) ORDER BY v DESC), ARRAY(SELECT v FROM unnest(g.l) AS u(v) ORDER BY v NULLS FIRST), ARRAY(SELECT v FROM unnest(g.w) AS u(v) ORDER BY v) FROM g",
-        "SELECT id, ARRAY(SELECT v + place FROM unnest(g.l) WITH ORDINALITY AS u(v, place) ORDER BY place DESC), ARRAY(SELECT place FROM unnest(g.w) WITH ORDINALITY AS u(v, place) ORDER BY v) FROM g",
+        "SELECT id, ARRAY(SELECT v + place FROM unnest(g.l) WITH ORDINALITY AS u(v, place) ORDER BY place DESC), ARRAY(SELECT place FROM unnest(g.w) WITH ORDINALITY AS u(v, place) ORDER BY v, place) FROM g",
         "SELECT id, ARRAY(SELECT v FROM unnest(g.w) AS u(v) ORDER BY length(v), v), ARRAY(SELECT v FROM unnest(g.w) AS u(v) ORDER BY v LIMIT 2), ARRAY(SELECT DISTINCT v FROM unnest(g.w) AS u(v) ORDER BY v) FROM g",
         "SELECT id, ARRAY(SELECT v::DOUBLE / 4 FROM unnest(g.l) AS u(v) ORDER BY 1), ARRAY(SELECT {'a': v, 'b': g.s} FROM unnest(g.l) AS u(v) WHERE v > 3) FROM g",
         // Aggregates
@@ -1205,7 +1205,7 @@ fn functions_of_lists() {
         "SELECT id, (SELECT sum(v) FROM unnest(g.l) AS u(v) HAVING count(*) > 1), (SELECT count(*) FROM unnest(g.l) AS u(v) LIMIT 0), (SELECT count(*) FROM unnest(g.l) AS u(v) OFFSET 1), (SELECT 5 FROM unnest(g.l) AS u(v) HAVING true) FROM g",
         "SELECT id, 2 IN (SELECT count(*) FROM unnest(g.l) AS u(v)), EXISTS (SELECT sum(v) FROM unnest(g.l) AS u(v)), EXISTS (SELECT sum(v) FROM unnest(g.l) AS u(v) HAVING max(v) > 5), g.k > ALL (SELECT max(v) FROM unnest(g.l) AS u(v)) FROM g",
         // Single rows
-        "SELECT id, (SELECT v FROM unnest(g.l) AS u(v) LIMIT 1), (SELECT v FROM unnest(g.l) AS u(v) ORDER BY v DESC LIMIT 1), (SELECT v FROM unnest(g.w) AS u(v) ORDER BY length(v) LIMIT 1 OFFSET 1), (SELECT v FROM unnest(g.w) AS u(v) LIMIT 0) FROM g",
+        "SELECT id, (SELECT v FROM unnest(g.l) AS u(v) LIMIT 1), (SELECT v FROM unnest(g.l) AS u(v) ORDER BY v DESC LIMIT 1), (SELECT v FROM unnest(g.w) AS u(v) ORDER BY length(v), v LIMIT 1 OFFSET 1), (SELECT v FROM unnest(g.w) AS u(v) LIMIT 0) FROM g",
         "SELECT id, (SELECT v FROM unnest(g.l) WITH ORDINALITY AS u(v, place) WHERE place = 2), (SELECT upper(v) FROM unnest(g.w) WITH ORDINALITY AS u(v, place) WHERE place = g.k) FROM g",
         "SELECT id, (SELECT p.value FROM unnest(g.p) AS u(p) WHERE p.key = 'x'), (SELECT p.value + g.k FROM unnest(g.p) AS u(p) WHERE p.key = 'm' AND p.value > 1), (SELECT p FROM unnest(g.p) AS u(p) WHERE p.key = 'x') FROM g",
         // Conditions
@@ -1215,7 +1215,7 @@ fn functions_of_lists() {
         "SELECT count(*) FROM g WHERE x NOT IN (SELECT v FROM unnest(g.n) AS u(v)) OR NOT (k < ALL (SELECT v FROM unnest(g.l) AS u(v)))",
         "SELECT id, EXISTS (SELECT 1 FROM unnest(g.l) AS u(v) WHERE v = (SELECT max(k) FROM b)), EXISTS (SELECT 1 FROM unnest(g.l) AS u(v) WHERE g.k < v), EXISTS (SELECT 1 FROM unnest(g.w) AS u(v) WHERE v >= g.s), EXISTS (SELECT 1 FROM unnest(g.p) AS u(p) WHERE p.key = 'm') FROM g",
         // Structs
-        "SELECT id, (SELECT sum(p.value) FROM unnest(g.p) AS u(p) WHERE p.key <> 'x'), (SELECT string_agg(p.key || '=' || p.value, ';' ORDER BY p.value) FROM unnest(g.p) AS u(p)), ARRAY(SELECT p FROM unnest(g.p) AS u(p) WHERE p.value > 3) FROM g",
+        "SELECT id, (SELECT sum(p.value) FROM unnest(g.p) AS u(p) WHERE p.key <> 'x'), (SELECT string_agg(p.key || '=' || p.value, ';' ORDER BY p.value, p.key) FROM unnest(g.p) AS u(p)), ARRAY(SELECT p FROM unnest(g.p) AS u(p) WHERE p.value > 3) FROM g",
         "SELECT id, (SELECT count(p) FROM unnest(g.p) AS u(p)), (SELECT count(*) FROM unnest(g.p) AS u(p) WHERE p.value IS NULL), EXISTS (SELECT 1 FROM unnest(g.p) AS u(p) WHERE p.key = 'x' AND p.value = g.x) FROM g",
         // Others within them, and several ones together.
         "SELECT id, ARRAY(SELECT (SELECT sum(w) FROM unnest(g.n) AS m(w) WHERE w > v) FROM unnest(g.l) WITH ORDINALITY AS u(v, place) ORDER BY place), (SELECT count(*) FROM unnest(g.l) AS u(v) WHERE EXISTS (SELECT 1 FROM unnest(g.n) AS m(w) WHERE w = v)) FROM g",

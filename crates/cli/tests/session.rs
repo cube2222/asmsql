@@ -73,7 +73,9 @@ error: there is no table `nothing`
     assert_eq!(terminal.enter(".record on"), "records are on\n");
     assert!(terminal.enter("SELECT count(*) FROM t WHERE a > 2;").lines().count() > 5);
     assert_eq!(terminal.enter(".record"), "records are off\n");
-    assert!(terminal.enter("help").starts_with(".help    shows this\n"));
+    let help = terminal.enter("help");
+    assert!(help.starts_with(".help           shows this\n"), "{help}");
+    assert!(help.contains("\n.timing on|off  shows how much code"), "{help}");
     assert_eq!(terminal.enter(""), "");
     // Several lines at once, where tabs don't complete anything.
     assert_eq!(terminal.enter("\x1b[200~SELECT 1 AS a;\n\tSELECT\t2 AS b;\n\x1b[201~").matches(" row, ").count(), 2);

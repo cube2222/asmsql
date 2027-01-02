@@ -16,13 +16,13 @@ use std::{
     sync::Mutex,
 };
 
-/// What there is besides SQL.
-pub const COMMANDS: [(&str, &str); 5] = [
-    (".help", "shows this"),
-    (".quit", "ends the session, and so do exit, quit and Ctrl-D"),
-    (".read", "runs the statements in a file, as in .read views.sql"),
-    (".record", "says what was decided while a statement ran. The second time, it stops that"),
-    (".timing", "says how much code was generated for each result, and how long that took. The second time, it stops that"),
+/// What there is besides SQL: the name, what comes after it, and what it does.
+pub const COMMANDS: [(&str, &str, &str); 5] = [
+    (".help", "", "shows this"),
+    (".quit", "", "ends the session, and so do exit, quit and Ctrl-D"),
+    (".read", "<file>", "runs the statements in a file"),
+    (".record", "on|off", "shows what was decided while each statement ran"),
+    (".timing", "on|off", "shows how much code was generated for each result, and how long that took"),
 ];
 
 const KEYS: &str = "
@@ -140,7 +140,7 @@ pub fn converse(engine: &'static Engine, init: Option<Init>, mut timing: bool) -
         let argument = argument.trim();
         match name {
             ".help" => {
-                COMMANDS.iter().for_each(|(name, what)| println!("{name:<9}{what}"));
+                COMMANDS.iter().for_each(|(name, argument, what)| println!("{:<16}{what}", format!("{name} {argument}")));
                 println!("{KEYS}");
             }
             ".quit" => return Ok(()),

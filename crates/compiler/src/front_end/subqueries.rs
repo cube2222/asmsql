@@ -1149,10 +1149,13 @@ impl<'a> Context<'a> {
             let value = Expr::column(number, column.ty);
             if column.ty == intervals::PARTS { intervals::as_kind(value, IntervalKind::Large).expect("it's always possible") } else { value }
         };
-        let columns = schema.facts.columns.iter().enumerate().map(large).collect();
+        let columns: Vec<Expr> = schema.facts.columns.iter().enumerate().map(large).collect();
+        let names = (0..columns.len()).map(|number| number.to_string()).collect();
         let scan = Plan::Scan { origin, facts: schema.facts.clone() };
-        let query = self.add(Query::new(Plan::Project { input: Box::new(scan), columns }, schema.names.clone()));
-        (Origin::Query(query), self.schema_of(query))
+        let query = self.add(Query::new(Plan::Project { input: Box::new(scan), columns }, names));
+        // The query has all columns that are stored, and the table still says which of them belong to a struct, for example.
+        let composite = schema.composite.iter().map(|(number, ty)| (*number, intervals::with_large(*ty))).collect();
+        (Origin::Query(query), Schema { facts: self.schema_of(query).facts, composite, ..schema.clone() })
     }
 
     /// Whether [some of them](Known::large_intervals) didn't fit.

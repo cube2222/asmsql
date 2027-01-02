@@ -414,7 +414,8 @@ fn random_best_rows(columns: &[TestColumn], random: &mut Random) -> String {
     let (kept, table) = (list(1 + random.below(4), random), random.pick(&["t", "t", "(SELECT * FROM t WHERE id % 5 <> 1) AS t"]));
     match random.below(3) {
         0 => format!("SELECT id, {kept}, {best} AS n{} FROM {table} QUALIFY {filter}", others.concat()),
-        1 => format!("SELECT * FROM (SELECT id, {kept}, {best} AS n{} FROM {table}) AS w WHERE {filter}", others.concat()),
+        // `id` can be one of the others as well.
+        1 => format!("SELECT * FROM (SELECT id AS own, {kept}, {best} AS n{} FROM {table}) AS w WHERE {}", others.concat(), filter.replace("id %", "own %")),
         _ => format!("SELECT w.*, u.id FROM (SELECT id, {best} AS n{} FROM {table}) AS w JOIN t AS u ON w.id = u.id + 1 WHERE {}", others.concat(), filter.replace("id %", "w.id %")),
     }
 }

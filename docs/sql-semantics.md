@@ -509,6 +509,7 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `FROM a, b JOIN c ON a.k = c.k` | Error | Works | Error | Works |
 | `JOIN b` without `ON` | Error | Error | All combinations | All combinations |
 | The same table twice without other names | Error | Error once its name is used | Error | Error once its name is used |
+| `id` of a subquery in which two columns are called that, as with `SELECT * FROM a JOIN b ON ...` | Error, also if both are the same. `*` has both | **The first one** | Error | Like PostgreSQL, also for a view and a name from `WITH` |
 | Name of the table `'dir/a.parquet'` | - | `a` | `"dir/a.parquet"` | Both |
 | `FROM t AS s (a, b)` with more columns in `t` | The others keep their names | The same | Error | The same |
 | `ORDER BY` after `UNION` with a name of the second side | Error | Works | Error | Error |
@@ -566,13 +567,13 @@ DataFusion has no JSON type.
 | `to_json(1.50)` | 1.50 | 1.5 | 1.50 |
 | `to_json` of a timestamp | With a `T` | With a space | With a space |
 | `to_json` of `NaN` and infinity | The strings `"NaN"` and `"Infinity"` | `NaN` and `Infinity`, which isn't JSON | `null`, as in JavaScript |
-| JSON next to JSON with `\|\|` | Merges both, for `jsonb` | Puts the texts together | Like PostgreSQL |
+| JSON next to JSON with `\|\|` | Merges both, for `jsonb` | Puts the texts together | Merges both |
 | JSON next to a constant with `\|\|` | The same, and an error if it isn't JSON | Puts the texts together | Like PostgreSQL if it's an object or an array, and otherwise like DuckDB |
 | `n - 'a'`, `n - 1` and `n #- '{a,b}'` | Without that key, place or path | Error | Like PostgreSQL |
-| Where something is that changes | `jsonb_set(n, '{a,0}', ...)` | `json_set(n, '$.a[0]', ...)` | Both, by the name |
-| Setting `b.c` if there's no `b` | Nothing changes | Makes both | By the name |
-| Setting place 5 in an array of 2 | Comes last | Nothing changes | By the name |
-| Inserting where there's a value | Error in an object, and before it in an array | Nothing changes | By the name, but no error |
+| Where something is that changes | `jsonb_set(n, '{a,0}', ...)` | `json_set(n, '$.a[0]', ...)` | `json_set` with either path |
+| Setting `b.c` if there's no `b` | Nothing changes | Makes both | By the path |
+| Setting place 5 in an array of 2 | Comes last | Nothing changes | By the path |
+| Inserting where there's a value | Error in an object, and before it in an array | Nothing changes | By the path, but no error |
 | A place such as `x` in an array | Error | Nothing changes | Nothing changes |
 | `json_merge_patch('[1]', '{"a": 1, "b": null}')` | - | `{"a":1,"b":null}` | `{"a":1}`, as in [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396) |
 | Spaces in a changed value | One after each comma and colon | None | None |
@@ -581,7 +582,7 @@ DataFusion has no JSON type.
 | `json_extract(n, '/a/0')` | - | JSON Pointer, so the same as `$.a[0]` | Like DuckDB |
 | `n->'/a'` | The key `/a` | JSON Pointer | Like PostgreSQL |
 | `n @> '{"a": 1}'` | Whether it has at least that at the top | -, and `json_contains` also looks further inside | Both |
-| `'1'::jsonb = '1.0'::jsonb` | True, because it reads the numbers. Keys are sorted, and only the last one of each stays | -, no `jsonb` | **False:** `jsonb` is another name for `json`, and stays as it's written |
+| `'1'::jsonb = '1.0'::jsonb` | True, because it reads the numbers. Keys are sorted, and only the last one of each stays | -, no `jsonb` | **-, no `jsonb`.** Otherwise, comparing two values would return something else than in PostgreSQL without an error. The error says to write `json` |
 | `JSON_TABLE` with `ERROR ON ERROR` or nested columns | Works | - | Error |
 | `to_json(t)` for a table `t` | An object with all columns | The same | The same |
 | `json_object('a', 1)` | Error, it's `json_build_object` | An object | An object, with both names |

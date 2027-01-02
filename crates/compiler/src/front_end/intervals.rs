@@ -18,7 +18,7 @@ use super::{
     unsupported,
 };
 use crate::{
-    Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, FloatFunction, IntervalKind, KeySet, Origin, Plan, Query, Result, RowFunction, TextFunction, Type,
+    Aggregate, Arithmetic, Comparison, Error, Expr, ExprKind, FloatFunction, IntervalKind, KeySet, Origin, Plan, Query, Result, RowFunction, StructFields, TextFunction, Type,
     calendar::{DAY, SECOND},
     intervals::{IntervalPart, LONG, MONTH},
     plan::type_of_missing_keys,
@@ -419,6 +419,15 @@ fn shared(Interval { months, days, micros, .. }: Interval, count: Expr) -> Inter
     let rest = types::float_calculation(Arithmetic::Multiply, real(left), float(DAY as f64, Type::Float64));
     let all = types::float_calculation(Arithmetic::Add, real(micros), rest);
     Interval::new(months, days, types::converted_float(types::float_calculation(Arithmetic::Divide, all, real(count)), Type::Int64))
+}
+
+/// The type of a table's column once its intervals can be large. Those in lists stay as they are.
+pub fn with_large(ty: Type) -> Type {
+    match ty {
+        PARTS => LARGE,
+        Type::Struct(of) => Type::of_fields(StructFields { fields: of.fields.iter().map(|(name, ty)| (name.clone(), with_large(*ty))).collect(), unsupported: of.unsupported.clone() }),
+        _ => ty,
+    }
 }
 
 /// What a value is compared, sorted and grouped by. For all but intervals, that's the value itself. For large ones, it's a text.

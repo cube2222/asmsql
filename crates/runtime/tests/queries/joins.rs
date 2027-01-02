@@ -1716,6 +1716,22 @@ fn copying_matches_can_stop() {
     assert!(start.elapsed() < Duration::from_secs(2), "it took {:?}", start.elapsed());
 }
 
+/// Each of 25 million pairs compares two texts of 3,000 bytes that are the same, which takes several seconds. A broken file can have such rows, and then somebody has to be able to stop it.
+#[test]
+fn comparing_long_texts_can_stop() {
+    let mut engine = make_engine(Options { threads: 1, query_memory: 64 << 20, optimizer: with_all_pairs(), ..Default::default() });
+    engine.add("a", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 5000])), ("t".into(), MemoryColumn::text(&vec![Some("x".repeat(3000)); 5000]))]));
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        let query = scope.spawn(|| engine.query_with("SELECT count(*), min(a.t), max(b.t) FROM a JOIN a AS b USING (k)", &cancel));
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        cancel.cancel();
+        assert!(matches!(query.join().unwrap(), Err(Error::Cancelled)));
+        assert!(start.elapsed() < Duration::from_secs(1), "it took {:?}", start.elapsed());
+    });
+}
+
 /// If nothing is needed of a table, and duplicates make no difference, each match only counts once, whichever table comes last. There are four billion pairs.
 #[test]
 fn only_the_first_matches_count() {

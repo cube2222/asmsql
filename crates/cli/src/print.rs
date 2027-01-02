@@ -52,8 +52,9 @@ impl Printer {
 pub fn print_error(error: &Error, can_spill: bool) {
     eprintln!("error: {}", printable_lines(&error.to_string()));
     match error {
-        Error::QueryMemory(_) if !can_spill => eprintln!("With `--spill <folder>`, groups, sorted rows and joined tables that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit."),
+        Error::QueryMemory(_) if !can_spill => eprintln!("With `--spill <folder>`, groups, sorted rows, joined tables and results that don't fit go to files there while the query runs. `--query-memory <MB>` changes the limit."),
         Error::QueryMemory(_) | Error::MustFit { .. } => eprintln!("`--query-memory <MB>` changes the limit."),
+        Error::DiskLimit(_) => eprintln!("`--spill-limit <MB>` changes the limit."),
         _ => {}
     }
 }

@@ -12,7 +12,7 @@ pub const KEYWORDS: &[&str] = &[
 ];
 
 /// Those that `FROM` takes, besides the ones of file formats.
-pub const TABLE_FUNCTIONS: &[&str] = &["generate_series", "json_array_elements", "json_each", "jsonb_to_recordset", "range", "unnest"];
+pub const TABLE_FUNCTIONS: &[&str] = &["generate_series", "json_array_elements", "json_each", "range", "unnest"];
 
 /// In the order of the alphabet. `runtime/tests/queries/words.rs` looks for missing ones.
 pub const FUNCTIONS: &[&str] = &[
@@ -34,9 +34,8 @@ pub const FUNCTIONS: &[&str] = &[
     "isoyear", "json_agg", "json_array", "json_array_elements", "json_array_elements_text", "json_array_length", "json_build_array", "json_build_object", "json_contains", "json_exists",
     "json_extract", "json_extract_path", "json_extract_path_text", "json_extract_scalar", "json_extract_string", "json_group_array", "json_group_object", "json_insert", "json_keys",
     "json_merge_patch", "json_object", "json_object_agg", "json_object_keys", "json_path_exists", "json_path_query", "json_path_query_array", "json_path_query_first", "json_pretty",
-    "json_query", "json_quote", "json_remove", "json_replace", "json_set", "json_strip_nulls", "json_type", "json_typeof", "json_valid", "json_value", "jsonb_agg", "jsonb_array_elements",
-    "jsonb_array_elements_text", "jsonb_array_length", "jsonb_build_array", "jsonb_build_object", "jsonb_extract_path", "jsonb_extract_path_text", "jsonb_object_agg", "jsonb_object_keys",
-    "jsonb_path_exists", "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_first", "jsonb_pretty", "jsonb_strip_nulls", "jsonb_typeof", "kurtosis", "kurtosis_pop", "lag", "last",
+    "json_query", "json_quote", "json_remove", "json_replace", "json_set", "json_strip_nulls", "json_type", "json_typeof", "json_valid", "json_value",
+    "kurtosis", "kurtosis_pop", "lag", "last",
     "last_day", "last_value", "lcase", "lcm", "lead", "least", "left", "len", "length", "levenshtein", "list", "list_aggregate", "list_any_value", "list_append", "list_apply", "list_avg",
     "list_cat", "list_concat", "list_contains", "list_cosine_distance", "list_cosine_similarity", "list_count", "list_distance", "list_distinct", "list_dot_product", "list_element",
     "list_extract", "list_filter", "list_first", "list_grade_up", "list_has", "list_has_all", "list_has_any", "list_indexof", "list_inner_product", "list_intersect", "list_last", "list_length",
@@ -53,7 +52,7 @@ pub const FUNCTIONS: &[&str] = &[
     "sha256", "sha384", "sha512", "sign", "sin", "sinh", "skewness", "space", "split", "split_part", "sqrt", "square", "starts_with", "startswith", "stddev", "stddev_pop", "stddev_samp",
     "stdev", "stdevp", "str_split", "str_split_regex", "strftime", "string_agg", "string_split", "string_split_regex", "string_to_array", "string_to_table", "strip_accents", "strlen", "strpos",
     "strptime", "struct_concat", "struct_keys", "struct_pack", "struct_update", "struct_values", "substr", "substring", "suffix", "sum", "tan", "tanh", "time_bucket", "timestampadd", "timezone",
-    "timezone_hour", "timezone_minute", "to_base64", "to_bin", "to_binary", "to_char", "to_date", "to_days", "to_hex", "to_hours", "to_json", "to_json_string", "to_jsonb", "to_microseconds",
+    "timezone_hour", "timezone_minute", "to_base64", "to_bin", "to_binary", "to_char", "to_date", "to_days", "to_hex", "to_hours", "to_json", "to_json_string", "to_microseconds",
     "to_milliseconds", "to_minutes", "to_months", "to_seconds", "to_timestamp", "to_varchar", "to_years", "today", "transform", "translate", "trim", "trunc", "truncate", "try", "try_divide",
     "try_strptime", "typeof", "ucase", "unix_timestamp", "unnest", "upper", "uuid", "uuid_generate_v4", "uuid_string", "uuidv4", "var", "var_pop", "var_samp", "variance", "varp", "version",
     "week", "weekday", "weekofyear", "xor", "year", "zeroifnull",

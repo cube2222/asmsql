@@ -4,17 +4,44 @@
 //! If nobody uses it again, the system would still write it to the disk at some time. So it's told now and then that nobody needs these places, by punching holes. If something is just being
 //! written there, that waits for it, so it happens in the background.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 /// All sizes and places are multiples of the same number, so that hardly any space is too small for something else.
 #[derive(Default)]
 pub struct Space {
     end: u64,
+    /// How many bytes all blocks have.
+    used: u64,
     /// How large each gap is, by where it starts, and the same by size.
     gaps: BTreeMap<u64, u64>,
     by_size: BTreeSet<(u64, u64)>,
     /// How many bytes were given back since the system was told the last time.
     given_back: u64,
+}
+
+/// How much of the disk a query takes right now, over all of its files, and how much it may take.
+pub struct DiskUse {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl DiskUse {
+    /// `used` is what's there already.
+    pub fn new(used: u64, limit: Option<u64>) -> Self {
+        DiskUse { used: used.into(), limit: limit.unwrap_or(u64::MAX) }
+    }
+
+    /// Returns the limit if there isn't so much left.
+    pub fn take(&self, bytes: u64) -> Result<(), u64> {
+        self.used.try_update(Relaxed, Relaxed, |used| Some(used + bytes).filter(|used| *used <= self.limit)).map(drop).map_err(|_| self.limit)
+    }
+
+    pub fn give_back(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Relaxed);
+    }
 }
 
 /// Once this much was given back, it's worth telling the system.
@@ -23,6 +50,7 @@ const MANY: u64 = 64 << 20;
 impl Space {
     /// Finds a place for so many bytes. It's the smallest gap that's large enough.
     pub fn take(&mut self, size: u64) -> u64 {
+        self.used += size;
         let Some((gap, start)) = self.by_size.range((size, 0)..).next().copied() else {
             self.end += size;
             return self.end - size;
@@ -37,6 +65,7 @@ impl Space {
     /// Nobody needs this place anymore. If that's worth it by now, returns gaps that should become holes. Until these are [added again](Self::add), nobody uses them.
     pub fn give_back(&mut self, start: u64, size: u64) -> Vec<(u64, u64)> {
         self.add(start, size);
+        self.used -= size;
         self.given_back += size;
         if self.given_back < MANY {
             return vec![];
@@ -61,10 +90,8 @@ impl Space {
         self.insert(start, size);
     }
 
-    /// How many bytes are in use.
-    #[cfg(test)]
     pub fn used(&self) -> u64 {
-        self.end - self.gaps.values().sum::<u64>()
+        self.used
     }
 
     fn insert(&mut self, start: u64, size: u64) {
@@ -107,7 +134,9 @@ mod tests {
             assert_eq!(space.used() >> 13, used);
             assert!(space.end >> 13 <= 2 * most, "{} for at most {most}", space.end);
         }
-        blocks.into_iter().for_each(|(start, size)| space.add(start << 13, size << 13));
+        for (start, size) in blocks {
+            space.give_back(start << 13, size << 13).into_iter().for_each(|(start, size)| space.add(start, size));
+        }
         assert_eq!((space.used(), space.gaps.len(), space.by_size.len()), (0, 1, 1));
     }
 }

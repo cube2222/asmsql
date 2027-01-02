@@ -7,39 +7,39 @@ SELECT id, payload::json ->> 'type' AS type, payload::json -> 'data' ->> 'id' AS
 -- 4 | ping | NULL | NULL
 ;
 -- As in PostgreSQL
-SELECT id, (payload::jsonb -> 'data' ->> 'id')::int AS order_id, item ->> 'sku' AS sku, (item ->> 'qty')::int * (item ->> 'price')::numeric AS total
-FROM hooks CROSS JOIN LATERAL jsonb_array_elements(payload::jsonb -> 'data' -> 'items') AS item WHERE payload::jsonb ->> 'type' = 'order.created' ORDER BY id, sku
+SELECT id, (payload::json -> 'data' ->> 'id')::int AS order_id, item ->> 'sku' AS sku, (item ->> 'qty')::int * (item ->> 'price')::numeric AS total
+FROM hooks CROSS JOIN LATERAL json_array_elements(payload::json -> 'data' -> 'items') AS item WHERE payload::json ->> 'type' = 'order.created' ORDER BY id, sku
 -- id | order_id | sku | total
 -- 1 | 101 | A1 | 19.000
 -- 1 | 101 | B2 | 20.000
 -- 2 | 102 | A1 | 9.500
 ;
 -- As in PostgreSQL
-SELECT payload::jsonb ->> 'type' AS type, count(*) AS n, min(received) AS first, max(received) AS last FROM hooks GROUP BY 1 ORDER BY n DESC, type
+SELECT payload::json ->> 'type' AS type, count(*) AS n, min(received) AS first, max(received) AS last FROM hooks GROUP BY 1 ORDER BY n DESC, type
 -- type | n | first | last
 -- order.created | 2 | 2024-04-01 10:00:00 | 2024-04-01 10:05:00
 -- order.paid | 1 | 2024-04-01 10:06:00 | 2024-04-01 10:06:00
 -- ping | 1 | 2024-04-02 08:00:00 | 2024-04-02 08:00:00
 ;
 -- As in PostgreSQL
-SELECT id, jsonb_array_length(payload::jsonb -> 'data' -> 'customer' -> 'tags') AS tags, payload::jsonb -> 'data' -> 'customer' -> 'tags' ? 'vip' AS is_vip FROM hooks WHERE payload::jsonb -> 'data' -> 'customer' IS NOT NULL ORDER BY id
+SELECT id, json_array_length(payload::json -> 'data' -> 'customer' -> 'tags') AS tags, payload::json -> 'data' -> 'customer' -> 'tags' ? 'vip' AS is_vip FROM hooks WHERE payload::json -> 'data' -> 'customer' IS NOT NULL ORDER BY id
 -- id | tags | is_vip
 -- 1 | 2 | true
 -- 2 | 0 | false
 ;
 -- As in PostgreSQL
-SELECT id FROM hooks WHERE payload::jsonb @> '{"type": "order.created", "data": {"customer": {"name": "Bob"}}}'
+SELECT id FROM hooks WHERE payload::json @> '{"type": "order.created", "data": {"customer": {"name": "Bob"}}}'
 -- id
 -- 2
 ;
 -- As in PostgreSQL
-SELECT i.sku, sum(i.qty) AS qty, sum(i.qty * i.price) AS revenue FROM hooks h, jsonb_to_recordset(h.payload::jsonb -> 'data' -> 'items') AS i(sku text, qty int, price numeric) GROUP BY i.sku ORDER BY i.sku
+SELECT i.sku, sum(i.qty) AS qty, sum(i.qty * i.price) AS revenue FROM hooks h, json_to_recordset(h.payload::json -> 'data' -> 'items') AS i(sku text, qty int, price numeric) GROUP BY i.sku ORDER BY i.sku
 -- sku | qty | revenue
 -- A1 | 3 | 28.500
 -- B2 | 1 | 20.000
 ;
 -- As in PostgreSQL
-SELECT id, key, value FROM hooks, LATERAL jsonb_each_text(payload::jsonb) ORDER BY id, key
+SELECT id, key, value FROM hooks, LATERAL json_each_text(payload::json) ORDER BY id, key
 -- id | key | value
 -- 1 | data | {"id": 101, "customer": {"name": "Ann", "tags": ["vip", "new"]}, "items": [{"sku": "A1", "qty": 2, "price": 9.5}, {"sku": "B2", "qty": 1, "price": 20}]}
 -- 1 | type | order.created
@@ -51,7 +51,7 @@ SELECT id, key, value FROM hooks, LATERAL jsonb_each_text(payload::jsonb) ORDER 
 -- 4 | type | ping
 ;
 -- As in PostgreSQL
-SELECT id, string_agg(tag, ',' ORDER BY tag) AS tags FROM hooks, jsonb_array_elements_text(payload::jsonb #> '{data,customer,tags}') AS tag GROUP BY id ORDER BY id
+SELECT id, string_agg(tag, ',' ORDER BY tag) AS tags FROM hooks, json_array_elements_text(payload::json #> '{data,customer,tags}') AS tag GROUP BY id ORDER BY id
 -- id | tags
 -- 1 | new,vip
 ;
@@ -87,7 +87,7 @@ SELECT id, unnest(json_extract(payload, '$.data.items[*].sku')) AS sku FROM hook
 -- 2 | "A1"
 ;
 -- As in PostgreSQL
-SELECT jsonb_object_agg(id, status) AS all_of_them FROM orders WHERE user_id = 1
+SELECT json_object_agg(id, status) AS all_of_them FROM orders WHERE user_id = 1
 -- all_of_them
 -- {"101":"paid","102":"paid","107":"paid"}
 ;
@@ -97,7 +97,7 @@ SELECT coalesce((SELECT json_agg(t) FROM (SELECT id, status FROM orders WHERE us
 -- []
 ;
 -- As in PostgreSQL
-SELECT id, jsonb_set(payload::jsonb, '{type}', '"seen"') ->> 'type' AS type, (payload::jsonb - 'data')::text AS rest FROM hooks ORDER BY id
+SELECT id, json_set(payload::json, '{type}', '"seen"') ->> 'type' AS type, (payload::json - 'data')::text AS rest FROM hooks ORDER BY id
 -- id | type | rest
 -- 1 | seen | {"type":"order.created"}
 -- 2 | seen | {"type":"order.created"}
@@ -105,7 +105,7 @@ SELECT id, jsonb_set(payload::jsonb, '{type}', '"seen"') ->> 'type' AS type, (pa
 -- 4 | seen | {"type":"ping"}
 ;
 -- As in PostgreSQL
-SELECT (payload::jsonb #>> '{data,amount}')::numeric AS amount FROM hooks WHERE payload::jsonb ->> 'type' = 'order.paid'
+SELECT (payload::json #>> '{data,amount}')::numeric AS amount FROM hooks WHERE payload::json ->> 'type' = 'order.paid'
 -- amount
 -- 39.000
 ;

@@ -1,7 +1,7 @@
 //! JSON as a table whose columns have names and types. All ways to write that become a subquery over `unnest`, which is merged into the join again:
 //!
 //! ```text
-//! FROM t, jsonb_to_recordset(t.items) AS x (sku TEXT, n INT)
+//! FROM t, json_to_recordset(t.items) AS x (sku TEXT, n INT)
 //! FROM t, JSON_TABLE(t.items, '$[*]' COLUMNS (sku TEXT PATH '$.sku', n INT PATH '$.n')) AS x
 //! FROM t, LATERAL (SELECT CAST(item->>'sku' AS TEXT) AS sku, CAST(item->>'n' AS INT) AS n FROM unnest(t.items) AS u (item)) AS x
 //! ```
@@ -32,10 +32,10 @@ pub fn as_subquery(table: &mut TableFactor) {
     }
 }
 
-/// `jsonb_to_recordset(x) AS t (a INT, b TEXT)`, and `jsonb_to_record` for a single object. The columns are the fields with these names.
+/// `json_to_recordset(x) AS t (a INT, b TEXT)`, and `json_to_record` for a single object. The columns are the fields with these names.
 fn with_types(name: &ast::ObjectName, args: &[FunctionArg], alias: &TableAlias) -> Option<TableFactor> {
     let name = name.to_string().to_lowercase();
-    let from = match name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_"))? {
+    let from = match name.strip_prefix("json_")? {
         "to_recordset" => format!(" FROM unnest(CAST({JSON} AS JSON)) AS u ({ITEM})"),
         "to_record" => String::new(),
         _ => return None,
@@ -87,7 +87,7 @@ fn is_text(ty: &DataType) -> bool {
 
 /// Whether its values stay JSON, or are read from an array.
 fn has_parts(ty: &DataType) -> bool {
-    matches!(ty, DataType::JSON | DataType::JSONB | DataType::Array(_))
+    matches!(ty, DataType::JSON | DataType::Array(_))
 }
 
 fn text_of(value: &ast::ValueWithSpan) -> Option<String> {

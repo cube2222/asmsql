@@ -317,10 +317,10 @@ fn queries_for_a_source() {
         assert_eq!(run(sql), Err(expected.into()), "{sql}");
     }
     // Only its own function is taken, and any other one is as if nothing was attached.
-    for sql in ["SELECT * FROM other_query('one', '1')", "SELECT * FROM jsonb_path_query('[1, 2]')"] {
+    for sql in ["SELECT * FROM other_query('one', '1')", "SELECT * FROM json_path_query('[1, 2]')"] {
         assert_eq!(run(sql).unwrap_err(), Engine::new(Options::default()).query(sql).unwrap_err().to_string(), "{sql}");
     }
-    let of_paths = "(SELECT '[1, 2, 3]'::JSON AS items) AS t, jsonb_path_query(items, '$[*]') AS item";
+    let of_paths = "(SELECT '[1, 2, 3]'::JSON AS items) AS t, json_path_query(items, '$[*]') AS item";
     assert_eq!(run(&format!("SELECT count(*) FROM server_query('one', '1') AS x JOIN (SELECT item::INTEGER AS item FROM {of_paths}) AS y ON x.a = y.item")), Ok("3".into()));
     let without = Server { takes_no_queries: true, ..Server::default() }.engine();
     let sql = "SELECT * FROM server_query('one', '1')";

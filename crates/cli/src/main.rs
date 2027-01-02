@@ -41,8 +41,9 @@ EXPLAIN and EXPLAIN ANALYZE. If one of them fails, those after it don't run.
 
   -f <file>                runs the statements in a file
   --query-memory <MB>      how much memory groups, sorted rows, joins and the result can take. Half of the machine's by default
-  --spill <folder>         where groups, sorted rows and joined tables go that don't fit. These files have no names, and are gone
-                           after the query. The result still has to fit, unless COPY writes it to a file
+  --spill <folder>         where groups, sorted rows, joined tables, results and temporary tables go that don't fit. These files
+                           have no names, and are gone once nobody needs them
+  --spill-limit <MB>       how much of the disk a query can take for that. Without it, as much as there is
   --time-zone <name>       where timestamps with a time zone are shown, such as Europe/Warsaw. Otherwise, as on the machine
   --sample <rows>          how many rows of a CSV or JSON file say which columns it has, and of what types. 1000 by default
   --union-by-name          all files of a table say what its columns are, and not only the first one: they're matched by their
@@ -94,6 +95,7 @@ fn main() -> ExitCode {
     if let Some(folder) = take_value(&mut args, "--spill") {
         options.spill.to = Some(Arc::new(Folder(folder.into())));
     }
+    options.spill.limit = take_number(&mut args, "--spill-limit").map(|megabytes| (megabytes as u64) << 20);
     if let Some(rows) = take_number(&mut args, "--sample") {
         of_lines.sample = rows;
     }

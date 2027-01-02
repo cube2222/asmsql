@@ -224,7 +224,7 @@ impl<'a> Execution<'a> {
         // Whoever looks for rows by their places needs all of these at once.
         let is_chosen = *from > 0 || joins.on_disk.is_none_or(|number| number.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(part.number as u32 + 32) >> 63 == 0);
         let to = to.as_ref().filter(|_| !part.plan.finds_places() && is_chosen)?;
-        let store = self.on_disk.get_or_insert_with(|| Store::new(to.clone(), *zstd, self.engine.io.handle()));
+        let store = self.on_disk.get_or_insert_with(|| Store::new(to.clone(), *zstd, self.engine.io.handle(), self.memory));
         let limit = self.memory.limit();
         let stored: usize = self.stored.values().map(|(_, reservation)| reservation.bytes()).sum();
         let most = (limit / 100 * results.most_stored).saturating_sub(stored + self.before);

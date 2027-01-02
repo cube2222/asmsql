@@ -86,7 +86,7 @@ pub fn rewritten(expr: &ast::Expr) -> Option<ast::Expr> {
     let binary = |left: ast::Expr, op: ast::BinaryOperator, right: ast::Expr| ast::Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) };
     let minus = |left: ast::Expr, right: ast::Expr| binary(left, ast::BinaryOperator::Minus, right);
     match (name, &values[..]) {
-        ("string_agg" | "json_group_object" | "json_object_agg" | "jsonb_object_agg", [_, _]) | ("array_agg" | "list" | "json_group_array" | "json_agg" | "jsonb_agg", [_]) if is_whole => Some(whole(name)),
+        ("string_agg" | "json_group_object" | "json_object_agg", [_, _]) | ("array_agg" | "list" | "json_group_array" | "json_agg", [_]) if is_whole => Some(whole(name)),
         ("string_agg", [value, separator]) => {
             let more = number(constant_text(separator)?.len());
             let text = ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new((*value).clone()), data_type: ast::DataType::Text, format: None };
@@ -95,7 +95,7 @@ pub fn rewritten(expr: &ast::Expr) -> Option<ast::Expr> {
             let [from, to] = up_to_end("sum", size).map_or([number(0), own.clone()], |all| [minus(all.clone(), own), all]);
             Some(call(Ident::with_quote('"', PART_OF_TEXT), vec![whole(name), from, minus(to, more)], None, None))
         }
-        (name @ ("array_agg" | "list" | "json_group_array" | "json_agg" | "jsonb_agg"), [_]) => {
+        (name @ ("array_agg" | "list" | "json_group_array" | "json_agg"), [_]) => {
             // All rows count, also those with a null. If a filter leaves none, it's null, and not an empty list.
             let own = || in_frame("count", number(1));
             let count = call(Ident::new("nullif"), vec![own(), number(0)], None, None);

@@ -243,6 +243,51 @@ fn replacing_files() {
     assert_eq!(files_in(&directory), ["file.csv", "link.csv"]);
 }
 
+/// What was forced to the disk: paths of files, and folders with what's in them at that time.
+#[cfg(target_os = "linux")]
+static FORCED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
+/// Takes the place of the one in the C library for this whole program, because nobody can see from outside what's on the disk.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+extern "C" fn fsync(file: i32) -> i32 {
+    let path = fs::read_link(format!("/proc/self/fd/{file}")).unwrap();
+    let mut text = path.display().to_string();
+    if path.is_dir() {
+        let mut names: Vec<String> = fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        text = format!("{text} with {}", names.join(" "));
+    }
+    FORCED.lock().unwrap().push(text);
+    unsafe { libc::syscall(libc::SYS_fsync, file) as i32 }
+}
+
+/// If a file replaces another one, the disk gets all of it before the name, and then the name. Otherwise, a power failure could leave neither of the two.
+#[test]
+#[cfg(target_os = "linux")]
+fn waiting_for_the_disk() {
+    let (engine, directory) = (small_engine(), Directory::new("copy-disk"));
+    let root = format!("{}", fs::canonicalize(&directory.0).unwrap().display());
+    // What's forced to the disk for this statement, where new files have another name until they're complete.
+    let forced = |name: &str, options: &str| {
+        engine.query(&format!("COPY (SELECT i % 2 AS k, i FROM generate_series(1, 10) AS t(i)) TO '{}' {options}", directory.0.join(name).display())).unwrap();
+        let mut all = FORCED.lock().unwrap();
+        let own = all.extract_if(.., |text| text.starts_with(&root)).map(|text| {
+            let text = text[root.len()..].to_string();
+            text.find(".asmsql-").map_or(text.clone(), |at| format!("{}NEW{}", &text[..at], &text[text.find(".unfinished").unwrap() + 11..]))
+        });
+        own.collect::<Vec<String>>()
+    };
+    let nothing: [&str; 0] = [];
+    assert_eq!(forced("file.csv", ""), nothing);
+    assert_eq!(forced("file.csv", ""), ["/NEW", " with file.csv"]);
+    // In a folder, each file that replaces another one.
+    let options = "(FORMAT csv, PARTITION_BY (k), OVERWRITE_OR_IGNORE)";
+    assert_eq!(forced("folder", options), nothing);
+    fs::remove_file(directory.0.join("folder/k=1/data_0.csv")).unwrap();
+    assert_eq!(forced("folder", options), ["/folder/NEW/k=0/data_0.csv", "/folder/k=0 with data_0.csv"]);
+}
+
 /// Otherwise, grouping the rows of a file that comes from another grouping would take far too long.
 #[test]
 fn groups_have_another_order_each_time() {

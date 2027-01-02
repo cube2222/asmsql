@@ -98,3 +98,60 @@ fn unknown_names() {
     ];
     check_errors_of(&engine, &errors.iter().map(|(sql, error)| (&sql[..], *error)).collect::<Vec<_>>());
 }
+
+/// Two columns of a subquery can have the same name until somebody uses it. Which queries work is the same as in PostgreSQL.
+#[test]
+fn same_names() {
+    let engine = make_engine(Options { threads: 2, ..Default::default() });
+    let both = "SELECT * FROM (SELECT 1 AS id, 2 AS x) AS a JOIN (SELECT 4 AS id, 3 AS y) AS b ON true";
+    let sql = |sql: &str| sql.replace("BOTH", both);
+    for (query, expected) in [
+        ("SELECT * FROM (BOTH)", "1 2 4 3"),
+        ("SELECT q.*, x + y FROM (BOTH) AS q ORDER BY x", "1 2 4 3 5"),
+        ("SELECT x, y, count(*) FROM (BOTH) WHERE x < y GROUP BY ALL", "2 3 1"),
+        ("WITH q AS (BOTH) SELECT p.x, q.y FROM q JOIN q AS p USING (x)", "2 3"),
+        ("CREATE VIEW q AS BOTH; SELECT x, (SELECT count(*) FROM q) FROM q", "2 1"),
+        ("SELECT * EXCLUDE (id) FROM (BOTH)", "2 3"),
+        ("SELECT * FROM (SELECT DISTINCT * FROM (BOTH)) UNION ALL SELECT 5, 6, 7, 8", "1 2 4 3|5 6 7 8"),
+        // Another name for the first one, or for the value that's sorted.
+        ("SELECT id, k FROM (BOTH) AS q (k)", "4 1"),
+        ("SELECT x AS id FROM (BOTH) ORDER BY id", "2"),
+        ("WITH q (id, id) AS (SELECT 1, 2) SELECT count(*) FROM q", "1"),
+        // These only have a single one.
+        ("SELECT id FROM (SELECT * FROM (SELECT 1 AS id, 2 AS x) AS a JOIN (SELECT 1 AS id, 3 AS y) AS b USING (id))", "1"),
+        ("SELECT id FROM (SELECT * FROM (SELECT 1 AS id, 2 AS x) AS a NATURAL FULL JOIN (SELECT 1 AS id, 3 AS y) AS b)", "1"),
+    ] {
+        assert_eq!(rows(&engine, &sql(query)).unwrap_or_else(|error| panic!("{query}: {error}")).1.join("|"), expected, "{query}");
+    }
+    let of_q = "the name `id` is ambiguous, because several columns of `q` have it. In there, all but one of them need another name, such as with `AS`, or can be left out";
+    let errors: Vec<(String, &str)> = [
+        ("SELECT id FROM (BOTH) AS q", of_q),
+        ("SELECT q.id FROM (BOTH) AS q", of_q),
+        ("WITH q AS (BOTH) SELECT ID FROM q", "the name `ID` is ambiguous, because several columns of `q` have it"),
+        ("CREATE VIEW q AS BOTH; SELECT id FROM q", of_q),
+        ("SELECT id FROM (BOTH)", "several columns of the subquery have it"),
+        ("SELECT id FROM (VALUES (1, 2)) AS q (id, id)", of_q),
+        ("SELECT id FROM (SELECT 1 AS id, 2 AS id UNION ALL SELECT 3, 4) AS q", of_q),
+        // Also if both are the same.
+        ("SELECT id FROM (SELECT *, id FROM (SELECT 1 AS id)) AS q", of_q),
+        ("SELECT id FROM (SELECT a.*, b.* FROM (SELECT 1 AS id) AS a JOIN (SELECT 1 AS id) AS b USING (id)) AS q", of_q),
+        // Everywhere in a query.
+        ("SELECT * FROM (BOTH) AS q ORDER BY id", of_q),
+        ("SELECT x FROM (BOTH) AS q ORDER BY q.id", of_q),
+        ("SELECT x FROM (BOTH) AS q WHERE id = 1 OR true", of_q),
+        ("SELECT x AS id FROM (BOTH) AS q GROUP BY id", of_q),
+        ("SELECT max(id) FROM (BOTH) AS q", of_q),
+        ("SELECT row_number() OVER (ORDER BY id) FROM (BOTH) AS q", of_q),
+        ("SELECT * FROM (BOTH) AS q JOIN (SELECT 1 AS id) AS c USING (id)", of_q),
+        ("SELECT * FROM (SELECT 1 AS id) AS c JOIN (BOTH) AS q USING (id)", of_q),
+        ("SELECT * FROM (SELECT 1 AS id) AS c NATURAL JOIN (BOTH) AS q", of_q),
+        ("SELECT * FROM (BOTH) AS q JOIN (SELECT 1 AS z) AS c ON q.id = z", of_q),
+        ("SELECT 1 WHERE 1 IN (SELECT id FROM (BOTH) AS q)", of_q),
+        // It's never the column of the query around it.
+        ("SELECT (SELECT 1 FROM (BOTH) AS q WHERE id = 1) FROM (SELECT 7 AS id)", of_q),
+    ]
+    .into_iter()
+    .map(|(query, error)| (sql(query), error))
+    .collect();
+    check_errors_of(&engine, &errors.iter().map(|(sql, error)| (&sql[..], *error)).collect::<Vec<_>>());
+}

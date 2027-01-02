@@ -26,6 +26,18 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 
 **With `PARTITION_BY`,** the query returns the folder of each row as well, such as `a=1/b=2`, which `partitions.rs` turns into a number. Threads put rows of the same partition together before they pass them on, so everything after that handles ranges of rows. For Parquet, each partition collects its own row groups. A piece of rows would stay in memory for as long as any partition needs one of them, so from time to time, each partition gets a copy of its own rows. If all of them together have more than a quarter of the query's memory, the largest ones become row groups early. At most 256 files are open at the same time.
 
+**If it replaces a file, it waits for the disk.** The new file is forced to the disk before it gets its name, and then the folder with the name. Otherwise, the system writes both some seconds later, in any order, and a power failure in between could leave neither the old nor the new one. `File::sync_all` also empties the cache of the disk itself on macOS, where `fsync` doesn't. A new file doesn't wait, because there's nothing to lose. The same goes for each file within a folder that was there before.
+
+What that costs on the Linux machine, whose disk writes about 130 MB per second (2027-01-02, CSV, medians):
+
+| | New | Replaced, without waiting | Replaced |
+|---|---|---|---|
+| 100 rows | 2.0 ms | 2.6 ms | 6.8 ms |
+| 9 MB | 6.2 ms | 22.9 ms | 69.4 ms |
+| 970 MB | 0.15 s | 7.39 s | 7.44 s |
+
+A large file took that long before as well: ext4 already writes the data when a file replaces another one, but that's only a habit of this file system. It isn't measured on macOS yet.
+
 **A folder also appears at the end.** If it's new, all of it is written under another name. If it was there before, the new files are in a hidden folder within it, and are moved at the end.
 
 **On S3** (`uploads.rs`, `s3/upload.rs`), a file is uploaded in parts while the query runs, and only appears once all of them are there:
@@ -57,6 +69,7 @@ SELECT a || ',' || csv(s) || chr(10) FROM t WHERE a > 5
 
 ## What must never break
 
+- **No failure leaves neither the old nor the new file,** also if the power is gone. So nothing gets the name of another file before it's on the disk.
 - **Statistics are exact, or say that they aren't.** Otherwise, others skip rows that they need.
 - **A thread that works on the next part never waits,** or all of them would.
 - **A file never has the order of the hashes that its next reader uses.** Rows of a grouping come in that order, so the seed depends on [the files that are read](../../crates/compiler/src/hash.rs).

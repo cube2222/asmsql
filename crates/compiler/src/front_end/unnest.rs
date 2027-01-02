@@ -88,14 +88,14 @@ pub fn is_unnest(expr: &ast::Expr) -> bool {
     matches!(expr, ast::Expr::Function(function) if function.over.is_none() && (function.name.to_string().eq_ignore_ascii_case("unnest") || PartsOfJson::named(&function.name.to_string()).is_some()))
 }
 
-/// The functions of JSON that make rows, as in PostgreSQL. All of them also start with `jsonb_`.
+/// The functions of JSON that make rows, as in PostgreSQL.
 #[derive(Clone, Copy, PartialEq)]
 enum PartsOfJson {
     /// `json_array_elements`, with this type.
     Values(Type),
     /// `json_object_keys`
     Keys,
-    /// `jsonb_path_query`: all values that a path leads to.
+    /// `json_path_query`: all values that a path leads to.
     AtPath,
     /// `json_each`: the keys, and the values with this type. As in DuckDB, it can also be an array. Then the keys are the places.
     Both(Type),
@@ -104,7 +104,7 @@ enum PartsOfJson {
 impl PartsOfJson {
     fn named(name: &str) -> Option<PartsOfJson> {
         let name = name.to_lowercase();
-        Some(match name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_"))? {
+        Some(match name.strip_prefix("json_")? {
             "array_elements" => PartsOfJson::Values(Type::Json),
             "array_elements_text" => PartsOfJson::Values(Type::Text),
             "object_keys" => PartsOfJson::Keys,

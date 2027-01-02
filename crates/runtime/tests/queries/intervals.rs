@@ -1,6 +1,6 @@
 //! Intervals of all kinds: as they come out of a calculation, and stored with all of their parts. Compared with DuckDB, apart from sums, which it doesn't have.
 
-use crate::common::*;
+use crate::{common::*, conveniences::rows};
 use compiler::OptimizerOptions;
 use runtime::{MemoryColumn, MemoryTable, Options, Type, Value, Zone};
 
@@ -264,6 +264,21 @@ fn in_a_recursion() {
 }
 
 /// Whatever is printed can be read again, and so can other ways to write it. Texts that nothing needs can't fail.
+/// If an interval doesn't fit, the query runs again, and then all intervals of its tables are larger ones. Everything else in these tables has to stay as it is.
+#[test]
+fn large_ones_next_to_other_columns() {
+    let (engine, directory) = (engine(), Directory::new("large-intervals"));
+    let folder = directory.0.join("year=2024");
+    std::fs::create_dir(&folder).unwrap();
+    let table = format!("'{}'", folder.join("all.parquet").display());
+    let columns = "{'a': i, 'b': 'x' || i, 'v': i * INTERVAL '1 day'} AS s, i::SMALLINT AS small, i AS id, i::DECIMAL(33, 2) AS d, i * INTERVAL '1 month 2 days' AS v, [i, i + 1] AS l, MAP {'k': i} AS m";
+    engine.query(&format!("COPY (SELECT {columns} FROM range(1, 3) AS t(i)) TO {table}")).unwrap();
+    for columns in ["*", "id", "s", "s.v, s.b, s.v + v", "small + 1::SMALLINT", "d, l", "m, m['k'], l[2]", "d * 2, year", "filename, v"] {
+        let run = |last: &str| rows(&engine, &format!("SELECT {columns}, {last} FROM {table} ORDER BY id")).unwrap_or_else(|error| panic!("{columns}: {error}")).1;
+        assert_eq!(run("(v * 10000000)::VARCHAR <> ''"), run("true"), "{columns}");
+    }
+}
+
 #[test]
 fn from_texts() {
     let exprs = [

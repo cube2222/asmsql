@@ -29,6 +29,7 @@ use crate::{
     schedule::Cancel,
 };
 use compiler::{Bytes, TEXT_SLACK};
+pub use space::DiskUse;
 use space::Space;
 use std::{
     collections::HashSet,
@@ -54,6 +55,8 @@ pub struct SpillOptions {
     /// The fewest and the most bytes that a thread collects for a block. Smaller ones would be slow to read, and larger ones take more memory for nothing.
     pub block: RangeInclusive<usize>,
     pub zstd: UseZstd,
+    /// How many bytes a query may have there at the same time. That's about what it still needs. Once a block was read, its space is used again, or goes back to the system soon after.
+    pub limit: Option<u64>,
 }
 
 /// When blocks are compressed with zstd.
@@ -67,7 +70,7 @@ pub enum UseZstd {
 
 impl Default for SpillOptions {
     fn default() -> Self {
-        SpillOptions { to: None, from: 75, least: 4 << 20, block: 64 << 10..=512 << 10, zstd: UseZstd::IfBusy }
+        SpillOptions { to: None, from: 75, least: 4 << 20, block: 64 << 10..=512 << 10, zstd: UseZstd::IfBusy, limit: None }
     }
 }
 
@@ -100,6 +103,8 @@ pub struct Store {
     io: Handle,
     zstd: UseZstd,
     space: Arc<Mutex<Space>>,
+    /// Of the whole query.
+    disk_use: Arc<DiskUse>,
     /// How many bytes all blocks had in memory, and how many were written.
     before: AtomicU64,
     written: AtomicU64,
@@ -248,13 +253,14 @@ impl TextsAt<'_> {
 }
 
 impl Store {
-    pub fn new(place: Arc<dyn Place>, zstd: UseZstd, io: &Handle) -> Arc<Self> {
+    pub fn new(place: Arc<dyn Place>, zstd: UseZstd, io: &Handle, memory: &QueryMemory) -> Arc<Self> {
         Arc::new(Store {
             place,
             disk: Mutex::new(None),
             io: io.clone(),
             zstd,
             space: Arc::default(),
+            disk_use: memory.disk_use().clone(),
             before: AtomicU64::new(0),
             written: AtomicU64::new(0),
             waiting: Arc::default(),
@@ -267,11 +273,17 @@ impl Store {
     pub fn written(&self) -> [u64; 2] {
         [&self.written, &self.before].map(|bytes| bytes.load(Relaxed))
     }
+
+    /// How many bytes are on the disk now.
+    pub fn on_disk(&self) -> u64 {
+        self.space.lock().unwrap().used()
+    }
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
         self.waiting.state.lock().unwrap().is_over = true;
+        self.disk_use.give_back(self.on_disk());
     }
 }
 
@@ -287,7 +299,7 @@ impl<'a> Spill<'a> {
     pub fn new(place: Arc<dyn Place>, zstd: UseZstd, io: &Handle, memory: &'a QueryMemory, cancel: &Cancel) -> Self {
         memory.cancel_waiting(Some(cancel));
         memory.keep_for_writing(memory.limit() / COPIES_SHARE);
-        Spill { store: Store::new(place, zstd, io), memory, cancel: cancel.clone(), is_first: true }
+        Spill { store: Store::new(place, zstd, io, memory), memory, cancel: cancel.clone(), is_first: true }
     }
 
     /// For what's there for longer than a part of the query.
@@ -402,6 +414,11 @@ impl<'a> Spill<'a> {
         reservation.shrink_to(packed.capacity() + rows.iter().map(|(memory, _)| memory.capacity() * 8).sum::<usize>());
 
         form.stored = packed.len() + rows.iter().map(|(_, bytes)| bytes).sum::<usize>() + CHECKSUM;
+        if let Err(limit) = self.disk_use.take(form.size()) {
+            // Others can fail for lack of memory before they notice.
+            self.memory.set_disk_error(Error::DiskLimit(limit));
+            return Err(Error::DiskLimit(limit));
+        }
         let block = Block { rows: of_rows, texts: of_texts, address, start: self.space.lock().unwrap().take(form.size()), form };
         self.before.fetch_add(block.len() as u64, Relaxed);
         self.written.fetch_add(form.stored as u64, Relaxed);
@@ -450,6 +467,7 @@ impl<'a> Spill<'a> {
     pub fn read(&self, block: Block, texts: TextsAt) -> Result<Rows<'a>> {
         let rows = self.read_again(&block, texts)?;
         let gaps = self.space.lock().unwrap().give_back(block.start, block.form.size());
+        self.disk_use.give_back(block.form.size());
         if !gaps.is_empty() {
             let (disk, space, waiting) = (self.disk()?, self.space.clone(), self.waiting.clone());
             self.io.spawn_blocking(move || {

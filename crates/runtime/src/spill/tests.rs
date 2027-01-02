@@ -239,6 +239,30 @@ fn errors() {
     assert_eq!(error.to_string(), "spilling to /nothing/like/that: No such file or directory (os error 2)");
 }
 
+/// Only what's on the disk right now counts, but over all files of the query, and with what was there before.
+#[test]
+fn limits() {
+    let (io, limit, before) = (io(), 1 << 20, 100_000);
+    let (memory, cancel) = (QueryMemory::new(64 << 20).with_disk(before, Some(limit)), Cancel::new());
+    let first = Spill::new(Arc::new(fake(Problem::None)), UseZstd::Never, io.handle(), &memory, &cancel);
+    let second = Spill::of(&Store::new(Arc::new(fake(Problem::None)), UseZstd::Never, io.handle(), &memory), &memory, &cancel);
+    for number in 0..100 {
+        let block = write(&first, &memory, number, 1000).unwrap();
+        check(&first.read(block, TEXTS).unwrap(), number, 1000);
+    }
+    assert!(first.written()[0] > 2 * limit);
+    let mut sizes = vec![];
+    let error = (0..100).find_map(|number| write([&first, &second][number % 2], &memory, number, 1000).map(|block| sizes.push(block.form.size())).err()).unwrap();
+    assert!(matches!(error, Error::DiskLimit(most) if most == limit), "{error}");
+    let used = before + sizes.iter().sum::<u64>();
+    assert!(used <= limit && used + 2 * sizes[0] > limit, "{used} bytes");
+    // That makes room for others.
+    drop(second);
+    write(&first, &memory, 0, 1000).unwrap();
+    drop(first);
+    assert_eq!([limit - before, 1].map(|bytes| memory.disk_use().take(bytes)), [Ok(()), Err(limit)]);
+}
+
 /// A thread that waits for the disk notices that nobody needs the query anymore.
 #[test]
 fn cancelled_while_waiting() {

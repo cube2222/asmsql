@@ -1,11 +1,12 @@
 //! JSON in SQL: getting values out of it, such as with `n->'x'`, `n->>'$.x.y'`, `n.x` and `n['x']`, comparing them, and functions.
 
-use super::{expression::{Scope, constant_text, exact, expression, integer, one_of_constants, string}, lists, making_json, maps, structs, types, unsupported};
+use super::{expression::{Scope, constant_text, exact, expression, integer, one_of_constants, string}, lists, making_json, maps, structs, types, unsupported, walk::walk};
 use crate::{
     Comparison, Error, Expr, ExprKind, JsonFunction, Result, TextFunction, Type,
     json_values::{self, Contains, Filter, Form, Step, path, position, string::simple},
 };
-use sqlparser::ast::{self, AccessExpr, Ident, Subscript};
+use sqlparser::ast::{self, AccessExpr, Ident, Subscript, TableFactor, Visitor};
+use std::ops::ControlFlow;
 
 /// The column of a query that an expression stands for. If a name with several parts isn't one, it may still be a field of a column.
 pub fn column<'a, S: Scope<'a> + ?Sized>(expr: &ast::Expr, scope: &mut S) -> Result<Option<Expr>> {
@@ -329,7 +330,34 @@ pub fn function(expr: &ast::Expr, form: Form, arguments: &[ast::Expr], scope: &m
     }
 }
 
-/// `json_typeof` and others that only PostgreSQL has, without `json_` or `jsonb_`.
+/// There's no type `JSONB`. In PostgreSQL, it compares values and not how they're written, so another name for `JSON` would return something else without an error. The same goes for
+/// its functions.
+pub fn without_jsonb(query: &ast::Query) -> Result<()> {
+    #[derive(Default)]
+    struct Find(Option<String>);
+    impl Find {
+        fn look(&mut self, name: &ast::ObjectName) -> ControlFlow<()> {
+            self.0 = Some(name.to_string().to_lowercase()).filter(|name| name.starts_with("jsonb_") || name == "to_jsonb");
+            if self.0.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }
+    }
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &ast::Expr) -> ControlFlow<()> {
+            if let ast::Expr::Function(function) = expr { self.look(&function.name) } else { ControlFlow::Continue(()) }
+        }
+
+        fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } = table { self.look(name) } else { ControlFlow::Continue(()) }
+        }
+    }
+    let mut found = Find::default();
+    _ = walk(query, &mut found);
+    found.0.map_or(Ok(()), |name| Err(Error::NoJsonbFunction { other: name.replace("jsonb", "json"), name }))
+}
+
+/// `json_typeof` and others that only PostgreSQL has, without `json_`.
 pub fn of_postgres(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope: &mut dyn Scope) -> Option<Result<Expr>> {
     match (name, arguments) {
         ("typeof", [_]) => Some(function(expr, Form::PlainKind, arguments, scope)),
@@ -344,7 +372,7 @@ pub fn of_postgres(expr: &ast::Expr, name: &str, arguments: &[ast::Expr], scope:
     }
 }
 
-/// All values that a path leads to, as a list. That's what `jsonb_path_query` returns as rows.
+/// All values that a path leads to, as a list. That's what `json_path_query` returns as rows.
 pub fn found(expr: &ast::Expr, value: &ast::Expr, path: &ast::Expr, scope: &mut dyn Scope) -> Result<Expr> {
     let found = access(expr, value, path, Form::Json, scope)?;
     if lists::values_of(found.ty).is_some() {

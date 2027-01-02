@@ -356,6 +356,9 @@ fn keys_from_other_tables() {
     assert_eq!(keys(&sizes, &format!("{from} AND s.a = t.a AND s.b + 1 = t.b")), "3:1 2:1 1:3 0:0");
     let chain = "SELECT count(*) FROM a, b, s, t, u WHERE a.v = b.v AND a.a = s.id AND b.a = t.id AND t.c = u.id AND s.a = u.a";
     assert_eq!(keys(&[("s", 300), ("t", 250), ("u", 200), ("a", 20_000), ("b", 10_000)], chain), "4:1 3:1 2:1 1:2 0:0");
+    // Also if `b` was stored before to find the few rows of `r` that it needs, and is then read again.
+    let left_join = "SELECT count(*), count(r.v) FROM a JOIN b ON a.v = b.v LEFT JOIN r ON r.id = b.id JOIN s ON a.a = s.id JOIN t ON b.a = t.id WHERE s.a = t.a";
+    assert_eq!(keys(&[("s", 20_000), ("t", 200), ("a", 200_000), ("b", 10_000), ("r", 50_000)], left_join), "4:1 3:1 1:1 2:1 1:2 0:0");
     // Only one of the two gets it from another table.
     assert_eq!(keys(&sizes[1..], "SELECT count(*) FROM a, b, t WHERE a.v = b.v AND a.a = t.id AND t.b = b.b"), "2:1 0:2 1:0");
     // Without the key, there are only two rows for each one already.

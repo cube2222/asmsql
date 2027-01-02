@@ -1444,10 +1444,10 @@ fn are_intervals<'a>(values: impl IntoIterator<Item = &'a Expr>) -> bool {
     others.peek().is_some() && others.all(|value| is_interval(value.ty))
 }
 
-/// Constants that aren't negative can have the same type as a `UBIGINT`.
-fn next_to_unsigned(value: Expr, others: &[Type]) -> Expr {
-    let value = if others.contains(&Type::UInt64) { value.without_small() } else { value };
-    let is_possible = others.contains(&Type::UInt64) && matches!(value.ty, Type::Int32 | Type::Int64) && constant(&value).is_some_and(|number| number >= 0);
+/// A value next to a `UBIGINT`. Constants that aren't negative can have the same type.
+fn next_to_unsigned(value: Expr) -> Expr {
+    let value = value.without_small();
+    let is_possible = matches!(value.ty, Type::Int32 | Type::Int64) && constant(&value).is_some_and(|number| number >= 0);
     if is_possible { unsigned::of_signed(value) } else { value }
 }
 
@@ -1461,8 +1461,9 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
         let in_rows = |values: Vec<Option<Expr>>| same_type_in_rows(values.into_iter().map(|value| value.unwrap_or(Expr::null(Type::Int32))).collect());
         return structs::alike(values.into_iter().map(Some).collect(), &in_rows);
     }
-    let all: Vec<Type> = values.iter().map(|value| value.ty).collect();
-    let values: Vec<Expr> = values.into_iter().map(|value| next_to_unsigned(value, &all)).collect();
+    // There can be thousands of values, so this is only looked at once.
+    let has_unsigned = values.iter().any(|value| value.ty == Type::UInt64);
+    let values: Vec<Expr> = if has_unsigned { values.into_iter().map(next_to_unsigned).collect() } else { values };
     if are_intervals(&values) {
         let kind = intervals::common_kind(values.iter());
         return values.into_iter().map(|value| intervals::as_kind(value, kind)).collect();
@@ -1476,8 +1477,8 @@ pub fn alternatives(values: Vec<Option<Expr>>) -> Result<Vec<Expr>> {
     if has_struct(values.iter().flatten()) {
         return structs::alike(values, &alternatives);
     }
-    let all: Vec<Type> = values.iter().flatten().map(|value| value.ty).collect();
-    let values: Vec<Option<Expr>> = values.into_iter().map(|value| value.map(|value| next_to_unsigned(value, &all))).collect();
+    let has_unsigned = values.iter().flatten().any(|value| value.ty == Type::UInt64);
+    let values: Vec<Option<Expr>> = if has_unsigned { values.into_iter().map(|value| value.map(next_to_unsigned)).collect() } else { values };
     if are_intervals(values.iter().flatten()) {
         let kind = intervals::common_kind(values.iter().flatten());
         return values.into_iter().map(|value| value.map_or(Ok(Expr::null(Type::Interval(kind))), |value| intervals::as_kind(value, kind))).collect();

@@ -1,0 +1,10 @@
+#!/bin/bash
+# Builds it for this CPU, which is how it's meant to be installed.
+set -e
+
+command -v asmsql > /dev/null && exit
+command -v cargo > /dev/null || { curl -sSf https://sh.rustup.rs | sh -s -- -y; . "$HOME/.cargo/env"; }
+sudo apt-get update -qq && sudo apt-get install -y -qq build-essential clang lld git
+[ -d asmsql ] || git clone --depth 1 https://github.com/cube2222/asmsql
+(cd asmsql && cargo build --release -p cli --bin asmsql)
+sudo ln -sf "$PWD/asmsql/target/release/asmsql" /usr/local/bin/asmsql

@@ -1,0 +1,2 @@
+#!/bin/bash
+asmsql --no-init "SELECT 1" > /dev/null

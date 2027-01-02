@@ -136,7 +136,6 @@ fn errors() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(String::from_utf8(output.stderr).unwrap(), message);
     }
-    assert_eq!(asmsql(&[]).status.code(), Some(2));
     for (option, expected) in [("--help", "usage: asmsql "), ("-h", "usage: asmsql "), ("--version", "asmsql 0."), ("-V", "asmsql 0.")] {
         let output = asmsql(&[option]);
         assert!(output.status.success() && String::from_utf8(output.stdout).unwrap().starts_with(expected), "{option}");

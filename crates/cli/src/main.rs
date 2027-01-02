@@ -4,6 +4,7 @@
 //! asmsql "SELECT sum(v), count(*) FROM 'ints.parquet' WHERE a < 500000"
 //! asmsql "COPY (SELECT a, sum(v) AS total FROM 'ints.parquet' GROUP BY a) TO 'totals.csv'"
 //! asmsql "CREATE VIEW few AS SELECT * FROM 'ints.parquet' WHERE a < 500000; SELECT sum(v) FROM few; SELECT max(v) FROM few"
+//! asmsql -f report.sql
 //! asmsql
 //! ```
 //!
@@ -22,7 +23,7 @@ use print::{Printer, print_error};
 use runtime::{Cancel, Engine, Folder, GroupsFirst, Init, Optimization, Options, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, ErrorKind, IsTerminal, Read},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
@@ -33,10 +34,12 @@ use std::{
 const USAGE: &str = "usage: asmsql [<options>] [<statements>]";
 
 const HELP: &str = "
-Without statements, it starts a session, where everything lasts: views, tables, and what's known about files. There can be several with
+Without statements, it starts a session, where everything lasts: views, tables, and what's known about files. Statements can
+also come from a file or from another program, as in `asmsql -f report.sql` and `asmsql < report.sql`. There can be several with
 semicolons in between: queries, COPY, CREATE VIEW, CREATE TEMP TABLE, DROP, ATTACH, DETACH, SHOW TABLES, DESCRIBE, SUMMARIZE,
 EXPLAIN and EXPLAIN ANALYZE. If one of them fails, those after it don't run.
 
+  -f <file>                runs the statements in a file
   --query-memory <MB>      how much memory groups, sorted rows, joins and the result can take. Half of the machine's by default
   --spill <folder>         where groups, sorted rows and joined tables go that don't fit. These files have no names, and are gone
                            after the query. The result still has to fit, unless COPY writes it to a file
@@ -123,18 +126,21 @@ fn main() -> ExitCode {
             _ => GroupsFirst::Adaptive,
         };
     }
+    let file = take_value(&mut args, "-f");
     // `None` if somebody is going to type.
-    let sql = match &args[..] {
+    let sql = match (&args[..], file) {
         // `--timin` would be a comment.
-        [sql] if !sql.starts_with('-') || sql.contains(['\n', ' ']) => Some(sql.clone()),
-        [] if io::stdin().is_terminal() => None,
+        ([sql], None) if !sql.starts_with('-') || sql.contains(['\n', ' ']) => Ok(Some(sql.clone())),
+        ([], Some(file)) => fs::read_to_string(&file).map(Some).map_err(|error| format!("{file}: {error}")),
+        ([], None) if io::stdin().is_terminal() => Ok(None),
+        ([], None) => io::read_to_string(io::stdin()).map(Some).map_err(|error| error.to_string()),
         _ => {
             eprintln!("{USAGE}\n`asmsql --help` says more.");
             return ExitCode::from(2);
         }
     };
-    let init = match if leaves_out_init { Ok(None) } else { init() } {
-        Ok(init) => init,
+    let (sql, init) = match sql.and_then(|sql| Ok((sql, if leaves_out_init { None } else { init()? }))) {
+        Ok(read) => read,
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::FAILURE;

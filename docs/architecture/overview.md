@@ -13,7 +13,7 @@ Each crate only uses those before it:
 - **`backend`** turns functions into machine code. It knows nothing about queries.
 - **`compiler`** turns SQL into these functions, and says what runs next. It knows nothing about threads, or where bytes come from.
 - **`runtime`** reads tables, and runs the code on all cores. It knows nothing about SQL, or what's in the code.
-- **`cli`** is the `asmsql` tool.
+- **`cli`** is the `asmsql` tool. In a session, [`typing.rs`](../../crates/cli/src/typing.rs) is about what happens while somebody types a statement, and [`session.rs`](../../crates/cli/src/session.rs) about everything else.
 
 ## How a query runs
 

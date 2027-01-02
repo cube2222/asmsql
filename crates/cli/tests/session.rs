@@ -6,7 +6,7 @@ use std::{
     fs,
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
 };
 use terminal::Terminal;
 
@@ -283,5 +283,43 @@ fn what_runs_first() {
     let mut terminal = Terminal::start(&home, 120, &[]);
     assert!(terminal.enter("FROM v;").contains("       7\n"));
     terminal.ends_after("\x04");
+    fs::remove_dir_all(home).unwrap();
+}
+
+/// Statements can also come from a file or another program. Then there's no prompt, and the first error is the end.
+#[test]
+fn scripts() {
+    let home = home("scripts");
+    fs::write(home.join("a.sql"), "CREATE VIEW v AS SELECT 7 AS a;\n-- A comment; with a semicolon.\nSELECT a FROM v;\nSELECT a + 1 AS b\nFROM v").unwrap();
+    fs::write(home.join("b.sql"), "SELECT 1 AS a; SELECT * FROM nothing; SELECT 2 AS b;").unwrap();
+    fs::write(home.join("c.sql"), "SELECT sum(a) AS s FROM '/dev/stdin';").unwrap();
+    fs::write(home.join("x.csv"), "a\n1\n2\n").unwrap();
+    let asmsql = env!("CARGO_BIN_EXE_asmsql");
+    let missing = "error: there is no table `nothing`\n";
+    let usage = "usage: asmsql [<options>] [<statements>]\n`asmsql --help` says more.\n";
+    for (shell, code, out, errors) in [
+        ("asmsql < a.sql", 0, "a\n7\n\nb\n8\n", ""),
+        ("asmsql -f a.sql", 0, "a\n7\n\nb\n8\n", ""),
+        ("cat a.sql | asmsql --no-init", 0, "a\n7\n\nb\n8\n", ""),
+        ("asmsql < b.sql", 1, "a\n1\n", missing),
+        ("asmsql -f b.sql", 1, "a\n1\n", missing),
+        ("echo 'SELECT 1; SELEC 2' | asmsql 2> /dev/null", 1, "", ""),
+        ("echo 'CREATE TABLE t AS SELECT 1' | asmsql 2> /dev/null", 1, "", ""),
+        // The values can still come from there.
+        ("asmsql -f c.sql < x.csv", 0, "s\n3\n", ""),
+        ("asmsql < /dev/null", 0, "", ""),
+        ("asmsql -f nothing.sql", 1, "", "error: nothing.sql: No such file or directory (os error 2)\n"),
+        ("asmsql -f", 2, "", usage),
+        ("asmsql -f a.sql 'SELECT 1'", 2, "", usage),
+        ("asmsql --timin < a.sql", 2, "", usage),
+        ("asmsql SELECT 1", 2, "", usage),
+        ("asmsql '-- A comment.\nSELECT 1 AS a'", 0, "a\n1\n", ""),
+    ] {
+        let output = Command::new("sh").args(["-c", &shell.replace("asmsql", asmsql)]).current_dir(&home).env("HOME", &home).env_remove("XDG_CONFIG_HOME").stdin(Stdio::null()).output().unwrap();
+        let [found, found_errors] = [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap());
+        assert_eq!((output.status.code(), &found[..], &found_errors[..]), (Some(code), out, errors), "{shell}");
+    }
+    // Only somebody who types has a history.
+    assert!(!home.join(".local").exists());
     fs::remove_dir_all(home).unwrap();
 }

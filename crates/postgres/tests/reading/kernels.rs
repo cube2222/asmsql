@@ -86,8 +86,7 @@ fn value(random: &mut Random, kind: Kind) -> (Value, Vec<u8>) {
         }
         Kind::Uuid => {
             let bytes: Vec<u8> = (0..16).map(|_| random.next() as u8).collect();
-            let hex: Vec<String> = [&bytes[..4], &bytes[4..6], &bytes[6..8], &bytes[8..10], &bytes[10..]].map(|part| part.iter().map(|byte| format!("{byte:02x}")).collect()).into();
-            (Value::Text(hex.join("-").into_bytes()), bytes)
+            (Value::Text(bytes.clone()), bytes)
         }
         Kind::Decimal { digits, scale, is_large: true } => {
             // Many of them have fewer digits.

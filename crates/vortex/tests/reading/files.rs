@@ -101,7 +101,7 @@ fn types_that_parquet_does_not_have() {
     let file = InMemory::open(file("others")).unwrap();
     let schema = file.schema();
     assert_eq!(schema.names, ["uuid", "float16", "nothing"]);
-    assert_eq!(schema.facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), [Type::Text, Type::Float32, Type::Int32]);
+    assert_eq!(schema.facts.columns.iter().map(|column| column.ty).collect::<Vec<_>>(), [Type::Uuid, Type::Float32, Type::Int32]);
     let values = read(&file, 1, Type::Float32);
     // They are eighths up to 125, or null.
     assert!(values.iter().all(|value| value == "NULL" || value.parse::<f32>().is_ok_and(|value| value * 8.0 == (value * 8.0).round() && (0.0..125.0).contains(&value))), "{values:?}");

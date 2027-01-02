@@ -18,7 +18,7 @@ pub fn to_json(value: Expr) -> Result<Expr> {
         Type::Json => value,
         Type::Text => Expr::of_text(TextFunction::JsonString, value).as_text(Type::Json),
         Type::Blob => Expr::of_text(TextFunction::JsonString, types::cast(value, Type::Text)?).as_text(Type::Json),
-        Type::Date | Type::Time | Type::TimeNs | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval(_) => types::concat(vec![Expr::text(b"\""), value, Expr::text(b"\"")])?.as_text(Type::Json),
+        Type::Date | Type::Time | Type::TimeNs | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_) | Type::Interval(_) | Type::Uuid => types::concat(vec![Expr::text(b"\""), value, Expr::text(b"\"")])?.as_text(Type::Json),
         // JSON has neither infinity nor NaN. JavaScript also writes null in their place, and DuckDB something that isn't JSON.
         Type::Float32 | Type::Float64 => {
             let is_finite = types::is_finite(value.clone());

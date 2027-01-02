@@ -35,8 +35,9 @@ mod sha512;
 mod substring;
 mod translate;
 mod trim;
+pub mod uuid;
 
-use crate::{Bounds, Bytes, ColumnType, IntervalKind, SHORT_TEXT, TEXT_SLACK, TextRange, Type, hash, large};
+use crate::{Bounds, Bytes, ColumnType, IntervalKind, SHORT_TEXT, TEXT_SLACK, TextRange, Type, UUID_LEN, hash, large};
 use backend::{B16, BitRange, Builder, Cond, D2, Function, Mask, P, Val, Var, X};
 pub use calculated_like::{CalculatedLike, MOST_PIECES, Wildcards};
 pub use case::Case;
@@ -62,7 +63,6 @@ use find::{Needle, PartNumber};
 use like::is_continuation;
 pub use digest::DigestKind;
 pub use encode::Encoding;
-pub use kernels::generate::uuid;
 pub use kernels::generate::texts::{NEW_TEXT_SLACK, NewString, TextVars, address, constants, length, numbers_at, text_at};
 use kernels::generate::{lines::Converter, zones::memory_of};
 use std::{array::from_fn, fmt, mem::offset_of, ops::Range, sync::Arc};
@@ -176,6 +176,11 @@ pub enum TextFunction {
     ReadBytes,
     /// Whether it's valid UTF-8.
     IsUtf8,
+    /// The same for the bytes of a [UUID](uuid), and the text for these.
+    ReadUuid,
+    UuidText,
+    /// The second half of a UUID as a number with the same order. The first one is a [`Prefix`](Self::Prefix).
+    SecondHalf,
     /// With other characters in place of some of them.
     Translate(Translate),
     Pad(Pad),
@@ -233,7 +238,8 @@ pub unsafe fn run_text(function: &TextFunction, kernel: TextFn, other: impl Fn()
             TextFunction::Parse { ty, explains } => parse::parse_unusual(some, *ty, *explains, to, work),
             TextFunction::ParseMoment { format, explains } => moments::read_unusual(format, some, *explains, to, work),
             TextFunction::LargeDecimal { digits, scale } => unsafe { large::parse::parse_unusual(some, *digits, *scale, to.cast(), work) },
-            TextFunction::ReadBytes => blobs::read_unusual(some, to.cast(), work),
+            TextFunction::ReadBytes => blobs::read_unusual(some, to.cast(), work, &|text| blobs::read(text)),
+            TextFunction::ReadUuid => blobs::read_unusual(some, to.cast(), work, &|text| uuid::read(text).map(Vec::from)),
             TextFunction::ReadInterval { explains, can_be_cut } => read_intervals::read_unusual(some, *explains, *can_be_cut, to.cast(), work),
             TextFunction::Json(function) => json::find_unusual(std::slice::from_ref(function), some, to, work),
             TextFunction::JsonContains(contains) => some.iter().enumerate().for_each(|(i, text)| unsafe { to.cast::<i32>().add(i).write_unaligned(contains.apply(text.bytes()) as i32) }),
@@ -286,12 +292,13 @@ impl TextFunction {
             TextFunction::List(function) => function.ty(),
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::JsonContains(_) | TextFunction::IsEncoded(_) | TextFunction::IsUtf8 => Type::Boolean,
             TextFunction::Hash | TextFunction::CodePoint => Type::Int32,
-            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::IntervalPart { .. } => Type::Int64,
+            TextFunction::Length | TextFunction::Characters | TextFunction::Prefix(_) | TextFunction::Number(_) | TextFunction::Position(_) | TextFunction::LongHash | TextFunction::SecondHalf | TextFunction::IntervalPart { .. } => Type::Int64,
             TextFunction::Substring(_) | TextFunction::Trim(_) | TextFunction::Split { .. } | TextFunction::IntervalLength => Type::Text,
             TextFunction::JsonRecord(_) | TextFunction::JsonEntry(_) => Type::Text,
             TextFunction::LargeDecimal { digits, scale } => Type::LargeDecimal { digits: *digits, scale: *scale },
             TextFunction::ReadInterval { .. } => Type::Interval(IntervalKind::Parts),
             TextFunction::ReadBytes => Type::Blob,
+            TextFunction::ReadUuid => Type::Uuid,
             _ if self.makes_text() => Type::Text,
             TextFunction::Regex(regex) => regex.ty(),
             TextFunction::Parse { ty, .. } => *ty,
@@ -306,7 +313,7 @@ impl TextFunction {
         if let TextFunction::List(function) = self {
             return function.makes_text();
         }
-        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText { .. } | TextFunction::JsonString | TextFunction::Reverse | TextFunction::FormatNumber(_) | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } | TextFunction::ReadBytes)
+        matches!(self, TextFunction::Case(_) | TextFunction::Capitalize | TextFunction::Replace(_) | TextFunction::Quote | TextFunction::Csv(_) | TextFunction::PathPart | TextFunction::IntervalText { .. } | TextFunction::JsonString | TextFunction::Reverse | TextFunction::FormatNumber(_) | TextFunction::Digest(_) | TextFunction::Encode(_) | TextFunction::Decode(_) | TextFunction::Translate(_) | TextFunction::Pad(_) | TextFunction::Repeat(_) | TextFunction::LargeDecimal { .. } | TextFunction::ReadInterval { .. } | TextFunction::ReadBytes | TextFunction::ReadUuid | TextFunction::UuidText)
     }
 
     /// How the results are stored.
@@ -325,7 +332,7 @@ impl TextFunction {
             TextFunction::Equals(_) | TextFunction::Within(_) | TextFunction::In(_) | TextFunction::Like(_) | TextFunction::IsEncoded(_) | TextFunction::IsUtf8 => Type::Boolean.limits(),
             TextFunction::Length | TextFunction::Characters | TextFunction::Position(_) => Bounds::new(0, i32::MAX as i64),
             TextFunction::CodePoint => Bounds::new(0, 0x1f_ffff),
-            TextFunction::Prefix(64) => Bounds::ANY,
+            TextFunction::Prefix(64) | TextFunction::SecondHalf => Bounds::ANY,
             TextFunction::IntervalPart { part: IntervalPart::Months | IntervalPart::Days, .. } => Type::Int32.limits(),
             TextFunction::Prefix(bits) => Bounds::new(0, i64::MAX >> (63 - bits)),
             TextFunction::Number(numbers) => numbers.bounds(),
@@ -353,6 +360,7 @@ impl TextFunction {
             TextFunction::CodePoint => String::from_utf8_lossy(text).chars().next().map_or(0, |char| char as i64),
             TextFunction::Hash => hash::of_text(text) as i64,
             TextFunction::LongHash => hash::long_of_text(text),
+            TextFunction::SecondHalf => uuid::simple_second(text),
             TextFunction::Position(needle) => find::simple_position(needle.bytes(), text) as i64,
             TextFunction::Prefix(64) => (u64::from_be_bytes(word(0)) ^ SIGN) as i64,
             TextFunction::Prefix(bits) => (u64::from_be_bytes(word(0)) >> (64 - bits)) as i64,
@@ -393,6 +401,8 @@ impl TextFunction {
             TextFunction::List(function) => function.apply_text(text),
             TextFunction::LargeDecimal { digits, scale } => large::parse::parsed(text, *digits, *scale).map_or(vec![], large::to_bytes),
             TextFunction::ReadBytes => blobs::read(text).unwrap_or_default(),
+            TextFunction::ReadUuid => uuid::read(text).map_or(vec![], Vec::from),
+            TextFunction::UuidText => uuid::written(text).into_bytes(),
             TextFunction::ReadInterval { explains, can_be_cut } => read_intervals::simple(text, *explains, *can_be_cut),
             // It stays as it is, and the second number says whether it's valid.
             TextFunction::Parse { ty: Type::Json, .. } => text.to_vec(),
@@ -443,6 +453,7 @@ impl TextFunction {
             TextFunction::LargeDecimal { digits, scale } => return large::parse::kernel(*digits, *scale),
             TextFunction::ReadInterval { explains, .. } => return read_intervals::kernel(*explains),
             TextFunction::ReadBytes => return blobs::kernel(true),
+            TextFunction::ReadUuid => return uuid::kernel(true),
             TextFunction::Json(function) => return json::find_kernel(std::slice::from_ref(function), false),
             TextFunction::JsonContains(contains) => return contains.kernel(),
             TextFunction::JsonRecord(record) => return json::find_kernel(&record.functions, false),
@@ -520,6 +531,8 @@ impl TextFunction {
             TextFunction::Repeat(count) => WorkSize { strings: lens.map(|len| pad::repeated(len, *count as i64)).sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::Parse { explains, ty } => parse::work_size(lens, *explains, parse::around(*ty)),
             TextFunction::ReadBytes => WorkSize { strings: lens.sum::<usize>() + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::ReadUuid => WorkSize { strings: lens.count() * UUID_LEN + NEW_TEXT_SLACK, ..WorkSize::default() },
+            TextFunction::UuidText => WorkSize { strings: lens.count() * uuid::LEN + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::ParseMoment { format, explains } => parse::work_size(lens, *explains, format.around()),
             TextFunction::LargeDecimal { .. } => WorkSize { strings: lens.count() * large::LONGEST + NEW_TEXT_SLACK, ..WorkSize::default() },
             TextFunction::ReadInterval { .. } => read_intervals::work_size(lens),
@@ -546,6 +559,7 @@ impl TextFunction {
             TextFunction::CodePoint => code_point(f, text),
             TextFunction::Hash => hash::emit_text(f, first, rest),
             TextFunction::LongHash => hash::emit_long_text(f, first, rest),
+            TextFunction::SecondHalf => uuid::second(f, text),
             TextFunction::Prefix(bits) => prefix(f, first, rest, *bits),
             TextFunction::Number(numbers) => numbers.emit(f, text),
             TextFunction::IntervalPart { part, is_large } => intervals::part(f, *part, *is_large, text),
@@ -583,6 +597,7 @@ impl TextFunction {
             TextFunction::IntervalText { is_large } => intervals::print(f, *is_large, text, strings),
             TextFunction::JsonString => json::string::emit(f, text, strings),
             TextFunction::Reverse => reverse::emit(f, text, strings),
+            TextFunction::UuidText => uuid::write(f, text, strings),
             TextFunction::FormatNumber(format) => format.emit(f, text, strings),
             TextFunction::Digest(kind) => kind.emit(f, text, strings),
             TextFunction::Encode(encoding) => encoding.encode(f, text, strings),
@@ -913,6 +928,9 @@ impl fmt::Debug for TextFunction {
             TextFunction::IsEncoded(encoding) => write!(f, "IsEncoded({encoding:?})"),
             TextFunction::ReadBytes => write!(f, "ReadBytes"),
             TextFunction::IsUtf8 => write!(f, "IsUtf8"),
+            TextFunction::ReadUuid => write!(f, "ReadUuid"),
+            TextFunction::UuidText => write!(f, "UuidText"),
+            TextFunction::SecondHalf => write!(f, "SecondHalf"),
             TextFunction::Translate(translate) => write!(f, "{translate:?}"),
             TextFunction::Pad(pad) => write!(f, "{pad:?}"),
             TextFunction::Repeat(count) => write!(f, "Repeat({count})"),

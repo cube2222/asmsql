@@ -4,7 +4,7 @@ use crate::{
     kernels::{Kind, Reader, Wrong, number},
     types::{Conversion, Reading, Sent},
 };
-use extension::{BATCH, Bytes, ColumnBatch, TEXT_SLACK, Type, calendar, float_order, from_float_order};
+use extension::{BATCH, Bytes, ColumnBatch, TEXT_SLACK, Type, UUID_LEN, calendar, float_order, from_float_order};
 
 /// A month counts as 30 days if intervals are compared.
 const MONTH: i64 = 30 * calendar::DAY;
@@ -140,7 +140,7 @@ fn list(of: &Reading, bytes: &[u8], to: &mut Vec<u8>) -> Result<(), Wrong> {
             to.extend(bits);
             for (number, value) in values.into_iter().enumerate() {
                 match (value, sent) {
-                    (Some(value), Sent::Value(Kind::Uuid)) => uuid(value, to)?,
+                    (Some(value), Sent::Value(Kind::Uuid)) if value.len() != UUID_LEN => return Err(Wrong::Broken),
                     (Some(value), Sent::Value(_)) => to.extend(value),
                     (Some(value), Sent::Other(conversion)) => write(conversion, value, to)?,
                     (None, _) => {}
@@ -149,18 +149,6 @@ fn list(of: &Reading, bytes: &[u8], to: &mut Vec<u8>) -> Result<(), Wrong> {
                 to[ends + 4 * number..][..4].copy_from_slice(&end.to_le_bytes());
             }
         }
-    }
-    Ok(())
-}
-
-/// In a list, there are few of them, so this isn't made by the kernel.
-fn uuid(bytes: &[u8], to: &mut Vec<u8>) -> Result<(), Wrong> {
-    let bytes: [u8; 16] = bytes.try_into().map_err(|_| Wrong::Broken)?;
-    for (number, byte) in bytes.into_iter().enumerate() {
-        if matches!(number, 4 | 6 | 8 | 10) {
-            to.push(b'-');
-        }
-        to.extend([byte >> 4, byte & 15].map(|digit| b"0123456789abcdef"[digit as usize]));
     }
     Ok(())
 }

@@ -275,7 +275,7 @@ impl DType {
                 Meaning::Time(_) => Type::Time,
                 Meaning::Timestamp { unit: Unit::Nanoseconds, has_zone } => if has_zone { Type::TimestampTzNs(zone) } else { Type::TimestampNs },
                 Meaning::Timestamp { has_zone, .. } => if has_zone { Type::TimestampTz(zone) } else { Type::Timestamp },
-                Meaning::Uuid => Type::Text,
+                Meaning::Uuid => Type::Uuid,
                 Meaning::Unknown => return unknown(&of.name),
             },
             Kind::Other(name) => return unknown(name),

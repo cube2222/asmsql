@@ -64,6 +64,7 @@ pub(crate) mod types;
 pub mod typing;
 mod unnest;
 mod unsigned;
+mod uuids;
 mod values;
 mod walk;
 mod windows;

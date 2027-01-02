@@ -232,7 +232,7 @@ pub(crate) fn can_be_sorted(reading: &Reading) -> bool {
     match &reading.sent {
         _ if !reading.cast.is_empty() || is_open(reading) => false,
         Sent::Value(Kind::Bytes) => matches!(reading.from.0, 25 | 1043),
-        Sent::Value(Kind::Uuid) | Sent::Other(_) => false,
+        Sent::Other(_) => false,
         Sent::Value(_) => true,
     }
 }
@@ -287,6 +287,7 @@ fn extreme(Of { name, sql, reading, is_never_null }: &Of, is_min: bool, has_keys
         _ if reading.ty.is_float() || is_open(reading) => return None,
         // Texts, but no other bytes, and no enums, because these have an order of their own.
         (Sent::Value(Kind::Bytes), from) if !matches!(from, 25 | 1043) => return None,
+        // There's no function for the smallest UUID.
         (Sent::Value(Kind::Uuid) | Sent::Other(_), _) => return None,
         (Sent::Value(Kind::Boolean), _) => ["bool_and", "bool_or"],
         _ => ["min", "max"],

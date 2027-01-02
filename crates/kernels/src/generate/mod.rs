@@ -12,6 +12,5 @@ pub mod lines;
 pub mod lists;
 pub mod snappy;
 pub mod texts;
-pub mod uuid;
 pub mod zones;
 pub mod zstd;

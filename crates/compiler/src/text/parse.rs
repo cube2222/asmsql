@@ -4,7 +4,7 @@
 //! simple version in Rust. They can't fail, because nothing knows yet whether a row matters. Instead, each string gets two numbers: its
 //! value, and 0 or the address of an [`error`]. The code that uses the value looks at both.
 
-use super::{Bytes, TextWork, WorkSize, address, blobs, json, length};
+use super::{Bytes, TextWork, WorkSize, address, blobs, json, length, uuid};
 use crate::{Error, Type, calendar::DAY, front_end::dates, large};
 use kernels::generate::lines::{OfValues, Source, dates::{date, time, timestamp}, moment, numbers, others_before, whole_number};
 use backend::{B16, Builder, Cond, Function, Label, P, Val, Var, X};
@@ -91,7 +91,7 @@ pub unsafe fn error_at(address: u64) -> Error {
 /// goes away from 0. A time zone changes a timestamp to UTC, and without one, it's in the zone of the type. If it becomes a date, that's the one that is written there.
 pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
     // There, they matter.
-    let text = if ty == Type::Blob { text } else { text.trim_ascii() };
+    let text = if matches!(ty, Type::Blob | Type::Uuid) { text } else { text.trim_ascii() };
     let has_day = matches!(ty, Type::Date | Type::Timestamp | Type::TimestampNs | Type::TimestampTz(_) | Type::TimestampTzNs(_));
     if has_day && let Some((day, rest)) = text.split_at_checked(8) && day.iter().all(u8::is_ascii_digit) && rest.first().is_none_or(|byte| b" T".contains(byte)) {
         // `20240131`, as in PostgreSQL. No other date starts like that.
@@ -128,6 +128,7 @@ pub fn parse(text: &[u8], ty: Type) -> Option<i64> {
         // The text itself is the value.
         Type::Json => return json::is_valid(text).then_some(0),
         Type::Blob => return blobs::read(text).map(|_| 0),
+        Type::Uuid => return uuid::read(text).map(|_| 0),
         // Only for constants.
         Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) | Type::Array(_) => unreachable!("it's text already, or a list"),
     };
@@ -187,6 +188,7 @@ pub fn kernel(ty: Type) -> Function {
         Type::Boolean => booleans(),
         Type::Json => json::check_kernel(),
         Type::Blob => blobs::kernel(false),
+        Type::Uuid => uuid::kernel(false),
         Type::Text | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) | Type::Array(_) => unreachable!("it's text already, or never read"),
     }
 }

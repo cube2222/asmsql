@@ -61,8 +61,8 @@ pub fn written(bytes: &[u8]) -> Vec<u8> {
     [&START[..], &Encoding::Hex.simple_encode(bytes)].concat()
 }
 
-/// The bytes that the [kernel](kernel) leaves out. If a text isn't valid, there are none.
-pub fn read_unusual(texts: &[Bytes], results: *mut Bytes, work: &mut TextWork) {
+/// The bytes that a kernel such as [this one](kernel) leaves out. If a text isn't valid, there are none.
+pub fn read_unusual(texts: &[Bytes], results: *mut Bytes, work: &mut TextWork, read: &dyn Fn(&[u8]) -> Option<Vec<u8>>) {
     for (number, text) in texts.iter().enumerate() {
         unsafe {
             let bytes = read(text.bytes()).unwrap_or_default();

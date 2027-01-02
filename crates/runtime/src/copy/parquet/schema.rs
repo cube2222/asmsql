@@ -1,7 +1,7 @@
 //! What a Parquet file says about its columns, and the end of the file with that.
 
 use super::{arrow, index::{PagePlace, of_places}, thrift::Struct};
-use compiler::{SmallInt, StructFields, Type};
+use compiler::{SmallInt, StructFields, Type, UUID_LEN};
 use std::ops::RangeFrom;
 
 /// Numbers in `parquet.thrift`.
@@ -39,6 +39,7 @@ impl Physical {
             Type::Float64 => Physical::Double,
             Type::Text | Type::Blob | Type::Json => Physical::Bytes,
             Type::Interval(_) => Physical::Fixed(12),
+            Type::Uuid => Physical::Fixed(UUID_LEN),
             // Files can't have them as numbers with 64 bits, also if all of them would fit.
             Type::Decimal { digits: digits @ 19.., .. } | Type::LargeDecimal { digits, .. } => Physical::Fixed(bytes_for(digits)),
             Type::List(of) | Type::Array((of, _)) => Physical::of(*of),
@@ -190,6 +191,7 @@ fn leaf(name: &str, ty: Type, repetition: i32, is_text: bool) -> Struct {
         Type::TimestampTzNs(_) => (None, Some(empty().structure(8, of_time(true, nanos)))),
         Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } => decimal(digits, scale),
         Type::Interval(_) => (Some(21), None),
+        Type::Uuid => (None, Some(empty().structure(14, empty()))),
         _ => (None, None),
     };
     let digits = if let Type::Decimal { digits, scale } | Type::LargeDecimal { digits, scale } = ty { Some((scale, digits)) } else { None };

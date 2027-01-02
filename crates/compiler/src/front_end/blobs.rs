@@ -33,11 +33,11 @@ pub fn printed(value: Expr) -> Expr {
     Expr::concat(vec![Expr::text(START), Expr::of_text(TextFunction::Encode(Encoding::Hex), value.as_text(Type::Text))])
 }
 
-/// The bytes that a constant stands for next to a `BLOB`, if it's one.
-pub fn constant(expr: &ast::Expr, scope: &mut dyn Scope) -> Result<Option<Arc<[u8]>>> {
+/// The bytes that a constant stands for next to a `BLOB` or a `UUID`, if it's one.
+pub fn constant(expr: &ast::Expr, ty: Type, scope: &mut dyn Scope) -> Result<Option<Arc<[u8]>>> {
     let value = expression(expr, scope)?;
-    let value = if string(expr).is_some() { types::cast(value, Type::Blob)? } else { value };
-    Ok(if let (Type::Blob, ExprKind::Text(bytes)) = (value.ty, &value.kind) { Some(bytes.bytes().into()) } else { None })
+    let value = if string(expr).is_some() { types::cast(value, ty)? } else { value };
+    Ok(if let ExprKind::Text(bytes) = &value.kind && value.ty == ty { Some(bytes.bytes().into()) } else { None })
 }
 
 /// A constant text next to bytes becomes bytes, too.

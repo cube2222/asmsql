@@ -10,7 +10,7 @@ use crate::{
     types::{DType, Kind, Meaning, Number, Shape, Step, Unit},
     values::{Content, Decoded, Elements, Room, Values},
 };
-use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ListPart, ListQuestion, NumberDictionary, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, broken, require};
+use extension::{BATCH, Bytes, ColumnBatch, ColumnType, ListPart, ListQuestion, NumberDictionary, ROWS_PER_STEP, Result, TEXT_SLACK, TextValues, Texts, Type, UUID_LEN, broken, require};
 use ::kernels::generate::lists::count_of;
 use std::{cell::RefCell, collections::HashMap, ops::Range, ptr::null, sync::Arc};
 
@@ -540,17 +540,10 @@ fn large_decimal(value: i128) -> Vec<u8> {
     [&[if value < 0 { 0 } else { u8::MAX }][..], &(value as u128 ^ 1 << 127).to_be_bytes()].concat()
 }
 
-/// As text, such as `550e8400-e29b-41d4-a716-446655440000`.
+/// A file has it as a list of numbers.
 fn uuid(bytes: &Values, place: Range<usize>) -> Vec<u8> {
-    require(place.len() == 16 && place.clone().all(|i| bytes.is_valid(i)), "a UUID in it isn't complete");
-    let mut text = String::new();
-    for (i, byte) in bytes.as_numbers()[place].iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            text.push('-');
-        }
-        text += &format!("{byte:02x}");
-    }
-    text.into_bytes()
+    require(place.len() == UUID_LEN && place.clone().all(|i| bytes.is_valid(i)), "a UUID in it isn't complete");
+    bytes.as_numbers()[place].iter().map(|byte| *byte as u8).collect()
 }
 
 /// Adds the bytes of a list, see [`Type::List`].

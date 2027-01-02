@@ -9,14 +9,14 @@ const NO_FUNCTIONS: [&str; 11] = ["all", "comprehension", "current_date", "curre
 
 /// Each function takes one of these.
 const ARGUMENTS: &[&str] = &[
-    "", "i", "i, i", "f", "s", "b", "day", "t", "z", "v", "l", "ls", "st", "m", "j", "bytes", "f, f", "b, b", "s, s", "s, i", "i, s", "bytes, i", "day, day", "t, t", "day, i", "l, i", "ls, s", "l, l", "ls, ls", "m, 'a'", "m, m", "j, '$.a'", "j, j", "j, '{a}'",
+    "", "i", "i, i", "f", "s", "b", "day", "t", "z", "v", "l", "ls", "st", "m", "j", "bytes", "id", "f, f", "b, b", "s, s", "s, i", "i, s", "bytes, i", "day, day", "t, t", "day, i", "l, i", "ls, s", "l, l", "ls, ls", "m, 'a'", "m, m", "j, '$.a'", "j, j", "j, '{a}'",
     "'day', t", "'day', day, day", "'day', i, day", "INTERVAL '1 day', t", "t, '%Y'", "s, '%Y'", "s, 'YYYY'", "s, 'a', 'b'", "s, i, i", "s, i, s", "s, 'x', i", "i, i, i", "f, 0.5", "f, f, f, 5", "s, 'a', i, 'b'", "l, x -> x + 1", "l, x -> x > 1", "l, (x, y) -> x + y", "l, i, i",
     "st, a := 1", "a := 1", "'a', i", "j, '$.a', 1", "'UTC', t", "i, 2, 3, 4, 5, 6", "s, 'sha256'", "ls, 'x'", "'x', ls", "ls, [1]", "'5 a'", "s, 1, 2, 'x'", "l, 0.5", "'%d', i", "b, i, i", "'a' IN s", "YEAR FROM t", "l, 'sum'",
 ];
 /// What can come after the brackets.
 const ENDS: &[&str] = &["", " OVER (ORDER BY i)", " WITHIN GROUP (ORDER BY f)"];
 
-const COLUMNS: &str = "1 AS i, 1.5::DOUBLE AS f, 'a' AS s, true AS b, DATE '2024-01-01' AS day, TIMESTAMP '2024-01-01' AS t, TIMESTAMPTZ '2024-01-01' AS z, INTERVAL '1 day' AS v, [1, 2] AS l, ['a'] AS ls, {'a': 1} AS st, MAP {'a': 1} AS m, '{}'::JSON AS j, 'a'::BLOB AS bytes";
+const COLUMNS: &str = "1 AS i, 1.5::DOUBLE AS f, 'a' AS s, true AS b, DATE '2024-01-01' AS day, TIMESTAMP '2024-01-01' AS t, TIMESTAMPTZ '2024-01-01' AS z, INTERVAL '1 day' AS v, [1, 2] AS l, ['a'] AS ls, {'a': 1} AS st, MAP {'a': 1} AS m, '{}'::JSON AS j, 'a'::BLOB AS bytes, 'a0eebc999c0b4ef8bb6d6bb9bd380a11'::UUID AS id";
 
 fn is_known(session: &mut Session, function: &str) -> bool {
     let calls = ENDS.iter().flat_map(|end| ARGUMENTS.iter().take(if end.is_empty() { usize::MAX } else { 3 }).map(move |arguments| format!("DESCRIBE SELECT {function}({arguments}){end} FROM x")));

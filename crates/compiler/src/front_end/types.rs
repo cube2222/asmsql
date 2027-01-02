@@ -1,7 +1,7 @@
 //! The types of results, and conversions between types. Mostly as in DuckDB, except that we don't have integers
 //! with less than 32 or more than 64 bits.
 
-use super::{arrays, blobs, integers, intervals::{self, Interval, is_interval}, json, lists, maps, structs, unsigned, unsupported, zones};
+use super::{arrays, blobs, integers, intervals::{self, Interval, is_interval}, json, lists, maps, structs, unsigned, unsupported, uuids, zones};
 use crate::{
     Arithmetic, Bounds, Column, Comparison, Error, Exact, Expr, ExprKind, FloatFunction, IntervalKind, JsonFunction, Pad, Result, RowFunction, Stretches, Substring, TextFunction, TextList, Trim, Type, ZoneFunction, ZoneKind,
     calendar::DAY, converted as closest, float_order, floats::MOST_DIGITS,
@@ -487,6 +487,7 @@ pub fn cast(value: Expr, ty: Type) -> Result<Expr> {
         (Text, List(of)) if of.is_float() => cast(cast(value, Json)?, ty),
         (List(_), _) | (_, List(_)) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Text, Blob) => blobs::of_text(value),
+        (_, Uuid) | (Uuid, _) => uuids::cast(value, ty, false),
         // Numbers would need an order of their bytes, and engines don't agree on one.
         (_, Blob) => unsupported(format!("casting {} to {ty}", value.ty)),
         (Blob, to) if to != Text => unsupported(format!("casting {} to {to}. `decode(b)` makes a text of it, if it's valid UTF-8", value.ty)),
@@ -540,6 +541,7 @@ pub fn try_cast(value: Expr, ty: Type) -> Result<Expr> {
         (Type::Struct(_), Type::Map(to)) => maps::of_struct(value, *to, true),
         (Type::Json, Type::Map(to)) => maps::of_json(value, *to, true),
         (Type::Struct(_) | Type::Map(_), _) | (_, Type::Struct(_) | Type::Map(_)) => cast(value, ty),
+        (_, Type::Uuid) | (Type::Uuid, _) => uuids::cast(value, ty, true),
         (Type::Text, to) if can_parse(to) => Ok(Expr::parsed_or_null(value, to)),
         (Type::Text, Type::Interval(kind)) => intervals::of_text(value, kind, true),
         (Type::Json, to) if can_parse(to) && to != Type::Text => Ok(Expr::json_or_null(json_cast(to), value)),
@@ -621,6 +623,7 @@ pub fn concat(parts: Vec<Expr>) -> Result<Expr> {
         // The largest power of 10 that fits in 64 bits.
         ty if scale(ty) > 18 => part.large_to_text(),
         Type::Blob => blobs::printed(part),
+        Type::Uuid => Expr::of_text(TextFunction::UuidText, part),
         _ => part,
     };
     Ok(Expr::concat(parts.into_iter().map(text).collect()))
@@ -873,8 +876,14 @@ pub fn compare(op: Comparison, left: Expr, right: Expr) -> Result<Expr> {
         (Type::Json, Type::Json) => {}
         (Type::Json, _) => return json::compare(op, left, right),
         (_, Type::Json) => return json::compare(op.swapped(), right, left),
-        (Type::Blob, Type::Text) => return compare(op, left, cast(right, Type::Blob)?),
-        (Type::Text, Type::Blob) => return compare(op, cast(left, Type::Blob)?, right),
+        (Type::Blob | Type::Uuid, Type::Text) => {
+            let ty = left.ty;
+            return compare(op, left, cast(right, ty)?);
+        }
+        (Type::Text, Type::Blob | Type::Uuid) => {
+            let ty = right.ty;
+            return compare(op, cast(left, ty)?, right);
+        }
         (Type::List(_), Type::List(_)) => return lists::compare(op, left, right),
         (Type::Time, Type::TimeNs) | (Type::TimeNs, Type::Time) => return compare(op, as_time(left, Type::TimeNs), as_time(right, Type::TimeNs)),
         (Type::Interval(a), Type::Interval(b)) if [a, b] != [IntervalKind::Days; 2] => return intervals::compare(op, left, right),
@@ -1468,7 +1477,7 @@ pub fn same_type_in_rows(values: Vec<Expr>) -> Result<Vec<Expr>> {
         let kind = intervals::common_kind(values.iter());
         return values.into_iter().map(|value| intervals::as_kind(value, kind)).collect();
     }
-    let ty = common_of(values.iter(), |a, b| if [a, b].contains(&Type::Text) && ![a, b].contains(&Type::Blob) { Ok(Type::Text) } else { common(a, b) })?;
+    let ty = common_of(values.iter(), |a, b| if [a, b].contains(&Type::Text) && ![Type::Blob, Type::Uuid].iter().any(|ty| [a, b].contains(ty)) { Ok(Type::Text) } else { common(a, b) })?;
     values.into_iter().map(|value| cast(value, ty)).collect()
 }
 

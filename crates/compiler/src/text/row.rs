@@ -14,7 +14,7 @@ use super::{
     substring::{branch_if_not_ascii, part, walk},
     translate, uuid,
 };
-use crate::{Bounds, ColumnType, IntervalKind, Type, large::{self, LargeFunction}};
+use crate::{Bounds, ColumnType, IntervalKind, Type, UUID_LEN, large::{self, LargeFunction}};
 use backend::{Builder, Cond, Function, P, Val, Var, X};
 use std::{array::from_fn, mem::offset_of, ops::Range, slice::from_raw_parts};
 
@@ -54,7 +54,7 @@ pub enum RowFunction {
     Gcd,
     /// How many characters are different between two texts, see [`distance`].
     Levenshtein,
-    /// 128 random bits as [text](uuid).
+    /// A [UUID](uuid), given both halves as numbers with the same order.
     Uuid,
 }
 
@@ -209,6 +209,7 @@ impl RowFunction {
             RowFunction::Interval => Type::Interval(IntervalKind::Parts),
             RowFunction::LargeInterval => Type::Interval(IntervalKind::Large),
             RowFunction::Json(_) => Type::Json,
+            RowFunction::Uuid => Type::Uuid,
             _ => Type::Text,
         }
     }
@@ -243,7 +244,7 @@ impl RowFunction {
             RowFunction::List { of, kind } => kind.work_size(of, values, rows.len()),
             RowFunction::Large(function) if function.ty().is_text() => rows.len() * function.longest() + NEW_TEXT_SLACK,
             RowFunction::Interval | RowFunction::LargeInterval => rows.len() * intervals::LARGE + NEW_TEXT_SLACK,
-            RowFunction::Uuid => rows.len() * uuid::LEN + NEW_TEXT_SLACK,
+            RowFunction::Uuid => rows.len() * UUID_LEN + NEW_TEXT_SLACK,
             RowFunction::Json(change) => rows.map(|row| unsafe { longest_changed(change, row) }).sum::<usize>() + NEW_TEXT_SLACK,
             _ => 0,
         }
@@ -319,7 +320,7 @@ impl RowFunction {
             RowFunction::Large(function) => function.apply_text(&large_values(texts, numbers)),
             RowFunction::Interval => intervals::simple_pack([numbers[0], numbers[1], numbers[2]]),
             RowFunction::LargeInterval => intervals::simple_pack_large([numbers[0], numbers[1], numbers[2]]),
-            RowFunction::Uuid => uuid::simple([numbers[0], numbers[1]]),
+            RowFunction::Uuid => uuid::from_numbers([numbers[0], numbers[1]]).to_vec(),
             RowFunction::Json(change) => change.apply(texts),
             RowFunction::Position | RowFunction::Like(_) | RowFunction::Gcd | RowFunction::Levenshtein => unreachable!("the result is a number"),
         }

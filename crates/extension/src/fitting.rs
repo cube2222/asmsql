@@ -33,6 +33,8 @@ pub fn common_type(left: Type, right: Type) -> Option<Type> {
         // Any text can stay what it is, but not all of it is JSON.
         (Type::Text, Type::Json) | (Type::Json, Type::Text) => Type::Text,
         (Type::Text, Type::Blob) | (Type::Blob, Type::Text) => Type::Blob,
+        // Most texts next to one stand for one.
+        (Type::Text, Type::Uuid) | (Type::Uuid, Type::Text) => Type::Uuid,
         (Type::List(left), Type::List(right)) => return common_type(*left, *right).map(Type::list),
         (Type::Array((left, len)), Type::Array((right, other))) if len == other => return common_type(*left, *right).map(|of| Type::array(of, *len)),
         // With different lengths, or next to a list, it can have any. That's as with `vector(768)` in PostgreSQL.
@@ -112,9 +114,11 @@ fn can_cast(from: Type, to: Type) -> bool {
     match (from, to) {
         _ if from == to => true,
         (_, Text) | (Text, _) => true,
-        (Blob, _) | (_, Blob) | (_, Json) => false,
+        (Blob, Uuid) | (Uuid, Blob) => true,
+        (Blob, _) | (_, Blob) | (Uuid, _) | (_, Json) => false,
         // It's parsed.
         (Json, _) => true,
+        (_, Uuid) => false,
         (Boolean, _) => is_number(to),
         (_, Boolean) => is_number(from),
         // A date is the number of days since 1970.

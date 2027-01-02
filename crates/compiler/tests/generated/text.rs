@@ -5,7 +5,7 @@ use backend::{Builder, Kernel, P, Pool};
 use compiler::{
     Bytes, CalculatedRegex, Case, ColumnType, CompareFn, Comparison, ConstantText, DigestKind, Encoding, CsvField, Error, MISSING, NO_MATCH, Nulls, NumberFormat, Pad,
     Pattern, Regex, RegexBuffers, Replace, RowFunction, SEPARATOR, Substring, TEXT_SLACK, TextEnd, TextFn, TextForms, TextFunction, TextList, TextNumbers, TextRange,
-    TextWork, Translate, Trim, Type, WorkSize, Zone, blobs, compare_columns, compare_texts, error_at, parse_text, run_text,
+    TextWork, Translate, Trim, Type, WorkSize, Zone, blobs, compare_columns, compare_texts, error_at, parse_text, run_text, uuid,
 };
 use random::samples::strings;
 use std::{ops::Range, ptr::null_mut};
@@ -631,6 +631,56 @@ fn uuids() {
     }
 }
 
+/// The bytes of a UUID, as text and back. All ways to write one give the same bytes, and the kernel reads the usual two.
+#[test]
+fn texts_of_uuids() {
+    let mut random = Random(24);
+    for round in 0..300 {
+        let all: Vec<[u8; 16]> = (0..40).map(|_| [random.next().to_le_bytes(), random.next().to_le_bytes()].concat().try_into().unwrap()).collect();
+        // Null is empty.
+        let bytes: Vec<Vec<u8>> = all.iter().map(|bytes| if random.below(9) == 0 { vec![] } else { bytes.to_vec() }).collect();
+        let views = Views::new(&bytes, &mut random);
+        check(&TextFunction::UuidText, &bytes, &views, round % 8 == 0, |text| !text.is_empty());
+        check(&TextFunction::SecondHalf, &bytes, &views, round % 8 == 0, |text| !text.is_empty());
+
+        let is_usual = round % 2 == 0;
+        let texts: Vec<Vec<u8>> = all.iter().map(|bytes| {
+            let text = uuid::written(bytes);
+            let text = if random.below(3) == 0 { text.to_uppercase() } else { text };
+            let text = if random.below(3) == 0 { text.replace('-', "") } else { text };
+            let mut text = if is_usual || random.below(4) > 0 { text } else { format!("{{{text}}}") }.into_bytes();
+            if !is_usual && random.below(2) == 0 {
+                let (at, other) = (random.below(text.len()), b"gG/:@`-{} \0\x80\xff0f"[random.below(15)]);
+                match random.below(3) {
+                    0 => text[at] = other,
+                    1 => text.insert(at, other),
+                    _ => _ = text.remove(at),
+                }
+            }
+            text
+        }).collect();
+        let views = Views::new(&texts, &mut random);
+        check(&TextFunction::ReadUuid, &texts, &views, is_usual, |_| true);
+        let function = TextFunction::Parse { ty: Type::Uuid, explains: true };
+        let kernel = Kernel::new(&function.generate().allocate(Pool::ALL));
+        let mut memory = vec![0u8; function.work_size(texts.iter().map(Vec::len)).strings];
+        let mut work = TextWork { strings: memory.as_mut_ptr(), stack: null_mut(), bitmap: null_mut() };
+        let mut results = vec![[7u64; 2]; texts.len()];
+        unsafe { run_text(&function, kernel.function(), || unreachable!("it has no other one"), &views.views[..texts.len()], results.as_mut_ptr().cast(), &mut work) };
+        for ((text, bytes), [_, error]) in texts.iter().zip(&all).zip(results) {
+            let context = String::from_utf8_lossy(text);
+            assert_eq!(error == 0, uuid::read(text).is_some(), "{context}");
+            assert!(!is_usual || uuid::read(text) == Some(*bytes), "{context}");
+        }
+    }
+    // Any other byte at any place.
+    let text = b"0b7e1a3c-52f4-4c1d-9a6e-3f0d2b8c7e55";
+    for at in 0..text.len() {
+        let texts: Vec<Vec<u8>> = (0..=u8::MAX).map(|byte| [&text[..at], &[byte], &text[at + 1..]].concat()).collect();
+        check(&TextFunction::ReadUuid, &texts, &Views::new(&texts, &mut random), false, |_| true);
+    }
+}
+
 /// Characters that are often in these texts, and sometimes others.
 fn characters(texts: &[Vec<u8>], random: &mut Random) -> String {
     let there: Vec<char> = texts.iter().flat_map(|text| String::from_utf8(text.clone()).unwrap().chars().collect::<Vec<_>>()).collect();
@@ -846,7 +896,7 @@ fn written(ty: Type, usual: bool, random: &mut Random) -> String {
             let after = if random.below(2) == 0 { format!(".{}", digits(random, 9)) } else { String::new() };
             format!("{:02}:{:02}:{:02}{after}", random.below(24), random.below(60), random.below(60))
         }
-        Type::Text | Type::Blob | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) | Type::Array(_) => unreachable!(),
+        Type::Text | Type::Blob | Type::Uuid | Type::Json | Type::Interval(_) | Type::List(_) | Type::LargeDecimal { .. } | Type::Struct(_) | Type::Map(_) | Type::Small(_) | Type::Array(_) => unreachable!(),
     };
     if usual {
         return text;

@@ -110,9 +110,10 @@ const NAMES: &[(&str, &str)] = &[
     ("to_json_string(a)", "to_json(a)::VARCHAR"),
     // Identifiers
     ("newid()", "gen_random_uuid()"),
-    ("generate_uuid()", "gen_random_uuid()"),
     ("uuid_generate_v4()", "gen_random_uuid()"),
-    ("uuid_string()", "gen_random_uuid()"),
+    // In BigQuery and Snowflake, these are texts.
+    ("generate_uuid()", "gen_random_uuid()::VARCHAR"),
+    ("uuid_string()", "gen_random_uuid()::VARCHAR"),
 ];
 
 /// Other names for units in SQL Server and Snowflake.

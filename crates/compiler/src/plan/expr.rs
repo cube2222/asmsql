@@ -428,6 +428,7 @@ impl Expr {
             Type::Json => text.as_text(ty),
             // Its value is no number.
             Type::Blob => Expr::of_text(TextFunction::ReadBytes, text),
+            Type::Uuid => Expr::of_text(TextFunction::ReadUuid, text),
             _ => Expr::of_text(TextFunction::Parse { ty, explains }, text),
         }
     }

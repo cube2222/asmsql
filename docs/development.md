@@ -55,7 +55,7 @@ A query needs 2 to 3 MB of the program's 36 MB. So release builds put the functi
 
 - **`scripts/first_functions/list.txt`** says which ones these are, and `scripts/lld-cc.sh` tells the linker. It's only a hint. A function that isn't in there works as well, but is read on its own. So the list can be older than the code: after a day with very many changes, 6% of its functions were gone.
 - **`scripts/first_functions/remake.py <program>`** makes it again in two minutes, on Linux. With `--check`, it only says how many functions are missing.
-- **On the Mac, nobody has tried it yet.** `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$PWD/scripts/lld-cc.sh cargo build --release` should do the same there. After `sudo purge`, compare `time asmsql --no-init 'SELECT 1'` with a usual build. If it helps, the same line belongs into `.cargo/config.toml`.
+- **It also works on the Mac:** on a MacBook Air with an M4, a cold start takes 45 instead of 73 ms (medians of 10 rounds in turns, with `sudo purge` before each), and a warm one as long as before. 90% of the functions in the list are within 8.8 MB there, instead of 32.7. Nobody has looked into why the others are still spread out.
 - **To measure it,** take the program out of memory with `posix_fadvise(DONTNEED)` after `fdatasync`, and look at the page faults and the bytes read (`getrusage`), not only at the time. That doesn't work while the program is running, or for a file that was just written.
 
 ## Measuring

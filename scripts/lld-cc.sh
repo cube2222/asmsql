@@ -4,8 +4,8 @@
 #
 # Debug information is compressed, so much less has to be written after each change. It has to be zlib: with zstd, backtraces have no line numbers, because Rust's library can't read it.
 #
-# In release builds of `asmsql`, the functions that most queries need come first, so that it starts faster if it isn't in memory yet. See `first_functions/remake.py`. Apple's linker can do that as
-# well, but nobody has tried it there: `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$PWD/scripts/lld-cc.sh cargo build --release`.
+# In release builds of `asmsql`, the functions that most queries need come first, so that it starts faster if it isn't in memory yet. See `first_functions/remake.py`. That's also so on the Mac, where
+# everything else is linked as usual.
 #
 # All other release builds still use the system's linker.
 here=$(dirname "$0")/first_functions
@@ -44,4 +44,5 @@ case $output in
     ;;
   */release/*) exec cc "$@" ;;
 esac
+[ "$(uname)" = Darwin ] && exec cc "$@"
 exec cc -fuse-ld=lld -Wl,--compress-debug-sections=zlib -B"$(dirname "$(command -v rust-lld)")/gcc-ld" "$@"

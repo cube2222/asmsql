@@ -16,7 +16,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 **Running now:** why three queries of TPC-DS got slower. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and first a query that needs more than its memory limit in one of 60 runs. And [the type `FLOAT[n]`](workdocs/fixed-arrays.md).
 
-**The whole suite** passed on 2027-01-02, with 1,579 tests, after the interactive mode. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
+**The whole suite** passed on 2027-01-02, with 1,596 tests, after the small changes that Kuba had agreed to, and remembering how PostgreSQL servers let us in. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
 **The last long run of the random tests** was on 2027-01-02, on the interactive mode. It found the query above, and otherwise only tests that were too strict. The next one comes after a few more merges.
 

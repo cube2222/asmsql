@@ -102,6 +102,7 @@ mod web;
 mod web_server;
 mod windows;
 mod without_formats;
+mod words;
 mod zones;
 
 use std::alloc::{GlobalAlloc, Layout, System};

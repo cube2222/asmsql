@@ -52,7 +52,7 @@ impl Drop for Running {
 
 fn main() {
     if let [_, ask, sql] = &std::env::args().collect::<Vec<_>>()[..] && ask == "query" {
-        clean_up_at_signals();
+        clean_up_at_signals(|_| false);
         let result = Engine::new(Options::default()).with_source(Source).run_all(sql, &Cancel::new(), |_| {});
         println!("went on after the query: {:?}", result.map_err(|error| error.to_string()));
         return;

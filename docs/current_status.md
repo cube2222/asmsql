@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** the second half of [the interactive mode](workdocs/interactive.md), why three queries of TPC-DS got slower, and the small changes that Kuba agreed to.
+**Running now:** why three queries of TPC-DS got slower, and the small changes that Kuba agreed to.
 
 **The whole suite** passed on 2027-01-02, with 1,563 tests, after sessions, tables in a terminal, and short runs of dictionary codes in one step each. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
@@ -24,7 +24,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 
 1. What's running now.
 2. Why Q72, Q21 and Q62 of TPC-DS [got slower](benchmarks-large.md#what-has-changed-since). For Q72, it's probably one of three changes to joins with two inequalities: `5d5659ef`, `7b7c718c` or `51269660`. It also shows with a single core, so it doesn't need the large machine. Grouping on many cores does, and comes when it runs the next time.
-3. [The interactive mode](#step-15-an-interactive-mode). The Homebrew tap is done, and only has to be tried on a Mac. After that, remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
+3. The [interactive mode](architecture/overview.md) and the Homebrew tap are done. Both have to be tried on a Mac: option and cmd with the arrows and backspace in Terminal.app, iTerm2 and Ghostty, `asmsql > file`, Ctrl-C during a long query, Ctrl-Z and `fg`, and `crates/cli/tests/session.rs`. Next comes remembering how a PostgreSQL server lets us in, which Kuba agreed to (without any password or key, and never with less encryption than the URL asks for).
 4. Four small changes that Kuba agreed to: there's no type `JSONB` anymore, and none of the eight functions with `jsonb_`, and the error says to write `json`. The same name twice in a subquery is an error, `COPY` waits for the disk if it replaces a file, and a limit for the disk with `--spill`. Also two mistakes with broken Parquet files: a join that doesn't end (`BROKEN_SEED=508641 BROKEN_FILES=1`), and a panic in `optimizer/large_decimals.rs:237`.
 5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
 6. The type `FLOAT[768]`, and then a type for UUIDs.
@@ -63,15 +63,6 @@ Where our lead comes from, and what's left, is [measured](research/20261230-wher
 - **[Arrays with a fixed length](workdocs/fixed-arrays.md#the-state-of-step-3),** such as `FLOAT[768]`. (Kuba) Distances between vectors are fast by now, and only the type is left. A draft that was never compiled is the parked commit `bf887e96`.
 - **All filters in one kernel.** Try whether that helps.
 - **The approach of the [FNV project](research/20261228-generating-code.md#lessons-from-the-fnv-project)** for a kernel that waits for its own results, once profiling shows which one.
-
-### Step 15: An interactive mode
-
-The [design](workdocs/interactive.md) is written. As in DuckDB and DataFusion, once everything else here is done. (Kuba, 2026-12-30) `asmsql` without any statement starts it, instead of showing the usage.
-
-- **Everything lasts for the session:** views, temporary tables, attached databases and their connections, generated code, and the footers of files, as long as these haven't changed. So macros and `SHOW TABLES` make sense then.
-- **Editing:** a history, statements over several lines until the `;`, and the tab key for names of files, columns and functions. Ctrl-C stops the query, and not the program.
-- **Results are aligned tables,** with types, the number of rows and the time, and only the first and last rows of long ones. Single calls do that as well if their output goes to a terminal. In files and pipes, it's still tabs. (Kuba)
-- `init.sql` runs once at the start.
 
 ### Later, without an order
 

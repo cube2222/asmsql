@@ -4,7 +4,7 @@ use crate::common::{Directory, make_engine};
 use crate::scripts::{engine, results_in};
 use extension::{BoxFuture, FileFormat, GivenOption, Names, NewTable, OpenFile, Opener, Storage, Table, WrongOption};
 use parquet::{ParquetFormat, ParquetOptions};
-use runtime::{Engine, Options, Session};
+use runtime::{Cancel, Engine, Init, Options, Session};
 use std::{
     collections::BTreeSet,
     fs,
@@ -244,6 +244,37 @@ fn files_are_opened_again_if_they_have_changed() {
 
     // Within a script, nothing changes, unless it writes files itself.
     assert_eq!(run("SELECT count(*) AS n FROM '~/all/0?.counted'; SELECT count(*) AS n FROM '~/all/0?.counted'"), ("n: 92".into(), 1));
+}
+
+/// Another thread can open files before a script needs them, and knows what the session has made. It never asks anything of another machine, and leaves pipes alone.
+#[test]
+fn opening_files_beside_a_session() {
+    let files = Files::new("beside", 1 << 30);
+    (0..3).for_each(|i| files.write(&format!("{i}.counted"), i..i + 5));
+    thread::sleep(TOO_RECENT);
+    let pipe = files.folder.0.join("pipe.counted");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    // Whoever asks for something there has to connect first.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/x.counted", server.local_addr().unwrap());
+    let mut session = files.engine.session();
+    session.start(&Init { name: "init.sql".into(), sql: format!("CREATE VIEW far AS SELECT 1 AS a UNION ALL FROM '{url}'") }).unwrap();
+    session.run("CREATE VIEW v AS SELECT 1 AS \"b c\"; CREATE TABLE t AS SELECT 1 AS x, 2 AS y", &Cancel::new(), |_| {}).unwrap();
+
+    let beside = session.beside();
+    assert_eq!(beside.tables(), ["far", "t", "v"]);
+    let columns = |table: &str| thread::scope(|scope| scope.spawn(|| beside.columns(&table.replace('~', &files.folder.0.display().to_string()), &Cancel::new())).join().unwrap());
+    for (table, expected) in [("v", &["b c"][..]), ("T", &["x", "y"]), ("range(5) AS r(z)", &["z"]), ("'~/?.counted'", &["a"]), ("read_counted('~/0.counted')", &["a"])] {
+        assert_eq!(columns(table).as_deref(), Some(&expected.iter().map(|name| name.to_string()).collect::<Vec<_>>()[..]), "{table}");
+    }
+    for table in ["far", &format!("'{url}'"), &format!("read_counted(['~/0.counted', '{url}'])"), "'s3://bucket/x.counted'", "'/dev/stdin'", "'~/pipe.counted'", "nothing", "'nothing.counted'", "(SELECT"] {
+        assert_eq!(columns(table), None, "{table}");
+    }
+    assert_eq!(server.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    // All of them are open already.
+    let (result, opened) = files.run(&mut session, "SELECT sum(a) FROM '~/?.counted' WHERE a < 100");
+    assert_eq!((result.contains("45"), opened), (true, 0), "{result}");
 }
 
 /// If there isn't enough room, what was used longest ago goes first.

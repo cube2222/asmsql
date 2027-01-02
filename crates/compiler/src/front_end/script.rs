@@ -113,6 +113,11 @@ impl Names {
         }
     }
 
+    /// What a query can have in `FROM`, or before the name of a table.
+    pub fn all(&self) -> impl Iterator<Item = &String> {
+        self.views.values().map(|view| &view.name).chain(&self.tables).chain(&self.attached)
+    }
+
     fn add(&mut self, view: Arc<View>) {
         self.count = self.count.max(view.number);
         self.views.insert(view.name.to_lowercase(), view);

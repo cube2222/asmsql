@@ -58,6 +58,26 @@ year	orders	median_price
 1996	46014	144277.615
 ```
 
+Without a statement, it starts a session, where views, temporary tables, and what it knows about files stay until the end. The tab key completes names of columns, tables and files:
+
+```
+~> asmsql
+asmsql 0.1.0, .help shows what there is besides SQL
+> CREATE VIEW urgent AS FROM 'orders.parquet' WHERE o_orderpriority = '1-URGENT';
+> SELECT year(o_orderdate) AS year, count(*) AS orders, median(o_totalprice) AS median_price
+FROM urgent GROUP BY ALL ORDER BY year LIMIT 3;
+   year │ orders │ median_price
+ BIGINT │ BIGINT │       DOUBLE
+────────┼────────┼──────────────
+   1992 │  45330 │   144195.885
+   1993 │  45363 │    144947.94
+   1994 │  45877 │    144406.49
+3 rows, 5.43 ms
+>
+```
+
+Statements can also come from a file, with `asmsql -f report.sql` or `asmsql < report.sql`.
+
 Queries are planned further while they run, so `EXPLAIN ANALYZE` first shows the query, and then what was done and when:
 
 ```

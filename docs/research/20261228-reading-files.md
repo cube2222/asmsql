@@ -98,6 +98,25 @@ So `asmsql` makes room for 16,384 files at its start, which takes 8 µs. Connect
 
 Source: the first table comes from a small C program that wasn't kept
 
+### The second query of a session
+
+In a session, footers and generated kernels are still there for the next query, and [files are opened while somebody types](../architecture/reading-files.md). Best of 5 sessions in ms, as each tool says it, for a file of ClickBench with a million rows, and for the same rows in 500 files with 105 columns each:
+
+| | First, entered at once | First, typed | Again | DuckDB, first | Again | DataFusion, first | Again |
+|---|---|---|---|---|---|---|---|
+| **One file:** three sums | 1.5 | 1.3 | 0.9 | 4 | 3 | 4 | 3 |
+| The 10 most frequent phrases | 3.0 | 3.1 | 2.4 | 7 | 5 | 8 | 6 |
+| One user | 0.7 | 0.7 | 0.4 | 2 | 1 | 4 | 2 |
+| **500 files:** three sums | 7.0 | 4.8 | 4.2 | 37 | 28 | 85 | 68 |
+| The 10 most frequent phrases | 6.3 | 5.5 | 4.1 | 40 | 30 | 97 | 79 |
+| One user | 4.3 | 2.3 | 1.8 | 38 | 29 | 79 | 83 |
+
+- **With many files, opening them is a large part of the first query,** and most of that is gone if the enter key comes 0.3 seconds after the name of the files. With a single file, there's hardly anything to save.
+- **Generated code is a part of the rest.** For the three sums over one file, it's 6 kernels in 0.3 ms the first time, and 2 in 0.1 ms after that (`.timing`). The query for one user generates none, and we haven't looked at what else gets faster there.
+- DuckDB and DataFusion only show whole milliseconds.
+
+Source: measured on 2027-01-02 with `89250c84`, DuckDB 2.0.1 and DataFusion 56.0.0, on the Graviton5 with 8 cores and nothing else running. Our sessions ran in a pseudo terminal, and the others got the same queries from a pipe. The script wasn't kept
+
 ## Snappy
 
 ### Why it's slow

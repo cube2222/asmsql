@@ -68,7 +68,7 @@ impl Reader for Silent {
 
 fn main() {
     if std::env::args().nth(1).is_some_and(|arg| arg == "query") {
-        clean_up_at_signals();
+        clean_up_at_signals(|_| false);
         let engine = Engine::new(Options::default()).with_source(Silent);
         let mut session = engine.session();
         let scripts = if std::env::args().nth(2).is_some() { vec!["ATTACH 'silent://x' AS s", "SELECT sum(a) FROM s.t"] } else { vec!["ATTACH 'silent://x' AS s; SELECT sum(a) FROM s.t"] };

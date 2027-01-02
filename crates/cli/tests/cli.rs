@@ -8,8 +8,15 @@ use std::{
     ptr::null_mut,
 };
 
+/// Without the settings of whoever runs the tests.
+fn tool() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_asmsql"));
+    command.env("HOME", "/nothing").env_remove("XDG_CONFIG_HOME").env_remove("XDG_STATE_HOME");
+    command
+}
+
 fn asmsql(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_asmsql")).args(args).output().unwrap()
+    tool().args(args).output().unwrap()
 }
 
 fn data(name: &str) -> String {
@@ -22,7 +29,7 @@ fn in_terminal(columns: u16, has_colors: bool, args: &[&str]) -> String {
     let mut size = libc::winsize { ws_row: 50, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 };
     assert_eq!(unsafe { libc::openpty(&mut ours, &mut theirs, null_mut(), null_mut(), &mut size) }, 0);
     let (mut ours, theirs) = unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_asmsql"));
+    let mut command = tool();
     command.args(args).env("TERM", "xterm").env("NO_COLOR", if has_colors { "" } else { "1" });
     let mut child = command.stdout(Stdio::from(theirs.try_clone().unwrap())).stderr(Stdio::from(theirs)).spawn().unwrap();
     // It has the other side as well, and there's only an end once nobody has that anymore.
@@ -129,7 +136,6 @@ fn errors() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(String::from_utf8(output.stderr).unwrap(), message);
     }
-    assert_eq!(asmsql(&[]).status.code(), Some(2));
     for (option, expected) in [("--help", "usage: asmsql "), ("-h", "usage: asmsql "), ("--version", "asmsql 0."), ("-V", "asmsql 0.")] {
         let output = asmsql(&[option]);
         assert!(output.status.success() && String::from_utf8(output.stdout).unwrap().starts_with(expected), "{option}");
@@ -142,7 +148,7 @@ fn what_runs_before_each_call() {
     let file = home.join(".config/asmsql/init.sql");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let run = |args: &[&str]| {
-        let Output { stdout, stderr, .. } = Command::new(env!("CARGO_BIN_EXE_asmsql")).args(args).env("HOME", &home).env_remove("XDG_CONFIG_HOME").output().unwrap();
+        let Output { stdout, stderr, .. } = tool().args(args).env("HOME", &home).output().unwrap();
         String::from_utf8([stderr, stdout].concat()).unwrap()
     };
     let write = |sql: &str, mode: u32| {
@@ -156,7 +162,7 @@ fn what_runs_before_each_call() {
     assert_eq!(run(&["SELECT sum(a) AS x FROM numbers"]), "x\n10\n");
     assert_eq!(run(&["SELECT * FROM wrong"]), format!("error: in the view `wrong` of {}: there is no column `b`\n", file.display()));
     assert_eq!(run(&["--no-init", "SELECT sum(a) AS x FROM numbers"]), "error: there is no table `numbers`\n");
-    let moved = Command::new(env!("CARGO_BIN_EXE_asmsql")).arg("SELECT sum(a) AS x FROM numbers").env("XDG_CONFIG_HOME", home.join(".config")).env("HOME", "/nothing").output().unwrap();
+    let moved = tool().arg("SELECT sum(a) AS x FROM numbers").env("XDG_CONFIG_HOME", home.join(".config")).output().unwrap();
     assert_eq!(String::from_utf8(moved.stdout).unwrap(), "x\n10\n");
     write("CREATE VIEW numbers AS\nSELEC 7", 0o644);
     let error = run(&["SELECT 1"]);
@@ -222,7 +228,7 @@ fn file_names_without_quotes() {
     let folder = std::env::temp_dir().join(format!("cli-test-names-{}", std::process::id()));
     std::fs::create_dir_all(folder.join("logs")).unwrap();
     let run = |sql: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_asmsql")).current_dir(&folder).arg(sql).output().unwrap();
+        let output = tool().current_dir(&folder).arg(sql).output().unwrap();
         String::from_utf8(if output.status.success() { output.stdout } else { output.stderr }).unwrap()
     };
     let files = ["orders.parquet", "items.json", "orders.csv", "orders.jsonl", "orders.ndjson", "orders.tsv", "orders.csv.gz", "orders.json.zst", "order.csv", "table.json", "my-file.csv", "2024.csv", "logs/a.csv"];

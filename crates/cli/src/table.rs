@@ -11,7 +11,7 @@
 //!
 //! Of long results, only the first and last rows are there, and nothing else of them becomes text. Of wide ones, long texts are cut, and if that isn't enough, columns in the middle are left out.
 
-use crate::Unprinted;
+use crate::print::Unprinted;
 use runtime::{QueryResult, ResultKind, Type, grouped};
 use std::{
     env,

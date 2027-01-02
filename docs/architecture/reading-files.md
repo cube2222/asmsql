@@ -61,6 +61,8 @@ with help:     ────────────►  ───────►
 
 **In a session, a file is only opened again if it has changed** (`runtime/src/kept.rs`). Each script finds its files again, and compares their versions: for local ones, that's the size, the times and the number of the file, and for S3, what the listing says. What stays is what a format has found out, such as a footer, and of files on S3 also the small ones as a whole. That's limited to a sixteenth of the machine's memory. Local files themselves are never kept open, because then deleting one wouldn't free its place on the disk.
 
+**They're opened while somebody still types.** Once the name of a local file is complete in a statement, another thread opens it, and keeps what it finds in the same place (`Beside` in `runtime/src/session.rs`). So the statement can start with that, and the tab key knows the columns. It never does that for anything on S3 or the web, because requests can cost money, and not for pipes, because they can only be read once. That also goes for views that use one of these.
+
 **Folders such as `year=2024/` are columns,** and so is the name of the file as `filename`, which isn't a part of `*` (`runtime/src/file_columns.rs`). They come after the columns of the files, and each file has a single value for them. So they're known like the bounds in a footer, also for joins, `min` and `ORDER BY` with `LIMIT`. The names of all files decide about their types, or of those in folders that a filter needs.
 
 **Each row also has a number that no other one has:** the file together with its place in a Parquet file, or with the byte where its line starts. That's a column as well, but without a name, and it's only made if a query has [random numbers](../../crates/compiler/src/front_end/random.rs).

@@ -2,6 +2,9 @@
 //!
 //! While they are written, they have another name in the same folder. They only get their own at the end, so nobody ever sees half of one, and those that were there before stay
 //! as they are until then. If something fails, the unfinished ones are removed.
+//!
+//! A new file that replaces another one has to be on the disk before it gets the name. Usually, the system writes it at some time in the next seconds, and then a power failure could leave the
+//! name with a file that's empty. Without an old one, there's nothing to lose, and waiting for the disk would make many small files much slower.
 
 use super::{Files, partitions::Partitions};
 use crate::{Error, Result};
@@ -207,18 +210,41 @@ impl Files for NewFiles {
         let Some(Places { unfinished, finished }) = &self.places else { return Ok(()) };
         // If a folder was there before, the new files are in there already, and only have to be moved.
         let is_inside = matches!(self.kind, Kind::Folder(_)) && unfinished.parent() == Some(finished);
-        if is_inside { move_all(unfinished, finished) } else { fs::rename(unfinished, finished) }.map_err(|source| self.error(source))
+        let moved = if is_inside { move_all(unfinished, finished) } else { move_one(unfinished, finished).and_then(|replaces| if replaces { wait_for_disk(parent(finished)) } else { Ok(()) }) };
+        moved.map_err(|source| self.error(source))
     }
 }
 
 /// Moves everything in a folder to another one. Folders that are there already get what's new.
 fn move_all(from: &Path, to: &Path) -> io::Result<()> {
+    let mut replaces_any = false;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
-        let to = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() && to.is_dir() { move_all(&entry.path(), &to)? } else { fs::rename(entry.path(), &to)? }
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type()?.is_dir() && to.is_dir() { move_all(&from, &to)? } else { replaces_any |= move_one(&from, &to)? }
     }
-    Ok(())
+    if replaces_any { wait_for_disk(to) } else { Ok(()) }
+}
+
+/// Gives something its name. Returns whether that replaces a file. Then the new one is on the disk already, but the name only once the [folder](wait_for_disk) is as well.
+fn move_one(from: &Path, to: &Path) -> io::Result<bool> {
+    let replaces = to.is_file();
+    if replaces {
+        wait_for_disk(from)?;
+    }
+    fs::rename(from, to)?;
+    Ok(replaces)
+}
+
+/// Returns once all of a file is on the disk, or the names in a folder. On macOS, this also empties the cache of the disk itself.
+fn wait_for_disk(path: &Path) -> io::Result<()> {
+    // Nobody may read some files, but whoever has just written one can do that again.
+    let opened = if path.is_dir() { File::open(path) } else { OpenOptions::new().append(true).open(path) };
+    match opened?.sync_all() {
+        // Some network drives can't do that.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => Ok(()),
+        result => result,
+    }
 }
 
 impl Folder {

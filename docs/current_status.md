@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** [cold runs](workdocs/cold-runs.md), where no file is in memory yet: the program starts faster now, and ClickBench Q24 is next. What's left for [spilling](workdocs/spilling.md#whats-left-to-do) waits until then, so that the cold runs get more of the machine. (Kuba)
+**Running now:** [cold runs](workdocs/cold-runs.md), where no file is in memory yet, which is about to be merged, what's left for [spilling](workdocs/spilling.md#whats-left-to-do), and deciding better when to [group before a join](research/20261228-planning.md).
 
 **The whole suite** passed on 2027-01-02, with 1,608 tests, after the type for UUIDs and the faster start of the program. `spilling::texts_of_groups_in_groups` fails in about 5% of all runs on a busy machine, because it needs more than its memory limit. That's fixed in the work on spilling, which isn't merged yet. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
@@ -32,7 +32,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 8. [ClickBench by its own rules](clickbench.md) has shown that we're slower than DuckDB and ClickHouse if nothing is in memory yet, which Kuba pointed out. Nearly all of that is from [two causes](workdocs/cold-runs.md): loading our own program, and Q24. After that, grouping before joins, if tokens permit.
 9. After the limit is reset on January 7: reading a pipe without keeping it in memory, `VARIANT` columns of Parquet files as JSON (Kuba), and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.
 
-**At most three agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used.
+**At most three agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used: it was 63% on 2027-01-02 at 13:20 UTC.
 
 **Steps 1 to 5, 7, 9 to 12 and 14 are done:** the features that were missing for everyday queries, all types, files in and out, long runs of random tests, and [extensions](architecture/extensions.md), with [PostgreSQL](architecture/postgresql.md) and [Vortex](architecture/vortex.md) as the first ones. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
 

@@ -1,10 +1,10 @@
 # Where the time goes
 
-Sixteen queries in DuckDB, DataFusion and ours, and how often our threads have nothing to do. Measured on 2026-12-30, on a Graviton5 with 8 cores and nothing else running, with DuckDB 2.0.1 and DataFusion 56.0.0. Everything is at scale factor 1, unless it says something else.
+Sixteen queries in DuckDB, DataFusion and ours, and how often our threads have nothing to do. Measured on 2026-12-30, on a Graviton5 with 8 cores and nothing else running, with DuckDB 2.0.1 and DataFusion 56.0.0. Everything is at scale factor 1, unless it says something else. Why each part is faster, and which of our ideas bring it, is in [what makes us fast](20270102-what-makes-us-fast.md).
 
 ## In short
 
-- **We lead because we do less work for each row,** not because we use more cores: our lead in CPU time is about as large as on the clock. Reading takes 0.3 to 0.6 times the CPU time of the others, and grouping about as little.
+- **We lead because each row takes us less time,** not because we use more cores. Our lead in CPU time is about as large as on the clock, or larger: in TPC-DS and the Join Order Benchmark, [threads cost us a part of it](20270102-what-makes-us-fast.md#in-short). Reading takes 0.3 to 0.6 times the CPU time of the others, and grouping about as little. Only some of that is less work, and the rest is waiting less.
 - **Our largest leads come from work that we leave out,** such as pairs of rows that only get counted, or groups behind a `LIMIT`.
 - **With little data, half of our time has at most one busy thread.** On average, 4 of 8 are busy in TPC-H and the Join Order Benchmark, and 2.8 in TPC-DS.
 - **Two simple things take 14 to 19% of the time on the clock:** closing the files, and a list of other names for functions that each new process parses. With five to ten times as much data, it's still 11 to 15%.
@@ -46,7 +46,7 @@ Ours also prints the result, and the others hardly do. That only matters for `tp
   | TPC-H Q5 | 144 | 112 | 63 |
   | TPC-H Q21 | 221 | 195 | 96 |
 
-  Of ours, 40 to 80% is Snappy.
+  Of ours, 40 to 80% is Snappy. In ClickBench Q21, DuckDB also [checks that texts are valid UTF-8](20270102-what-makes-us-fast.md#the-twelve-queries), and we don't.
 - **Grouping.** In TPC-H Q1, it takes 28 ms, and 73 and 139 in the others. In ClickBench Q5, it's 55, 144 and 134.
 - **No pairs of rows.** For the sessions, DuckDB makes 50M pairs with its join for inequalities, which takes 6.5 s of CPU time. DataFusion compares each session with each minute. We only [add and subtract at both ends](20261228-joins-and-subqueries.md) of a session.
 - **No groups that nobody needs.** ClickBench Q18 wants any 10 groups. We stop after 15 of 28 row groups, and only make those 10. The others make all 2.3M.

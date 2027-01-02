@@ -23,7 +23,9 @@ On a 32 core 128 GB Graviton 5 instance ([details](docs/benchmarks-large.md))
 
 | Queries | DuckDB | DataFusion | ClickHouse | **asmsql** | vs next best |
 | --- | --- | --- | --- | --- | --- |
-| ClickBench | 8.14 s | 9.86 s | 4.67 s | 2.40 s | 1.9x |
+| ClickBench (hot)\*\* | 9.86 s | 10.02 s | 4.06 s | 3.03 s | 1.3x |
+| ClickBench (cold + hot)\*\* | 133.83 s | 192.85 s | 126.29 s | 128.29 s | 0.98x |
+| ClickBench score\*\* | 2.20 | 1.94 | 1.26 | 1.05 | 1.2x |
 | TPC-H | 16.81 s | 32.96 s | - | 5.98 s | 2.8x |
 | TPC-H, without Q5* | 15.94 s | 31.20 s | 20.48 s | 5.60 s | 2.8x |
 | TPC-DS | 46.56 s | - | 166.77 s | 14.70 s | 3.2x |
@@ -32,14 +34,18 @@ On a 32 core 128 GB Graviton 5 instance ([details](docs/benchmarks-large.md))
 
 On a MacBook Air M4 16GB 512GB ([details](docs/benchmarks-m4.md))
 
-| Queries | DuckDB | DataFusion | **asmsql** | vs next best |
-| --- | --- | --- | --- | --- |
-| ClickBench | 2.87 s | 2.77 s | 0.89 s | 3.1x |
-| TPC-H | 0.45 s | 0.67 s | 0.27 s | 1.7x |
-| TPC-DS | 1.81 s | 3.53 s | 1.23 s | 1.5x |
-| Join Order Benchmark | 5.33 s | 56.12 s | 2.64 s | 2.0x |
+| Queries | DuckDB | DataFusion | ClickHouse | **asmsql** | vs next best |
+| --- | --- | --- | --- | --- | --- |
+| ClickBench (hot)\*\* | 23.94 s | 32.96 s | 11.35 s | 8.36 s | 1.4x |
+| ClickBench (cold + hot)\*\* | 51.74 s | 71.94 s | 28.63 s | 26.33 s | 1.1x |
+| ClickBench score\*\* | 2.08 | 2.42 | 1.41 | 1.06 | 1.3x |
+| TPC-H | 0.45 s | 0.67 s | not measured | 0.27 s | 1.7x |
+| TPC-DS | 1.81 s | 3.53 s | not measured | 1.23 s | 1.5x |
+| Join Order Benchmark | 5.33 s | 56.12 s | not measured | 2.64 s | 2.0x |
 
 \* Some queries don't finish in reasonable times on some engines, so full results are shown without the respective engine, and partial results exclude the time from all engines.
+
+\*\* All 100M rows, run with [ClickBench](https://github.com/ClickHouse/ClickBench)'s own scripts ([details](docs/clickbench.md)). Hot is the better of two runs with the files in memory, and cold is the first run, with nothing in memory. The score is ClickBench's combined one, where lower is better, calculated among these four engines. It includes the time each engine takes to start.
 
 While the project tries to avoid benchmaxxing, and there's many heavily optimized patterns that appear nowhere in the above benchmarks, the above **were** used to guide optimization work.
 

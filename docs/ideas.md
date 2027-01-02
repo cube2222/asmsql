@@ -68,6 +68,14 @@ Kuba hasn't decided on any of these.
 
 - Distances between vectors.
 
+**The interactive mode:**
+
+- A pager for long results, such as `less`. So far, only the first and last 20 rows are shown.
+- Colors for SQL while somebody types, and a progress bar for slow queries.
+- Macros, as in `CREATE MACRO area(r) AS pi() * r * r`, which last until the end of the session.
+- The tab key could also know the tables of attached databases, which needs a request to the server, and the columns of subqueries and of names from `WITH`.
+- Cmd with an arrow goes to the next word and not to the end of the line in terminals that send `ESC [1;9C` for it, because rustyline takes that for option. It needs a change there.
+
 **Recursion:**
 
 - Trees with large rounds, `UNION` and series on several threads, and keeping tables between rounds.

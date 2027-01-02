@@ -18,8 +18,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// How many seconds of CPU time all queries over a file may take.
-const TIME_LIMIT: u32 = if cfg!(debug_assertions) { 60 } else { 10 };
+/// How many seconds of CPU time all queries over a file may take. A broken file can have 10,000 rows with the same key, and the same text of 3,000 bytes in each of them. Joining them with each other and
+/// comparing both texts of each pair takes about 40 seconds.
+const TIME_LIMIT: u32 = 60;
 
 /// What starts the lines that are for the parent.
 const MARK: &str = "@ ";

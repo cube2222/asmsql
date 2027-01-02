@@ -39,7 +39,7 @@ fn errors() {
         let error = error(sql);
         assert!(error.starts_with("public.broken: PostgreSQL says: division by zero (22012)"), "{sql}: {error}");
     }
-    for (options, why) in [("CONNECTIONS 0", "from 1 to 64"), ("CONNECTIONS 'many'", "from 1 to 64"), ("CONNECTIONS 65", "from 1 to 64"), ("SPEED 5", "`speed`")] {
+    for (options, why) in [("CONNECTIONS 0", "from 1 to 64"), ("CONNECTIONS 'many'", "from 1 to 64"), ("CONNECTIONS 65", "from 1 to 64"), ("CONNECTIONS 2, REMEMBER 5", "true or false"), ("SPEED 5", "`speed`")] {
         let error = rows(&engine, &format!("ATTACH '{}' AS pg ({options}); SELECT 5", data.server.url("trusted"))).unwrap_err();
         assert!(error.contains(why), "{error}");
     }
@@ -211,7 +211,7 @@ fn passwords_stay_hidden() {
 fn estimates() {
     let Some(data) = &*DATA else { return };
     let names = ["orders", "customers", "nothing", "recent", "by_day"].map(|name| vec!["public".to_string(), name.to_string()]);
-    let source = Source.attach(&data.server.url("trusted"), &[]).unwrap();
+    let source = Source::default().attach(&data.server.url("trusted"), &[]).unwrap();
     let facts: Vec<Facts> = data.runtime.block_on(async {
         let tables = source.clone().open(names.map(Asked::Table).into(), Zone::utc()).await.unwrap();
         let facts = tables.iter().map(|table| table.schema().facts).collect();

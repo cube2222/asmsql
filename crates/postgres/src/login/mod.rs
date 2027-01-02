@@ -29,13 +29,13 @@ pub enum Login {
     None,
     Password,
     Md5,
-    /// With everything that it offered, and what was calculated from the password.
-    Scram { offered: Vec<String>, salted: Arc<Salted> },
+    /// With everything that it offered, and what was calculated from the password, if that was in this process.
+    Scram { offered: Vec<String>, salted: Option<Arc<Salted>> },
 }
 
 /// What we do before it's clear that the server is fine with it. Each of these saves a round trip.
 pub struct Haste<'a> {
-    /// What the server wanted last time. Only if it's the same one.
+    /// What the server wanted last time. Only if it's certainly the same one, or if anybody could get what's sent then.
     pub login: Option<&'a Login>,
     /// Whether queries go along with the last message, instead of after the answer to it.
     pub is_early: bool,
@@ -175,7 +175,7 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
                 (11, Stage::Challenged(scram, offered)) => {
                     let challenge = scram.challenge(fields.0)?;
                     let salted = match haste.login {
-                        Some(Login::Scram { salted, .. }) if salted.is_for(&challenge) => salted.clone(),
+                        Some(Login::Scram { salted: Some(salted), .. }) if salted.is_for(&challenge) => salted.clone(),
                         _ => {
                             let (password, salt, rounds) = (password()?.secret.clone(), challenge.salt.clone(), challenge.rounds);
                             Arc::new(spawn_blocking(move || Salted::new(&password, salt, rounds)).await.expect("this can't fail"))
@@ -184,7 +184,7 @@ pub async fn log_in(wire: &mut Wire, settings: &Settings, host: &Host, safety: &
                     let (last, expected) = scram.last(&salted, &challenge);
                     write(wire.outgoing(), b'p', |to| to.extend(last.as_bytes()));
                     early(wire, &mut queries, haste.is_proven);
-                    (login, is_bound) = (Login::Scram { offered, salted }, scram.is_bound());
+                    (login, is_bound) = (Login::Scram { offered, salted: Some(salted) }, scram.is_bound());
                     Stage::Proven(expected)
                 }
                 (12, Stage::Proven(expected)) => {

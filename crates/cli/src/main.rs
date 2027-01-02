@@ -19,6 +19,7 @@ mod words;
 
 use lines::{CsvFormat, JsonFormat, LineOptions};
 use parquet::{ParquetFormat, ParquetOptions, SkipOptions};
+use postgres::Memory;
 use print::{Printer, print_error};
 use runtime::{Cancel, Engine, Folder, GroupsFirst, Init, Optimization, Options, Zone, allow_many_files, clean_up_at_signals, use_large_regions};
 use std::{
@@ -63,6 +64,8 @@ read_parquet, such as read_csv('x.txt', delim = ';', nullstr = 'NA', union_by_na
 
 ATTACH 'postgres://anna@db.example.com/shop' AS shop makes the tables of a PostgreSQL database available, such as
 shop.public.orders. It uses the same settings as psql, so the password can be in ~/.pgpass, where nobody else sees it.
+How a server lets us in is remembered in ~/.local/state/asmsql/postgres_servers, which makes the next call faster. There are no
+passwords and no names of users in there, and ATTACH '...' AS shop (REMEMBER false) turns it off.
 
 COPY (SELECT ...) TO 'result.parquet' writes a file. It can also be CSV or JSON, and have options, such as (HEADER false,
 DELIMITER ';', QUOTE '\"', NULL 'NA') for CSV, or (COMPRESSION zstd, ROW_GROUP_SIZE 100000) for Parquet. With
@@ -146,13 +149,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let servers = Memory::new(folder_of("XDG_STATE_HOME", ".local/state").join("postgres_servers"), |warning| eprintln!("warning: {warning}"));
     // The engine works without any of these.
     let engine = Engine::new(options)
         .with_format(CsvFormat { options: of_lines.clone() })
         .with_format(JsonFormat { options: of_lines })
         .with_format(ParquetFormat { options: of_parquet })
         .with_format(vortex::VortexFormat::default())
-        .with_source(postgres::Postgres);
+        .with_source(postgres::Postgres { memory: Some(servers) });
     // Nobody has to wait for closing files, or for freeing memory, so the process just ends.
     let Some(sql) = sql else {
         let ended = session::converse(Box::leak(Box::new(engine)), init, timing);

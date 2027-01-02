@@ -2,10 +2,12 @@
 
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Write},
+    net::TcpListener,
     os::{fd::{FromRawFd, OwnedFd}, unix::fs::PermissionsExt},
     process::{Command, Output, Stdio},
     ptr::null_mut,
+    thread,
 };
 
 /// Without the settings of whoever runs the tests.
@@ -176,6 +178,34 @@ fn what_runs_before_each_call() {
         write(sql, 0o640);
         assert_eq!(run(&["SELECT 1"]), format!("{}{error}", if has_password { &warning[..] } else { "" }));
     }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A server lets everybody in, and then knows nothing. How it did that is still there for the next call.
+#[test]
+fn remembers_servers() {
+    let home = std::env::temp_dir().join(format!("servers-test-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, mut buffer) = (stream.unwrap(), [0; 10_000]);
+            // Without encryption, and then the message that it's fine, and that it waits for queries.
+            for answer in [&b"N"[..], b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I"] {
+                assert_ne!(stream.read(&mut buffer).unwrap(), 0);
+                stream.write_all(answer).unwrap();
+            }
+        }
+    });
+    let run = |options: &str| {
+        let sql = format!("ATTACH 'postgres://anna:hunter2@127.0.0.1:{port}/shop' AS shop {options}; SELECT * FROM shop.orders");
+        assert!(!tool().arg(sql).env("HOME", &home).output().unwrap().status.success());
+        std::fs::read_to_string(home.join(".local/state/asmsql/postgres_servers"))
+    };
+    assert!(run("(REMEMBER false)").is_err());
+    let text = run("").unwrap();
+    assert!(text.ends_with(&format!("\n127.0.0.1\t{port}\tprefer\t127.0.0.1\tnone\tnone\n")) && !text.contains("anna") && !text.contains("hunter"), "{text}");
     std::fs::remove_dir_all(home).unwrap();
 }
 

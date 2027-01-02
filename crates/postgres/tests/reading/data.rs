@@ -81,7 +81,7 @@ impl Data {
     /// For somebody in this time zone.
     pub fn engine_in(&self, zone: &str, threads: usize, without: BTreeSet<Optimization>) -> Arc<Engine> {
         let optimizer = OptimizerOptions { without, ..OptimizerOptions::default() };
-        Arc::new(Engine::new(Options { threads, record: true, optimizer, time_zone: Zone::named(zone).unwrap(), ..Options::default() }).with_format(lines::CsvFormat::default()).with_format(parquet::ParquetFormat::default()).with_source(Source))
+        Arc::new(Engine::new(Options { threads, record: true, optimizer, time_zone: Zone::named(zone).unwrap(), ..Options::default() }).with_format(lines::CsvFormat::default()).with_format(parquet::ParquetFormat::default()).with_source(Source::default()))
     }
 
     /// Replaces names such as `{orders}`, and attaches the server.

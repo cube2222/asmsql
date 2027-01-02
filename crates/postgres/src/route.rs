@@ -8,7 +8,7 @@ use std::{io, net::SocketAddr, os::fd::{AsRawFd, RawFd}, path::PathBuf, time::{D
 use tokio::net::{TcpSocket, UnixStream};
 
 /// Where one server is, once its name is looked up.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Address {
     Socket(PathBuf),
     Network(SocketAddr),

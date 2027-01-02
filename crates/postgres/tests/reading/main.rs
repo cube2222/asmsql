@@ -13,6 +13,7 @@ mod encryption;
 mod groups;
 mod helping;
 mod kernels;
+mod remembering;
 mod servers;
 mod settings;
 mod statements;

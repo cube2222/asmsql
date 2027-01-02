@@ -2,8 +2,9 @@ use crate::{
     Connection, Error, Query, Result, Settings, Table,
     connection::{Early, Expected, encode},
     login::{Haste, Login, log_in},
-    route::{Address, Link, Route},
-    settings::{Host, Mode, Place, Wanted},
+    memory::{Encrypted, Memory, Remembered, Way},
+    route::{Address, Link, Route, Safety},
+    settings::{Binding, Host, Mode, Place, Wanted},
     tls::{self, Tls},
     wire::Wire,
 };
@@ -15,15 +16,19 @@ use std::{
     time::Duration,
 };
 use futures_util::{FutureExt, future::join_all};
-use tokio::{net::lookup_host, runtime::Handle, task::JoinHandle, time::{Instant, sleep, timeout}};
+use tokio::{net::lookup_host, runtime::Handle, task::{JoinHandle, spawn_blocking}, time::{Instant, sleep, timeout}};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 
 /// A server that we connect to, usually several times.
 ///
 /// The first connection finds out which address answers, whether that can encrypt, and how it lets us in. All others start with that right away, without waiting until the server asks for it. So
-/// with TLS and SCRAM, the first rows come after 3 round trips instead of 6, without counting the one for TCP. If that ever fails, it's done step by step.
+/// with TLS and SCRAM, the first rows come after 3 round trips instead of 6, without counting the one for TCP. If that ever fails, it's done step by step. With a [`Memory`], the first connection knows
+/// most of this from an earlier call, and needs 3 or 4.
 pub struct Server {
     settings: Settings,
+    memory: Option<Memory>,
+    /// That a server doesn't encrypt anymore.
+    has_warned: AtomicBool,
     /// If there could be any encryption.
     tls: Option<tls::Config>,
     /// From the last connection.
@@ -46,6 +51,9 @@ const KEPT: Duration = Duration::from_secs(60);
 /// answers then, which usually takes less than a millisecond.
 const NEARBY: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(150)];
 const LAST_ANSWER: Duration = Duration::from_millis(100);
+
+/// How long the attempt may take that relies on an earlier call, if we send something before the server asks for it. Something in between could wait forever then.
+const AS_BEFORE: Duration = Duration::from_secs(3);
 
 /// What we know about a server that has let us in.
 struct Known {
@@ -73,6 +81,8 @@ enum Failed {
     Everywhere(Error),
     /// Maybe only because we didn't wait for the server.
     TooQuick(String),
+    /// It has let us in, but it isn't the [kind of server](Settings::wanted) that it has to be.
+    WrongKind,
 }
 
 type Attempt<T> = std::result::Result<T, Failed>;
@@ -82,7 +92,7 @@ impl Server {
     pub fn new(settings: Settings) -> Result<Server> {
         let has_network = settings.hosts.iter().any(|host| matches!(host.place, Place::Network { .. }));
         let tls = if has_network && settings.encryption.mode != Mode::Disable { Some(tls::Config::new(&settings.encryption)?) } else { None };
-        Ok(Server { settings, tls, known: Mutex::default(), is_careful: Arc::default(), tasks: Mutex::default(), spare: Mutex::default(), is_over: AtomicBool::new(false), keeps_for: KEPT })
+        Ok(Server { settings, memory: None, has_warned: AtomicBool::new(false), tls, known: Mutex::default(), is_careful: Arc::default(), tasks: Mutex::default(), spare: Mutex::default(), is_over: AtomicBool::new(false), keeps_for: KEPT })
     }
 
     /// Starts something that nobody waits for right now.
@@ -123,6 +133,11 @@ impl Server {
 
     pub(crate) fn is_over(&self) -> bool {
         self.is_over.load(Relaxed)
+    }
+
+    /// Knows from earlier calls how servers let us in, and writes it down for the next one.
+    pub fn with_memory(self, memory: Option<Memory>) -> Server {
+        Server { memory, ..self }
     }
 
     /// Closes connections that nobody has used for so long, instead of after a minute.
@@ -196,21 +211,22 @@ impl Server {
         let mut messages = First { messages: vec![], expected: VecDeque::new() };
         encode(first, &mut messages.messages, &mut messages.expected)?;
         let known = self.known.lock().unwrap().clone();
+        let is_first = known.is_none();
         if let Some(known) = known {
             // If this takes far longer than the last time, something in between has probably forgotten a part of what we've sent.
             match timeout(self.patience(known.time), self.again(&known, &messages)).await.unwrap_or_else(|_| Err(Failed::TooQuick("no answer".into()))) {
                 Ok(connection) => return Ok(connection),
                 Err(Failed::Everywhere(error)) => return Err(error),
-                Err(Failed::Here(_)) => {}
+                Err(Failed::Here(_) | Failed::WrongKind) => {}
                 Err(Failed::TooQuick(_)) => self.is_careful.store(true, Relaxed),
             }
             *self.known.lock().unwrap() = None;
         }
-        self.search(&messages).await
+        self.search(&messages, is_first).await
     }
 
-    /// Tries all addresses, one after the other.
-    async fn search(&self, first: &First) -> Result<Connection> {
+    /// Tries all addresses, one after the other. Before those of each host, there can be an attempt in the same way as in an earlier call.
+    async fn search(&self, first: &First, uses_memory: bool) -> Result<Connection> {
         let settings = &self.settings;
         let mut hosts: Vec<usize> = (0..settings.hosts.len()).collect();
         if settings.is_shuffled {
@@ -233,19 +249,30 @@ impl Server {
                 if settings.is_shuffled {
                     shuffle(&mut addresses);
                 }
-                for address in addresses {
-                    match self.in_time(self.attempt(number, &address, wanted, first)).await {
+                let mut wrong_kind = None;
+                if uses_memory && let Some(way) = self.memory.as_ref().and_then(|memory| memory.way(&self.remembered(number)?)) {
+                    let address = if settings.is_shuffled { &addresses[0] } else { same_or_first(&addresses, &way) };
+                    match self.as_before(number, address, &way, wanted, first).await {
                         Ok(connection) => return Ok(connection),
                         Err(Failed::Everywhere(error)) => return Err(error),
-                        Err(Failed::Here(reason) | Failed::TooQuick(reason)) => {
-                            // The name says nothing about which of its addresses it was.
-                            let address = match (&host.place, &address) {
-                                (Place::Network { name, .. }, Address::Network(address)) if *name != address.ip().to_string() => format!(" ({})", address.ip()),
-                                _ => String::new(),
-                            };
-                            reasons.push(format!("{}{address}: {reason}", host.place));
-                        }
+                        Err(Failed::WrongKind) => wrong_kind = Some(address.clone()),
+                        Err(Failed::Here(_) | Failed::TooQuick(_)) => {}
                     }
+                }
+                for address in addresses {
+                    let attempt = if wrong_kind.as_ref() == Some(&address) { Err(Failed::WrongKind) } else { self.in_time(self.attempt(number, &address, wanted, first)).await };
+                    let reason = match attempt {
+                        Ok(connection) => return Ok(connection),
+                        Err(Failed::Everywhere(error)) => return Err(error),
+                        Err(Failed::Here(reason) | Failed::TooQuick(reason)) => reason,
+                        Err(Failed::WrongKind) => "it isn't the kind of server that `target_session_attrs` wants".into(),
+                    };
+                    // The name says nothing about which of its addresses it was.
+                    let address = match (&host.place, &address) {
+                        (Place::Network { name, .. }, Address::Network(address)) if *name != address.ip().to_string() => format!(" ({})", address.ip()),
+                        _ => String::new(),
+                    };
+                    reasons.push(format!("{}{address}: {reason}", host.place));
                 }
             }
         }
@@ -257,13 +284,74 @@ impl Server {
         in_time(patience, attempt).await.unwrap_or_else(|| Err(Failed::Here(format!("no answer within {} s", patience.unwrap_or_default().as_secs()))))
     }
 
+    /// How to encrypt, if that's possible and the settings don't rule it out.
+    fn tls(&self, host: usize, address: &Address) -> Option<Tls> {
+        match (&self.settings.hosts[host].place, address, &self.tls) {
+            (Place::Network { name, .. }, Address::Network(address), Some(config)) => Some(Tls::new(config, name, address.ip(), self.settings.encryption.is_direct)),
+            _ => None,
+        }
+    }
+
+    /// What a host is called in the [`Memory`]. One on this machine doesn't need that.
+    fn remembered(&self, host: usize) -> Option<Remembered> {
+        match &self.settings.hosts[host].place {
+            Place::Network { name, port, .. } => Some(Remembered { name: name.clone(), port: *port, mode: self.settings.encryption.mode.name() }),
+            Place::Socket(_) => None,
+        }
+    }
+
+    /// As in an earlier call, without waiting for what we know from there. Nobody gets anything that they wouldn't get [without that](crate::memory). If it fails, that usually only means that
+    /// something has changed.
+    async fn as_before(&self, host: usize, address: &Address, way: &Way, wanted: Wanted, first: &First) -> Attempt<Connection> {
+        let settings = &self.settings;
+        let mode = settings.encryption.mode;
+        let mut tls = self.tls(host, address).filter(|_| mode != Mode::Allow || way.encryption != Encrypted::No);
+        if let Some(tls) = &mut tls {
+            tls.is_direct |= way.encryption == Encrypted::Direct;
+        }
+        let route = Route { address: address.clone(), tls, may_be_plain: mode == Mode::Prefer };
+        // The password itself is never sent before the server asks for it: if it wants something safer now, it shouldn't get it. And that doesn't work with MD5.
+        let login = match &way.login {
+            Login::None if settings.logins.none && settings.binding != Binding::Require => Some(&way.login),
+            Login::Scram { .. } if settings.logins.scram => Some(&way.login),
+            _ => None,
+        };
+        let usual = settings.patience.unwrap_or(Duration::MAX);
+        // Otherwise, it may take long because somebody has to confirm it on their phone.
+        let patience = if login.is_some() { usual.min(AS_BEFORE) } else { usual };
+        match timeout(patience, self.open(host, &route, None, login, wanted, first)).await {
+            Ok(Ok(connection)) => Ok(connection),
+            Ok(Err(Failed::WrongKind)) => Err(Failed::WrongKind),
+            // With a second attempt, a wrong password could lock somebody out twice as fast.
+            Ok(Err(Failed::Everywhere(Error::Server(error)))) if error.code == "28P01" => Err(Failed::Everywhere(Error::Server(error))),
+            _ => Err(Failed::TooQuick("it doesn't let us in as it did before".into())),
+        }
+    }
+
+    /// For a connection without encryption. Somebody in between could be the reason, and from what we send next, they could guess the password.
+    fn warn_if_it_was_encrypted(&self, host: usize) {
+        let (Some(memory), Some(server)) = (&self.memory, self.remembered(host)) else { return };
+        if memory.way(&server).is_some_and(|way| way.encryption != Encrypted::No) && !self.has_warned.swap(true, Relaxed) {
+            memory.warn(&server);
+        }
+    }
+
+    /// Writes down how a server has let us in.
+    fn remember(&self, host: usize, address: &Address, safety: &Safety, login: &Login) {
+        let (Some(memory), Some(server), Address::Network(address)) = (self.memory.clone(), self.remembered(host), address) else { return };
+        let encryption = match &safety.peer {
+            None => Encrypted::No,
+            Some(peer) if peer.knows_protocol => Encrypted::Direct,
+            Some(_) => Encrypted::Asked,
+        };
+        let way = Way { address: address.ip(), encryption, login: login.clone() };
+        self.start(&Handle::current(), async move { spawn_blocking(move || memory.learn(&server, &way)).await.expect("this can't fail") });
+    }
+
     /// One address, with and without encryption if both are fine. The server can also say after that that it only wants the other one from this user.
     async fn attempt(&self, host: usize, address: &Address, wanted: Wanted, first: &First) -> Attempt<Connection> {
         let encryption = &self.settings.encryption;
-        let tls = match (&self.settings.hosts[host].place, address, &self.tls) {
-            (Place::Network { name, .. }, Address::Network(address), Some(config)) => Some(Tls::new(config, name, address.ip(), encryption.is_direct)),
-            _ => None,
-        };
+        let tls = self.tls(host, address);
         let ways = match tls {
             None => vec![None],
             tls if encryption.mode == Mode::Allow => vec![None, tls],
@@ -273,10 +361,10 @@ impl Server {
         let mut failed = None;
         for tls in ways {
             let route = Route { address: address.clone(), tls, may_be_plain: encryption.mode == Mode::Prefer };
-            let mut result = self.open(host, &route, None, wanted, first).await;
+            let mut result = self.open(host, &route, None, None, wanted, first).await;
             if matches!(result, Err(Failed::TooQuick(_))) {
                 self.is_careful.store(true, Relaxed);
-                result = self.open(host, &route, None, wanted, first).await;
+                result = self.open(host, &route, None, None, wanted, first).await;
             }
             match result {
                 // That user can't log in from here in this way.
@@ -290,12 +378,16 @@ impl Server {
 
     /// In the same way as last time.
     async fn again(&self, known: &Known, first: &First) -> Attempt<Connection> {
-        self.open(known.host, &known.route, Some(known), self.settings.wanted, first).await
+        self.open(known.host, &known.route, Some(known), None, self.settings.wanted, first).await
     }
 
-    async fn open(&self, host: usize, route: &Route, known: Option<&Known>, wanted: Wanted, first: &First) -> Attempt<Connection> {
+    /// `before` is how the server has let us in in an earlier call. It can be another one now, so it's only for what anybody could get.
+    async fn open(&self, host: usize, route: &Route, known: Option<&Known>, before: Option<&Login>, wanted: Wanted, first: &First) -> Attempt<Connection> {
         let (is_careful, start) = (self.is_careful.load(Relaxed), Instant::now());
         let Link { stream, safety } = route.connect().await.map_err(|error| if known.is_some() { Failed::TooQuick(error.to_string()) } else { Failed::Here(error.to_string()) })?;
+        if known.is_none() && safety.peer.is_none() {
+            self.warn_if_it_was_encrypted(host);
+        }
         let is_checked = route.tls.as_ref().is_some_and(|tls| tls.is_checked);
         let mut wire = Wire::new(stream);
 
@@ -306,7 +398,7 @@ impl Server {
         let same = known.filter(|known| known.certificate.as_ref() == certificate);
         // Without encryption, everybody can read them anyway. And whoever had this certificate the last time has got our queries then.
         let is_proven = certificate.is_none() || is_checked || same.is_some();
-        let haste = Haste { login: same.map(|known| &known.login).filter(|_| !is_careful), is_early: !is_careful, is_proven };
+        let haste = Haste { login: same.map(|known| &known.login).or(before).filter(|_| !is_careful), is_early: !is_careful, is_proven };
         let is_quick = haste.login.is_some() || haste.is_early && !queries.is_empty();
         let (session, login, is_early) = log_in(&mut wire, &self.settings, &self.settings.hosts[host], &safety, haste, queries).await.map_err(|error| match error {
             // It's starting, or stopping.
@@ -317,6 +409,9 @@ impl Server {
             Error::Lost(error) => Failed::Here(error.to_string()),
             error => Failed::Everywhere(error),
         })?;
+        if known.is_none() {
+            self.remember(host, &route.address, &safety, &login);
+        }
 
         // Later connections go the same way, and so does cancelling. If the server knows how, encryption starts without asking.
         let mut route = Route { may_be_plain: false, ..route.clone() };
@@ -338,7 +433,7 @@ impl Server {
         if !is_certain {
             if !is_right(&mut connection, wanted).await.map_err(Failed::Everywhere)? {
                 connection.close().await;
-                return Err(Failed::Here("it isn't the kind of server that `target_session_attrs` wants".into()));
+                return Err(Failed::WrongKind);
             }
             connection.send_encoded(&first.messages, &first.expected);
         }
@@ -369,6 +464,11 @@ async fn addresses(host: &Host, patience: Option<Duration>) -> io::Result<Vec<Ad
     if addresses.is_empty() { Err(io::Error::new(io::ErrorKind::NotFound, "it has no address")) } else { Ok(addresses) }
 }
 
+/// The address that has answered before, if the name still has it. Otherwise, it could be somebody else's now.
+fn same_or_first<'a>(addresses: &'a [Address], way: &Way) -> &'a Address {
+    addresses.iter().find(|address| matches!(address, Address::Network(address) if address.ip() == way.address)).unwrap_or(&addresses[0])
+}
+
 /// Whether it's a server of this kind.
 async fn is_right(connection: &mut Connection, wanted: Wanted) -> Result<bool> {
     let known = ["in_hot_standby", "default_transaction_read_only"].map(|name| connection.session().parameters.get(name).map(|value| value == "on"));
@@ -396,5 +496,19 @@ fn shuffle<T>(items: &mut [T]) {
         let mut random = [0; 8];
         aws_lc_rs::rand::fill(&mut random).expect("the system has random numbers");
         items.swap(last, u64::from_le_bytes(random) as usize % (last + 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_that_the_name_still_has() {
+        let addresses = ["[2001:db8::1]:5432", "10.0.0.1:5432", "10.0.0.2:5432"].map(|address| Address::Network(address.parse().unwrap()));
+        for (before, expected) in [("2001:db8::1", 0), ("10.0.0.2", 2), ("10.0.0.3", 0)] {
+            let way = Way { address: before.parse().unwrap(), encryption: Encrypted::Direct, login: Login::None };
+            assert_eq!(*same_or_first(&addresses, &way), addresses[expected], "{before}");
+        }
     }
 }

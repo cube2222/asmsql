@@ -147,7 +147,7 @@ TPC-H at scale factor 1 on the same machine, over a socket, with an index for ea
 - **Connections are kept between statements,** so each further one takes two round trips: the catalog together with a new snapshot, and the rows.
 - **There's no `EXPLAIN` if the statistics are clear,** because no value of a column with an index is common.
 - **If the first rows may be enough, the next range is only asked for once they weren't.** Before, there was always something to cancel at the end, which takes a new connection. And if a table is needed as a whole, all connections start right away.
-- **What's left for a single row** is one round trip for TCP, two until the catalog is there, or six with SCRAM, TLS and `sslmode=require`, and one for the rows. Only knowing from an earlier call how a server lets us in would save more: three with TLS.
+- **What's left for a single row** is one round trip for TCP, two until the catalog is there, or six with SCRAM, TLS and `sslmode=require`, and one for the rows. Only knowing from an earlier call how a server lets us in saves more, [which we do now](#what-the-next-call-knows).
 
 **What keys cost the server,** for 5,500 of the 110,608 pages of `lineitem` and four columns, on one connection. Without any keys, that's 65 ms:
 
@@ -439,6 +439,35 @@ We compared all pairs of values at the limits of each type with `=`, `<`, `<=` a
 - **From version 17 on, encryption starts without asking for it.** Older servers need one more round trip for each later connection. So does TLS 1.2, for all of them.
 - **With `sslmode=prefer`,** the default, a server without TLS takes one more for the first connection.
 - **A program in between could forget queries that come so early.** So if nothing comes back for 200 ms, we ask for something small. If the answer to that comes first, they are sent again.
+
+<a id="what-the-next-call-knows"></a>
+**What the next call knows** (2027-01-02): it's written down how a server has let us in, so the first connection of the next call doesn't have to find out again. The same round trips as above, until the first row is there. The tests count them:
+
+| | First call | Later calls | Later connections of one call |
+|---|---|---|---|
+| **Without TLS** (`sslmode=disable`): no password | 2 | 1 | 1 |
+| Plain password | 2 | 2 | 1 |
+| MD5 | 2 | 2 | 2 |
+| SCRAM | 3 | 2 | 2 |
+| **With TLS:** no password | 4 | 2 | 2 |
+| Plain password, or MD5 | 4 | 3 | 2 or 3 |
+| SCRAM, and we don't know who the server is (`sslmode=require`) | 6 | 4 | 3 |
+| SCRAM, and its certificate is checked | 5 | 3 | 3 |
+
+- **With `sslmode=prefer` and a server without TLS,** each call takes one more, because we always ask. Otherwise, we'd never notice that it can encrypt by now.
+- **Why not three round trips less with `sslmode=require`:** the third one is waiting until the server has proven that it knows the password. Within a call, we don't have to if it has the same certificate as before. Between calls, that would have to be in the file, and whoever changes the file could then get our queries.
+- **Why a plain password isn't sent early:** the server could have changed to SCRAM since then, and then it shouldn't get the password itself.
+
+**Measured** as above, over a proxy where each round trip takes 50 ms, alone on the machine. Until the result is there, in ms (`cargo bench -p postgres --bench far`):
+
+| | Without a password or TLS: first call | Later calls | SCRAM and TLS, `sslmode=require`: first call | Later calls | The same, and the certificate is checked: first call | Later calls |
+|---|---|---|---|---|---|---|
+| One row, by its key | 214 | 162 | 423 | 320 | 371 | 268 |
+| The first 10 rows with a condition | 216 | 163 | 425 | 320 | 373 | 269 |
+| Five statements, each with one row | 645 | 593 | 854 | 751 | 802 | 698 |
+| All of the table, two columns | 698 | 645 | 1,010 | 906 | 958 | 853 |
+
+On the same machine, it makes no difference: 7 to 8 ms for one row, with and without.
 
 <a id="pgbouncer"></a>
 **PgBouncer** stands in front of many databases, and lets lots of clients share a few connections. We tried 1.25.1 on 2027-01-01, in front of TPC-H at scale factor 1:

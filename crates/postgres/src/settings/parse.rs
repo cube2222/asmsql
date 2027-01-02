@@ -308,10 +308,7 @@ impl Known {
 
     fn encryption(&self, environment: &Environment) -> Result<Encryption> {
         let is_public = self.value("sslrootcert").is_some_and(|(value, _)| value == b"system");
-        let modes = [
-            ("prefer", Mode::Prefer), ("disable", Mode::Disable), ("allow", Mode::Allow), ("require", Mode::Require), ("verify-ca", Mode::VerifyAuthority), ("verify-full", Mode::VerifyFull),
-        ];
-        let mode = if is_public && self.value("sslmode").is_none() { Mode::VerifyFull } else { self.choice("sslmode", &modes)? };
+        let mode = if is_public && self.value("sslmode").is_none() { Mode::VerifyFull } else { self.choice("sslmode", &Mode::NAMES)? };
         if is_public && mode != Mode::VerifyFull {
             return wrong("`sslrootcert=system` needs `sslmode=verify-full`, because anybody can get a certificate from these authorities, for a host of their own");
         }

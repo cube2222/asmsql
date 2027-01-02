@@ -213,6 +213,9 @@ pub trait PassOn {
     /// The next rows come from the morsel with this number. If the query needs the first rows, or the order of the table, it goes by these numbers.
     fn start_morsel(&mut self, number: usize);
 
+    /// Nobody needs so many rows of the morsel, before the next batch. They have to be counted, because single rows can be [read again](Chosen) by their places.
+    fn skip_rows(&mut self, rows: usize);
+
     fn end_morsel(&mut self);
 
     /// The entries of all dictionaries so far go away after this. A reader that has returned some has to call it before that, for [numbers](crate::ReadBatch::dictionary) and for

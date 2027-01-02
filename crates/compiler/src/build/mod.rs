@@ -133,7 +133,7 @@ impl<'a> Parts<'a> {
         let Parts { queries, ending, can_have_codes, has_order, .. } = self;
         let limit = ending.limit;
         let is_place = |aggregate: &Aggregate| aggregate.value().is_some_and(|value| value.kind == ExprKind::Place);
-        let finds_places = queries.iter().flat_map(|query| &query.aggregates).any(is_place);
+        let finds_places = queries.iter().flat_map(|query| &query.aggregates).any(is_place) || ending.outputs.iter().any(|output| output.kind == ExprKind::Place);
         let mut kind = match &queries[..] {
             [] => Kind::Rows(Box::new(output::of_rows(&ending, &mut table))),
             [query] if is_total => Kind::Totals(Box::new(totals::build(query, &ending, &mut table))),

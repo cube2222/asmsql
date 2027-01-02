@@ -39,10 +39,12 @@ pub enum Optimization {
     BestRows,
     /// Subqueries over the values of a list that become functions of it, in place of a join.
     ListFunctions,
+    /// Columns that are only read for the rows that a `LIMIT` leaves.
+    ReadingLate,
 }
 
 impl Optimization {
-    pub const ALL: [Optimization; 17] = [
+    pub const ALL: [Optimization; 18] = [
         Optimization::Merging,
         Optimization::SingleRows,
         Optimization::ReadingInPlace,
@@ -60,6 +62,7 @@ impl Optimization {
         Optimization::RoundsAtOnce,
         Optimization::BestRows,
         Optimization::ListFunctions,
+        Optimization::ReadingLate,
     ];
 }
 
@@ -84,6 +87,7 @@ impl std::fmt::Display for Optimization {
             Optimization::RoundsAtOnce => "running all rounds at once",
             Optimization::BestRows => "grouping for the best rows",
             Optimization::ListFunctions => "functions of lists",
+            Optimization::ReadingLate => "reading columns late",
         })
     }
 }

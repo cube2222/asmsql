@@ -478,6 +478,10 @@ impl<S: Sink> Sink for Option<S> {
         self.iter_mut().for_each(|inner| inner.start_morsel(number));
     }
 
+    fn skip_rows(&mut self, rows: usize) {
+        self.iter_mut().for_each(|inner| inner.skip_rows(rows));
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         unsafe { self.as_mut().expect("it's taken only while nothing runs").batch(columns, rows) }
     }

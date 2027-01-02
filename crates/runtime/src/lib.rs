@@ -29,6 +29,7 @@ mod helping;
 mod joins;
 mod kept;
 mod kernels;
+mod late_columns;
 mod limit;
 mod made;
 mod memory;
@@ -388,6 +389,9 @@ pub struct Options {
     /// If the footers of files answer a query for only some of the rows, the others need a scan of their own. So for local files, it's only worth it
     /// if at least this many rows don't have to be read.
     pub enough_known: usize,
+    /// How many bytes it has to save if most columns are only read once it's known which rows a `LIMIT` leaves. Finding these takes a part of its own, and everything that it reads is read again for
+    /// the rows. With only 16 MB of numbers in memory, that took 2.5 ms longer, and on S3, it's another round trip.
+    pub late_from: u64,
     pub filtering: Filtering,
     pub groups: GroupOptions,
     pub sort: SortOptions,
@@ -422,6 +426,7 @@ impl Default for Options {
             query_memory: installed / 2,
             kept_memory: 1 << 30,
             enough_known: 500_000,
+            late_from: 32 << 20,
             filtering: Filtering::Adaptive,
             groups: GroupOptions::default(),
             sort: SortOptions::default(),

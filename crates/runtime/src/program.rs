@@ -97,7 +97,8 @@ impl<'a> Execution<'a> {
         let source = |(number, table): (usize, &Arc<Table>)| {
             let name = self.names.get(number).cloned().unwrap_or_default();
             let helper = self.made.of(table, &name, self.tables.len(), options.explains);
-            let source = Source { helper, ..table.source(name) };
+            let later = if let Table::Files(table) = &**table { table.late_columns(self.engine.options.late_from) } else { None };
+            let source = Source { helper, later, ..table.source(name) };
             if options.explains { source.with_columns(&table.schema()) } else { source }
         };
         let sources = self.tables.iter().enumerate().map(source).collect();

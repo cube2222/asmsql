@@ -56,7 +56,7 @@ pub use plan::{
 };
 pub use print::{NumberForm, parts_of_interval, printed, unsigned, write_interval, write_value};
 pub use zones::{Stretches, ZoneFunction, ZoneKind, printed_offset};
-pub use optimizer::{AddedFilter, ComparingPairs, FrontEnd, GroupingTables, MadeTable, KeyCount, LargePlan, Linking, CanHelp, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
+pub use optimizer::{AddedFilter, ComparingPairs, FrontEnd, GroupingTables, MadeTable, KeyCount, LargePlan, Later, Linking, CanHelp, ManyPairs, Optimization, OptimizerOptions, Outcome, Part, Planner, Source, Stored, SubqueryFilters, Then, explain, filters_of_files};
 pub use program::{Added, Chosen, Compared, Constants, First, FirstOfEach, Known, Line, Named, Origin, Program, Progression, Query, Recursion, Rounds, Side, SubqueryId, Unnested, Wanted};
 pub use sketch::{EXACT, Sketch};
 pub use sort::{GroupBounds, KNOWN_TEXTS, KnownText, Place, SortFn, SortState, Sorter, SplitNode, SplitTree, logarithm, string_word};

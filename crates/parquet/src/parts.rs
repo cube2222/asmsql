@@ -11,10 +11,10 @@
 
 use super::{
     Morsel,
-    index::{PageFilter, Stretch},
+    index::Stretch,
     metadata::{Encoding, Page, PageKind},
 };
-use extension::{BATCH, Helping, Result, time_of_thread};
+use extension::{BATCH, BestKey, Helping, Result, time_of_thread};
 use std::{
     collections::VecDeque,
     time::Duration,
@@ -60,7 +60,7 @@ impl Part {
 }
 
 /// Splits the needed rows of a row group that has `count` parts with `size` rows each. Those that have the best rows come first, if it's known which ones these are.
-pub fn split(stretches: Vec<Stretch>, count: usize, size: usize, filter: Option<&PageFilter>) -> VecDeque<Part> {
+pub fn split(stretches: Vec<Stretch>, count: usize, size: usize, key: Option<&BestKey>) -> VecDeque<Part> {
     let mut parts: Vec<Part> = (0..count).map(|number| Part { number, stretches: vec![] }).collect();
     for Stretch { rows, least } in stretches {
         for number in rows.start / size..rows.end.div_ceil(size) {
@@ -68,7 +68,7 @@ pub fn split(stretches: Vec<Stretch>, count: usize, size: usize, filter: Option<
             parts[number].stretches.push(Stretch { rows, least: least.clone() });
         }
     }
-    let Some(key) = filter.and_then(PageFilter::only_key) else { return parts.into() };
+    let Some(key) = key else { return parts.into() };
     let least = |part: &Part| part.stretches.iter().filter_map(|stretch| stretch.least.first()).map(|least| (least.word, least.text_in_order(key.descending))).min();
     if parts.iter().all(|part| least(part).is_none()) {
         return parts.into();

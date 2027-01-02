@@ -8,13 +8,14 @@ use crate::{
     converted::Casts,
     file_columns::{self, FileColumns, Folders},
     from_file::{FromFile, RowLimit},
+    late_columns::LateColumns,
     limit::ReadMemory,
     sink::Sink,
     skipping::Known,
     union::SideSink,
     wanted::InFiles,
 };
-use compiler::{Facts, Scan, Schema, Type};
+use compiler::{Facts, Later, Scan, Schema, Type};
 use extension::{BoxFuture, End, FirstRows, Grouping, Helping, Hints, Memory, NeededFiles, OpenFile, Opener, Other, Part, Preparing, ReadWith, Reader, Reading, Table, Thread};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -184,6 +185,12 @@ impl FileTable {
 
     pub fn is_repeatable(&self) -> bool {
         self.contents.is_repeatable() && self.files.iter().all(|file| file.is_repeatable())
+    }
+
+    /// See [`Options::late_from`](crate::Options::late_from).
+    pub fn late_columns(&self, from: u64) -> Option<Arc<dyn Later>> {
+        let later = || Arc::new(LateColumns { table: self.contents.clone(), is_remote: self.is_remote(), from });
+        (self.known().is_some() && self.is_repeatable()).then(|| later() as _)
     }
 
     pub fn folders(&self) -> Folders {

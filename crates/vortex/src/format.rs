@@ -388,10 +388,12 @@ impl Reader for VortexReader<'_> {
         let mut batches = scan.batches_in(&columns, rows).with(std::mem::take(spaces));
         // Others may wait for its number, also if nothing comes.
         to.start_morsel(part.number);
+        let mut next = 0;
         while part.is_needed(&**self.with.progress)
             && let Some(batch) = batches.next()
         {
             let of_piece = batch.rows().start - first..batch.rows().end - first;
+            to.skip_rows(of_piece.start - std::mem::replace(&mut next, of_piece.end));
             // SAFETY: a batch has everything that its types say, also for broken files. All tests with these look at it.
             #[allow(unsafe_code)]
             unsafe {

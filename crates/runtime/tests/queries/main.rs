@@ -10,6 +10,7 @@ mod calculated_regex;
 // The other test program needs more of it.
 #[allow(dead_code)]
 mod changes;
+mod cold_files;
 mod common;
 mod compressed;
 mod constants;

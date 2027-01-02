@@ -4,8 +4,10 @@ mod answers;
 mod arrow;
 mod column;
 mod content;
+mod headers;
 mod index;
 mod item_texts;
+mod key_first;
 mod lists;
 mod metadata;
 mod pages;
@@ -24,17 +26,18 @@ use column::{Buffers as ColumnBuffers, ColumnReader};
 use content::{PADDING, PageBuffer};
 use item_texts::{ItemBuffers, ItemTexts};
 use index::{GAP, Loaded, OfColumn, PageFilter, Stretch};
+use key_first::{Blocks, KeyFirst};
 pub use parts::PartOptions;
 use parts::{Opening, Part, Sharing, Work};
 use lists::{ListBuffers, ListReader, Values};
 use metadata::{ColumnContent, FileColumn, HasLevels, Leaf, Metadata, Nesting, PartOfColumn, Page, Physical, Presence, RowGroup, Schemas, TAIL, footer_len};
-use futures_util::{FutureExt, StreamExt, future, stream::{self, Stream}};
+use futures_util::{FutureExt, StreamExt, future, stream::{self, BoxStream, Stream}};
 use present::{PresentBuffers, PresentReader, PresentValues};
 use runs::Definition;
 use search::Searches;
 use kernels::generate::{decode::Conversion, lists::values_of};
 use extension::{
-    BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, End, Error, Facts, Fetch, Fetched, FileFormat, GivenOption, InPieces, ListPart, ListQuestion,
+    BATCH, BestPieces, BoxFuture, Chosen, ColumnBatch, Counted, End, Error, Facts, Fetch, Fetched, FileBytes, FileFormat, GivenOption, InPieces, ListPart, ListQuestion,
     ListValue, ListValues, Names, NeededFiles, NewTable, NumberDictionary, OpenFile, Opener, Other, PassOn, Piece, Pieces, Progress, ReadBatch, ReadMemory, ReadWith,
     Reader, Reading, Result, START_MEMORY, Schema, SeveralFiles, Start, Statistics, Storage, StoredColumn, StructFields, Table, TableColumns, Thread, Type, USUAL_END,
     UnsupportedColumn, Values as ColumnValues, Wanted, WantedColumn, WrongOption, Zone, grouped, reading, require, sample,
@@ -86,24 +89,26 @@ pub struct SkipOptions {
     pub filters: bool,
     pub dictionaries: bool,
     pub indexes: bool,
+    /// Reads what decides about the order before everything else, if only the best rows are needed.
+    pub keys: bool,
     /// Asks them even if what they save is small, for tests with small files.
     pub always: bool,
 }
 
 impl Default for SkipOptions {
     fn default() -> Self {
-        SkipOptions { filters: true, dictionaries: true, indexes: true, always: false }
+        SkipOptions { filters: true, dictionaries: true, indexes: true, keys: true, always: false }
     }
 }
 
 impl SkipOptions {
     /// What [`SkipOptions::without`] knows.
-    pub const NAMES: [&str; 3] = ["asking Bloom filters", "asking dictionaries", "reading page indexes"];
+    pub const NAMES: [&str; 4] = ["asking Bloom filters", "asking dictionaries", "reading page indexes", "reading keys first"];
 
     /// Leaves out one of them. Returns whether there's one with this name.
     pub fn without(&mut self, name: &str) -> bool {
         let Some(number) = Self::NAMES.iter().position(|other| *other == name) else { return false };
-        *[&mut self.filters, &mut self.dictionaries, &mut self.indexes][number] = false;
+        *[&mut self.filters, &mut self.dictionaries, &mut self.indexes, &mut self.keys][number] = false;
         true
     }
 }
@@ -113,6 +118,7 @@ impl SkipOptions {
 struct Skipping {
     searches: Option<Arc<Searches>>,
     pages: Option<Arc<PageFilter>>,
+    keys: Option<Arc<KeyFirst>>,
     /// Whether only the pages with needed rows are fetched, if the file isn't in memory.
     fetches_less: bool,
     always: bool,
@@ -121,20 +127,22 @@ struct Skipping {
 }
 
 impl Skipping {
-    /// A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known.
-    pub fn new(table: &ParquetTable, ReadWith { wanted, chosen, finds_places, is_sample, .. }: &ReadWith) -> Self {
+    /// A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known. Somewhere else, reading one column after the other takes longer than what it saves.
+    pub fn new(table: &ParquetTable, ReadWith { wanted, chosen, is_sample, .. }: &ReadWith, is_remote: bool) -> Self {
         let (is_known, options) = (*is_sample || chosen.is_some(), table.options.skip);
         let searches = if is_known { None } else { Searches::new(table, &wanted.hints, options) };
-        let pages = if is_known || !options.indexes { None } else { PageFilter::new(table, &wanted.hints, *finds_places) };
-        Skipping { searches: searches.map(Arc::new), pages: pages.map(Arc::new), fetches_less: options.indexes, always: options.always, unread: Arc::default() }
+        let pages = if is_known || !options.indexes { None } else { PageFilter::new(table, &wanted.hints) };
+        let has_index = pages.as_ref().is_some_and(PageFilter::has_order);
+        let keys = if is_known || !options.keys || !options.indexes || is_remote || has_index { None } else { KeyFirst::new(table, &wanted.hints, &numbers(wanted), options.always) };
+        Skipping { searches: searches.map(Arc::new), pages: pages.map(Arc::new), keys: keys.map(Arc::new), fetches_less: options.indexes, always: options.always, unread: Arc::default() }
     }
 
     /// For the record of a statement: what it has found out.
     pub fn results(&self) -> impl Iterator<Item = String> {
         let of_searches = self.searches.as_ref().and_then(|searches| searches.result());
         let unread = self.unread.load(Relaxed);
-        let unread = (unread > 0).then(|| format!("{:.1} MB weren't read, because the page index says where the rows are", unread as f64 / 1e6));
-        of_searches.into_iter().chain(self.pages.as_ref().and_then(|pages| pages.result())).chain(unread)
+        let unread = (unread > 0).then(|| format!("{:.1} MB weren't read, because it's known which pages have the rows", unread as f64 / 1e6));
+        of_searches.into_iter().chain(self.pages.as_ref().and_then(|pages| pages.result())).chain(self.keys.as_ref().and_then(|keys| keys.result())).chain(unread)
     }
 }
 
@@ -538,7 +546,12 @@ impl Reader for ParquetReader<'_> {
         let data = shared.unwrap_or_else(|| Arc::new(of.data.take().expect("it was fetched")));
         let part = |morsel: Morsel| extension::Part { of_table: of.of_table.clone(), ..extension::Part::new(morsel.number, of.file, OwnPart { morsel, data: Some(data.clone()) }) };
         let sharing = Sharing { helping, part: &part, least: self.table.options.parts.least };
-        Ok(self.table.run(morsel, &data, self, columns, own.get(), memory, to, &sharing)?)
+        let is_whole = morsel.parts.is_none();
+        self.table.run(morsel, &data, self, columns, own.get(), memory, to, &sharing)?;
+        if let Some(keys) = self.skipping.keys.as_ref().filter(|_| is_whole) {
+            keys.count_done();
+        }
+        Ok(())
     }
 
     fn finish(&self, fetched: usize) {
@@ -581,11 +594,15 @@ impl Table for ParquetTable {
             None if can_end_early => first(threads).min(START_MEMORY),
             None => most,
         };
-        let skipping = Skipping::new(&self, &with);
+        let skipping = Skipping::new(&self, &with, is_remote);
         let (count, each) = (morsels.len(), self.usual_memory(wanted, &morsels));
         let table = self.clone();
         let part = move |(morsel, fetch): (Morsel, Fetch)| Ok((extension::Part { of_table: table.parts_in(&morsel), least: morsel.least.clone(), ..extension::Part::new(morsel.number, morsel.file, OwnPart { morsel, data: None }) }, fetch));
-        let parts = self.narrowed(morsels, wanted, skipping.clone(), progress).map(part).boxed();
+        let narrowed = self.narrowed(morsels, wanted, skipping.clone(), progress);
+        let parts = match &skipping.keys {
+            Some(keys) => self.narrowed_by_key(narrowed.boxed(), keys.clone(), wanted, skipping.clone(), progress).map(part).boxed(),
+            None => narrowed.map(part).boxed(),
+        };
         let reader = Box::new(ParquetReader { table: self.clone(), skipping, count, with });
         Reading { parts, reader, count: Some(count), may_share: true, numbers: Some(numbers), each, ahead: [start, room], in_order: false }
     }
@@ -695,6 +712,44 @@ impl ParquetTable {
         stream::iter(morsels).map(narrow).buffered(ASKED_AT_ONCE)
     }
 
+    /// The same once the [key](KeyFirst) of each morsel was read.
+    fn narrowed_by_key(&self, morsels: BoxStream<'static, (Morsel, Fetch)>, keys: Arc<KeyFirst>, wanted: &Wanted, skipping: Skipping, progress: &Arc<dyn Progress>) -> BoxStream<'static, (Morsel, Fetch)> {
+        let (table, stored, progress) = (Arc::new(self.clone()), Arc::new(numbers(wanted)), progress.clone());
+        let look = {
+            let (table, keys, progress) = (table.clone(), keys.clone(), progress.clone());
+            move |(morsel, fetch): (Morsel, Fetch)| {
+                let (table, keys, progress) = (table.clone(), keys.clone(), progress.clone());
+                let mut looking = Box::pin(async move {
+                    let blocks = keys.blocks(table, &morsel, &fetch, &*progress).await;
+                    (morsel, fetch, blocks)
+                });
+                // That's right away if it's in memory already.
+                match looking.as_mut().now_or_never() {
+                    Some(done) => future::ready(done).left_future(),
+                    None => tokio::spawn(looking).map(|done| done.expect("reading a key doesn't panic")).right_future(),
+                }
+            }
+        };
+        let wait = {
+            let keys = keys.clone();
+            move |looked: (Morsel, Fetch, Option<Blocks>)| {
+                let keys = keys.clone();
+                async move {
+                    if looked.2.is_some() {
+                        keys.wait().await;
+                    }
+                    looked
+                }
+            }
+        };
+        let narrow = move |(mut morsel, fetch, blocks): (Morsel, Fetch, Option<Blocks>)| {
+            let Some(blocks) = blocks else { return future::ready((morsel, fetch)).left_future() };
+            morsel.places = Some(keys.select(&blocks, &*progress));
+            tokio::spawn(table.clone().narrow(morsel, fetch, stored.clone(), Skipping { searches: None, ..skipping.clone() }, progress.clone())).map(|done| done.expect("looking for pages doesn't panic")).right_future()
+        };
+        morsels.map(look).buffered(key_first::AT_ONCE).then(wait).map(narrow).buffered(key_first::AT_ONCE).boxed()
+    }
+
     async fn narrow(self: Arc<Self>, mut morsel: Morsel, mut fetch: Fetch, stored: Arc<Vec<usize>>, skipping: Skipping, progress: Arc<dyn Progress>) -> (Morsel, Fetch) {
         let file = &*self.files[morsel.file].storage;
         let group = &self.files[morsel.file].metadata.row_groups[morsel.row_group];
@@ -715,7 +770,7 @@ impl ParquetTable {
             searches.count_filter(!can_pass);
         }
         // If it's in memory, skipping pages while it's processed is faster.
-        let is_in_memory = || fetch.ranges.first().is_none_or(|range| file.cached(range.clone(), PADDING).is_some());
+        let is_in_memory = || fetch.ranges.iter().all(|range| file.cached(range.clone(), PADDING).is_some());
         if can_pass && skipping.fetches_less && (skipping.pages.is_some() || morsel.places.is_some()) && !is_in_memory() {
             can_pass = self.fetch_less(&mut morsel, &mut fetch, group, &stored, &skipping, &*progress).await;
         }
@@ -750,10 +805,19 @@ impl ParquetTable {
             morsel.places = Some(pages.select(self, morsel.file, group, progress, |range| index.get(&*file, range)).unwrap_or_else(all));
         }
         let rows: Vec<Range<usize>> = morsel.places.iter().flatten().map(|stretch| stretch.rows.clone()).collect();
+        let gap = if skipping.always { 0 } else { GAP };
+        // Without an index, headers can say where the pages are.
+        let places: Vec<Option<FileBytes>> = (0..leaves.len()).map(|leaf| of_pages(leaf).and_then(|range| index.get(&*file, &range))).collect();
+        let find = |leaf: usize| {
+            let (file, rows, column) = (&*file, &rows, group.range(leaves[leaf]));
+            let can_find = are_flat[leaf] && places[leaf].is_none() && !file.is_remote();
+            async move { if can_find { headers::find(file, column, group.rows, rows, skipping.always).await } else { None } }
+        };
+        let found = future::join_all((0..leaves.len()).map(find)).await;
         let mut ranges = vec![];
-        let columns = (0..leaves.len()).map(|leaf| {
-            let places = of_pages(leaf).and_then(|range| index.get(&*file, &range));
-            OfColumn::new(places.as_deref(), group.range(leaves[leaf]), group.rows, &rows, if skipping.always { 0 } else { GAP }, &mut ranges)
+        let columns = found.into_iter().enumerate().map(|(leaf, found)| match found {
+            Some(found) => OfColumn::of_pages(found, &rows, gap, &mut ranges),
+            None => OfColumn::new(places[leaf].as_deref(), group.range(leaves[leaf]), group.rows, &rows, gap, &mut ranges),
         });
         let columns = columns.collect();
         let before = fetch.bytes();
@@ -893,11 +957,12 @@ impl ParquetTable {
             None if morsel.is_ruled_out => None,
             None => {
                 let filter = skipping.pages.as_deref();
+                let key = filter.and_then(PageFilter::only_key).or_else(|| skipping.keys.as_ref()?.only_key());
                 let read = |range: &Range<u64>| self.files[morsel.file].storage.cached(range.clone(), 0);
                 let selected = morsel.places.take().or_else(|| filter?.select(self, morsel.file, row_group, &***progress, read));
                 let stretches = selected.unwrap_or_else(|| vec![Stretch::from(0..row_group.rows)]);
                 let is_needed = !stretches.is_empty() && !self.is_ruled_out_by_dictionary(&morsel, skipping, data, &wanted, buffers, memory, &mut searched)?;
-                is_needed.then(|| parts::split(stretches, count, self.rows_of_part, filter))
+                is_needed.then(|| parts::split(stretches, count, self.rows_of_part, key))
             }
         };
         let Some(parts) = parts else {
@@ -920,12 +985,15 @@ impl ParquetTable {
                     continue;
                 }
                 to.start_morsel(morsel.number + part.number);
+                let mut passed = part.number * self.rows_of_part;
                 for Stretch { rows: all, least } in part.stretches {
                     for start in all.clone().step_by(BATCH) {
                         if is_done() || !progress.is_needed(&least) {
                             break;
                         }
                         let rows = BATCH.min(all.end - start);
+                        // Also those of stretches that were ruled out in the meantime.
+                        to.skip_rows(start - std::mem::replace(&mut passed, start + rows));
                         batch.start(start, rows);
                         unsafe { to.batch(&mut batch, start..start + rows)? };
                         sharing.share(&mut work, rows, || self.opening(&morsel, data, &wanted, memory), |given| Morsel { parts: Some(given), ..morsel.clone() })?;
@@ -1297,7 +1365,6 @@ fn unlimited() -> &'static ReadMemory<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use extension::FileBytes;
     use runtime::{Cancel, Engine, Options, SQL_TYPES};
     use std::{fs::File, io, os::unix::fs::FileExt, path::PathBuf};
 

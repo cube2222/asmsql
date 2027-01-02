@@ -1095,6 +1095,10 @@ impl Sink for Worker<'_> {
         self.collectors.iter_mut().for_each(|collector| collector.start_morsel(number));
     }
 
+    fn skip_rows(&mut self, rows: usize) {
+        self.place += rows as u64;
+    }
+
     fn end_dictionaries(&mut self) -> Result<()> {
         let Worker { shared, places, collectors, hashes, numbers, seen, .. } = self;
         let Some(places) = places else { return Ok(()) };

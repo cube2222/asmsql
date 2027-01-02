@@ -10,12 +10,13 @@
 //! If the file is in memory already, the reader just skips these pages. Otherwise, only the others are [fetched](OfColumn).
 
 use super::{
+    headers::FoundPages,
     InFile, ParquetFile, ParquetTable,
     metadata::{PageBounds, PageIndex, PartOfColumn, RowGroup},
     search::{LEAST_REMOTE, LEAST_SAVED, Success},
     thrift::{Field, Reader},
 };
-use extension::{BestKey, BestRows, Bound, Condition, FileBytes, Hints, KeyCondition, Progress, Start, Statistics, Storage, TextCondition, TextKeyCondition, catch, require};
+use extension::{BestKey, BestRows, Bound, Condition, FileBytes, Hints, KeyCondition, Progress, Start, Statistics, Storage, TextCondition, TextKeyCondition, Type, catch, require};
 use std::{ops::Range, sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}}};
 
 /// The index has to rule out at least one in so many rows of a row group. Otherwise, all of it is read at once.
@@ -74,13 +75,25 @@ impl OfColumn {
     /// Only the pages that have some of these rows, if the index says where they are, and those between them if they are smaller than `gap`. Adds the ranges of bytes to the
     /// others.
     pub fn new(places: Option<&[u8]>, column: Range<u64>, rows_of_group: usize, rows: &[Range<usize>], gap: u64, ranges: &mut Vec<Range<u64>>) -> OfColumn {
-        let range = ranges.len();
-        let Some((places, starts)) = places.and_then(|bytes| catch(|| Ok((places_of(bytes, &column), starts(bytes, rows_of_group)))).ok()) else {
-            ranges.push(column);
-            return OfColumn::Whole(range);
+        let found = |bytes: &[u8]| {
+            let (places, starts) = (places_of(bytes, &column), starts(bytes, rows_of_group));
+            // The index doesn't say which pages need what comes before the first one.
+            Ok(FoundPages { before: column.start..places[0].start, have_codes: vec![true; places.len()], places, starts })
         };
-        let has_start = places[0].start > column.start;
-        ranges.extend(has_start.then(|| column.start..places[0].start));
+        match places.and_then(|bytes| catch(|| found(bytes)).ok()) {
+            Some(found) => OfColumn::of_pages(found, rows, gap, ranges),
+            None => OfColumn::whole(column, ranges),
+        }
+    }
+
+    pub fn whole(column: Range<u64>, ranges: &mut Vec<Range<u64>>) -> OfColumn {
+        ranges.push(column);
+        OfColumn::Whole(ranges.len() - 1)
+    }
+
+    /// The same if it's known where all pages are. What's before the first one is only needed if one of the others has codes.
+    pub fn of_pages(FoundPages { places, starts, before, have_codes }: FoundPages, rows: &[Range<usize>], gap: u64, ranges: &mut Vec<Range<u64>>) -> OfColumn {
+        let range = ranges.len();
         let mut needed = rows.iter().peekable();
         let mut runs: Vec<Range<usize>> = vec![];
         for page in 0..places.len() {
@@ -93,6 +106,8 @@ impl OfColumn {
                 _ => runs.push(page..page + 1),
             }
         }
+        let has_start = !before.is_empty() && runs.iter().cloned().flatten().any(|page| have_codes[page]);
+        ranges.extend(has_start.then_some(before));
         ranges.extend(runs.iter().map(|pages| places[pages.start].start..places[pages.end - 1].end));
         OfColumn::Pages { range, has_start, runs, starts }
     }
@@ -173,11 +188,45 @@ struct Pages {
     bounds: PageBounds,
     /// The first row of each page, and how many rows there are.
     starts: Vec<usize>,
+    /// The type of the column, and whether it can have nulls. Pages don't say it if the whole row group has none.
+    ty: Type,
+    nullable: bool,
+}
+
+/// What's known about some rows after each other, of the column that decides about their order.
+pub trait Bounds {
+    /// How many pages or blocks there are.
+    fn count(&self) -> usize;
+
+    fn rows(&self, number: usize) -> Range<usize>;
+
+    fn known(&self, number: usize) -> Statistics<'_>;
+
+    fn ty(&self) -> Type;
+}
+
+impl Bounds for Pages {
+    fn count(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    fn rows(&self, page: usize) -> Range<usize> {
+        self.starts[page]..self.starts[page + 1]
+    }
+
+    fn known(&self, page: usize) -> Statistics<'_> {
+        let (_, known) = self.bounds.of(page, self.ty);
+        if self.nullable { known } else { Statistics { nulls: Some(0), ..known } }
+    }
+
+    fn ty(&self) -> Type {
+        self.ty
+    }
 }
 
 impl PageFilter {
     /// `None` if there's nothing to find out.
-    pub fn new(table: &ParquetTable, hints: &Hints, finds_places: bool) -> Option<Self> {
+    pub fn new(table: &ParquetTable, hints: &Hints) -> Option<Self> {
         // The others are the same for a whole file, and lists don't have any bounds.
         let is_known = |column: usize| table.columns.get(column).is_some_and(|column| {
             let has_index = |(number, file): (usize, &ParquetFile)| {
@@ -200,9 +249,7 @@ impl PageFilter {
         columns.extend(best.iter().map(|best| best.keys[0].column));
         columns.sort_unstable();
         columns.dedup();
-        // Then the parts that are skipped have to be counted as well.
-        let is_possible = !columns.is_empty() && !finds_places;
-        is_possible.then(|| PageFilter { numbers, keys, texts, text_keys, best, columns, success: Success::default(), rows: AtomicUsize::new(0), left_out: AtomicUsize::new(0) })
+        (!columns.is_empty()).then(|| PageFilter { numbers, keys, texts, text_keys, best, columns, success: Success::default(), rows: AtomicUsize::new(0), left_out: AtomicUsize::new(0) })
     }
 
     /// Which parts of the file say something about the rows of a row group.
@@ -234,7 +281,7 @@ impl PageFilter {
         }
         let count = |rows: &[Stretch]| rows.iter().map(|stretch| stretch.rows.len()).sum::<usize>();
         let (selected, probably) = match self.best.as_ref().zip(of_best) {
-            Some((best, pages)) => stretches(best, &rows, &pages, table, file, group, progress),
+            Some((best, pages)) => stretches(best, &rows, &pages, progress),
             None => {
                 let selected: Vec<Stretch> = rows.into_iter().map(Stretch::from).collect();
                 let count = count(&selected);
@@ -246,6 +293,11 @@ impl PageFilter {
         self.rows.fetch_add(group.rows, Relaxed);
         self.left_out.fetch_add(if is_worth_it { group.rows - count(&selected) } else { 0 }, Relaxed);
         is_worth_it.then_some(selected)
+    }
+
+    /// Whether it says something about the order of the rows.
+    pub fn has_order(&self) -> bool {
+        self.best.is_some()
     }
 
     /// What decides about the order, if that's a single key.
@@ -270,17 +322,13 @@ impl PageFilter {
 
 /// Splits rows by the pages of the column that decides about their order, and leaves out what can't be among the first ones. Also returns how many rows are probably needed
 /// once some of these pages were read.
-fn stretches(best: &BestRows, rows: &[Range<usize>], pages: &Pages, table: &ParquetTable, file: usize, group: &RowGroup, progress: &dyn Progress) -> (Vec<Stretch>, usize) {
-    let of_table = &table.columns[best.keys[0].column];
-    // Pages don't say it if the whole row group has none.
-    let nullable = of_table.files[file].statistics(group, &table.files[file].metadata, of_table.ty).can_have_nulls();
+pub fn stretches(best: &BestRows, rows: &[Range<usize>], pages: &impl Bounds, progress: &dyn Progress) -> (Vec<Stretch>, usize) {
     let mut all: Vec<(Stretch, Vec<Start>)> = vec![];
     for page in 0..pages.count() {
         let [mut least, mut most] = [vec![], vec![]];
-        let (rows_of_page, known) = pages.bounds.of(page, of_table.ty);
-        let known = if nullable { known } else { Statistics { nulls: Some(0), ..known } };
+        let (rows_of_page, known) = (pages.rows(page).len(), pages.known(page));
         for key in &best.keys {
-            let [first, last] = key.order.ends(&known, rows_of_page, of_table.ty);
+            let [first, last] = key.order.ends(&known, rows_of_page, pages.ty());
             least.push(first);
             most.push(last);
         }
@@ -346,17 +394,10 @@ impl Pages {
         catch(|| {
             let starts = starts(&places, group.rows);
             let rows: Vec<usize> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
-            Ok(Pages { bounds: group.page_bounds(*leaf, (of_table.ty, *conversion), &bounds, &rows), starts })
+            let nullable = of_table.files[file].statistics(group, &table.files[file].metadata, of_table.ty).can_have_nulls();
+            Ok(Pages { bounds: group.page_bounds(*leaf, (of_table.ty, *conversion), &bounds, &rows), starts, ty: of_table.ty, nullable })
         })
         .ok()
-    }
-
-    fn count(&self) -> usize {
-        self.starts.len() - 1
-    }
-
-    fn rows(&self, page: usize) -> Range<usize> {
-        self.starts[page]..self.starts[page + 1]
     }
 
     /// The rows of some pages.

@@ -9,7 +9,9 @@ use vortex::VortexFormat;
 const ROWS_OF_PIECE: usize = 960;
 
 fn engine(threads: usize) -> Engine {
-    Engine::new(Options { threads, ..Options::default() }).with_format(parquet::ParquetFormat::default()).with_format(VortexFormat { rows_of_piece: ROWS_OF_PIECE })
+    // With a single thread, columns are also read later if that saves nothing.
+    let late_from = if threads == 1 { 0 } else { Options::default().late_from };
+    Engine::new(Options { threads, late_from, ..Options::default() }).with_format(parquet::ParquetFormat::default()).with_format(VortexFormat { rows_of_piece: ROWS_OF_PIECE })
 }
 
 /// The rows, or what's wrong. Names of files don't matter, because each format has others.
@@ -257,6 +259,9 @@ fn several_files() {
             "SELECT count(*), min(id), max(id), sum(price) FROM t WHERE zone = 1",
             // Only the best rows are read, and a function of a text leaves out some of them.
             "SELECT id, price, text, upper(text) FROM (SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY zone, id % 500 ORDER BY id DESC, price, text) = 1) WHERE length(text) % 2 = 1 ORDER BY ALL",
+            // Zones say that the first rows of a piece aren't needed, and the others still have to be found again.
+            "SELECT * FROM (SELECT * FROM t WHERE id BETWEEN 9000 AND 9100) ORDER BY id DESC, price, text LIMIT 7",
+            "SELECT id, price, text FROM (SELECT * FROM t WHERE id BETWEEN 9000 AND 9100 QUALIFY row_number() OVER (PARTITION BY zone, id % 50 ORDER BY id DESC, price, text) = 1) ORDER BY ALL",
             "SELECT count(*), min(text), max(price) FROM t WHERE id BETWEEN 9000 AND 9100",
             "SELECT x.id, x.text FROM t AS x JOIN (SELECT 16000 + i AS id FROM generate_series(1, 5) AS s(i)) AS y ON x.id = y.id ORDER BY ALL",
         ] {

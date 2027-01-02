@@ -19,7 +19,8 @@ Our [other benchmarks](benchmarks-large.md) only measure with files in memory an
 - **Hot, we're the fastest in total and by score on both machines,** but not in every query. ClickHouse, whose server stays warm, is ahead in most of those that we lose, and DataFusion in Q1 and Q7. Most of them only take a few ms.
 - **Cold, it's mixed.** In total, we take 6 to 12% longer than DuckDB and ClickHouse, and we're slower than the fastest engine in nearly all queries. By score, which includes the start, we're second behind DuckDB with 16 cores, and first with 32. Most of the time goes to reading from the disk, which is equally slow for all.
 - **About 170 ms of each cold run are for loading our own program,** of 422 MB with its debug information. Even `SELECT 1` takes that long. If only the program is in memory, Q2 takes 24 instead of 217 ms, on 16 cores.
-- **Q24 takes us 8.2 s cold, and ClickHouse 2.0.** It's `SELECT *` with a filter, `ORDER BY` and a `LIMIT`. We didn't look into why.
+- **Q24 takes us 8.2 s cold, and ClickHouse 2.0.** It's `SELECT *` with a filter, `ORDER BY` and a `LIMIT`.
+- **Both are [much better since then](research/20270102-cold-runs.md),** but that's only measured with 10 of the 100 files so far, and isn't in the tables below.
 - **The published results fit:** DuckDB and ClickHouse are within 4% of ours in total, on the same type of machine.
 - **Our results are right.** All 43 are the same as DuckDB's, if rows with the same place in the order are sorted by all columns.
 

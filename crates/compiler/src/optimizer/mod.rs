@@ -41,6 +41,7 @@ mod narrow;
 mod needs;
 mod outer_first;
 mod pairs;
+mod read_late;
 mod record;
 mod recursion;
 mod rules;
@@ -56,6 +57,7 @@ pub use explain::explain;
 pub use file_filters::filters_of_files;
 pub use group_first::{GroupingTables, KeyCount, ManyPairs};
 pub use helpers::{CanHelp, MadeTable};
+pub use read_late::Later;
 pub use in_vain::AddedFilter;
 pub use rules::Optimization;
 pub use source::Source;
@@ -415,7 +417,7 @@ impl<'a> Planner<'a> {
                 }
                 return Ok(None);
             };
-            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.group_first(query) || self.group_there(query) || self.sort_there(query) || self.split_uuids(query) || self.calculate_late(query) || self.read_best_rows_later(query) || self.count_with_sketches(query) || self.enlarge_decimals(query)) {
+            if let For::Result | For::Query(_) | For::Constant(_) = running.of && self.query_of(&running.of).is_some_and(|query| self.group_first(query) || self.group_there(query) || self.sort_there(query) || self.split_uuids(query) || self.calculate_late(query) || self.read_best_rows_later(query) || self.read_late(query) || self.count_with_sketches(query) || self.enlarge_decimals(query)) {
                 continue;
             }
             // Whether that can lead to something better is only known by now.

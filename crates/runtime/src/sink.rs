@@ -14,6 +14,9 @@ pub trait Sink {
     /// Called before the first batch of a morsel, with its number in the order of the table.
     fn start_morsel(&mut self, _number: usize) {}
 
+    /// Called in place of a batch, if nobody needs so many rows of the morsel. They still count, in case somebody looks for the others again.
+    fn skip_rows(&mut self, _rows: usize) {}
+
     /// Takes the next rows. Columns without nulls have a null pointer as their bitmap.
     ///
     /// # Safety
@@ -47,6 +50,10 @@ impl<S: Sink + ?Sized> Sink for &mut S {
 
     fn start_morsel(&mut self, number: usize) {
         (**self).start_morsel(number);
+    }
+
+    fn skip_rows(&mut self, rows: usize) {
+        (**self).skip_rows(rows);
     }
 
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {

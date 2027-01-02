@@ -159,7 +159,7 @@ fn outcome<T>(run: impl FnOnce() -> Result<T, Error>) -> Result<T, Outcome> {
 fn run(files: &[Arc<Vec<u8>>], before: &[String], queries: &[String], filtering: Filtering) -> Vec<(String, Outcome)> {
     // With a single thread, the results mostly don't depend on time.
     let skip = SkipOptions { always: true, ..Default::default() };
-    let mut engine = with_parquet(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, filtering, ..Default::default() }, ParquetOptions { skip, parts: PartOptions { rows: 640, ..Default::default() } });
+    let mut engine = with_parquet(Options { threads: 1, query_memory: 512 << 20, enough_known: 0, late_from: 0, filtering, ..Default::default() }, ParquetOptions { skip, parts: PartOptions { rows: 640, ..Default::default() } });
     let mut queries = queries.to_vec();
     for (number, file) in files.iter().enumerate() {
         match outcome(|| engine.open_storage("parquet", &[], vec![Arc::new(InMemory(file.clone()))])) {

@@ -121,6 +121,10 @@ impl PassOn for FromFile<'_, '_> {
         self.sink.start_morsel(number);
     }
 
+    fn skip_rows(&mut self, rows: usize) {
+        self.sink.skip_rows(rows);
+    }
+
     fn end_morsel(&mut self) {
         self.sink.end_morsel();
     }

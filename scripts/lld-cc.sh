@@ -31,12 +31,7 @@ case $output in
     if [ "$(uname)" = Darwin ]; then
       cc "$@" -Wl,-order_file,"$order"
     elif [ -d "$lld" ]; then
-      # Every address in the program's data changes when it starts. Packed, the list of these takes a few KB instead of 1.3 MB, but older systems couldn't start the program.
-      case $(getconf GNU_LIBC_VERSION) in
-        "glibc 2."[0-9] | "glibc 2."[12]? | "glibc 2.3"[0-5]) packed= ;;
-        *) packed=-Wl,-z,pack-relative-relocs ;;
-      esac
-      cc -fuse-ld=lld -B"$lld" "$@" -Wl,--symbol-ordering-file="$order" -Wl,--no-warn-symbol-ordering $packed
+      cc -fuse-ld=lld -B"$lld" "$@" -Wl,--symbol-ordering-file="$order" -Wl,--no-warn-symbol-ordering
     else
       cc "$@"
     fi

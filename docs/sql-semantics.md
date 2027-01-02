@@ -638,6 +638,8 @@ DataFusion has no JSON type.
   | `v <#> '[1, 2]'`, `v <+> '[1, 2]'` | Works | None | Works |
   | A column of a Parquet file from PyArrow or Polars with lists of a fixed length | None | `FLOAT[]` | `FLOAT[2]` |
 
+  DuckDB was tried. What pgvector does is from its [README](https://github.com/pgvector/pgvector/blob/master/README.md) and its [source](https://github.com/pgvector/pgvector/blob/master/src/vector.c), and that `CASE` and `UNION` drop the length is how PostgreSQL treats all types with one.
+
   The operators come after `+` and before comparisons, as in PostgreSQL. Two arrays with different lengths are an error while planning, and for lists, it's one for the first row where they differ. If a file says that all lists of a column have the same length, nobody checks that until a distance needs it.
 - **Lambdas** are `lambda x: x + 1`, as in DuckDB. DuckDB 2.0 has turned off `x -> x + 1` by default. We still take it, because it's how ClickHouse, Trino, Databricks and Snowflake write them, but only in functions that need a lambda. Everywhere else, `->` is about JSON. In `[i for x, i in a if x > 1]`, `i` is the place in the old list, as in DuckDB. DataFusion takes both ways, but only after `SET datafusion.sql_parser.dialect = 'duckdb'`, and PostgreSQL has no lambdas.
 - If a subquery in `FROM` is sorted, `array_agg(x)`, `string_agg` and `first` over it go by that order. It's the same in PostgreSQL and DuckDB. DataFusion goes by the order of the table.

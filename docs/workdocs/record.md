@@ -173,3 +173,152 @@ The structure is in `crates/runtime/src/record.rs`: a list of entries, each of t
 New are the time and the rows of each step, `sort` and `window` as steps of their own, `value ...`, `check filter` if a sample decides whether a filter stays, `needs all files open, run again`, and `failed in a filter, run again with filters after joins`. A statement that fails also prints how far it got.
 
 `EXPLAIN ANALYZE` has one tree for the whole statement, as it was planned at the start, and no longer one for each part. What was only known later is in the steps: the values of scalar subqueries, and how many rows each result has.
+
+## Outputs
+
+Four tables:
+
+```
+   step                                               rows      time     start
+   plan                                                       1.3 ms    0.0 ms
+1  scan nation → filter → build                          3    0.6 ms    1.3 ms
+     1/1 row groups, 2/4 columns, 0.0 MB
+     max 1 row per key
+2  scan customer → filter → probe nation → build     3,615    1.5 ms    2.0 ms
+     2/2 row groups, 3/8 columns, 0.8 MB
+     skipped 0/2 row groups by Bloom filter, 0/4 by dictionary
+     max 1 row per key
+   pick next table                                            1.5 ms    3.4 ms
+     lineitem ~6,001,215 rows, orders after customer ~19,995 rows (picked)
+3  scan orders → filter → probe customer → build    20,289    3.9 ms    5.0 ms
+     13/13 row groups, 3/9 columns, 15.3 MB
+     max 1 row per key
+4  scan lineitem → probe orders → group by nation        3    9.2 ms    9.4 ms
+     49/49 row groups, 3/16 columns, 43.3 MB
+     6,001,215 probes, 3.4 ns each
+     0 rows pre-aggregated (not measured)
+5  sort                                                  3    0.6 ms   18.6 ms
+total 19.7 ms, compile 2.3 ms CPU (46 kernels)
+```
+
+Subqueries in several parts:
+
+```
+   step                                                         rows     time     start
+
+   big                                                        99,996   6.5 ms    0.0 ms
+   plan                                                                0.9 ms    0.0 ms
+     splitting joins: ((big ⋈ customer) mark orders) → group by 1 column → sort
+1  scan orders → group by o_custkey                           99,996   5.6 ms    0.9 ms
+     13/13 row groups, 2/9 columns, 15.3 MB
+
+   scalar subquery                                                 1   0.8 ms    6.5 ms
+2  scan big → aggregate                                            1   0.2 ms    7.1 ms
+     value 2268383.799826593
+
+   scalar subquery                                                 1   0.7 ms    7.3 ms
+3  scan customer → aggregate                                       1   0.6 ms    7.4 ms
+     2/2 row groups, 1/8 columns, 0.7 MB
+     value 4495.5123316
+
+   main query                                                      5   6.4 ms    8.1 ms
+   plan                                                                0.8 ms    8.1 ms
+     splitting joins: ((big ⋈ customer) mark orders) → group by 1 column → sort
+     reuse big
+4  scan big → filter → build                                  46,240   0.8 ms    8.8 ms
+     max 1 row per key
+5  scan orders → filter → filter by big → build               45,550   2.3 ms    9.7 ms
+     13/13 row groups, 2/9 columns, 7.5 MB
+     skipped 0/13 row groups by Bloom filter, 0/13 by dictionary
+     max 1 row per key
+6  scan customer → filter → probe big → probe orders (semi)        5   1.8 ms   12.2 ms
+     → group by c_mktsegment
+     2/2 row groups, 3/8 columns, 1.4 MB
+7  sort                                                            5   0.4 ms   14.0 ms
+total 15.0 ms, compile 2.2 ms CPU (42 kernels)
+```
+
+With `--spill` and 60 MB of memory:
+
+```
+   step                                                                 rows      time     start
+   plan                                                                         0.9 ms    0.0 ms
+   pick next table                                                              0.0 ms    0.9 ms
+     lineitem ~6,001,215 rows, orders ~1,500,000 rows (picked)
+1  scan orders → build                                             1,500,000    3.8 ms    0.9 ms
+     13/13 row groups, 1/9 columns, 6.0 MB
+     max 1 row per key
+2  scan lineitem → probe orders → group by l_orderkey, l_partkey   6,001,169   64.8 ms    4.9 ms
+     49/49 row groups, 3/16 columns, 42.1 MB
+     5/8 threads, 6 MB each
+     5,984,831 probes, 9.5 ns each
+     16,384 rows pre-aggregated, 332.0 ns each
+     spilled 14/16 partitions, 281.6 MB (136.3 MB compressed), at 45/60 MB memory
+3  sort → limit 3                                                          3    0.4 ms   69.7 ms
+total 70.5 ms, compile 2.3 ms CPU (34 kernels)
+```
+
+A table of PostgreSQL:
+
+```
+   step                                                         rows      time     start
+   plan                                                                 9.2 ms    0.0 ms
+1  scan nation → build                                            25    0.5 ms    9.2 ms
+     1/1 row groups, 2/4 columns, 0.0 MB
+     max 1 row per key
+2  scan customer → probe nation → build                      150,000    1.9 ms    9.7 ms
+     2/2 row groups, 2/8 columns, 0.7 MB
+     skipped 0/2 row groups by Bloom filter, 0/2 by dictionary
+     max 1 row per key
+3  scan orders → filter → probe customer → group by nation        25   22.4 ms   12.3 ms
+     query (by pages): SELECT "customer", "total" FROM "record_try"."orders" WHERE "customer" >=
+       $1 AND "customer" <= $2
+4  sort → limit 3                                                  3    0.9 ms   34.8 ms
+total 36.3 ms, compile 2.6 ms CPU (57 kernels)
+```
+
+A query that fails:
+
+```
+   step                                               rows     time    start
+   plan                                                      0.9 ms   0.0 ms
+1  scan nation → filter → build                          5   0.7 ms   0.9 ms
+     1/1 row groups, 3/4 columns, 0.0 MB
+     skipped 0/1 row groups by Bloom filter, 0/1 by dictionary
+     max 1 row per key
+2  scan customer → probe nation → build             30,197   1.5 ms   1.6 ms
+     2/2 row groups, 2/8 columns, 0.7 MB
+     skipped 0/2 row groups by Bloom filter, 0/2 by dictionary
+     max 1 row per key
+3  scan orders → probe customer → group by nation            1.5 ms   3.6 ms
+     13/13 row groups, 2/9 columns, 7.5 MB
+error: cannot convert '1-URGENT' to INTEGER. Use `TRY_CAST` to get NULL instead
+```
+
+`EXPLAIN` of the one with subqueries:
+
+```
+plan
+sort by c_mktsegment
+└─ group by c_mktsegment: count(*), max(total)
+   └─ filter (match) AND c_acctbal::DOUBLE > (subquery)
+      └─ mark join (order picked at runtime) on c_custkey = orders.o_custkey
+         ├─ join on c_custkey = big.o_custkey
+         │  ├─ scan big
+         │  │    where total::DOUBLE > (subquery)
+         │  └─ scan customer   150,000 rows, 3/8 columns
+         └─ scan orders   1,500,000 rows, 2/9 columns
+              where o_orderpriority = '1-URGENT'
+
+scalar subquery
+└─ aggregate: avg(total)
+   └─ scan big
+
+scalar subquery
+└─ aggregate: avg(c_acctbal)
+   └─ scan customer   150,000 rows, 1/8 columns
+
+big (used 2 times)
+└─ group by o_custkey: sum(o_totalprice)
+   └─ scan orders   1,500,000 rows, 2/9 columns
+```

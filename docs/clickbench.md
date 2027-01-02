@@ -16,7 +16,7 @@ Our [other benchmarks](benchmarks-large.md) only measure with files in memory an
 
 **What it shows:**
 
-- **We'd be first on ClickBench's page,** among the entries for the same files and the same type of machine, as long as the category "enthusiast" is hidden, which it is at first. With it, we'd be [third](#our-place-on-clickbenchs-page).
+- **We'd be [third of 25](#our-place-on-clickbenchs-page) on ClickBench's page,** among the entries for the same files and the same type of machine. Both entries before us are in the category "enthusiast", and we'd be as well. The page hides it at first, so people would have to turn it on to see us. Among the entries that it shows at first, nobody is faster than us.
 - **Hot, we're the fastest of these four on all three machines,** in total and by score, but not in every query. ClickHouse, whose server stays warm, is ahead in most of those that we lose, and most of them only take a few ms.
 - **Cold, we have the best score on all three, but not the best total.** The score includes the time that a program takes to start, which is shortest for us. Without it, we're slower than the fastest engine in most queries.
 - **Short cold queries are still slow:** on 16 cores, Q41 to Q43 take about 150 ms, and ClickHouse 30 to 40. Of that, loading our own program takes 40 to 70.
@@ -89,11 +89,13 @@ Cold: faster than all others in 5 queries, the same in 8, slower in 30.
 
 ## Our place on ClickBench's page
 
-Calculated by `scripts/clickbench/rank.py` with the published results and the formula of the page, as of 2027-01-02. It's for `c8g.4xlarge`, and only for entries over Parquet files in several parts that aren't tuned. The place is in brackets. Our own results aren't published, and we don't know which category ClickBench would put us in.
+Calculated by `scripts/clickbench/rank.py` with the published results and the formula of the page, as of 2027-01-02. It's for `c8g.4xlarge`, and only for entries over Parquet files in several parts that aren't tuned. The place is in brackets. Our own results aren't published.
+
+**We'd be an "enthusiast".** [Every new entry starts as one](https://github.com/ClickHouse/ClickBench/blob/main/README.md#system-categories). To become a "challenger", a system has to run on x86 as well, among other things, and we only support ARM64. So the first table is only a comparison, and not what the page would show.
 
 "Combined" is what the page shows at first. It's 60% hot, 20% cold, and 10% each for the time to load and the size of the data. There's nothing to load here, and the files are the same for nearly everybody.
 
-As the page shows it at first, without the categories "enthusiast" and "joke", 21 entries. We're 1. in combined of 20, 1. in hot of 21, 1. in cold of 20.
+Us and what the page shows at first, without the categories "enthusiast" and "joke". We'd be an "enthusiast" as well, 21 entries. We're 1. in combined of 20, 1. in hot of 21, 1. in cold of 20.
 
 | | Entry | Combined | Hot | Cold | From |
 | --- | --- | --- | --- | --- | --- |

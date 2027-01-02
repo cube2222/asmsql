@@ -61,9 +61,9 @@ def main():
     data = json.loads(re.sub(r",(\s*[\]}])", r"\1", text[text.index("["):text.rindex("]") + 1]))
     log = (pathlib.Path(sys.argv[2]) / "asmsql-partitioned.log").read_text()
     runs, start = of_log(log)
-    ours = {"system": "asmsql", "result": runs, "startup_time": start, "data_size": int(re.search(r"Data size: (\d+)", log)[1]), "load_time": 0, "tags": ["stateless"], "date": "", "category": "challenger"}
+    ours = {"system": "asmsql", "result": runs, "startup_time": start, "data_size": int(re.search(r"Data size: (\d+)", log)[1]), "load_time": 0, "tags": ["stateless"], "date": "", "category": "enthusiast"}
     others = [entry for entry in data if entry["machine"] == sys.argv[3] and "(Parquet, partitioned" in entry["system"] + entry["system"].replace("(SQL, Parquet", "(Parquet") and entry["tuned"] == "no" and entry["hardware"] == "cpu"]
-    for title, hidden in [("As the page shows it at first, without the categories \"enthusiast\" and \"joke\"", {"enthusiast", "joke"}), ("With all categories", set())]:
+    for title, hidden in [("Us and what the page shows at first, without the categories \"enthusiast\" and \"joke\". We'd be an \"enthusiast\" as well", {"enthusiast", "joke"}), ("With all categories", set())]:
         entries = [entry for entry in others if entry.get("category") not in hidden] + [ours]
         scores = {metric: {id(entry): combined(entries, entry) if metric == "combined" else relative(entries, entry, metric) for entry in entries if not excludes(entry, metric)} for metric in ["combined", "hot", "cold"]}
         place = lambda metric, entry: sorted(scores[metric].values()).index(scores[metric][id(entry)]) + 1

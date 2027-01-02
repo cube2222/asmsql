@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Writes the results of `run.sh` as tables in Markdown: `scripts/clickbench/report.py <folder with logs> [<name>=<result.json>...]`
+"""Writes the results of `run.sh` as tables in Markdown: `scripts/clickbench/report.py <folder with logs> [<files>] [<name>=<result.json>...]`
+
+The files are `parquet-partitioned`, which is the default, or `parquet`, `vortex` or `vortex-partitioned`.
 
 The files with a name are results from ClickBench's repository. They're shown in the table of totals, but our comparison is only with what ran on the same machine.
 
@@ -8,7 +10,14 @@ best one of the engines in the table, so scores are different on ClickBench's pa
 """
 import json, math, pathlib, re, sys
 
-NAMES = {"duckdb-parquet-partitioned": "DuckDB", "datafusion-partitioned": "DataFusion", "clickhouse-parquet-partitioned": "ClickHouse", "asmsql-partitioned": "asmsql"}
+NAMES = {"duckdb": "DuckDB", "datafusion": "DataFusion", "clickhouse": "ClickHouse", "asmsql": "asmsql"}
+
+
+def entry(engine, files):
+    """What ClickBench calls it. DataFusion's entries leave out the Parquet, and so does ours for several files."""
+    if engine == "datafusion" or (engine, files) == ("asmsql", "parquet-partitioned"):
+        files = files.removeprefix("parquet").removeprefix("-")
+    return f"{engine}-{files}".rstrip("-")
 
 
 def table(head, rows):
@@ -27,8 +36,9 @@ def of_json(text):
 
 def main():
     folder = pathlib.Path(sys.argv[1])
-    own = {name: of_log((folder / f"{entry}.log").read_text()) for entry, name in NAMES.items()}
-    published = {name: of_json(pathlib.Path(file).read_text()) for name, file in (arg.split("=", 1) for arg in sys.argv[2:])}
+    files = next((arg for arg in sys.argv[2:] if "=" not in arg), "parquet-partitioned")
+    own = {name: of_log((folder / f"{entry(engine, files)}.log").read_text()) for engine, name in NAMES.items()}
+    published = {name: of_json(pathlib.Path(file).read_text()) for name, file in (arg.split("=", 1) for arg in sys.argv[2:] if "=" in arg)}
     for name, (runs, _) in {**own, **published}.items():
         assert len(runs) == 43 and all(None not in times for times in runs), f"{name} doesn't have all results"
     cold = lambda runs: [times[0] for times in runs]

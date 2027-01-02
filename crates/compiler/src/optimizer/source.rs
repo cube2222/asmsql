@@ -1,6 +1,6 @@
 //! What tables can do, and what that costs.
 
-use super::{CanHelp, Planner, needs::NeedsOfTable};
+use super::{CanHelp, Later, Planner, needs::NeedsOfTable};
 use crate::{Expr, Named, Origin, Plan, Query, Schema, Type};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -20,6 +20,8 @@ pub struct Source {
     pub has_large_decimals: bool,
     /// If it could do a part of the work itself.
     pub helper: Option<Arc<dyn CanHelp>>,
+    /// If some of its columns could be read later.
+    pub later: Option<Arc<dyn Later>>,
     /// If it has a single row, its values. Only if these can be used as constants.
     pub row: Option<Vec<Expr>>,
 }
@@ -34,7 +36,7 @@ impl Source {
 
 impl Default for Source {
     fn default() -> Self {
-        Source { name: String::new(), columns: vec![], hidden: 0, is_slow: false, is_repeatable: true, has_large_decimals: false, helper: None, row: None }
+        Source { name: String::new(), columns: vec![], hidden: 0, is_slow: false, is_repeatable: true, has_large_decimals: false, helper: None, later: None, row: None }
     }
 }
 

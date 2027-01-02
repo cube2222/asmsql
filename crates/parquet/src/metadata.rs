@@ -1193,21 +1193,52 @@ impl PageBody {
     }
 }
 
-impl<'a> Page<'a> {
-    /// Reads the next page. Returns `None` for kinds that readers may ignore.
-    fn parse(reader: &mut Reader<'a>, levels: HasLevels, codec: Option<Codec>) -> Result<Option<Self>> {
-        let (mut kind, mut uncompressed_len, mut len) = (0, 0, 0);
-        let mut body = PageBody::default();
+/// What comes before the data of a page.
+struct Header {
+    kind: i64,
+    uncompressed_len: usize,
+    len: usize,
+    body: PageBody,
+}
+
+impl Header {
+    fn parse(reader: &mut Reader) -> Self {
+        let mut header = Header { kind: 0, uncompressed_len: 0, len: 0, body: PageBody::default() };
         let mut field = Field::default();
         while reader.next(&mut field) {
             match field.id {
-                1 => kind = reader.zigzag(),
-                2 => uncompressed_len = reader.size(),
-                3 => len = reader.size(),
-                5 | 7 | 8 => body = PageBody::parse(reader, field.id),
+                1 => header.kind = reader.zigzag(),
+                2 => header.uncompressed_len = reader.size(),
+                3 => header.len = reader.size(),
+                5 | 7 | 8 => header.body = PageBody::parse(reader, field.id),
                 _ => reader.skip(field.kind),
             }
         }
+        header
+    }
+}
+
+/// What a header says about the page after it, for whoever only wants to know where it is.
+pub struct PageHeader {
+    /// Whether it has values of the column, and isn't a dictionary or something else.
+    pub is_data: bool,
+    pub has_codes: bool,
+    pub values: usize,
+}
+
+impl PageHeader {
+    /// Also returns how long the page is, with its header. `bytes` starts with one.
+    pub fn parse(bytes: &[u8]) -> (PageHeader, u64) {
+        let mut reader = Reader::new(bytes);
+        let Header { kind, len, body, .. } = Header::parse(&mut reader);
+        (PageHeader { is_data: matches!(kind, 0 | 3), has_codes: matches!(body.encoding, 2 | 8), values: body.values }, (reader.pos + len) as u64)
+    }
+}
+
+impl<'a> Page<'a> {
+    /// Reads the next page. Returns `None` for kinds that readers may ignore.
+    fn parse(reader: &mut Reader<'a>, levels: HasLevels, codec: Option<Codec>) -> Result<Option<Self>> {
+        let Header { kind, uncompressed_len, len, body } = Header::parse(reader);
         let before = reader.pos;
         let data = reader.bytes(len);
         let after = reader.data.len() - reader.pos;

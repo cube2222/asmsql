@@ -31,10 +31,14 @@ use backend::Kernel;
 use compiler::ColumnBatch;
 use compiler::{Bytes, FirstOfGroups, GroupState, Order, Output, PLACES_IN_MORSEL, TEXT_SLACK, Windows};
 use std::{
+    collections::BinaryHeap,
     mem::ManuallyDrop,
     ops::Range,
     sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Relaxed}}},
 };
+
+/// How many rows threads can put together with others after each batch.
+const FEW: usize = 1000;
 
 /// What all threads share.
 pub struct Results<'a> {
@@ -50,6 +54,8 @@ pub struct Results<'a> {
     /// The largest first word of these, if they are sorted, or the largest start if that's text.
     largest: AtomicU64,
     largest_text: Mutex<Option<Bound>>,
+    /// If only [few rows](FEW) are needed, sorted by a number: the first words of the best ones of all threads.
+    best_words: Option<Mutex<BinaryHeap<u64>>>,
     /// Whether nothing else has to be looked at once there are enough rows. An error in a group or in a sort
     /// key fails the query even if the limit would remove that row, so if there can be one, it goes on.
     can_stop: bool,
@@ -114,6 +120,7 @@ impl<'a> Results<'a> {
             made: AtomicUsize::new(0),
             largest: AtomicU64::new(0),
             largest_text: Mutex::new(None),
+            best_words: query.order.as_ref().filter(|order| order.first_text().is_none() && query.limit.is_some_and(|limit| limit.saturating_add(query.offset) <= FEW)).map(|_| Mutex::default()),
             can_stop: !query.can_fail,
             failed: Mutex::new(None),
             strings_stay,
@@ -136,6 +143,26 @@ impl<'a> Results<'a> {
     fn windows(&self) -> Option<(&'a Order, &'a Windows)> {
         let order = self.query.order.as_ref()?;
         Some((order, order.windows.as_ref()?))
+    }
+
+    /// Puts the best rows of all threads together, so that the worst of these is a bound for the others. A thread on its own would need far more rows for that.
+    fn share_best(&self, best: &Mutex<BinaryHeap<u64>>, rows: &[i64], words: usize) {
+        let bound = self.stop.bound();
+        let mut better = rows.iter().step_by(words).map(|word| *word as u64).filter(|word| *word < bound).peekable();
+        if better.peek().is_none() {
+            return;
+        }
+        let mut best = best.lock().unwrap();
+        for word in better {
+            if best.len() < self.needed {
+                best.push(word);
+            } else if let Some(mut worst) = best.peek_mut().filter(|worst| word < **worst) {
+                *worst = word;
+            }
+        }
+        if let Some(worst) = best.peek().filter(|_| best.len() == self.needed) {
+            self.stop.tighten(0, Some(Bound { word: *worst, text: None }));
+        }
     }
 
     /// Once all threads together have enough rows, others can only be better than the worst of these. That's known
@@ -348,8 +375,11 @@ impl<'a> Writer<'a> {
             self.add_piece(start);
             self.keep_texts(new)?;
         } else if let Some(order) = self.shared.best() {
-            if self.shared.stop.bound() == u64::MAX {
-                self.shared.first_bound(order, &numbers[numbers.len() - new..]);
+            let rows = &numbers[numbers.len() - new..];
+            if let Some(best) = &self.shared.best_words {
+                self.shared.share_best(best, rows, order.words);
+            } else if self.shared.stop.bound() == u64::MAX {
+                self.shared.first_bound(order, rows);
             }
             if numbers.len() / self.width >= self.shared.needed.saturating_mul(2) {
                 self.tighten(order)?;
@@ -669,6 +699,10 @@ impl Sink for Worker<'_> {
     fn start_morsel(&mut self, number: usize) {
         self.writer.start_morsel(number);
         self.place = (self.writer.morsel as u64) << PLACES_IN_MORSEL;
+    }
+
+    fn skip_rows(&mut self, rows: usize) {
+        self.place += rows as u64;
     }
 
     fn ends_at_errors(&self) -> bool {

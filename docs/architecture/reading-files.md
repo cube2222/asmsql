@@ -39,7 +39,7 @@ read:    l_extendedprice, only in these rows
 1. **Opening.** All footers are read before planning, unless there are [many files](#many-files). For local ones, [all threads do that](../research/20261228-reading-files.md#opening-many-local-files), and files with the same schema share it. They have the smallest and largest values, so row groups without a possible match are skipped, also for [joins](joins-and-subqueries.md). `min`, `max` and `count` can even come from the footers alone, if these say that their bounds are exact. If not, `min` and `max` at least [start with the best row groups](grouping-and-sorting.md), also next to a `count` that the footers do have.
 2. **Looking for single values** (`parquet/search.rs`), for `x = 5`, `x IN (...)`, and joins with a small table. A Bloom filter says that a value certainly isn't in a row group, before anything else of it is read. If all pages of a column have codes, its dictionary says the same without decompressing the others, also for files without filters.
 3. **Leaving out pages** (`parquet/index.rs`). If the file has a page index with several pages in a row group, that says how small and large the values of each page are. With all conditions of a query, it gives ranges of rows, and no column needs the pages without any of them. For `ORDER BY t LIMIT 10`, it also says which pages have the first rows.
-4. **Fetching.** An IO task gets the needed columns of a row group and puts them into a queue, for [`ORDER BY` with `LIMIT`, `min` and `max`](grouping-and-sorting.md) the best ones first. One thread then processes the row group. If a file isn't in memory yet, only the needed pages are read.
+4. **Fetching.** An IO task gets the needed columns of a row group and puts them into a queue, for [`ORDER BY` with `LIMIT`, `min` and `max`](grouping-and-sorting.md) the best ones first. One thread then processes the row group. If a file isn't in memory yet, [only the needed pages](#files-that-arent-in-memory) are read.
 5. **Decompressing.** Each column goes through its pages on its own, and skips those without any needed row. Long stretches that didn't compress can be used where they are.
 6. **Decoding,** for a **batch** of 2,048 rows at a time. Plain numbers can stay in the page. Codes come as runs, and short ones have [a loop of their own](../research/20261228-reading-files.md#runs-of-codes) in Rust (`Codes` in `parquet/src/column.rs`), because calling a kernel would take longer than the run. A string becomes 16 bytes, with an address in the page if it's long. So do bytes with a fixed length, which are a `BLOB`, unless the file says that they are a decimal, a UUID or an interval. A decimal with more than 18 digits is a number with 64 bits if the footers say that all values fit, and otherwise [looks like a string](overview.md#what-a-value-looks-like). Numbers that mean something else in memory are converted last, together with the bounds in the footer: milliseconds, and `UBIGINT`, which is stored as the number minus 2^63. That way, the order is the same as for other numbers, and only `front_end/unsigned.rs` has to know about it.
 7. **Dictionaries.** If a page only has codes for the entries of a dictionary, a function such as `LIKE` can run once for each entry, and the codes look up its result.
@@ -68,6 +68,21 @@ with help:     ────────────►  ───────►
 **Each row also has a number that no other one has:** the file together with its place in a Parquet file, or with the byte where its line starts. That's a column as well, but without a name, and it's only made if a query has [random numbers](../../crates/compiler/src/front_end/random.rs).
 
 With a filter about them, files that nothing needs [aren't even opened](../../crates/runtime/src/find.rs): one file of the table says what its columns are, then the optimizer moves the filter down to the table, also from outside of a view, and only the files that pass it are opened. That also works for conditions about several of them, such as `make_date(year, month, 1) >= DATE '2024-05-01'`. If the filter needs the value of a subquery or of a joined table, all files are opened, but only those that pass it are read.
+
+### Files that aren't in memory
+
+If it's known which rows of a row group are needed, only their pages are fetched. That's so if a page index or [an earlier part of the query](grouping-and-sorting.md#how-limit-min-and-max-avoid-work) says it. For local files, there are two more ways:
+
+- **The key first** (`parquet/key_first.rs`). For `ORDER BY t LIMIT 10`, a file without an index for `t` gets one while it's read: first, only `t` is fetched, and the smallest and largest value of each 2,048 rows do the same as those of a page. Everything else is only fetched where a row can still be among the best ones. That's only worth it if everything else is at least twice as large as `t`.
+- **Headers of pages** (`parquet/headers.rs`). Without an index, a file doesn't say where its pages start. But each header says how long its page is, so reading 8 KB for each of them is enough. That's only done if pages have at least 64 KB, and if less than half of the rows are needed. A dictionary is only fetched if one of the needed pages has codes.
+
+```
+t of a row group  →  which rows come before the bound  →  headers of url  →  pages of url with these rows
+```
+
+**Reading the key first starts slowly.** Each row group that's done makes the bound better. So if there's a filter, only as many are on their way as are done, and two more.
+
+In memory, both would only cost time, because a page that nobody asks for isn't decompressed anyway. On S3, every read takes a while, so one request after the other would take longer than what it saves.
 
 **Filters run one after the other,** and each one only gets the rows that are left. All conditions on numbers are one filter, and each one on text is its own. If few rows are left at the end, dictionary codes and plain numbers are picked one by one. Delta-packed ones are stored as differences, so all have to be decoded.
 
@@ -197,6 +212,7 @@ this thread    the checksum, and pieces for whoever looks for lines
 - **Asking Bloom filters and dictionaries:** whether at least one in 16 row groups could be left out so far. On S3, only for row groups that need 1 MB or more
 - **Sharing a row group:** threads without work, the time for its rows so far, and the size of its pages
 - **Using a page index:** the same, if it leaves out at least an eighth of the rows of a row group
+- **Looking for pages by their headers:** size of the column and of its first pages, and how many rows are needed
 - **Filtering first, or in one loop with the rest:** rows left in earlier batches. With text, JSON and CSV, it's always first
 - **Picking single values:** encoding, and number of rows left
 - **A function once per dictionary entry or per row:** size of the dictionary, and values needed so far
@@ -236,6 +252,7 @@ this thread    the checksum, and pieces for whoever looks for lines
 - **Strings point into pages,** and are only valid until the next batch, unless they're copied.
 - **Nothing is read twice.** Rows that were removed never come back.
 - **A format reads each row group that's needed exactly once, and no other one.** What the engine knows about the others can be a part of the result already. Nobody would notice a row group that was lost while they are sorted, so Parquet checks that none is left.
+- **Rows that are left out still count.** Later parts of a query find rows again by the number of their morsel and their place in there, so a reader says how many it skips (`PassOn::skip_rows`).
 - **Every part has a number, in the order of the file,** also those without any needed rows. A `LIMIT` and everything else that keeps the order waits for all of them.
 - **The order of filters never decides whether a query fails.** One that fails waits for the others, which may remove that row.
 

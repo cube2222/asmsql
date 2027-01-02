@@ -88,6 +88,8 @@ impl PassOn for Remembers {
         self.morsel = number;
     }
 
+    fn skip_rows(&mut self, _: usize) {}
+
     fn end_morsel(&mut self) {}
 
     fn end_dictionaries(&mut self) -> Result<()> {

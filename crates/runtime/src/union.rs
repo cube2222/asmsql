@@ -156,6 +156,10 @@ impl<S: Sink> Sink for SideSink<'_, S> {
         self.inner.start_morsel(number);
     }
 
+    fn skip_rows(&mut self, rows: usize) {
+        self.inner.skip_rows(rows);
+    }
+
     unsafe fn batch(&mut self, columns: &mut dyn Columns, rows: usize) -> Result<()> {
         let SideSink { shared, explain, batch, values, results, keys, rows: numbers, inner } = self;
         if shared.is_plain {

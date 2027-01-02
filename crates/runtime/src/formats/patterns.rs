@@ -131,6 +131,10 @@ impl PassOn for Batches<'_> {
         self.to.start_morsel(number);
     }
 
+    fn skip_rows(&mut self, rows: usize) {
+        self.to.skip_rows(rows);
+    }
+
     fn end_morsel(&mut self) {
         self.to.end_morsel();
     }

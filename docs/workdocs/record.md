@@ -53,9 +53,9 @@ Some of today's texts:
 | `.read <file>  runs the statements in a file` | `.read FILE  Run SQL from a file` |
 | `.record on/off  shows what was decided while each statement ran` | `.record on/off  Show how each query ran` |
 | `.timing on/off  shows how much code was generated for each result, and how long that took` | `.timing on/off  Show compile time` |
-| `12.3ms in total. Generated 9 kernels in 1.2ms, added up over all threads.` | `total 12.3 ms, compile 1.2 ms (9 kernels)` |
+| `12.3ms in total. Generated 9 kernels in 1.2ms, added up over all threads.` | In a terminal, a part of the line that's there anyway: `3 rows, 49.5 ms, compile 1.2 ms CPU (9 kernels)`. Elsewhere, on stderr: `total 49.5 ms, compile 1.2 ms CPU (9 kernels)` |
 
-`scripts/clickbench/asmsql-partitioned/query` reads that last line.
+`scripts/clickbench/asmsql-partitioned/query` reads that last line. It says CPU because it's the sum over all threads, so it can be longer than the query.
 
 The same goes for `--help`, `EXPLAIN` and all errors. An error says what's wrong and, if there's one, the option or the cast that helps.
 

@@ -14,7 +14,7 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 - **Finished work is merged and pushed to `main`** along the way, as in the lifecycle in [AGENTS.md](../AGENTS.md). Nothing that changes how queries run gets there without the whole suite.
 - **Not possible from here:** writing to real S3, and anything on the M4. Build it, test it against the fake S3 server, and note what's left to measure. Reading from real S3 [works](development.md#machines), but each request costs money, so only measure what's needed.
 
-**Running now:** the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), and a type for UUIDs.
+**Running now:** the measurements and notes that are left for [spilling](workdocs/spilling.md#whats-left-to-do), a type for UUIDs, and [cold runs](workdocs/cold-runs.md), where no file is in memory yet.
 
 **The whole suite** passed on 2027-01-02, with 1,603 tests, after the type `FLOAT[n]`. Only `spilling::texts_of_groups_in_groups` failed once: it needs more than its memory limit in about 5% of all runs on a busy machine. That was so before, and is being fixed. `scripts/on_disk.py` ran the day before, and found no differences, apart from one part of SQLStorm that needed more than 7 GB and has never finished.
 
@@ -29,11 +29,12 @@ Only the action plan, and where things are in the code. The main agent keeps bot
 5. What's left for [spilling](workdocs/spilling.md#whats-left-to-do), and a benchmark with data that's larger than memory. Kuba leaves out the full benchmark on this machine.
 6. A type for UUIDs.
 7. [What makes us faster than DuckDB](research/20270102-what-makes-us-fast.md) is measured, also with our optimizations switched off one by one. It has a list of [what we could still gain](research/20270102-what-makes-us-fast.md#what-we-could-still-gain). The most promising is keeping more threads busy in queries with many small steps.
-8. After the limit is reset on January 7: reading a pipe without keeping it in memory, `VARIANT` columns of Parquet files as JSON (Kuba), and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.
+8. [ClickBench by its own rules](clickbench.md) has shown that we're slower than DuckDB and ClickHouse if nothing is in memory yet, which Kuba pointed out. Nearly all of that is from [two causes](workdocs/cold-runs.md): loading our own program, and Q24. After that, grouping before joins, if tokens permit.
+9. After the limit is reset on January 7: reading a pipe without keeping it in memory, `VARIANT` columns of Parquet files as JSON (Kuba), and the experiments: step 8, all filters in one kernel, and the approach of the FNV project.
 
 **At most three agents at a time, and a new one for each piece of work.** Nothing new starts once about 85% of the week's tokens are used, because Kuba wants to keep 10% for other things. Kuba says now and then how many are used.
 
-**Steps 1 to 5, 7, 9 to 12 and 14 are done:** the features that were missing for everyday queries, all types, files in and out, long runs of random tests, and [extensions](architecture/extensions.md), with [PostgreSQL](architecture/postgresql.md) and [Vortex](architecture/vortex.md) as the first ones. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for numbers and intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
+**Steps 1 to 5, 7, 9 to 12 and 14 are done:** the features that were missing for everyday queries, all types, files in and out, long runs of random tests, and [extensions](architecture/extensions.md), with [PostgreSQL](architecture/postgresql.md) and [Vortex](architecture/vortex.md) as the first ones. What's left of them is rare, and in the [small fixes](workdocs/small-fixes.md) and the notes about [dates](research/20261228-dates-and-times.md), [joins](research/20261228-joins-and-subqueries.md) and [many files](workdocs/more-files.md). Not there yet: `to_char` for intervals, formats and time zones from a column, `TIMETZ`, `json_structure` and `json_tree`, quantiles in sliding frames, lists of large decimals, and sums of lists beyond 64 bits. Three scripts look for more:
 
 - **`scripts/semantics/differences.py`** asks all four engines 51,000 questions, and finds where all others agree and we do something else.
 - **`scripts/growth.py`** finds queries that get far slower with more data.

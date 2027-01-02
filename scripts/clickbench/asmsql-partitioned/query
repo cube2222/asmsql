@@ -1,0 +1,12 @@
+#!/bin/bash
+# Runs the query from stdin. Its result goes to stdout, and the seconds it took are the last line of stderr.
+#
+# There's no database to open, so each call makes the view again. Its time counts, and so does everything else after the start of the process.
+set -e
+
+view="CREATE VIEW hits AS SELECT * REPLACE (CAST(EventDate AS DATE) AS EventDate) FROM 'hits_*.parquet';"
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+asmsql --no-init --timing "$view $(cat)" 2> "$err" || { cat "$err" >&2; exit 1; }
+# Such as `12.3ms in total`.
+awk '/ in total/ { n = $1 + 0; if ($1 ~ /ns$/) n /= 1e9; else if ($1 ~ /µs$/) n /= 1e6; else if ($1 ~ /ms$/) n /= 1e3; printf "%.6f\n", n }' "$err" >&2

@@ -788,7 +788,6 @@ PostgreSQL has none. DataFusion can parse them, but not run them. We return the 
 | `CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM v` | Error | Error | Uses the old `v` | Error |
 | `CREATE TEMP TABLE x AS SELECT ...` | Works | Works | Error | Works. The table is in memory until the last statement is done, or until the end of the session |
 | `CREATE TABLE x AS SELECT ...` | Stays | Stays, if there's a file for the database | Until the end of the session | In a session, the same as with `TEMP`. Otherwise an error, because nothing would be left of it |
-| `CREATE TABLE x AS SELECT ...` | Works | Works | Works | Error, because it would be gone after the last statement |
 | `CREATE OR REPLACE TEMP TABLE x AS SELECT ... FROM x` | Error | Works | - | Like DuckDB |
 | `CREATE TEMP TABLE x AS SELECT 1 AS a, 2 AS a` | Error | The second one is `a_1` | - | Like DuckDB |
 | `CREATE TEMP TABLE x (p) AS SELECT 1 AS a, 2 AS b` | Columns `p` and `b` | The same | - | The same |
@@ -993,7 +992,7 @@ Functions of Oracle, SQL Server, MySQL, Snowflake, BigQuery and Spark that mean 
 | `date_sub(a, b)` | `a` minus an interval, or minus some days | With three arguments, DuckDB's function for whole units between two dates |
 | `split(a, b)` | `b` is a normal text. An empty `a` is a list with an empty text, as in DuckDB | A regular expression in Spark |
 | `isnull(a, b)` | `a`, or `b` if that's null, as in SQL Server | With a single argument, whether it's null, as in MySQL and Spark |
-| `decode(a, 1, 'x', 'y')` | A `CASE`, but null is the same as null, as in Oracle, Snowflake and Spark | With two arguments, it's about bytes in PostgreSQL and DuckDB. We don't have that |
+| `decode(a, 1, 'x', 'y')` | A `CASE`, but null is the same as null, as in Oracle, Snowflake and Spark | With two arguments, it's about bytes, as in PostgreSQL and DuckDB |
 | `unix_timestamp(a)`, `from_unixtime(n)` | Whole seconds, in the time zone of the machine, as in Spark | MySQL keeps [fractions of a second](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html) |
 
 - **Units don't need quotes,** so `datediff(day, a, b)`, `dateadd(month, 3, a)` and `date_trunc(month, a)` work, as in SQL Server and Snowflake. `yy`, `qq`, `mm`, `wk`, `dd`, `hh`, `mi` and `ss` are units there, too.

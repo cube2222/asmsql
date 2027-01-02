@@ -435,6 +435,7 @@ ClickBench on the same machine, with only some of its cores. In brackets is how 
 - **All engines run through their own command-line tool,** with the same SQL over the same files. The tables are views of these files, so nothing is imported first. ClickHouse and DuckDB are often used with their own formats, where they can be faster.
 - **Each query runs once in a new process, and then again in a second one,** where the first runs don't count: at least one, and at least 0.1 s of them. Then the best of 9 runs counts, or of 3 if the first run took longer than a second. The raw file also has the median.
 - **The files are in memory,** so this doesn't measure the disk. Results are calculated completely, but not printed.
+- **So these aren't ClickBench's own hot results.** There, engines without a server get a new process for each run, and the better one of two counts. These are [in a document of their own](clickbench.md), together with cold ones.
 - **The limits** are 120 s for one run of a query, and 105 GB of memory for each engine. Everything else is left at its default. For us, that means that groups, sorts and joins may take half of the machine's memory.
 - **ClickHouse gets settings for standard SQL,** for example so that a `LEFT JOIN` fills in nulls and not zeros. They're in `run.py`. Six queries are also written differently for it, without changing what they mean: Q19 and Q43 of ClickBench, and Q47, Q49, Q57 and Q75 of TPC-DS.
 - **Exactness:** DuckDB, DataFusion and ClickHouse print whole milliseconds, so times below about 10 ms are less certain.

@@ -1,0 +1,7 @@
+{
+  "system": "asmsql (Parquet, partitioned)",
+  "proprietary": "no",
+  "hardware": "cpu",
+  "tuned": "no",
+  "tags": ["Rust", "column-oriented", "embedded", "stateless"]
+}

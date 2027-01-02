@@ -1,6 +1,6 @@
 //! Parses SQL, and finds out what's in there before anything is known about the tables.
 
-use super::{Clauses, array_of, as_of, attached, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, Names, ScriptOptions, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
+use super::{Clauses, array_of, as_of, attached, depth::{self, Balance, DEEPEST, DEEPEST_FOR_PARSER}, file_names, file_options::{self, Formats}, json, json_table, kept_order, lambda, names, other_names, outside, patterns, pivots, positional, random, rows_in_select, samples, script::{Command, Names, ScriptOptions, commands}, star, structs, subqueries::{Carried, Change, Context, id}, summary, ties, unnest, unsupported, walk::{walk, walk_mut}, windows};
 use crate::{Error, Known, Program, Result, Schema, SubqueryId, Zone};
 use sqlparser::{
     ast::{self, LimitClause, ObjectNamePart, SetExpr, SetOperator, SetQuantifier, Visitor, VisitorMut},
@@ -42,6 +42,7 @@ impl Statement {
     pub(super) fn of(mut query: Box<ast::Query>, zone: Zone, formats: Formats, seed: i64, has_filters: bool) -> Result<Statement> {
         _ = walk_mut(&mut query, &mut Balance);
         let levels = depth::depth(&query)?;
+        json::without_jsonb(&query)?;
         let mut only_selects = OnlySelects::default();
         file_options::as_tables(&mut query, formats)?;
         attached::number_queries(&mut query);

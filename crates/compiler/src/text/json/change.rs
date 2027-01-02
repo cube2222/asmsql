@@ -1,9 +1,9 @@
-//! Changes values in JSON: `a || b`, `a - 'key'`, `jsonb_set` and others. This is the simple version. Nearly all of them also have [kernels](super::splice).
+//! Changes values in JSON: `a || b`, `a - 'key'`, `json_set` and others. This is the simple version. Nearly all of them also have [kernels](super::splice).
 //!
 //! Most of them follow a path, and copy whatever is next to it:
 //!
 //! ```text
-//! jsonb_set('{"a": 1, "b": {"c": [2], "d": 3}, "e": 4}', '{b,c}', '5')
+//! json_set('{"a": 1, "b": {"c": [2], "d": 3}, "e": 4}', '{b,c}', '5')
 //!
 //! {"a":1,"b":{    "c":5    ,"d":3}  ,"e":4}
 //! before it       new      after it, for each level
@@ -154,11 +154,10 @@ impl JsonChange {
             JsonChange::WithoutKeys => return Err("-"),
             JsonChange::Without(Path::Texts) => return Err("#-"),
             JsonChange::Without(Path::Marked) => "json_remove",
-            JsonChange::With { path: Path::Texts, .. } => "jsonb_set",
             JsonChange::With { replaces: false, .. } => "json_insert",
             JsonChange::With { adds: false, .. } => "json_replace",
             JsonChange::With { .. } => "json_set",
-            JsonChange::Insert { .. } => "jsonb_insert",
+            JsonChange::Insert { .. } => "json_insert",
             JsonChange::Patch => "json_merge_patch",
             JsonChange::WithoutNulls => "json_strip_nulls",
             JsonChange::Pretty => "json_pretty",

@@ -43,8 +43,8 @@ SELECT o_orderkey, json_object('date', o_orderdate, 'total', o_totalprice::DOUBL
 ;
 SELECT o_custkey, to_json(list(o_orderkey ORDER BY o_orderkey)), to_json(list(o_orderstatus ORDER BY o_orderkey)) FROM orders WHERE o_custkey < 200 GROUP BY o_custkey
 ;
--- DuckDB: jsonb_to_recordset(e.items) AS x(mode TEXT, quantity INT, returned DATE) → (SELECT i->>'mode' AS mode, (i->>'quantity')::INT AS quantity, (i->>'returned')::DATE AS returned FROM (SELECT unnest(e.items::JSON[]) AS i)) AS x
-SELECT x.mode, count(*), sum(x.quantity), min(x.returned) FROM events e, jsonb_to_recordset(e.items) AS x(mode TEXT, quantity INT, returned DATE) WHERE x.quantity > 10 GROUP BY x.mode ORDER BY x.mode
+-- DuckDB: json_to_recordset(e.items) AS x(mode TEXT, quantity INT, returned DATE) → (SELECT i->>'mode' AS mode, (i->>'quantity')::INT AS quantity, (i->>'returned')::DATE AS returned FROM (SELECT unnest(e.items::JSON[]) AS i)) AS x
+SELECT x.mode, count(*), sum(x.quantity), min(x.returned) FROM events e, json_to_recordset(e.items) AS x(mode TEXT, quantity INT, returned DATE) WHERE x.quantity > 10 GROUP BY x.mode ORDER BY x.mode
 ;
 -- DuckDB: JSON_TABLE(items, '$[*]' COLUMNS (nr FOR ORDINALITY, part INT PATH '$.part', price DOUBLE PATH '$.price')) AS j → (SELECT unnest(range(1, len(items::JSON[]) + 1)) AS nr, unnest((items->>'$[*].part')::INT[]) AS part, unnest((items->>'$[*].price')::DOUBLE[]) AS price) AS j
 SELECT id, nr, part, price FROM events, JSON_TABLE(items, '$[*]' COLUMNS (nr FOR ORDINALITY, part INT PATH '$.part', price DOUBLE PATH '$.price')) AS j WHERE id < 2000 AND nr > 2
@@ -68,12 +68,12 @@ SELECT c_custkey, ARRAY(SELECT o_orderkey FROM orders WHERE o_custkey = c_custke
 ;
 SELECT o_custkey, string_agg(o_orderstatus, ''), first(o_orderkey) FROM (SELECT * FROM orders ORDER BY o_orderdate, o_orderkey) WHERE o_custkey < 300 GROUP BY o_custkey
 ;
--- DuckDB: (customer - 'name') || jsonb_build_object → json_merge_patch(json_remove(customer, '$.name'), json_object
+-- DuckDB: (customer - 'name') || json_build_object → json_merge_patch(json_remove(customer, '$.name'), json_object
 -- DuckDB: 0)) FROM → 0))) FROM
-SELECT id, (customer - 'name') || jsonb_build_object('id', id, 'items', coalesce(json_array_length(items), 0)) FROM events WHERE id < 2000
+SELECT id, (customer - 'name') || json_build_object('id', id, 'items', coalesce(json_array_length(items), 0)) FROM events WHERE id < 2000
 ;
--- DuckDB: jsonb_set(customer, '{nation}', to_jsonb → json_set(customer, '$.nation', to_json
-SELECT jsonb_set(customer, '{nation}', to_jsonb(upper(customer->>'nation')))->>'nation' AS nation, count(*) FROM events GROUP BY nation ORDER BY nation
+-- DuckDB: json_set(customer, '{nation}', to_json → json_set(customer, '$.nation', to_json
+SELECT json_set(customer, '{nation}', to_json(upper(customer->>'nation')))->>'nation' AS nation, count(*) FROM events GROUP BY nation ORDER BY nation
 ;
 -- DuckDB: items @? '$[*] ? (@.mode == "MAIL" && @.quantity > 45)' → len(list_filter(items::JSON[], lambda i: i->>'mode' = 'MAIL' AND (i->>'quantity')::INT > 45)) > 0
 SELECT count(*), max(id) FROM events WHERE items @? '$[*] ? (@.mode == "MAIL" && @.quantity > 45)'

@@ -1,7 +1,7 @@
 //! Kernels for [changes](super::change) of JSON. Each one only looks for the places where something changes, and notes which [pieces](super::pieces) of the texts make up the result:
 //!
 //! ```text
-//! jsonb_set('{"a": 1, "b": {"c": [2], "d": 3}, "e": 4}', '{b,c}', '5')
+//! json_set('{"a": 1, "b": {"c": [2], "d": 3}, "e": 4}', '{b,c}', '5')
 //!
 //! {"a": 1, "b": {"c": |     5     |, "d": 3}, "e": 4}
 //! ```

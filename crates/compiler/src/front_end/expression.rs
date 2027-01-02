@@ -753,9 +753,9 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
             let (Some(group), Some([options])) = (group.and_then(|group| usize::try_from(group).ok()), strings(options)) else { return unsupported(expr) };
             of_regex(expr, value, &[pattern], CalculatedRegex::extract(group, &options), scope)
         }
-        ("to_json" | "to_jsonb" | "row_to_json" | "json_quote" | "array_to_json", [value]) => making_json::to_json(making_json::value(value, scope)?),
-        ("json_object" | "json_build_object" | "jsonb_build_object", _) => making_json::object(expr, &arguments, scope),
-        ("json_array" | "json_build_array" | "jsonb_build_array", _) => making_json::array(&arguments, scope),
+        ("to_json" | "row_to_json" | "json_quote" | "array_to_json", [value]) => making_json::to_json(making_json::value(value, scope)?),
+        ("json_object" | "json_build_object", _) => making_json::object(expr, &arguments, scope),
+        ("json_array" | "json_build_array", _) => making_json::array(&arguments, scope),
         ("json_type", _) => json::function(expr, Form::Kind, &arguments, scope),
         ("json_array_length", _) => json::function(expr, Form::Length, &arguments, scope),
         ("json_keys", _) => json::function(expr, Form::Keys(Shape::Object), &arguments, scope),
@@ -767,7 +767,7 @@ fn function(expr: &ast::Expr, function: &ast::Function, scope: &mut dyn Scope) -
         ("json_extract", [value, path]) => json::access(expr, value, path, Form::Json, scope),
         ("json_extract_string", [value, path]) => json::access(expr, value, path, Form::Text, scope),
         _ if name.starts_with("json") && let Some(result) = changing_json::function(expr, &name, &arguments, scope) => result,
-        _ if let Some(function) = name.strip_prefix("jsonb_").or_else(|| name.strip_prefix("json_")) && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
+        _ if let Some(function) = name.strip_prefix("json_") && let Some(result) = json::of_postgres(expr, function, &arguments, scope) => result,
         _ if let Some(result) = structs::function(expr, &name, &arguments, scope) => result,
         ("abs", [value]) => types::absolute(exact(value, scope)?),
         ("xor", [left, right]) => integers::of_bits(Arithmetic::Xor, exact(left, scope)?, exact(right, scope)?),
@@ -1364,8 +1364,8 @@ pub fn type_in(ty: &DataType, zone: Zone) -> Result<Type> {
         DataType::Varchar(_) | DataType::CharacterVarying(_) | DataType::CharVarying(_) | DataType::Char(_) | DataType::Character(_) => Ok(Type::Text),
         DataType::Text | DataType::String(_) => Ok(Type::Text),
         DataType::Blob(None) | DataType::Bytea | DataType::Binary(None) | DataType::Varbinary(None) | DataType::Bytes(None) => Ok(Type::Blob),
-        // PostgreSQL has a type of its own that's faster to read. Here, both are the same.
-        DataType::JSON | DataType::JSONB => Ok(Type::Json),
+        DataType::JSON => Ok(Type::Json),
+        DataType::JSONB => Err(Error::NoJsonb),
         DataType::Interval { fields: None, precision: None } => Ok(intervals::PARTS),
         DataType::Time(None | Some(6), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::Time),
         DataType::Time(Some(9), TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => Ok(Type::TimeNs),
@@ -1418,7 +1418,7 @@ pub fn is_count(function: &ast::Function) -> bool {
 /// Not if it's a window function, which has a value for each row.
 pub fn is_aggregate(function: &ast::Function) -> bool {
     let name = function.name.to_string().to_lowercase();
-    let is_known = ["sum", "avg", "min", "max", "string_agg", "array_agg", "list", "json_group_array", "json_agg", "jsonb_agg", "json_group_object", "json_object_agg", "jsonb_object_agg", "bool_and", "every", "bool_or", "bit_and", "bit_or", "bit_xor", "product"].contains(&&name[..]);
+    let is_known = ["sum", "avg", "min", "max", "string_agg", "array_agg", "list", "json_group_array", "json_agg", "json_group_object", "json_object_agg", "bool_and", "every", "bool_or", "bit_and", "bit_or", "bit_xor", "product"].contains(&&name[..]);
     function.over.is_none() && (is_known || is_count(function) || spread(&name).is_some() || Which::of(&name).is_some() || quantiles::Which::of(&name).is_some() || pairs::Which::of(&name).is_some() || counts::Which::of(&name).is_some())
 }
 
@@ -1755,8 +1755,8 @@ impl Joins {
         Some(match name {
             "string_agg" => Joins::Texts,
             "array_agg" | "list" => Joins::Values,
-            "json_group_array" | "json_agg" | "jsonb_agg" => Joins::Json,
-            "json_group_object" | "json_object_agg" | "jsonb_object_agg" => Joins::JsonWithKeys,
+            "json_group_array" | "json_agg" => Joins::Json,
+            "json_group_object" | "json_object_agg" => Joins::JsonWithKeys,
             _ => return None,
         })
     }

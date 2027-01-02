@@ -438,7 +438,7 @@ Paths such as `$.items[*].price`, rows from arrays, and functions that change va
 | Events with more than 3 items | 621 | 83 | 83 |
 | Events whose first item has some name | 670 | 64 | 63 |
 
-- **Everything becomes `unnest`.** `jsonb_to_recordset`, `JSON_TABLE` and `json_each` are subqueries over it, such as `LATERAL (SELECT i->>'a' AS a FROM unnest(t.items) AS u (i))`. (`front_end/json_table.rs`)
+- **Everything becomes `unnest`.** `json_to_recordset`, `JSON_TABLE` and `json_each` are subqueries over it, such as `LATERAL (SELECT i->>'a' AS a FROM unnest(t.items) AS u (i))`. (`front_end/json_table.rs`)
 - **Such a subquery has to be a part of the join.** It only calculates something for each value, so it's `unnest` itself with other columns. If its rows are made first and then joined with the ones that they came from, it takes three times as long: 201 instead of 64 ms.
 - **An array is only read once,** however many fields of its items are needed. (`text/json/items.rs`) Before, a list of all items was made first, then a row for each of them, and then each item was searched for its fields. Without the time for reading the columns, `unnest` takes this much CPU time for 1.8 million items of 40 bytes, from a Parquet file in memory:
 
@@ -471,15 +471,15 @@ CPU time in ms for 600,000 rows with 1.8 million items, without reading the colu
 - **`json_path_exists` and `@?` stop at the first item that matches,** and don't make a list anymore.
 - **Still in plain Rust:** `like_regex`, because each regular expression is a kernel for whole texts, comparing two paths with each other, `$` in a condition about items, `..`, more than one condition in a path, and any text where an array stands for its values.
 
-**Changing values is copying.** For `jsonb_set`, `-`, `#-`, `||`, `json_merge_patch` and others, a kernel only looks for the places where something changes, and notes which pieces of the texts make up the result. (`text/json/splice.rs`) Then all pieces are copied without the spaces between values, 64 bytes at a time. (`text/json/pieces.rs`)
+**Changing values is copying.** For `json_set`, `-`, `#-`, `||`, `json_merge_patch` and others, a kernel only looks for the places where something changes, and notes which pieces of the texts make up the result. (`text/json/splice.rs`) Then all pieces are copied without the spaces between values, 64 bytes at a time. (`text/json/pieces.rs`)
 
 CPU time in ms for 600,000 objects with 100 bytes each, or as many arrays of items where it says so, without reading the column:
 
 | | DuckDB | Plain Rust | Kernel |
 |---|---|---|---|
-| `jsonb_set` of a number | 158 | 361 | 45 |
-| `jsonb_set` in a nested object | 167 | 408 | 58 |
-| `jsonb_set` with a new key | 163 | 401 | 56 |
+| `json_set` of a number | 158 | 361 | 45 |
+| `json_set` in a nested object | 167 | 408 | 58 |
+| `json_set` with a new key | 163 | 401 | 56 |
 | `o - 'key'` | 128 | 331 | 58 |
 | `o #- '{address,zip}'` | 131 | 400 | 54 |
 | `o \|\| p` with another column | 219 | 471 | 79 |

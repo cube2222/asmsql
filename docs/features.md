@@ -113,7 +113,7 @@ These are the most useful ones, and there are more.
 | **Aggregates** | `count`, `sum`, `avg`, `min`, `max`, `median`, `mode`, `quantile_cont`, `percentile_cont`, `stddev`, `variance`, `corr`, `regr_slope`, `arg_max`, `first`, `last`, `bool_and`, `count_if`, `string_agg`, `array_agg`, `approx_count_distinct` |
 | **Lists** | `a[1]`, `a[2:3]`, `len`, `list_contains`, `list_sort`, `list_distinct`, `list_sum`, `flatten`, `list_transform(a, x -> x * 2)`, `list_filter`, `list_reduce`, `[x * 2 FOR x IN a IF x > 1]` |
 | **Structs and maps** | `{'a': 1}`, `s.a`, `struct_insert`, `map {'a': 1}`, `m['a']`, `map_keys`, `map_entries` |
-| **JSON, reading** | `->`, `->>`, paths such as `'$.items[*].name'`, `json_extract`, `json_each`, `json_keys`, `json_array_length`, `jsonb_path_query`, `jsonb_to_recordset`, `JSON_TABLE` |
+| **JSON, reading** | `->`, `->>`, paths such as `'$.items[*].name'`, `json_extract`, `json_each`, `json_keys`, `json_array_length`, `json_path_query`, `json_to_recordset`, `JSON_TABLE` |
 | **JSON, making and changing** | `to_json`, `json_object`, `json_agg`, `json_set`, `json_remove`, `json_merge_patch` |
 
 Many names from other databases work as well, such as `nvl`, `iif`, `dateadd`, `datediff`, `charindex`, `listagg`, `group_concat` and `SELECT TOP 10`. Where databases disagree about one, [this table](sql-semantics.md#names-from-other-databases) says what it means here.

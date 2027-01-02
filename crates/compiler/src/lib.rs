@@ -80,6 +80,10 @@ pub enum Error {
     StartsComment,
     #[error("not supported: {0}")]
     Unsupported(String),
+    #[error("there's no type `JSONB`, only `JSON`, which compares values by how they're written")]
+    NoJsonb,
+    #[error("there's no `{name}`, only `{other}`, because there's no type `JSONB`. `JSON` compares values by how they're written")]
+    NoJsonbFunction { name: String, other: String },
     #[error("in {name}: {error}")]
     InFile { name: String, error: Box<Error> },
     #[error("there is no view `{0}`")]

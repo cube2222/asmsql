@@ -179,6 +179,7 @@ Not planned for now: `INSERT` and `UPDATE`, `COLLATE`, the types `BIT` and `UNIO
 - Of SQLStorm, only the queries in `local/sqlstorm/open` may be read, always the same tenth. This goes for every session and every agent.
 - We compare with the newest DuckDB and DataFusion, both compiled for the CPU that they run on. For regular expressions we compare with RE2.
 - The other engines are only measured once, and their times are stored. What DuckDB returns for the end-to-end suite is stored in `/tmp`.
+- The order of the functions in the program, which makes it start faster, comes from 10 to 15 queries of our own that are a good average of what people do. It doesn't come from any benchmark.
 
 ## Choices that Kuba doesn't oppose
 

@@ -253,7 +253,7 @@ impl<'a> Scope<'a> for AliasScope<'_, 'a> {
         let alias = named.next().cloned();
         // Such as after `SELECT a.x, b.x`.
         if named.any(|other| Some(other) != alias.as_ref())
-            && let Err(error @ Error::AmbiguousName(_)) = self.input.column(expr)
+            && let Err(error @ (Error::AmbiguousName(_) | Error::SameNames { .. })) = self.input.column(expr)
         {
             return Err(error);
         }

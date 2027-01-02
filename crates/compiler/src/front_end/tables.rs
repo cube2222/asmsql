@@ -1118,7 +1118,7 @@ impl<'a> Source<'a> {
             return unsupported(format!("{} names for {} columns", self.columns.len(), columns.supported.len()));
         }
         columns.supported.iter_mut().zip(&self.columns).for_each(|(column, name)| column.name = name.clone());
-        Ok(Tables { tables: vec![Table { name: self.name.clone(), columns, merged: BTreeSet::new(), shown: BTreeMap::new() }], ..Tables::unnamed(tree) })
+        Ok(Tables { tables: vec![Table { name: self.name.clone(), is_stored: matches!(self.of, SourceKind::Table(_)), columns, merged: BTreeSet::new(), shown: BTreeMap::new() }], ..Tables::unnamed(tree) })
     }
 }
 
@@ -1367,6 +1367,8 @@ pub type Found = (Columns, JoinTree, Vec<Expr>);
 #[derive(Clone)]
 struct Table {
     name: TableName,
+    /// Whether it's a table of its own, and not a subquery.
+    is_stored: bool,
     columns: Columns,
     /// The columns that `USING` has merged with the ones of tables before this one.
     merged: BTreeSet<usize>,
@@ -1376,7 +1378,7 @@ struct Table {
 }
 
 impl Table {
-    /// The first one with this name. In a subquery, several can have the same one, and DuckDB and DataFusion then also take the first.
+    /// The first one with this name. If a subquery has several, [nobody can use it](Self::named).
     fn column(&self, name: &Ident) -> Option<usize> {
         self.columns.supported.iter().position(|column| column.name.eq_ignore_ascii_case(&name.value))
     }
@@ -1386,7 +1388,14 @@ impl Table {
         if let Some(column) = self.columns.unsupported.iter().find(|column| column.name.eq_ignore_ascii_case(&name.value)) {
             return Some(unsupported(format!("column `{name}`, {}", column.reason)));
         }
-        self.column(name).map(|number| Ok(self.columns.supported[number].expr.clone()))
+        let number = self.column(name)?;
+        let is_same = |other: &Output| other.name.eq_ignore_ascii_case(&name.value);
+        // In a table, that can only be names such as `id` and `ID`, from JSON or PostgreSQL, and whoever reads it couldn't change these.
+        if !self.is_stored && self.columns.supported[number + 1..].iter().any(is_same) {
+            let of = if let TableName::Alias(alias) = &self.name { format!("`{alias}`") } else { "the subquery".into() };
+            return Some(Err(Error::SameNames { name: name.value.clone(), of }));
+        }
+        Some(Ok(self.columns.supported[number].expr.clone()))
     }
 
     /// The same for one that isn't a part of `*`.

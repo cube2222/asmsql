@@ -96,6 +96,8 @@ pub enum Error {
     UnknownColumn(String),
     #[error("the name `{0}` is ambiguous, because several tables or columns have it")]
     AmbiguousName(String),
+    #[error("the name `{name}` is ambiguous, because several columns of {of} have it. In there, all but one of them need another name, such as with `AS`, or can be left out")]
+    SameNames { name: String, of: String },
     #[error("column `{0}` is neither in `GROUP BY` nor in an aggregate")]
     NotGrouped(String),
     #[error("there is no window `{0}`")]

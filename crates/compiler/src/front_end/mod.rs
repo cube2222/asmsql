@@ -1462,8 +1462,13 @@ mod tests {
         same("select a from (select a, v, a > 5 as big from ints) where big order by v limit 5", "select a from ints where a > 5 order by v limit 5");
         same("select distinct x from (select a % 5 as x from ints)", "select distinct a % 5 as x from ints");
         same("select \"a + 1\" from (select a + 1 from ints)", "select a + 1 from ints");
-        // Several columns can have the same name, and the first one is meant.
-        same("select x from (select a as x, v as x from ints)", "select a as x from ints");
+        // Several columns can have the same name, as long as nobody uses it.
+        same("select y from (select a as x, v as x, a as y from ints)", "select a as y from ints");
+        same("select * from (select a as x, v as x from ints)", "select a as x, v as x from ints");
+        same("select x from (select a as x, v as x from ints) as s (y)", "select v as x from ints");
+        for sql in ["select x from (select a as x, v as x from ints)", "select s.x from (select a as x, a as X from ints) as s", "select 1 from (select a as x, v as x from ints) where x > 5"] {
+            assert!(matches!(plan(sql), Err(Error::SameNames { .. })), "{sql}: {:?}", plan(sql));
+        }
         // Whether something is a key is about what it's calculated from.
         assert!(matches!(plan("select x from (select a + 1 as x, a as y from ints) group by y"), Err(Error::NotGrouped(_))));
         for sql in ["select ints.a from (select a from ints)", "select ints.a from (select a from ints) as s", "select a from (select a as x from ints)", "select v from (select a from ints)", "select a from (select a, v from ints) as s (x)"] {
@@ -1493,8 +1498,8 @@ mod tests {
         same("select * from (select y, k from b) as s join a using (k) join c using (k)", "select b.y, b.k, a.x, z from b, a, c where b.k = a.k and b.k = c.k");
         same("select s.*, t.x from (select x, k from a) as s, (select x, k from a) as t where s.k = t.k", "select s.x, s.k, t.x from a as s, a as t where s.k = t.k");
         same("with s as (select x, k from a) select p.x, q.k from s as p join s as q using (k)", "select p.x, q.k from a as p, a as q where p.k = q.k");
-        // The first one of two with the same name.
-        same("select k from (select * from a, b where a.k = b.k)", "select a.k from a, b where a.k = b.k");
+        same("select y from (select * from a, b where a.k = b.k)", "select y from a, b where a.k = b.k");
+        assert!(matches!(joined("select k from (select * from a, b where a.k = b.k)"), Err(Error::SameNames { .. })));
         assert!(matches!(joined("select k from (select k from a) as s, (select k from b) as t"), Err(Error::AmbiguousName(_))));
         // A subquery can use the tables before it, but not the ones after it.
         assert_eq!(joined("select a.k from a, (select b.k from b where a.k = b.k) as s").unwrap(), joined("select a.k from a, b where a.k = b.k").unwrap());

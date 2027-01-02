@@ -509,6 +509,7 @@ A `TIMESTAMPTZ` is a moment, and shown as the local time in the zone of the sess
 | `FROM a, b JOIN c ON a.k = c.k` | Error | Works | Error | Works |
 | `JOIN b` without `ON` | Error | Error | All combinations | All combinations |
 | The same table twice without other names | Error | Error once its name is used | Error | Error once its name is used |
+| `id` of a subquery in which two columns are called that, as with `SELECT * FROM a JOIN b ON ...` | Error, also if both are the same. `*` has both | **The first one** | Error | Like PostgreSQL, also for a view and a name from `WITH` |
 | Name of the table `'dir/a.parquet'` | - | `a` | `"dir/a.parquet"` | Both |
 | `FROM t AS s (a, b)` with more columns in `t` | The others keep their names | The same | Error | The same |
 | `ORDER BY` after `UNION` with a name of the second side | Error | Works | Error | Error |

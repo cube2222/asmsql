@@ -127,13 +127,15 @@ struct Skipping {
 }
 
 impl Skipping {
-    /// A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known. Somewhere else, reading one column after the other takes longer than what it saves.
+    /// A sample shouldn't have only the parts that have a match, and with chosen rows, everything is known. Somewhere else, reading one column after the other takes longer than what it saves. The key is
+    /// read again with the other columns.
     pub fn new(table: &ParquetTable, ReadWith { wanted, chosen, is_sample, .. }: &ReadWith, is_remote: bool) -> Self {
         let (is_known, options) = (*is_sample || chosen.is_some(), table.options.skip);
         let searches = if is_known { None } else { Searches::new(table, &wanted.hints, options) };
         let pages = if is_known || !options.indexes { None } else { PageFilter::new(table, &wanted.hints) };
         let has_index = pages.as_ref().is_some_and(PageFilter::has_order);
-        let keys = if is_known || !options.keys || !options.indexes || is_remote || has_index { None } else { KeyFirst::new(table, &wanted.hints, &numbers(wanted), options.always) };
+        let reads_once = || table.files.iter().any(|file| !file.storage.is_repeatable());
+        let keys = if is_known || !options.keys || !options.indexes || is_remote || has_index || reads_once() { None } else { KeyFirst::new(table, &wanted.hints, &numbers(wanted), options.always) };
         Skipping { searches: searches.map(Arc::new), pages: pages.map(Arc::new), keys: keys.map(Arc::new), fetches_less: options.indexes, always: options.always, unread: Arc::default() }
     }
 
@@ -810,7 +812,7 @@ impl ParquetTable {
         let places: Vec<Option<FileBytes>> = (0..leaves.len()).map(|leaf| of_pages(leaf).and_then(|range| index.get(&*file, &range))).collect();
         let find = |leaf: usize| {
             let (file, rows, column) = (&*file, &rows, group.range(leaves[leaf]));
-            let can_find = are_flat[leaf] && places[leaf].is_none() && !file.is_remote();
+            let can_find = are_flat[leaf] && places[leaf].is_none() && !file.is_remote() && file.is_repeatable();
             async move { if can_find { headers::find(file, column, group.rows, rows, skipping.always).await } else { None } }
         };
         let found = future::join_all((0..leaves.len()).map(find)).await;

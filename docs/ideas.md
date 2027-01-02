@@ -66,6 +66,7 @@ Kuba hasn't decided on any of these.
 
 **The interactive mode:**
 
+- Keep decompressed pages in memory between statements, as [iceblood's server](research/20270102-iceblood.md#hot-a-cache-of-decompressed-pages) does. For iceblood, that halves the time of all ClickBench queries.
 - A pager for long results, such as `less`. So far, only the first and last 20 rows are shown.
 - Colors for SQL while somebody types, and a progress bar for slow queries.
 - Macros, as in `CREATE MACRO area(r) AS pi() * r * r`, which last until the end of the session.

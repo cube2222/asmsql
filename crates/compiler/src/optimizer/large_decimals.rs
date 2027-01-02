@@ -680,6 +680,8 @@ impl Sizes {
         let size = match if let Aggregate::Distinct(of) = aggregate { of } else { aggregate } {
             Aggregate::Min(value) | Aggregate::Max(value) => return self.of(value),
             Aggregate::CountRows | Aggregate::Count(_) => self.rows,
+            // If it doesn't fit, it's an error anyway.
+            Aggregate::Sum(value) if aggregate.ty() == Type::Int64 => self.of(value).total.min(i64::MAX as u128),
             _ => match small_sum(aggregate) {
                 Some(value) => self.of(value).total,
                 None => return Size::of_type(aggregate.ty(), self.rows, false),

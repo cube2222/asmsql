@@ -312,7 +312,7 @@ fn names_and_mistakes() {
 fn explained() {
     let path = TABLES.directory.0.display();
     let explained = run(&TABLES.engine(options()), &format!("EXPLAIN SELECT id, random() FROM '{path}/t.parquet' TABLESAMPLE 1% WHERE uuid()::VARCHAR <> s ORDER BY random() LIMIT 5")).unwrap();
-    for part in ["first 5 rows by random()", "2 of 4 columns", "random() < 0.01", "uuid()::VARCHAR <> s"] {
+    for part in ["top 5 by random()", "2/4 columns", "random() < 0.01", "uuid()::VARCHAR <> s"] {
         assert!(explained.contains(part), "`{part}` isn't in: {explained}");
     }
 }

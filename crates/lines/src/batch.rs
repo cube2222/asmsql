@@ -503,7 +503,7 @@ mod tests {
             panic!("{error}")
         }
 
-        fn note(&self, _: &dyn Fn() -> String) {}
+        fn note(&self, _: &dyn Fn() -> extension::Detail) {}
     }
 
     /// Others may look at what's in place of a null. That's never a string from an earlier batch, which may not exist anymore,

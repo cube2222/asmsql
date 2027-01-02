@@ -3,7 +3,7 @@
 use crate::common::Postgres;
 use crate::data::{COLUMNS, DATA, Data, Random, Rows, condition, rows};
 use random::number;
-use runtime::Optimization;
+use runtime::{Decision, Detail, Optimization};
 use std::{collections::BTreeSet, sync::Mutex};
 use tokio::runtime::Runtime;
 
@@ -211,7 +211,7 @@ fn query_with_first_rows(random: &mut Random) -> String {
 
 #[test]
 fn random_first_rows() {
-    compare_made(query_with_first_rows, 4, 0.4, &["UTC"], Optimization::SortingThere, "lets the table find its first rows");
+    compare_made(query_with_first_rows, 4, 0.4, &["UTC"], Optimization::SortingThere);
 }
 
 /// Who finds the first rows, and how.
@@ -266,11 +266,11 @@ fn asks_for_first_rows() {
 
 /// The server makes the groups for at least this part of the queries.
 fn compare_groups(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: &[&str]) {
-    compare_made(query, seed, least, zones, Optimization::GroupingThere, "lets the table make its groups");
+    compare_made(query, seed, least, zones, Optimization::GroupingThere);
 }
 
-/// Compares random queries with files. For at least this part of them, the server does something itself, which is called like this.
-fn compare_made(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: &[&str], optimization: Optimization, note: &str) {
+/// Compares random queries with files. For at least this part of them, the server does something itself.
+fn compare_made(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: &[&str], optimization: Optimization) {
     let Some(data) = &*DATA else { return };
     let engines: Vec<_> = zones.iter().map(|zone| (data.engine_in(zone, 4, BTreeSet::new()), data.engine_in(zone, 4, BTreeSet::from([optimization])))).collect();
     let (mut random, mut found, mut made_there, mut impossible) = (Random(seed), 0, 0, 0);
@@ -285,7 +285,8 @@ fn compare_made(query: fn(&mut Random) -> String, seed: u64, least: f64, zones: 
             continue;
         }
         found += !data.compare(engine, &sql).is_empty() as usize;
-        let is_there = engine.query(&data.on_server(&sql)).unwrap().record.iter().any(|found| found.text.contains(note));
+        let is_it = |detail: &Detail| matches!(detail, Detail::Planner(Decision::Changed { rule, .. }) if *rule == optimization.to_string());
+        let is_there = engine.query(&data.on_server(&sql)).unwrap().record.iter().flat_map(|entry| &entry.details).any(is_it);
         made_there += is_there as usize;
         if number % 10 == 0 {
             data.compare(always_rows, &sql);

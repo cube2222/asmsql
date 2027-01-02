@@ -57,9 +57,9 @@ impl Planner<'_> {
         let Some(best) = BestOfPartitions::of(&query.plan).filter(|best| query.first_of_each.is_none() && self.can_read_again(best.input) && self.is_too_large(best)) else { return false };
         let places = Query::new(best.places(), vec!["place".into()]);
         let rows = best.at_places(self.program.queries.len());
-        let places = self.add(places);
+        self.add(places);
         self.set_plan(number, rows);
-        self.note(|_| format!("query {number} only reads the best rows, at the places that query {places} finds"));
+        self.changed(Optimization::BestRows, number);
         true
     }
 

@@ -170,8 +170,8 @@ fn large_keys_are_not_read_first() {
     let file = ColdFile::new(without_index(ROWS, 10_000, false));
     for (columns, is_first) in [("url", true), ("c", false)] {
         let engine = engine_with(&file, NEVER, SkipOptions::default());
-        let record = engine.query(&format!("SELECT {columns} FROM t WHERE {columns} IS NOT NULL ORDER BY time LIMIT 10")).unwrap().record;
-        assert_eq!(format!("{record:?}").contains("rows were read first"), is_first, "{columns}: {record:?}");
+        let result = engine.query(&format!("SELECT {columns} FROM t WHERE {columns} IS NOT NULL ORDER BY time LIMIT 10")).unwrap();
+        assert_eq!(skipped(&result).iter().any(|(.., by)| *by == "sort key"), is_first, "{columns}: {}", record_of(&result));
     }
 }
 

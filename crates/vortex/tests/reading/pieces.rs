@@ -44,7 +44,7 @@ impl Progress for All {
         panic!("{error}")
     }
 
-    fn note(&self, _: &dyn Fn() -> String) {}
+    fn note(&self, _: &dyn Fn() -> extension::Detail) {}
 }
 
 struct Nobody;

@@ -166,9 +166,9 @@ fn statements() {
     assert_eq!(files_in(&directory), ["a.csv", "a.tsv", "b.txt", "c.csv", "d.csv", "e.csv"]);
 
     let plan = results("EXPLAIN COPY (SELECT a FROM t WHERE a > 1 ORDER BY a) TO '{}/none.csv' (DELIMITER '\\t')").remove(0);
-    assert!(plan.contains(&format!("write the rows to {folder}/none.csv as CSV with a tab between the values, and a header,   sort by a,     read t")), "{plan}");
+    assert!(plan.contains(&format!("write {folder}/none.csv (CSV, delimiter tab, header), └─ sort by a,    └─ scan t")), "{plan}");
     let ran = results("EXPLAIN ANALYZE COPY (SELECT a FROM t WHERE a > 1) TO '{}/f.csv'").remove(0);
-    assert!(ran.contains("and 2 rows") && ran.contains("wrote 2 rows"), "{ran}");
+    assert!(ran.contains("scan t → filter → write") && ran.contains(" 2   "), "{ran}");
     assert_eq!(file("f.csv"), "a\n2\n3\n");
     // Which columns there are is only known once a part of it has run.
     assert_eq!(results("COPY (PIVOT (SELECT a, s || 'y' AS s, a % 2 AS odd FROM t) ON s USING max(a) ORDER BY odd) TO '{}/g.csv'"), ["2"]);

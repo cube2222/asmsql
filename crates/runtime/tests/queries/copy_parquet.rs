@@ -124,22 +124,21 @@ fn bloom_filters() {
     // The smallest and largest values already say where this one is.
     let of_row = asked(&path, "SELECT different FROM '{}' WHERE i = 23456");
     let different = format!("different = {} AND id = md5('23456')", of_row.trim());
-    assert_eq!(ruled_out(all, "id = md5('23456')"), (1, "Bloom filters ruled out 4 of 5 row groups".into()));
-    assert_eq!(ruled_out(all, "id IN ('x', md5('23456'), md5('3'))"), (2, "Bloom filters ruled out 3 of 5 row groups".into()));
-    assert_eq!(ruled_out(all, "s.id = 'x' OR s.id = md5('-49999')"), (1, "Bloom filters ruled out 4 of 5 row groups".into()));
-    assert_eq!(ruled_out(all, "id = 'abc' AND few = 'text 3'"), (0, "Bloom filters ruled out 5 of 5 row groups".into()));
-    assert_eq!(ruled_out(all, &different), (1, "Bloom filters ruled out 0 of 1 row group, dictionaries ruled out 0 of 1 row group".into()));
-    assert_eq!(ruled_out(only_dictionaries, "few IN ('text 10', 'text 1a')"), (0, "dictionaries ruled out 5 of 5 row groups".into()));
-    assert_eq!(ruled_out(only_dictionaries, "id = md5('23456')"), (1, String::new()));
+    assert_eq!(ruled_out(all, "id = md5('23456')"), (1, vec![(4, 5, "Bloom filter")]));
+    assert_eq!(ruled_out(all, "id IN ('x', md5('23456'), md5('3'))"), (2, vec![(3, 5, "Bloom filter")]));
+    assert_eq!(ruled_out(all, "s.id = 'x' OR s.id = md5('-49999')"), (1, vec![(4, 5, "Bloom filter")]));
+    assert_eq!(ruled_out(all, "id = 'abc' AND few = 'text 3'"), (0, vec![(5, 5, "Bloom filter")]));
+    assert_eq!(ruled_out(all, &different), (1, vec![(0, 1, "Bloom filter"), (0, 1, "dictionary")]));
+    assert_eq!(ruled_out(only_dictionaries, "few IN ('text 10', 'text 1a')"), (0, vec![(5, 5, "dictionary")]));
+    assert_eq!(ruled_out(only_dictionaries, "id = md5('23456')"), (1, vec![]));
     // The keys of a small table count as well.
-    assert_eq!(ruled_out(all, "s.id IN (SELECT md5((-x)::VARCHAR) FROM (VALUES (5), (40000)) AS v (x))"), (2, "Bloom filters ruled out 3 of 5 row groups".into()));
+    assert_eq!(ruled_out(all, "s.id IN (SELECT md5((-x)::VARCHAR) FROM (VALUES (5), (40000)) AS v (x))"), (2, vec![(3, 5, "Bloom filter")]));
 }
 
 /// The rows of a query, and what it could leave out.
-fn ruled_out(skip: SkipOptions, sql: &str) -> (Vec<Row>, String) {
+fn ruled_out(skip: SkipOptions, sql: &str) -> (Vec<Row>, Vec<(usize, usize, &'static str)>) {
     let result = with_parquet(Options { record: true, ..options() }, ParquetOptions { skip, ..Default::default() }).query(sql).unwrap();
-    let record: Vec<String> = result.record.iter().map(|note| note.text.clone()).filter(|text| text.contains("ruled out")).collect();
-    (cells(&result), record.join(", "))
+    (cells(&result), skipped(&result))
 }
 
 /// Readers also leave out pages of single row groups, in all columns, if the smallest and largest values say that nobody needs them.
@@ -176,7 +175,8 @@ fn page_indexes() {
         let (ours, record) = ruled_out(SkipOptions::default(), &from_file);
         let expected = cells(&engine.query(&sql(&format!("({rows}) AS x"))).unwrap());
         assert!(ours == expected && ruled_out(SkipOptions { indexes: false, ..Default::default() }, &from_file).0 == expected, "{from_file}");
-        assert!(record.contains(left_out), "{from_file}: {record}");
+        let of_rows: Vec<String> = record.iter().map(|(count, of, _)| format!("{} of {} rows", runtime::grouped(*count), runtime::grouped(*of))).collect();
+        assert!(left_out.is_empty() || of_rows.contains(&left_out.to_string()), "{from_file}: {record:?}");
     }
 }
 

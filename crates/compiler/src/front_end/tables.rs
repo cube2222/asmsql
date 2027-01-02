@@ -102,6 +102,8 @@ enum SourceKind<'a> {
     Subquery {
         query: &'a ast::Query,
         body: Rc<Body<'a>>,
+        /// What it's called in the statement.
+        label: Option<&'a str>,
         /// Whether it's one from `WITH`.
         is_named: bool,
         /// See [`Named::further`].
@@ -858,10 +860,11 @@ impl<'a> Source<'a> {
         }
         let mut columns = alias.as_ref().map_or(Ok(vec![]), column_names)?;
         let (of, name) = match table {
-            TableFactor::Derived { subquery, .. } => {
+            TableFactor::Derived { subquery, alias, .. } => {
+                let label = alias.as_ref().map(|alias| &alias.name.value[..]);
                 let of = match &*subquery.body {
                     SetExpr::Values(values) if subquery.to_string() == values.to_string() => SourceKind::Rows(Rows::new(values)?),
-                    _ => SourceKind::Subquery { query: subquery, body: Rc::new(Body::new(subquery, named)?), is_named: false, further: 0 },
+                    _ => SourceKind::Subquery { query: subquery, body: Rc::new(Body::new(subquery, named)?), label, is_named: false, further: 0 },
                 };
                 (of, TableName::None)
             }
@@ -873,7 +876,7 @@ impl<'a> Source<'a> {
                         let ast::Cte { alias, query, .. } = subquery;
                         columns.extend(column_names(alias)?.into_iter().skip(columns.len()));
                         let of = match rows {
-                            NamedRows::All(body) => SourceKind::Subquery { query, body: body.clone()?, is_named: true, further: *further },
+                            NamedRows::All(body) => SourceKind::Subquery { query, body: body.clone()?, label: Some(&alias.name.value), is_named: true, further: *further },
                             NamedRows::OfLastRound => SourceKind::LastRound(RoundOf(subquery)),
                         };
                         (of, TableName::Alias(alias.name.value.clone()))
@@ -932,13 +935,13 @@ impl<'a> Source<'a> {
             }
             // Whether a join runs for each use of a name depends on what these uses need.
             SourceKind::Subquery { query, body, is_named, .. } if let Some(clauses) = body.about_rows() && (!*is_named || !clauses.has_joins() || context.depends(query, body, around)?) => nested(&mut || clauses.columns_of_rows(inputs, context, outer))?,
-            SourceKind::Subquery { query, body, .. } => nested(&mut || {
+            SourceKind::Subquery { query, body, label, .. } => nested(&mut || {
                 if context.is_looking() {
                     return Ok(without_open(inputs.add_table(Origin::Joined, context.schema_from(query, body, around)?)));
                 }
                 // It doesn't use any of the outer values, or it would depend on them.
                 let outer = outer.filter(|outer| outer.table().is_none());
-                let (origin, schema) = context.table_of(query, body, outer)?;
+                let (origin, schema) = context.table_of(query, body, *label, outer)?;
                 Ok(without_open(inputs.add_table(origin, schema)))
             })?,
             SourceKind::LastRound(round) => recursion::last_round(*round, context, inputs, outer)?,

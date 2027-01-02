@@ -134,7 +134,7 @@ impl Planner<'_> {
         self.states[reader].grouped += 1;
         if self.states[reader].grouped > self.options.most_grouped.unwrap_or(MOST_GROUPED) {
             debug_assert!(self.options.most_grouped.is_some(), "grouping tables doesn't come to an end: {}", self.describe(&plan));
-            self.note(|_| format!("the tables of query {reader} were grouped too often before they are joined, so it runs without that"));
+            self.gave_up(super::GaveUp::GroupedTooOften, "run without it");
             return self.join_without_groups(reader);
         }
         let names = (0..Query::new(groups.clone(), vec![]).columns().len()).map(|number| number.to_string()).collect();
@@ -147,7 +147,7 @@ impl Planner<'_> {
         let state = &mut self.states[number];
         // If there's one already, that has none of the groups.
         state.before_groups.get_or_insert(before);
-        self.note(|planner| format!("query {groups} groups some tables of query {number} before they are joined: {}", planner.describe(&planner.program.queries[number].plan)));
+        self.changed(super::Optimization::GroupingFirst, number);
         true
     }
 

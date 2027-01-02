@@ -68,7 +68,7 @@ fn same_as_with_one_thread() {
             for _ in 0..3 {
                 let result = several.query(query).unwrap();
                 assert!(cells(&result) == cells(&expected), "{}PARTS_SEED={seed}: {query}", random::repeat());
-                shared += result.record.iter().filter(|note| note.text.contains("parts of row groups went to")).count();
+                shared += details(&result).filter(|detail| matches!(detail, Detail::Helped(_))).count();
             }
         }
     }
@@ -123,9 +123,8 @@ fn while_files_are_being_opened() {
                     None => found == all,
                 };
                 assert!(is_right, "{}PARTS_SEED={seed}: {limited}", random::repeat());
-                let has = |text: &str| result.record.iter().any(|note| note.text.contains(text));
-                shared += has("parts of row groups went to") as usize;
-                waited.extend((!has("while others were still being searched for")).then(|| limited.clone()));
+                shared += details(&result).any(|detail| matches!(detail, Detail::Helped(_))) as usize;
+                waited.extend((!details(&result).any(|detail| matches!(detail, Detail::WhileListing { .. }))).then(|| limited.clone()));
             }
         }
     }

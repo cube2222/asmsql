@@ -8,5 +8,5 @@ view="CREATE VIEW hits AS SELECT * REPLACE (CAST(EventDate AS DATE) AS EventDate
 err=$(mktemp)
 trap 'rm -f "$err"' EXIT
 asmsql --no-init --timing "$view $(cat)" 2> "$err" || { cat "$err" >&2; exit 1; }
-# Such as `12.3ms in total`.
-awk '/ in total/ { n = $1 + 0; if ($1 ~ /ns$/) n /= 1e9; else if ($1 ~ /µs$/) n /= 1e6; else if ($1 ~ /ms$/) n /= 1e3; printf "%.6f\n", n }' "$err" >&2
+# Such as `total 1,012.3 ms, compile 1.2 ms CPU (9 kernels)`.
+awk '/^total / { gsub(",", "", $2); printf "%.6f\n", $2 / 1e3 }' "$err" >&2

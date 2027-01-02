@@ -10,7 +10,7 @@
 //!   the query belongs into one of the other tests, with the result that we expect.
 
 use super::{
-    common::{LineFormat, all_on_disk, check_any_order, make_engine, open_lines, options, query_in_time},
+    common::{LineFormat, all_on_disk, check_any_order, make_engine, open_lines, options, query_in_time, spilled},
     stored::{stored_files, stored_results},
 };
 use runtime::{Engine, Folder, GroupOptions, JoinOptions, LocalFile, Options, Place, SpillOptions, Zone};
@@ -177,7 +177,7 @@ fn explained() {
         for [query, _] in text.split("\n;\n").map(for_both) {
             let plan = engine.query(&format!("EXPLAIN {query}")).unwrap_or_else(|error| panic!("{query}: {error}"));
             let lines: Vec<String> = plan.rows.iter().map(|mut row| row.next().unwrap().unwrap().to_string()).collect();
-            assert!(lines.len() > 2 && lines.iter().all(|line| line.len() < 4000), "{query}: {lines:#?}");
+            assert!(!lines.is_empty() && lines.iter().all(|line| runtime::width_of(line) <= 100 || !line.trim_start().contains(' ')), "{query}: {lines:#?}");
         }
     }
 }
@@ -221,7 +221,7 @@ fn compare(options: fn() -> Options) -> usize {
         for ([query, _], expected) in queries.iter().zip(stored_results(setup, files, &theirs)) {
             let compare = || match (query_in_time(engine, query, 120), expected) {
                 (Ok(ours), Ok(expected)) => {
-                    on_disk += ours.record.iter().any(|note| note.text.contains("went to disk")) as usize;
+                    on_disk += !spilled(&ours).is_empty() as usize;
                     check_any_order(query, &ours, &expected)
                 }
                 (ours, theirs) => panic!("{query}: ours: {:?}, DuckDB: {:?}", ours.err().map(|error| error.to_string()), theirs.err()),

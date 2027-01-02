@@ -71,7 +71,7 @@ impl Planner<'_> {
         let query = &self.program.queries[number];
         let before = Before::new(before.with_large_columns_of(&query.plan), query.outputs.clone());
         self.states[number].before_groups.get_or_insert(before);
-        self.note(|planner| format!("query {number} lets the table make its groups: {}", planner.describe(&planner.program.queries[number].plan)));
+        self.changed(Optimization::GroupingThere, number);
         true
     }
 }

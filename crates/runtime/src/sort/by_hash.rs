@@ -9,12 +9,14 @@ use super::{groups::Groups, on_disk::{SortOnDisk, numbers_of, read_together}};
 use crate::{
     Result,
     limit::MustFit,
+    record::Detail,
     rows::Chunk,
     schedule::{Cancel, in_parallel},
     spill::{parts::{MOST_PARTS, OfPart, PartWriter, Split, by_part, split_all}},
     text::Texts,
 };
 use compiler::Bytes;
+use extension::Share;
 use std::sync::Mutex;
 
 /// How often the same rows are written, before a part that's still too large just has to fit.
@@ -29,8 +31,8 @@ pub trait Calculate<'a>: Sync {
     /// What a thread needs for passing on what was calculated. There's never more than one for each of them, because what it collects can stay in memory until it's enough.
     type Thread: Send;
 
-    /// What the rows are, for a note.
-    const ROWS: &str;
+    /// What its parts are, for the record.
+    const ROWS: &'static str;
     /// Those that have to be there at the same time, such as the ones "of one group".
     const TOGETHER: &'static str;
 
@@ -101,8 +103,7 @@ pub fn in_parts<'a, C: Calculate<'a>>(calculate: &C, on_disk: &SortOnDisk<'a>, s
     let (first, count) = (split.chosen.first(), split.chosen.parts());
     let all = by_part(writers, count);
     if first < count {
-        let [written, before] = on_disk.rows.spill.written().map(|bytes| bytes.div_ceil(1 << 20));
-        cancel.note(|| format!("  {} of {count} parts of the {} went to disk, {before} MB so far, and {written} after compressing them", count - first, C::ROWS));
+        cancel.note(|| Detail::spilled(C::ROWS, Share::new(count - first, count), on_disk.rows.spill.written()));
     }
     let parts = Parts { calculate, on_disk, group: on_disk.group.as_ref().expect("otherwise, the rows can't be split"), idle: Mutex::default(), cancel };
     parts.all(all, 1)?;
@@ -195,7 +196,7 @@ impl<'a, C: Calculate<'a>> Parts<'_, 'a, C> {
         let split = rows.split(count, 0, usize::MAX);
         let all = split_all(rows, &split, part.pieces(), self.cancel, |rows, parts| move_to_parts(numbers_of(rows), self.group, round, &split, parts))?;
         let largest = all.iter().map(|part| part.bytes().0).max().unwrap_or(0);
-        self.cancel.note(|| format!("  a part of the {} was too large with {} of them, and got {} smaller ones", C::ROWS, of_rows / 8 / self.group.order.words, all.len()));
+        self.cancel.note(|| Detail::SplitAgain { what: "partition", rows: of_rows / 8 / self.group.order.words, parts: all.len() });
         // If nearly all rows are in one group, that doesn't help the next time, either. Then it just has to fit.
         self.all(all, if largest > of_rows / 4 * 3 { MOST_ROUNDS + 1 } else { round + 1 })
     }

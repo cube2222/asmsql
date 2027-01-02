@@ -673,7 +673,7 @@ fn queries_start_before_all_files_are_found() {
     let engine = engine_of(&server, 4);
     server.answer(|_| NOW);
     let result = engine.query("SELECT x, count(*), sum(id) FROM 's3://bucket/csv/*.csv' GROUP BY x").unwrap();
-    assert!(result.record.iter().any(|note| note.text.contains("while others were still being searched for")), "{:?}", result.record);
+    assert!(details(&result).any(|detail| matches!(detail, Detail::WhileListing { .. })), "{}", record_of(&result));
 }
 
 /// What the first files are like is only a guess about the others. If it's wrong, the result is still the same as with all files.

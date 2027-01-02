@@ -14,7 +14,7 @@
 //!
 //! None of this happens before a recursion has turned out to be endless, so it costs nothing for all others.
 
-use super::{Finished, For, Part, Planner, Running, Then, duplicates::Join, joins::simplified};
+use super::{Decision, Finished, For, Part, Planner, Running, Then, duplicates::Join, joins::simplified};
 use crate::{
     ColumnType, Constants, Error, Expr, ExprKind, First, JoinInput, JoinKind, JoinTree, Origin, Plan, Query, Recursion, Result, Rounds, Type, Wanted, plan::{Kept, Numbering, conditions_of}, plan::become_exact,
 };
@@ -54,7 +54,7 @@ impl Planner<'_> {
         }
         let complete = || blocked.iter().copied().filter(|number| self.is_complete(*number));
         if let Some((number, plan)) = complete().find_map(|number| Some((number, self.with_any_rows(number)?))) {
-            self.note(|_| format!("query {number} only asks whether a recursion that never ends has any rows"));
+            self.decided(|planner| Decision::WithoutEndless { query: planner.name_of_query(number), why: "only existence counts" });
             self.set_plan(number, plan);
             return Ok(true);
         }
@@ -65,7 +65,7 @@ impl Planner<'_> {
             return Ok(true);
         }
         if let Some((number, plan)) = complete().find_map(|number| Some((number, self.program.queries[number].plan.without_aggregating()?))) {
-            self.note(|_| format!("query {number} has a row without a recursion that never ends, but no values"));
+            self.decided(|planner| Decision::WithoutEndless { query: planner.name_of_query(number), why: "always one row" });
             self.has_endless = true;
             self.set_plan(number, plan);
             return Ok(true);
@@ -90,7 +90,7 @@ impl Planner<'_> {
         if has_rows || self.program.queries[reader].plan != plan {
             return;
         }
-        self.note(|_| format!("nothing in query {reader} has a match, so it doesn't need a recursion without an end"));
+        self.decided(|planner| Decision::WithoutEndless { query: planner.name_of_query(reader), why: "no matches" });
         let Plan::Join { inputs, .. } = plan.source_mut() else { unreachable!("it has a join") };
         for input in unneeded {
             let JoinInput::Table { origin, facts, .. } = &mut inputs[input] else { unreachable!("it's a table") };

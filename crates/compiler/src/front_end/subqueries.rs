@@ -1189,11 +1189,11 @@ impl<'a> Context<'a> {
 
     /// A subquery in `FROM` that needs a query of its own. There's only one for all places where it's used. Those are several ones if it has a name from `WITH`, or
     /// if it's within such a subquery that becomes a part of the queries that use it.
-    pub fn table_of(&self, query: &ast::Query, body: &Body, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
+    pub fn table_of(&self, query: &ast::Query, body: &Body, label: Option<&str>, outer: Option<&dyn Outer>) -> Result<(Origin, Schema)> {
         let id = id(query);
         let before = self.state.borrow().named.get(&id).copied();
         let number = if let Some(number) = before { number } else {
-            let number = self.add(Query { named: Some(Named::Subquery(id)), ..body.resolve(self, outer)? });
+            let number = self.add(Query { named: Some(Named::Subquery(id)), label: label.map(String::from), ..body.resolve(self, outer)? });
             self.state.borrow_mut().named.insert(id, number);
             number
         };

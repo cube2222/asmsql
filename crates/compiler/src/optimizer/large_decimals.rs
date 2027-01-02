@@ -20,7 +20,7 @@
 //!
 //! If something isn't possible yet, nothing changes, and then it's an error if a number doesn't fit.
 
-use super::{Planner, Then, group_first::average};
+use super::{Decision, Planner, Then, group_first::average};
 use crate::{Aggregate, Arithmetic, Bounds, Column, ColumnType, Comparison, Error, Expr, ExprKind, Facts, FrameEnd, Origin, Plan, Query, Result, RowFunction, Side, Type, WindowFunction, WindowValue, large::PIECES, plan::{MOST_PARTS, columns_of_keys, if_not_true, if_true}, unsigned, facts_of_sides};
 use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}};
 
@@ -113,10 +113,10 @@ impl Planner<'_> {
             enlarged = plan.enlarged_for(1, all).filter(|few| few.is_changed).or(enlarged);
         }
         if !enlarged.is_some_and(|Enlarged { plan, types, .. }| self.set_plan_with_types(number, plan, types)) {
-            self.note(|_| format!("query {number} could need decimals with 128 bits, but that isn't possible yet"));
+            self.decided(|planner| Decision::NoLargeDecimals { query: planner.name_of_query(number) });
             return false;
         }
-        self.note(|planner| format!("query {number} has decimals with 128 bits: {}", planner.describe(&planner.program.queries[number].plan)));
+        self.changed("128-bit decimals", number);
         true
     }
 

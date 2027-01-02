@@ -147,7 +147,7 @@ fn more_rows_than_expected() {
         let mut engine = make_engine(runtime::Options { record: true, optimizer, ..options() });
         engine.add("t", MemoryTable::new(vec![("k".into(), MemoryColumn::int32(&[1; 1000])), ("x".into(), MemoryColumn::typed(Type::Decimal { digits: 16, scale: 0 }, &values))]));
         let result = engine.query("SELECT sum(a.x) FROM t a JOIN t b ON a.k = b.k JOIN (SELECT 1 AS k FROM t LIMIT 3) c ON a.k = c.k").unwrap();
-        assert!(result.record.iter().any(|note| note.text.contains("128 bits")), "{:?}", result.record);
+        assert!(has_large_decimals(&result), "{}", record_of(&result));
         let row: Vec<String> = result.rows.iter().next().unwrap().map(|value| value.unwrap().to_string()).collect();
         assert_eq!(row, [total.to_string()]);
     }
@@ -174,13 +174,12 @@ fn only_where_needed() {
         (&format!("SELECT sum(s * 11) FROM {sums}"), true),
     ] {
         let result = engine.query(sql).unwrap();
-        let notes: Vec<&str> = result.record.iter().map(|note| &note.text[..]).filter(|note| note.contains("128 bits")).collect();
-        assert_eq!(!notes.is_empty(), is_large, "{sql}: {notes:?}");
-        assert!(notes.iter().all(|note| !note.contains("isn't possible")), "{sql}: {notes:?}");
+        assert_eq!(has_large_decimals(&result), is_large, "{sql}: {}", record_of(&result));
+        assert!(!details(&result).any(|detail| matches!(detail, Detail::Planner(Decision::NoLargeDecimals { .. }))), "{sql}: {}", record_of(&result));
     }
     for (sql, is_large) in [("SELECT sum(x * 5) FROM t", false), ("SELECT sum(x * 50) FROM t", true)] {
         let plan = rows(&engine, &format!("EXPLAIN {sql}")).unwrap().1.join("\n");
-        assert_eq!(plan.contains("with 128 bits"), is_large, "{plan}");
+        assert_eq!(plan.contains("::DECIMAL(38)"), is_large, "{plan}");
     }
 }
 

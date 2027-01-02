@@ -66,6 +66,8 @@ WHERE l_shipdate >= DATE '1998-01-01' GROUP BY l_suppkey
 - **How far to read ahead:** free memory, and whether a `LIMIT` may end the query early
 - **Sharing a row group with other threads:** whether they have nothing to do, and how long the rest would take
 
+**`asmsql --record` shows what was decided,** and each step with its rows and its time. Everything that runs has a `Cancel`, and says there what it does, as data. If nobody wants a record, that's a single check. (`record.rs`, and `record/layout.rs` for the texts)
+
 In the example, 11% of the rows pass. After some batches, a separate filter runs first, and other columns are only read for the rows that are left.
 
 ## What's compiled at runtime
@@ -116,5 +118,5 @@ A **kernel** is a generated function that's ready to run:
 
 - `crates/backend/src/`: `inst.rs`, `func.rs`, `allocate.rs`, `jit.rs`
 - `crates/compiler/src/`: `front_end/`, `plan/`, `optimizer/`, `build/`, `pipeline.rs`, `generate/`
-- `crates/runtime/src/`: `program.rs`, `schedule.rs`, `batch.rs`, `kernels.rs`, `limit.rs`
+- `crates/runtime/src/`: `program.rs`, `schedule.rs`, `batch.rs`, `kernels.rs`, `limit.rs`, `record.rs`
 - Tests: `crates/compiler/tests/`, `crates/runtime/tests/queries/`

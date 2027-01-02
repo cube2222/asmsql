@@ -427,24 +427,20 @@ fn how_best_rows_are_found() {
     let others = ["a", "b", "c", "d", "e"].map(|name| column(name, &|row| (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64));
     engine.add("t", MemoryTable::new([vec![column("k", &|row| row % 100), column("x", &|row| row * 7919 % ROWS)], others.into()].concat()));
     engine.add("u", MemoryTable::new(vec![column("k", &|row| row), column("y", &|row| row * 31 % ROWS)]));
-    let parts = |sql: &str| {
-        let texts: Vec<String> = engine.query(sql).unwrap().record.iter().map(|note| note.text.clone()).collect();
-        let is_part = |text: &&String| text.starts_with("part ") && text.contains(": ");
-        texts.iter().filter(is_part).map(|text| text.split_once(": ").unwrap().1.to_string()).collect::<Vec<_>>()
-    };
+    let parts = |sql: &str| plans(&engine.query(sql).unwrap()).into_iter().map(String::from).collect::<Vec<_>>();
     let first = "row_number() OVER (PARTITION BY t.k ORDER BY x DESC) = 1";
-    assert_eq!(parts(&format!("SELECT k, x, a FROM t QUALIFY {first}")), ["t → group by 1"]);
-    assert_eq!(parts(&format!("SELECT * FROM t QUALIFY {first}")), ["t → group by 1", "the rows of t at the places in part 0"]);
-    assert_eq!(parts("SELECT DISTINCT ON (k) * FROM t WHERE a > 0 ORDER BY k, x DESC"), ["t → filter → group by 1", "the rows of t at the places in part 0 → sort"]);
+    assert_eq!(parts(&format!("SELECT k, x, a FROM t QUALIFY {first}")), ["t → group by 1 column"]);
+    assert_eq!(parts(&format!("SELECT * FROM t QUALIFY {first}")), ["t → group by 1 column", "t at rows of step 1"]);
+    assert_eq!(parts("SELECT DISTINCT ON (k) * FROM t WHERE a > 0 ORDER BY k, x DESC"), ["t → filter → group by 1 column", "t at rows of step 1 → sort"]);
     // The rows aren't stored in between.
-    assert_eq!(parts(&format!("SELECT count(*), max(a + b % 5 + c % 5 + d % 5 + e % 5) FROM (SELECT * FROM t QUALIFY {first}) AS l")), ["t → group by 1", "the rows of t at the places in part 0 → total"]);
-    assert_eq!(parts(&format!("SELECT t.*, u.k FROM t JOIN u ON t.k = u.k QUALIFY {first}")), ["(t ⋈ u) → group by 1"]);
+    assert_eq!(parts(&format!("SELECT count(*), max(a + b % 5 + c % 5 + d % 5 + e % 5) FROM (SELECT * FROM t QUALIFY {first}) AS l")), ["t → group by 1 column", "t at rows of step 1 → aggregate"]);
+    assert_eq!(parts(&format!("SELECT t.*, u.k FROM t JOIN u ON t.k = u.k QUALIFY {first}")), ["(t ⋈ u) → group by 1 column"]);
     // Everything else still needs a window, and so do large rows of a join.
     let texts = ["a", "b", "c", "d", "e"].map(|name| format!("{name}::VARCHAR")).join(", ");
-    assert_eq!(parts(&format!("SELECT {texts}, u.k FROM t JOIN u ON t.k = u.k QUALIFY {first}")), ["(t ⋈ u) → 1 window functions → filter"]);
-    assert_eq!(parts(&format!("SELECT * FROM t QUALIFY {}", first.replace("= 1", "<= 2"))), ["t → 1 window functions → filter"]);
+    assert_eq!(parts(&format!("SELECT {texts}, u.k FROM t JOIN u ON t.k = u.k QUALIFY {first}")), ["(t ⋈ u) → window → filter"]);
+    assert_eq!(parts(&format!("SELECT * FROM t QUALIFY {}", first.replace("= 1", "<= 2"))), ["t → window → filter"]);
     // Without groups, there's a value to look for.
-    assert_eq!(parts("SELECT arg_max(a, x), arg_max(b, x) FROM t WHERE k > 5"), ["t → filter → total", "t → filter → total"]);
+    assert_eq!(parts("SELECT arg_max(a, x), arg_max(b, x) FROM t WHERE k > 5"), ["t → filter → aggregate", "t → filter → aggregate"]);
     // Other tables can still filter the rows before they are grouped.
     let parts = parts(&format!("SELECT * FROM u JOIN (SELECT * FROM t QUALIFY {first}) AS l ON l.k = u.k WHERE u.y < 100"));
     assert!(parts.iter().any(|part| part.contains("semi") && part.contains("group by")), "{parts:#?}");

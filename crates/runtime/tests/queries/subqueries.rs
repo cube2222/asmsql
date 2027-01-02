@@ -998,7 +998,7 @@ fn filters_by_keys_that_fail_for_other_rows() {
             ));
             let result = run(20).unwrap_or_else(|error| panic!("{key} with {join}: {error}"));
             assert_eq!(rows(&result), [[Some(20), Some(200), Some(30)]], "{key} with {join}");
-            let is_filtered = result.record.iter().any(|note| note.text.contains("(many semi"));
+            let is_filtered = plans(&result).iter().any(|plan| plan.contains("(many semi"));
             assert_eq!(is_filtered, can_filter, "{key} with {join}");
             // This one isn't ruled out.
             assert!(matches!(run(21), Err(Error::Compiler(error)) if error.is_about_row()), "{key} with {join}");

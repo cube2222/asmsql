@@ -1,6 +1,6 @@
 //! Columns from folders such as `year=2024/month=2/`, also for filters that keep some files closed.
 
-use crate::common::{Directory, check, duckdb, expected, make_engine};
+use crate::common::{Detail, Directory, check, details, duckdb, expected, make_engine, record_of};
 use runtime::{Engine, MemoryColumn, MemoryTable, Options};
 
 fn engine() -> Engine {
@@ -10,8 +10,7 @@ fn engine() -> Engine {
 /// How many files were opened, according to the record. `None` if that's all of them.
 fn opened(engine: &Engine, sql: &str) -> Option<String> {
     let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-    let note = result.record.iter().find(|note| note.text.contains("going by their names"))?;
-    Some(note.text.split(" files of").next().unwrap().trim_start_matches("only ").to_string())
+    details(&result).find_map(|detail| if let Detail::SkippedFiles { files, .. } = detail { Some(format!("{} of {}", files.of - files.count, files.of)) } else { None })
 }
 
 /// The rows as text, and the names of the columns.
@@ -177,9 +176,9 @@ fn from_the_footers() {
     ];
     for (sql, expected) in queries.iter().zip(expected("", &queries)) {
         let result = engine.query(sql).unwrap();
-        let reads = result.record.iter().filter(|note| note.text.contains("reading ")).count();
+        let reads = details(&result).filter(|detail| matches!(detail, Detail::Scan(extension::Detail::Read { .. }))).count();
         check(sql, engine.query(sql), &expected);
-        assert_eq!(reads, 0, "{sql}: {:?}", result.record.iter().map(|note| &note.text).collect::<Vec<_>>());
+        assert_eq!(reads, 0, "{sql}: {}", record_of(&result));
     }
 }
 

@@ -140,7 +140,7 @@ fn random_groups() {
 /// How many of the row groups of a table are read, going by what the record says.
 fn row_groups_read(engine: &Engine, sql: &str) -> Option<usize> {
     let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-    result.record.iter().find_map(|note| note.text.split_once(" of 50 row groups were read")?.0.parse().ok())
+    skipped(&result).into_iter().find(|(_, of, by)| (*of, *by) == (50, "LIMIT")).map(|(count, of, _)| of - count)
 }
 
 /// In a table that's sorted by day, only a few row groups are needed for the last days. That's what all of this is for.

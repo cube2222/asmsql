@@ -225,7 +225,7 @@ fn unsigned_integers_only_need_128_bits_if_they_are_large() {
     engine.add("t", runtime::MemoryTable::new(vec![("small".into(), column(|row| i64::MIN + row * 1000)), ("large".into(), column(|row| i64::MAX - row))]));
     let has_large = |sql: &str| {
         let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        (result.record.iter().any(|note| note.text.contains("128 bits")), result.rows.iter().next().unwrap().next().unwrap().map(|value| value.to_string()))
+        (has_large_decimals(&result), result.rows.iter().next().unwrap().next().unwrap().map(|value| value.to_string()))
     };
     assert_eq!(has_large("SELECT sum(small) FROM t"), (false, Some("12497500000".into())));
     assert_eq!(has_large("SELECT sum(small - 7) FROM t WHERE small + 1 > 5"), (false, Some("12497465007".into())));

@@ -178,7 +178,7 @@ fn random_as_of_joins() {
             tables.iter().for_each(|(name, columns)| engine.add(*name, table(columns)));
             for (query, expected) in ours.iter().zip(&expected) {
                 let result = engine.query(query);
-                found_for_stored += result.iter().flat_map(|result| &result.record).filter(|note| note.text.contains("finds the best matches for")).count();
+                found_for_stored += result.iter().filter(|result| record_of(result).contains("find matches for")).count();
                 check(&format!("{name}, seed {seed}: {query}"), result, expected);
                 compared += 1;
             }

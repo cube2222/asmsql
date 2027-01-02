@@ -2,8 +2,8 @@
 
 use crate::{
     history::History,
-    print::{Printer, print_error},
-    table::printable_lines,
+    print::{Printer, WIDEST, print_error, print_record},
+    table::{Look, printable_lines},
     typing::Typing,
     words::Jumps,
 };
@@ -18,18 +18,20 @@ use std::{
 
 /// What there is besides SQL: the name, what comes after it, and what it does.
 pub const COMMANDS: [(&str, &str, &str); 5] = [
-    (".help", "", "shows this"),
-    (".quit", "", "ends the session, and so do exit, quit and Ctrl-D"),
-    (".read", "<file>", "runs the statements in a file"),
-    (".record", "on|off", "shows what was decided while each statement ran"),
-    (".timing", "on|off", "shows how much code was generated for each result, and how long that took"),
+    (".help", "", "Show this help"),
+    (".quit", "", "Exit (also Ctrl-D)"),
+    (".read", "FILE", "Run SQL from a file"),
+    (".record", "on/off", "Show how each query ran"),
+    (".timing", "on/off", "Show compile time"),
 ];
 
 const KEYS: &str = "
-Everything else is SQL. A statement can have several lines, and ends with a semicolon.
-The tab key completes words, names of columns and tables, and paths in quotes. Ctrl-C stops a statement, and Ctrl-R searches
-for something that you have typed before. Views and tables are gone at the end of the session, unless the views are in
-~/.config/asmsql/init.sql.";
+Tab     Complete keywords, names and paths
+Ctrl-C  Cancel the query
+Ctrl-R  Search the history
+
+End SQL statements with a semicolon. Views and tables are dropped on exit.
+To keep views, define them in ~/.config/asmsql/init.sql.";
 
 /// Whether a line is complete without a semicolon, because it isn't SQL. Nothing in SQL starts with a point, and people who know `psql` start with a backslash.
 pub fn is_command(line: &str) -> bool {
@@ -86,7 +88,7 @@ fn settings_of_terminal() -> libc::termios {
 
 /// Runs what somebody types until they end it.
 pub fn converse(engine: &'static Engine, init: Option<Init>, mut timing: bool) -> Result<(), ReadlineError> {
-    eprintln!("asmsql {}, .help shows what there is besides SQL", env!("CARGO_PKG_VERSION"));
+    eprintln!("asmsql {}. Type .help for help.", env!("CARGO_PKG_VERSION"));
     let terminal = settings_of_terminal();
     let mut session = engine.session();
     if let Some(Err(error)) = init.map(|init| session.start(&init)) {
@@ -122,7 +124,7 @@ pub fn converse(engine: &'static Engine, init: Option<Init>, mut timing: bool) -
             Err(ReadlineError::Eof) => return Ok(()),
             // Such as from a paste in another encoding. That's no reason to lose the tables of the session.
             Err(ReadlineError::Io(error)) if error.kind() == ErrorKind::InvalidData => {
-                eprintln!("error: this wasn't UTF-8");
+                eprintln!("error: input is not valid UTF-8");
                 continue;
             }
             Err(error) => return Err(error),
@@ -148,9 +150,9 @@ pub fn converse(engine: &'static Engine, init: Option<Init>, mut timing: bool) -
                 Ok(sql) => run(&mut session, &sql, &cancel, timing),
                 Err(error) => eprintln!("error: {}", printable_lines(&format!("{argument}: {error}"))),
             },
-            ".record" => switch(&mut session.records, "records", argument),
-            ".timing" => switch(&mut timing, "timings", argument),
-            _ => eprintln!("error: there's no command {}. .help shows those that there are", printable_lines(name)),
+            ".record" => switch(&mut session.records, "Record", argument),
+            ".timing" => switch(&mut timing, "Timing", argument),
+            _ => eprintln!("error: unknown command {}. Type .help for help.", printable_lines(name)),
         }
     }
 }
@@ -162,12 +164,15 @@ fn switch(is_on: &mut bool, name: &str, to: &str) {
         "off" => false,
         _ => !*is_on,
     };
-    println!("{name} are {}", if *is_on { "on" } else { "off" });
+    println!("{name} is {}.", if *is_on { "on" } else { "off" });
 }
 
 fn run(session: &mut Session, sql: &str, cancel: &Cancel, timing: bool) {
     let mut printer = Printer::new(timing);
+    // People change the size of their terminal.
+    session.width = Look::of_output().map_or(WIDEST, |look| look.width.min(WIDEST));
     if let Err(error) = session.run(sql, cancel, |result| printer.print(&result)) {
+        print_record(&session.take_record());
         print_error(&error, session.can_spill());
     }
 }

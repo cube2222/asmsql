@@ -57,7 +57,7 @@ impl Planner<'_> {
         let groups = Plan::Aggregate { input: input.clone(), keys: vec![], sets: vec![], aggregates: decided.collect() };
         let plan = groups.then(&operators[position + 1..], &Expr::clone);
         self.set_plan(number, plan);
-        self.note(|_| format!("query {number} counts different values with a sketch, and finds quantiles in a sample, so that's approximate"));
+        self.changed("approximate aggregates", number);
         true
     }
 }

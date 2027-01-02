@@ -1,8 +1,9 @@
 //! Turns functions into kernels, and keeps the ones that all queries and threads share.
 
-use crate::{Error, fail};
+use crate::{Error, counted, fail, in_ms};
 use backend::{Function, Kernel, Pool};
 use std::{
+    fmt,
     cell::Cell,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
@@ -21,6 +22,13 @@ pub struct Compiled {
 
 static KERNELS: AtomicUsize = AtomicUsize::new(0);
 static NANOSECONDS: AtomicU64 = AtomicU64::new(0);
+
+impl fmt::Display for Compiled {
+    /// The time is that of all threads together, so it can be longer than the statement.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "compile {} CPU ({})", in_ms(self.time), counted(self.kernels, "kernel"))
+    }
+}
 
 impl Compiled {
     /// Since the process started.

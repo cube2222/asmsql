@@ -1,6 +1,6 @@
 # The optimizer
 
-How a statement becomes several queries, what makes them faster, and which one runs next. `EXPLAIN ANALYZE <query>` shows each part as it ran, with its plan and how long it took, and `EXPLAIN` what's planned before that. `asmsql --record "<query>"` is shorter, and also has each change of a rule.
+How a statement becomes several queries, what makes them faster, and which one runs next. `EXPLAIN <query>` shows the plan before anything runs, as a tree. `asmsql --record "<query>"` has the steps of each part as they ran, with what the rules have changed before it, and `EXPLAIN ANALYZE` has both.
 
 ## The main idea
 

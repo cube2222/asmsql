@@ -41,9 +41,9 @@ impl Planner<'_> {
         let chosen = Chosen { of: origin.clone(), by: Origin::Query(self.program.queries.len()), places: Facts::unknown([Type::Int64]) };
         let rows = Plan::Scan { origin: Origin::Chosen(Box::new(chosen)), facts: facts.clone() };
         let rows = rows.then(&[*sort, *project], &Expr::clone);
-        let places = self.add(places);
+        self.add(places);
         self.set_plan(number, rows);
-        self.note(|_| format!("query {number} only reads the first rows, at the places that query {places} finds"));
+        self.changed(Optimization::ReadingLate, number);
         true
     }
 }

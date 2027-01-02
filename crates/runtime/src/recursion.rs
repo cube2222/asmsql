@@ -19,6 +19,7 @@ use crate::{
     batch::{OfTable, TableKernel, TextKernels},
     memory,
     program::Execution,
+    record::Scanning,
     rows,
     schedule::{Stop, in_parallel},
     seen::Seen,
@@ -104,7 +105,7 @@ pub struct Queue<'q, 'a, 'p> {
 impl Queue<'_, '_, '_> {
     /// Runs what every round does, until there's nothing new. One of the tables of the plan is the last round. Returns `false` if its rows can't come from
     /// here, before anything has changed.
-    pub fn run_plan(&mut self, plan: &Plan) -> Result<bool> {
+    pub fn run_plan(&mut self, plan: &Plan, names: &[String]) -> Result<bool> {
         let (engine, memory) = (self.execution.engine(), self.execution.memory());
         // No other part has this number.
         let hashing = Hashing::of_part(u32::MAX as usize, 0, engine.options.groups.hash_mask);
@@ -112,11 +113,12 @@ impl Queue<'_, '_, '_> {
         let last = plan.tables().iter().position(is_last).expect("it reads the last round");
         if let Plan::Join { .. } = plan.source() {
             let mut plan = plan.clone();
-            let (tables, names) = self.execution.tables_of(&mut plan);
+            let tables = self.execution.tables_of(&mut plan, &[]);
             // Whatever can fail has to wait for the joins. Trying it without that isn't possible, because rows would be there already.
             let joins = Joins::new(&plan, hashing, false)?.expect("it has a join");
-            return engine.feed_joins(&tables, &names, &joins, last, memory, self.cancel, self);
+            return engine.feed_joins(&tables, names, &joins, last, memory, self.cancel, self);
         }
+        self.cancel.start(|| Scanning { table: names[0].clone(), then: vec![], is_last: true, groups: None });
         if let Some(all) = self.execution.result(self.all).filter(|_| !self.is_distinct)
             && let Some(series) = Series::new(plan, &all.numbers(), &all.facts())
         {
@@ -190,7 +192,7 @@ impl Queue<'_, '_, '_> {
         let Some(rows) = self.tell() else { return Ok(false) };
         self.look_at = Some(rows.saturating_mul(2));
         while let Some(part) = self.planner.next()? {
-            self.result = self.execution.run_part(part, self.planner, self.cancel)?;
+            self.result = self.execution.run_part(part, self.planner, &self.cancel.beside())?;
             if self.result.is_some() {
                 return Ok(false);
             }

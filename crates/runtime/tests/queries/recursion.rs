@@ -475,9 +475,9 @@ fn all_rounds_at_once() {
                 continue;
             }
             let result = run(&engine, query).unwrap_or_else(|error| panic!("{query}: {error}"));
-            let runs_at_once = result.record.iter().any(|note| note.text.contains("all rounds of query") && note.text.starts_with("part "));
+            let runs_at_once = result.record.iter().any(|entry| matches!(&entry.kind, EntryKind::Part { title, .. } if title.starts_with("recursion of ")));
             // Some have fewer than three rounds.
-            assert!(runs_at_once == without.is_empty() || first_rounds == Some(3), "{query}: {:#?}", result.record.iter().map(|note| &note.text).collect::<Vec<_>>());
+            assert!(runs_at_once == without.is_empty() || first_rounds == Some(3), "{query}: {}", record_of(&result));
             check(&format!("{query} -- {threads} threads, the first {first_rounds:?} rounds are planned, without {without:?}"), Ok(result), expected);
         }
     }
@@ -773,7 +773,7 @@ fn tables_that_are_too_large_to_store() {
     engine.add("large", MemoryTable::new(vec![("id".into(), MemoryColumn::int64(&ids)), ("next".into(), MemoryColumn::int64(&next))]));
     let result = run(&engine, "WITH RECURSIVE r (id) AS (SELECT 5::BIGINT UNION ALL SELECT l.next FROM r JOIN large AS l ON l.id = r.id) SELECT count(*), max(id) FROM r").unwrap();
     assert_eq!(rows(&result), [[Some(5), Some((ROWS + 5) as i128)]]);
-    assert!(result.record.iter().any(|note| note.text.contains("each round has to run on its own")));
+    assert!(has_given_up(&result, |why| matches!(why, GaveUp::RoundsAtOnce)));
 }
 
 // ---- Without an end, and without anything that needs it ----

@@ -1,8 +1,9 @@
-//! What a query says about its decisions, and that these are the right ones for data that leaves no doubt.
+//! What a query says about how it ran, and that its decisions are the right ones for data that leaves no doubt.
 
-use crate::{common::{LineFormat, make_engine}, lines::open_as_they_are};
+use crate::{common::*, lines::open_as_they_are};
 use compiler::{Optimization, SubqueryFilters, Type};
-use runtime::{AddedFilters, Engine, GroupsFirst, MemoryColumn, MemoryTable, Options};
+use runtime::{AddedFilters, Engine, GroupsFirst, MemoryColumn, MemoryTable, Options, lines_of_record};
+use std::time::Duration;
 
 /// `few` has 100 rows with the numbers up to 100 as its keys, `more` has 1,000, and `many` has 4 million with those up to 2 million. `x` is never 7.
 fn engine(change: impl Fn(&mut Options)) -> Engine {
@@ -28,12 +29,17 @@ fn engine(change: impl Fn(&mut Options)) -> Engine {
     engine
 }
 
-/// The parts that ran, and everything else that was said.
+/// The parts that ran, with what they are for, and the whole record.
 fn parts(engine: &Engine, sql: &str) -> (Vec<String>, String) {
     let result = engine.query(sql).unwrap();
-    let texts: Vec<String> = result.record.iter().map(|note| note.text.clone()).collect();
-    let (parts, others): (Vec<String>, Vec<String>) = texts.into_iter().partition(|text| text.strip_prefix("part ").is_some_and(|text| text.split(' ').next().is_some_and(|number| number.ends_with(','))));
-    (parts, others.join("\n"))
+    let part = |entry: &runtime::Entry| if let EntryKind::Part { title, plan } = &entry.kind { Some(format!("{title}: {plan}")) } else { None };
+    (result.record.iter().filter_map(part).collect(), record_of(&result))
+}
+
+/// Its steps, with how many rows came out of each.
+fn steps(engine: &Engine, sql: &str) -> Vec<(String, Option<usize>)> {
+    let is_step = |entry: &&runtime::Entry| matches!(entry.kind, EntryKind::Step { .. });
+    engine.query(sql).unwrap().record.iter().filter(is_step).map(|entry| (entry.kind.to_string(), entry.rows)).collect()
 }
 
 #[test]
@@ -90,7 +96,7 @@ fn tables_are_only_grouped_for_many_rows() {
     let engine = engine(|_| {});
     let is_grouped = |tables: &str| {
         let (parts, others) = parts(&engine, &format!("SELECT a.x, count(*) FROM many AS a JOIN many AS b ON a.x = b.x {tables} GROUP BY a.x"));
-        (others.contains("groups some tables"), parts.len())
+        (others.contains("grouping before joins"), parts.len())
     };
     assert_eq!(is_grouped(""), (true, 2));
     assert_eq!(is_grouped("JOIN more ON more.x = a.x WHERE more.k >= 0"), (true, 3));
@@ -101,7 +107,7 @@ fn tables_are_only_grouped_for_many_rows() {
 
     // Joins promise no order for texts, so tables with these can be grouped as well.
     let (parts, _) = parts(&engine, "SELECT a.k, string_agg(DISTINCT b.x % 7, ',') FROM more AS a JOIN many AS b ON a.k % 10 = b.k % 10 GROUP BY a.k");
-    assert!(parts[0].contains("many → group by 2"), "{parts:?}");
+    assert!(parts[0].contains("many → distinct 2 columns"), "{parts:?}");
 }
 
 /// If groupings are joined, the result of one can filter the others. But that's only worth it if it removes enough, compared with what a group costs.
@@ -125,7 +131,7 @@ fn filters_that_cost_more_than_they_save_are_left_out() {
         let mut rows = [&usual, &kept].map(|engine| engine.query(sql).unwrap().rows.iter().map(|row| row.map(|value| value.map(|value| value.to_string())).collect::<Vec<_>>()).collect::<Vec<_>>());
         rows.iter_mut().for_each(|rows| rows.sort());
         assert_eq!(rows[0], rows[1], "{sql}");
-        (is_filtered(&parts), others.contains("is faster without its filter"))
+        (is_filtered(&parts), others.contains("filter too slow"))
     };
     // 100 of two million keys.
     assert_eq!(choice(&joined("k", "few", "sum(x) AS m FROM many")), (true, false));
@@ -152,7 +158,7 @@ fn filters_of_remote_tables_stay() {
         let grouped = |condition: &str| format!("(SELECT s, count(*) AS n FROM texts {condition} GROUP BY s)");
         let (parts, others) = parts(&engine, &format!("SELECT a.s, b.n FROM {} AS a LEFT JOIN {} AS b ON a.s = b.s", grouped("WHERE x < 5"), grouped("")));
         assert!(parts.iter().any(|part| part.contains("semi")), "{parts:?}");
-        assert_eq!(others.contains("is faster without its filter"), !is_remote, "{others}");
+        assert_eq!(others.contains("filter too slow"), !is_remote, "{others}");
     }
 }
 
@@ -161,8 +167,8 @@ fn filters_of_remote_tables_stay() {
 fn few_rows_filter_everything_to_their_right() {
     let (parts, others) = parts(&engine(|_| {}), "SELECT few.k, max(a.x), max(b.x) FROM few LEFT JOIN many AS a ON a.k = few.k LEFT JOIN many AS b ON b.k = a.x GROUP BY few.k");
     assert_eq!(parts.len(), 1, "{parts:?}");
-    assert!(others.contains("filtered by many"), "{others}");
-    assert!(!others.contains("is stored, 4,000,000 rows"), "{others}");
+    assert!(others.contains("filter by many"), "{others}");
+    assert!(!others.contains(" 4,000,000 "), "{others}");
 }
 
 /// What a condition says about the right side of an outer join is looked up before it. After it, all of these rows would be stored first.
@@ -177,10 +183,11 @@ fn matches_are_looked_up_before_outer_joins() {
 fn conditions_over_an_outer_join_come_early() {
     let sql = |least: usize| format!("SELECT count(*), sum(many.x) FROM few LEFT JOIN more ON more.k = few.k + 950 JOIN many ON many.k = few.k
         WHERE (few.x + more.x) % 2 = 1 OR more.k IS NULL AND few.k >= {least}");
-    let (_, others) = parts(&engine(|_| {}), &sql(100));
-    assert!(others.contains("few, looked up in more, is stored, 0 rows") && !others.contains("many, looked up in"), "{others}");
-    let (_, others) = parts(&engine(|_| {}), &sql(90));
-    assert!(others.contains("few, looked up in more, is stored, 10 rows"), "{others}");
+    let of_few = |rows: usize| ("scan stored few → probe more (left) → build".to_string(), Some(rows));
+    let found = steps(&engine(|_| {}), &sql(100));
+    assert!(found.contains(&of_few(0)) && !found.iter().any(|(step, _)| step.contains("scan many → probe")), "{found:?}");
+    let found = steps(&engine(|_| {}), &sql(90));
+    assert!(found.contains(&of_few(10)), "{found:?}");
     let rows = |sql: &str| engine(|_| {}).query(sql).unwrap().rows.iter().map(|row| format!("{:?}", row.collect::<Vec<_>>())).collect::<Vec<_>>();
     assert_eq!(rows(&sql(90)), rows("SELECT count(*), sum(x) FROM many WHERE k BETWEEN 90 AND 99"));
 }
@@ -203,7 +210,7 @@ fn subqueries_made_from_outer_rows_are_not_filtered_again() {
     assert!(two.iter().any(|part| part.contains("⋈ many")) && two.iter().all(|part| !part.contains("semi")), "{two:#?} {others}");
     // Only a single one is an as-of join.
     let (one, _) = parts(&engine(|_| {}), &sql(1));
-    assert!(one.len() == 1 && one[0].contains("(more best many)"), "{one:#?}");
+    assert!(one.len() == 1 && one[0].contains("(more asof many)"), "{one:#?}");
 }
 
 /// But if a condition leaves out some of these rows, they should run first. Here, that's 2,000 of 100,000, and only the outer query says so.
@@ -224,9 +231,9 @@ fn outer_rows_with_a_condition_filter_what_is_made_from_them() {
 fn the_smaller_side_of_an_as_of_join_is_stored() {
     let said = |sql: &str| parts(&engine(|_| {}), sql).1;
     let few = said("SELECT count(*), sum(many.x) FROM few ASOF JOIN many ON many.k = few.k AND many.x <= few.x");
-    assert!(few.contains("many finds the best matches for rows of few") && !few.contains("many is stored"), "{few}");
+    assert!(few.contains("→ find matches for few") && !few.contains("scan many → build"), "{few}");
     let same = said("SELECT count(*), sum(many.x) FROM more ASOF JOIN more AS many ON many.k = more.k AND many.x <= more.x");
-    assert!(!same.contains("finds the best matches"), "{same}");
+    assert!(!same.contains("find matches for"), "{same}");
 }
 
 /// With two inequalities, the matches are found by both of them. If periods of the same key never overlap, each row has at most one match.
@@ -238,13 +245,13 @@ fn two_inequalities_and_periods() {
         for is_before_end in [format!("many.x < p.{end}"), format!("many.x < coalesce(p.{end}, 1000000)"), format!("(p.{end} IS NULL OR many.x < p.{end})"), format!("(p.{end} > many.x OR p.{end} IS NULL)")] {
             for kind in ["JOIN", "LEFT JOIN"] {
                 let sorted = said(&format!("SELECT count(*), sum(p.valid_from) FROM many {kind} periods AS p ON p.k = many.x % 10 AND p.valid_from <= many.x AND {is_before_end}"));
-                assert!(sorted.contains(if overlaps { "sorted for two inequalities" } else { "sorted for periods that never overlap" }), "{kind}, {is_before_end}: {sorted}");
+                assert!(sorted.contains(if overlaps { "sorted by range\n" } else { "sorted by range, no overlaps" }), "{kind}, {is_before_end}: {sorted}");
             }
         }
     }
     // An addition that can't be too large, going by the statistics, is no reason to compare all pairs.
     let without_key = said("SELECT count(*) FROM many JOIN more ON many.x < more.x + 10 AND more.k < many.k");
-    assert!(without_key.contains("sorted for two inequalities"), "{without_key}");
+    assert!(without_key.contains("sorted by range"), "{without_key}");
 }
 
 /// For totals, nobody has to go through all rows that count for each group. Then the plan says so.
@@ -254,28 +261,28 @@ fn totals_without_pairs() {
     let of_periods = |aggregates: &str, condition: &str| said(&format!("SELECT m.k, {aggregates} FROM (SELECT DISTINCT k FROM more) AS m JOIN many AS s ON {condition} GROUP BY m.k"));
     for aggregates in ["count(*)", "count(s.x), sum(s.x), avg(s.x)"] {
         let between = of_periods(aggregates, "s.x <= m.k AND m.k < s.k");
-        assert!(between.contains("without any pairs") && between.contains("from its first match to its last one"), "{between}");
+        assert!(between.contains("running totals") && between.contains("first to last match"), "{between}");
         let from = of_periods(aggregates, "s.x <= m.k");
-        assert!(from.contains("without any pairs") && from.contains("from one match on"), "{from}");
+        assert!(from.contains("running totals") && from.contains("from first match"), "{from}");
     }
     // Also if a key is from the periods, but only if it has few values.
     let with_key = |key: &str| said(&format!("SELECT m.k, {key}, count(*) FROM (SELECT DISTINCT k FROM more WHERE k < 100) AS m JOIN many AS s ON s.x <= m.k AND m.k < s.k GROUP BY m.k, {key}"));
-    assert!(with_key("s.x").contains("without any pairs"), "{}", with_key("s.x"));
+    assert!(with_key("s.x").contains("running totals"), "{}", with_key("s.x"));
     // That needs far more pairs than groups.
     let short = "SELECT m.k, s.x, count(*) FROM (SELECT DISTINCT k FROM more WHERE k < 100) AS m JOIN many AS s ON s.k <= m.k AND m.k < s.k + 3 GROUP BY m.k, s.x";
-    assert!(!said(short).contains("without any pairs"), "{}", said(short));
+    assert!(!said(short).contains("running totals"), "{}", said(short));
     let many_values = with_key("s.k");
-    assert!(!many_values.contains("without any pairs") && many_values.contains("too many rows"), "{many_values}");
+    assert!(!many_values.contains("running totals") && many_values.contains("too many rows"), "{many_values}");
     // A filter that can fail only counts for sessions with a minute.
     let looks_for_keys = |filter: &str| {
         let sql = format!("SELECT m.k, s.x, count(*) FROM (SELECT DISTINCT k FROM more WHERE k < 100) AS m JOIN many AS s ON s.x <= m.k AND m.k < s.k WHERE {filter} GROUP BY m.k, s.x");
-        parts(&engine(|_| {}), &sql).0.iter().any(|part| part.contains("all keys of the periods"))
+        parts(&engine(|_| {}), &sql).0.iter().any(|part| part.contains("keys of ranges"))
     };
     assert!(looks_for_keys("s.k > 5") && !looks_for_keys("(s.k || '')::INT > 5"));
     // Nothing can be taken out of a maximum, and floats would be rounded.
     for aggregates in ["max(s.x)", "sum(s.x), min(s.k)", "sum(s.x / 2)", "count(DISTINCT s.x)"] {
         let between = of_periods(aggregates, "s.x <= m.k AND m.k < s.k AND s.k < 20000");
-        assert!(!between.contains("without any pairs"), "{between}");
+        assert!(!between.contains("running totals"), "{between}");
     }
 }
 
@@ -284,7 +291,7 @@ fn totals_without_pairs() {
 fn values_of_outer_lists_are_not_filtered() {
     let sql = "SELECT g.y, (SELECT median(v) FROM unnest(g.l) AS u(v)) FROM (SELECT k % 5 AS y, array_agg(x) AS l FROM few GROUP BY y) AS g";
     let (parts, others) = parts(&engine(|_| {}), sql);
-    assert!(parts.iter().any(|part| part.contains("values of lists")) && parts.iter().all(|part| !part.contains("semi")), "{parts:#?} {others}");
+    assert!(parts.iter().any(|part| part.contains("unnest(")) && parts.iter().all(|part| !part.contains("semi")), "{parts:#?} {others}");
 }
 
 /// A subquery waits for another one that can filter it, even if that one reads more.
@@ -300,7 +307,138 @@ fn subqueries_that_filter_others_come_first() {
 fn grouping_before_a_join_is_recorded() {
     let sql = "SELECT few.x, sum(many.x) FROM many JOIN few ON few.k = many.k JOIN more ON more.k = many.k GROUP BY few.x";
     let said = |way: GroupsFirst| parts(&engine(|options| options.joins.groups_first = way), sql).1;
-    assert!(said(GroupsFirst::Always).contains(" 0 rows were looked up"));
-    assert!(said(GroupsFirst::Adaptive).contains("rows were looked up"));
-    assert!(!said(GroupsFirst::Never).contains("were grouped first (") || said(GroupsFirst::Never).contains("and 0 were grouped first"));
+    assert!(said(GroupsFirst::Always).contains(" 0 probes"));
+    assert!(said(GroupsFirst::Adaptive).contains(" probes, "));
+    assert!(!said(GroupsFirst::Never).contains(" pre-aggregated"));
+}
+
+/// The record of a query as people see it. Its times are different each time.
+fn shown(engine: &Engine, sql: &str, width: usize) -> String {
+    let mut record = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}")).record;
+    // Planning the next part is only there if it takes long.
+    record.retain(|entry| entry.kind != EntryKind::Between("plan") || entry.start == Duration::ZERO || !entry.details.is_empty());
+    for entry in &mut record {
+        (entry.start, entry.time) = (Duration::ZERO, Duration::ZERO);
+        for detail in &mut entry.details {
+            if let Detail::Probed { time, .. } | Detail::GroupedFirst { time, .. } = detail {
+                *time = None;
+            }
+        }
+    }
+    lines_of_record(&record, width).into_iter().map(|line| line.text + "\n").collect()
+}
+
+fn check_shown(engine: &Engine, sql: &str, width: usize, expected: &str) {
+    let found = shown(engine, sql, width);
+    assert!(found == expected.trim_start_matches('\n'), "{sql}:\n{found}");
+}
+
+/// Steps with their details, and what's between them.
+#[test]
+fn layout_of_a_join() {
+    let sql = "SELECT few.x, count(*) FROM few JOIN more ON few.k = more.k JOIN many ON many.k = more.x WHERE more.x < 1000 GROUP BY few.x ORDER BY 2 DESC, 1";
+    check_shown(&engine(|options| options.joins.groups_first = GroupsFirst::Never), sql, 100, "
+   step                                               rows     time    start
+   plan                                                      0.0 ms   0.0 ms
+1  scan few → build                                    100   0.0 ms   0.0 ms
+     max 1 row per key
+2  scan more → filter → probe few → build               51   0.0 ms   0.0 ms
+     max 1 row per key
+3  scan many → filter → probe more → group by few.x     51   0.0 ms   0.0 ms
+4  sort                                                 51   0.0 ms   0.0 ms
+");
+    // Names of steps become several lines if they don't fit.
+    check_shown(&engine(|options| options.joins.groups_first = GroupsFirst::Never), sql, 60, "
+   step                              rows     time    start
+   plan                                     0.0 ms   0.0 ms
+1  scan few → build                   100   0.0 ms   0.0 ms
+     max 1 row per key
+2  scan more → filter → probe few      51   0.0 ms   0.0 ms
+     → build
+     max 1 row per key
+3  scan many → filter → probe more     51   0.0 ms   0.0 ms
+     → group by few.x
+4  sort                                51   0.0 ms   0.0 ms
+");
+}
+
+/// Each part has a heading, and steps are numbered through.
+#[test]
+fn layout_of_several_parts() {
+    let sql = "WITH sums AS (SELECT k % 10 AS key, sum(x) AS total FROM more GROUP BY 1)
+        SELECT key, total, row_number() OVER (ORDER BY total) AS place FROM sums WHERE total > (SELECT avg(total) FROM sums) ORDER BY place LIMIT 3";
+    check_shown(&engine(|_| {}), sql, 100, "
+   step                           rows     time    start
+
+   sums                             10   0.0 ms   0.0 ms
+   plan                                  0.0 ms   0.0 ms
+1  scan more → group by k % 10      10   0.0 ms   0.0 ms
+
+   scalar subquery                   1   0.0 ms   0.0 ms
+2  scan sums → aggregate             1   0.0 ms   0.0 ms
+     value 99900.0
+
+   subquery 1                        5   0.0 ms   0.0 ms
+   plan                                  0.0 ms   0.0 ms
+     reuse sums
+3  scan sums → filter                5   0.0 ms   0.0 ms
+4  window                            5   0.0 ms   0.0 ms
+
+   main query                        3   0.0 ms   0.0 ms
+5  scan step 4 → sort → limit 3      3   0.0 ms   0.0 ms
+");
+}
+
+/// Each table of a `UNION ALL` is a step.
+#[test]
+fn layout_of_a_union() {
+    check_shown(&engine(|_| {}), "SELECT x % 2, count(*) FROM (SELECT x FROM few UNION ALL SELECT x FROM more UNION ALL SELECT k FROM many WHERE k < 5) GROUP BY 1", 100, "
+   step                         rows     time    start
+   plan                                0.0 ms   0.0 ms
+     reading a union in place in subquery 3: (few ∪ more ∪ many)
+     merging: (few ∪ more ∪ many) → group by 1 column
+1  scan few → group by x % 2           0.0 ms   0.0 ms
+2  scan more → group by x % 2          0.0 ms   0.0 ms
+3  scan many → group by x % 2      2   0.0 ms   0.0 ms
+");
+}
+
+/// Rounds that run together are a single step.
+#[test]
+fn layout_of_a_recursion() {
+    check_shown(&engine(|_| {}), "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 100) SELECT max(n) FROM r", 100, "
+   step                       rows     time    start
+
+   r (first part)                1   0.0 ms   0.0 ms
+   plan                              0.0 ms   0.0 ms
+1  scan values                   1   0.0 ms   0.0 ms
+
+   recursion of r              100   0.0 ms   0.0 ms
+2  scan last round → filter    100   0.0 ms   0.0 ms
+
+   main query                    1   0.0 ms   0.0 ms
+3  scan r → aggregate            1   0.0 ms   0.0 ms
+");
+}
+
+/// What goes to disk, and what the planner has changed.
+#[test]
+fn layout_with_rare_details() {
+    let spilling = engine(|options| (options.threads, options.spill) = (2, all_on_disk(1 << 20)));
+    let record = shown(&spilling, "SELECT k, count(*) FROM many GROUP BY k", 100);
+    assert!(record.contains(" partitions, ") && record.contains(" compressed), at "), "{record}");
+    let result = engine(|_| {}).query("SELECT few.k FROM few LEFT JOIN more ON more.k = few.k GROUP BY few.k").unwrap();
+    assert!(is_changed_by(&result, Optimization::UnneededJoins), "{}", record_of(&result));
+}
+
+/// If a statement fails, its session still knows how far it got. Steps without an end have no rows.
+#[test]
+fn records_of_statements_that_fail() {
+    let engine = engine(|_| {});
+    let mut session = engine.session();
+    assert!(session.query_with("SELECT sum((more.x || 'a')::INTEGER) FROM few JOIN more ON few.k = more.k", &runtime::Cancel::new()).is_err());
+    let record = session.take_record();
+    let steps: Vec<_> = record.iter().filter(|entry| matches!(entry.kind, EntryKind::Step { .. })).map(|entry| (entry.kind.to_string(), entry.rows)).collect();
+    assert_eq!(steps, [("scan few → build".to_string(), Some(100)), ("scan more → probe few → aggregate".into(), None)]);
+    assert!(session.take_record().is_empty());
 }

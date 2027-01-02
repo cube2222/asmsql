@@ -217,9 +217,12 @@ fn texts(rows: i64, of: impl Fn(i64) -> i64) -> MemoryColumn {
     MemoryColumn::text(&texts.iter().map(Some).collect::<Vec<_>>())
 }
 
-/// How a query has run.
-fn says(result: &QueryResult, what: &str) -> bool {
-    result.record.iter().any(|note| note.text.contains(what))
+fn groups_first(result: &QueryResult) -> bool {
+    is_changed_by(result, Optimization::GroupingFirst)
+}
+
+fn has_many_pairs(result: &QueryResult) -> bool {
+    has_given_up(result, |why| matches!(why, GaveUp::ManyPairs))
 }
 
 /// Ten billion pairs. It would take minutes to make them.
@@ -239,18 +242,18 @@ fn far_too_many_pairs() {
             let result = query_in_time(&engine, sql, 60).unwrap_or_else(|error| panic!("{sql}, on disk: {is_on_disk}: {error}"));
             let expected: Vec<Vec<Option<i128>>> = expected.iter().map(|row| row.iter().enumerate().map(|(at, value)| value.map(|value| if at > 0 { value * times } else { value })).collect()).collect();
             assert_eq!(rows(&result), expected, "{sql}");
-            assert!(says(&result, "groups some tables"), "{sql}, on disk: {is_on_disk}: {}", note_of(&result));
+            assert!(groups_first(&result), "{sql}, on disk: {is_on_disk}: {}", record_of(&result));
             result
         };
         let result = run("SELECT a.k, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.k = a.k GROUP BY a.k ORDER BY 1", 1);
-        assert!(!says(&result, "far too many pairs"));
+        assert!(!has_many_pairs(&result));
         // Nobody knows how many different texts there are. So that's only found out while they are joined.
         let result = run("SELECT right(a.s, 1)::BIGINT, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.s = a.s GROUP BY a.s ORDER BY 1", 1);
-        assert!(says(&result, "far too many pairs"));
-        assert_eq!(says(&result, "rows wait for the rest of other tables"), is_on_disk, "whether rows have waited");
+        assert!(has_many_pairs(&result));
+        assert_eq!(!waited_for(&result).is_empty(), is_on_disk, "whether rows have waited");
         // Each row of the last table has 25 million pairs, so a batch of them would take a minute.
         let result = run("SELECT right(a.s, 1)::BIGINT, count(*), sum(b.x), sum(a.x * b.x) FROM a JOIN b ON b.s = a.s JOIN few ON few.s = a.s GROUP BY a.s ORDER BY 1", 500);
-        assert!(says(&result, "far too many pairs"));
+        assert!(has_many_pairs(&result));
     }
 }
 
@@ -275,7 +278,7 @@ fn values_that_only_fail_in_groups() {
         ] {
             let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
             assert_eq!(rows(&result), expected.iter().map(|row| row.map(Some).to_vec()).collect::<Vec<_>>(), "{sql} with {seed}");
-            others.push(says(&result, "it runs without them"));
+            others.push(has_given_up(&result, |why| matches!(why, GaveUp::Failed(_))));
         }
         let error = engine.query("SELECT sum(a.x) FROM a JOIN b ON b.k = a.k - 2").unwrap_err();
         assert_eq!(error.to_string(), engine.query("SELECT sum(x) FROM a WHERE k = 3").unwrap_err().to_string());
@@ -304,7 +307,7 @@ fn at_most_so_often() {
     let stopped = (0..8).flat_map(|seed| [1, 2].map(|most| (seed, most))).map(|(seed, most)| {
         let result = run(OptimizerOptions { grouping: GroupingTables::Always(seed), most_grouped: Some(most), ..Default::default() });
         assert_eq!(rows(&result), expected, "{most} times with {seed}");
-        says(&result, "were grouped too often")
+        has_given_up(&result, |why| matches!(why, GaveUp::GroupedTooOften))
     });
     assert!(stopped.collect::<Vec<bool>>().contains(&true));
 }
@@ -319,8 +322,8 @@ fn too_many_groups() {
         let result = engine.query(&format!("SELECT count(*), sum(n), min(n), max(n) FROM (SELECT a.s, b.s AS t, count(*) AS n FROM {a} AS a JOIN {b} AS b ON b.k = a.k GROUP BY a.s, b.s)")).unwrap();
         // Each text of the many ones has 5 of the few ones, which come 1,000 times each.
         assert_eq!(rows(&result), [[5 * ROWS as i128, 5000 * ROWS as i128, 1000, 1000].map(Some).to_vec()]);
-        assert!(says(&result, "groups some tables"));
-        says(&result, "has too many groups")
+        assert!(groups_first(&result));
+        has_given_up(&result, |why| matches!(why, GaveUp::TooManyGroups))
     });
     assert!(in_vain.contains(&true));
 }
@@ -333,10 +336,10 @@ fn too_many_groups_on_both_sides() {
     let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), SpillOptions::default(), &[table("a"), table("b")]);
     let result = engine.query("SELECT max(length(a.s || b.s)), count(*) FROM a JOIN b ON b.k = a.k").unwrap();
     assert_eq!(rows(&result)[0][1], Some((ROWS * ROWS / 4) as i128));
-    let failed = result.record.iter().filter(|note| note.text.contains("has too many groups")).count();
-    assert_eq!(failed, 2, "{:#?}", result.record.iter().map(|note| &note.text).collect::<Vec<_>>());
+    let failed = details(&result).filter(|detail| matches!(detail, Detail::Planner(Decision::GaveUp { why: GaveUp::TooManyGroups, .. }))).count();
+    assert_eq!(failed, 2, "{}", record_of(&result));
     let result = engine.query("SELECT a.k, count(*) FROM a JOIN b ON b.k = a.k AND b.x > a.x AND b.x <= a.x + 8 GROUP BY a.k ORDER BY 1").unwrap();
-    assert!(!says(&result, "groups some tables"));
+    assert!(!groups_first(&result));
     assert_eq!(rows(&result)[0], [Some(0), Some(2 * ROWS as i128 / 4 - 3)]);
 }
 
@@ -348,7 +351,7 @@ fn keys_that_belong_together() {
     let tables = [("customers", vec![("id", numbers(1001, |row| row))]), sales("online"), sales("shops")];
     let engine = engine_with(OptimizerOptions::default(), ManyPairs::default(), SpillOptions::default(), &tables);
     let result = engine.query("SELECT id, count(DISTINCT o.ticket), count(DISTINCT s.ticket), count(*), sum(o.x) FROM customers LEFT JOIN online AS o ON o.customer = id LEFT JOIN shops AS s ON s.customer = id GROUP BY id ORDER BY id").unwrap();
-    assert!(says(&result, "groups some tables") && !says(&result, "has too many groups"));
+    assert!(groups_first(&result) && !has_given_up(&result, |why| matches!(why, GaveUp::TooManyGroups)));
     let rows = rows(&result);
     let sum = |customer: i64| (0..ROWS).filter(|row| row % 1000 == customer).map(|row| row % 7).sum::<i64>() as i128 * 200;
     assert_eq!(rows.len(), 1001);
@@ -379,7 +382,7 @@ fn stopping_and_starting_again() {
     for (name, engine) in [("usual", &usual), ("once", &once)] {
         files.iter().for_each(|file| file.start());
         let ours = engine.query(sql).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert!(says(&ours, "far too many pairs") && says(&ours, "groups some tables"), "{name}");
+        assert!(has_many_pairs(&ours) && groups_first(&ours), "{name}");
         check_any_order(name, &ours, &expected);
     }
     // The first try hasn't written anything to the file.
@@ -387,7 +390,7 @@ fn stopping_and_starting_again() {
     let path = directory.0.join("groups.csv");
     let statement = format!("COPY ({sql} ORDER BY 1) TO '{}'", path.display());
     let count = usual.query(&statement).unwrap();
-    assert!(says(&count, "far too many pairs"));
+    assert!(has_many_pairs(&count));
     assert_eq!(rows(&count), [[Some(7)]]);
     assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 8);
 }
@@ -415,7 +418,7 @@ fn numbers_of_all_sizes() {
             let engine = engine_with(optimizer, ManyPairs::default(), SpillOptions::default(), &[]);
             for (sql, expected) in sql.iter().zip(&expected) {
                 let ours = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-                assert!(says(&ours, "groups some tables"), "{sql}");
+                assert!(groups_first(&ours), "{sql}");
                 check_any_order(sql, &ours, expected);
             }
         }

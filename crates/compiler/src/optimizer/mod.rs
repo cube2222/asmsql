@@ -59,6 +59,7 @@ pub use group_first::{GroupingTables, KeyCount, ManyPairs};
 pub use helpers::{CanHelp, MadeTable};
 pub use read_late::Later;
 pub use in_vain::AddedFilter;
+pub use record::{Decision, Description, GaveUp, short_names};
 pub use rules::Optimization;
 pub use source::Source;
 
@@ -99,10 +100,8 @@ pub struct OptimizerOptions {
     pub only_large_decimals: bool,
     /// The same for intervals.
     pub only_large_intervals: bool,
-    /// Whether to say what it decided, see [`Planner::take_notes`].
+    /// Whether to say what it decided, see [`Planner::take_decisions`], and what each part does.
     pub takes_notes: bool,
-    /// Whether these have the whole plan of each part, see [`explain`].
-    pub explains: bool,
 }
 
 /// Whether tables of the outer query filter a subquery that has the same key, and one side of `INTERSECT` or `EXCEPT` the other one.
@@ -141,6 +140,11 @@ pub struct Part {
     /// Tells it apart from all others of the statement. If its result is stored, that's what it's called in [`Origin::Stored`].
     pub number: usize,
     pub plan: Plan,
+    /// What its tables are called, in the order of [`Plan::tables`]. And for the record of a statement, the same for the sides of a `UNION ALL`.
+    pub names: Vec<String>,
+    pub sides: Vec<Vec<String>>,
+    /// For the record of a statement, if there is one.
+    pub description: Option<Description>,
     /// See [`Query`].
     pub first_of_each: Option<FirstOfEach>,
     pub is_repeated: bool,
@@ -234,9 +238,12 @@ pub struct Planner<'a> {
     check: Option<Check>,
     /// Whether there are values that fail because they need one.
     has_endless: bool,
-    notes: Vec<String>,
-    /// What the columns of finished parts are called. Only if it explains them.
+    decisions: Vec<Decision>,
+    /// What the results of parts are called, and their columns. Only if it says what it does.
+    labels: HashMap<usize, String>,
     names_of_parts: HashMap<usize, Vec<String>>,
+    /// See [`Planner::was_step`].
+    steps: HashMap<usize, usize>,
 }
 
 /// What's known about a query, apart from the query itself.
@@ -373,8 +380,10 @@ impl<'a> Planner<'a> {
             failure: None,
             check: None,
             has_endless: false,
-            notes: vec![],
+            decisions: vec![],
+            labels: HashMap::new(),
             names_of_parts: HashMap::new(),
+            steps: HashMap::new(),
         };
         planner.start()?;
         Ok(planner)
@@ -431,11 +440,12 @@ impl<'a> Planner<'a> {
             }
             #[cfg(debug_assertions)]
             part.plan.check().unwrap_or_else(|reason| panic!("part {} has a plan that nothing expects: {reason:.300}, in {}", part.number, self.describe(&part.plan)));
-            if self.options.explains {
+            part.names = self.names_of_tables(&part.plan);
+            if self.options.takes_notes {
                 self.remember_names(part.number, &running.of);
-                self.note(|planner| planner.explain_part(part.number, &part.plan, &running.of, &part.then));
-            } else {
-                self.note(|planner| planner.describe_part(part.number, &part.plan, &running.of, &part.then));
+                self.remember_label(part.number, &running.of);
+                part.sides = self.sides_of_tables(&part.plan);
+                part.description = Some(self.description(&part.plan, &running.of, &part.then));
             }
             self.running.insert(part.number, running);
             self.parts += 1;
@@ -467,7 +477,7 @@ impl<'a> Planner<'a> {
             Some(narrow::First::Attempt(attempt)) => {
                 let Attempt { plan, columns, types, most, .. } = &attempt;
                 let then = Then::Store { types: types.clone(), columns: columns.clone(), unless: *most, adds_to: None, grows: false };
-                let part = Part { number: self.parts, plan: plan.clone(), first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, filter: None, large: None, then };
+                let part = Part { number: self.parts, plan: plan.clone(), names: vec![], sides: vec![], description: None, first_of_each: None, is_repeated: false, numbered: None, enough: None, counts_pairs: false, filter: None, large: None, then };
                 return Some((part, Running { columns: columns.clone(), of: For::Attempt(attempt), can_fail, rows: 0 }));
             }
             Some(narrow::First::Query(query)) => return inner(query),
@@ -489,7 +499,7 @@ impl<'a> Planner<'a> {
         if let Then::Store { unless: Some(most), .. } = then {
             plan = plan.with_at_most(most);
         }
-        Some((Part { number: self.parts, plan, first_of_each, is_repeated, numbered, enough: None, counts_pairs: false, filter: None, large: None, then }, Running { of, columns, can_fail, rows: 0 }))
+        Some((Part { number: self.parts, plan, names: vec![], sides: vec![], description: None, first_of_each, is_repeated, numbered, enough: None, counts_pairs: false, filter: None, large: None, then }, Running { of, columns, can_fail, rows: 0 }))
     }
 
     /// Whether something that runs right now has to be finished before anything else can be done for a query.
@@ -526,19 +536,19 @@ impl<'a> Planner<'a> {
         let Running { of, columns, rows, .. } = self.running.remove(&part).expect("it was running");
         match (of, outcome) {
             (of, Outcome::TooFew) => {
-                self.note(|_| format!("part {part} needs more rounds than those with {rows} rows"));
+                self.gave_up(GaveUp::TooFewRows(rows), "run again with more");
                 if let Some(query) = self.query_of(&of) {
                     self.states[query].tried = rows;
                 }
             }
             (of, Outcome::ManyPairs(pairs)) => {
-                self.note(|_| format!("part {part} would make far too many pairs of rows, so it stops"));
+                self.gave_up(GaveUp::ManyPairs, "plan again");
                 if let Some(query) = self.query_of(&of) {
                     self.states[query].pairs = Some(pairs);
                 }
             }
             (of, Outcome::InVain) => {
-                self.note(|_| format!("part {part} is faster without its filter"));
+                self.gave_up(GaveUp::SlowFilter, "run again without it");
                 self.leave_out_filter(self.query_of(&of).expect("the program hasn't changed"));
             }
             (For::Constant(subquery), Outcome::Constant(value)) => {
@@ -548,7 +558,7 @@ impl<'a> Planner<'a> {
             }
             (For::Rounds(recursion), Outcome::Repeated) => self.finish_recursion(recursion),
             (For::Rounds(recursion), Outcome::NotAtOnce) => {
-                self.note(|_| "each round has to run on its own".into());
+                self.gave_up(GaveUp::RoundsAtOnce, "run one by one");
                 self.states[recursion].has_single_rounds = true;
             }
             (For::Rounds(_), Outcome::Unneeded) => {}
@@ -565,15 +575,15 @@ impl<'a> Planner<'a> {
                 self.succeeded(attempt, part);
             }
             (For::Query(query), Outcome::TooMany) if self.states[query].groups_for.is_some() => {
-                self.note(|_| format!("part {part} has too many groups, so its tables are joined with the others as they are"));
+                self.gave_up(GaveUp::TooManyGroups, "join without grouping first");
                 self.join_as_before(query);
             }
             (For::Query(query), Outcome::TooMany) => {
-                self.note(|_| format!("part {part} has too many rows to filter anything, so its tables are joined with the others"));
+                self.gave_up(GaveUp::TooManyRows, "join directly");
                 self.join_with_others(query);
             }
             (For::Attempt(attempt), Outcome::TooMany) => {
-                self.note(|_| format!("part {part} has too many rows to filter anything"));
+                self.gave_up(GaveUp::TooManyRows, None);
                 self.large.extend(attempt.plan.rows_and_limit().map(|(rows, limit)| (rows.clone(), limit)));
             }
             _ => unreachable!("parts say what should happen with their rows"),
@@ -623,7 +633,7 @@ impl<'a> Planner<'a> {
             _ => {}
         }
         if let Error::SumOverflow | Error::OutOfRange = error && self.program.has_intervals && !self.known.large_intervals {
-            self.note(|_| format!("part {part} failed: {error}. That could be about a long interval, so the statement starts again with more room for them"));
+            self.gave_up(GaveUp::Failed(error), "run again with large intervals");
             self.known.large_intervals = true;
             // Results so far may have other types.
             self.named.retain(|named, _| matches!(named, Named::Table(_)));
@@ -633,12 +643,12 @@ impl<'a> Planner<'a> {
         }
         let is_about_values = error.is_about_row() || matches!(error, Error::SeveralRows | Error::SumOverflow);
         if is_about_values && let Some(query) = self.query_of(&of) && self.join_without_groups(query) {
-            self.note(|_| format!("part {part} failed: {error}. That may not happen without the groups before the joins, so it runs without them"));
+            self.gave_up(GaveUp::Failed(error), "run again without grouping before joins");
             return Ok(());
         }
         if let For::Query(query) = of && self.states[query].most.is_some() && is_about_values {
             // That could be about a row that nobody needs once it's joined with the others.
-            self.note(|_| format!("part {part} failed: {error}. That may not matter, so its tables are joined with the others"));
+            self.gave_up(GaveUp::Failed(error), "join directly");
             self.join_with_others(query);
             return Ok(());
         }
@@ -646,11 +656,11 @@ impl<'a> Planner<'a> {
             if !matches!(of, For::Rounds(_)) && self.query_of(&of).is_none_or(|query| !self.is_of_round(query)) {
                 return Err(error);
             }
-            self.note(|_| format!("part {part} failed: {error}. That doesn't matter if the rounds before are enough"));
-            self.failure = Some(error);
+            self.failure = Some(error.clone());
+            self.gave_up(GaveUp::Failed(error), "earlier rounds may be enough");
             return Ok(());
         };
-        self.note(|_| format!("part {part} failed: {error}. The subquery runs again for fewer rows"));
+        self.gave_up(GaveUp::Failed(error), "run again for fewer rows");
         self.run_where_needed(subquery);
         Ok(())
     }
@@ -667,10 +677,10 @@ impl<'a> Planner<'a> {
         let query = self.query_of(&self.running[&part].of).expect("there's another way for it");
         self.running.remove(&part);
         if self.join_without_groups(query) {
-            self.note(|_| format!("part {part} needs too much memory, so it runs without groups before the joins"));
+            self.gave_up(GaveUp::Memory, "run again without grouping before joins");
         } else {
             self.program.queries[query].plan.sort_by_place();
-            self.note(|_| format!("part {part} needs too much memory, so it sorts rows by their place in the table"));
+            self.gave_up(GaveUp::Memory, "run again and sort by row number");
         }
     }
 
@@ -767,7 +777,7 @@ impl Planner<'_> {
             let result = self.named.values().find(|result| result.part == *part).expect("it's from there");
             let has_all = needs.columns.iter().all(|column| columns.contains(column)) && result.rows.include(&needs.rows);
             if has_all && self.take_types_of(*query, *part) {
-                self.note(|_| format!("part {part} has everything for query {query}"));
+                self.decided(|planner| Decision::Reused { result: planner.name_of(&Origin::Stored(*part)), query: planner.name_of_query(*query) });
                 self.replace(*query, *part);
             }
         }
@@ -835,7 +845,7 @@ impl Planner<'_> {
         for rule in rules.iter().filter(is_on) {
             if (rule.apply)(self, number) {
                 is_better = true;
-                self.note(|planner| format!("{} changed query {number}: {}", rule.of.map_or("splitting joins".into(), |of| of.to_string()), planner.describe(&planner.program.queries[number].plan)));
+                self.changed(rule.of.map_or("splitting joins".into(), |of| of.to_string()), number);
             }
         }
         is_better

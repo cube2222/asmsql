@@ -53,6 +53,8 @@ impl Program {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub plan: Plan,
+    /// What a subquery is called in the statement. That's only for people.
+    pub label: Option<String>,
     /// The names of its columns, also of those that nobody needs.
     pub names: Vec<String>,
     /// Several columns after each other can be one with a struct for whoever reads it. The types of these, by their numbers if each of them counts once.
@@ -485,7 +487,7 @@ impl Plan {
 
 impl Query {
     pub fn new(plan: Plan, names: Vec<String>) -> Self {
-        Query { plan, outputs: (0..names.len()).collect(), names, composite: BTreeMap::new(), named: None, first_of_each: None, is_repeated: false, numbered: None, can_fail_without_reason: None }
+        Query { plan, label: None, outputs: (0..names.len()).collect(), names, composite: BTreeMap::new(), named: None, first_of_each: None, is_repeated: false, numbered: None, can_fail_without_reason: None }
     }
 
     /// What its plan returns.

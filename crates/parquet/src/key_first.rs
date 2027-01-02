@@ -18,7 +18,7 @@ use super::{
     runs::Definition,
 };
 use crate::PADDING;
-use extension::{BATCH, BestKey, BestRows, ColumnBatch, ColumnType, Counted, Fetch, FileBytes, Hints, Memory, Progress, ReadMemory, Result, Statistics, Type, catch, float_order};
+use extension::{BATCH, BestKey, BestRows, ColumnBatch, ColumnType, Counted, Fetch, FileBytes, Hints, Memory, Progress, ReadMemory, Result, Share, Skipped, Statistics, Type, catch, float_order};
 use std::{
     ops::Range,
     sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -136,9 +136,9 @@ impl KeyFirst {
     }
 
     /// For the record of a statement.
-    pub fn result(&self) -> Option<String> {
+    pub fn result(&self) -> Option<Skipped> {
         let (rows, left_out) = (self.rows.load(Relaxed), self.left_out.load(Relaxed));
-        (rows > 0).then(|| format!("the keys of {} rows were read first, and ruled out {} of them", extension::grouped(rows), extension::grouped(left_out)))
+        (rows > 0).then(|| Skipped { share: Share::new(left_out, rows), what: "rows", by: "sort key" })
     }
 }
 

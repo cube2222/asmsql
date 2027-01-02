@@ -317,21 +317,20 @@ impl CopyTo {
 
     /// For people.
     pub fn describe(&self) -> String {
-        let character = |byte: u8| if byte == b'\t' { "a tab".into() } else { format!("`{}`", byte as char) };
+        let character = |byte: u8| if byte == b'\t' { "tab".into() } else { format!("'{}'", byte as char) };
         let format = match &self.format {
-            CopyFormat::Csv(options) => format!("CSV with {} between the values, and {} header", character(options.delimiter), if options.has_header { "a" } else { "no" }),
-            CopyFormat::Json => "JSON with an object in each line".into(),
-            CopyFormat::Parquet(options) => format!("Parquet with {} rows in each row group", grouped(options.row_group)),
+            CopyFormat::Csv(options) => format!("CSV, delimiter {}, {}", character(options.delimiter), if options.has_header { "header" } else { "no header" }),
+            CopyFormat::Json => "JSON lines".into(),
+            CopyFormat::Parquet(options) => format!("Parquet, {} rows per row group", grouped(options.row_group)),
         };
-        let where_it_helps = if let CopyFormat::Parquet(_) = self.format { " where that helps" } else { "" };
         let compression = match self.compression {
-            Compression::None => String::new(),
-            Compression::Snappy => format!(", compressed with Snappy{where_it_helps}"),
-            Compression::Gzip => format!(", compressed with gzip{where_it_helps}"),
-            Compression::Zstd => format!(", compressed with zstd{where_it_helps}"),
+            Compression::None => "",
+            Compression::Snappy => ", Snappy",
+            Compression::Gzip => ", gzip",
+            Compression::Zstd => ", zstd",
         };
-        let partitions = self.partitions.as_ref().map_or(String::new(), |partitions| format!(", with a folder for each {}", partitions.columns.join(" and ")));
-        format!("write the rows to {} as {format}{compression}{partitions}", self.file)
+        let partitions = self.partitions.as_ref().map_or(String::new(), |partitions| format!(", partitioned by {}", partitions.columns.join(", ")));
+        format!("write {} ({format}{compression}{partitions})", self.file)
     }
 }
 

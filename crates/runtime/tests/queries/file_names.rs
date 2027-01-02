@@ -1,7 +1,7 @@
 //! The column `filename` of tables that are made of files, also for filters that keep some files closed.
 
 use crate::{
-    common::{Cell, Directory, LineFormat, cells, check, duckdb, expected, make_engine, query_in_time},
+    common::{Cell, Detail, Directory, LineFormat, cells, check, details, duckdb, expected, make_engine, query_in_time},
     lines::{engine_with, open},
 };
 use runtime::{Cancel, Engine, Filtering, Options};
@@ -25,8 +25,7 @@ fn engine() -> Engine {
 /// How many files were opened, according to the record.
 fn opened(engine: &Engine, sql: &str) -> Option<String> {
     let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-    let note = result.record.iter().find(|note| note.text.contains("going by their names"))?;
-    Some(note.text.split(" files of").next().unwrap().trim_start_matches("only ").to_string())
+    details(&result).find_map(|detail| if let Detail::SkippedFiles { files, .. } = detail { Some(format!("{} of {}", files.of - files.count, files.of)) } else { None })
 }
 
 #[test]
@@ -192,8 +191,7 @@ fn a_limit_opens_few_files() {
             ] {
                 let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
                 assert_eq!(result.rows.len(), rows, "{sql}");
-                let note = result.record.iter().find_map(|note| note.text.trim().strip_prefix("read ").map(String::from)).unwrap_or_else(|| panic!("{sql} opens all files"));
-                let files: usize = note.split(' ').next().unwrap().parse().unwrap();
+                let files = details(&result).find_map(|detail| if let Detail::WhileListing { files, .. } = detail { Some(*files) } else { None }).unwrap_or_else(|| panic!("{sql} opens all files"));
                 assert!((first..=most).contains(&files), "{sql} reads {files} files");
             }
             for sql in [format!("SELECT count(s) FROM {table}"), format!("SELECT s FROM {table} WHERE id = 1000 LIMIT 1"), format!("SELECT s FROM {table} ORDER BY s LIMIT 1"), format!("SELECT s, count(*) FROM {table} GROUP BY s LIMIT 5"), format!("SELECT DISTINCT s FROM {table} LIMIT 5")] {

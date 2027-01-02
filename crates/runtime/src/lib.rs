@@ -67,7 +67,7 @@ mod wanted;
 mod web;
 
 pub use batch::Filtering;
-pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, typing, Finished, Init, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
+pub use compiler::{AtOnce, Bounds, ByRows, Column, ColumnType, ComparingPairs, Decision, GaveUp, Estimate, Estimates, Facts, GroupingTables, Linking, Optimization, OptimizerOptions, SubqueryFilters, typing, Finished, Init, JoinRule, Joins, Left, Link, LinkKind, Progress, Schema, Stage, Type, Zone};
 pub use copy::CopyOptions;
 pub use groups::{GroupOptions, MergeEarly, Strategy, rows_by_code};
 pub use recursion::RoundOptions;
@@ -79,9 +79,10 @@ pub use memory::{MemoryColumn, MemoryTable};
 /// For tests that write files.
 #[doc(hidden)]
 pub use process::{allow_many_files, clean_up_at_signals, give_memory_back, use_large_regions};
-pub use record::Note;
+/// How a statement ran, and the lines of that for people.
+pub use record::{Detail, Entry, EntryKind, Line, RowsLeft, Sorted, lines as lines_of_record};
 pub use result::{QueryResult, ResultKind, Rows, Value};
-pub use extension::grouped;
+pub use extension::{counted, grouped, in_ms, width_of, wrapped};
 pub use s3::S3Options;
 pub use schedule::Cancel;
 pub use sort::SortOptions;
@@ -110,10 +111,9 @@ use limit::{QueryMemory, ReadMemory};
 pub use formats::SQL_TYPES;
 use kept::{Kept, KeptOf};
 use opening::Opening;
-use program::{Execution, Notes};
+use program::Execution;
 use progression::ProgressionTable;
 use reader::{Giving, ScanProgress, fitting, note_given};
-use record::Record;
 use s3::S3;
 use web::files::Web;
 use schedule::{Helpers, Stop};
@@ -583,21 +583,20 @@ impl Engine {
     }
 
     /// With `to`, the rows go to a file, and the result says how many there are. `makes_table` says whether they become a table instead.
-    fn run_statement(&self, statement: &Statement, to: Option<&CopyTo>, makes_table: bool, notes: Notes, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
+    /// With `explains`, the record also has the plan, which is at most so wide.
+    fn run_statement(&self, statement: &Statement, to: Option<&CopyTo>, makes_table: bool, explains: Option<usize>, opened: &mut Opened, cancel: &Cancel) -> Result<QueryResult> {
         let before = (Compiled::so_far(), JoinedRows::so_far());
-        let record = (notes != Notes::None).then(|| Arc::new(Record::new()));
-        let recording = record.clone().map(|record| cancel.recording(record));
-        let cancel = recording.as_ref().unwrap_or(cancel);
         let memory = QueryMemory::new(self.options.query_memory).with_disk(opened.bytes_on_disk(), self.options.spill.limit);
         // Without all files, some of the rows would have to be written twice if it starts again.
         let growing = if to.is_none() { self.only_files(statement, opened, cancel)? } else { None };
         let (mut tables, mut started) = (vec![], None);
         if let Some(growing) = growing {
             tables.push(Arc::new(Table::Growing(growing)));
-            match catch(|| Execution::new(self, &tables, &memory, notes).making_table(makes_table).run(statement, cancel)) {
+            match catch(|| Execution::new(self, &tables, &memory).explaining(explains).making_table(makes_table).run(statement, cancel)) {
                 // If all files say what the columns are, nothing is wrong yet if a value doesn't fit, or if there's no such calculation for these types.
                 Err(error) if matches!(error, Error::NeedsAllFiles) || matches!((&error, &*tables[0]), (Error::Detailed(_) | Error::Compiler(_), Table::Growing(growing)) if growing.are_by_name()) => {
                     let Table::Growing(growing) = &*tables[0] else { unreachable!("it's this one") };
+                    cancel.note(|| Detail::Retry("needs all files open, run again"));
                     tables = vec![self.all_files(statement, growing, cancel)?];
                 }
                 result => started = Some(result),
@@ -607,7 +606,7 @@ impl Engine {
         }
         let _held = memory.reserve(tables.iter().map(|table| table.held()).sum::<usize>() + opened.stored_bytes())?;
         let copy = to.map(|to| Copy::new(to, &self.options.copy, self.options.threads, &memory, Remote { s3: &self.s3, io: self.io.handle(), cancel })).transpose()?;
-        let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory, notes).copying(copy.as_ref()).making_table(makes_table).run(statement, cancel)));
+        let result = started.unwrap_or_else(|| catch(|| Execution::new(self, &tables, &memory).explaining(explains).copying(copy.as_ref()).making_table(makes_table).run(statement, cancel)));
         self.keep_memory(memory.most());
         let (rows, names) = result.map_err(|error| match error {
             Error::Detailed(error) => self.io.block_on(error.with_details()).into(),
@@ -626,12 +625,12 @@ impl Engine {
             // Unmapping files that were opened for this query takes a while, and nobody has to wait for it.
             self.io.spawn_blocking(move || drop(tables));
         }
-        Ok(QueryResult { kind: ResultKind::Rows, names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: record.map_or(vec![], |record| record.take()) })
+        Ok(QueryResult { kind: ResultKind::Rows, names, rows, compiled: Compiled::so_far().since(before.0), joined: JoinedRows::so_far().since(before.1), record: vec![] })
     }
 
     /// Runs a query, and stores its rows as a table for the statements after it.
     fn store_table(&self, name: &str, columns: &[String], statement: &Statement, opened: &mut Opened, cancel: &Cancel) -> Result<()> {
-        let QueryResult { names, rows, .. } = self.run_statement(statement, None, true, Notes::None, opened, cancel)?;
+        let QueryResult { names, rows, .. } = self.run_statement(statement, None, true, None, opened, cancel)?;
         if columns.len() > names.len() {
             return Err(compiler::Error::TooManyNames(columns.len(), names.len()).into());
         }
@@ -657,8 +656,8 @@ impl Engine {
     }
 
     /// The same for several tables, one after the other, see [`Pipelines::over_sides`].
-    fn run_tables(&self, tables: &[Arc<Table>], pipelines: &[Pipelines], to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
-        let input = WholeTables { engine: self, tables: tables.iter().zip(pipelines).map(|(table, pipelines)| (&**table, &pipelines.scan)).collect(), memory };
+    fn run_tables(&self, (tables, names): (&[Arc<Table>], &[String]), pipelines: &[Pipelines], to: Option<&dyn Target>, memory: &QueryMemory, cancel: &Cancel) -> Result<Rows> {
+        let input = WholeTables { engine: self, names, tables: tables.iter().zip(pipelines).map(|(table, pipelines)| (&**table, &pipelines.scan)).collect(), memory };
         let pipelines: Vec<(&Pipelines, Filtering)> = pipelines.iter().zip(tables).map(|(pipelines, table)| (pipelines, self.filtering(table))).collect();
         self.run(&input, &pipelines, to, memory, cancel)
     }
@@ -920,6 +919,8 @@ impl Input for WholeTable<'_> {
 /// A query over several tables, one after the other. The threads keep what they have so far when the next one starts.
 struct WholeTables<'a> {
     engine: &'a Engine,
+    /// If there's a record.
+    names: &'a [String],
     tables: Vec<(&'a Table, &'a Scan)>,
     memory: &'a QueryMemory,
 }
@@ -930,6 +931,9 @@ impl Input for WholeTables<'_> {
         for (number, (table, scan)) in self.tables.iter().enumerate() {
             if stop.has_enough() {
                 break;
+            }
+            if let (1.., Some(recorder), Some(name)) = (number, stop.cancel().recorder(), self.names.get(number)) {
+                recorder.go_on_with(name.clone());
             }
             stop.start_table();
             let next = || {

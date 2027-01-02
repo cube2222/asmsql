@@ -12,17 +12,24 @@ use crate::{
     find::Opened,
     kept::Kept,
     pipes::is_pipe,
-    program::Notes,
+    record::{Entry as Step, Record},
 };
 use compiler::{Command, FileSource, InSource, ScriptOptions, Entry, Init, Names, Statement, with_levels};
 use std::{collections::{HashMap, VecDeque}, sync::Arc};
+
+/// Nobody likes to read longer lines.
+const WIDTH: usize = 100;
 
 pub struct Session<'e> {
     engine: &'e Engine,
     /// Whether it can have more than one script.
     is_lasting: bool,
-    /// Whether results say what was decided. At first, that's as in the [`Options`](crate::Options).
+    /// Whether results say how they came about. At first, that's as in the [`Options`](crate::Options).
     pub records: bool,
+    /// The same for the last statement, if it has failed.
+    record: Vec<Step>,
+    /// How wide the lines of `EXPLAIN` can be.
+    pub width: usize,
     names: Names,
     opened: Opened,
 }
@@ -40,7 +47,7 @@ impl Engine {
 
     fn new_session(&self, is_lasting: bool) -> Session<'_> {
         let kept = Kept::new(if is_lasting { self.options.kept_files } else { 0 });
-        Session { engine: self, is_lasting, records: self.options.record, names: Names::default(), opened: Opened::new(Arc::new(kept)) }
+        Session { engine: self, is_lasting, records: self.options.record, record: vec![], width: WIDTH, names: Names::default(), opened: Opened::new(Arc::new(kept)) }
     }
 
     /// Runs a single query in a session of its own. There can be statements before it that return nothing, such as `CREATE VIEW`.
@@ -63,6 +70,11 @@ impl<'e> Session<'e> {
     /// Whether what doesn't fit into memory goes to a disk.
     pub fn can_spill(&self) -> bool {
         self.engine.can_spill()
+    }
+
+    /// How far the last statement got before it failed. Only if it [records](Self::records) that.
+    pub fn take_record(&mut self) -> Vec<Step> {
+        std::mem::take(&mut self.record)
     }
 
     /// For another thread, while this one waits for the next script.
@@ -143,10 +155,24 @@ impl Session<'_> {
     }
 
     fn run_command(&mut self, command: &Command, later: &VecDeque<Entry>, cancel: &Cancel) -> Result<Option<QueryResult>> {
-        let (engine, opened, notes) = (self.engine, &mut self.opened, if self.records { Notes::Short } else { Notes::None });
+        let record = (self.records && matches!(command, Command::Query(_) | Command::Copy { .. })).then(Record::new);
+        let recording = record.clone().map(|record| cancel.recording(record));
+        let result = self.run_recorded(command, later, recording.as_ref().unwrap_or(cancel));
+        let steps = record.map_or(vec![], |record| record.take());
+        match result {
+            Ok(result) => Ok(result.map(|result| QueryResult { record: steps, ..result })),
+            Err(error) => {
+                self.record = steps;
+                Err(error)
+            }
+        }
+    }
+
+    fn run_recorded(&mut self, command: &Command, later: &VecDeque<Entry>, cancel: &Cancel) -> Result<Option<QueryResult>> {
+        let (engine, opened) = (self.engine, &mut self.opened);
         match command {
-            Command::Query(statement) => engine.run_statement(statement, None, engine.can_spill(), notes, opened, cancel).map(Some),
-            Command::Copy { statement, to } => engine.run_statement(statement, Some(to), false, notes, opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
+            Command::Query(statement) => engine.run_statement(statement, None, engine.can_spill(), None, opened, cancel).map(Some),
+            Command::Copy { statement, to } => engine.run_statement(statement, Some(to), false, None, opened, cancel).map(|result| Some(result).filter(|_| !to.is_output())),
             Command::Views { check, .. } => check.as_ref().map_or(Ok(()), |check| engine.check_view(check, later, opened, cancel)).map(|()| None),
             Command::DropView(_) => Ok(None),
             Command::Table { name, columns, statement } => engine.store_table(name, columns, statement, opened, cancel).map(|()| None),
@@ -161,7 +187,7 @@ impl Session<'_> {
             }
             Command::ShowTables { views, of } => engine.show_tables(views, of.as_deref(), opened, cancel).map(Some),
             Command::Describe(statement) => engine.describe(statement, opened, cancel).map(Some),
-            Command::Explain { statement, to, runs } => engine.explain(statement, to.as_ref(), *runs, opened, cancel).map(Some),
+            Command::Explain { statement, to, runs } => engine.explain(statement, to.as_ref(), (*runs, self.width), opened, cancel).map(Some),
         }
     }
 }
@@ -208,7 +234,7 @@ impl Beside<'_> {
     pub fn columns(&self, table: &str, cancel: &Cancel) -> Option<Vec<String>> {
         let mut opened = Opened::new(self.kept.clone());
         opened.temporary = self.temporary.clone();
-        let mut session = Session { engine: self.engine, is_lasting: true, records: false, names: self.names.clone(), opened };
+        let mut session = Session { engine: self.engine, is_lasting: true, records: false, record: vec![], width: WIDTH, names: self.names.clone(), opened };
         let entries = session.entries(&format!("DESCRIBE FROM {table}")).ok()?;
         if !entries.iter().filter_map(|entry| entry.command.statement()).flat_map(|statement| statement.tables()).all(|table| self.is_here(table)) {
             return None;

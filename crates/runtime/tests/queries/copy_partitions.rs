@@ -87,7 +87,7 @@ fn folders() {
     assert_eq!(files_in(&directory.0).len(), 1);
 
     let result = engine.query(&format!("EXPLAIN COPY t TO '{}' (FORMAT csv, PARTITION_BY (a, s))", folder.display())).unwrap();
-    assert!(result.rows.iter().any(|mut row| row.next().unwrap().unwrap().to_string().ends_with("and a header, with a folder for each a and s")));
+    assert!(result.rows.iter().any(|mut row| row.next().unwrap().unwrap().to_string().ends_with("(CSV, delimiter ',', header, partitioned by a, s)")));
 }
 
 #[test]

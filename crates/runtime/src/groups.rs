@@ -1578,7 +1578,7 @@ impl<'s, 'a> AddingLeft<'s, 'a> {
 
 impl<'s, 'a> Calculate<'a> for AddingLeft<'s, 'a> {
     type Thread = (Thread<'a>, Batch<'s>, group_table::Buffers);
-    const ROWS: &str = "rows that are sorted for groups";
+    const ROWS: &'static str = "partitions of sorted groups";
     const TOGETHER: &'static str = "of one group";
 
     fn needs(&self, rows: usize, all: usize) -> usize {
@@ -1686,6 +1686,7 @@ fn finish_with<'a>(
             Target::Table(worker) => workers.push(*worker),
         }
     }
+    cancel.recorder().inspect(|recorder| recorder.finish_reading(count));
     if let Some(table) = table {
         // Their strings are copies already.
         free(chunks);

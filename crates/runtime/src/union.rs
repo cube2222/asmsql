@@ -16,13 +16,24 @@ use std::{ptr::null, sync::{Arc, Mutex}};
 pub struct UnionTable {
     sides: Vec<(Arc<Table>, Side)>,
     facts: Facts,
+    /// What they are called, if there's a record.
+    names: Vec<String>,
 }
 
 impl UnionTable {
     /// Nothing about the columns of a side can fail. `facts` has their types.
     pub fn new(sides: Vec<(Arc<Table>, Side)>, facts: &Facts) -> Self {
         let facts = facts_of_sides(&facts, &sides.iter().map(|(_, side)| side.clone()).collect::<Vec<_>>());
-        UnionTable { sides, facts }
+        UnionTable { sides, facts, names: vec![] }
+    }
+
+    pub fn with_names(self, names: &[String]) -> Self {
+        UnionTable { names: names.to_vec(), ..self }
+    }
+
+    /// Of the side that's read first.
+    pub fn first_name(&self) -> Option<&String> {
+        self.names.first()
     }
 
     pub fn facts(&self) -> Facts {
@@ -35,14 +46,14 @@ impl UnionTable {
 
     /// Each side on its own.
     pub fn parts(&self) -> impl Iterator<Item = UnionTable> {
-        self.sides.iter().map(|side| UnionTable { sides: vec![side.clone()], facts: self.facts.clone() })
+        self.sides.iter().map(|side| UnionTable { sides: vec![side.clone()], facts: self.facts.clone(), names: vec![] })
     }
 
     /// See [`Table::small_enough`], for one of the parts.
     pub async fn small_enough(&self) -> Result<Option<UnionTable>> {
         let [(table, side)] = &self.sides[..] else { unreachable!("it's only a part") };
         let small = Box::pin(table.small_enough()).await?;
-        Ok(small.map(|small| UnionTable { sides: vec![(Arc::new(small), side.clone())], facts: self.facts.clone() }))
+        Ok(small.map(|small| UnionTable { sides: vec![(Arc::new(small), side.clone())], facts: self.facts.clone(), names: vec![] }))
     }
 
     /// Its tables come one after the other.
@@ -68,9 +79,12 @@ impl UnionTable {
 impl Engine {
     pub(crate) fn scan_union<S: Sink + Send>(&self, union: &UnionTable, scan: &Scan, part: Part, stop: &Stop, memory: &QueryMemory, start: impl Fn() -> Result<S> + Sync) -> Result<Vec<S>> {
         let sinks = Mutex::new(vec![]);
-        for (table, side) in union.scans(scan) {
+        for (number, (table, side)) in union.scans(scan).enumerate() {
             if stop.has_enough() {
                 break;
+            }
+            if let (1.., Some(recorder), Some(name)) = (number, stop.cancel().recorder(), union.names.get(number)) {
+                recorder.go_on_with(name.clone());
             }
             stop.start_table();
             let shared = Shared::new(&side, scan, memory);

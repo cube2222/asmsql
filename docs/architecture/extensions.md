@@ -60,6 +60,8 @@ read        values, or codes with a dictionary
 | `ReadBatch::matching` | Which texts match a pattern such as `'%x%'`, if that's possible without making the texts |
 | Kernels (`SharedKernels`) | Generated code, which all threads and queries share |
 
+**`progress.note(&|| Detail::Read { .. })`** adds a line about the scan to the record of the statement. `Detail` has the usual ones, such as what was read and what was left out, and `Detail::Other` is for anything else.
+
 ## A source
 
 It has the same `Table` and `Reader`. Only finding tables is different (`source.rs`), and a small one is in [`attach/tests.rs`](../../crates/runtime/src/attach/tests.rs).

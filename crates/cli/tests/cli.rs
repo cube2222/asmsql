@@ -68,7 +68,7 @@ fn tables_in_a_terminal() {
     let folder = std::env::temp_dir();
     let long = format!("SELECT WatchID, UserID, URLHash, RefererHash, SearchPhrase FROM '{}' ORDER BY ALL LIMIT 900000", data("hits/hits_0.parquet"));
     let [in_memory, on_disk] = [&[][..], &["--query-memory", "40", "--spill", folder.to_str().unwrap()]].map(|args| without_time(in_terminal(100, false, &[args, &[&long]].concat())));
-    assert!(in_memory == on_disk && in_memory.contains("… 899,960 rows in between") && in_memory.lines().count() == 45, "{in_memory}\n{on_disk}");
+    assert!(in_memory == on_disk && in_memory.contains("… 899,960 more rows") && in_memory.lines().count() == 45, "{in_memory}\n{on_disk}");
 }
 
 #[test]
@@ -89,10 +89,10 @@ fn groups() {
     let output = asmsql(&["--query-memory", "0", &sql]);
     let text = String::from_utf8(output.stderr).unwrap();
     // With an idea what to do about it, but only if that isn't done already.
-    assert!(text.starts_with("error: the query needs more than the limit of 0 MB of memory\nWith `--spill <folder>`, "), "{text}");
+    assert!(text.starts_with("error: the query needs more than the limit of 0 MB of memory\nhint: use --spill DIR "), "{text}");
     let folder = std::env::temp_dir();
     let output = asmsql(&["--query-memory", "0", "--spill", folder.to_str().unwrap(), &sql]);
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: the query needs more than the limit of 0 MB of memory\n`--query-memory <MB>` changes the limit.\n");
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "error: the query needs more than the limit of 0 MB of memory\nhint: raise the limit with --query-memory MB\n");
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn results_on_disk() {
     let output = run(&["--query-memory", "40", "--spill", folder.to_str().unwrap()]);
     assert!(output.status.success() && output.stdout == expected.stdout, "{}", String::from_utf8_lossy(&output.stderr));
     let output = run(&["--query-memory", "40", "--spill", folder.to_str().unwrap(), "--spill-limit", "5"]);
-    assert_eq!(String::from_utf8_lossy(&output.stderr), "error: the query needs more than the limit of 5 MB of the disk\n`--spill-limit <MB>` changes the limit.\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "error: the query needs more than the limit of 5 MB of the disk\nhint: raise the limit with --spill-limit MB\n");
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn what_runs_before_each_call() {
     let error = run(&["SELECT 1"]);
     assert!(error.starts_with(&format!("error: in {}: ", file.display())) && error.contains("Line: 2"), "{error}");
     // Nobody else should read passwords.
-    let warning = format!("warning: others can read {0}, which has a password. `chmod 600 {0}` changes that.\n", file.display());
+    let warning = format!("warning: {0} has a password and is readable by other users. Run `chmod 600 {0}`.\n", file.display());
     for (sql, has_password) in [("ATTACH 'x://me:secret@there/shop' AS shop", true), ("ATTACH 'x://there/shop?password=secret' AS shop", true), ("ATTACH 'x://me@there:5432/shop' AS shop", false)] {
         write(sql, 0o600);
         let error = run(&["SELECT 1"]);
@@ -321,7 +321,7 @@ fn several_statements() {
     let (code, output, _) = run("SELECT 1 AS a; SELEC 2");
     assert_eq!((code, &output[..]), (Some(1), ""));
     assert_eq!(run("DESCRIBE SELECT 1.5 AS x").1, "column_name\tcolumn_type\nx\tDECIMAL(2,1)\n");
-    assert!(run("EXPLAIN SELECT count(*) FROM range(10)").1.contains("total: count(*)"));
+    assert!(run("EXPLAIN SELECT count(*) FROM range(10)").1.contains("aggregate: count(*)"));
 }
 
 /// What another program writes to us is a file, too.

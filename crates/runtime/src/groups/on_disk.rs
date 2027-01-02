@@ -10,11 +10,13 @@ use super::{BATCH, Chunk, Collector, LARGEST_CHUNK, LEAST_CHUNK, Merger, PARTITI
 use crate::{
     Options, Result,
     limit::QueryMemory,
+    record::Detail,
     schedule::Cancel,
     spill::{Block, Chosen, Rows, Spill, TextsAt},
     text::{OldTexts, Texts},
 };
 use compiler::Layout;
+use extension::Share;
 use std::{sync::atomic::{AtomicUsize, Ordering::Relaxed}, vec::IntoIter};
 
 /// With so many percent of the limit in use, threads wait for the disk before they take any more.
@@ -460,13 +462,9 @@ pub(super) fn note(stage: &[Shared], cancel: &Cancel) {
     for on_disk in stage.iter().filter_map(|shared| shared.on_disk.as_ref()) {
         let (first, all) = (on_disk.chosen.first(), on_disk.chosen.parts());
         if first < all {
-            let megabytes = |bytes: usize| bytes.div_ceil(1 << 20);
-            let limit = on_disk.memory.limit();
-            let [written, before] = on_disk.spill.written().map(|bytes| megabytes(bytes as usize));
-            cancel.note(|| format!(
-                "  {} of {all} partitions went to disk, {before} MB so far, and {written} after compressing them, because more than {} of {} MB were in use",
-                all - first, megabytes(limit / 100 * on_disk.options.spill.from), megabytes(limit)
-            ));
+            let (limit, [written, before]) = (on_disk.memory.limit(), on_disk.spill.written());
+            let limit = Some([limit / 100 * on_disk.options.spill.from, limit]);
+            cancel.note(|| Detail::Spilled { what: "partitions", parts: Share::new(all - first, all), before, written, limit });
         }
     }
 }

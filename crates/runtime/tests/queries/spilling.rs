@@ -173,7 +173,7 @@ fn groups_that_do_not_fit() {
                     result => result.unwrap_or_else(|error| panic!("{sql} with {megabytes} MB: {error}")),
                 };
                 assert_eq!(numbers(&result), expected, "{sql} with {megabytes} MB");
-                on_disk += (megabytes == 40 && result.record.iter().any(|note| note.text.contains("partitions went to disk"))) as usize;
+                on_disk += (megabytes == 40 && spilled(&result).contains(&"partitions")) as usize;
             }
             fake.is_closed_soon(sql);
             assert!(fake.most_open.load(Relaxed) <= 1);
@@ -202,7 +202,7 @@ fn sorted_rows_that_do_not_fit() {
         assert!(matches!(engine_with(60, SpillOptions::default(), &table).query(sql), Err(Error::QueryMemory(_))), "{sql}");
         let fake = Arc::new(Fake::default());
         let result = query_in_time(&engine_with(60, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap();
-        assert!(result.record.iter().any(|note| note.text.contains("ranges of sorted rows went to disk")), "{sql}");
+        assert!(spilled(&result).contains(&"sorted ranges"), "{sql}");
         fake.is_closed_soon(sql);
         let result = if is_file { crate::common::engine().query(&format!("SELECT * FROM '{}'", path.display())).unwrap() } else { result };
         assert_eq!(result.rows.len(), wanted.len());
@@ -259,7 +259,7 @@ fn every_limit_is_enough(limits: impl Iterator<Item = usize> + Clone, times: usi
                     result => {
                         let result = result.unwrap_or_else(|error| panic!("{sql} with {megabytes} MB: {error}"));
                         assert_eq!(sorted(&result), expected, "{sql} with {megabytes} MB");
-                        on_disk.push(result.record.iter().any(|note| note.text.contains("went to disk")));
+                        on_disk.push(!spilled(&result).is_empty());
                     }
                 }
             }
@@ -306,7 +306,7 @@ fn sorted_groups_that_do_not_fit() {
         let spill = SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() };
         let result = query_in_time(&engine_with(megabytes, spill, &table), sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(numbers(&result), expected, "{sql}");
-        assert!(result.record.iter().any(|note| note.text.contains("rows that are sorted for groups went to disk")), "{sql}: {}", note_of(&result));
+        assert!(spilled(&result).contains(&"partitions of sorted groups"), "{sql}: {}", record_of(&result));
         fake.is_closed_soon(sql);
     }
 }
@@ -326,8 +326,7 @@ fn texts_of_joined_rows_that_do_not_fit() {
     let fake = Arc::new(Fake::default());
     let result = query_in_time(&engine_with(130, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap();
     assert_eq!(sorted(&result), sorted(&expected));
-    let notes = note_of(&result);
-    assert!(notes.contains("sorts rows by their place in the table") && notes.contains("rows that are sorted for groups went to disk"), "{notes}");
+    assert!(has_given_up(&result, |why| matches!(why, GaveUp::Memory)) && spilled(&result).contains(&"partitions of sorted groups"), "{}", record_of(&result));
     fake.is_closed_soon(sql);
 }
 
@@ -348,7 +347,7 @@ fn texts_of_groups_in_groups() {
         let fake = Arc::new(Fake::default());
         let result = query_in_time(&engine_with(megabytes, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(numbers(&result), expected, "{sql}");
-        assert!(result.record.iter().any(|note| note.text.contains("partitions went to disk")), "{sql}: {}", note_of(&result));
+        assert!(spilled(&result).contains(&"partitions"), "{sql}: {}", record_of(&result));
         fake.is_closed_soon(sql);
     }
 }
@@ -386,7 +385,7 @@ fn windows_that_do_not_fit() {
         for to in places {
             let result = query_in_time(&engine_with(megabytes, SpillOptions { to: Some(to), ..Default::default() }, &table), sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
             assert_eq!(numbers(&result), expected, "{sql}");
-            assert!(result.record.iter().any(|note| note.text.contains("rows for window functions went to disk")), "{sql}: {}", note_of(&result));
+            assert!(spilled(&result).iter().any(|what| what.starts_with("window ")), "{sql}: {}", record_of(&result));
         }
         fake.is_closed_soon(sql);
         assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
@@ -419,8 +418,8 @@ fn windows_in_the_order_of_the_table() {
                     Err(Error::QueryMemory(_)) if megabytes < 40 => {}
                     result => {
                         let result = result.unwrap_or_else(|error| panic!("{sql} with {megabytes} MB: {error}"));
-                        assert_eq!(numbers(&result), [expected], "{sql} with {megabytes} MB: {}", note_of(&result));
-                        assert!(megabytes > 16 || note_of(&result).contains("went to disk"), "{sql}: {}", note_of(&result));
+                        assert_eq!(numbers(&result), [expected], "{sql} with {megabytes} MB: {}", record_of(&result));
+                        assert!(megabytes > 16 || !spilled(&result).is_empty(), "{sql}: {}", record_of(&result));
                     }
                 }
             }
@@ -496,7 +495,7 @@ fn stored_results_that_do_not_fit() {
         let fake = Arc::new(Fake::default());
         let result = engine_with(80, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table).query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(sorted(&result), sorted(&expected), "{sql}");
-        assert!(result.record.iter().any(|note| note.text.contains("chunks of this result went to disk")), "{sql}: {}", note_of(&result));
+        assert!(spilled(&result).contains(&"chunks of the result"), "{sql}: {}", record_of(&result));
         drop(result);
         fake.is_closed_soon(&sql);
     }
@@ -518,7 +517,7 @@ fn printed_results_that_do_not_fit() {
         assert!(matches!(engine_with(40, SpillOptions::default(), &table).query(&sql), Err(Error::QueryMemory(_))), "{sql}");
         let fake = Arc::new(Fake::default());
         let result = query_in_time(&engine_with(40, SpillOptions { to: Some(Arc::new(Shared(fake.clone()))), ..Default::default() }, &table), &sql, 60).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert!(note_of(&result).contains("chunks of this result went to disk"), "{sql}: {}", note_of(&result));
+        assert!(spilled(&result).contains(&"chunks of the result"), "{sql}: {}", record_of(&result));
         assert_eq!(result.rows.len(), count);
         let check = |rows: &runtime::Rows, first: usize| rows.iter().enumerate().map(|(row, values)| {
             let values: Vec<String> = values.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect();
@@ -605,8 +604,8 @@ fn stored_results_with_large_sums() {
         let mut engine = make_engine(Options { query_memory: 1 << 30, spill, results, record: true, ..options() });
         engine.add("t", MemoryTable::new(table.clone()));
         let result = InTime::from(engine).query(&sql).unwrap();
-        assert!(result.record.iter().any(|note| note.text.contains("decimals have 128 bits")), "{}", note_of(&result));
-        assert_eq!(result.record.iter().any(|note| note.text.contains("chunks of this result went to disk")), from == 0, "{}", note_of(&result));
+        assert!(has_large_decimals(&result), "{}", record_of(&result));
+        assert_eq!(spilled(&result).contains(&"chunks of the result"), from == 0, "{}", record_of(&result));
         let mut rows: Vec<Vec<String>> = result.rows.iter().map(|row| row.map(|value| value.unwrap().to_string()).collect()).collect();
         rows.sort_by_key(|row| row[0].parse::<i64>().unwrap());
         assert_eq!(rows.len(), 99_999);
@@ -830,7 +829,7 @@ fn uneven_tables() {
                 result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}, {what}: {error}")),
             };
             *fits += 1;
-            *on_disk += result.record.iter().any(|note| note.text.contains("went to disk")) as usize;
+            *on_disk += !spilled(&result).is_empty() as usize;
             let keys = if which == 2 { 2 } else { 1 };
             let cells: Vec<Vec<String>> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect()).collect();
             let ours: Vec<(String, String)> = cells.into_iter().map(|row| (row[..keys].join(" "), row[keys..].join(" "))).collect();
@@ -937,8 +936,8 @@ fn uneven_sorts() {
                 result => result.unwrap_or_else(|error| panic!("{}: {error}", context())),
             };
             of_size[1] += 1;
-            of_size[2] += result.record.iter().any(|note| note.text.contains("went to disk")) as usize;
-            of_size[3] += result.record.iter().any(|note| note.text.contains("was too large")) as usize;
+            of_size[2] += !spilled(&result).is_empty() as usize;
+            of_size[3] += details(&result).any(|detail| matches!(detail, Detail::SplitAgain { .. })) as usize;
             let result = if to_file { crate::common::engine().query(&format!("SELECT * FROM '{}'", path.display())).unwrap() } else { result };
 
             let mut expected: Vec<usize> = (0..count).collect();
@@ -991,7 +990,7 @@ fn texts_of_files_that_wait() {
                     let sql = format!("SELECT {what} ON {key} = {other}{more}");
                     let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
                     assert_eq!(sorted(&result), [all.clone()], "{sql}");
-                    assert!(result.record.iter().any(|note| note.text.contains("rows wait for the rest of")), "{sql}");
+                    assert!(!waited_for(&result).is_empty(), "{sql}");
                 }
             }
         }
@@ -1028,7 +1027,7 @@ fn rows_that_are_marked_twice() {
             let result = engine.query(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
             let left: Vec<usize> = (0..ROWS).filter(|row| is_left(*row)).collect();
             assert_eq!(sorted(&result), [format!("{}|{}|{}|{}", left.len(), left.iter().sum::<usize>(), text(left[0]), text(left[left.len() - 1]))], "{sql}");
-            assert!(result.record.iter().any(|note| note.text.contains("rows wait for the rest of")), "{sql}");
+            assert!(!waited_for(&result).is_empty(), "{sql}");
         }
     }
 }
@@ -1050,7 +1049,7 @@ fn parts_of_two_tables_that_are_needed_again() {
         }
         let result = engine.query("SELECT count(*), count(r.k), count(o.m), sum(l.k) FROM l LEFT JOIN (r JOIN o ON o.m = r.m) ON l.k = r.k").unwrap();
         assert_eq!(numbers(&result), [4000, 2000, 2000, (0..3000).sum::<i64>() + (0..1000).map(|row| 3 * row).sum::<i64>()]);
-        assert!(result.record.iter().any(|note| note.text.contains("l in ") && note.text.contains("o in ")), "both tables are on disk");
+        assert!(waited_for(&result).iter().any(|tables| ["l", "o"].iter().all(|name| tables.iter().any(|(table, _)| table == name))), "both tables are on disk");
     }
 }
 
@@ -1072,8 +1071,8 @@ fn no_match_in_tables_that_were_carried() {
     let mut engine = make_engine(Options { query_memory: 16 << 20, spill, record: true, ..options() });
     tables.into_iter().for_each(|(name, columns)| engine.add(name, MemoryTable::new(columns)));
     let result = engine.query("SELECT count(*), count(v), sum(v), count(t) FROM all_rows LEFT JOIN (matched JOIN long ON long.l = matched.l JOIN few ON few.m = long.m) ON matched.k = all_rows.k").unwrap();
-    assert_eq!(numbers(&result), [3 * ROWS as i64, ROWS as i64, 102 * ROWS as i64, ROWS as i64], "{}", note_of(&result));
-    assert!(result.record.iter().any(|note| note.text.contains("which are loaded: long in ")), "it's on disk: {}", note_of(&result));
+    assert_eq!(numbers(&result), [3 * ROWS as i64, ROWS as i64, 102 * ROWS as i64, ROWS as i64], "{}", record_of(&result));
+    assert!(waited_for(&result).iter().any(|tables| tables[0].0 == "long"), "it's on disk: {}", record_of(&result));
 }
 
 /// A row that carries several rows from the disk is stored once for each of them. If it's from a subquery that's used as a value, that mustn't look as if there were several values.
@@ -1090,7 +1089,7 @@ fn values_with_several_rows_on_disk() {
         let query = |sql: &str| engine.query(sql);
         let result = query("SELECT count(*), count(m.k), sum(m.k) FROM t LEFT JOIN m ON m.k = (SELECT v.k FROM v WHERE v.id = t.id)").unwrap();
         // Of the 20,000 rows with a value, 8,000 have one below 2,000.
-        assert_eq!(numbers(&result), [30_000 + 2 * 8000, 3 * 8000, 3 * 4 * (0..2000).sum::<i64>()], "{on_disk:?}: {}", note_of(&result));
+        assert_eq!(numbers(&result), [30_000 + 2 * 8000, 3 * 8000, 3 * 4 * (0..2000).sum::<i64>()], "{on_disk:?}: {}", record_of(&result));
         let error = query("SELECT count(*), count(m.k) FROM t LEFT JOIN m ON m.k = (SELECT v.k FROM v WHERE v.k = t.id)").unwrap_err();
         assert!(error.to_string().contains("more than one row"), "{on_disk:?}: {error}");
     }
@@ -1118,9 +1117,8 @@ fn functions_with_many_parts() {
     // It needs 48 MB. When all buffers counted, it was 89.
     let result = query(Options { query_memory: 65 << 20, spill, joins: JoinOptions { largest_round: 200_000, ..Default::default() }, ..options() });
     assert_eq!(sorted(&result), sorted(&query(options())));
-    let of_parts = result.record.iter().find_map(|note| note.text.split_once("which are loaded: ").filter(|(_, tables)| tables.contains(" and "))).expect("both tables are on disk").1;
-    let parts: Vec<usize> = of_parts.split(' ').filter_map(|word| word.parse().ok()).collect();
-    assert!(parts.iter().product::<usize>() > 100, "{of_parts}");
+    let tables = *waited_for(&result).iter().find(|tables| tables.len() > 1).expect("both tables are on disk");
+    assert!(tables.iter().map(|(_, parts)| parts).product::<usize>() > 100, "{tables:?}");
 }
 
 /// Joins with tables on disk are cancelled whenever something is written or read. Then there's no result, or the right one if that was at the very end, but never a part of it.
@@ -1324,7 +1322,7 @@ fn uneven_joins() {
                 Err(Error::QueryMemory(_)) => continue,
                 result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}: {error}")),
             };
-            stopped += result.record.iter().any(|note| note.text.contains("far too many pairs")) as usize;
+            stopped += has_given_up(&result, |why| matches!(why, GaveUp::ManyPairs)) as usize;
             let expected = sorted(&result);
             // Two tables with the same uneven keys can have far too many pairs. With others on disk, that would take a minute.
             if start.elapsed() > Duration::from_secs(2) {
@@ -1383,8 +1381,8 @@ fn uneven_joins() {
                 result => result.unwrap_or_else(|error| panic!("seed {seed}: {sql}, {what}: {error}")),
             };
             of_size[1] += 1;
-            of_size[2] += result.record.iter().any(|note| note.text.contains("rows wait for the rest of")) as usize;
-            of_size[3] += result.record.iter().any(|note| note.text.contains("was too large")) as usize;
+            of_size[2] += !waited_for(&result).is_empty() as usize;
+            of_size[3] += details(&result).any(|detail| matches!(detail, Detail::SplitAgain { .. })) as usize;
             let ours = sorted(&result);
             let differs = ours.iter().zip(&expected).position(|(ours, expected)| ours != expected).unwrap_or(ours.len().min(expected.len()));
             let which = || match of_plain() {
@@ -1393,7 +1391,7 @@ fn uneven_joins() {
                 Some(rows) if rows == ours => "without optimizations, it's also this, so the one in memory is wrong",
                 Some(_) => "without optimizations, it's something else",
             };
-            assert!(ours == expected, "seed {seed}: {sql}, {what}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}. {}{}", ours.len(), expected.len(), ours.get(differs), expected.get(differs), which(), note_of(&result));
+            assert!(ours == expected, "seed {seed}: {sql}, {what}: {} rows instead of {}, and row {differs} is {:?} instead of {:?}. {}{}", ours.len(), expected.len(), ours.get(differs), expected.get(differs), which(), record_of(&result));
         }
     }
     println!("limit in MB, queries, had enough, waited for a table on disk, split a partition again: {all:?}. {} of {asked} took too long, and {large} more already did in memory. {stopped} started again because of far too many pairs. {same_as_plain} were compared without optimizations", slow.len());
@@ -1441,7 +1439,7 @@ fn rows_that_carry_long_texts() {
     for megabytes in [16, 24, 32].repeat(4) {
         let result = query_in_time(&engine(megabytes), sql, 60).unwrap_or_else(|error| panic!("with {megabytes} MB: {error}"));
         assert_eq!(sorted(&result), expected, "with {megabytes} MB");
-        assert_eq!(result.record.iter().filter(|note| note.text.contains("rows wait for the rest of")).count(), 2, "both tables are on disk");
+        assert_eq!(waited_for(&result).len(), 2, "both tables are on disk");
     }
 }
 

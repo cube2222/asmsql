@@ -28,7 +28,7 @@ Our [other benchmarks](benchmarks-large.md) only measure with files in memory an
 
 - The timers of DuckDB, DataFusion and us don't include the start of the process. Hot, `SELECT 1` as a whole process takes us 1.8 ms, DataFusion 4.3 and DuckDB 28.5. ClickBench adds a cold start to the cold times.
 - Our time includes finding and opening the files. The others make their tables before their timers start.
-- From one second on, `asmsql --timing` only has one digit after the point.
+- `asmsql --timing` has one digit after the point, and two below 10 ms.
 
 **The score** is ClickBench's: (10 ms + time) / (10 ms + best time), as a geometric mean over all queries. Lower is better, and 1 means the fastest in every query. The best times here are only from these four engines.
 

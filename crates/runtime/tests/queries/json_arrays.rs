@@ -448,8 +448,8 @@ fn lateral_subqueries() {
             let found: Vec<String> = result.rows.iter().map(|row| row.map(|value| value.map_or("NULL".into(), |value| value.to_string())).collect::<Vec<_>>().join(" ")).collect();
             let sorted = |mut rows: Vec<String>| { rows.sort(); rows };
             assert_eq!(sorted(found), sorted(expected.split("; ").map(String::from).collect()), "{sql}");
-            let joins = result.record.iter().filter(|note| [" ⋈ ", " left "].iter().any(|join| note.text.contains(join))).count();
-            assert_eq!(joins == 0, is_merged, "{sql}: {:?}", result.record);
+            let is_joined = plans(&result).iter().any(|plan| [" ⋈ ", " left "].iter().any(|join| plan.contains(join)));
+            assert_eq!(!is_joined, is_merged, "{sql}: {}", record_of(&result));
         }
     }
 }

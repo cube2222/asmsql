@@ -737,6 +737,10 @@ impl MakesRows for Worker<'_> {
 
 /// Puts together what all threads have.
 pub fn finish(shared: &Results, workers: Vec<Worker>, options: &Options, cancel: &Cancel) -> Result<Rows> {
+    // With a limit, they are already sorted while they are made.
+    if shared.query.limit.is_none() && let Some(recorder) = cancel.recorder() {
+        recorder.finish_reading(workers.iter().map(|worker| worker.writer.count_rows()).sum());
+    }
     collect(shared, workers.into_iter().map(|worker| worker.writer).collect(), options, cancel)
 }
 

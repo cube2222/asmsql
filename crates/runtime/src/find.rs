@@ -10,6 +10,7 @@ use crate::{
     Cancel, Engine, Error, Result, Table,
     attach::{Attached, Call, shown},
     decompress::START,
+    record::Detail,
     file_columns::{self, Folders},
     growing::GrowingTable,
     kept::{Kept, KeptOf},
@@ -19,9 +20,9 @@ use crate::{
     opening::Opening,
     storage::Storage,
 };
-use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, InSource, filters_of_files, without_query};
+use compiler::{Command, Entry, Expr, Facts, FileOptions, FileSource, Known, Schema, Statement, InSource, filters_of_files, short_names, without_query};
 use futures_util::future::try_join_all;
-use extension::{OpenFile, Opener, grouped, sample::FIRST_FILES};
+use extension::{OpenFile, Opener, Share, sample::FIRST_FILES};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
@@ -512,7 +513,7 @@ impl Engine {
             let had_name = !first[number].schema().hidden.is_empty();
             drop(state);
             if needed < all {
-                cancel.note(|| format!("only {} of {} files of {} are needed, going by their names. The others aren't opened", grouped(needed), grouped(all), names[number]));
+                cancel.note(|| Detail::SkippedFiles { table: short_names(names)[number].clone(), files: Share::new(all - needed, all) });
                 // Without the others, a column of the files can have that name. And if it's about a column that these don't have, one of the others can have it.
                 let names = tables[number].schema();
                 if had_name && names.hidden.is_empty() || files.are_by_name() && !statement.only_uses(&names.stored_names()) {

@@ -1,6 +1,6 @@
 //! The type `UUID`, compared with DuckDB. What PostgreSQL returns is written here, where it's something else or where DuckDB can't do it.
 
-use super::common::{Cell, Directory, InTime, Random, Row, all_on_disk, check_any_order, duckdb, expected, grouping_engines, make_engine, options, results, sorting_engines};
+use super::common::{Cell, Directory, InTime, Random, Row, all_on_disk, check_any_order, duckdb, expected, grouping_engines, is_changed_by, make_engine, options, results, sorting_engines};
 use compiler::uuid;
 use runtime::{ByCode, Engine, GroupOptions, MemoryColumn, MemoryTable, Options, Type, Zone, rows_by_code};
 use std::{path::Path, process::Command};
@@ -169,7 +169,7 @@ fn halves_as_keys() {
     engine.add("t", table);
     let splits = |sql: &str| {
         let result = engine.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        result.record.iter().any(|note| note.text.contains("has halves of UUIDs as its keys"))
+        is_changed_by(&result, "UUIDs as two integers")
     };
     for sql in ["SELECT a, count(*) FROM t GROUP BY a", "SELECT DISTINCT a, n % 2 FROM t", "SELECT n FROM t ORDER BY a", "SELECT a, b FROM t ORDER BY a LIMIT 5", "SELECT a, sum(n) AS s FROM t GROUP BY a ORDER BY s LIMIT 5"] {
         assert!(splits(sql), "{sql}");

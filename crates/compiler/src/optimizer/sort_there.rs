@@ -31,7 +31,7 @@ impl Planner<'_> {
         }
         self.sources.push(source);
         self.set_plan(number, plan);
-        self.note(|_| format!("query {number} lets the table find its first rows"));
+        self.changed(Optimization::SortingThere, number);
         true
     }
 }
